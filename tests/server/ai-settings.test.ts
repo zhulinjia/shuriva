@@ -6,12 +6,13 @@ import { test } from "node:test"
 import type { TestContext } from "node:test"
 import { ServiceError } from "../../server/errors.js"
 import { testAiConnection } from "../../server/ai/provider.js"
+import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 type ModelRequest = {
     path: string | undefined
     authorization: string | undefined
-    body: { model: string; messages: { role: string; content: string }[]; response_format: unknown }
+    body: { model: string; messages: { role: string; content: string }[]; tool_choice?: { function: { name: string } } }
 }
 
 async function modelFixture(t: TestContext, respond: (request: ModelRequest, response: ServerResponse) => void) {
@@ -41,16 +42,16 @@ async function modelFixture(t: TestContext, respond: (request: ModelRequest, res
     return { baseUrl: `http://127.0.0.1:${address.port}/v1`, calls }
 }
 
-function jsonReply(response: ServerResponse, content: unknown = { ok: true }): void {
+function connectionReply(response: ServerResponse, content: unknown = { ok: true }): void {
     response.writeHead(200, { "content-type": "application/json" })
-    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(content) } }] }))
+    response.end(JSON.stringify(chatToolReply(content, "confirm_model_connection")))
 }
 
 test("connection testing is authenticated, contains no business context, and never saves draft settings", async (t) => {
     const { app, storage, login, createSqliteFile, createSource } = await createFixture(t)
     const cookie = await login()
     await createSource(cookie, "private-source-not-for-test", createSqliteFile("private", ["private-record-not-for-test"]))
-    const model = await modelFixture(t, (_, response) => jsonReply(response))
+    const model = await modelFixture(t, (_, response) => connectionReply(response))
     const original = { baseUrl: model.baseUrl, model: "saved-model", apiKey: "saved-secret" }
     const saved = await app.inject({ method: "PUT", url: "/api/settings/ai", headers: { ...WRITE_HEADERS, cookie }, payload: original })
     assert.equal(saved.statusCode, 200)
@@ -78,7 +79,7 @@ test("connection testing is authenticated, contains no business context, and nev
     const call = model.calls[0]!
     assert.equal(call.path, "/v1/chat/completions")
     assert.equal(call.authorization, "Bearer draft-secret")
-    assert.deepEqual(call.body.response_format, { type: "json_object" })
+    assert.equal(call.body.tool_choice?.function.name, "confirm_model_connection")
     const system = call.body.messages.find((message) => message.role === "system")
     const user = call.body.messages.find((message) => message.role === "user")
     const prompt = await readFile(new URL("../../server/ai/connection-test-prompt.md", import.meta.url), "utf8")
@@ -95,8 +96,8 @@ test("connection testing is authenticated, contains no business context, and nev
 test("saved keys can be reused only at the same normalized endpoint, including during save", async (t) => {
     const { app, storage, login } = await createFixture(t)
     const cookie = await login()
-    const first = await modelFixture(t, (_, response) => jsonReply(response))
-    const second = await modelFixture(t, (_, response) => jsonReply(response))
+    const first = await modelFixture(t, (_, response) => connectionReply(response))
+    const second = await modelFixture(t, (_, response) => connectionReply(response))
     const write = (url: string, payload: object, method: "POST" | "PUT" = "POST") =>
         app.inject({ method, url, headers: { ...WRITE_HEADERS, cookie }, payload })
     const missing = await write("/api/settings/ai/test", { baseUrl: first.baseUrl, model: "model" })
@@ -142,8 +143,10 @@ test("model failures have safe actionable codes and do not invalidate the local 
             response.end(JSON.stringify({ error: { message: "raw-provider-secret" } }))
         } else if (mode === "invalid-json") {
             response.writeHead(200, { "content-type": "application/json" })
-            response.end(JSON.stringify({ choices: [{ message: { content: "raw-provider-secret" } }] }))
-        } else if (mode === "invalid-shape") jsonReply(response, { ok: false })
+            const reply = chatToolReply({ ok: true }, "confirm_model_connection")
+            reply.choices[0]!.message.tool_calls[0]!.function.arguments = "raw-provider-secret"
+            response.end(JSON.stringify(reply))
+        } else if (mode === "invalid-shape") connectionReply(response, { ok: false })
         else if (mode === "invalid-envelope") {
             response.writeHead(200, { "content-type": "application/json" })
             response.end(JSON.stringify({ unexpected: "raw-provider-secret" }))

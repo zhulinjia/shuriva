@@ -91,7 +91,19 @@ try {
     const db = new Database(job.path, { readonly: true, fileMustExist: true, timeout: 5000 })
     try {
         if (job.operation === "schema") parentPort?.postMessage({ result: readSchema(db, job.detailed) })
-        else parentPort?.postMessage({ result: db.prepare(job.sql).all(...job.parameters) })
+        else {
+            const rows = db.prepare(job.sql).safeIntegers().all(...job.parameters) as Record<string, unknown>[]
+            const result = rows.map((row) =>
+                Object.fromEntries(
+                    Object.entries(row).map(([field, value]) => {
+                        if (typeof value !== "bigint") return [field, value]
+                        const numeric = Number(value)
+                        return [field, Number.isSafeInteger(numeric) ? numeric : value.toString()]
+                    }),
+                ),
+            )
+            parentPort?.postMessage({ result })
+        }
     } finally {
         db.close()
     }

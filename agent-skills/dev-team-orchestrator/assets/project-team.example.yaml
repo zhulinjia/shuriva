@@ -1,0 +1,41 @@
+# 可选项目约定。由项目 AGENTS.md 指向实际采用的文件。
+version: 2
+project:
+  root: null
+  instructions: []
+  # 提交前或交付前已有的项目必验条件及依据。
+  required_checks: []
+environment:
+  test: null
+  preview_url: null
+  interaction_tool: null
+  target_platforms: []
+  data_kind: null
+commands:
+  verify: null
+  test: null
+  build: null
+team:
+  # 空列表表示未限定候选角色。
+  roles: []
+  max_concurrency: null
+  review_policy: null
+  # 统计完整审查和增量复审，约束额外轮次。必验项优先。
+  max_review_rounds: null
+authorization:
+  basis: null
+  write_scope: []
+  external_actions: []
+delivery:
+  channel: null
+  target: null
+  verify: null
+  rollback: null
+maintenance:
+  config: null
+  logs: []
+  feedback: []
+  scheduler: null
+records:
+  task_location: null
+  evidence_location: null

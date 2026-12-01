@@ -1,0 +1,7 @@
+interface:
+  display_name: "软件开发主控"
+  short_description: "协调跨模块或多角色任务，按项目要求安排试用、审查和交付"
+  default_prompt: "使用 $dev-team-orchestrator 按当前目标和授权协调这项跨角色任务。"
+
+policy:
+  allow_implicit_invocation: true

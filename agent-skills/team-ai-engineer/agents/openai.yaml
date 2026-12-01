@@ -1,0 +1,7 @@
+interface:
+  display_name: "开发团队 · AI 应用工程师"
+  short_description: "实现模型与工具调用流程，用可复现评测验证效果、成本和边界"
+  default_prompt: "请使用 $team-ai-engineer 实现指定 AI 应用能力并提交效果、失败场景及调用成本证据。"
+
+policy:
+  allow_implicit_invocation: false

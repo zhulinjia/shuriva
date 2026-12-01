@@ -9,6 +9,7 @@ import Database from "better-sqlite3"
 import { createSecretCodec } from "../../server/secrets.js"
 import { createStorage } from "../../server/storage.js"
 import { createSessionService } from "../../server/auth/session.js"
+import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, documentFor, TEST_PASSWORD, TEST_USERNAME, WRITE_HEADERS } from "./fixture.js"
 
 test("parallel failed logins are rate-limited without exposing protected routes", async (t) => {
@@ -253,7 +254,7 @@ test("AI requests protect filter values and reject invalid or unselected data so
         ? { ...context.current, components: [{ id: "bad", type: "html", title: "Bad", html: "<script>" }] }
         : context.current
       response.writeHead(200, { "content-type": "application/json" })
-      response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(result) } }] }))
+      response.end(JSON.stringify(chatToolReply(result, "submit_workspace_draft")))
     })
   })
   await new Promise<void>((resolveListen) => provider.listen(0, "127.0.0.1", resolveListen))
@@ -294,7 +295,7 @@ test("AI requests protect filter values and reject invalid or unselected data so
   assert.equal(received.length, 1)
   assert.equal(paths[0], "/v1/chat/completions")
   assert.equal(authorizations[0], "Bearer private-key")
-  assert.deepEqual(JSON.parse(received[0]!).response_format, { type: "json_object" })
+  assert.equal(JSON.parse(received[0]!).tool_choice.function.name, "submit_workspace_draft")
   assert.ok(!received[0]!.includes("sensitive-filter-value"))
   assert.ok(!received[0]!.includes("record-not-for-model"))
   assert.ok(!received[0]!.includes("private-key"))

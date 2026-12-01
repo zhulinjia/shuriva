@@ -9,6 +9,7 @@ import { hash } from "argon2"
 import { createApp } from "../server/app.js"
 import { createStorage } from "../server/storage.js"
 import { readAiConfig, saveAiConfig } from "../server/ai/config-store.js"
+import { chatToolReply } from "./fixtures/chat-tool-reply.js"
 
 const dir = process.env.SHURIVA_BROWSER_FIXTURE_DIR
     ? resolve(process.env.SHURIVA_BROWSER_FIXTURE_DIR)
@@ -37,6 +38,7 @@ if (!existsSync(metadataPath)) {
 const storage = createStorage(join(dir, "app"))
 if (!storage.db.prepare("SELECT id FROM admin WHERE id = 1").get())
     storage.db.prepare("INSERT INTO admin VALUES (1, ?, ?)").run("admin", await hash("shuriva"))
+let generationRequests = 0
 const provider = createServer((request, response) => {
     let body = ""
     request.on("data", (chunk: Buffer) => {
@@ -57,7 +59,46 @@ const provider = createServer((request, response) => {
         const context = JSON.parse(input.messages[1]!.content) as { purpose?: string; instruction: string; sources: { id: string }[] }
         if (context.purpose === "connection_test") {
             response.writeHead(200, { "content-type": "application/json" })
-            response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ ok: true }) } }] }))
+            response.end(JSON.stringify(chatToolReply({ ok: true }, "confirm_model_connection")))
+            return
+        }
+        generationRequests++
+        const datasourceId = context.sources[0]!.id
+        if (context.instruction.includes("筛选") && context.instruction.includes("详情")) {
+            const document = {
+                version: 2,
+                title: "可交互记录工作台",
+                queries: [{
+                    id: "records",
+                    datasourceId,
+                    table: "records",
+                    fields: ["id", "name", "status"],
+                    orderBy: { field: "id", direction: "asc" },
+                    limit: 2,
+                }],
+                components: [
+                    {
+                        id: "records-list",
+                        type: "table",
+                        title: "记录列表",
+                        queryId: "records",
+                        controls: [
+                            { id: "name", label: "名称", field: "name", operator: "contains", valueType: "text" },
+                            { id: "status", label: "状态", field: "status", operator: "eq", valueType: "text" },
+                        ],
+                    },
+                    {
+                        id: "record-details",
+                        type: "detail",
+                        title: "记录详情",
+                        queryId: "records",
+                        rowFrom: { componentId: "records-list", keyField: "id" },
+                    },
+                ],
+            }
+            response.writeHead(200, { "content-type": "application/json" }).end(
+                JSON.stringify(chatToolReply(document, "submit_workspace_draft")),
+            )
             return
         }
         const components: (
@@ -73,7 +114,7 @@ const provider = createServer((request, response) => {
             queries: [
                 {
                     id: "records",
-                    datasourceId: context.sources[0]!.id,
+                    datasourceId,
                     table: "records",
                     fields: ["id", "name", "status"],
                     filters: [],
@@ -83,7 +124,7 @@ const provider = createServer((request, response) => {
             components,
         }
         response.writeHead(200, { "content-type": "application/json" })
-        response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(document) } }] }))
+        response.end(JSON.stringify(chatToolReply(document, "submit_workspace_draft")))
     })
 })
 await new Promise<void>((resolveListen) => provider.listen(0, "127.0.0.1", resolveListen))
@@ -106,10 +147,10 @@ if (
     })
 }
 const app = await createApp(storage, { serveStatic: true })
-app.get("/test-info", async () => ({ path, metadataPath, provider: `http://127.0.0.1:${address.port}/v1` }))
+app.get("/test-info", async () => ({ path, metadataPath, provider: `http://127.0.0.1:${address.port}/v1`, generationRequests }))
 const port = Number(process.env.SHURIVA_BROWSER_FIXTURE_PORT || 4318)
-await app.listen({ host: "127.0.0.1", port })
-console.log(`Browser fixture listening on 127.0.0.1:${port}`)
+const url = await app.listen({ host: "127.0.0.1", port })
+console.log(`Shuriva 本地试用：${url}`)
 const close = async () => {
     await app.close()
     storage.db.close()

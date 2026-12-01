@@ -49,6 +49,7 @@ function CommunityShell({ username }: { username: string }) {
     const client = useQueryClient()
     const [section, setSection] = useState<CommunitySection>("workspaces")
     const [selection, setSelection] = useState<LiveWorkspaceSelection>(null)
+    const [workspaceViewKey, setWorkspaceViewKey] = useState(0)
     const [dirty, setDirty] = useState(false)
     const [logoutError, setLogoutError] = useState(false)
     const workspaces = useQuery({ queryKey: ["live-workspaces"], queryFn: getWorkspaces })
@@ -63,6 +64,7 @@ function CommunityShell({ username }: { username: string }) {
                     next !== null &&
                     selection.id === next.id))
         if (same || !canLeave()) return
+        setWorkspaceViewKey((key) => key + 1)
         setSelection(next)
         setSection("workspaces")
     }
@@ -117,8 +119,10 @@ function CommunityShell({ username }: { username: string }) {
                 <main id="main-content" className="min-w-0 flex-1">
                     {section === "workspaces" ? (
                         <LiveWorkspacesPage
+                            key={workspaceViewKey}
                             selected={selection}
                             onSelect={changeSelection}
+                            onSaved={setSelection}
                             onAddSource={() => changeSection("sources")}
                             onDirtyChange={setDirty}
                             onAiSettings={() => changeSection("settings")}

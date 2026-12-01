@@ -5,13 +5,16 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "demo": "pnpm build && node --import tsx tests/browser-fixture.ts",
     "build": "tsc -b && vite build",
+    "build:app": "pnpm build && pnpm server:build",
     "server:dev": "tsx watch server/main.ts",
     "server:build": "tsc -p server/tsconfig.json && node scripts/copy-server-assets.mjs",
     "server:start": "node dist-server/server/main.js",
     "admin": "tsx server/admin.ts",
     "typecheck": "tsc -b && tsc -p server/tsconfig.json --noEmit && tsc -p tests/tsconfig.json",
-    "test": "tsx --test tests/server/*.test.ts",
+    "test": "node --import tsx --test tests/server/*.test.ts",
+    "eval:workspace-prompt": "node --import tsx tests/workspace-prompt-eval.ts",
     "lint": "oxlint",
     "preview": "vite preview"
   },

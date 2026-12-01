@@ -5,7 +5,7 @@ import { ConfirmDialog } from "@/components/common/confirm-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { WorkspaceSplitView } from "@/components/workspace/workspace-split-view"
-import { api, apiErrorMessage, getSources } from "@/services/community-api"
+import { ApiError, api, apiErrorMessage, getSources } from "@/services/community-api"
 import type { LiveWorkspace } from "@/services/community-api"
 import type { WorkspaceDocument } from "@/shared/workspace-schema"
 import type { AiModelSelection } from "@/shared/ai-settings"
@@ -17,52 +17,21 @@ import { CreateWorkspace } from "./create-workspace"
 import { LiveSourcePicker } from "./source-picker"
 import { WorkspaceCatalog } from "./workspace-catalog"
 import { LiveWorkspaceComponents } from "./workspace-components"
+import { WorkspaceDraftChanges } from "./workspace-draft-changes"
 
 export type LiveWorkspaceSelection = LiveWorkspace | "new" | null
 
 export function LiveWorkspacesPage({
     selected,
     onSelect,
+    onSaved,
     onAddSource,
     onDirtyChange,
     onAiSettings,
 }: {
     selected: LiveWorkspaceSelection
     onSelect: (selection: LiveWorkspaceSelection) => void
-    onAddSource: () => void
-    onDirtyChange: (dirty: boolean) => void
-    onAiSettings: () => void
-}) {
-    if (selected === "new")
-        return (
-            <NewWorkspaceFlow
-                onBack={() => onSelect(null)}
-                onAddSource={onAddSource}
-                onDirtyChange={onDirtyChange}
-                onAiSettings={onAiSettings}
-            />
-        )
-    if (selected)
-        return (
-            <WorkspaceEditor
-                key={selected.id}
-                initial={selected}
-                onBack={() => onSelect(null)}
-                onAddSource={onAddSource}
-                onDirtyChange={onDirtyChange}
-                onAiSettings={onAiSettings}
-            />
-        )
-    return <WorkspaceCatalog onCreate={() => onSelect("new")} onOpen={onSelect} />
-}
-
-function NewWorkspaceFlow({
-    onBack,
-    onAddSource,
-    onDirtyChange,
-    onAiSettings,
-}: {
-    onBack: () => void
+    onSaved: (workspace: LiveWorkspace) => void
     onAddSource: () => void
     onDirtyChange: (dirty: boolean) => void
     onAiSettings: () => void
@@ -70,7 +39,8 @@ function NewWorkspaceFlow({
     const [generated, setGenerated] = useState<{ document: WorkspaceDocument; sourceIds: string[]; aiModel?: AiModelSelection } | null>(
         null,
     )
-    if (!generated)
+    if (!selected) return <WorkspaceCatalog onCreate={() => onSelect("new")} onOpen={onSelect} />
+    if (selected === "new" && !generated)
         return (
             <CreateWorkspace
                 onCreated={(document, sourceIds, aiModel) => setGenerated({ document, sourceIds, aiModel })}
@@ -81,11 +51,12 @@ function NewWorkspaceFlow({
         )
     return (
         <WorkspaceEditor
-            initial={null}
-            initialDocument={generated.document}
-            initialSourceIds={generated.sourceIds}
-            initialAiModel={generated.aiModel}
-            onBack={onBack}
+            saved={selected === "new" ? null : selected}
+            initialDocument={generated?.document}
+            initialSourceIds={generated?.sourceIds}
+            initialAiModel={generated?.aiModel}
+            onSaved={onSaved}
+            onBack={() => onSelect(null)}
             onDiscardNew={() => setGenerated(null)}
             onAddSource={onAddSource}
             onDirtyChange={onDirtyChange}
@@ -95,20 +66,22 @@ function NewWorkspaceFlow({
 }
 
 function WorkspaceEditor({
-    initial,
+    saved,
     initialDocument,
     initialSourceIds,
     initialAiModel,
+    onSaved,
     onBack,
     onDiscardNew,
     onAddSource,
     onDirtyChange,
     onAiSettings,
 }: {
-    initial: LiveWorkspace | null
+    saved: LiveWorkspace | null
     initialDocument?: WorkspaceDocument
     initialSourceIds?: string[]
     initialAiModel?: AiModelSelection
+    onSaved: (workspace: LiveWorkspace) => void
     onBack: () => void
     onDiscardNew?: () => void
     onAddSource: () => void
@@ -118,15 +91,16 @@ function WorkspaceEditor({
     const aiModel = useAiModelSelection(initialAiModel)
     const client = useQueryClient()
     const sources = useQuery({ queryKey: ["live-sources"], queryFn: getSources })
-    const [saved, setSaved] = useState(initial)
-    const [draft, setDraft] = useState<WorkspaceDocument | null>(initial?.document ?? initialDocument ?? null)
+    const [draft, setDraft] = useState<WorkspaceDocument | null>(saved?.document ?? initialDocument ?? null)
     const [selectedSources, setSelectedSources] = useState<string[]>(
-        initial ? [...new Set(initial.document.queries.map((query) => query.datasourceId))] : (initialSourceIds ?? []),
+        saved ? [...new Set(saved.document.queries.map((query) => query.datasourceId))] : (initialSourceIds ?? []),
     )
     const [instruction, setInstruction] = useState("")
-    const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+    const [sidebarCollapsed, setSidebarCollapsed] = useState(saved?.document.version === 2)
     const [pickerOpen, setPickerOpen] = useState(false)
     const [discardOpen, setDiscardOpen] = useState(false)
+    const [overwriteOpen, setOverwriteOpen] = useState(false)
+    const [requiresOverwrite, setRequiresOverwrite] = useState(false)
     const [messages, setMessages] = useState<AiMessage[]>([
         {
             role: "assistant",
@@ -134,6 +108,8 @@ function WorkspaceEditor({
         },
     ])
     const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(saved?.document ?? null)
+    const savedVersion = saved && !dirty ? { id: saved.id, revision: saved.revision } : undefined
+    const sourceNames = new Map(sources.data?.map((source) => [source.id, source.name]))
 
     useEffect(() => {
         onDirtyChange(dirty)
@@ -172,20 +148,39 @@ function WorkspaceEditor({
                 ? api<LiveWorkspace>("/workspaces/" + saved.id, { method: "PUT", body: { revision: saved.revision, document: draft } })
                 : api<LiveWorkspace>("/workspaces", { method: "POST", body: draft }),
         onSuccess: (workspace) => {
-            setSaved(workspace)
+            if (!saved) setSidebarCollapsed(true)
             setDraft(workspace.document)
+            setRequiresOverwrite(false)
             void client.invalidateQueries({ queryKey: ["live-workspaces"] })
         },
     })
+    const refreshSaved = useMutation({
+        mutationFn: (id: string) => api<LiveWorkspace>(`/workspaces/${encodeURIComponent(id)}`),
+        onSuccess: (workspace) => {
+            setRequiresOverwrite(JSON.stringify(workspace.document) !== JSON.stringify(draft))
+            save.reset()
+            void client.invalidateQueries({ queryKey: ["live-workspaces"] })
+        },
+    })
+    // A view that was left while a request was pending must not change the current selection.
+    const saveDraft = () => save.mutate(undefined, { onSuccess: onSaved })
+    const saveConflict = save.error instanceof ApiError && save.error.status === 409
     const submit = () => {
         const text = instruction.trim()
-        if (!text || !selectedSources.length || generate.isPending || save.isPending) return
+        if (!text || !selectedSources.length || generate.isPending || save.isPending || refreshSaved.isPending) return
         setMessages((current) => [...current, { role: "user", text }])
         generate.mutate(text)
     }
     const discard = () => {
-        if (saved) setDraft(saved.document)
-        else setDiscardOpen(true)
+        if (!saved) {
+            setDiscardOpen(true)
+            return
+        }
+        setDraft(saved.document)
+        setSelectedSources([...new Set(saved.document.queries.map((query) => query.datasourceId))])
+        setRequiresOverwrite(false)
+        save.reset()
+        refreshSaved.reset()
     }
     const sidebar = (
         <LiveAiSidebar
@@ -193,8 +188,14 @@ function WorkspaceEditor({
             instruction={instruction}
             sourceCount={selectedSources.length}
             pending={generate.isPending}
-            disabled={save.isPending}
-            modelControl={<AiModelSelect {...aiModel} disabled={generate.isPending || save.isPending} onOpenSettings={onAiSettings} />}
+            disabled={save.isPending || refreshSaved.isPending}
+            modelControl={
+                <AiModelSelect
+                    {...aiModel}
+                    disabled={generate.isPending || save.isPending || refreshSaved.isPending}
+                    onOpenSettings={onAiSettings}
+                />
+            }
             error={generate.isError ? apiErrorMessage(generate.error, "生成修改失败，请稍后重试。") : null}
             onInstructionChange={(value) => {
                 setInstruction(value)
@@ -240,7 +241,7 @@ function WorkspaceEditor({
                                     variant="outline"
                                     size="sm"
                                     onClick={discard}
-                                    disabled={save.isPending || generate.isPending}
+                                    disabled={save.isPending || generate.isPending || refreshSaved.isPending}
                                 >
                                     <RotateCcw aria-hidden="true" />
                                     放弃修改
@@ -248,8 +249,8 @@ function WorkspaceEditor({
                                 <Button
                                     type="button"
                                     size="sm"
-                                    onClick={() => save.mutate()}
-                                    disabled={save.isPending || generate.isPending}
+                                    onClick={() => (requiresOverwrite ? setOverwriteOpen(true) : saveDraft())}
+                                    disabled={save.isPending || generate.isPending || refreshSaved.isPending || saveConflict}
                                 >
                                     {save.isPending ? (
                                         <Loader2 className="animate-spin" aria-hidden="true" />
@@ -262,12 +263,31 @@ function WorkspaceEditor({
                         )}
                     </div>
                     {save.isError && (
-                        <p role="alert" className="pt-4 text-label text-destructive">
-                            保存失败，工作台可能已在其他设备更新；请返回列表重新打开。
-                        </p>
+                        <div className="flex flex-wrap items-center gap-3 pt-4 text-label text-destructive">
+                            <p role="alert">
+                                {saveConflict
+                                    ? "工作台已在其他设备更新。草稿已保留，读取当前版本后可以比较变更并重新保存。"
+                                    : "保存失败，草稿已保留，请重试。"}
+                            </p>
+                            {saveConflict && saved && (
+                                <Button
+                                    type="button"
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={refreshSaved.isPending || generate.isPending}
+                                    onClick={() => refreshSaved.mutate(saved.id, { onSuccess: onSaved })}
+                                >
+                                    {refreshSaved.isPending ? "正在读取…" : "读取当前版本"}
+                                </Button>
+                            )}
+                        </div>
+                    )}
+                    {refreshSaved.isError && <p role="alert" className="pt-2 text-label text-destructive">无法读取当前版本，草稿仍保留。请重试。</p>}
+                    {saved && draft && dirty && (saved.document.version === 2 || draft.version === 2 || requiresOverwrite) && (
+                        <WorkspaceDraftChanges previous={saved.document} draft={draft} sourceNames={sourceNames} />
                     )}
                     {draft ? (
-                        <LiveWorkspaceComponents document={draft} />
+                        <LiveWorkspaceComponents document={draft} savedVersion={savedVersion} sourceNames={sourceNames} />
                     ) : (
                         <p className="py-8 text-label text-muted-foreground">工作台草稿不可用，请返回创建入口。</p>
                     )}
@@ -292,6 +312,18 @@ function WorkspaceEditor({
                 onConfirm={() => {
                     setDiscardOpen(false)
                     onDiscardNew?.()
+                }}
+            />
+            <ConfirmDialog
+                open={overwriteOpen}
+                onOpenChange={setOverwriteOpen}
+                title="用当前草稿覆盖工作台？"
+                description="已读取其他设备保存的新版本。确认后将以当前草稿替换该版本。"
+                confirmLabel="确认覆盖"
+                cancelLabel="继续检查草稿"
+                onConfirm={() => {
+                    setOverwriteOpen(false)
+                    saveDraft()
                 }}
             />
         </>

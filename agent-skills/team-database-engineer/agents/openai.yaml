@@ -1,0 +1,7 @@
+interface:
+  display_name: "开发团队 · 数据库工程"
+  short_description: "核实数据库变更与查询影响，按已有授权处理迁移、性能和恢复验证"
+  default_prompt: "请使用 $team-database-engineer 分析当前数据库任务并按项目约定实施和验证。"
+
+policy:
+  allow_implicit_invocation: false

@@ -11,10 +11,22 @@ export type Storage = {
     open: (value: string) => unknown
 }
 
-export function createStorage(directory = process.env.SHURIVA_DATA_DIR || ".shuriva"): Storage {
+export type ReadableStorage = Pick<Storage, "db" | "open">
+
+function storagePaths(directory: string) {
     const dataDir = resolve(directory)
-    const dbPath = resolve(dataDir, "shuriva.sqlite")
-    const keyPath = resolve(dataDir, "master.key")
+    return { dataDir, dbPath: resolve(dataDir, "shuriva.sqlite"), keyPath: resolve(dataDir, "master.key") }
+}
+
+export function openStorageReadOnly(directory: string): ReadableStorage {
+    const { dbPath, keyPath } = storagePaths(directory)
+    const { open } = createSecretCodec(readFileSync(keyPath))
+    const db = new Database(dbPath, { readonly: true, fileMustExist: true })
+    return { db, open }
+}
+
+export function createStorage(directory = process.env.SHURIVA_DATA_DIR || ".shuriva"): Storage {
+    const { dataDir, dbPath, keyPath } = storagePaths(directory)
     mkdirSync(dataDir, { recursive: true, mode: 0o700 })
     if (!existsSync(keyPath)) {
         if (existsSync(dbPath)) throw new Error("Master key is missing; refusing to open existing data")

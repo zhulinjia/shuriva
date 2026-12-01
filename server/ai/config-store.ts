@@ -1,5 +1,5 @@
 import { z } from "zod"
-import type { Storage } from "../storage.js"
+import type { ReadableStorage, Storage } from "../storage.js"
 import { aiProviderSchema, initialAiModels } from "../../src/shared/ai-settings.js"
 import type {
     AiModelSelection,
@@ -47,7 +47,7 @@ function upgradeProfile(config: AiConfig): AiProviderConfig {
     }
 }
 
-function readConfiguration(storage: Storage): Configuration {
+function readConfiguration(storage: ReadableStorage): Configuration {
     const row = storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get() as { value: string } | undefined
     if (!row) return { version: 3, activeProvider: null, profiles: {} }
     const value = storage.open(row.value)
@@ -72,7 +72,7 @@ function writeConfiguration(storage: Storage, state: Configuration): void {
         .run(storage.seal(configurationSchema.parse(state)))
 }
 
-export function readAiConfig(storage: Storage, provider?: AiProvider): AiConfig | null {
+export function readAiConfig(storage: ReadableStorage, provider?: AiProvider): AiConfig | null {
     const state = readConfiguration(storage)
     const selected = provider ?? state.activeProvider
     const profile = selected ? state.profiles[selected] : null

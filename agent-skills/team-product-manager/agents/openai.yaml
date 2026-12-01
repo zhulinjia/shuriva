@@ -1,0 +1,7 @@
+interface:
+  display_name: "开发团队 · 产品经理"
+  short_description: "明确用户任务、功能范围和验收条件，在开发过程中持续纠正产品偏差"
+  default_prompt: "使用 $team-product-manager 明确当前功能的用户任务、范围和验收条件。"
+
+policy:
+  allow_implicit_invocation: false

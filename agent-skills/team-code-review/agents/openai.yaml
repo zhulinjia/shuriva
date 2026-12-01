@@ -1,0 +1,7 @@
+interface:
+  display_name: "开发团队 · 代码审查"
+  short_description: "独立检查代码正确性、复杂度与兼容性，提供证据并增量复查修复结果"
+  default_prompt: "请使用 $team-code-review 独立审查当前任务的代码改动，说明问题证据、影响与验证边界。"
+
+policy:
+  allow_implicit_invocation: false

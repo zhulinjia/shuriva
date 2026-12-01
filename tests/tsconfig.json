@@ -3,5 +3,5 @@
   "compilerOptions": {
     "noEmit": true
   },
-  "include": ["server/**/*.ts", "browser-fixture.ts"]
+  "include": ["server/**/*.ts", "browser-fixture.ts", "workspace-prompt-eval.ts"]
 }

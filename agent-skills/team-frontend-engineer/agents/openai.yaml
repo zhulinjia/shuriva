@@ -1,0 +1,7 @@
+interface:
+  display_name: "开发团队 · 前端工程师"
+  short_description: "实现界面与完整交互状态，验证可访问性、接口对接及实际使用"
+  default_prompt: "请使用 $team-frontend-engineer 按当前项目约束实现指定前端功能并验证完整交互流程。"
+
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,153 @@
+import { strict as assert } from "node:assert"
+import type { GenerationInput } from "../server/ai/contracts.js"
+import type { DatasourceService } from "../server/datasources/service.js"
+import { executeWorkspaceComponent } from "../server/workspaces/runtime.js"
+import type { WorkspaceControl, WorkspaceDocument, WorkspaceRuntimeParams } from "../src/shared/workspace-schema.js"
+import { createWorkspaceScenarioData } from "./fixtures/workspace-scenario-data.js"
+
+type ToolboxEvalCase = {
+    id: string
+    input: GenerationInput
+    verify(document: WorkspaceDocument): Promise<void>
+}
+
+function findTable(document: WorkspaceDocument, sourceId: string, table: string) {
+    for (const component of document.components) {
+        if (component.type !== "table") continue
+        const query = document.queries.find(
+            ({ id, table: name, datasourceId }) => id === component.queryId && name === table && datasourceId === sourceId,
+        )
+        if (query) return component
+    }
+    assert.fail("缺少预期数据表的组件绑定。")
+}
+
+function findControl(component: ReturnType<typeof findTable>, field: string, operator: WorkspaceControl["operator"]) {
+    const control = ("controls" in component ? component.controls : undefined)?.find(
+        (candidate) => candidate.field === field && candidate.operator === operator,
+    )
+    assert.ok(control, "缺少预期字段的筛选控件。")
+    return control.id
+}
+
+export async function createWorkspaceToolboxCases(directory: string, sources: DatasourceService): Promise<ToolboxEvalCase[]> {
+    const { ordersPath, servicesPath } = createWorkspaceScenarioData(directory)
+    const sales = await sources.create({ name: "演示销售库", engine: "sqlite", config: { path: ordersPath } })
+    const services = await sources.create({ name: "演示客户业务库", engine: "sqlite", config: { path: servicesPath } })
+    await sources.updateMetadata(sales.id, {
+        revision: 0,
+        tables: [
+            {
+                name: "sales_orders",
+                description: "销售订单和履约进度",
+                columns: [
+                    { name: "reference_code", description: "给客户看的订单号" },
+                    { name: "fulfillment_state", description: "履约状态，存储值包括 open、paid 和 archived" },
+                    { name: "gross_total", description: "订单总金额" },
+                ],
+            },
+        ],
+        relations: [],
+        aiScope: {
+            mode: "selected",
+            tables: [{ name: "sales_orders", columns: ["order_key", "reference_code", "fulfillment_state", "gross_total", "placed_day"] }],
+        },
+    })
+    const verifyRows = async (
+        document: WorkspaceDocument,
+        componentId: string,
+        field: string,
+        expected: string[],
+        params?: WorkspaceRuntimeParams,
+    ) => {
+        const rows = await executeWorkspaceComponent(sources, document, componentId, params)
+        assert.deepEqual(rows.map((row) => row[field]).sort(), [...expected].sort())
+    }
+
+    return [
+        {
+            id: "member-lookup-and-detail",
+            input: {
+                datasourceIds: [services.id],
+                instruction: "做一个会员工作台。表格里显示会员卡号、昵称和等级。加一个可以输入完整卡号做精确筛选的控件，点击一条记录可以查看该会员详情。",
+            },
+            async verify(document) {
+                const table = findTable(document, services.id, "member_cards")
+                const card = findControl(table, "card_no", "eq")
+                assert.equal(document.version, 2)
+                const detail = document.components.find(
+                    (component) => component.type === "detail" && component.rowFrom?.componentId === table.id,
+                )
+                assert.ok(detail, "需要绑定到表格的会员详情。")
+                await verifyRows(document, table.id, "card_no", ["0012"], { controls: { [card]: "0012" } })
+                await verifyRows(document, table.id, "card_no", ["012"], { controls: { [card]: "012" } })
+                await verifyRows(document, detail.id, "card_no", ["012"], { rowKey: "012" })
+            },
+        },
+        {
+            id: "status-and-amount",
+            input: {
+                datasourceIds: [sales.id],
+                instruction: "做一张销售订单表，显示订单号、履约状态和订单金额。我要能同时输入完整状态值和选择金额区间来筛选，可以清空条件。",
+            },
+            async verify(document) {
+                const table = findTable(document, sales.id, "sales_orders")
+                const status = findControl(table, "fulfillment_state", "eq")
+                const amount = findControl(table, "gross_total", "range")
+                await verifyRows(document, table.id, "reference_code", ["SO-002"], {
+                    controls: { [status]: "open", [amount]: { from: "10.50", to: "19.50" } },
+                })
+                await verifyRows(document, table.id, "reference_code", ["SO-0020"], {
+                    controls: { [status]: "paid", [amount]: { to: "19.50" } },
+                })
+            },
+        },
+        {
+            id: "subscription-date-range",
+            input: {
+                datasourceIds: [services.id],
+                instruction: "生成一张订阅到期表，显示订阅编号和到期日期。我要能自行选择起止日期，包含开始和结束当天。",
+            },
+            async verify(document) {
+                const table = findTable(document, services.id, "subscriptions")
+                const dates = findControl(table, "expires_on", "range")
+                await verifyRows(document, table.id, "subscription_code", ["SUB-1", "SUB-2"], {
+                    controls: { [dates]: { from: "2026-06-01", to: "2026-06-02" } },
+                })
+                await verifyRows(document, table.id, "subscription_code", ["SUB-2", "SUB-3"], {
+                    controls: { [dates]: { from: "2026-06-02" } },
+                })
+            },
+        },
+        {
+            id: "inventory-quantity-range",
+            input: {
+                datasourceIds: [services.id],
+                instruction: "列出商品编号、名称和库存数，用户可以输入库存的最小值和最大值，用于查看不同库存区间。",
+            },
+            async verify(document) {
+                const table = findTable(document, services.id, "inventory")
+                const quantity = findControl(table, "stock_count", "range")
+                await verifyRows(document, table.id, "sku_code", ["SKU-0", "SKU-1"], {
+                    controls: { [quantity]: { from: "0", to: "9" } },
+                })
+                await verifyRows(document, table.id, "sku_code", ["SKU-2", "SKU-3"], {
+                    controls: { [quantity]: { from: "10" } },
+                })
+            },
+        },
+        {
+            id: "two-independent-sources",
+            input: {
+                datasourceIds: [sales.id, services.id],
+                instruction: "在同一个日常工作台显示两张各自独立查询的表。第一张显示订单号等于 SO-002 的订单号和状态。第二张显示卡号等于 0012 的会员卡号和昵称。",
+            },
+            async verify(document) {
+                const orders = findTable(document, sales.id, "sales_orders")
+                const members = findTable(document, services.id, "member_cards")
+                await verifyRows(document, orders.id, "reference_code", ["SO-002"])
+                await verifyRows(document, members.id, "card_no", ["0012"])
+            },
+        },
+    ]
+}

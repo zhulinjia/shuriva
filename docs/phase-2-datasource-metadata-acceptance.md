@@ -17,6 +17,14 @@
 5. 刷新浏览器，重新进入示例库的 `orders`。确认说明、用户确认关系及字段选择仍然存在。编辑说明后先返回数据源列表，再进入该库，未保存的输入应仍在；确认后保存。
 6. 将 AI 范围切换回「全部读取到的表和字段（默认）」并保存，可恢复该数据源的默认上下文范围。选择范围控制的是发送给 AI 的结构，不是数据访问权限。
 
+## MySQL 加密连接验收
+
+在「添加数据源」启用「使用 TLS 并校验证书」。主机填写证书匹配的 DNS 名称。Shuriva 要求 TLS 1.2 或更高版本，并验证证书链和主机名。MySQL 的 TLS 配置目前要求使用 DNS 名称。
+
+如果云数据库使用系统信任库以外的 CA，从云厂商控制台获取该实例对应的 CA PEM。将 `NODE_EXTRA_CA_CERTS` 设为服务端可以读取的 PEM 绝对路径，再启动 Shuriva 进程。该设置为整个 Node.js 进程追加受信任的 CA。阿里云 RDS 开启 SSL 时可能重启实例或发生主备切换，生产变更需安排维护窗口。[阿里云 RDS 加密配置](https://help.aliyun.com/zh/rds/apsaradb-rds-for-mysql/configure-a-cloud-certificate-to-enable-ssl-encryption) · [Node.js CA 配置](https://nodejs.org/api/cli.html#node_extra_ca_certsfile)
+
+验收记录应包含实际协商的 TLS 版本和密码套件、证书主机名校验，以及从 Shuriva 页面读取数据源结构并执行只读查询的结果。MySQL 会话的 `Ssl_version` 和 `Ssl_cipher` 可用于核对加密状态。保留校验失败的错误码和连接阶段，省略认证信息及业务记录。
+
 ## 当前边界
 
 - SQLite 没有内建的表和字段注释，本示例展示用户补充的说明；PostgreSQL / MySQL 注释和关系读取代码尚未在真实对应数据库上验收。

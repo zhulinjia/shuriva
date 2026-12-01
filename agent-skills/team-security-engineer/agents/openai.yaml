@@ -1,0 +1,7 @@
+interface:
+  display_name: "开发团队 · 安全工程"
+  short_description: "在授权范围评估权限、数据与信任边界，确认漏洞证据并验证相关修复"
+  default_prompt: "请使用 $team-security-engineer 检查当前改动的相关安全边界，报告有证据的问题。"
+
+policy:
+  allow_implicit_invocation: false

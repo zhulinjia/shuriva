@@ -1,3 +1,4 @@
+import { isIP } from "node:net"
 import mysql from "mysql2/promise"
 import type { RowDataPacket } from "mysql2"
 import type { SchemaRead } from "../../src/shared/datasource-metadata.js"
@@ -9,15 +10,18 @@ type MysqlDatasource = Extract<Datasource, { engine: "mysql" }>
 
 async function withReadOnlyConnection<T>(source: MysqlDatasource, operation: (connection: mysql.Connection) => Promise<T>): Promise<T> {
     const { host, port, database, user, password, ssl } = source.config
+    // mysql2 does not reliably pass IP literals to its TLS identity check.
+    if (ssl && isIP(host)) throw new Error("MySQL TLS requires a DNS hostname")
     const connection = await mysql.createConnection({
         host,
         port,
         database,
         user,
         password,
-        ssl: ssl ? { rejectUnauthorized: true } : undefined,
+        ssl: ssl ? { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" } : undefined,
         connectTimeout: 5000,
         multipleStatements: false,
+        supportBigNumbers: true,
     })
     try {
         await connection.query("START TRANSACTION READ ONLY")

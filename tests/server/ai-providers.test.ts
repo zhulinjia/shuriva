@@ -5,6 +5,7 @@ import { test } from "node:test"
 import type { TestContext } from "node:test"
 import { AI_PROVIDER_PRESETS, initialAiModels } from "../../src/shared/ai-settings.js"
 import { workspaceDocumentSchema } from "../../src/shared/workspace-schema.js"
+import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 type MessageContent = string | { type: string; text?: string }[]
@@ -12,8 +13,11 @@ type ModelBody = {
     model: string
     system?: MessageContent
     messages: { role: string; content: MessageContent }[]
-    response_format?: { type: string }
+    response_format?: { type: string; json_schema?: { strict: boolean; schema: { properties?: object } } }
     output_config?: { format?: { type: string; schema: unknown } }
+    tools?: { function: { name: string; parameters: { properties?: object } } }[]
+    tool_choice?: { function: { name: string } }
+    thinking?: { type: string }
     max_tokens?: number
     max_completion_tokens?: number
 }
@@ -38,14 +42,16 @@ function reply(response: ServerResponse, call: ModelCall, output: unknown): void
                       stop_sequence: null,
                       usage: { input_tokens: 1, output_tokens: 1 },
                   }
-                : {
-                      id: "chatcmpl_test",
-                      object: "chat.completion",
-                      created: 1,
-                      model: call.body.model,
-                      choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify(output) }, finish_reason: "stop" }],
-                      usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
-                  },
+                : call.body.tool_choice
+                  ? chatToolReply(output, call.body.tool_choice.function.name)
+                  : {
+                        id: "chatcmpl_test",
+                        object: "chat.completion",
+                        created: 1,
+                        model: call.body.model,
+                        choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify(output) }, finish_reason: "stop" }],
+                        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+                    },
         ),
     )
 }
@@ -155,10 +161,12 @@ test("each preset uses its own protocol for connection tests and controlled work
                 assert.equal(first.path, "/v1/chat/completions")
                 assert.equal(first.bearer, `Bearer ${settings.apiKey}`)
                 assert.equal(first.key, undefined)
-                assert.equal(first.body.response_format?.type, "json_object")
                 if (provider === "openai") {
+                    assert.equal(first.body.response_format?.type, "json_schema")
                     assert.equal(first.body.max_completion_tokens, 2_048)
                     assert.equal(first.body.max_tokens, undefined)
+                } else {
+                    assert.equal(first.body.tool_choice?.function.name, "confirm_model_connection")
                 }
             }
             assert.ok(!JSON.stringify(first.body).includes(rowName))
@@ -173,7 +181,22 @@ test("each preset uses its own protocol for connection tests and controlled work
             const generated = await generate()
             assert.equal(generated.statusCode, 200, generated.body)
             assert.deepEqual(generated.json().document, workspaceDocumentSchema.parse(document))
-            assert.ok(!JSON.stringify(model.calls[1]?.body).includes(rowName))
+            const generation = model.calls[1]!.body
+            assert.ok(!JSON.stringify(generation).includes(rowName))
+            if (provider === "openai") {
+                assert.equal(generation.response_format?.type, "json_schema")
+                assert.equal(generation.response_format.json_schema?.strict, false)
+                assert.ok(generation.response_format.json_schema?.schema.properties)
+            } else if (provider === "anthropic") {
+                assert.equal(generation.output_config?.format?.type, "json_schema")
+            } else {
+                assert.equal(generation.response_format, undefined)
+                assert.equal(generation.tools?.length, 1)
+                assert.equal(generation.tools[0]?.function.name, "submit_workspace_draft")
+                assert.ok(generation.tools[0]?.function.parameters.properties)
+                assert.equal(generation.tool_choice?.function.name, "submit_workspace_draft")
+                if (provider === "deepseek") assert.equal(generation.thinking?.type, "disabled")
+            }
             const preview = await app.inject({
                 method: "POST",
                 url: "/api/workspaces/preview",

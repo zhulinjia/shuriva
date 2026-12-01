@@ -15,13 +15,16 @@ const FAILURES = {
     ai_rate_limited: ["upstream_failure", "模型服务限制了请求，请检查调用额度或稍后重试。"],
     ai_timeout: ["upstream_failure", "模型服务响应超时，请稍后重试或检查服务地址。"],
     ai_cancelled: ["upstream_failure", "模型请求已取消，可以重新发起。"],
-    ai_request_rejected: ["upstream_failure", "模型服务不接受当前请求，请确认模型支持兼容的对话接口和 JSON 输出。"],
+    ai_request_rejected: ["upstream_failure", "模型服务不接受当前请求，请确认模型支持所需的结构化输出或指定工具调用。"],
     ai_provider_unavailable: ["upstream_failure", "模型服务暂时不可用，请稍后重试。"],
     ai_connection_failed: ["upstream_failure", "无法连接模型服务，请检查服务地址和服务器网络后重试。"],
     ai_endpoint_redirect: ["upstream_failure", "模型服务地址发生重定向，请填写最终接口地址后重试。"],
     ai_response_too_large: ["upstream_failure", "模型返回的内容过大，请缩小需求后重试。"],
-    ai_invalid_response: ["upstream_failure", "模型返回的内容不符合预期的 JSON 格式，请确认模型支持 JSON 输出后重试。"],
+    ai_invalid_response: ["upstream_failure", "模型返回的内容不符合请求的结构，请确认模型支持结构化输出或指定工具调用。"],
     ai_invalid_workspace: ["upstream_failure", "模型返回的工作台不符合组件或数据源规则，请调整需求后重试。"],
+    ai_source_scope_changed: ["conflict", "所选数据源或提供给 AI 的范围已变更，请确认数据源后重新生成。"],
+    ai_invalid_tool_call: ["upstream_failure", "模型调用了无效的工具，请调整需求后重试。"],
+    ai_tool_budget_exhausted: ["upstream_failure", "模型调用工具的次数超出上限，请缩小需求后重试。"],
 } as const satisfies Record<string, readonly [ServiceErrorCode, string]>
 
 export function aiFailure(reason: keyof typeof FAILURES): ServiceError {
@@ -40,7 +43,7 @@ export function classifyAiFailure(error: unknown, signal: AbortSignal): ServiceE
     if (known) return known
     if (signal.aborted) {
         const reason: unknown = signal.reason
-        const cancelled = reason instanceof Error && reason.name === "AbortError"
+        const cancelled = !(reason instanceof Error && reason.name === "TimeoutError")
         return aiFailure(cancelled ? "ai_cancelled" : "ai_timeout")
     }
     const apiError = chain.find(APICallError.isInstance)

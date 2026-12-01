@@ -1,0 +1,7 @@
+interface:
+  display_name: "开发团队 · 功能测试"
+  short_description: "实际验证完整用户流程、异常与回归场景，关联版本并明确未验证范围"
+  default_prompt: "请使用 $team-qa-engineer 验证当前功能的完整流程和相关异常，记录实际结果与复现证据。"
+
+policy:
+  allow_implicit_invocation: false

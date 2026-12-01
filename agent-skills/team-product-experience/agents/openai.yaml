@@ -1,0 +1,7 @@
+interface:
+  display_name: "开发团队 · 产品体验与持续验收"
+  short_description: "亲自使用开发中的软件，发现流程障碍与产品偏差，并验证修正后的体验"
+  default_prompt: "使用 $team-product-experience 实际走通当前核心任务，检查体验障碍与产品偏差。"
+
+policy:
+  allow_implicit_invocation: false

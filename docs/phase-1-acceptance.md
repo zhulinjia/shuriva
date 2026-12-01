@@ -4,15 +4,13 @@
 
 ## 启动隔离验收环境
 
-在项目目录执行：
+首次拿到代码时运行 `pnpm install --frozen-lockfile`。依赖安装完成后，在项目目录运行：
 
-```powershell
-pnpm install --frozen-lockfile
-pnpm build
-pnpm exec tsx tests/browser-fixture.ts
+```bash
+pnpm demo
 ```
 
-保持终端运行，访问 <http://127.0.0.1:4318>，使用测试账号 `admin`，密码 `shuriva`。测试环境的数据与正式服务分开。停止服务后再次启动会创建新的临时数据。
+保持终端运行，访问 <http://127.0.0.1:4318>，使用测试账号 `admin`，密码 `shuriva`。测试环境的数据与正式服务分开。默认每次启动都会创建新的临时数据。
 
 ## 建议验收步骤
 

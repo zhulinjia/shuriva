@@ -41,8 +41,22 @@ export function registerAiRoutes(app: FastifyInstance, storage: Storage, sources
         return testAiConnection(resolveAiConfig(storage, input))
     })
 
-    app.post("/api/ai/generate", async (request) => {
+    app.post("/api/ai/generate", async (request, reply) => {
         const input = parseInput(generationSchema, request.body, "Invalid generation request")
-        return { document: await generateWorkspace(storage, sources, input) }
+        const cancelled = new AbortController()
+        const onClose = () => {
+            if (!reply.raw.writableEnded) cancelled.abort()
+        }
+        reply.raw.once("close", onClose)
+        try {
+            const document = await generateWorkspace(storage, sources, input, {
+                signal: cancelled.signal,
+                onToolEvent: (event) => request.log.info({ aiTool: event }, "AI workspace tool completed"),
+                onDraftRejected: (diagnostics) => request.log.warn({ aiDraftIssues: diagnostics }, "AI workspace draft rejected"),
+            })
+            return { document }
+        } finally {
+            reply.raw.off("close", onClose)
+        }
     })
 }

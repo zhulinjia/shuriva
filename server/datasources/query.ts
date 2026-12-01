@@ -7,6 +7,15 @@ function quoteIdentifier(value: string, engine: DatasourceEngine): string {
   return delimiter + value.replaceAll(delimiter, delimiter + delimiter) + delimiter
 }
 
+export function validateFilterOperands(filter: WorkspaceQuery["filters"][number]): void {
+    if (filter.value === null && filter.operator !== "eq" && filter.operator !== "ne") {
+        throw new Error("Invalid null comparison")
+    }
+    if (filter.operator === "contains" && typeof filter.value !== "string") {
+        throw new Error("Contains requires text")
+    }
+}
+
 /**
  * Only schema-derived identifiers and the supported query grammar reach SQL.
  * Values use driver parameters; numeric limits are revalidated here so this
@@ -27,15 +36,13 @@ export function compileQuery(
     return source.engine === "postgresql" ? `$${parameters.length}` : "?"
   }
   const where = query.filters.map((filter) => {
+    validateFilterOperands(filter)
     const field = quoteIdentifier(filter.field, source.engine)
     if (filter.value === null) {
-      if (filter.operator === "eq") return `${field} IS NULL`
-      if (filter.operator === "ne") return `${field} IS NOT NULL`
-      throw new Error("Invalid null comparison")
+      return filter.operator === "eq" ? `${field} IS NULL` : `${field} IS NOT NULL`
     }
     if (filter.operator === "contains") {
-      if (typeof filter.value !== "string") throw new Error("Contains requires text")
-      const value = filter.value.replace(/[!%_]/g, "!$&")
+      const value = String(filter.value).replace(/[!%_]/g, "!$&")
       const textField = source.engine === "mysql" ? `CAST(${field} AS CHAR)` : `CAST(${field} AS TEXT)`
       return `${textField} LIKE ${addParameter(`%${value}%`)} ESCAPE '!'`
     }

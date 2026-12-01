@@ -1,0 +1,7 @@
+interface:
+  display_name: "开发团队 · 后端工程师"
+  short_description: "实现业务规则与服务接口，验证权限、事务、异常和兼容行为"
+  default_prompt: "请使用 $team-backend-engineer 实现指定后端功能并提供接口、异常及兼容性验证证据。"
+
+policy:
+  allow_implicit_invocation: false

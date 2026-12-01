@@ -1,0 +1,180 @@
+import { strict as assert } from "node:assert"
+import { renameSync } from "node:fs"
+import { test } from "node:test"
+import { workspaceDocumentSchema, type WorkspaceRuntimeParams } from "../../src/shared/workspace-schema.js"
+import { createWorkspaceScenarioData } from "../fixtures/workspace-scenario-data.js"
+import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
+
+test("interactive workspaces filter, sort, resolve keys and persist independently across sources", async (t) => {
+    const { app, createSource, directory, login } = await createFixture(t)
+    const cookie = await login()
+    const { ordersPath, servicesPath } = createWorkspaceScenarioData(directory)
+    const sales = await createSource(cookie, "样例销售", ordersPath)
+    const services = await createSource(cookie, "样例服务", servicesPath)
+    const document = workspaceDocumentSchema.parse({
+        version: 2,
+        title: "日常管理",
+        queries: [
+            {
+                id: "orders",
+                datasourceId: sales,
+                table: "sales_orders",
+                fields: ["order_key", "reference_code", "fulfillment_state", "gross_total"],
+                filters: [{ field: "fulfillment_state", operator: "ne", value: "archived" }],
+                orderBy: { field: "gross_total", direction: "asc" },
+                limit: 2,
+            },
+            { id: "order-detail", datasourceId: sales, table: "sales_orders", fields: ["reference_code", "placed_day", "gross_total"] },
+            { id: "members", datasourceId: services, table: "member_cards", fields: ["card_no", "nickname", "membership_band"] },
+            { id: "subscriptions", datasourceId: services, table: "subscriptions", fields: ["subscription_code", "expires_on"] },
+            { id: "stock", datasourceId: services, table: "inventory", fields: ["sku_code", "stock_count"] },
+        ],
+        components: [
+            {
+                id: "orders",
+                type: "table",
+                title: "订单",
+                queryId: "orders",
+                controls: [
+                    { id: "search", label: "订单号", field: "reference_code", operator: "contains", valueType: "text" },
+                    { id: "state", label: "履约状态", field: "fulfillment_state", operator: "eq", valueType: "text" },
+                    { id: "total", label: "金额", field: "gross_total", operator: "range", valueType: "number" },
+                ],
+            },
+            {
+                id: "order-detail",
+                type: "detail",
+                title: "订单详情",
+                queryId: "order-detail",
+                rowFrom: { componentId: "orders", keyField: "order_key" },
+            },
+            {
+                id: "members",
+                type: "table",
+                title: "会员",
+                queryId: "members",
+                controls: [{ id: "card", label: "卡号", field: "card_no", operator: "eq", valueType: "text" }],
+            },
+            {
+                id: "member-detail",
+                type: "detail",
+                title: "会员详情",
+                queryId: "members",
+                rowFrom: { componentId: "members", keyField: "card_no" },
+            },
+            {
+                id: "subscriptions",
+                type: "table",
+                title: "订阅",
+                queryId: "subscriptions",
+                controls: [{ id: "dates", label: "到期时间", field: "expires_on", operator: "range", valueType: "date" }],
+            },
+            {
+                id: "stock",
+                type: "table",
+                title: "库存",
+                queryId: "stock",
+                controls: [{ id: "quantity", label: "库存数量", field: "stock_count", operator: "range", valueType: "integer" }],
+            },
+        ],
+    })
+    const write = (url: string, payload: object, method: "POST" | "PUT" = "POST") =>
+        app.inject({ method, url, headers: { ...WRITE_HEADERS, cookie }, payload })
+    const preview = (componentId: string, params?: WorkspaceRuntimeParams) =>
+        write("/api/workspaces/preview", { document, componentId, params })
+    const orders = (response: Awaited<ReturnType<typeof preview>>) => {
+        assert.equal(response.statusCode, 200, response.body)
+        return response.json<{ rows: Record<string, unknown>[] }>().rows
+    }
+    const authorization = await app.inject({
+        method: "POST",
+        url: "/api/workspaces/preview",
+        payload: { document, componentId: "orders" },
+        headers: WRITE_HEADERS,
+    })
+    assert.equal(authorization.statusCode, 401)
+
+    const params = { controls: { search: "SO-002", state: "open", total: { from: "10.50", to: "19.50" } } }
+    const filtered = orders(await preview("orders", params))
+    assert.deepEqual(filtered.map(({ order_key, reference_code }) => ({ order_key, reference_code })), [
+        { order_key: "9007199254740993", reference_code: "SO-002" },
+    ])
+    assert.deepEqual(
+        orders(await preview("orders", { orderBy: { field: "gross_total", direction: "desc" }, offset: 2 })).map(
+            (row) => row.reference_code,
+        ),
+        ["SO-002", "SO-001"],
+    )
+    assert.deepEqual(orders(await preview("orders", { controls: { state: "archived" } })), [])
+    assert.deepEqual(orders(await preview("order-detail", { rowKey: "9007199254740993" })), [
+        { reference_code: "SO-002", placed_day: "2026-06-01", gross_total: 10.5 },
+    ])
+    assert.deepEqual(orders(await preview("order-detail", { rowKey: 200 })), [])
+    assert.deepEqual(orders(await preview("members", { controls: { card: "0012" } })).map((row) => row.card_no), ["0012"])
+    assert.deepEqual(orders(await preview("member-detail", { rowKey: "012" })).map((row) => row.card_no), ["012"])
+    assert.deepEqual(orders(await preview("member-detail", { rowKey: "" })).map((row) => row.card_no), [""])
+    assert.deepEqual(
+        orders(await preview("subscriptions", { controls: { dates: { from: "2026-06-01", to: "2026-06-02" } } })).map(
+            (row) => row.subscription_code,
+        ),
+        ["SUB-1", "SUB-2"],
+    )
+    assert.deepEqual(
+        orders(await preview("stock", { controls: { quantity: { from: "0", to: "9" } } })).map((row) => row.sku_code),
+        ["SKU-0", "SKU-1"],
+    )
+
+    const submitted = await write("/api/workspaces", document)
+    assert.equal(submitted.statusCode, 201, submitted.body)
+    const { id, revision } = submitted.json<{ id: string; revision: number }>()
+    const persisted = await app.inject({ url: `/api/workspaces/${id}`, headers: { cookie } })
+    assert.equal(persisted.statusCode, 200)
+    assert.deepEqual(persisted.json().document, document)
+    const run = (componentId: string, params?: WorkspaceRuntimeParams, currentRevision = revision) =>
+        write(`/api/workspaces/${id}/query`, { revision: currentRevision, componentId, params })
+    assert.deepEqual(orders(await run("orders", params)), filtered)
+    assert.equal((await run("orders", undefined, revision + 1)).statusCode, 409)
+    assert.equal((await run("orders", { controls: { unknown: "any" } })).statusCode, 400)
+    assert.equal((await run("orders", { orderBy: { field: "warehouse_note", direction: "asc" } })).statusCode, 400)
+    assert.equal((await run("subscriptions", { controls: { dates: { from: "2026-02-30" } } })).statusCode, 400)
+    assert.equal((await run("stock", { controls: { quantity: { from: "10", to: "9" } } })).statusCode, 400)
+    assert.equal((await run("order-detail", { rowKey: 9_007_199_254_740_992 })).statusCode, 400)
+
+    const badDetail = document.components.map((component) =>
+        component.id === "order-detail" ? { ...component, rowFrom: { componentId: "orders", keyField: "reference_code" } } : component,
+    )
+    assert.equal((await write(`/api/workspaces/${id}`, { revision, document: { ...document, components: badDetail } }, "PUT")).statusCode, 400)
+    assert.equal((await app.inject({ url: `/api/workspaces/${id}`, headers: { cookie } })).json().revision, revision)
+
+    const inactiveFilters = Array.from({ length: 17 }, () => ({ field: "fulfillment_state", operator: "ne", value: "archived" }))
+    for (const filters of [
+        inactiveFilters,
+        [{ field: "reference_code", operator: "contains", value: 42 }],
+        [{ field: "gross_total", operator: "gte", value: null }],
+    ]) {
+        const invalid = { ...document, queries: [{ ...document.queries[0], filters }, ...document.queries.slice(1)] }
+        assert.equal((await write("/api/workspaces", invalid)).statusCode, 400, JSON.stringify(filters[0]))
+    }
+
+    renameSync(ordersPath, `${ordersPath}.offline`)
+    assert.equal((await run("orders")).statusCode, 503)
+    assert.deepEqual(orders(await run("members", { controls: { card: "0012" } })).map((row) => row.card_no), ["0012"])
+})
+
+test("old workspaces remain readable and the existing raw query preview still runs", async (t) => {
+    const { app, createSource, createSqliteFile, login } = await createFixture(t)
+    const cookie = await login()
+    const source = await createSource(cookie, "旧数据源", createSqliteFile("legacy", ["旧记录"]))
+    const document = documentFor(source)
+    const write = (url: string, payload: object) => app.inject({ method: "POST", url, headers: { ...WRITE_HEADERS, cookie }, payload })
+    const saved = await write("/api/workspaces", document)
+    assert.equal(saved.statusCode, 201, saved.body)
+    const { id, revision } = saved.json<{ id: string; revision: number }>()
+    const reopened = await app.inject({ url: `/api/workspaces/${id}`, headers: { cookie } })
+    assert.equal(reopened.json().document.version, 1)
+    const legacy = await write("/api/workspaces/preview", document.queries[0]!)
+    const current = await write(`/api/workspaces/${id}/query`, { revision, componentId: "table" })
+    assert.equal(legacy.statusCode, 200, legacy.body)
+    assert.equal(current.statusCode, 200, current.body)
+    assert.deepEqual(legacy.json(), current.json())
+})

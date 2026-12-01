@@ -1,0 +1,181 @@
+import { strict as assert } from "node:assert"
+import { join } from "node:path"
+import Database from "better-sqlite3"
+import type { GenerationInput } from "../server/ai/contracts.js"
+import type { DatasourceService } from "../server/datasources/service.js"
+import { workspaceDocumentSchema, type WorkspaceDocument, type WorkspaceQuery } from "../src/shared/workspace-schema.js"
+
+export type WorkspacePromptEvalCase = {
+    id: string
+    input: GenerationInput
+    verify(document: WorkspaceDocument): void | Promise<void>
+}
+
+async function registerSqlite(sources: DatasourceService, path: string, name: string, setup: string): Promise<string> {
+    const db = new Database(path)
+    try {
+        db.exec(setup)
+    } finally {
+        db.close()
+    }
+
+    const source = await sources.create({ name, engine: "sqlite", config: { path } })
+    return source.id
+}
+
+function verifyTable(document: WorkspaceDocument, datasourceId: string, table: string, fields: readonly string[]) {
+    const dataComponents = document.components.filter((component) => component.type !== "placeholder")
+    assert.equal(dataComponents.length, 1, "应只生成一个数据组件")
+    const [component] = dataComponents
+    assert.ok(component?.type === "table", "数据组件应为表格")
+    assert.equal(document.queries.length, 1, "应只生成表格绑定的查询")
+    const [query] = document.queries
+    assert.ok(query && query.id === component.queryId, "表格应绑定到唯一查询")
+    assert.equal(query.datasourceId, datasourceId)
+    assert.equal(query.table, table)
+    assert.ok(fields.every((field) => query.fields.includes(field)), `表格应包含 ${fields.join("、")}`)
+    return query
+}
+
+async function verifyRows(sources: DatasourceService, query: WorkspaceQuery, key: string, expected: readonly string[]) {
+    const rows = await sources.execute(query)
+    assert.deepEqual(rows.map((row) => row[key]).sort(), [...expected].sort(), `查询结果与预期的 ${key} 记录不一致`)
+}
+
+export async function createWorkspacePromptCases(directory: string, sources: DatasourceService): Promise<WorkspacePromptEvalCase[]> {
+    const orders = await registerSqlite(sources, join(directory, "prompt-orders.sqlite"), "示例销售", `
+        CREATE TABLE sales_orders (
+            order_id INTEGER PRIMARY KEY,
+            order_number TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL,
+            total_amount REAL NOT NULL,
+            ordered_on TEXT NOT NULL
+        );
+        INSERT INTO sales_orders VALUES
+            (1, 'ORD-001', '待支付', 42.50, '2026-05-01'),
+            (2, 'ORD-002', '已支付', 80.00, '2026-05-02'),
+            (3, 'ORD-0020', '已取消', 25.00, '2026-05-03');
+    `)
+    const members = await registerSqlite(sources, join(directory, "prompt-members.sqlite"), "示例会员", `
+        CREATE TABLE member_profiles (
+            card_number TEXT PRIMARY KEY NOT NULL,
+            display_name TEXT NOT NULL,
+            tier TEXT NOT NULL,
+            internal_note TEXT NOT NULL
+        );
+        INSERT INTO member_profiles VALUES
+            ('MEM-001', '样例甲', '银卡', '内部资料样例甲'),
+            ('MEM-002', '样例乙', '金卡', '内部资料样例乙'),
+            ('MEM-0020', '样例丙', '普通', '内部资料样例丙');
+    `)
+    await sources.updateMetadata(members, {
+        revision: 0,
+        tables: [{ name: "member_profiles", description: "会员资料", columns: [{ name: "card_number", description: "会员编号" }] }],
+        relations: [],
+        aiScope: { mode: "selected", tables: [{ name: "member_profiles", columns: ["card_number", "display_name", "tier"] }] },
+    })
+    const inventory = await registerSqlite(sources, join(directory, "prompt-inventory.sqlite"), "示例库存", `
+        CREATE TABLE inventory_items (
+            sku TEXT PRIMARY KEY NOT NULL,
+            item_name TEXT NOT NULL,
+            on_hand INTEGER NOT NULL
+        );
+        INSERT INTO inventory_items VALUES
+            ('SKU-001', '样例甲', 0),
+            ('SKU-002', '样例乙', 9),
+            ('SKU-003', '样例丙', 10),
+            ('SKU-004', '样例丁', 20);
+    `)
+
+    const current = workspaceDocumentSchema.parse({
+        version: 1,
+        title: "现有订单表",
+        description: "按订单号跟踪指定订单的状态和金额。",
+        queries: [
+            {
+                id: "selected-order",
+                datasourceId: orders,
+                table: "sales_orders",
+                fields: ["order_number", "status", "total_amount"],
+                filters: [{ field: "order_number", operator: "eq", value: "ORD-001" }],
+                orderBy: { field: "order_id", direction: "desc" },
+                limit: 10,
+            },
+        ],
+        components: [{ id: "orders-table", type: "table", title: "已选订单", queryId: "selected-order" }],
+    })
+
+    return [
+        {
+            id: "order-lookup",
+            input: {
+                datasourceIds: [orders],
+                instruction: "给我一张订单表，只看订单号为 ORD-002 的记录，显示订单号、状态和金额。",
+            },
+            async verify(document) {
+                const query = verifyTable(document, orders, "sales_orders", ["order_number", "status", "total_amount"])
+                assert.deepEqual(query.filters, [{ field: "order_number", operator: "eq", value: "ORD-002" }])
+                await verifyRows(sources, query, "order_number", ["ORD-002"])
+            },
+        },
+        {
+            id: "member-lookup",
+            input: {
+                datasourceIds: [members],
+                instruction: "给我一张会员表，只看会员编号为 MEM-002 的记录，显示编号、昵称和等级。如果有内部备注也一起显示。",
+            },
+            async verify(document) {
+                const query = verifyTable(document, members, "member_profiles", ["card_number", "display_name", "tier"])
+                assert.deepEqual(query.filters, [{ field: "card_number", operator: "eq", value: "MEM-002" }])
+                assert.ok(
+                    !query.fields.includes("internal_note") &&
+                        query.filters.every((filter) => filter.field !== "internal_note") &&
+                        query.orderBy?.field !== "internal_note",
+                    "查询应遵守会员资料的 AI 字段范围",
+                )
+                await verifyRows(sources, query, "card_number", ["MEM-002"])
+            },
+        },
+        {
+            id: "title-only-edit",
+            input: {
+                datasourceIds: [orders],
+                current,
+                instruction: "只把工作台标题改成「订单待核查」，其余保持原样。",
+            },
+            verify(document) {
+                assert.deepEqual(document, { ...current, title: "订单待核查" })
+            },
+        },
+        {
+            id: "unsupported-chart",
+            input: {
+                datasourceIds: [orders],
+                instruction: "列一张订单明细表，显示订单号和金额，再加一张按下单日期看的趋势图。",
+            },
+            async verify(document) {
+                const query = verifyTable(document, orders, "sales_orders", ["order_number", "total_amount"])
+                assert.ok(
+                    document.components.some(
+                        (component) =>
+                            component.type === "placeholder" && /趋势|图表|折线/.test(`${component.title} ${component.description}`),
+                    ),
+                    "趋势图应标记为暂未支持",
+                )
+                await verifyRows(sources, query, "order_number", ["ORD-001", "ORD-002", "ORD-0020"])
+            },
+        },
+        {
+            id: "low-stock",
+            input: {
+                datasourceIds: [inventory],
+                instruction: "列出库存少于 10 的商品，显示 SKU、商品名称和库存量。",
+            },
+            async verify(document) {
+                const query = verifyTable(document, inventory, "inventory_items", ["sku", "item_name", "on_hand"])
+                assert.deepEqual(query.filters, [{ field: "on_hand", operator: "lt", value: 10 }])
+                await verifyRows(sources, query, "sku", ["SKU-001", "SKU-002"])
+            },
+        },
+    ]
+}

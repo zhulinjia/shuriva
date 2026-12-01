@@ -6,10 +6,26 @@ import { test } from "node:test"
 import Database from "better-sqlite3"
 import { buildAiMetadata } from "../../server/datasources/ai-metadata.js"
 import { applyKeys, groupColumns } from "../../server/datasources/metadata.js"
+import { describeMysql } from "../../server/datasources/mysql.js"
 import { saveAiConfig } from "../../server/ai/config-store.js"
 import { emptyDatasourcePreferences } from "../../src/shared/datasource-metadata.js"
 import type { DatasourcePreferences, DatasourceSchema } from "../../src/shared/datasource-metadata.js"
+import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
+
+test("MySQL TLS rejects IP literals before opening a connection", async () => {
+    for (const host of ["127.0.0.1", "::1"]) {
+        await assert.rejects(
+            describeMysql({
+                id: "test-source",
+                name: "MySQL",
+                engine: "mysql",
+                config: { host, port: 3306, database: "example", user: "example", password: "", ssl: true },
+            }),
+            { message: "MySQL TLS requires a DNS hostname" },
+        )
+    }
+})
 
 test("SQLite schema, notes, relationships and scope persist separately without modifying the source", async (t) => {
     const { app, storage, directory, login, createSource } = await createFixture(t)
@@ -253,9 +269,7 @@ test("AI receives selected metadata and descriptions only; current and generated
             const input = JSON.parse(body) as { messages: { role: string; content: string }[] }
             captured = input.messages.find((message) => message.role === "user")!.content
             const result = invalidResponse ? { ...document, queries: [{ ...document.queries[0], fields: ["secret_field"] }] } : document
-            response
-                .writeHead(200, { "content-type": "application/json" })
-                .end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(result) } }] }))
+            response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(chatToolReply(result, "submit_workspace_draft")))
         })
     })
     await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve))
