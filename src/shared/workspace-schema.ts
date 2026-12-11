@@ -1,4 +1,6 @@
 import { z } from "zod"
+import type { CountDisplayConfig } from "./count-displays/definition.js"
+import { installedCountDisplaySchema } from "./count-displays/registry.js"
 
 // These are descriptions interpreted by the application, never executable code.
 const identifier = z.string().min(1).max(255)
@@ -15,13 +17,15 @@ export const filterSchema = z
     })
     .strict()
 
+const fixedFiltersSchema = z.array(filterSchema).max(WORKSPACE_QUERY_FILTER_LIMIT)
+
 export const querySchema = z
     .object({
         id: identifier,
         datasourceId: z.uuid(),
         table: identifier,
         fields: z.array(identifier).min(1).max(100),
-        filters: z.array(filterSchema).max(WORKSPACE_QUERY_FILTER_LIMIT).default([]),
+        filters: fixedFiltersSchema.default([]),
         orderBy: orderBySchema.optional(),
         limit: z.number().int().min(1).max(200).default(50),
         offset: offsetSchema.default(0),
@@ -36,7 +40,7 @@ const tableSchema = z
 const metricSchema = z
     .object({ id: identifier, type: z.literal("metric"), title: componentTitle, queryId: identifier, field: identifier })
     .strict()
-    .describe("展示查询首行的指定字段值。当前没有聚合能力。")
+    .describe("展示查询首行的指定字段值。")
 const detailSchema = z
     .object({ id: identifier, type: z.literal("detail"), title: componentTitle, queryId: identifier })
     .strict()
@@ -53,38 +57,51 @@ const workspaceControlSchema = z
         field: identifier.describe("表格绑定查询所用表中的字段。"),
         operator: z.enum(["contains", "eq", "range"]).describe("文本包含、类型化等值，或数值和日期的闭区间。"),
         valueType: z.enum(["text", "integer", "number", "boolean", "date"]).describe("应与数据源中可确认的字段类型一致。"),
+        defaultValue: z.string().min(1).max(4000).optional().describe("文本等值筛选的初始值。仅在用户明确指定时设置。"),
     })
     .strict()
 
 export const workspaceComponentSchema = z.discriminatedUnion("type", [tableSchema, metricSchema, detailSchema, placeholderSchema])
 
-const interactiveComponentSchema = z.discriminatedUnion("type", [
-    tableSchema
-        .extend({ controls: z.array(workspaceControlSchema).max(8).optional() })
-        .describe("展示列表，可按字段添加运行时筛选控件。"),
-    metricSchema,
-    detailSchema
-        .extend({
-            rowFrom: z
-                .object({ componentId: identifier, keyField: identifier })
-                .strict()
-                .describe("从同源同表的表格打开详情。表格查询必须返回已确认的单列主键。")
-                .optional(),
-        })
-        .describe("有表格行绑定时展示所选记录，否则展示绑定查询的首行。"),
-    placeholderSchema,
-])
+const interactiveTable = tableSchema
+    .extend({ controls: z.array(workspaceControlSchema).max(8).optional() })
+    .describe("展示列表，可按字段添加运行时筛选控件。")
+const interactiveDetail = detailSchema
+    .extend({
+        rowFrom: z
+            .strictObject({ componentId: identifier, keyField: identifier })
+            .describe("从同源同表的表格打开详情。表格查询必须返回已确认的单列主键。")
+            .optional(),
+    })
+    .describe("有表格行绑定时展示所选记录，否则展示绑定查询的首行。")
+
+export const countSchema = z.strictObject({
+    id: identifier,
+    type: z.literal("count"),
+    title: componentTitle,
+    queryId: identifier,
+    filters: fixedFiltersSchema.optional().describe("仅此计数卡使用的固定条件，与查询固定条件及共享控件同时生效。"),
+    filtersFrom: z.strictObject({
+        tableId: identifier,
+        controlIds: z.array(identifier).min(1).max(8),
+    }).optional().describe("引用同一查询的表格 ID 和要共同应用的筛选控件 ID。"),
+})
 
 const documentShape = {
     title: z.string().trim().min(1).max(120),
     description: z.string().max(1000).default(""),
     queries: z.array(querySchema).min(1).max(20).describe("组件使用的只读查询。每条新增查询应由至少一个数据组件引用。"),
 }
-const interactiveDocument = z.strictObject({
-    ...documentShape,
-    version: z.literal(2),
-    components: z.array(interactiveComponentSchema).min(1).max(40),
-})
+function makeInteractiveDocument(display: z.ZodType<CountDisplayConfig>) {
+    const count = countSchema.extend({ display: display.optional() })
+        .describe("统计匹配全部条件的记录数，独立于表格分页。省略 display 使用普通计数卡。")
+    const component = z.discriminatedUnion("type", [
+        interactiveTable, metricSchema, interactiveDetail, placeholderSchema, count,
+    ])
+    return z.strictObject({ ...documentShape, version: z.literal(2), components: z.array(component).min(1).max(40) })
+}
+
+const interactiveDocument = makeInteractiveDocument(installedCountDisplaySchema)
 
 function validateReferences(document: Pick<z.infer<typeof interactiveDocument>, "queries" | "components">, context: z.RefinementCtx) {
     const queries = new Map(document.queries.map((query) => [query.id, query]))
@@ -104,12 +121,24 @@ function validateReferences(document: Pick<z.infer<typeof interactiveDocument>, 
         if (component.type === "metric" && !query.fields.includes(component.field)) {
             context.addIssue({ code: "custom", path: [...path, "field"], message: `Metric field is not in its query: ${component.field}` })
         }
+        if (component.type === "count" && component.filtersFrom) {
+            const { tableId, controlIds } = component.filtersFrom
+            const table = components.get(tableId)
+            const declared = new Set(table?.type === "table" ? table.controls?.map(({ id }) => id) : [])
+            if (table?.type !== "table" || table.queryId !== query.id ||
+                new Set(controlIds).size !== controlIds.length || controlIds.some((id) => !declared.has(id))) {
+                context.addIssue({ code: "custom", path: [...path, "filtersFrom"], message: "计数卡只能共享同一查询的表格已声明的筛选控件。" })
+            }
+        }
         if (component.type === "table" && component.controls) {
             const controls = component.controls
             if (new Set(controls.map((control) => control.id)).size !== controls.length) {
                 context.addIssue({ code: "custom", path: [...path, "controls"], message: "Duplicate control IDs" })
             }
-            for (const [controlIndex, { operator, valueType }] of controls.entries()) {
+            for (const [controlIndex, { operator, valueType, defaultValue }] of controls.entries()) {
+                if (defaultValue !== undefined && (operator !== "eq" || valueType !== "text")) {
+                    context.addIssue({ code: "custom", path: [...path, "controls", controlIndex, "defaultValue"], message: "初始值仅适用于文本等值筛选。" })
+                }
                 const invalidSearch = operator === "contains" && valueType !== "text"
                 const invalidRange = operator === "range" && !["integer", "number", "date"].includes(valueType)
                 if (invalidSearch || invalidRange) {
@@ -144,6 +173,13 @@ export const workspaceV1DocumentSchema = z
     .superRefine(validateReferences)
 export const workspaceV2DocumentSchema = interactiveDocument.superRefine(validateReferences)
 export const workspaceDocumentSchema = z.discriminatedUnion("version", [workspaceV1DocumentSchema, workspaceV2DocumentSchema])
+
+// Keep persisted display properties intact when a deployment no longer includes that extension.
+// This decoder is exclusively for existing storage; all incoming drafts require installed types.
+const storedDisplay = z.strictObject({ type: identifier, props: z.record(z.string(), z.unknown()) })
+export const storedWorkspaceDocumentSchema = z.discriminatedUnion("version", [
+    workspaceV1DocumentSchema, makeInteractiveDocument(storedDisplay).superRefine(validateReferences),
+])
 
 // Structured-output providers need an object at the wire schema root.
 export const workspaceDraftOutputSchema = interactiveDocument

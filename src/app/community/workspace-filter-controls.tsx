@@ -10,16 +10,24 @@ type ControlValues = NonNullable<WorkspaceRuntimeParams["controls"]>
 export function WorkspaceFilterControls({
     controls,
     onApply,
+    shared = false,
 }: {
     controls: readonly WorkspaceControl[]
+    shared?: boolean
     onApply: (values: ControlValues) => void
 }) {
     const formId = useId()
 
     return (
         <form
-            className="flex flex-wrap items-end gap-3 border-b px-4 py-3"
-            onReset={() => onApply({})}
+            className={`flex flex-wrap items-end gap-3 px-4 py-3 ${shared ? "" : "border-b"}`}
+            onReset={(event) => {
+                event.preventDefault()
+                for (const field of Array.from(event.currentTarget.elements)) {
+                    if (field instanceof HTMLInputElement || field instanceof HTMLSelectElement) field.value = ""
+                }
+                onApply({})
+            }}
             onSubmit={(event) => {
                 event.preventDefault()
                 const form = new FormData(event.currentTarget)
@@ -43,10 +51,10 @@ export function WorkspaceFilterControls({
             ))}
             <div className="flex shrink-0 gap-2">
                 <Button type="submit" size="default" variant="outline">
-                    应用筛选
+                    {shared ? "应用共享筛选" : "应用筛选"}
                 </Button>
                 <Button type="reset" size="default" variant="ghost">
-                    清空条件
+                    {shared ? "清空共享筛选" : "清空条件"}
                 </Button>
             </div>
         </form>
@@ -91,7 +99,7 @@ function FilterControl({ control, name, id }: { control: WorkspaceControl; name:
                     <NativeSelectOption value="false">否</NativeSelectOption>
                 </NativeSelect>
             ) : (
-                <Input id={id} name={name} className="w-44 max-w-full" {...filterInputProps(control.valueType)} />
+                <Input id={id} name={name} defaultValue={control.defaultValue} className="w-44 max-w-full" {...filterInputProps(control.valueType)} />
             )}
         </div>
     )

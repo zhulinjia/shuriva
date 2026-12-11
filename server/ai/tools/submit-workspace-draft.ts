@@ -1,4 +1,4 @@
-import { workspaceDraftOutputSchema, workspaceV1DocumentSchema } from "../../../src/shared/workspace-schema.js"
+import { workspaceDraftOutputSchema, workspaceV1DocumentSchema, workspaceV2DocumentSchema } from "../../../src/shared/workspace-schema.js"
 import type { z } from "zod"
 import type { ModelOutputContract } from "./types.js"
 
@@ -12,5 +12,10 @@ export const submitWorkspaceDraft = {
 
 export const submitWorkspaceDraftWithInteractions = {
     ...submitWorkspaceDraft,
-    tool: { ...submitWorkspaceDraft.tool, inputSchema: workspaceDraftOutputSchema },
+    tool: {
+        ...submitWorkspaceDraft.tool,
+        // Ask for all five document fields explicitly. This keeps the wire schema within
+        // Anthropic's ten-optional-property budget. Local parsing still fills old defaults.
+        inputSchema: workspaceDraftOutputSchema.meta({ required: Object.keys(workspaceV2DocumentSchema.shape) }),
+    },
 } satisfies ModelOutputContract<"submit_workspace_draft", z.output<typeof workspaceDraftOutputSchema>>

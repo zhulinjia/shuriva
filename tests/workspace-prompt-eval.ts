@@ -101,9 +101,12 @@ async function evaluateToolbox(
     model: string,
     runs: number,
     config?: AiConfig,
+    caseId?: string,
 ) {
     const suite = "toolbox"
-    const cases = await createWorkspaceToolboxCases(directory, sources)
+    const available = await createWorkspaceToolboxCases(directory, sources)
+    const cases = caseId ? available.filter(({ id }) => id === caseId) : available
+    if (!cases.length) throw new EvaluationInputError("找不到指定的工具箱用例。")
     const promptSha256 = createHash("sha256").update(WORKSPACE_SYSTEM_PROMPT).digest("hex")
     writeResult({ suite, model, runs, promptSha256, cases: cases.map(({ id }) => id) })
     if (!config) return
@@ -122,7 +125,8 @@ async function evaluateToolbox(
                     config,
                     onToolEvent: ({ tool, code, elapsedMs }) => tools.push({ tool, code, elapsedMs }),
                 })
-                assert.ok(tools.some(({ tool, code }) => tool === "describe_dataset" && code === "ok"), "没有成功读取数据结构。")
+                const expectedTool = testCase.input.targetComponentId ? "validate_count_edit" : "describe_dataset"
+                assert.ok(tools.some(({ tool, code }) => tool === expectedTool && code === "ok"), `缺少成功的 ${expectedTool} 工具调用。`)
                 const saved = workspaces.create(document)
                 const reopened = workspaces.get(saved.id)
                 assert.ok(reopened, "保存后应当可以重新读取。")
@@ -175,9 +179,11 @@ async function main() {
             runs: { type: "string", default: "1" },
             "check-fixtures": { type: "boolean", default: false },
             toolbox: { type: "boolean", default: false },
+            case: { type: "string" },
         },
     })
     const runs = Number(values.runs)
+    if (values.case && !values.toolbox) throw new EvaluationInputError("--case 仅用于工具箱用例。")
     if (!Number.isSafeInteger(runs) || runs < 1) throw new EvaluationInputError("--runs 必须为正整数。")
     const requestedModel = values.model?.trim()
     if (values.model !== undefined && !requestedModel) throw new EvaluationInputError("--model 必须指定有效模型 ID。")
@@ -196,7 +202,7 @@ async function main() {
         try {
             const sources = createDatasourceService(storage)
             if (values.toolbox) {
-                await evaluateToolbox(storage, sources, directory, model, runs, config)
+                await evaluateToolbox(storage, sources, directory, model, runs, config, values.case)
                 return
             }
             const prompts = [

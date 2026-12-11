@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { ArrowLeft, Check, Loader2, PanelRightClose, PanelRightOpen, RotateCcw } from "lucide-react"
 import { ConfirmDialog } from "@/components/common/confirm-dialog"
@@ -13,11 +13,14 @@ import { AiModelSelect } from "./ai-model-select"
 import { useAiModelSelection } from "./use-ai-model-selection"
 import { LiveAiSidebar } from "./ai-sidebar"
 import type { AiMessage } from "./ai-sidebar"
+import { selectedCountFeedback } from "./count-draft-changes"
+import { getCountDisplayView } from "./count-display-registry"
 import { CreateWorkspace } from "./create-workspace"
 import { LiveSourcePicker } from "./source-picker"
 import { WorkspaceCatalog } from "./workspace-catalog"
 import { LiveWorkspaceComponents } from "./workspace-components"
 import { WorkspaceDraftChanges } from "./workspace-draft-changes"
+import { workspaceInteractionKey } from "./workspace-filter-state"
 
 export type LiveWorkspaceSelection = LiveWorkspace | "new" | null
 
@@ -95,7 +98,11 @@ function WorkspaceEditor({
     const [selectedSources, setSelectedSources] = useState<string[]>(
         saved ? [...new Set(saved.document.queries.map((query) => query.datasourceId))] : (initialSourceIds ?? []),
     )
-    const [instruction, setInstruction] = useState("")
+    const [targetId, setTargetId] = useState<string | null>(null)
+    const [instructions, setInstructions] = useState(new Map<string | null, string>())
+    const instructionRef = useRef<HTMLTextAreaElement>(null)
+    const target = draft?.components.find((component) => component.id === targetId && component.type === "count")
+    const instruction = instructions.get(targetId) ?? ""
     const [sidebarCollapsed, setSidebarCollapsed] = useState(saved?.document.version === 2)
     const [pickerOpen, setPickerOpen] = useState(false)
     const [discardOpen, setDiscardOpen] = useState(false)
@@ -108,6 +115,12 @@ function WorkspaceEditor({
         },
     ])
     const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(saved?.document ?? null)
+    const missingDisplay = (saved?.document ?? draft)?.components.find(
+        (component) => component.type === "count" && component.display && !getCountDisplayView(component.display.type),
+    )
+    const editBlocked = missingDisplay?.type === "count" && missingDisplay.display
+        ? `请恢复展示组件 ${missingDisplay.display.type} 后再修改工作台。`
+        : undefined
     const savedVersion = saved && !dirty ? { id: saved.id, revision: saved.revision } : undefined
     const sourceNames = new Map(sources.data?.map((source) => [source.id, source.name]))
 
@@ -126,21 +139,17 @@ function WorkspaceEditor({
     }, [dirty])
 
     const generate = useMutation({
-        mutationFn: (text: string) =>
+        mutationFn: (request: {
+            instruction: string
+            datasourceIds: string[]
+            aiModel?: AiModelSelection
+            current: WorkspaceDocument
+            targetComponentId?: string
+        }) =>
             api<{ document: WorkspaceDocument }>("/ai/generate", {
                 method: "POST",
-                body: {
-                    instruction: text,
-                    datasourceIds: selectedSources,
-                    aiModel: aiModel.selection,
-                    ...(draft ? { current: draft } : {}),
-                },
+                body: request,
             }),
-        onSuccess: ({ document }) => {
-            setDraft(document)
-            setInstruction("")
-            setMessages((current) => [...current, { role: "assistant", text: "工作台预览已更新，请检查后保存修改。" }])
-        },
     })
     const save = useMutation({
         mutationFn: () =>
@@ -150,6 +159,7 @@ function WorkspaceEditor({
         onSuccess: (workspace) => {
             if (!saved) setSidebarCollapsed(true)
             setDraft(workspace.document)
+            setTargetId(null)
             setRequiresOverwrite(false)
             void client.invalidateQueries({ queryKey: ["live-workspaces"] })
         },
@@ -164,12 +174,36 @@ function WorkspaceEditor({
     })
     // A view that was left while a request was pending must not change the current selection.
     const saveDraft = () => save.mutate(undefined, { onSuccess: onSaved })
-    const saveConflict = save.error instanceof ApiError && save.error.status === 409
+    const missingOnServer = save.error instanceof ApiError && save.error.code === "workspace_missing_display"
+    const saveConflict = save.error instanceof ApiError && save.error.status === 409 && !missingOnServer
+    const busy = generate.isPending || save.isPending || refreshSaved.isPending
+    function selectTarget(id: string | null) {
+        if (busy || editBlocked) return
+        setTargetId(id)
+        setSidebarCollapsed(false)
+        generate.reset()
+        requestAnimationFrame(() => instructionRef.current?.focus())
+    }
     const submit = () => {
         const text = instruction.trim()
-        if (!text || !selectedSources.length || generate.isPending || save.isPending || refreshSaved.isPending) return
-        setMessages((current) => [...current, { role: "user", text }])
-        generate.mutate(text)
+        if (!draft || editBlocked || !text || !selectedSources.length || busy || (targetId && !target)) return
+        setMessages((current) => [...current, { role: "user", text: target ? `「${target.title}」 ${text}` : text }])
+        generate.mutate({
+            instruction: text,
+            datasourceIds: selectedSources,
+            aiModel: aiModel.selection,
+            current: draft,
+            ...(target ? { targetComponentId: target.id } : {}),
+        }, {
+            onSuccess: ({ document }) => {
+                setDraft(document)
+                setInstructions((current) => new Map(current).set(targetId, ""))
+                const feedback = target
+                    ? selectedCountFeedback(draft, document, target.id)
+                    : "工作台预览已更新，请检查后保存修改。"
+                setMessages((current) => [...current, { role: "assistant", text: feedback }])
+            },
+        })
     }
     const discard = () => {
         if (!saved) {
@@ -177,6 +211,9 @@ function WorkspaceEditor({
             return
         }
         setDraft(saved.document)
+        setTargetId(null)
+        setInstructions(new Map())
+        generate.reset()
         setSelectedSources([...new Set(saved.document.queries.map((query) => query.datasourceId))])
         setRequiresOverwrite(false)
         save.reset()
@@ -186,9 +223,12 @@ function WorkspaceEditor({
         <LiveAiSidebar
             messages={messages}
             instruction={instruction}
+            instructionRef={instructionRef}
+            targetTitle={target?.title}
+            onClearTarget={() => selectTarget(null)}
             sourceCount={selectedSources.length}
             pending={generate.isPending}
-            disabled={save.isPending || refreshSaved.isPending}
+            disabled={!!editBlocked || save.isPending || refreshSaved.isPending}
             modelControl={
                 <AiModelSelect
                     {...aiModel}
@@ -196,9 +236,9 @@ function WorkspaceEditor({
                     onOpenSettings={onAiSettings}
                 />
             }
-            error={generate.isError ? apiErrorMessage(generate.error, "生成修改失败，请稍后重试。") : null}
+            error={editBlocked ?? (generate.isError ? apiErrorMessage(generate.error, "生成修改失败，请稍后重试。") : null)}
             onInstructionChange={(value) => {
-                setInstruction(value)
+                setInstructions((current) => new Map(current).set(targetId, value))
                 if (generate.isError) generate.reset()
             }}
             onChooseSources={() => setPickerOpen(true)}
@@ -250,7 +290,7 @@ function WorkspaceEditor({
                                     type="button"
                                     size="sm"
                                     onClick={() => (requiresOverwrite ? setOverwriteOpen(true) : saveDraft())}
-                                    disabled={save.isPending || generate.isPending || refreshSaved.isPending || saveConflict}
+                                    disabled={!!editBlocked || save.isPending || generate.isPending || refreshSaved.isPending || saveConflict}
                                 >
                                     {save.isPending ? (
                                         <Loader2 className="animate-spin" aria-hidden="true" />
@@ -265,9 +305,11 @@ function WorkspaceEditor({
                     {save.isError && (
                         <div className="flex flex-wrap items-center gap-3 pt-4 text-label text-destructive">
                             <p role="alert">
-                                {saveConflict
-                                    ? "工作台已在其他设备更新。草稿已保留，读取当前版本后可以比较变更并重新保存。"
-                                    : "保存失败，草稿已保留，请重试。"}
+                                {missingOnServer
+                                    ? save.error.message
+                                    : saveConflict
+                                      ? "工作台已在其他设备更新。草稿已保留，读取当前版本后可以比较变更并重新保存。"
+                                      : "保存失败，草稿已保留，请重试。"}
                             </p>
                             {saveConflict && saved && (
                                 <Button
@@ -287,7 +329,13 @@ function WorkspaceEditor({
                         <WorkspaceDraftChanges previous={saved.document} draft={draft} sourceNames={sourceNames} />
                     )}
                     {draft ? (
-                        <LiveWorkspaceComponents document={draft} savedVersion={savedVersion} sourceNames={sourceNames} />
+                        <LiveWorkspaceComponents
+                            key={workspaceInteractionKey(draft)}
+                            document={draft}
+                            savedVersion={savedVersion}
+                            sourceNames={sourceNames}
+                            editCount={{ targetId, disabled: !!editBlocked || busy, select: selectTarget }}
+                        />
                     ) : (
                         <p className="py-8 text-label text-muted-foreground">工作台草稿不可用，请返回创建入口。</p>
                     )}

@@ -1,0 +1,28 @@
+import type { WorkspaceDocument } from "../../src/shared/workspace-schema.js"
+import { ServiceError } from "../errors.js"
+import { countEditSchema } from "./tools/count-edit.js"
+import type { WorkspaceDraftIssue } from "./tools/types.js"
+
+export function prepareCountEdit(current: WorkspaceDocument | null, id: string) {
+    if (current?.version !== 2) throw new ServiceError("invalid_input", "请先打开带有计数卡的工作台。")
+    const component = current.components.find((item) => item.id === id)
+    if (component?.type !== "count") throw new ServiceError("invalid_input", "请选择当前草稿中的计数卡后重试。")
+    const query = current.queries.find((item) => item.id === component.queryId)
+    if (!query) throw new ServiceError("invalid_input", "所选计数卡缺少查询绑定。")
+
+    return {
+        component,
+        query,
+        apply(candidate: unknown): { document: WorkspaceDocument } | { issues: WorkspaceDraftIssue[] } {
+            const parsed = countEditSchema.safeParse(candidate)
+            if (!parsed.success) {
+                return { issues: [{ code: "invalid_document", path: [], message: "仅可更新选中卡片的 title、display 和 filters。请核对属性类型。" }] }
+            }
+            const { display, ...changes } = parsed.data
+            const updated = { ...component, ...changes }
+            if (display === null) delete updated.display
+            else if (display !== undefined) updated.display = display
+            return { document: { ...current, components: current.components.map((item) => item.id === id ? updated : item) } }
+        },
+    }
+}

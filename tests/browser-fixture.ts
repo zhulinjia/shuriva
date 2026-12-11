@@ -10,6 +10,7 @@ import { createApp } from "../server/app.js"
 import { createStorage } from "../server/storage.js"
 import { readAiConfig, saveAiConfig } from "../server/ai/config-store.js"
 import { chatToolReply } from "./fixtures/chat-tool-reply.js"
+import { seedStoreOrders, storeOrderWorkspace } from "./fixtures/store-orders.js"
 
 const dir = process.env.SHURIVA_BROWSER_FIXTURE_DIR
     ? resolve(process.env.SHURIVA_BROWSER_FIXTURE_DIR)
@@ -22,6 +23,20 @@ if (!existsSync(path)) {
     )
     db.close()
 }
+// Older reusable fixtures may already have a records database without the order example.
+const ordersDb = new Database(path)
+if (!ordersDb.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'orders'").get()) {
+    ordersDb.transaction(() => {
+        ordersDb.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, reference TEXT, status TEXT, placed_day DATE, visible INTEGER)")
+        const insertOrder = ordersDb.prepare("INSERT INTO orders VALUES (?, ?, ?, ?, ?)")
+        for (let id = 1; id <= 13; id++) {
+            insertOrder.run(id, `SO-${String(id).padStart(2, "0")}`, id <= 10 ? "open" : "paid",
+                id === 10 ? "2026-06-02" : "2026-06-01", id === 13 ? 0 : 1)
+        }
+    })()
+}
+seedStoreOrders(ordersDb)
+ordersDb.close()
 const metadataPath = join(dir, "metadata-sample.sqlite")
 if (!existsSync(metadataPath)) {
     const db = new Database(metadataPath)
@@ -56,14 +71,69 @@ const provider = createServer((request, response) => {
                 .end(JSON.stringify({ error: { message: "Test model not found" } }))
             return
         }
-        const context = JSON.parse(input.messages[1]!.content) as { purpose?: string; instruction: string; sources: { id: string }[] }
+        const context = JSON.parse(input.messages[1]!.content) as {
+            purpose?: string
+            instruction: string
+            sources: { id: string }[]
+            targetComponentId?: string
+        }
         if (context.purpose === "connection_test") {
             response.writeHead(200, { "content-type": "application/json" })
             response.end(JSON.stringify(chatToolReply({ ok: true }, "confirm_model_connection")))
             return
         }
         generationRequests++
+        if (context.targetComponentId) {
+            const threshold = /超过\s*(\d+)/u.exec(context.instruction)?.[1]
+            const edit = {
+                ...(threshold && { display: { type: "threshold-alert", props: { threshold: Number(threshold) } } }),
+                ...(context.instruction.includes("待付款") && { filters: [{ field: "status", operator: "eq", value: "待付款" }] }),
+            }
+            response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(chatToolReply(edit, "submit_count_edit")))
+            return
+        }
         const datasourceId = context.sources[0]!.id
+        if (context.instruction.includes("门店订单")) {
+            response.writeHead(200, { "content-type": "application/json" }).end(
+                JSON.stringify(chatToolReply(storeOrderWorkspace(datasourceId), "submit_workspace_draft")),
+            )
+            return
+        }
+        if (context.instruction.includes("订单") && /告警|阈值/.test(context.instruction)) {
+            const filtersFrom = { tableId: "orders-list", controlIds: ["status", "day"] }
+            const document = {
+                version: 2,
+                title: "订单统计工作台",
+                queries: [{
+                    id: "orders", datasourceId, table: "orders", fields: ["id", "reference", "status", "placed_day"],
+                    orderBy: { field: "id", direction: "asc" }, limit: 5,
+                    filters: [{ field: "visible", operator: "eq", value: 1 }],
+                }],
+                components: [
+                    { type: "count", id: "total", title: "订单总数", queryId: "orders", filtersFrom },
+                    {
+                        type: "count", id: "alert", title: "订单量告警", queryId: "orders", filtersFrom,
+                        display: { type: "threshold-alert", props: { threshold: 10 } },
+                    },
+                    {
+                        type: "table", id: "orders-list", title: "订单列表", queryId: "orders",
+                        controls: [
+                            { id: "status", label: "订单状态", field: "status", operator: "eq", valueType: "text", defaultValue: "open" },
+                            { id: "day", label: "下单日期", field: "placed_day", operator: "range", valueType: "date" },
+                            { id: "reference", label: "订单号", field: "reference", operator: "contains", valueType: "text" },
+                        ],
+                    },
+                    {
+                        type: "detail", id: "order-details", title: "订单详情", queryId: "orders",
+                        rowFrom: { componentId: "orders-list", keyField: "id" },
+                    },
+                ],
+            }
+            response.writeHead(200, { "content-type": "application/json" }).end(
+                JSON.stringify(chatToolReply(document, "submit_workspace_draft")),
+            )
+            return
+        }
         if (context.instruction.includes("筛选") && context.instruction.includes("详情")) {
             const document = {
                 version: 2,

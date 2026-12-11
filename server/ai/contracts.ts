@@ -10,6 +10,7 @@ export const generationSchema = z
         instruction: z.string().trim().min(1).max(8000),
         datasourceIds: z.array(z.uuid()).min(1).max(10),
         current: workspaceDocumentSchema.optional(),
+        targetComponentId: z.string().min(1).max(255).optional(),
         aiModel: aiModelSelectionSchema.optional(),
     })
     .strict()

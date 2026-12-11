@@ -8,6 +8,7 @@ import type { AiConfig } from "./contracts.js"
 import { aiFailure, classifyAiFailure } from "./failure.js"
 import { CONNECTION_TEST_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT } from "./prompt.js"
 import { confirmModelConnection, connectionReplySchema } from "./tools/confirm-model-connection.js"
+import { submitCountEdit } from "./tools/count-edit.js"
 import { submitWorkspaceDraft, submitWorkspaceDraftWithInteractions } from "./tools/submit-workspace-draft.js"
 import type { ModelOutputContract, WorkspaceToolRuntime } from "./tools/types.js"
 import { MAX_WORKSPACE_TOOL_CALLS } from "./workspace-tools.js"
@@ -162,7 +163,7 @@ export function requestWorkspace(
     config: AiConfig,
     context: unknown,
     system = WORKSPACE_SYSTEM_PROMPT,
-    options: { signal?: AbortSignal; interactiveDraft?: boolean; toolRuntime?: WorkspaceToolRuntime; beforeSend?: () => void } = {},
+    options: { signal?: AbortSignal; interactiveDraft?: boolean; countEdit?: boolean; toolRuntime?: WorkspaceToolRuntime; beforeSend?: () => void } = {},
 ): Promise<unknown> {
     const request = {
         system,
@@ -173,6 +174,7 @@ export function requestWorkspace(
         toolRuntime: options.toolRuntime,
         beforeSend: options.beforeSend,
     }
+    if (options.countEdit) return requestModelOutput(config, { ...request, contract: submitCountEdit })
     return options.interactiveDraft
         ? requestModelOutput(config, { ...request, contract: submitWorkspaceDraftWithInteractions })
         : requestModelOutput(config, { ...request, contract: submitWorkspaceDraft })

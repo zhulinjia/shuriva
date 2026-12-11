@@ -1,4 +1,5 @@
 import type { WorkspaceDocument, WorkspaceQuery } from "@/shared/workspace-schema"
+import { countDraftChanges } from "./count-draft-changes"
 
 export function WorkspaceDraftChanges({
     previous,
@@ -25,7 +26,8 @@ export function WorkspaceDraftChanges({
             : before && after && JSON.stringify(before) !== JSON.stringify(after)
               ? `${target} · 查询条件或字段已更新`
               : target
-        changes.push({ id: component.id, action: original ? "更新" : "新增", title: component.title, binding })
+        const details = original?.type === "count" && component.type === "count" ? countDraftChanges(original, component) : []
+        changes.push({ id: component.id, action: original ? "更新" : "新增", title: component.title, binding, details })
     }
     for (const component of previous.components) {
         if (draftComponents.has(component.id)) continue
@@ -34,6 +36,7 @@ export function WorkspaceDraftChanges({
             action: "移除",
             title: component.title,
             binding: bindingName(findQuery(previous, component), sourceNames),
+            details: [],
         })
     }
 
@@ -48,11 +51,14 @@ export function WorkspaceDraftChanges({
             <ul className="mt-2 grid gap-2">
                 {titleChanged && <li>新标题：{draft.title}</li>}
                 {descriptionChanged && <li>已更新工作台说明</li>}
-                {changes.map(({ id, action, title, binding }) => (
+                {changes.map(({ id, action, title, binding, details }) => (
                     <li key={id} className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
                         <span className="text-muted-foreground">{action}</span>
                         <span className="wrap-break-word">{title}</span>
                         {binding && <span className="text-xs text-muted-foreground wrap-break-word">{binding}</span>}
+                        {details.length > 0 && (
+                            <span className="basis-full text-xs text-muted-foreground wrap-break-word">{details.join("。")}</span>
+                        )}
                     </li>
                 ))}
             </ul>

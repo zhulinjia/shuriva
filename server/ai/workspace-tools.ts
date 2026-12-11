@@ -1,6 +1,7 @@
 import type { ToolSet } from "ai"
 import type { z } from "zod"
 import { describeDataset } from "./tools/describe-dataset.js"
+import { validateCountEdit } from "./tools/count-edit.js"
 import { listDatasets } from "./tools/list-datasets.js"
 import { listWorkspaceCapabilities } from "./tools/list-workspace-capabilities.js"
 import type {
@@ -28,6 +29,7 @@ export function createWorkspaceTools(options: {
     sources: readonly WorkspaceToolSource[]
     getDataset(sourceId: string, tableName: string): WorkspaceToolDataset | undefined
     validate(document: unknown): readonly WorkspaceDraftIssue[]
+    countEdit?: boolean
     signal: AbortSignal
     onEvent?(event: WorkspaceToolEvent): void
 }): WorkspaceToolRuntime {
@@ -87,7 +89,9 @@ export function createWorkspaceTools(options: {
     const list = listDatasets(options.sources)
     const describe = describeDataset(options.getDataset)
     const validate = validateWorkspaceDraft(options.validate)
-    const tools = {
+    const tools: ToolSet = options.countEdit ? {
+        validate_count_edit: bind(validateCountEdit(options.validate)),
+    } : {
         [list.name]: bind(list),
         [describe.name]: bind(describe),
         [listWorkspaceCapabilities.name]: bind(listWorkspaceCapabilities),
@@ -95,7 +99,7 @@ export function createWorkspaceTools(options: {
     } satisfies ToolSet
 
     function toolName(name: string | undefined): WorkspaceToolEvent["tool"] {
-        return name && Object.hasOwn(tools, name) ? (name as keyof typeof tools) : "unknown_tool"
+        return name && Object.hasOwn(tools, name) ? (name as WorkspaceToolName) : "unknown_tool"
     }
 
     return {

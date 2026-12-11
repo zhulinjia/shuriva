@@ -46,12 +46,12 @@ export type WorkspaceToolDataset = {
 }
 
 export type WorkspaceDraftIssue = {
-    code: "invalid_document" | "invalid_filter" | "invalid_binding"
+    code: "invalid_document" | "invalid_filter" | "invalid_binding" | "unconfirmed_filter_value"
     path: readonly (string | number)[]
     message: string
 }
 
-export type WorkspaceToolName = "list_datasets" | "describe_dataset" | "list_workspace_capabilities" | "validate_workspace_draft"
+export type WorkspaceToolName = "list_datasets" | "describe_dataset" | "list_workspace_capabilities" | "validate_workspace_draft" | "validate_count_edit"
 
 export type WorkspaceToolEvent = {
     tool: WorkspaceToolName | "unknown_tool"

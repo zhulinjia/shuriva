@@ -65,11 +65,17 @@ AI 设置采用提供商列表和配置详情，预置 DeepSeek、OpenAI、Claud
 
 登录限速目前保存在单个服务进程的内存中，进程重启后会重置，也不会在多个进程之间共享；上线前需要根据实际部署方案补齐保护。本地验收使用的简单账号密码不适用于生产环境。
 
-后端检查可运行 `pnpm typecheck`、`pnpm test` 和 `pnpm server:build`。测试包含真实临时 SQLite 和本地模拟模型服务；PostgreSQL、MySQL 与真实模型仍需在各自环境中验收。
+后端检查可运行 `pnpm typecheck`、`pnpm test` 和 `pnpm server:build`。常规测试使用真实临时 SQLite 和本地模拟模型服务。共享计数查询已在隔离的 PostgreSQL 18.7 和 MySQL 8.4.8 实例验收。各数据库适配器的完整能力和真实模型生成效果分别验收。
 
 ## AI 工作台验收
 
 v2 工作台支持文本搜索、等值和范围筛选、排序分页及同表行详情。预览和已保存文档共用查询校验。官方 OpenAI 预置模型可按需调用数据发现、结构读取、能力查询和草稿预检。保存后的日常查询无需调用模型。
+
+统计卡可以与同一查询的表格共用日期、状态等筛选，计数覆盖所有匹配记录。阈值告警卡在计数超过指定值时提示“需要处理”。自部署开发者可参考[计数展示接入说明](docs/workspace-generation-architecture.md#community-计数卡展示扩展的接入方法)注册自己的展示。
+
+本地 Demo 中选择“验收测试库”，输入“生成订单统计，按状态和下单日期筛选，超过 10 笔告警”。默认 open 状态有 10 笔，清空共享筛选后有 12 笔。真实模型的独立验证可运行 `pnpm eval:workspace-prompt --toolbox --case count-and-table-filters --config-dir <验收配置目录>`，评测使用临时 SQLite 和虚构订单。
+
+要体验单卡编辑，可在本地 Demo 的同一数据源输入“生成门店订单看板，默认门店江北，超过 10 笔告警”。在“订单量告警”上点“修改”，输入“只统计待付款订单，超过 20 笔才提醒”。预览中，江北的订单总数为 26，告警卡为 21。切到江南后，总数仍为 26，告警卡为 20，提示解除。点击“保存工作台”可保留卡片设置。本地示例由模拟模型和真实 SQLite 驱动。
 
 ```bash
 pnpm eval:workspace-prompt --toolbox --check-fixtures

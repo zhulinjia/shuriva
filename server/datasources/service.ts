@@ -6,7 +6,7 @@ import type { Storage } from "../storage.js"
 import { workspaceUsesDatasource } from "../workspaces/store.js"
 import { describeSource, executeSource } from "./adapter.js"
 import { datasourceInputSchema } from "./contracts.js"
-import type { Datasource, DatasourceInput, QueryRow } from "./contracts.js"
+import type { Datasource, DatasourceInput, QueryResultMode, QueryRow } from "./contracts.js"
 import { readDatasourcePreferences, saveDatasourcePreferences } from "./metadata-store.js"
 import { compileQuery } from "./query.js"
 
@@ -88,11 +88,11 @@ export function createDatasourceService(storage: Storage) {
         return saveDatasourcePreferences(storage, id, preferences, schema.tables)
     }
 
-    const execute = async (query: WorkspaceQuery): Promise<QueryRow[]> => {
+    const execute = async (query: WorkspaceQuery, resultMode: QueryResultMode = "rows"): Promise<QueryRow[]> => {
         const source = requireSource(query.datasourceId)
         try {
             const schema = await describeSource(source, storage, false)
-            const compiled = compileQuery(source, query, schema.tables)
+            const compiled = compileQuery(source, query, schema.tables, resultMode)
             return await executeSource(source, compiled, storage)
         } catch {
             throw new ServiceError("unavailable", "Query failed. Check datasource access and workspace configuration.")

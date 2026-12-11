@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { countDisplayDefinitions } from "../../../src/shared/count-displays/registry.js"
 import type { WorkspaceToolDefinition } from "./types.js"
 
 const inputSchema = z
@@ -9,7 +10,7 @@ const inputSchema = z
 
 const capabilities = {
     query: {
-        modes: ["single_table_rows"],
+        modes: ["single_table_rows", "single_table_count"],
         operators: ["eq", "ne", "gt", "gte", "lt", "lte", "contains"],
         features: ["field_projection", "fixed_filters", "sorting", "pagination"],
     },
@@ -17,6 +18,10 @@ const capabilities = {
         table: "展示绑定查询的记录。支持排序和分页。",
         detail: "默认展示绑定查询的首条记录。第二版可通过行绑定打开所选记录。",
         metric: "展示首条记录的一个字段值。无分组和聚合。",
+        count: {
+            description: "统计全部匹配记录。卡片 filters 仅限定自身统计范围；filtersFrom 可复用同一查询的表格筛选控件，两者同时生效。",
+            displays: countDisplayDefinitions.map(({ type, description }) => ({ type, description })),
+        },
         placeholder: "说明未支持的能力，无数据绑定。",
     },
     interaction: {

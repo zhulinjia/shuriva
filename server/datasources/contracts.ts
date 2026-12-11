@@ -45,4 +45,5 @@ export type DatasourceEngine = Datasource["engine"]
 export type TableInfo = DatasourceTable
 export type QueryParameter = string | number | boolean | null
 export type CompiledQuery = { sql: string; parameters: QueryParameter[] }
+export type QueryResultMode = "rows" | "count"
 export type QueryRow = Record<string, unknown>

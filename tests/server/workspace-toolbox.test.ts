@@ -1,5 +1,6 @@
 import { strict as assert } from "node:assert"
 import { test } from "node:test"
+import Database from "better-sqlite3"
 import { generateWorkspace } from "../../server/ai/service.js"
 import { createDatasourceService } from "../../server/datasources/service.js"
 import { ServiceError } from "../../server/errors.js"
@@ -296,4 +297,143 @@ test("removing a selected source before the model completes rejects its draft", 
         (error: unknown) => error instanceof ServiceError && error.code === "conflict" && error.reason === "ai_source_scope_changed",
     )
     assert.equal(fetch.mock.callCount(), 1)
+})
+
+test("targeted count edits preflight the same bounded patch that is applied on final submission", async (t) => {
+    const { storage, sources, sales } = await scopedSources(t)
+    const current = workspaceDocumentSchema.parse({
+        version: 2, title: "其他页面的标题",
+        queries: [{
+            id: "orders", datasourceId: sales.id, table: "sales_orders", fields: ["fulfillment_state"],
+            filters: [{ field: "fulfillment_state", operator: "ne", value: "private-query-filter" }],
+        }],
+        components: [
+            { id: "list", type: "table", title: "其他组件的标题", queryId: "orders", controls: [
+                { id: "code", label: "订单号", field: "reference_code", operator: "eq", valueType: "text", defaultValue: "private-default" },
+            ] },
+            { id: "alert", type: "count", title: "待处理", queryId: "orders", filtersFrom: { tableId: "list", controlIds: ["code"] },
+                filters: [{ field: "fulfillment_state", operator: "eq", value: "private-card-filter" }],
+                display: { type: "threshold-alert", props: { threshold: 10 } } },
+            { id: "another", type: "count", title: "其他卡", queryId: "orders",
+                filters: [{ field: "fulfillment_state", operator: "eq", value: "private-other-filter" }] },
+        ],
+    })
+    const patch = { display: { type: "threshold-alert", props: { threshold: 20 } } }
+    const events: string[] = []
+    const input = { current, targetComponentId: "alert", datasourceIds: [sales.id], instruction: "超过 20 笔才提醒。" }
+    let calls = 0
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+        const body = JSON.parse(String(init.body)) as ModelRequest
+        const context = JSON.parse(body.messages.find((message) => message.role === "user")!.content)
+        assert.deepEqual(body.tools?.map(({ function: f }) => f.name), ["validate_count_edit"])
+        assert.equal(context.targetComponentId, "alert")
+        assert.ok(!/private-|其他页面的标题|其他组件的标题|其他卡|warehouse_note/.test(JSON.stringify(context)))
+        const preflight = (changes: unknown) => completion({
+            content: null, tool_calls: [toolCall(calls, "validate_count_edit", { changes })],
+        }, "tool_calls")
+        switch (++calls) {
+            case 1: return preflight({ ...patch, queryId: "another" })
+            case 2: return preflight({ filters: [context.query.filters[0]] })
+            case 3: return preflight(patch)
+            default: return completion({ content: JSON.stringify(patch) }, "stop")
+        }
+    })
+    const draft = await generateWorkspace(storage, sources, input, { config, onToolEvent: ({ code }) => events.push(code) })
+    assert.deepEqual(events, ["invalid_draft", "invalid_draft", "ok"])
+    assert.deepEqual(draft, { ...current, components: current.components.map((c) => c.id === "alert" ? { ...c, ...patch } : c) })
+
+    const inputError = (e: unknown) => e instanceof ServiceError && e.code === "invalid_input"
+    await assert.rejects(generateWorkspace(storage, sources, { ...input, current: undefined }, { config }), inputError)
+    for (const id of ["list", "absent"]) {
+        await assert.rejects(generateWorkspace(storage, sources, { ...input, targetComponentId: id }, { config }), inputError)
+    }
+    assert.equal(calls, 4)
+
+    const invalidOutput = (e: unknown) => e instanceof ServiceError && e.reason === "ai_invalid_workspace"
+    for (const invalid of [current, { filtersFrom: {} }, { queryId: "orders" }, { display: { type: "threshold-alert", props: { threshold: -1 } } }]) {
+        await assert.rejects(generateWorkspace(storage, sources, input, { config, request: async () => invalid }), invalidOutput)
+    }
+    const filter = { field: "fulfillment_state", operator: "eq", value: "paid" }
+    await assert.rejects(generateWorkspace(storage, sources, { ...input, instruction: "只统计 unpaid" }, {
+        config, request: async () => ({ filters: [filter] }),
+    }), (e: unknown) => e instanceof ServiceError && e.reason === "ai_unconfirmed_filter_value")
+    const filtered = await generateWorkspace(storage, sources, { ...input, instruction: "只统计 paid" }, {
+        config, request: async () => ({ filters: [filter] }),
+    })
+    assert.deepEqual(filtered, { ...current, components: current.components.map((c) => c.id === "alert" ? { ...c, filters: [filter] } : c) })
+})
+
+test("whole-workspace editing keeps protected filter values bound to their own count card", async (t) => {
+    const { storage, sources, sales } = await scopedSources(t)
+    const filter = (value: string) => ({ field: "fulfillment_state", operator: "eq", value })
+    const current = workspaceDocumentSchema.parse({
+        version: 2, title: "统计",
+        queries: [{ id: "q", datasourceId: sales.id, table: "sales_orders", fields: ["fulfillment_state"], filters: [filter("private-query")] }],
+        components: ["first", "second"].map((id) => ({
+            id, type: "count", title: id, queryId: "q", filters: [filter("private-" + id)],
+        })),
+    })
+    const input = { instruction: "修改标题", current, datasourceIds: [sales.id] }
+    const run = (misplace: boolean) => generateWorkspace(storage, sources, input, {
+        config, request: async (_config, context) => {
+            const data = (context as { current: typeof current }).current
+            assert.ok(!JSON.stringify(data).includes("private-"))
+            const [first, second] = data.components
+            if (!first || first.type !== "count" || !second || second.type !== "count") throw new Error("missing count cards")
+            if (misplace) [first.filters, second.filters] = [second.filters, first.filters]
+            return { ...data, title: "新标题" }
+        },
+    })
+    assert.deepEqual(await run(false), { ...current, title: "新标题" })
+    await assert.rejects(run(true), (e: unknown) => e instanceof ServiceError && e.reason === "ai_invalid_workspace")
+})
+
+test("AI count conditions require field-compatible values grounded in the instruction or matching column note", async (t) => {
+    const { storage, createSqliteFile } = await createFixture(t)
+    const file = createSqliteFile("test", [])
+    const db = new Database(file)
+    db.exec("CREATE TABLE payments(label TEXT, code INTEGER, settled BOOLEAN, documented_code INTEGER, documented_flag BOOLEAN)")
+    db.close()
+    const sources = createDatasourceService(storage)
+    const source = await sources.create({ name: "付款测试", engine: "sqlite", config: { path: file } })
+    await sources.updateMetadata(source.id, {
+        revision: 0, aiScope: { mode: "all", tables: [] }, relations: [],
+        tables: [{ name: "payments", description: "", columns: [
+            { name: "documented_code", description: "待付款状态编码为 0。" },
+            { name: "documented_flag", description: "待付款存为 false。" },
+        ] }],
+    })
+    const current = workspaceDocumentSchema.parse({
+        version: 2, title: "付款", queries: [{ id: "q", datasourceId: source.id, table: "payments", fields: ["label"] }],
+        components: [{ type: "count", id: "count", title: "数量", queryId: "q" }],
+    })
+    const run = (field: string, value: string | number | boolean | null, instruction: string, targeted = true, operator = "eq") => {
+        const filters = [{ field, value, operator }]
+        return generateWorkspace(storage, sources, {
+            current, instruction, datasourceIds: [source.id], targetComponentId: targeted ? "count" : undefined,
+        }, { config, request: async () => targeted ? { filters } : { ...current, components: [{ ...current.components[0], filters }] } })
+    }
+    const unknownValue = (e: unknown) => e instanceof ServiceError && e.reason === "ai_unconfirmed_filter_value"
+    for (const value of [0, false]) {
+        await assert.rejects(run("label", value, "只统计待付款"), (e: unknown) => e instanceof ServiceError && e.reason === "ai_invalid_workspace")
+    }
+    for (const targeted of [true, false]) {
+        await assert.rejects(run("code", 0, "只统计待付款", targeted), unknownValue)
+        await assert.rejects(run("settled", false, "只统计待付款", targeted), unknownValue)
+        await assert.rejects(run("label", "", "只统计待付款", targeted), unknownValue)
+        await assert.rejects(run("label", " ", "只统计待付款", targeted), unknownValue)
+        await assert.rejects(run("label", null, "只统计待付款", targeted), unknownValue)
+        await assert.rejects(run("label", null, "只统计空字符串", targeted), unknownValue)
+        await assert.rejects(run("label", null, "只统计非空", targeted), unknownValue)
+        await assert.rejects(run("label", null, "只统计为空", targeted, "ne"), unknownValue)
+        await assert.rejects(run("code", 2, "只统计 20、-2、1.2 和 A2", targeted), unknownValue)
+    }
+    await run("code", 0, "状态码等于 0")
+    await run("code", "9007199254740993", "状态码等于 9007199254740993")
+    await run("settled", false, "付款标记为 false")
+    await run("documented_code", 0, "只统计待付款")
+    await run("documented_flag", false, "只统计待付款")
+    await run("label", "", "只统计空字符串")
+    await run("label", null, "只统计字段为 SQL NULL 的记录")
+    await run("label", null, "只统计字段非空的记录", true, "ne")
 })

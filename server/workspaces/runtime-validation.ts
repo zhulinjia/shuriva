@@ -4,6 +4,7 @@ import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery } from "../../
 import type { DatasourceEngine } from "../datasources/contracts.js"
 import { validateFilterOperands, validateQueryIdentifiers } from "../datasources/query.js"
 import { ServiceError } from "../errors.js"
+import { parseFilterValue } from "./filter-values.js"
 
 export type WorkspaceBindingSource = {
     engine: DatasourceEngine
@@ -64,12 +65,37 @@ function boundQuery(document: WorkspaceDocument, queryId: string): WorkspaceQuer
     return query
 }
 
+function bindFilteredQuery(component: DataComponent, query: WorkspaceQuery, controls?: WorkspaceControl[]): ComponentBinding {
+    const runtimeConditions = controls?.reduce((count, control) => count + (control.operator === "range" ? 2 : 1), 0) ?? 0
+    if (query.filters.length + runtimeConditions > WORKSPACE_QUERY_FILTER_LIMIT) {
+        throw new ServiceError(
+            "invalid_input",
+            `固定条件和筛选控件合计最多可用 ${WORKSPACE_QUERY_FILTER_LIMIT} 项条件。请减少固定条件或筛选控件。`,
+            "workspace_invalid_control_binding",
+        )
+    }
+    return { component, query, controls }
+}
+
 export function getWorkspaceComponentBinding(document: WorkspaceDocument, componentId: string): ComponentBinding {
     const interactive = document.version === 2 ? document.components.find((item) => item.id === componentId) : undefined
     const component = document.version === 2 ? interactive : document.components.find((item) => item.id === componentId)
     if (!component || component.type === "placeholder") throw new ServiceError("not_found", "没有可查询的工作台组件。")
     const query = boundQuery(document, component.queryId)
-    if (interactive?.type === "table") return { component, query, controls: interactive.controls }
+    if (interactive?.type === "table") return bindFilteredQuery(component, query, interactive.controls)
+    if (interactive?.type === "count" && document.version === 2) {
+        const countQuery = { ...query, filters: [...query.filters, ...(interactive.filters ?? [])] }
+        if (!interactive.filtersFrom) return bindFilteredQuery(component, countQuery)
+        const { tableId, controlIds } = interactive.filtersFrom
+        const table = document.components.find((item) => item.id === tableId)
+        const controls = table?.type === "table" && table.queryId === query.id
+            ? table.controls?.filter((control) => controlIds.includes(control.id))
+            : undefined
+        if (!controls || controls.length !== controlIds.length) {
+            throw new ServiceError("invalid_input", "统计指标只能使用同一查询的表格中已绑定的筛选。", "workspace_invalid_control_binding")
+        }
+        return bindFilteredQuery(component, countQuery, controls)
+    }
     if (interactive?.type !== "detail" || !interactive.rowFrom) return { component, query }
 
     const { componentId: tableId, keyField } = interactive.rowFrom
@@ -103,16 +129,7 @@ function validateControls(
     controls: readonly WorkspaceControl[],
     table: DatasourceTable,
     engine: DatasourceEngine,
-    fixedConditionCount: number,
 ): void {
-    const runtimeConditionCount = controls.reduce((count, control) => count + (control.operator === "range" ? 2 : 1), 0)
-    if (fixedConditionCount + runtimeConditionCount > WORKSPACE_QUERY_FILTER_LIMIT) {
-        throw new ServiceError(
-            "invalid_input",
-            `固定条件和筛选控件合计最多可用 ${WORKSPACE_QUERY_FILTER_LIMIT} 项条件。请减少固定条件或筛选控件。`,
-            "workspace_invalid_control_binding",
-        )
-    }
     const columns = new Map(table.columns.map((column) => [column.name, column]))
     for (const control of controls) {
         const field = columns.get(control.field)
@@ -131,13 +148,38 @@ function validateControls(
     }
 }
 
+function validateCountFilters(filters: WorkspaceQuery["filters"], table: DatasourceTable, engine: DatasourceEngine): void {
+    const columns = new Map(table.columns.map((column) => [column.name, column]))
+    for (const { field, operator, value } of filters) {
+        if (value === null) continue // validateBoundQuery already restricts this to IS [NOT] NULL.
+        const column = columns.get(field)
+        const type = column && getWorkspaceFieldType(column.type, engine)
+        if (!type) {
+            throw new ServiceError("invalid_input", "此字段类型的卡片专属筛选暂时只支持判断空值。", "workspace_invalid_count_filter")
+        }
+        if (operator === "contains" && type !== "text") {
+            throw new ServiceError("invalid_input", "卡片的包含条件需要文本字段。", "workspace_invalid_count_filter")
+        }
+        if (type === "text" && value === "") continue // An explicitly stored empty string is a valid fixed condition.
+        try {
+            parseFilterValue(value, type, engine)
+        } catch (error) {
+            if (!(error instanceof ServiceError)) throw error
+            throw new ServiceError("invalid_input", `卡片专属条件的值与字段类型不符。${error.message}`, "workspace_invalid_count_filter")
+        }
+    }
+}
+
 export function validateWorkspaceComponentBinding(
     binding: ComponentBinding,
     getSource: SourceLookup,
 ): "text" | "integer" | undefined {
     const { controls, query, row } = binding
     const { source, table } = validateBoundQuery(query, getSource)
-    if (controls) validateControls(controls, table, source.engine, query.filters.length)
+    if (binding.component.type === "count" && binding.component.filters?.length) {
+        validateCountFilters(binding.component.filters, table, source.engine)
+    }
+    if (controls) validateControls(controls, table, source.engine)
     if (!row) return undefined
 
     validateBoundQuery(row.tableQuery, getSource)

@@ -22,6 +22,7 @@ const FAILURES = {
     ai_response_too_large: ["upstream_failure", "模型返回的内容过大，请缩小需求后重试。"],
     ai_invalid_response: ["upstream_failure", "模型返回的内容不符合请求的结构，请确认模型支持结构化输出或指定工具调用。"],
     ai_invalid_workspace: ["upstream_failure", "模型返回的工作台不符合组件或数据源规则，请调整需求后重试。"],
+    ai_unconfirmed_filter_value: ["invalid_input", "无法确认计数条件中的实际存储值。请在需求中注明该值，或补充对应字段的业务说明后重试。"],
     ai_source_scope_changed: ["conflict", "所选数据源或提供给 AI 的范围已变更，请确认数据源后重新生成。"],
     ai_invalid_tool_call: ["upstream_failure", "模型调用了无效的工具，请调整需求后重试。"],
     ai_tool_budget_exhausted: ["upstream_failure", "模型调用工具的次数超出上限，请缩小需求后重试。"],

@@ -42,7 +42,7 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
                 description: "销售订单和履约进度",
                 columns: [
                     { name: "reference_code", description: "给客户看的订单号" },
-                    { name: "fulfillment_state", description: "履约状态，存储值包括 open、paid 和 archived" },
+                    { name: "fulfillment_state", description: "履约状态，待付款存为 open，已付款存为 paid，已归档存为 archived。" },
                     { name: "gross_total", description: "订单总金额" },
                 ],
             },
@@ -64,7 +64,64 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
         assert.deepEqual(rows.map((row) => row[field]).sort(), [...expected].sort())
     }
 
+    const currentCount: WorkspaceDocument = {
+        version: 2, title: "订单", description: "",
+        queries: [{
+            id: "orders", datasourceId: sales.id, table: "sales_orders",
+            fields: ["reference_code", "fulfillment_state", "placed_day"], limit: 20, offset: 0, filters: [],
+        }],
+        components: [
+            { id: "table", type: "table", title: "明细", queryId: "orders", controls: [
+                { id: "dates", label: "下单日期", field: "placed_day", operator: "range", valueType: "date" },
+            ] },
+            { id: "alert", type: "count", title: "待处理", queryId: "orders", filtersFrom: { tableId: "table", controlIds: ["dates"] },
+                display: { type: "threshold-alert", props: { threshold: 10 } } },
+        ],
+    }
     return [
+        {
+            id: "targeted-count-edit",
+            input: {
+                datasourceIds: [sales.id], current: currentCount, targetComponentId: "alert",
+                instruction: "只统计待付款的订单，继续跟随下单日期筛选。超过 20 笔才提醒，其他设置照旧。",
+            },
+            async verify(document) {
+                assert.equal(document.version, 2)
+                assert.deepEqual(document.queries, currentCount.queries)
+                assert.deepEqual(document.components[0], currentCount.components[0])
+                const card = document.components[1]
+                assert.ok(card?.type === "count")
+                assert.deepEqual(card.filtersFrom, { tableId: "table", controlIds: ["dates"] })
+                assert.deepEqual(card.filters, [{ field: "fulfillment_state", operator: "eq", value: "open" }])
+                assert.deepEqual(card.display, { type: "threshold-alert", props: { threshold: 20 } })
+                const params = { controls: { dates: { from: "2026-06-01" } } }
+                assert.equal(Number((await executeWorkspaceComponent(sources, document, card.id, params))[0]?.count), 2)
+                assert.equal((await executeWorkspaceComponent(sources, document, "table", params)).length, 4)
+            },
+        },
+        {
+            id: "count-and-table-filters",
+            input: {
+                datasourceIds: [sales.id],
+                instruction: "做一个订单工作台，表格列出订单号、下单日期和状态。默认状态是 open，可以改成其他状态或清空。日期区间和状态要同时筛选表格和订单计数卡。订单计数超过 2 时在卡上显示「需要处理」。",
+            },
+            async verify(document) {
+                assert.equal(document.version, 2)
+                const table = findTable(document, sales.id, "sales_orders")
+                const status = findControl(table, "fulfillment_state", "eq")
+                const dates = findControl(table, "placed_day", "range")
+                assert.ok("controls" in table && table.controls?.find(({ id }) => id === status)?.defaultValue === "open")
+                const card = document.components.find((item) => item.type === "count")
+                assert.ok(card?.type === "count" && card.filtersFrom?.tableId === table.id)
+                assert.deepEqual(new Set(card.filtersFrom.controlIds), new Set([status, dates]))
+                assert.equal(card.display?.type, "threshold-alert")
+                assert.equal(card.display.props.threshold, 2)
+                const controls = { [status]: "open", [dates]: { from: "2026-06-01", to: "2026-06-03" } }
+                await verifyRows(document, table.id, "reference_code", ["SO-002", "SO-005"], { controls })
+                const rows = await executeWorkspaceComponent(sources, document, card.id, { controls })
+                assert.equal(Number(rows[0]?.count), 2)
+            },
+        },
         {
             id: "member-lookup-and-detail",
             input: {

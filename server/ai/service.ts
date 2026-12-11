@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto"
 import { AI_PROVIDER_PRESETS } from "../../src/shared/ai-settings.js"
 import { workspaceDocumentSchema } from "../../src/shared/workspace-schema.js"
 import type { WorkspaceDocument } from "../../src/shared/workspace-schema.js"
@@ -9,33 +8,28 @@ import type { Storage } from "../storage.js"
 import { getWorkspaceFieldType, getWorkspacePrimaryKey, validateWorkspaceBindings } from "../workspaces/runtime-validation.js"
 import type { WorkspaceBindingSource } from "../workspaces/runtime-validation.js"
 import { selectAiConfig } from "./config-store.js"
+import { mentionsCountFilterValue } from "./count-filter-evidence.js"
 import type { AiConfig, GenerationInput } from "./contracts.js"
 import { aiFailure, classifyAiFailure } from "./failure.js"
 import { requestWorkspace, WORKSPACE_GENERATION_TIMEOUT_MS } from "./provider.js"
 import type { WorkspaceDraftIssue, WorkspaceToolDataset, WorkspaceToolEvent } from "./tools/types.js"
+import { redactFilters, restoreFilters } from "./workspace-filter-values.js"
+import { prepareCountEdit } from "./workspace-count-edit.js"
 import { createWorkspaceTools } from "./workspace-tools.js"
 
-type FilterValue = WorkspaceDocument["queries"][number]["filters"][number]["value"]
-type RedactedFilter = {
-    value: FilterValue
-    queryId: string
-    datasourceId: string
-    table: string
-    field: string
-    operator: WorkspaceDocument["queries"][number]["filters"][number]["operator"]
-}
-const FILTER_TOKEN_PREFIX = "__SHURIVA_FILTER_"
 const TEMPLATE_VARIABLE = /^\{\{\s*[\p{L}_][\p{L}\p{N}_.-]*\s*\}\}$/u
 const DRAFT_SCHEMA_PROPERTIES = new Set([
     "version", "title", "description", "queries", "components", "id", "datasourceId", "table", "fields",
     "filters", "field", "operator", "value", "orderBy", "direction", "limit", "offset", "type", "queryId",
-    "controls", "label", "valueType", "rowFrom", "componentId", "keyField",
+    "controls", "label", "valueType", "rowFrom", "componentId", "keyField", "filtersFrom", "tableId", "controlIds",
+    "display", "props", "defaultValue",
 ])
 const BINDING_PROBLEM_PATHS: Record<string, readonly string[]> = {
     workspace_invalid_query: ["components", "queryId"],
     workspace_source_unavailable: ["queries", "datasourceId"],
     workspace_field_unavailable: ["queries", "fields"],
     workspace_invalid_filter_operand: ["queries", "filters", "value"],
+    workspace_invalid_count_filter: ["components", "filters", "value"],
     workspace_invalid_control_binding: ["components", "controls"],
     workspace_invalid_row_binding: ["components", "rowFrom"],
 }
@@ -48,70 +42,6 @@ type GenerationSource = WorkspaceBindingSource & {
     metadataRevision: number
     relations: ReturnType<typeof buildAiMetadata>["relations"]
     warnings: readonly string[]
-}
-
-function redactFilters(document: WorkspaceDocument | undefined) {
-    const values = new Map<string, RedactedFilter>()
-    if (!document) return { current: null, values }
-    const prefix = `${FILTER_TOKEN_PREFIX}${randomUUID()}_`
-
-    const current: WorkspaceDocument = {
-        ...document,
-        queries: document.queries.map((query) => ({
-            ...query,
-            filters: query.filters.map((filter) => {
-                const token = `${prefix}${values.size}__`
-                values.set(token, {
-                    value: filter.value,
-                    queryId: query.id,
-                    datasourceId: query.datasourceId,
-                    table: query.table,
-                    field: filter.field,
-                    operator: filter.operator,
-                })
-                return { ...filter, value: token }
-            }),
-        })),
-    }
-    return { current, values }
-}
-
-function restoreFilters(document: WorkspaceDocument, values: Map<string, RedactedFilter>): WorkspaceDocument {
-    const nonFilterValues = {
-        ...document,
-        queries: document.queries.map((query) => ({
-            ...query,
-            filters: query.filters.map((filter) => ({ ...filter, value: null })),
-        })),
-    }
-    if (JSON.stringify(nonFilterValues).includes(FILTER_TOKEN_PREFIX)) throw new Error("Invalid redacted value")
-
-    const used = new Set<string>()
-    return {
-        ...document,
-        queries: document.queries.map((query) => ({
-            ...query,
-            filters: query.filters.map((filter) => {
-                if (typeof filter.value !== "string" || !filter.value.includes(FILTER_TOKEN_PREFIX)) return filter
-                const original = values.get(filter.value)
-                // A model must not carry a hidden value to a different query, source,
-                // table or field by moving its placeholder in the returned document.
-                if (
-                    !original ||
-                    original.queryId !== query.id ||
-                    original.datasourceId !== query.datasourceId ||
-                    original.table !== query.table ||
-                    original.field !== filter.field ||
-                    original.operator !== filter.operator ||
-                    used.has(filter.value)
-                ) {
-                    throw new Error("Invalid redacted value")
-                }
-                used.add(filter.value)
-                return { ...filter, value: original.value }
-            }),
-        })),
-    }
 }
 
 function validatesWithTools(config: AiConfig): boolean {
@@ -228,6 +158,7 @@ function checkDraft(
     candidate: unknown,
     redacted: ReturnType<typeof redactFilters>,
     getSource: (id: string) => WorkspaceBindingSource | undefined,
+    instruction: string,
 ): { document: WorkspaceDocument } | { issues: WorkspaceDraftIssue[] } {
     const parsed = workspaceDocumentSchema.safeParse(candidate)
     if (!parsed.success) {
@@ -253,16 +184,18 @@ function checkDraft(
         const path = reason && Object.hasOwn(BINDING_PROBLEM_PATHS, reason) ? BINDING_PROBLEM_PATHS[reason]! : []
         return { issues: [{ code: "invalid_binding", path, message }] }
     }
-    const issues = checkGeneratedFilters(parsed.data, redacted.current, getSource)
+    const issues = checkGeneratedFilters(parsed.data, redacted, getSource, instruction)
     if (issues.length) return { issues }
     return { document }
 }
 
 function checkGeneratedFilters(
     candidate: WorkspaceDocument,
-    current: WorkspaceDocument | null,
+    redacted: ReturnType<typeof redactFilters>,
     getSource: (id: string) => WorkspaceBindingSource | undefined,
+    instruction: string,
 ): WorkspaceDraftIssue[] {
+    const { current } = redacted
     const issues: WorkspaceDraftIssue[] = []
     for (const [queryIndex, query] of candidate.queries.entries()) {
         const source = getSource(query.datasourceId)
@@ -283,6 +216,25 @@ function checkGeneratedFilters(
     if (candidate.version !== 2) return issues.slice(0, 10)
 
     for (const [index, component] of candidate.components.entries()) {
+        if (component.type === "count" && component.filters?.length) {
+            const query = candidate.queries.find(({ id }) => id === component.queryId)
+            const source = query && getSource(query.datasourceId)
+            const table = source?.tables.find(({ name }) => name === query?.table)
+            for (const [filterIndex, filter] of component.filters.entries()) {
+                const value = filter.value
+                // Bound tokens have already been restored and type-checked by checkDraft.
+                if (typeof value === "string" && redacted.values.has(value)) continue
+                const column = table?.columns.find(({ name }) => name === filter.field)
+                const placeholder = typeof value === "string" && TEMPLATE_VARIABLE.test(value.trim())
+                if (placeholder || (!mentionsCountFilterValue(instruction, filter) && !mentionsCountFilterValue(column?.description ?? "", filter))) {
+                    issues.push({
+                        code: placeholder ? "invalid_filter" : "unconfirmed_filter_value",
+                        path: ["components", index, "filters", filterIndex, "value"],
+                        message: "计数卡专属筛选需要具体值。请根据用户原文或该字段的授权说明确认实际存储值。",
+                    })
+                }
+            }
+        }
         if (component.type !== "table" || !component.controls?.some(({ operator }) => operator === "range")) continue
         const previous = current?.version === 2 && current.components.find(({ id }) => id === component.id)
         const previousQuery = previous && previous.type === "table" && current?.queries.find(({ id }) => id === previous.queryId)
@@ -320,6 +272,8 @@ export async function generateWorkspace(
 ): Promise<WorkspaceDocument> {
     const deadline = AbortSignal.timeout(WORKSPACE_GENERATION_TIMEOUT_MS)
     const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline
+    const redacted = redactFilters(input.current)
+    const edit = input.targetComponentId !== undefined ? prepareCountEdit(redacted.current, input.targetComponentId) : undefined
     const config = options.config ?? selectAiConfig(storage, input.aiModel)
     const selectedIds = new Set(input.datasourceIds)
     if (input.current?.queries.some((query) => !selectedIds.has(query.datasourceId))) {
@@ -338,11 +292,15 @@ export async function generateWorkspace(
             }
         }
 
-        const redacted = redactFilters(input.current)
-        const validate = (draft: unknown) => checkDraft(draft, redacted, getSource)
+        const validate = (output: unknown) => {
+            const draft = edit ? edit.apply(output) : { document: output }
+            if ("issues" in draft) return draft
+            return checkDraft(draft.document, redacted, getSource, input.instruction)
+        }
         const toolRuntime =
             !options.request && validatesWithTools(config)
                 ? createWorkspaceTools({
+                      countEdit: Boolean(edit),
                       sources: [...metadata.values()].map(({ id, tables }) => ({
                           id,
                           tables: tables.map(({ name, kind, description }) => ({ name, kind, description })),
@@ -356,7 +314,16 @@ export async function generateWorkspace(
                       onEvent: options.onToolEvent,
                   })
                 : undefined
-        const context = {
+        const context = edit ? {
+            instruction: input.instruction,
+            targetComponentId: edit.component.id,
+            component: edit.component,
+            query: edit.query,
+            sources: [{
+                id: edit.query.datasourceId,
+                tables: metadata.get(edit.query.datasourceId)!.tables.filter(({ name }) => name === edit.query.table),
+            }],
+        } : {
             instruction: input.instruction,
             sources: [...metadata.values()].map(({ id, name, engine, tables, relations }) =>
                 toolRuntime ? { id, name, engine } : { id, name, tables, relations },
@@ -372,6 +339,7 @@ export async function generateWorkspace(
                 return requestWorkspace(config, context, undefined, {
                     signal,
                     interactiveDraft: true,
+                    countEdit: Boolean(edit),
                     toolRuntime,
                     beforeSend: assertScopeCurrent,
                 })
@@ -391,7 +359,8 @@ export async function generateWorkspace(
             } catch {
                 // Diagnostics must not change the API failure.
             }
-            throw aiFailure("ai_invalid_workspace")
+            throw aiFailure(checked.issues.some((issue) => issue.code === "unconfirmed_filter_value")
+                ? "ai_unconfirmed_filter_value" : "ai_invalid_workspace")
         }
         return checked.document
     } catch (error) {

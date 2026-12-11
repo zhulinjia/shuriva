@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto"
-import { workspaceDocumentSchema } from "../../src/shared/workspace-schema.js"
+import { storedWorkspaceDocumentSchema } from "../../src/shared/workspace-schema.js"
+import { hasCountDisplay } from "../../src/shared/count-displays/registry.js"
 import type { WorkspaceDocument } from "../../src/shared/workspace-schema.js"
 import { ServiceError } from "../errors.js"
 import type { Storage } from "../storage.js"
@@ -16,7 +17,7 @@ export type StoredWorkspace = Omit<WorkspaceRow, "document"> & {
 }
 
 function decodeWorkspace(row: WorkspaceRow): StoredWorkspace {
-  return { ...row, document: workspaceDocumentSchema.parse(JSON.parse(row.document)) }
+  return { ...row, document: storedWorkspaceDocumentSchema.parse(JSON.parse(row.document)) }
 }
 
 function ensureSourcesExist(storage: Storage, document: WorkspaceDocument): void {
@@ -31,7 +32,7 @@ function ensureSourcesExist(storage: Storage, document: WorkspaceDocument): void
 export function workspaceUsesDatasource(storage: Storage, datasourceId: string): boolean {
   const rows = storage.db.prepare("SELECT document FROM workspaces").all() as { document: string }[]
   return rows.some((row) => {
-    const document = workspaceDocumentSchema.parse(JSON.parse(row.document))
+    const document = storedWorkspaceDocumentSchema.parse(JSON.parse(row.document))
     return document.queries.some((query) => query.datasourceId === datasourceId)
   })
 }
@@ -66,6 +67,11 @@ export function createWorkspaceStore(storage: Storage) {
   const update = (id: string, revision: number, document: WorkspaceDocument): StoredWorkspace => {
     const updatedAt = new Date().toISOString()
     storage.db.transaction(() => {
+      const previous = get(id)
+      const missing = previous?.document.components.find((item) => item.type === "count" && item.display && !hasCountDisplay(item.display.type))
+      if (missing?.type === "count") {
+        throw new ServiceError("conflict", `请恢复计数展示扩展 ${missing.display?.type} 后再修改此工作台。`, "workspace_missing_display")
+      }
       ensureSourcesExist(storage, document)
       const result = storage.db.prepare(
         "UPDATE workspaces SET document = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND revision = ?",

@@ -1,11 +1,14 @@
 import { useRef, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
+import { Pencil } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetClose, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import { ApiError, previewWorkspaceComponent, queryWorkspaceComponent } from "@/services/community-api"
 import type { LiveWorkspace } from "@/services/community-api"
-import type { WorkspaceDocument, WorkspaceQuery, WorkspaceRuntimeParams } from "@/shared/workspace-schema"
+import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery, WorkspaceRuntimeParams } from "@/shared/workspace-schema"
+import { getCountDisplayView } from "./count-display-registry"
 import { WorkspaceFilterControls } from "./workspace-filter-controls"
+import { defaultControlValues } from "./workspace-filter-state"
 import {
     WorkspaceComponentTitle,
     WorkspaceDetailValues,
@@ -33,19 +36,26 @@ export function InteractiveWorkspaceTable({
     query,
     source,
     linkedDetail,
+    sharedValues,
+    localControls,
+    offset,
+    onPage,
 }: {
     context: QueryContext
     component: TableComponent
     query: WorkspaceQuery
     source?: string
+    sharedValues: Controls
+    localControls: WorkspaceControl[]
+    offset: number
+    onPage: (offset: number) => void
     linkedDetail?: { component: DetailComponent; query: WorkspaceQuery }
 }) {
-    const [controls, setControls] = useState<Controls>({})
-    const [offset, setOffset] = useState(query.offset)
+    const [controls, setControls] = useState<Controls>(() => defaultControlValues(localControls))
     const [orderBy, setOrderBy] = useState<WorkspaceQuery["orderBy"]>()
     const [rowKey, setRowKey] = useState<string | number | null>(null)
     const detailTrigger = useRef<HTMLButtonElement>(null)
-    const result = useWorkspaceComponent(context, component.id, { controls, offset, orderBy })
+    const result = useWorkspaceComponent(context, component.id, { controls: { ...sharedValues, ...controls }, offset, orderBy })
     const keyField = linkedDetail?.component.rowFrom?.keyField
 
     return (
@@ -54,12 +64,12 @@ export function InteractiveWorkspaceTable({
                 <WorkspaceComponentTitle title={component.title} source={source} />
                 <WorkspaceRefreshButton result={result} />
             </div>
-            {!!component.controls?.length && (
+            {localControls.length > 0 && (
                 <WorkspaceFilterControls
-                    controls={component.controls}
+                    controls={localControls}
                     onApply={(values) => {
                         setControls(values)
-                        setOffset(0)
+                        onPage(0)
                     }}
                 />
             )}
@@ -70,7 +80,7 @@ export function InteractiveWorkspaceTable({
                         rows={rows}
                         orderBy={orderBy ?? query.orderBy}
                         onSort={(order) => {
-                            setOffset(0)
+                            onPage(0)
                             setOrderBy(order)
                         }}
                         rowKeyField={keyField}
@@ -107,7 +117,7 @@ export function InteractiveWorkspaceTable({
                 limit={query.limit}
                 count={result.data?.rows.length ?? 0}
                 pending={result.isPending || result.isFetching}
-                onPage={setOffset}
+                onPage={onPage}
             />
             {linkedDetail && (
                 <Sheet
@@ -136,6 +146,73 @@ export function InteractiveWorkspaceTable({
     )
 }
 
+export function InteractiveCount({
+    context,
+    component,
+    controls,
+    source,
+    selected,
+    editDisabled,
+    onEdit,
+}: {
+    context: QueryContext
+    component: Extract<DataComponent, { type: "count" }>
+    controls: Controls
+    source?: string
+    selected: boolean
+    editDisabled: boolean
+    onEdit: () => void
+}) {
+    const display = component.display && getCountDisplayView(component.display.type)
+    const missingDisplay = Boolean(component.display && !display)
+    const result = useWorkspaceComponent(context, component.id, { controls }, !missingDisplay)
+    return (
+        <section aria-label={component.title} data-selected={selected} className="min-w-0 rounded-lg border bg-card data-[selected=true]:border-primary">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b p-4">
+                <WorkspaceComponentTitle title={component.title} source={source} />
+                {!missingDisplay && (
+                    <div className="flex items-center gap-1">
+                        <Button
+                            type="button"
+                            size="sm"
+                            variant={selected ? "secondary" : "ghost"}
+                            aria-label={`修改指标卡：${component.title}`}
+                            aria-controls="workspace-ai-panel"
+                            aria-pressed={selected}
+                            disabled={editDisabled}
+                            onClick={onEdit}
+                        >
+                            <Pencil aria-hidden="true" />
+                            {selected ? "已选中" : "修改"}
+                        </Button>
+                        <WorkspaceRefreshButton result={result} />
+                    </div>
+                )}
+            </div>
+            {missingDisplay ? (
+                <p className="p-5 text-sm text-muted-foreground" role="status">
+                    请在当前实例中注册展示组件 {component.display?.type} 并重新构建。
+                </p>
+            ) : (
+                <WorkspaceQueryContent result={result} emptyMessage="未收到计数结果，请重新查询。">
+                    {(rows) => {
+                        const count = rows[0]?.count
+                        if (rows.length !== 1 || !isCount(count)) {
+                            return <p role="alert" className="p-5 text-sm text-destructive">服务端返回了无效的计数结果。</p>
+                        }
+                        return display ? display.render(count, component.display?.props) : <WorkspaceMetricValue value={count} />
+                    }}
+                </WorkspaceQueryContent>
+            )}
+        </section>
+    )
+}
+
+function isCount(value: unknown): value is number | string {
+    if (typeof value === "number") return Number.isSafeInteger(value) && value >= 0
+    return typeof value === "string" && /^\d+$/.test(value)
+}
+
 export function InteractiveSingleValue({
     context,
     component,
@@ -143,7 +220,7 @@ export function InteractiveSingleValue({
     source,
 }: {
     context: QueryContext
-    component: Exclude<DataComponent, { type: "table" }>
+    component: Extract<DataComponent, { type: "detail" | "metric" }>
     query: WorkspaceQuery
     source?: string
 }) {
@@ -186,7 +263,7 @@ function WorkspaceRowDetail({
     )
 }
 
-function useWorkspaceComponent({ document, savedVersion }: QueryContext, componentId: string, params: WorkspaceRuntimeParams) {
+function useWorkspaceComponent({ document, savedVersion }: QueryContext, componentId: string, params: WorkspaceRuntimeParams, enabled = true) {
     const client = useQueryClient()
     const scope = savedVersion ? ["saved", savedVersion.id, savedVersion.revision] : ["draft", document]
     return useQuery({
@@ -203,6 +280,7 @@ function useWorkspaceComponent({ document, savedVersion }: QueryContext, compone
             }
         },
         retry: false,
+        enabled,
         staleTime: 0,
     })
 }

@@ -1,6 +1,6 @@
 import { querySchema } from "../../src/shared/workspace-schema.js"
 import type { WorkspaceQuery } from "../../src/shared/workspace-schema.js"
-import type { CompiledQuery, Datasource, DatasourceEngine, QueryParameter, TableInfo } from "./contracts.js"
+import type { CompiledQuery, Datasource, DatasourceEngine, QueryParameter, QueryResultMode, TableInfo } from "./contracts.js"
 
 function quoteIdentifier(value: string, engine: DatasourceEngine): string {
   const delimiter = engine === "mysql" ? "`" : '"'
@@ -25,6 +25,7 @@ export function compileQuery(
   source: Datasource,
   input: WorkspaceQuery,
   tables: readonly TableInfo[],
+  resultMode: QueryResultMode = "rows",
 ): CompiledQuery {
   const query = querySchema.parse(input)
   if (query.datasourceId !== source.id) throw new Error("Datasource mismatch")
@@ -50,15 +51,18 @@ export function compileQuery(
     return `${field} ${operators[filter.operator]} ${addParameter(filter.value)}`
   })
 
-  const selected = query.fields.map((field) => quoteIdentifier(field, source.engine)).join(", ")
   const tableName = source.engine === "postgresql"
     ? `${quoteIdentifier(source.config.schema, source.engine)}.${quoteIdentifier(table.name, source.engine)}`
     : quoteIdentifier(table.name, source.engine)
+  const hint = source.engine === "mysql" ? " /*+ MAX_EXECUTION_TIME(5000) */" : ""
+  const conditions = where.length ? ` WHERE ${where.join(" AND ")}` : ""
+  if (resultMode === "count") {
+    return { sql: `SELECT${hint} COUNT(*) AS ${quoteIdentifier("count", source.engine)} FROM ${tableName}${conditions}`, parameters }
+  }
+  const selected = query.fields.map((field) => quoteIdentifier(field, source.engine)).join(", ")
   const order = query.orderBy
     ? ` ORDER BY ${quoteIdentifier(query.orderBy.field, source.engine)} ${query.orderBy.direction.toUpperCase()}`
     : ""
-  const hint = source.engine === "mysql" ? " /*+ MAX_EXECUTION_TIME(5000) */" : ""
-  const conditions = where.length ? ` WHERE ${where.join(" AND ")}` : ""
   const sql = `SELECT${hint} ${selected} FROM ${tableName}${conditions}${order} LIMIT ${query.limit} OFFSET ${query.offset}`
   return { sql, parameters }
 }
