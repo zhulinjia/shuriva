@@ -1,6 +1,4 @@
-// Run against the isolated browser fixture; it uses a real SQLite database and a mock model.
-// oxlint-disable-next-line no-unused-expressions
-async (page) => {
+export default async function runScenario(page, origin) {
     const context = await page
         .context()
         .browser()
@@ -12,8 +10,8 @@ async (page) => {
         if (!condition) throw new Error(message)
     }
     try {
-        await testPage.goto("http://127.0.0.1:4318/")
-        const info = await (await testPage.request.get("http://127.0.0.1:4318/test-info")).json()
+        await testPage.goto(`${origin}/`)
+        const info = await (await testPage.request.get(`${origin}/test-info`)).json()
         await testPage.getByLabel("管理员账号").fill("admin")
         await testPage.getByLabel("密码", { exact: true }).fill("shuriva")
         await testPage.getByRole("button", { name: "登录", exact: true }).click()
@@ -58,6 +56,20 @@ async (page) => {
             .click()
         assert((await testPage.getByLabel("表的业务说明").inputValue()) === "每条记录代表一笔订单", "Table note must persist")
         assert((await testPage.getByLabel("字段 amount 的业务说明").inputValue()) === "订单实付金额", "Field note must persist")
+        await testPage.route("**/api/datasources/*/schema", async (route) => {
+            const response = await route.fetch()
+            const schema = await response.json()
+            const orders = schema.tables.find((table) => table.name === "orders")
+            orders.columns = orders.columns.filter((column) => column.name !== "amount")
+            await route.fulfill({ response, json: schema })
+        }, { times: 1 })
+        const refresh = testPage.getByRole("button", { name: "刷新结构" })
+        const staleNote = testPage.getByText(/部分已保存的说明对应的表或字段暂不可见/)
+        await refresh.click()
+        await staleNote.waitFor()
+        await refresh.click()
+        await staleNote.waitFor({ state: "hidden" })
+        assert((await testPage.getByLabel("字段 amount 的业务说明").inputValue()) === "订单实付金额", "Restoring a column must retain its note")
         assert(!(await testPage.getByLabel("允许 AI 使用字段 amount").isChecked()), "Selected scope must persist")
         assert(await testPage.getByText("订单对应客户", { exact: true }).isVisible(), "Confirmed relation must persist")
         await testPage.getByLabel("表的业务说明").fill("尚未保存的输入")

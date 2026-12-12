@@ -2,19 +2,22 @@ import { createAnthropic } from "@ai-sdk/anthropic"
 import { createDeepSeek } from "@ai-sdk/deepseek"
 import { createOpenAI } from "@ai-sdk/openai"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
-import { generateText, Output, stepCountIs, ToolChoiceViolationError } from "ai"
-import type { AiConnectionResult } from "../../src/shared/ai-settings.js"
-import type { AiConfig } from "./contracts.js"
-import { aiFailure, classifyAiFailure } from "./failure.js"
+import { APICallError, generateText, NoObjectGeneratedError, NoOutputGeneratedError, Output, stepCountIs, ToolChoiceViolationError } from "ai"
+import { AI_PROVIDER_PRESETS } from "../../shared/ai-settings.js"
+import type { AiConnectionResult } from "../../shared/schemas/ai-settings.js"
+import type { AiConfig } from "./schemas/configuration.js"
+import { ServiceError } from "../errors.js"
+import { aiFailure, cancellationFailure } from "./failure.js"
 import { CONNECTION_TEST_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT } from "./prompt.js"
-import { confirmModelConnection, connectionReplySchema } from "./tools/confirm-model-connection.js"
+import { connectionReplySchema } from "./schemas/model-output.js"
+import { confirmModelConnection } from "./tools/confirm-model-connection.js"
 import { submitCountEdit } from "./tools/count-edit.js"
 import { submitWorkspaceDraft, submitWorkspaceDraftWithInteractions } from "./tools/submit-workspace-draft.js"
 import type { ModelOutputContract, WorkspaceToolRuntime } from "./tools/types.js"
+import { WORKSPACE_GENERATION_TIMEOUT_MS, type WorkspaceModel, type WorkspaceModelOptions } from "./workspace-model.js"
 import { MAX_WORKSPACE_TOOL_CALLS } from "./workspace-tools.js"
 
 const MAX_RESPONSE_BYTES = 2_000_000
-export const WORKSPACE_GENERATION_TIMEOUT_MS = 45_000
 const CONNECTION_TEST_TIMEOUT_MS = 15_000
 
 function createLanguageModel(config: AiConfig, beforeSend?: () => void) {
@@ -73,6 +76,34 @@ async function boundedFetch(input: RequestInfo | URL, init?: RequestInit): Promi
         statusText: response.statusText,
         headers,
     })
+}
+
+/** Inspect only error types and status codes; provider messages can contain secrets. */
+function classifyProviderFailure(error: unknown, signal: AbortSignal): ServiceError {
+    const chain: unknown[] = []
+    for (let current = error; current && chain.length < 8 && !chain.includes(current); ) {
+        chain.push(current)
+        current = typeof current === "object" && "cause" in current ? current.cause : undefined
+    }
+    const known = chain.find((item): item is ServiceError => item instanceof ServiceError)
+    if (known) return known
+    if (signal.aborted) return cancellationFailure(signal)
+    const apiError = chain.find(APICallError.isInstance)
+    if (apiError) {
+        const status = apiError.statusCode
+        if (status === 401) return aiFailure("ai_authentication_failed")
+        if (status === 403) return aiFailure("ai_access_denied")
+        if (status === 404) return aiFailure("ai_model_unavailable")
+        if (status === 429) return aiFailure("ai_rate_limited")
+        if (status === 408 || status === 504) return aiFailure("ai_timeout")
+        if (status !== undefined && status >= 500) return aiFailure("ai_provider_unavailable")
+        if (status !== undefined && status >= 400) return aiFailure("ai_request_rejected")
+        if (status !== undefined && status >= 200 && status < 300) return aiFailure("ai_invalid_response")
+    }
+    if (chain.some((item) => NoObjectGeneratedError.isInstance(item) || NoOutputGeneratedError.isInstance(item))) {
+        return aiFailure("ai_invalid_response")
+    }
+    return aiFailure("ai_connection_failed")
 }
 
 async function requestModelOutput<Input>(
@@ -144,7 +175,7 @@ async function requestModelOutput<Input>(
         if (runtime?.wasExceeded()) throw aiFailure("ai_tool_budget_exhausted")
         return result.output
     } catch (error) {
-        if (signal.aborted) throw classifyAiFailure(error, signal)
+        if (signal.aborted) throw classifyProviderFailure(error, signal)
         if (malformedCall) throw aiFailure("ai_invalid_tool_call")
         if (runtime?.wasExceeded()) throw aiFailure("ai_tool_budget_exhausted")
         if (ToolChoiceViolationError.isInstance(error)) {
@@ -155,7 +186,27 @@ async function requestModelOutput<Input>(
             }
             throw aiFailure(options.invalid)
         }
-        throw classifyAiFailure(error, signal)
+        throw classifyProviderFailure(error, signal)
+    }
+}
+
+export class ConfiguredWorkspaceModel implements WorkspaceModel {
+    readonly #config: AiConfig
+    readonly modelId: string
+    readonly supportsTools: boolean
+
+    constructor(config: AiConfig) {
+        this.#config = config
+        this.modelId = config.model
+        const preset = AI_PROVIDER_PRESETS.openai
+        this.supportsTools =
+            config.provider === "openai" &&
+            config.baseUrl.replace(/\/+$/, "") === preset.baseUrl &&
+            preset.models.some((id) => id === config.model)
+    }
+
+    request(context: unknown, options: WorkspaceModelOptions) {
+        return requestWorkspace(this.#config, context, undefined, { ...options, interactiveDraft: true })
     }
 }
 

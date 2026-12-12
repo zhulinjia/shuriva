@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { redactFilters, restoreFilters } from "../../server/ai/workspace-filter-values.js"
-import { workspaceDocumentSchema } from "../../src/shared/workspace-schema.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 const fixedStatus = "sample-fixed-status"

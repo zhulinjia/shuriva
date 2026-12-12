@@ -1,12 +1,12 @@
-# Shuriva 应用信息架构（当前实现）
+# Shuriva 应用信息架构
 
-> 状态：已实施。
->
-> 更新日期：2026-11-10。
->
-> 本文记录当前 React 应用的路由与页面职责。`DESIGN-BASELINE.md` 是 UI v0.2 原型的历史基线，不再代表应用入口结构。
+## Community 入口
 
----
+根路径 `/` 进入 `/community`。Community 使用已登录实例的真实数据源、已保存工作台和 AI 配置。目录中可用的操作以 Community 路由及其实际按钮为准。[应用路由](../../src/app/router.tsx) · [Community 入口](../../src/app/community/community-app.tsx)
+
+## 设计演示
+
+以下路线和操作记录设计演示的页面结构。演示从 `/workspaces` 进入，使用浏览器内的合成数据。[演示壳层](../../src/app/layout/app-shell.tsx)
 
 ## 1. 决策
 
@@ -23,7 +23,6 @@
 
 | 路由 | 页面 | 职责 |
 | --- | --- | --- |
-| `/` | 重定向 | 重定向到 `/workspaces`（`replace`） |
 | `/workspaces` | 我的工作台 | 搜索、按数据源筛选、打开、重命名、复制、删除工作台 |
 | `/workspaces/:workspaceId` | 业务工作台 | 日常查询、筛选、详情、多源状态，右侧常驻 AI 修改 |
 | `/create` | 创建工作台 | 描述需求、选择数据源、生成进度、草稿预览与 AI 对话、保存 |

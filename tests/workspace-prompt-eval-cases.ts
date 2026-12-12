@@ -1,9 +1,9 @@
 import { strict as assert } from "node:assert"
 import { join } from "node:path"
 import Database from "better-sqlite3"
-import type { GenerationInput } from "../server/ai/contracts.js"
+import type { GenerationInput } from "../shared/schemas/generation.js"
 import type { DatasourceService } from "../server/datasources/service.js"
-import { workspaceDocumentSchema, type WorkspaceDocument, type WorkspaceQuery } from "../src/shared/workspace-schema.js"
+import { workspaceDocumentSchema, type WorkspaceDocument, type WorkspaceQuery } from "../shared/schemas/workspace.js"
 
 export type WorkspacePromptEvalCase = {
     id: string

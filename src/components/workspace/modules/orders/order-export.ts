@@ -1,4 +1,4 @@
-import type { OrderRecord, Workspace } from "@/services"
+import type { OrderRecord, Workspace } from "@/services/mock"
 
 const ORDERS_CSV_FILENAME = "shuriva-orders-mock.csv"
 

@@ -1,12 +1,12 @@
 import { Link2, Lock, Settings2, ShieldCheck } from "lucide-react"
 import { useState } from "react"
-import type { BindingKey, Datasource, Workspace, WorkspaceConfig, WorkspaceDataset } from "@/services"
+import type { BindingKey, Datasource, Workspace, WorkspaceConfig, WorkspaceDataset } from "@/services/mock"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { sourceForBinding } from "./module-shared/binding-source"
 import { ActivityModule } from "./modules/activity/activity-module"
 import { CustomerDirectoryModule, CustomerProfileModule } from "./modules/customers/customer-module"
-import { OrderControl } from "./modules/orders/order-controls"
+import { OrderControls } from "./modules/orders/order-controls"
 import { OrdersSection } from "./modules/orders/orders-section"
 import { WorkspaceMetric } from "./modules/orders/orders-summary"
 import { OrdersViewProvider } from "./modules/orders/orders-view-provider"
@@ -97,10 +97,7 @@ export function WorkspaceRenderer({
             <div className={workspace.kind === "customer" ? "workspace-content workspace-content-customer" : "workspace-content"}>
               <div className="workspace-primary">
                 <div className="workspace-filters">
-                  <OrderControl type="order-search" structural={structural} onConfigChange={onConfigChange} />
-                  <OrderControl type="order-days" structural={structural} onConfigChange={onConfigChange} />
-                  <OrderControl type="order-channel" structural={structural} onConfigChange={onConfigChange} />
-                  <OrderControl type="order-sort" structural={structural} onConfigChange={onConfigChange} />
+                  <OrderControls structural={structural} onConfigChange={onConfigChange} />
                 </div>
                 {renderBlock("orders")}
                 {workspace.kind === "customer" && workspace.config.showActivity ? renderBlock("activity") : null}

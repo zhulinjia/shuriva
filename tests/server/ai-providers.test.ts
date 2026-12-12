@@ -3,8 +3,8 @@ import { createServer } from "node:http"
 import type { ServerResponse } from "node:http"
 import { test } from "node:test"
 import type { TestContext } from "node:test"
-import { AI_PROVIDER_PRESETS, initialAiModels } from "../../src/shared/ai-settings.js"
-import { workspaceDocumentSchema } from "../../src/shared/workspace-schema.js"
+import { AI_PROVIDER_PRESETS, initialAiModels } from "../../shared/ai-settings.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
@@ -242,7 +242,7 @@ test("legacy configurations stay custom and switching protocol cannot reuse a sa
     const legacy = storage.seal({ baseUrl: model.baseUrl, model: "legacy-model", apiKey: "legacy-secret" })
     storage.db.prepare("INSERT INTO settings(key, value) VALUES ('ai', ?)").run(legacy)
     const settings = await app.inject({ method: "GET", url: "/api/settings/ai", headers: { cookie } })
-    assert.deepEqual(settings.json(), { configured: true, provider: "custom", baseUrl: model.baseUrl, model: "legacy-model" })
+    assert.deepEqual(settings.json(), { configured: true, provider: "custom", baseUrl: model.baseUrl, model: "legacy-model", revision: 0 })
     assert.deepEqual(storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get(), { value: legacy })
     for (const [url, method] of [
         ["/api/settings/ai/test", "POST"],
@@ -456,12 +456,13 @@ test("all registered model IDs reach their native SDK unchanged and per-request 
     const generateDefault = () => write("/api/ai/generate", { instruction: "Show records", datasourceIds: [sourceId] })
     assert.equal((await generateDefault()).statusCode, 200)
     assert.equal(model.calls.at(-1)?.body.model, "gpt-5.4-mini")
-    const profile = { provider: "openai", baseUrl: model.baseUrl, defaultModel: "gpt-5.4", models: initialAiModels("openai") }
+    const profile = { provider: "openai", baseUrl: model.baseUrl, defaultModel: "gpt-5.4", models: initialAiModels("openai"),
+        revision: beforeSelections.providers.find((item: { provider: string }) => item.provider === "openai").revision }
     const saved = await write("/api/settings/ai/providers", profile, "PUT")
     assert.equal(saved.statusCode, 200)
     assert.equal((await generateDefault()).statusCode, 200)
     assert.equal(model.calls.at(-1)?.body.model, "gpt-5.4")
-    const disabled = { ...profile, models: profile.models.map((item) => ({ ...item, enabled: item.id !== "gpt-5.4-mini" })) }
+    const disabled = { ...profile, revision: saved.json().providers.find((item: { provider: string }) => item.provider === "openai").revision, models: profile.models.map((item) => ({ ...item, enabled: item.id !== "gpt-5.4-mini" })) }
     assert.equal((await write("/api/settings/ai/providers", disabled, "PUT")).statusCode, 200)
     const count = model.calls.length
     for (const aiModel of [
@@ -502,7 +503,7 @@ test("model lists enforce unique IDs, enabled defaults, endpoint key boundaries 
         { ...payload, models: [{ ...payload.models[0], apiKey: "nested-key" }] },
     ])
         assert.equal((await write(invalid)).statusCode, 400)
-    const changedEndpoint = await write({ ...payload, apiKey: undefined, baseUrl: "http://127.0.0.1:2/v1" })
+    const changedEndpoint = await write({ ...payload, revision: 1, apiKey: undefined, baseUrl: "http://127.0.0.1:2/v1" })
     assert.equal(changedEndpoint.json().code, "ai_key_endpoint_changed")
     const changedProvider = await write({ ...payload, apiKey: undefined, provider: "anthropic" })
     assert.equal(changedProvider.json().code, "ai_key_provider_changed")
@@ -538,6 +539,7 @@ test("v2 provider configurations upgrade on write without losing keys, defaults 
         payload: {
             provider: "openai",
             baseUrl: openai.baseUrl,
+            revision: openai.revision,
             models: openai.models,
             defaultModel: openai.defaultModel,
         },

@@ -8,8 +8,8 @@ import {
   TriangleAlert,
   Users,
 } from "lucide-react"
-import type { BindingKey, Datasource, Workspace } from "@/services"
-import { getBindingTable, isBindingCompatible } from "@/services"
+import type { BindingKey, Datasource, Workspace } from "@/services/mock"
+import { getBindingTable, isBindingCompatible } from "@/services/mock"
 import { cn } from "@/lib/utils"
 import { BINDING_LABELS, requiredBindings } from "@/lib/workspace-draft"
 import { Badge } from "@/components/ui/badge"

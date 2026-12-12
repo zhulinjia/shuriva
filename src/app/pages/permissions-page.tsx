@@ -15,7 +15,7 @@ import type {
   PermissionPolicy,
   RoleId,
   RowScope,
-} from "@/services"
+} from "@/services/mock"
 import {
   useDatasources,
   usePermissionPolicies,

@@ -1,5 +1,5 @@
 import { Database } from "lucide-react"
-import type { Datasource, ModuleAccess } from "@/services"
+import type { Datasource, ModuleAccess } from "@/services/mock"
 import { Button } from "@/components/ui/button"
 import { UsageTrend } from "../../usage-trend"
 import {

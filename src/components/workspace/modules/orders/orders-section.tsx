@@ -1,6 +1,6 @@
 import { Database, Download } from "lucide-react"
 import { useState } from "react"
-import type { Datasource, Workspace } from "@/services"
+import type { Datasource, Workspace } from "@/services/mock"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import {
@@ -12,7 +12,7 @@ import { buildOrdersCsv, downloadOrdersCsv } from "./order-export"
 import { ORDER_PAGE_SIZE } from "./order-selectors"
 import { OrderDetailDrawer } from "./order-detail-drawer"
 import { OrdersTable } from "./orders-table"
-import { useOrdersView } from "./orders-view-context"
+import { OrdersTableContext, useOrdersView } from "./orders-view-context"
 
 type ExportFeedback = {
   tone: "success" | "danger"
@@ -39,7 +39,6 @@ export function OrdersSection({
     policy,
     orders,
     access,
-    available,
     canExport,
     showCost,
     currentPage,
@@ -48,7 +47,8 @@ export function OrdersSection({
     filtered,
     setPage,
     resetFilters,
-  } = useOrdersView()
+  } = useOrdersView(OrdersTableContext)
+  const available = access.ok
   const [orderId, setOrderId] = useState<string | null>(null)
   const [exportState, setExportState] = useState<ExportFeedback | null>(null)
 
@@ -141,7 +141,7 @@ export function OrdersSection({
             <OrdersTable
               orders={paged}
               showCost={showCost}
-              onOpen={(order) => setOrderId(order.id)}
+              onOpen={setOrderId}
               onResetFilters={resetFilters}
             />
 

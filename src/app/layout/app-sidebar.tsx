@@ -7,6 +7,7 @@ import {
 } from "lucide-react"
 import { Link, useLocation } from "react-router"
 import { getPrimaryNav, SETTINGS_NAV_ITEM, type NavItem } from "@/app/navigation"
+import { BrandGlyph } from "@/components/layout/brand-glyph"
 import { useWorkspaces } from "@/hooks/use-workspaces"
 import { useDemoStore } from "@/stores/demo-store"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
@@ -29,21 +30,6 @@ import {
   SidebarSeparator,
   useSidebar,
 } from "@/components/ui/sidebar"
-
-export function BrandGlyph() {
-  return (
-    <svg viewBox="0 0 24 24" className="size-4.5" fill="none" aria-hidden="true">
-      <path d="M12 3 21 8l-9 5-9-5 9-5Z" fill="currentColor" />
-      <path
-        d="m3 12 9 5 9-5M3 16l9 5 9-5"
-        stroke="currentColor"
-        strokeWidth="1.8"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
-}
 
 function isNavActive(pathname: string, item: Pick<NavItem, "to" | "end">) {
   if (item.end) return pathname === item.to

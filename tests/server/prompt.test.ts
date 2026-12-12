@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises"
 import { test } from "node:test"
 import { requestWorkspace } from "../../server/ai/provider.js"
 import { ServiceError } from "../../server/errors.js"
-import { workspaceDocumentSchema } from "../../src/shared/workspace-schema.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { documentFor } from "./fixture.js"
 
@@ -42,7 +42,7 @@ test("the AI provider sends the workflow prompt and receives a single validated 
     assert.equal(requests.length, 1)
     const system = requests[0]?.messages.find((message) => message.role === "system")
     const user = requests[0]?.messages.find((message) => message.role === "user")
-    const markdown = await readFile(new URL("../../server/ai/workspace-prompt.md", import.meta.url), "utf8")
+    const markdown = await readFile(new URL("../../server/ai/prompts/workspace-prompt.md", import.meta.url), "utf8")
     assert.ok(system)
     assert.equal(system.content, markdown.trim())
     assert.match(system.content, /工作流程/)

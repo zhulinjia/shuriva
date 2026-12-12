@@ -1,9 +1,6 @@
-// Start a fresh isolated fixture with SHURIVA_BROWSER_FIXTURE_PORT=4619 pnpm demo.
-// Run with playwright-cli -s=shuriva-count run-code --filename=tests/workspace-count.browser.js.
-// oxlint-disable-next-line no-unused-expressions -- Playwright CLI evaluates this function directly.
-async (page) => {
-    const origin = "http://127.0.0.1:4619"
+export default async function runScenario(page, origin) {
     const context = await page.context().browser().newContext({ viewport: { width: 1440, height: 900 } })
+    context.setDefaultTimeout(12_000)
     const view = await context.newPage()
     view.setDefaultTimeout(10_000)
     const main = view.locator("#main-content")
@@ -88,7 +85,7 @@ async (page) => {
         assert(persisted.display.props.threshold === 10 && persisted.filtersFrom.tableId === "orders-list", "Save lost the alert configuration")
         await button(main, "保存工作台").waitFor({ state: "hidden" })
         await view.reload()
-        await button(main, "订单统计工作台").click()
+        await main.getByRole("heading", { name: "订单统计工作台", exact: true }).waitFor()
         await expectCount(10)
         assert(await status.inputValue() === "open", "Reopening must restore the saved default filter")
 

@@ -1,13 +1,14 @@
 import { strict as assert } from "node:assert"
 import { test } from "node:test"
 import Database from "better-sqlite3"
-import { generateWorkspace } from "../../server/ai/service.js"
-import { createDatasourceService } from "../../server/datasources/service.js"
+import { ConfiguredWorkspaceModel } from "../../server/ai/provider.js"
+import type { WorkspaceModel } from "../../server/ai/workspace-model.js"
+import { WorkspaceGenerator } from "../../server/ai/service.js"
+import { createApplication } from "../../server/application.js"
 import { ServiceError } from "../../server/errors.js"
 import { executeWorkspaceComponent } from "../../server/workspaces/runtime.js"
-import { createWorkspaceStore } from "../../server/workspaces/store.js"
-import { AI_PROVIDER_PRESETS } from "../../src/shared/ai-settings.js"
-import { workspaceDocumentSchema } from "../../src/shared/workspace-schema.js"
+import { AI_PROVIDER_PRESETS } from "../../shared/ai-settings.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { createWorkspaceScenarioData } from "../fixtures/workspace-scenario-data.js"
 import { createFixture } from "./fixture.js"
 
@@ -29,7 +30,7 @@ function completion(message: object, finishReason: "tool_calls" | "stop") {
 
 async function scopedSources(t: Parameters<typeof createFixture>[0]) {
     const { storage, directory } = await createFixture(t)
-    const sources = createDatasourceService(storage)
+    const { sources, workspaces } = createApplication(storage)
     const { ordersPath, servicesPath } = createWorkspaceScenarioData(directory)
     const sales = await sources.create({ name: "样例销售", engine: "sqlite", config: { path: ordersPath } })
     const services = await sources.create({ name: "范围外客户库", engine: "sqlite", config: { path: servicesPath } })
@@ -42,11 +43,16 @@ async function scopedSources(t: Parameters<typeof createFixture>[0]) {
             tables: [{ name: "sales_orders", columns: ["order_key", "reference_code", "fulfillment_state"] }],
         },
     })
-    return { storage, sources, sales, services }
+    const generator = new WorkspaceGenerator(sources, () => new ConfiguredWorkspaceModel(config))
+    return { sources, workspaces, sales, services, generator }
+}
+
+function stubGenerator(sources: ConstructorParameters<typeof WorkspaceGenerator>[0], request: WorkspaceModel["request"]) {
+    return new WorkspaceGenerator(sources, () => ({ supportsTools: false, request }))
 }
 
 test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draft bindings before final validation", async (t) => {
-    const { storage, sources, sales, services } = await scopedSources(t)
+    const { sales, services, generator } = await scopedSources(t)
     const current = workspaceDocumentSchema.parse({
         version: 2,
         title: "销售记录",
@@ -95,12 +101,11 @@ test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draf
         }
     })
     const observed: string[] = []
-    const generated = await generateWorkspace(storage, sources, {
+    const generated = await generator.generate({
         instruction: "只把工作台标题改成已审核的销售记录。",
         datasourceIds: [sales.id],
         current,
     }, {
-        config,
         onToolEvent: ({ tool, code }) => observed.push(`${tool}:${code}`),
     })
     assert.equal(generated.title, "已审核的销售记录")
@@ -124,9 +129,8 @@ test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draf
 })
 
 test("OpenAI toolbox bounds unknown tool calls and preserves the previously saved document", async (t) => {
-    const { storage, sources, sales } = await scopedSources(t)
-    const workspaces = createWorkspaceStore(storage)
-    const saved = workspaces.create(workspaceDocumentSchema.parse({
+    const { workspaces, sales, generator } = await scopedSources(t)
+    const saved = await workspaces.create(workspaceDocumentSchema.parse({
         version: 1,
         title: "已保存的订单",
         queries: [{ id: "orders", datasourceId: sales.id, table: "sales_orders", fields: ["reference_code"] }],
@@ -138,19 +142,19 @@ test("OpenAI toolbox bounds unknown tool calls and preserves the previously save
         return completion({ content: null, tool_calls: [toolCall(1, "unregistered_tool", {})] }, "tool_calls")
     })
     await assert.rejects(
-        generateWorkspace(storage, sources, {
+        generator.generate({
             instruction: "修改订单记录表",
             datasourceIds: [sales.id],
             current: saved.document,
-        }, { config }),
+        }),
         (error: unknown) => error instanceof ServiceError && error.reason === "ai_invalid_tool_call",
     )
     assert.equal(requests, 1)
-    assert.deepEqual(workspaces.get(saved.id), saved)
+    assert.deepEqual(workspaces.requireWorkspace(saved.id), saved)
 })
 
 test("a large batch of tool calls shares one execution budget", async (t) => {
-    const { storage, sources, sales } = await scopedSources(t)
+    const { sales, generator } = await scopedSources(t)
     const observed: string[] = []
     const fetch = t.mock.method(globalThis, "fetch", async () =>
         completion({
@@ -159,8 +163,7 @@ test("a large batch of tool calls shares one execution budget", async (t) => {
         }, "tool_calls"),
     )
     await assert.rejects(
-        generateWorkspace(storage, sources, { instruction: "查看订单数据集", datasourceIds: [sales.id] }, {
-            config,
+        generator.generate({ instruction: "查看订单数据集", datasourceIds: [sales.id] }, {
             onToolEvent: ({ code }) => observed.push(code),
         }),
         (error: unknown) => error instanceof ServiceError && error.reason === "ai_tool_budget_exhausted",
@@ -170,7 +173,7 @@ test("a large batch of tool calls shares one execution budget", async (t) => {
 })
 
 test("a date range draft starts unfiltered and rejects new placeholders and duplicated controls", async (t) => {
-    const { storage, sources, services } = await scopedSources(t)
+    const { sources, services, generator } = await scopedSources(t)
     const query = {
         id: "subscriptions",
         datasourceId: services.id,
@@ -197,10 +200,10 @@ test("a date range draft starts unfiltered and rejects new placeholders and dupl
     t.mock.method(globalThis, "fetch", async () => completion({ content: JSON.stringify(replies.shift()) }, "stop"))
 
     const diagnostics: unknown[] = []
-    const generate = () => generateWorkspace(storage, sources, {
+    const generate = () => generator.generate({
         instruction: "显示订阅编号和到期日期，用户可自行选择起止日期。",
         datasourceIds: [services.id],
-    }, { config, onDraftRejected: (issues) => diagnostics.push(...issues) })
+    }, { onDraftRejected: (issues) => diagnostics.push(...issues) })
     const invalidWorkspace = (error: unknown) => error instanceof ServiceError && error.reason === "ai_invalid_workspace"
     await assert.rejects(generate(), invalidWorkspace)
     await assert.rejects(generate(), invalidWorkspace)
@@ -220,7 +223,7 @@ test("a date range draft starts unfiltered and rejects new placeholders and dupl
 })
 
 test("editing a saved draft preserves its protected values and existing controls", async (t) => {
-    const { storage, sources, services } = await scopedSources(t)
+    const { services, generator } = await scopedSources(t)
     const current = workspaceDocumentSchema.parse({
         version: 2,
         title: "旧订阅表",
@@ -250,16 +253,16 @@ test("editing a saved draft preserves its protected values and existing controls
         return completion({ content: JSON.stringify(renamed) }, "stop")
     })
 
-    const updated = await generateWorkspace(storage, sources, {
+    const updated = await generator.generate({
         instruction: "只修改标题",
         datasourceIds: [services.id],
         current,
-    }, { config })
+    })
     assert.deepEqual(updated, { ...current, title: "新订阅表" })
 })
 
 test("narrowing AI visibility between model requests stops the next outbound request", async (t) => {
-    const { storage, sources, sales } = await scopedSources(t)
+    const { sources, sales, generator } = await scopedSources(t)
     const fetch = t.mock.method(globalThis, "fetch", async () => {
         await sources.updateMetadata(sales.id, {
             revision: 1,
@@ -273,14 +276,14 @@ test("narrowing AI visibility between model requests stops the next outbound req
     })
 
     await assert.rejects(
-        generateWorkspace(storage, sources, { instruction: "查看订单", datasourceIds: [sales.id] }, { config }),
+        generator.generate({ instruction: "查看订单", datasourceIds: [sales.id] }),
         (error: unknown) => error instanceof ServiceError && error.code === "conflict" && error.reason === "ai_source_scope_changed",
     )
     assert.equal(fetch.mock.callCount(), 1)
 })
 
 test("removing a selected source before the model completes rejects its draft", async (t) => {
-    const { storage, sources, sales } = await scopedSources(t)
+    const { sources, sales, generator } = await scopedSources(t)
     const draft = {
         version: 2,
         title: "订单记录",
@@ -288,19 +291,19 @@ test("removing a selected source before the model completes rejects its draft", 
         components: [{ id: "orders", type: "table", title: "订单", queryId: "orders" }],
     }
     const fetch = t.mock.method(globalThis, "fetch", async () => {
-        sources.remove(sales.id)
+        await sources.remove(sales.id)
         return completion({ content: JSON.stringify(draft) }, "stop")
     })
 
     await assert.rejects(
-        generateWorkspace(storage, sources, { instruction: "查看订单", datasourceIds: [sales.id] }, { config }),
+        generator.generate({ instruction: "查看订单", datasourceIds: [sales.id] }),
         (error: unknown) => error instanceof ServiceError && error.code === "conflict" && error.reason === "ai_source_scope_changed",
     )
     assert.equal(fetch.mock.callCount(), 1)
 })
 
 test("targeted count edits preflight the same bounded patch that is applied on final submission", async (t) => {
-    const { storage, sources, sales } = await scopedSources(t)
+    const { sources, sales, generator } = await scopedSources(t)
     const current = workspaceDocumentSchema.parse({
         version: 2, title: "其他页面的标题",
         queries: [{
@@ -338,33 +341,30 @@ test("targeted count edits preflight the same bounded patch that is applied on f
             default: return completion({ content: JSON.stringify(patch) }, "stop")
         }
     })
-    const draft = await generateWorkspace(storage, sources, input, { config, onToolEvent: ({ code }) => events.push(code) })
+    const draft = await generator.generate(input, { onToolEvent: ({ code }) => events.push(code) })
     assert.deepEqual(events, ["invalid_draft", "invalid_draft", "ok"])
     assert.deepEqual(draft, { ...current, components: current.components.map((c) => c.id === "alert" ? { ...c, ...patch } : c) })
 
     const inputError = (e: unknown) => e instanceof ServiceError && e.code === "invalid_input"
-    await assert.rejects(generateWorkspace(storage, sources, { ...input, current: undefined }, { config }), inputError)
+    await assert.rejects(generator.generate({ ...input, current: undefined }), inputError)
     for (const id of ["list", "absent"]) {
-        await assert.rejects(generateWorkspace(storage, sources, { ...input, targetComponentId: id }, { config }), inputError)
+        await assert.rejects(generator.generate({ ...input, targetComponentId: id }), inputError)
     }
     assert.equal(calls, 4)
 
     const invalidOutput = (e: unknown) => e instanceof ServiceError && e.reason === "ai_invalid_workspace"
     for (const invalid of [current, { filtersFrom: {} }, { queryId: "orders" }, { display: { type: "threshold-alert", props: { threshold: -1 } } }]) {
-        await assert.rejects(generateWorkspace(storage, sources, input, { config, request: async () => invalid }), invalidOutput)
+        await assert.rejects(stubGenerator(sources, async () => invalid).generate(input), invalidOutput)
     }
     const filter = { field: "fulfillment_state", operator: "eq", value: "paid" }
-    await assert.rejects(generateWorkspace(storage, sources, { ...input, instruction: "只统计 unpaid" }, {
-        config, request: async () => ({ filters: [filter] }),
-    }), (e: unknown) => e instanceof ServiceError && e.reason === "ai_unconfirmed_filter_value")
-    const filtered = await generateWorkspace(storage, sources, { ...input, instruction: "只统计 paid" }, {
-        config, request: async () => ({ filters: [filter] }),
-    })
+    const filterGenerator = stubGenerator(sources, async () => ({ filters: [filter] }))
+    await assert.rejects(filterGenerator.generate({ ...input, instruction: "只统计 unpaid" }), (e: unknown) => e instanceof ServiceError && e.reason === "ai_unconfirmed_filter_value")
+    const filtered = await filterGenerator.generate({ ...input, instruction: "只统计 paid" })
     assert.deepEqual(filtered, { ...current, components: current.components.map((c) => c.id === "alert" ? { ...c, filters: [filter] } : c) })
 })
 
 test("whole-workspace editing keeps protected filter values bound to their own count card", async (t) => {
-    const { storage, sources, sales } = await scopedSources(t)
+    const { sources, sales } = await scopedSources(t)
     const filter = (value: string) => ({ field: "fulfillment_state", operator: "eq", value })
     const current = workspaceDocumentSchema.parse({
         version: 2, title: "统计",
@@ -374,16 +374,15 @@ test("whole-workspace editing keeps protected filter values bound to their own c
         })),
     })
     const input = { instruction: "修改标题", current, datasourceIds: [sales.id] }
-    const run = (misplace: boolean) => generateWorkspace(storage, sources, input, {
-        config, request: async (_config, context) => {
+    const run = (misplace: boolean) =>
+        stubGenerator(sources, async (context) => {
             const data = (context as { current: typeof current }).current
             assert.ok(!JSON.stringify(data).includes("private-"))
             const [first, second] = data.components
             if (!first || first.type !== "count" || !second || second.type !== "count") throw new Error("missing count cards")
             if (misplace) [first.filters, second.filters] = [second.filters, first.filters]
             return { ...data, title: "新标题" }
-        },
-    })
+        }).generate(input)
     assert.deepEqual(await run(false), { ...current, title: "新标题" })
     await assert.rejects(run(true), (e: unknown) => e instanceof ServiceError && e.reason === "ai_invalid_workspace")
 })
@@ -394,7 +393,7 @@ test("AI count conditions require field-compatible values grounded in the instru
     const db = new Database(file)
     db.exec("CREATE TABLE payments(label TEXT, code INTEGER, settled BOOLEAN, documented_code INTEGER, documented_flag BOOLEAN)")
     db.close()
-    const sources = createDatasourceService(storage)
+    const { sources } = createApplication(storage)
     const source = await sources.create({ name: "付款测试", engine: "sqlite", config: { path: file } })
     await sources.updateMetadata(source.id, {
         revision: 0, aiScope: { mode: "all", tables: [] }, relations: [],
@@ -409,9 +408,10 @@ test("AI count conditions require field-compatible values grounded in the instru
     })
     const run = (field: string, value: string | number | boolean | null, instruction: string, targeted = true, operator = "eq") => {
         const filters = [{ field, value, operator }]
-        return generateWorkspace(storage, sources, {
-            current, instruction, datasourceIds: [source.id], targetComponentId: targeted ? "count" : undefined,
-        }, { config, request: async () => targeted ? { filters } : { ...current, components: [{ ...current.components[0], filters }] } })
+        const generator = stubGenerator(sources, async () =>
+            targeted ? { filters } : { ...current, components: [{ ...current.components[0], filters }] },
+        )
+        return generator.generate({ current, instruction, datasourceIds: [source.id], targetComponentId: targeted ? "count" : undefined })
     }
     const unknownValue = (e: unknown) => e instanceof ServiceError && e.reason === "ai_unconfirmed_filter_value"
     for (const value of [0, false]) {

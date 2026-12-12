@@ -1,6 +1,7 @@
-import { hash } from "argon2"
+import { AdminAccountChange } from "./auth/admin-account.js"
 import { createInterface } from "node:readline/promises"
 import { stdin, stdout } from "node:process"
+import { AuthStore } from "./auth/store.js"
 import { createStorage } from "./storage.js"
 
 async function secret(prompt: string): Promise<string> {
@@ -51,37 +52,28 @@ async function secret(prompt: string): Promise<string> {
 }
 
 async function main() {
+  if (!stdin.isTTY) throw new Error("Administrator setup requires an interactive terminal")
   const storage = createStorage()
   try {
-    const existing = storage.db.prepare("SELECT username FROM admin WHERE id = 1").get() as { username: string } | undefined
-    const reset = process.argv[2] === "reset-password"
-    if (existing && !reset) throw new Error("An administrator already exists. Use admin reset-password to recover access.")
-    if (!existing && reset) throw new Error("No administrator exists yet")
-    let username = existing?.username
+    const change = new AdminAccountChange(new AuthStore(storage.db), process.argv[2] === "reset-password")
+    let username = change.username
     if (!username) {
       const input = createInterface({ input: stdin, output: stdout })
+      const closed = new AbortController()
+      input.once("close", () => closed.abort())
       try {
-        username = (await input.question("Administrator username: ")).trim()
+        username = (await input.question("Administrator username: ", { signal: closed.signal })).trim()
       } finally {
         input.close()
       }
-      if (!username || username.length > 120) throw new Error("Invalid username")
     }
     const password = await secret("Password (at least 12 characters): ")
     const confirmation = await secret("Confirm password: ")
-    if (password.length < 12 || password !== confirmation) {
-      throw new Error("Passwords do not match or are outside the permitted length")
-    }
-    const passwordHash = await hash(password)
-    storage.db.transaction(() => {
-      storage.db.prepare(
-        "INSERT INTO admin(id, username, password_hash) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET username=excluded.username, password_hash=excluded.password_hash",
-      ).run(username, passwordHash)
-      storage.db.prepare("DELETE FROM sessions").run()
-    })()
+    if (password !== confirmation) throw new Error("Passwords do not match")
+    await change.save(username, password)
     stdout.write("Administrator credentials saved. Existing sessions were revoked.\n")
   } finally {
-    storage.db.close()
+    storage.close()
   }
 }
 

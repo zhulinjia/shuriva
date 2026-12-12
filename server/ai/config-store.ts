@@ -1,41 +1,10 @@
-import { z } from "zod"
 import type { ReadableStorage, Storage } from "../storage.js"
-import { aiProviderSchema, initialAiModels } from "../../src/shared/ai-settings.js"
-import type {
-    AiModelSelection,
-    AiProvider,
-    AiProvidersState,
-    AiProviderSettingsInput,
-    AiSettingsInput,
-    PublicAiSettings,
-} from "../../src/shared/ai-settings.js"
-import { aiConfigSchema, aiProviderConfigSchema } from "./contracts.js"
-import type { AiConfig, AiProviderConfig } from "./contracts.js"
-import { aiFailure } from "./failure.js"
-
-const configurationSchema = z
-    .object({
-        version: z.literal(3),
-        activeProvider: aiProviderSchema.nullable(),
-        profiles: z.partialRecord(aiProviderSchema, aiProviderConfigSchema),
-    })
-    .strict()
-    .superRefine((state, context) => {
-        for (const [provider, config] of Object.entries(state.profiles)) {
-            if (config?.provider !== provider) context.addIssue({ code: "custom", message: "Provider configuration mismatch" })
-        }
-        if (state.activeProvider && !state.profiles[state.activeProvider]) {
-            context.addIssue({ code: "custom", message: "Active provider has no configuration" })
-        }
-    })
-type Configuration = z.infer<typeof configurationSchema>
-const previousConfigurationSchema = z
-    .object({
-        version: z.literal(2),
-        activeProvider: aiProviderSchema.nullable(),
-        profiles: z.partialRecord(aiProviderSchema, aiConfigSchema),
-    })
-    .strict()
+import { initialAiModels } from "../../shared/ai-settings.js"
+import type { AiProvider, AiSettingsInput } from "../../shared/schemas/ai-settings.js"
+import {
+    aiConfigSchema, configurationSchema, previousConfigurationSchema, type AiConfig, type AiProviderConfig, type Configuration,
+} from "./schemas/configuration.js"
+import { defaultConfig, updateLegacyConfig } from "./settings-policy.js"
 
 function upgradeProfile(config: AiConfig): AiProviderConfig {
     return {
@@ -72,111 +41,31 @@ function writeConfiguration(storage: Storage, state: Configuration): void {
         .run(storage.seal(configurationSchema.parse(state)))
 }
 
-export function readAiConfig(storage: ReadableStorage, provider?: AiProvider): AiConfig | null {
-    const state = readConfiguration(storage)
-    const selected = provider ?? state.activeProvider
-    const profile = selected ? state.profiles[selected] : null
-    return profile ? runtimeConfig(profile, profile.defaultModel) : null
-}
+export class AiSettingsStore {
+    readonly #storage: Storage
 
-function runtimeConfig(profile: AiProviderConfig, model: string): AiConfig {
-    return { provider: profile.provider, baseUrl: profile.baseUrl, apiKey: profile.apiKey, model }
-}
+    constructor(storage: Storage) {
+        this.#storage = storage
+    }
 
-export function selectAiConfig(storage: Storage, selection?: AiModelSelection): AiConfig {
-    const state = readConfiguration(storage)
-    const provider = selection?.provider ?? state.activeProvider
-    const profile = provider ? state.profiles[provider] : null
-    if (!profile) throw aiFailure(selection ? "ai_provider_not_configured" : "ai_not_configured")
-    const model = selection?.modelId ?? profile.defaultModel
-    if (!profile.models.some((item) => item.id === model && item.enabled)) throw aiFailure("ai_model_not_enabled")
-    return runtimeConfig(profile, model)
-}
+    read() {
+        return readConfiguration(this.#storage)
+    }
 
-export function saveAiConfig(storage: Storage, config: AiConfig): void {
-    storage.db
-        .transaction(() => {
-            const state = readConfiguration(storage)
-            const previous = state.profiles[config.provider]
-            const models =
-                previous?.models.map((model) => (model.id === config.model ? { ...model, enabled: true } : model)) ??
-                initialAiModels(config.provider, config.model)
-            if (!models.some((model) => model.id === config.model)) models.push({ id: config.model, label: config.model, enabled: true })
-            state.profiles[config.provider] = {
-                provider: config.provider,
-                baseUrl: config.baseUrl,
-                apiKey: config.apiKey,
-                models,
-                defaultModel: config.model,
-            }
-            state.activeProvider ??= config.provider
-            writeConfiguration(storage, state)
-        })
-        .immediate()
-}
-
-export function saveAiProviderSettings(storage: Storage, input: AiProviderSettingsInput): AiProvidersState {
-    return storage.db
-        .transaction(() => {
-            const state = readConfiguration(storage)
-            const apiKey = resolveCredential(state, input)
-            state.profiles[input.provider] = aiProviderConfigSchema.parse({ ...input, apiKey })
-            state.activeProvider ??= input.provider
-            writeConfiguration(storage, state)
-            return publicProviders(state)
-        })
-        .immediate()
-}
-
-export function publicAiConfig(config: AiConfig | null): PublicAiSettings {
-    if (!config) return { configured: false }
-    return { configured: true, provider: config.provider, baseUrl: config.baseUrl, model: config.model }
-}
-
-/** A stored credential is never reused at a different service endpoint. */
-export function resolveAiConfig(storage: Storage, input: AiSettingsInput): AiConfig {
-    return aiConfigSchema.parse({ ...input, apiKey: resolveCredential(readConfiguration(storage), input) })
-}
-
-function resolveCredential(state: Configuration, input: { provider: AiProvider; baseUrl: string; apiKey?: string }): string {
-    if (input.apiKey) return input.apiKey
-    const saved = state.profiles[input.provider]
-    if (!saved) throw aiFailure(state.activeProvider ? "ai_key_provider_changed" : "ai_key_required")
-    if (saved.baseUrl !== input.baseUrl) throw aiFailure("ai_key_endpoint_changed")
-    return saved.apiKey
-}
-
-function publicProviders(state: Configuration): AiProvidersState {
-    return {
-        activeProvider: state.activeProvider,
-        providers: aiProviderSchema.options.map((provider) => {
-            const profile = state.profiles[provider]
-            return profile
-                ? {
-                      configured: true as const,
-                      provider,
-                      baseUrl: profile.baseUrl,
-                      model: profile.defaultModel,
-                      models: profile.models,
-                      defaultModel: profile.defaultModel,
-                  }
-                : { configured: false as const, provider }
-        }),
+    change<T>(apply: (state: Configuration) => T): T {
+        return this.#storage.db.transaction(() => {
+            const state = this.read()
+            const result = apply(state)
+            writeConfiguration(this.#storage, state)
+            return result
+        }).immediate()
     }
 }
 
-export function readAiProviders(storage: Storage): AiProvidersState {
-    return publicProviders(readConfiguration(storage))
+export function readAiConfig(storage: ReadableStorage, provider?: AiProvider): AiConfig | null {
+    return defaultConfig(readConfiguration(storage), provider)
 }
 
-export function activateAiProvider(storage: Storage, provider: AiProvider): AiProvidersState {
-    return storage.db
-        .transaction(() => {
-            const state = readConfiguration(storage)
-            if (!state.profiles[provider]) throw aiFailure("ai_provider_not_configured")
-            state.activeProvider = provider
-            writeConfiguration(storage, state)
-            return publicProviders(state)
-        })
-        .immediate()
+export function saveAiConfig(storage: Storage, input: AiSettingsInput) {
+    return new AiSettingsStore(storage).change((state) => updateLegacyConfig(state, input))
 }

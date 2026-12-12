@@ -1,7 +1,6 @@
-// Run with `playwright-cli -s=shuriva-footer-check run-code --filename=tests/workspace-footer.browser.js`
-// against the local Vite server on port 4187. The browser context is isolated.
-async (page) => {
+export default async function runScenario(page, origin) {
   const context = await page.context().browser().newContext({ viewport: { width: 1440, height: 900 } })
+  context.setDefaultTimeout(12_000)
   const testPage = await context.newPage()
   const errors = []
   const results = []
@@ -46,7 +45,7 @@ async (page) => {
   }
 
   try {
-    await testPage.goto("http://127.0.0.1:4187/workspaces/customer-360")
+    await testPage.goto(`${origin}/workspaces/customer-360`)
     for (const viewport of [{ width: 1440, height: 1321 }, { width: 1440, height: 900 }, { width: 700, height: 900 }, { width: 390, height: 844 }]) {
       await testPage.setViewportSize(viewport)
       await checkSplit(`workspace ${viewport.width}x${viewport.height}`)
@@ -60,7 +59,7 @@ async (page) => {
     await checkSplit("workspace team role preview")
 
     await testPage.evaluate(() => localStorage.setItem("shuriva-demo-ui-v1", JSON.stringify({ state: { edition: "community", previewRole: "owner" }, version: 0 })))
-    await testPage.goto("http://127.0.0.1:4187/editor/customer-360")
+    await testPage.goto(`${origin}/editor/customer-360`)
     await testPage.getByText("实时预览").waitFor()
     await checkSplit("editor desktop")
     assert(await testPage.locator(".workspace-split-canvas").getByText("编辑和预览均为本地模拟", { exact: false }).count() === 1, "Editor notice must remain in the canvas")
@@ -69,7 +68,7 @@ async (page) => {
     await checkSplit("editor mobile")
 
     await testPage.setViewportSize({ width: 1440, height: 900 })
-    await testPage.goto("http://127.0.0.1:4187/create")
+    await testPage.goto(`${origin}/create`)
     await testPage.getByRole("textbox", { name: "描述你想完成的业务任务" }).waitFor()
     assert(await testPage.locator(".app-shell-footer").isVisible(), "Create entry should keep the global footer")
     await testPage.getByRole("textbox", { name: "描述你想完成的业务任务" }).fill("创建订单和客户的业务工作台")
@@ -78,7 +77,7 @@ async (page) => {
     await checkSplit("creation draft")
     assert(await testPage.locator(".workspace-split-canvas").getByText("这是本地 Mock 草稿", { exact: false }).count() === 1, "Creation mock notice must remain in the canvas")
 
-    await testPage.goto("http://127.0.0.1:4187/workspaces")
+    await testPage.goto(`${origin}/workspaces`)
     await testPage.locator(".app-shell-footer").waitFor()
     assert(await testPage.locator(".workspace-split").count() === 0, "Workspace list should not contain a split view")
     assert(await testPage.locator(".app-shell-footer").isVisible(), "Workspace list should keep the global footer")

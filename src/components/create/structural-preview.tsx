@@ -1,5 +1,5 @@
 import { Info, Settings2 } from "lucide-react"
-import type { Datasource, Workspace, WorkspaceConfig, WorkspaceDataset } from "@/services"
+import type { Datasource, Workspace, WorkspaceConfig, WorkspaceDataset } from "@/services/mock"
 import { cn } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"

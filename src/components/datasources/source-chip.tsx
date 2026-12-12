@@ -1,4 +1,4 @@
-import type { Datasource } from "@/services"
+import type { Datasource } from "@/services/mock"
 import { cn } from "@/lib/utils"
 import { EngineMark } from "./engine-mark"
 

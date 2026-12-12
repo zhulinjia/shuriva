@@ -1,5 +1,6 @@
 import { ChevronRight } from "lucide-react"
-import type { OrderRecord } from "@/services"
+import { memo } from "react"
+import type { OrderRecord } from "@/services/mock"
 import { cn } from "@/lib/utils"
 import { formatCurrency, formatDateTime } from "@/lib/format"
 import { Badge } from "@/components/ui/badge"
@@ -17,7 +18,7 @@ import { ORDER_STATUS_TONES } from "./order-status"
 type OrdersTableProps = {
   orders: readonly OrderRecord[]
   showCost: boolean
-  onOpen: (order: OrderRecord) => void
+  onOpen: (orderId: string) => void
   onResetFilters: () => void
 }
 
@@ -66,7 +67,7 @@ export function OrdersTable({
               key={order.id}
               order={order}
               showCost={showCost}
-              onOpen={() => onOpen(order)}
+              onOpen={onOpen}
             />
           ))
         ) : (
@@ -98,19 +99,19 @@ export function OrdersTable({
   )
 }
 
-function OrderRow({
+const OrderRow = memo(function OrderRow({
   order,
   showCost,
   onOpen,
 }: {
   order: OrderRecord
   showCost: boolean
-  onOpen: () => void
+  onOpen: (orderId: string) => void
 }) {
   return (
     <TableRow
       className="cursor-pointer"
-      onClick={onOpen}
+      onClick={() => onOpen(order.id)}
     >
       <TableCell className="px-4 py-2.5">
         <span className="block font-mono text-caption text-foreground">
@@ -181,7 +182,7 @@ function OrderRow({
           aria-label={`查看订单 ${order.id}`}
           onClick={(event) => {
             event.stopPropagation()
-            onOpen()
+            onOpen(order.id)
           }}
         >
           <ChevronRight aria-hidden="true" />
@@ -189,4 +190,4 @@ function OrderRow({
       </TableCell>
     </TableRow>
   )
-}
+})

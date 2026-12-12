@@ -1,6 +1,6 @@
 import { Database, Plus, Search } from "lucide-react"
 import { useState } from "react"
-import type { Datasource, DatasourceEnvironment } from "@/services"
+import type { Datasource, DatasourceEnvironment } from "@/services/mock"
 import { cn } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"

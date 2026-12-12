@@ -42,6 +42,8 @@
  */
 
 import { spawnSync } from "node:child_process"
+import { createRequire } from "node:module"
+import { pathToFileURL } from "node:url"
 import fs from "node:fs"
 import path from "node:path"
 
@@ -498,6 +500,57 @@ function detectPackageManager(root) {
   return "npm"
 }
 
+async function localNestedResolver(root) {
+  const [command, args] = shadcnCommand(root, [], false)
+  if (command !== "pnpm" || args[0] !== "exec") return null
+  try {
+    const project = createRequire(path.join(root, "package.json"))
+    const cli = createRequire(project.resolve("shadcn"))
+    const resolver = cli.resolve("@shadcn/registry/internal/resolve-file-path")
+    return (await import(pathToFileURL(resolver).href)).resolveNestedFilePath
+  } catch {
+    return null
+  }
+}
+
+// Only a known destination can identify a flattened basename shared by several modules.
+async function checkFlatCollisions(entries, options, root) {
+  const byName = new Map()
+  for (const entry of entries) {
+    const key = stripExtension(entry.flat)
+    const group = byName.get(key) ?? []
+    group.push(entry)
+    byName.set(key, group)
+  }
+  const duplicates = [...byName.values()].filter((group) => group.length > 1)
+  const resolved = new Set()
+  if (!duplicates.length) return resolved
+  const resolveNested = options.skipCli ? null : await localNestedResolver(root)
+  for (const group of duplicates) {
+    const conflict = new Error(`平面路径有歧义，无法确定文件归属：${group.map((entry) => entry.registryPath).join("、")}`)
+    const destinations = new Set(group.map((entry) => entry.canonical))
+    const canonicalAliases = new Set(group.map((entry) => entry.canonicalSpecifier))
+    for (const entry of group) {
+      if (fs.existsSync(entry.flat) && !destinations.has(entry.flat)) throw conflict
+      if (options.skipCli) {
+        if (!fs.existsSync(entry.canonical)) throw conflict
+      } else if (!resolveNested || path.resolve(entry.directory, resolveNested(entry.registryPath, entry.directory)) !== entry.canonical) {
+        throw conflict
+      }
+    }
+    const aliases = new Set(group.map((entry) => entry.flatSpecifier).filter((alias) => alias && !canonicalAliases.has(alias)))
+    for (const file of new Set(entries.flatMap((entry) => [entry.canonical, entry.flat]))) {
+      if (!aliases.size || !fs.existsSync(file)) continue
+      const content = fs.readFileSync(file, "utf8")
+      for (const alias of aliases) {
+        if (["", ...SCRIPT_EXTENSIONS].some((ext) => replaceSpecifier(content, alias + ext, "") !== content)) throw conflict
+      }
+    }
+    for (const entry of group) resolved.add(entry)
+  }
+  return resolved
+}
+
 function shadcnCommand(root, urls, overwrite) {
   const packageManager = detectPackageManager(root)
   const hasLocalShadcn = fs.existsSync(
@@ -607,10 +660,11 @@ function replaceSpecifier(content, from, to) {
   return content.replace(pattern, (_, quote) => `${quote}${to}${quote}`)
 }
 
-function rewriteImports(entries) {
+function rewriteImports(entries, resolved) {
   const replacements = new Map()
   for (const entry of entries) {
     if (
+      resolved.has(entry) ||
       !entry.flatSpecifier ||
       !entry.canonicalSpecifier ||
       entry.flatSpecifier === entry.canonicalSpecifier
@@ -694,16 +748,18 @@ async function main() {
     return
   }
 
+  const resolved = await checkFlatCollisions(plan.entries, options, root)
   const before = options.skipCli
     ? new Map()
     : snapshotFlatFiles(plan.entries)
 
   if (!options.skipCli) {
     runShadcn(root, inputUrls, options.overwrite)
+    if (resolved.size) await checkFlatCollisions(plan.entries, { skipCli: true }, root)
   }
 
-  const { moved, warnings } = relocate(plan.entries, before, options)
-  const changed = rewriteImports(plan.entries)
+  const { moved, warnings } = relocate(plan.entries.filter((entry) => !resolved.has(entry)), before, options)
+  const changed = rewriteImports(plan.entries, resolved)
 
   console.log("")
   for (const entry of moved) {

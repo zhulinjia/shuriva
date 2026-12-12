@@ -1,11 +1,11 @@
-import { getBindingDomain, isBindingCompatible } from "@/services"
+import { getBindingDomain, isBindingCompatible } from "@/services/mock"
 import type {
   BindingKey,
   Datasource,
   Workspace,
   WorkspaceConfig,
   WorkspaceKind,
-} from "@/services"
+} from "@/services/mock"
 
 export const WORKSPACE_KIND_LABELS: Record<WorkspaceKind, string> = {
   customer: "客户业务工作台",

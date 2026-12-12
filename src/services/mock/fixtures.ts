@@ -5,7 +5,7 @@ import type {
   OrderRecord,
   PolicySet,
   Workspace,
-} from "./types"
+} from "./types.js"
 
 export const MOCK_NOW = "2026-11-08T14:32:00+08:00"
 
@@ -179,6 +179,10 @@ export const MOCK_POLICIES: PolicySet = {
 
 export const MOCK_TREND = [18, 32, 26, 40, 30, 57, 44, 66, 52, 70, 60, 83]
 
+function sampleAt<T>(samples: readonly [T, ...T[]], index: number): T {
+  return samples[index % samples.length] ?? samples[0]
+}
+
 export function makeOrders(sourceId: string): OrderRecord[] {
   const prefix =
     sourceId === "orders"
@@ -190,19 +194,19 @@ export function makeOrders(sourceId: string): OrderRecord[] {
   return Array.from({ length: 48 }, (_, index) => ({
     id: `${prefix}-261108-${1048 - index}`,
     customerId: `CUS-${1001 + (index % 8)}`,
-    customer: CUSTOMER_NAMES[index % 8],
-    email: `${CUSTOMER_SLUGS[index % 8]}@example.com`,
+    customer: sampleAt(CUSTOMER_NAMES, index),
+    email: `${sampleAt(CUSTOMER_SLUGS, index)}@example.com`,
     phone: `138${String(20105678 + (index % 8)).padStart(8, "0")}`,
-    amount: AMOUNTS[index % 8],
-    cost: COSTS[index % 8],
-    channel: CHANNELS[index % 3],
-    status: STATUSES[index % 4],
+    amount: sampleAt(AMOUNTS, index),
+    cost: sampleAt(COSTS, index),
+    channel: sampleAt(CHANNELS, index),
+    status: sampleAt(STATUSES, index),
     createdAt: new Date(
       Date.parse(MOCK_NOW) - index * 5 * 3600_000
     ).toISOString(),
     store: index % 2 ? "上海门店" : "杭州门店",
     assignee: index % 3 === 0 ? "support-01" : "support-02",
-    product: PRODUCTS[index % 3],
+    product: sampleAt(PRODUCTS, index),
   }))
 }
 

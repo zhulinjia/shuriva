@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from "react"
-import type { Workspace, WorkspaceDataset } from "@/services"
+import type { Workspace, WorkspaceDataset } from "@/services/mock"
 import {
   isOrderCostVisible,
   paginateOrders,
@@ -8,7 +8,7 @@ import {
   type OrderChannel,
   type OrderSort,
 } from "./order-selectors"
-import { OrdersViewContext, type OrdersView } from "./orders-view-context"
+import { OrdersFiltersContext, OrdersSummaryContext, OrdersTableContext } from "./orders-view-context"
 
 type OrdersViewProviderProps = {
   workspace: Workspace
@@ -52,6 +52,7 @@ export function OrdersViewProvider({
     setPageState((current) => {
       const base = current.revision === customerRevision ? current.page : 1
       const next = typeof update === "function" ? update(base) : update
+      if (current.revision === customerRevision && current.page === next) return current
       return { revision: customerRevision, page: next }
     })
   }
@@ -71,10 +72,6 @@ export function OrdersViewProvider({
     setPage(1)
   }
 
-  const setSort = (value: OrderSort) => {
-    setSortState(value)
-  }
-
   const resetFilters = () => {
     setSearchState("")
     setDaysState("all")
@@ -92,32 +89,28 @@ export function OrdersViewProvider({
   })
   const { paged, totalPages, currentPage } = paginateOrders(filtered, page)
 
-  const view: OrdersView = {
+  const table = {
     workspace,
     policy: dataset.policy,
     orders: dataset.orders,
     access: dataset.access.orders,
-    available: dataset.access.orders.ok,
     canExport: dataset.canExport,
     showCost: isOrderCostVisible(workspace, dataset),
-    search,
-    days,
-    channel,
-    sort,
-    page,
     currentPage,
     totalPages,
     paged,
     filtered,
-    totalAmount,
-    pendingCount,
-    setSearch,
-    setDays,
-    setChannel,
-    setSort,
     setPage,
     resetFilters,
   }
+  const filters = { available: dataset.access.orders.ok, search, days, channel, sort, setSearch, setDays, setChannel, setSort: setSortState }
+  const summary = { count: filtered.length, totalAmount, pendingCount }
 
-  return <OrdersViewContext.Provider value={view}>{children}</OrdersViewContext.Provider>
+  return (
+    <OrdersTableContext.Provider value={table}>
+      <OrdersFiltersContext.Provider value={filters}>
+        <OrdersSummaryContext.Provider value={summary}>{children}</OrdersSummaryContext.Provider>
+      </OrdersFiltersContext.Provider>
+    </OrdersTableContext.Provider>
+  )
 }

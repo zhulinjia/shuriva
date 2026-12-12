@@ -1,8 +1,8 @@
-import type { DatasourcePreferences, DatasourceTable, SchemaRead } from "../../src/shared/datasource-metadata.js"
-import { relationExists } from "./metadata-store.js"
+import type { DatasourcePreferences, DatasourceTable, SchemaRead } from "../../shared/schemas/datasource-metadata.js"
+import { relationExists } from "./metadata.js"
 
 /** Limit the model context on the server, including relation endpoints and their fields. */
-export function buildAiMetadata(schema: SchemaRead, preferences: DatasourcePreferences) {
+export function buildAiMetadata(schema: SchemaRead, preferences: DatasourcePreferences, fileLookups = false) {
     const selection = new Map(preferences.aiScope.tables.map((table) => [table.name, new Set(table.columns)]))
     const notes = new Map(preferences.tables.map((table) => [table.name, table]))
     const tables = schema.tables.flatMap((table) => {
@@ -10,6 +10,7 @@ export function buildAiMetadata(schema: SchemaRead, preferences: DatasourcePrefe
         if (allowed === undefined) return []
         const note = notes.get(table.name)
         const columnNotes = new Map(note?.columns.map((column) => [column.name, column.description]) ?? [])
+        const hasCompleteKey = !allowed || table.columns.every((column) => !column.primaryKeyPosition || allowed.has(column.name))
         const columns = table.columns
             .filter((column) => allowed === null || allowed.has(column.name))
             .map((column) => {
@@ -18,7 +19,7 @@ export function buildAiMetadata(schema: SchemaRead, preferences: DatasourcePrefe
                     name: column.name,
                     type: column.type,
                     ...(column.nullable === undefined ? {} : { nullable: column.nullable }),
-                    ...(column.primaryKeyPosition ? { primaryKeyPosition: column.primaryKeyPosition } : {}),
+                    ...(hasCompleteKey && column.primaryKeyPosition ? { primaryKeyPosition: column.primaryKeyPosition } : {}),
                     ...(description ? { description } : {}),
                 }
             })
@@ -33,6 +34,7 @@ export function buildAiMetadata(schema: SchemaRead, preferences: DatasourcePrefe
         return Boolean(from && to && mappings.every((mapping) => mapping.to !== null && from.has(mapping.from) && to.has(mapping.to)))
     }
     const relations: {
+        id?: string
         fromTable: string
         toTable: string
         mappings: { from: string; to: string | null }[]
@@ -55,6 +57,7 @@ export function buildAiMetadata(schema: SchemaRead, preferences: DatasourcePrefe
                 toTable: relation.toTable,
                 mappings: relation.mappings,
                 source: "user",
+                ...(fileLookups ? { id: relation.id } : {}),
                 ...(relation.description ? { description: relation.description } : {}),
             })
         }

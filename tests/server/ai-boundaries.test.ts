@@ -1,0 +1,155 @@
+import { strict as assert } from "node:assert"
+import { randomUUID } from "node:crypto"
+import { test } from "node:test"
+import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { WorkspaceGenerator } from "../../server/ai/service.js"
+import { mentionsCountFilterValue } from "../../server/ai/count-filter-evidence.js"
+import { initialAiModels } from "../../shared/ai-settings.js"
+import { publicProviders, updateLegacyConfig, updateProvider } from "../../server/ai/settings-policy.js"
+import type { Configuration } from "../../server/ai/schemas/configuration.js"
+import { describeDataset } from "../../server/ai/tools/describe-dataset.js"
+import { ServiceError } from "../../server/errors.js"
+import { storedWorkspaceDocumentSchema } from "../../server/workspaces/schemas/stored-document.js"
+
+const id = randomUUID()
+const other = randomUUID()
+const schema: DatasourceSchema = {
+    tables: [{ name: "shops", kind: "table", columns: [{ name: "store", type: "TEXT" }] }],
+    warnings: [],
+    preferences: emptyDatasourcePreferences(),
+}
+const query = { id: "q", datasourceId: id, table: "shops", fields: ["store"], filters: [{ field: "store", value: "A", operator: "eq" }] }
+const card = { type: "count", id: "first", title: "门店", queryId: "q" }
+const doc = workspaceDocumentSchema.parse({ version: 2, title: "门店", queries: [query], components: [card] })
+const source = { getPublic: (id: string) => ({ id, engine: "sqlite" as const, name: "样例" }),
+    describe: async () => schema, isScopeCurrent: () => true }
+
+test("retained filters survive caption edits, new placeholders and unused queries are rejected", async () => {
+    const changed = { ...doc, queries: [{ ...doc.queries[0]!, filters: [] }] }
+    const generator = (result: unknown) => new WorkspaceGenerator(source, () => ({ supportsTools: false, request: async () => result }))
+    await assert.rejects(generator(changed).generate({ current: doc, instruction: "只改标题", datasourceIds: [id] }), /工作台/)
+    await assert.rejects(generator(changed).generate({ current: doc, instruction: "把 store 的标题改为门店状态", datasourceIds: [id] }), /工作台/)
+    await assert.rejects(generator(changed).generate({ current: doc, instruction: "不要清除所有固定条件", datasourceIds: [id] }), /工作台/)
+    assert.deepEqual(await generator(changed).generate({ current: doc, instruction: "移除 store 的固定条件", datasourceIds: [id] }), changed)
+    const named = { ...doc, queries: [{ ...doc.queries[0]!, fields: ["名称"], filters: [{ operator: "eq" as const, field: "名称", value: "A" }] }] }
+    const context = { ...source, describe: async () => ({ ...schema, tables: [{ ...schema.tables[0]!, columns: [{ name: "名称", type: "TEXT" }] }] }) }
+    const cleared = { ...named, queries: [{ ...named.queries[0]!, filters: [] }] }
+    const namedGenerator = new WorkspaceGenerator(context, () => ({ supportsTools: false, request: async () => cleared }))
+    assert.deepEqual(await namedGenerator.generate({ current: named, instruction: "移除名称的筛选条件，标题保持不变", datasourceIds: [id] }), cleared)
+    await assert.rejects(namedGenerator.generate({ current: named, instruction: "把名称的标题改为客户名称", datasourceIds: [id] }), /工作台/)
+    const template = { ...query, filters: [{ field: "store", operator: "contains", value: "{{store}}" }] }
+    await assert.rejects(generator({ ...doc, queries: [template] }).generate({ instruction: "新增门店搜索", datasourceIds: [id] }), /工作台/)
+    const unused = { ...doc, queries: [...doc.queries, { ...query, id: "other" }] }
+    assert.equal(workspaceDocumentSchema.safeParse(unused).success, false)
+    assert.equal(storedWorkspaceDocumentSchema.safeParse(unused).success, true)
+})
+
+test("targeted count edits require only the target source and preserve the rest of the document", async () => {
+    const current = workspaceDocumentSchema.parse({
+        ...doc, queries: [...doc.queries, { ...query, id: "q2", datasourceId: other }],
+        components: [card, { ...card, id: "second", queryId: "q2" }],
+    })
+    const reads: string[] = []
+    const generator = new WorkspaceGenerator({
+        ...source, describe: async (sourceId) => {
+            reads.push(sourceId)
+            if (sourceId === other) throw new Error("offline")
+            return schema
+        },
+    }, () => ({ supportsTools: false, request: async () => ({ title: "新标题" }) }))
+    const edited = await generator.generate({ current, instruction: "重命名", datasourceIds: [id, other], targetComponentId: "first" })
+    assert.deepEqual(reads, [id])
+    assert.deepEqual(edited.queries, current.queries)
+    assert.deepEqual(edited.components[1], current.components[1])
+    assert.equal(edited.components[0]?.title, "新标题")
+})
+
+test("generation preserves source conflicts and enforces a byte budget before model invocation", async () => {
+    let calls = 0
+    const model = () => ({ supportsTools: false, request: async () => { calls++; return doc } })
+    const conflict = new ServiceError("conflict", "版本已更新", "file_revision_conflict")
+    const changed = new WorkspaceGenerator({ ...source, describe: async () => { throw conflict } }, model)
+    await assert.rejects(changed.generate({ instruction: "显示", datasourceIds: [id] }), (e) => e === conflict)
+    const columns = Array.from({ length: 400 }, (_, index) => ({ name: String(index), type: "TEXT", comment: "字".repeat(300) }))
+    const large = new WorkspaceGenerator({ ...source, describe: async () => ({ ...schema, tables: [{ ...schema.tables[0]!, columns }] }) }, model)
+    await assert.rejects(large.generate({ instruction: "显示", datasourceIds: [id] }), (e) => e instanceof ServiceError && e.reason === "ai_context_too_large")
+    assert.equal(calls, 0)
+})
+
+test("provider updates use the revision that was actually edited and preserve long API model IDs", () => {
+    const state: Configuration = { version: 3, activeProvider: null, profiles: {} }
+    const model = "x".repeat(120)
+    updateLegacyConfig(state, { provider: "custom", baseUrl: "https://example.test", model, apiKey: "test" })
+    const profile = publicProviders(state).providers.find((p) => p.provider === "custom")
+    assert.ok(profile?.configured)
+    assert.equal(profile.defaultModel, model)
+    assert.equal(profile.models[0]?.label.length, 80)
+    const input = { provider: profile.provider, baseUrl: profile.baseUrl, defaultModel: model, models: initialAiModels("custom", model), revision: profile.revision }
+    updateProvider(state, input)
+    assert.throws(() => updateProvider(state, input), (e) => e instanceof ServiceError && e.reason === "ai_provider_revision_conflict")
+})
+
+test("evidence distinguishes complete Chinese values and field-specific NULL assertions", () => {
+    const check = (text: string, field: string, value: string | null, operator: "eq" | "ne" = "eq") =>
+        mentionsCountFilterValue(text, { field, value, operator })
+    const instruction = "只统计名称为阳光店的门店"
+    assert.equal(check(instruction, "名称", "阳光"), false)
+    assert.equal(check(instruction, "名称", "阳光店"), true)
+    const note = "名称为空值，且状态非空"
+    assert.equal(mentionsCountFilterValue(note, { field: "名称", operator: "eq", value: null }, true), true)
+    assert.equal(mentionsCountFilterValue(note, { field: "名称", operator: "ne", value: null }, true), false)
+    assert.equal(mentionsCountFilterValue("备注为空值", { field: "状态", operator: "eq", value: null }, true), false)
+    const orderInstruction = "这张卡只统计待付款订单，仍然跟随门店筛选"
+    assert.equal(check(orderInstruction, "status", "待付款"), true)
+    assert.equal(check(orderInstruction, "status", "待付"), false)
+    assert.equal(check("只统计待付款订单号", "status", "待付款"), false)
+    assert.equal(check("备注为空，且状态为已付款", "状态", null), false)
+    assert.equal(check("备注为空，且状态为已付款", "备注", null), true)
+    assert.equal(check("名称为空值，且状态非空", "名称", null), true)
+    assert.equal(check("名称为空值，且状态非空", "名称", null, "ne"), false)
+    assert.equal(check("名称为空值，且状态非空", "状态", null, "ne"), true)
+})
+
+test("describe_dataset can read subsequent relations independently of field pages", () => {
+    const relations = Array.from({ length: 9 }, (_, i) => ({
+        fromTable: "shops", toTable: "shops", source: "user" as const, id: String(i), mappings: [{ from: "a", to: "b" }],
+    }))
+    const page = describeDataset.execute({ sourceId: id, tableName: "shops", relationCursor: 8 }, {
+        getDataset: () => ({ ...schema.tables[0]!, engine: "file", columns: [], relations, warnings: [] }),
+    })
+    assert.ok(page.ok)
+    assert.deepEqual(page.data.relations.map((relation) => relation.id), ["8"])
+    assert.equal(page.data.nextRelationCursor, null)
+})
+
+test("targeted lookup edits see only the authorized target columns projected by this query", async () => {
+    const relationId = randomUUID()
+    const queryWithLookup = {
+        ...query, fields: ["store", "state"], filters: [],
+        lookup: { relationId, fields: [{ as: "state", field: "status" }] },
+    }
+    const current = workspaceDocumentSchema.parse({ ...doc, queries: [queryWithLookup] })
+    const metadata: DatasourceSchema = {
+        ...schema,
+        tables: [...schema.tables, { name: "catalog", kind: "table", columns: [
+            { name: "id", type: "TEXT" }, { name: "status", type: "TEXT" }, { name: "private_note", type: "TEXT" },
+        ] }],
+        preferences: {
+            ...emptyDatasourcePreferences(),
+            relations: [{ id: relationId, fromTable: "shops", toTable: "catalog", mappings: [{ from: "store", to: "id" }], description: "" }],
+            tables: [{ name: "catalog", description: "", columns: [{ name: "status", description: "待付款的值为 P。" }] }],
+        },
+    }
+    const generator = new WorkspaceGenerator({
+        ...source, getPublic: () => ({ id, engine: "file", name: "file" }), describe: async () => metadata,
+    }, () => ({ supportsTools: false, request: async (context) => {
+        const serialized = JSON.stringify(context)
+        assert.ok(serialized.includes("待付款的值为 P"))
+        assert.ok(!serialized.includes("private_note"))
+        return { filters: [{ field: "state", operator: "eq", value: "P" }] }
+    } }))
+    const draft = await generator.generate({ current, datasourceIds: [id], targetComponentId: "first", instruction: "只统计待付款" })
+    assert.equal(draft.components[0]?.type, "count")
+})

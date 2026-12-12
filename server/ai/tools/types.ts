@@ -1,7 +1,7 @@
 import type { Tool, ToolSet } from "ai"
 import type { z } from "zod"
-import type { DatasourceEngine } from "../../datasources/contracts.js"
-import type { DatasourceColumn, DatasourceTable } from "../../../src/shared/datasource-metadata.js"
+import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
+import type { DatasourceColumn, DatasourceTable } from "../../../shared/schemas/datasource-metadata.js"
 import type { buildAiMetadata } from "../../datasources/ai-metadata.js"
 
 export type ModelOutputContract<Name extends string, Input> = {
@@ -25,7 +25,7 @@ export type WorkspaceToolDefinition<Name extends string, Schema extends z.ZodTyp
     name: Name
     description: string
     inputSchema: Schema
-    execute(input: z.output<Schema>): WorkspaceToolResult<Output>
+    execute(input: z.output<Schema>, context: WorkspaceToolContext): WorkspaceToolResult<Output>
 }
 
 export type WorkspaceToolSource = {
@@ -49,6 +49,12 @@ export type WorkspaceDraftIssue = {
     code: "invalid_document" | "invalid_filter" | "invalid_binding" | "unconfirmed_filter_value"
     path: readonly (string | number)[]
     message: string
+}
+
+export type WorkspaceToolContext = {
+    sources: readonly WorkspaceToolSource[]
+    getDataset(sourceId: string, tableName: string): WorkspaceToolDataset | undefined
+    validate(document: unknown): readonly WorkspaceDraftIssue[]
 }
 
 export type WorkspaceToolName = "list_datasets" | "describe_dataset" | "list_workspace_capabilities" | "validate_workspace_draft" | "validate_count_edit"

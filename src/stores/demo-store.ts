@@ -1,6 +1,6 @@
 import { create } from "zustand"
 import { persist } from "zustand/middleware"
-import type { PreviewRole, ProductEdition } from "@/services"
+import type { PreviewRole, ProductEdition } from "@/services/mock"
 
 type DemoStore = {
   edition: ProductEdition

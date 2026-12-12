@@ -1,9 +1,24 @@
-import type { WorkspaceQuery } from "../../src/shared/workspace-schema.js"
+import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 
 type Filter = WorkspaceQuery["filters"][number]
 
 function mentionsLiteral(text: string, literal: string): boolean {
-    if (!/^[\w.+-]+$/.test(literal)) return text.includes(literal)
+    if (!/^[\w.+-]+$/.test(literal)) {
+        if (["'", '"', "`", "「", "“"].some((quote, i) => text.includes(quote + literal + ["'", '"', "`", "」", "”"][i]))) return true
+        let index = text.indexOf(literal)
+        while (index !== -1) {
+            const before = text.slice(0, index)
+            const after = text.slice(index + literal.length)
+            const startsValue = !/[\p{L}\p{N}_]$/u.test(before) || /(?:为|等于|是|只统计|仅统计|值为)$/.test(before)
+            // In “只统计待付款订单”, the entity noun follows the complete requested value.
+            // Require a complete noun as well, so a name fragment such as “阳光” in “阳光店” cannot match.
+            const endsValue = !/^[\p{L}\p{N}_]/u.test(after) || /^的/.test(after) ||
+                /^(?:订单|工单|记录|客户|用户|会员|商品|发票|合同|交易|任务|订阅)(?:$|[^\p{L}\p{N}_]|的)/u.test(after)
+            if (startsValue && endsValue) return true
+            index = text.indexOf(literal, index + literal.length)
+        }
+        return false
+    }
     // Match a complete identifier, number or ISO date, preserving long integers as text.
     // A final sentence period can follow a literal; a decimal point followed by digits cannot.
     const tokens = text.match(/[\w.+-]+/g) ?? []
@@ -11,13 +26,27 @@ function mentionsLiteral(text: string, literal: string): boolean {
 }
 
 /** Check literals in the instruction or this field's authorized description, never in row samples. */
-export function mentionsCountFilterValue(text: string, { value, operator }: Filter): boolean {
+export function mentionsCountFilterValue(text: string, { value, operator, field }: Filter, fieldDescription = false): boolean {
     if (value === null) {
         // Exclude quoted sentinel strings and distinguish an explicit non-null condition.
-        const unquoted = text.replace(/(["'`])null\1/gi, "").replace(/非?空(?:字符串|文本)/g, "")
-        const nonNull = /\bnot\s+null\b|非空|不为空值?|不是空值|排除\s*(?:null\b|空值)/i
-        if (nonNull.test(unquoted)) return operator === "ne"
-        return operator === "eq" && /\bnull\b|空值|为空(?!白)|缺失值/i.test(unquoted)
+        const clauses = text.replace(/(["'`])null\1/gi, "").replace(/非?空(?:字符串|文本)/g, "")
+            .split(/[,，;；。]|并且|同时|且|\band\b/i).map((clause) => clause.trim()).filter(Boolean)
+        const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+        const named = new RegExp("(?<![a-zA-Z0-9_])" + escaped + "(?![a-zA-Z0-9_])\\s*(?:的值)?\\s*", "i")
+        const generic = /^(?:只统计|仅统计)?\s*(?:该|本)?字段\s*(?:的值)?\s*/
+        // A bare predicate in this column's own note can describe the column.
+        // If a clause names a field, require the predicate immediately after that subject.
+        const nonNull = /^(?:is\s+)?not\s+null\b|^(?:非空|不为空值?|不是空值|排除\s*(?:null\b|空值))/i
+        const isNull = /^(?:(?:is|为|等于|是)\s*)?(?:(?:SQL\s+)?null\b|空值|空(?!白)|缺失值)/i
+        const matches = new Set<string>()
+        for (const clause of clauses) {
+            const subject = named.exec(clause) ?? generic.exec(clause)
+            if (!subject && (!fieldDescription || clauses.length !== 1)) continue
+            const predicate = subject ? clause.slice(subject.index + subject[0].length) : clause
+            if (nonNull.test(predicate)) matches.add("ne")
+            else if (isNull.test(predicate)) matches.add("eq")
+        }
+        return matches.size === 1 && matches.has(operator)
     }
     if (typeof value === "boolean") {
         return mentionsLiteral(text.toLowerCase(), String(value)) || (value ? /为真|真值/ : /为假|假值/).test(text)

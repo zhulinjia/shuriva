@@ -8,7 +8,7 @@ import Database from "better-sqlite3"
 import { hash } from "argon2"
 import { createApp } from "../server/app.js"
 import { createStorage } from "../server/storage.js"
-import { readAiConfig, saveAiConfig } from "../server/ai/config-store.js"
+import { AiSettingsStore, saveAiConfig } from "../server/ai/config-store.js"
 import { chatToolReply } from "./fixtures/chat-tool-reply.js"
 import { seedStoreOrders, storeOrderWorkspace } from "./fixtures/store-orders.js"
 
@@ -74,7 +74,7 @@ const provider = createServer((request, response) => {
         const context = JSON.parse(input.messages[1]!.content) as {
             purpose?: string
             instruction: string
-            sources: { id: string }[]
+            sources: { id: string; relations?: { id?: string; fromTable: string; toTable: string }[] }[]
             targetComponentId?: string
         }
         if (context.purpose === "connection_test") {
@@ -93,6 +93,26 @@ const provider = createServer((request, response) => {
             return
         }
         const datasourceId = context.sources[0]!.id
+        if (context.instruction.includes("文件订单")) {
+            const relation = context.sources[0]?.relations?.find((item) => item.fromTable === "订单" && item.toTable === "客户")
+            const document = {
+                version: 2,
+                title: "文件订单工作台",
+                queries: [{
+                    id: "orders", datasourceId, table: "订单", fields: ["订单号", "金额", "客户名称"],
+                    lookup: { relationId: relation?.id, fields: [{ field: "姓名", as: "客户名称" }] },
+                    limit: 20,
+                }],
+                components: [
+                    { id: "orders", type: "table", title: "订单明细", queryId: "orders" },
+                    { id: "count", type: "count", title: "订单总数", queryId: "orders" },
+                ],
+            }
+            response.writeHead(200, { "content-type": "application/json" }).end(
+                JSON.stringify(chatToolReply(document, "submit_workspace_draft")),
+            )
+            return
+        }
         if (context.instruction.includes("门店订单")) {
             response.writeHead(200, { "content-type": "application/json" }).end(
                 JSON.stringify(chatToolReply(storeOrderWorkspace(datasourceId), "submit_workspace_draft")),
@@ -204,13 +224,14 @@ if (!storage.db.prepare("SELECT id FROM datasources WHERE name = ?").get("验收
     storage.db
         .prepare("INSERT INTO datasources(id, name, engine, encrypted_config, created_at) VALUES (?, ?, 'sqlite', ?, ?)")
         .run(randomUUID(), "验收测试库", storage.seal({ path }), new Date().toISOString())
-const configuredAi = readAiConfig(storage, "custom")
+const configuredAi = new AiSettingsStore(storage).read().profiles.custom
 if (
     !configuredAi ||
-    (configuredAi.provider === "custom" && configuredAi.model === "test-model" && configuredAi.apiKey === "test-only-key")
+    (configuredAi.provider === "custom" && configuredAi.defaultModel === "test-model" && configuredAi.apiKey === "test-only-key")
 ) {
     saveAiConfig(storage, {
         provider: "custom",
+        revision: configuredAi?.revision ?? 0,
         baseUrl: `http://127.0.0.1:${address.port}/v1`,
         model: "test-model",
         apiKey: "test-only-key",
@@ -221,9 +242,10 @@ app.get("/test-info", async () => ({ path, metadataPath, provider: `http://127.0
 const port = Number(process.env.SHURIVA_BROWSER_FIXTURE_PORT || 4318)
 const url = await app.listen({ host: "127.0.0.1", port })
 console.log(`Shuriva 本地试用：${url}`)
+process.send?.({ origin: url })
 const close = async () => {
     await app.close()
-    storage.db.close()
+    storage.close()
     provider.close()
 }
 process.once("SIGINT", () => void close().then(() => process.exit(0)))

@@ -22,7 +22,7 @@ async function main() {
     try {
       await app?.close()
     } finally {
-      storage.db.close()
+      storage.close()
     }
     throw error
   }
@@ -35,7 +35,7 @@ async function main() {
       try {
         await app.close()
       } finally {
-        storage.db.close()
+        storage.close()
       }
     } catch {
       // Errors can contain connection details; do not print the error object.

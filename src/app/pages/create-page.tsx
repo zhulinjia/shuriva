@@ -1,6 +1,7 @@
 import { ArrowLeft, Lock } from "lucide-react"
 import { useRef, useState } from "react"
-import { Link, useNavigate, useSearchParams } from "react-router"
+import { useDraftNavigation } from "@/hooks/use-draft-navigation"
+import { Link, useSearchParams } from "react-router"
 import type {
   BindingKey,
   Datasource,
@@ -8,7 +9,7 @@ import type {
   Workspace,
   WorkspaceConfig,
   WorkspaceKind,
-} from "@/services"
+} from "@/services/mock"
 import {
   useDatasourceActions,
   useDatasources,
@@ -106,12 +107,11 @@ type Phase = "entry" | "generating" | "draft"
 
 export function CreateFlow({ datasources }: CreateFlowProps) {
   const [searchParams] = useSearchParams()
-  const navigate = useNavigate()
   const workspaceActions = useWorkspaceActions()
   const datasourceActions = useDatasourceActions()
 
   const [phase, setPhase] = useState<Phase>("entry")
-  const [prompt, setPrompt] = useState(
+  const [submittedPrompt, setSubmittedPrompt] = useState(
     () => searchParams.get("prompt")?.trim() ?? ""
   )
   const [selectedIds, setSelectedIds] = useState<string[]>(() => {
@@ -138,8 +138,8 @@ export function CreateFlow({ datasources }: CreateFlowProps) {
   const [titleError, setTitleError] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
+  const navigateConfirmed = useDraftNavigation(phase === "draft" && draft !== null)
 
-  const promptRef = useRef<HTMLTextAreaElement>(null)
   const resolvedKindRef = useRef<WorkspaceKind | null>(null)
 
   const allowedSources = selectedIds
@@ -166,7 +166,7 @@ export function CreateFlow({ datasources }: CreateFlowProps) {
     setFormOpen(true)
   }
 
-  const startGeneration = () => {
+  const startGeneration = (prompt: string) => {
     const text = prompt.trim()
 
     if (!text) {
@@ -174,7 +174,6 @@ export function CreateFlow({ datasources }: CreateFlowProps) {
         message: "先描述你想完成的业务任务，再开始构建。AI 需要知道你要管理什么业务。",
         action: "prompt",
       })
-      promptRef.current?.focus()
       return
     }
 
@@ -198,6 +197,7 @@ export function CreateFlow({ datasources }: CreateFlowProps) {
 
     resolvedKindRef.current = resolved.kind
     setFeedback(null)
+    setSubmittedPrompt(prompt)
     setPhase("generating")
   }
 
@@ -280,7 +280,7 @@ export function CreateFlow({ datasources }: CreateFlowProps) {
         ...draft,
         title,
       })
-      navigate(`/workspaces/${saved.id}`, { replace: true })
+      await navigateConfirmed(`/workspaces/${saved.id}`, { replace: true })
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : "保存失败，请重试。已保存的工作台没有被修改。")
     } finally {
@@ -312,29 +312,22 @@ export function CreateFlow({ datasources }: CreateFlowProps) {
     <>
       {phase === "entry" ? (
         <CreateEntry
-          prompt={prompt}
-          onPromptChange={(value) => {
-            setPrompt(value)
-            if (feedback?.action === "prompt") setFeedback(null)
+          initialPrompt={submittedPrompt}
+          onPromptChange={(_value, origin) => {
+            if (feedback?.action === "prompt" || origin === "example") setFeedback(null)
           }}
-          promptRef={promptRef}
           selectedSources={allowedSources}
           allSources={datasources}
           feedback={feedback}
           onOpenSources={openSourcePicker}
           onAddSource={openAddSource}
           onSubmit={startGeneration}
-          onExample={(value) => {
-            setPrompt(value)
-            setFeedback(null)
-            promptRef.current?.focus()
-          }}
         />
       ) : null}
 
       {phase === "generating" ? (
         <GenerationProgress
-          prompt={prompt.trim()}
+          prompt={submittedPrompt.trim()}
           sourceCount={selectedIds.length}
           onComplete={finishGeneration}
           onCancel={cancelGeneration}

@@ -1,31 +1,21 @@
 import { createBrowserRouter, Navigate } from "react-router"
-import { AppShell } from "./layout/app-shell"
-import { CreatePage } from "./pages/create-page"
-import { DatasourcesPage } from "./pages/datasources-page"
-import { EditorPage } from "./pages/editor-page"
-import { NotFoundPage } from "./pages/not-found-page"
-import { PermissionsPage } from "./pages/permissions-page"
-import { SettingsPage } from "./pages/settings-page"
-import { WorkspacePage } from "./pages/workspace-page"
-import { WorkspacesPage } from "./pages/workspaces-page"
 import { CommunityApp } from "./community/community-app"
 
 export const router = createBrowserRouter([
-  { path: "/community", element: <CommunityApp /> },
-  {
-    path: "/",
-    element: <AppShell />,
-    children: [
-      { index: true, element: <Navigate to="/community" replace /> },
-      { path: "create", element: <CreatePage /> },
-      { path: "workspaces", element: <WorkspacesPage /> },
-      { path: "workspaces/:workspaceId", element: <WorkspacePage /> },
-      { path: "editor", element: <EditorPage /> },
-      { path: "editor/:workspaceId", element: <EditorPage /> },
-      { path: "datasources", element: <DatasourcesPage /> },
-      { path: "permissions", element: <PermissionsPage /> },
-      { path: "settings", element: <SettingsPage /> },
-      { path: "*", element: <NotFoundPage /> },
-    ],
-  },
+    { path: "/", element: <Navigate to="/community" replace /> },
+    { path: "/community", element: <CommunityApp /> },
+    {
+        lazy: { Component: async () => (await import("./layout/app-shell")).AppShell },
+        hydrateFallbackElement: <p role="status" className="p-8 text-sm text-muted-foreground">正在加载页面…</p>,
+        children: [
+            { path: "create", lazy: { Component: async () => (await import("./pages/create-page")).CreatePage } },
+            { path: "workspaces", lazy: { Component: async () => (await import("./pages/workspaces-page")).WorkspacesPage } },
+            { path: "workspaces/:workspaceId", lazy: { Component: async () => (await import("./pages/workspace-page")).WorkspacePage } },
+            { path: "editor/:workspaceId?", lazy: { Component: async () => (await import("./pages/editor-page")).EditorPage } },
+            { path: "datasources", lazy: { Component: async () => (await import("./pages/datasources-page")).DatasourcesPage } },
+            { path: "permissions", lazy: { Component: async () => (await import("./pages/permissions-page")).PermissionsPage } },
+            { path: "settings", lazy: { Component: async () => (await import("./pages/settings-page")).SettingsPage } },
+            { path: "*", lazy: { Component: async () => (await import("./pages/not-found-page")).NotFoundPage } },
+        ],
+    },
 ])

@@ -6,7 +6,7 @@ import type {
   DatasourceEngine,
   DatasourceEnvironment,
   DatasourceInput,
-} from "@/services"
+} from "@/services/mock"
 import { cn } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"

@@ -1,5 +1,5 @@
-import { MOCK_NOW } from "@/services"
-import type { OrderRecord, Workspace, WorkspaceDataset } from "@/services"
+import { MOCK_NOW } from "@/services/mock"
+import type { OrderRecord, Workspace, WorkspaceDataset } from "@/services/mock"
 
 export const ORDER_PAGE_SIZE = 6
 

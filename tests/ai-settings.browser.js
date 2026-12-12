@@ -1,12 +1,9 @@
-// Run with playwright-cli against the isolated tests/browser-fixture.ts service.
-// oxlint-disable-next-line no-unused-vars -- playwright-cli evaluates this function directly.
-async function aiSettingsRegression(page) {
+export default async function aiSettingsRegression(page, origin) {
     const context = await page
         .context()
         .browser()
         .newContext({ viewport: { width: 1440, height: 900 } })
     const testPage = await context.newPage()
-    const origin = "http://127.0.0.1:4318"
     const headers = { "x-shuriva-request": "1", origin }
     const errors = []
     testPage.on("pageerror", (error) => errors.push(error.message))
@@ -15,12 +12,19 @@ async function aiSettingsRegression(page) {
     }
     let provider
     let workspaceId
-    const restoreSettings = async () => {
-        await testPage.request.put(origin + "/api/settings/ai", {
+    const saveCustomKey = async (apiKey) => {
+        const state = await (await testPage.request.get(origin + "/api/settings/ai/providers")).json()
+        const revision = state.providers.find((profile) => profile.provider === "custom").revision
+        const saved = await testPage.request.put(origin + "/api/settings/ai", {
             headers,
-            data: { baseUrl: provider, model: "test-model", apiKey: "test-only-key" },
+            data: { provider: "custom", revision, baseUrl: provider, model: "test-model", apiKey },
         })
-        await testPage.request.post(origin + "/api/settings/ai/active", { headers, data: { provider: "custom" } })
+        assert(saved.ok(), "Could not configure the fixture model")
+    }
+    const restoreSettings = async () => {
+        await saveCustomKey("test-only-key")
+        const active = await testPage.request.post(origin + "/api/settings/ai/active", { headers, data: { provider: "custom" } })
+        assert(active.ok(), "Could not activate the fixture model")
     }
     try {
         await testPage.goto(origin)
@@ -77,8 +81,7 @@ async function aiSettingsRegression(page) {
         assert((await providerState()).activeProvider === "openai", "Activation must change the selected runtime provider")
         await testPage.screenshot({ path: ".playwright-cli/ai-providers-desktop.png" })
         await testPage.reload()
-        await testPage.getByRole("heading", { name: "我的工作台", exact: true }).waitFor()
-        await testPage.getByRole("button", { name: "设置", exact: true }).first().click()
+        await testPage.getByRole("heading", { name: "AI 设置", exact: true }).waitFor()
         await testPage.getByRole("heading", { name: "OpenAI", exact: true }).waitFor()
         assert((await key.inputValue()) === "", "Reloading must never reveal a profile key")
         await selectProvider("自定义（OpenAI 兼容）")
@@ -154,8 +157,7 @@ async function aiSettingsRegression(page) {
         await testPage.getByText("配置已保存。", { exact: true }).waitFor()
         assert((await key.inputValue()) === "", "Saving must clear the entered credential")
         await testPage.reload()
-        await testPage.getByRole("heading", { name: "我的工作台", exact: true }).waitFor()
-        await testPage.getByRole("button", { name: "设置", exact: true }).first().click()
+        await testPage.getByRole("heading", { name: "AI 设置", exact: true }).waitFor()
         await address.waitFor()
         assert(
             (await address.inputValue()) === provider && (await model.inputValue()) === "test-model",
@@ -186,13 +188,13 @@ async function aiSettingsRegression(page) {
         assert(created.status() === 201, "Workspace test setup failed")
         const saved = await created.json()
         workspaceId = saved.id
-        await testPage.request.put(origin + "/api/settings/ai", {
-            headers,
-            data: { baseUrl: provider, model: "test-model", apiKey: "wrong-test-key" },
-        })
+        await saveCustomKey("wrong-test-key")
+        await testPage.getByRole("button", { name: "我的工作台", exact: true }).first().click()
+        await testPage.getByRole("heading", { name: "我的工作台", exact: true }).waitFor()
         await testPage.reload()
         await testPage.getByRole("heading", { name: "我的工作台", exact: true }).waitFor()
         await testPage.locator("#main-content").getByRole("button", { name: "连接测试工作台", exact: true }).click()
+        await testPage.getByRole("button", { name: "展开 AI", exact: true }).click()
         const instruction = testPage.getByLabel("描述工作台需求", { exact: true })
         await instruction.fill("修改标题")
         await testPage.getByRole("button", { name: "生成修改", exact: true }).click()
@@ -205,7 +207,9 @@ async function aiSettingsRegression(page) {
         const reopened = await (await testPage.request.get(origin + "/api/workspaces/" + saved.id)).json()
         assert(JSON.stringify(reopened) === JSON.stringify(saved), "A failed generation must preserve the saved document")
 
+        const leaveInstruction = testPage.waitForEvent("dialog").then((dialog) => dialog.accept())
         await testPage.getByRole("button", { name: "创建工作台", exact: true }).first().click()
+        await leaveInstruction
         const prompt = testPage.getByRole("textbox", { name: "描述你想完成的业务任务", exact: true })
         await prompt.fill("查看记录")
         await testPage.getByRole("button", { name: "选择数据源", exact: true }).click()
@@ -256,7 +260,11 @@ async function aiSettingsRegression(page) {
             pageErrors: errors.length,
         }
     } finally {
-        if (workspaceId) await testPage.request.delete(origin + "/api/workspaces/" + workspaceId, { headers })
+        if (workspaceId) {
+            const workspaceUrl = origin + "/api/workspaces/" + workspaceId
+            const { revision } = await (await testPage.request.get(workspaceUrl)).json()
+            assert((await testPage.request.delete(workspaceUrl, { headers, data: { revision } })).ok(), "Workspace cleanup failed")
+        }
         if (provider) await restoreSettings()
         await context.close()
     }

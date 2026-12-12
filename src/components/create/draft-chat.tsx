@@ -6,11 +6,11 @@ import {
   useAuiState,
   useLocalRuntime,
 } from "@assistant-ui/react"
-import type { ChatModelAdapter, ThreadMessageLike } from "@assistant-ui/react"
+import type { ThreadMessageLike } from "@assistant-ui/react"
 import { Loader2, Lock, Send, Sparkles, Square, X } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
-import type { Datasource, Workspace } from "@/services"
-import { applyMockDraftEdit } from "@/services/mock/assistant"
+import { useEffect, useState } from "react"
+import type { Datasource, Workspace } from "@/services/mock"
+import { MockDraftChatAdapter } from "./mock-draft-chat-adapter"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { MarkdownText } from "@/components/assistant-ui/elements/markdown-text"
@@ -65,56 +65,11 @@ export function DraftChat({
   readOnlyMessage = "当前为只读演示角色，切回数据管理员后可修改工作台。",
   onRunningChange,
 }: DraftChatProps) {
-  const draftRef = useRef(draft)
-  const datasourcesRef = useRef(datasources)
-  const onDraftChangeRef = useRef(onDraftChange)
+  const [adapter] = useState(() => new MockDraftChatAdapter({ draft, datasources, onDraftChange }))
 
   useEffect(() => {
-    draftRef.current = draft
-    datasourcesRef.current = datasources
-    onDraftChangeRef.current = onDraftChange
-  }, [draft, datasources, onDraftChange])
-
-  const [adapter] = useState<ChatModelAdapter>(() => ({
-    async run({ messages, abortSignal }) {
-      const last = messages.at(-1)
-      const text =
-        last?.content
-          .filter(
-            (part): part is { type: "text"; text: string } =>
-              part.type === "text"
-          )
-          .map((part) => part.text)
-          .join("\n") ?? ""
-
-      await new Promise<void>((resolve, reject) => {
-        if (abortSignal.aborted) {
-          reject(new DOMException("Aborted", "AbortError"))
-          return
-        }
-
-        const timer = window.setTimeout(resolve, 520)
-        abortSignal.addEventListener(
-          "abort",
-          () => {
-            window.clearTimeout(timer)
-            reject(new DOMException("Aborted", "AbortError"))
-          },
-          { once: true }
-        )
-      })
-
-      const result = applyMockDraftEdit(
-        text,
-        draftRef.current,
-        datasourcesRef.current
-      )
-
-      if (result.draft) onDraftChangeRef.current(result.draft)
-
-      return { content: [{ type: "text", text: result.reply }] }
-    },
-  }))
+    adapter.updateContext({ draft, datasources, onDraftChange })
+  }, [adapter, draft, datasources, onDraftChange])
 
   const runtime = useLocalRuntime(adapter, { initialMessages })
 

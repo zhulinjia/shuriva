@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { useMutation, useQuery, type MutationFunctionContext, type QueryClient } from "@tanstack/react-query"
 import {
   addDatasource,
   deleteDatasource,
@@ -14,18 +14,18 @@ import {
   saveWorkspace,
   setDatasourceStatus,
   updateDatasource,
-} from "@/services"
+} from "@/services/mock"
 import type {
   DatasourceInput,
   DatasourceStatus,
   PreviewRole,
   RoleId,
-  Workspace,
-} from "@/services"
+} from "@/services/mock"
 
 export const workspacesQueryKey = ["mock", "workspaces"] as const
 export const datasourcesQueryKey = ["mock", "datasources"] as const
 export const policiesQueryKey = ["mock", "policies"] as const
+const screensKey = ["mock", "workspace"] as const
 
 export function useWorkspaces() {
   return useQuery({
@@ -47,7 +47,7 @@ export function workspaceScreenQueryKey(
   workspaceId: string | undefined,
   role: PreviewRole | undefined
 ) {
-  return ["mock", "workspace", workspaceId, role ?? "owner"] as const
+  return [...screensKey, workspaceId, role ?? "owner"] as const
 }
 
 export function useWorkspaceScreen(
@@ -70,38 +70,47 @@ export function usePermissionPolicies() {
   })
 }
 
-function useInvalidateDemoData() {
-  const queryClient = useQueryClient()
-  return () => queryClient.invalidateQueries({ queryKey: ["mock"] })
+function invalidateWorkspace(client: QueryClient, id: string) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: workspacesQueryKey }),
+    client.invalidateQueries({ queryKey: [...screensKey, id] }),
+  ])
+}
+
+function workspaceChanged(workspace: { id: string }, _variables: unknown, _result: unknown, { client }: MutationFunctionContext) {
+  return invalidateWorkspace(client, workspace.id)
+}
+
+function datasourcesChanged(_data: unknown, _variables: unknown, _result: unknown, { client }: MutationFunctionContext) {
+  return Promise.all([
+    client.invalidateQueries({ queryKey: datasourcesQueryKey }),
+    client.invalidateQueries({ queryKey: screensKey }),
+  ])
 }
 
 export function useWorkspaceActions() {
-  const invalidate = useInvalidateDemoData()
-
   const rename = useMutation({
     mutationFn: ({ id, title }: { id: string; title: string }) =>
       renameWorkspace(id, title),
-    onSuccess: invalidate,
+    onSuccess: workspaceChanged,
   })
   const duplicate = useMutation({
-    mutationFn: (id: string) => duplicateWorkspace(id),
-    onSuccess: invalidate,
+    mutationFn: duplicateWorkspace,
+    onSuccess: workspaceChanged,
   })
   const remove = useMutation({
-    mutationFn: (id: string) => deleteWorkspace(id),
-    onSuccess: invalidate,
+    mutationFn: deleteWorkspace,
+    onSuccess: (_, id, _result, { client }) => invalidateWorkspace(client, id),
   })
   const save = useMutation({
-    mutationFn: (workspace: Workspace) => saveWorkspace(workspace),
-    onSuccess: invalidate,
+    mutationFn: saveWorkspace,
+    onSuccess: workspaceChanged,
   })
 
   return { rename, duplicate, remove, save }
 }
 
 export function useDatasourceActions() {
-  const invalidate = useInvalidateDemoData()
-
   const setStatus = useMutation({
     mutationFn: ({
       id,
@@ -110,27 +119,26 @@ export function useDatasourceActions() {
       id: string
       status: DatasourceStatus
     }) => setDatasourceStatus(id, status),
-    onSuccess: invalidate,
+    onSuccess: datasourcesChanged,
   })
   const add = useMutation({
-    mutationFn: (input: DatasourceInput) => addDatasource(input),
-    onSuccess: invalidate,
+    mutationFn: addDatasource,
+    onSuccess: datasourcesChanged,
   })
   const update = useMutation({
     mutationFn: ({ id, input }: { id: string; input: DatasourceInput }) =>
       updateDatasource(id, input),
-    onSuccess: invalidate,
+    onSuccess: datasourcesChanged,
   })
   const remove = useMutation({
-    mutationFn: (id: string) => deleteDatasource(id),
-    onSuccess: invalidate,
+    mutationFn: deleteDatasource,
+    onSuccess: datasourcesChanged,
   })
 
   return { setStatus, add, update, remove }
 }
 
 export function usePolicyActions() {
-  const invalidate = useInvalidateDemoData()
   const save = useMutation({
     mutationFn: ({
       role,
@@ -139,16 +147,18 @@ export function usePolicyActions() {
       role: RoleId
       policy: Parameters<typeof savePermissionPolicy>[1]
     }) => savePermissionPolicy(role, policy),
-    onSuccess: invalidate,
+    onSuccess: (_, { role }, _result, { client }) => Promise.all([
+      client.invalidateQueries({ queryKey: policiesQueryKey }),
+      client.invalidateQueries({ queryKey: screensKey, predicate: ({ queryKey }) => queryKey[3] === role }),
+    ]),
   })
 
   return { save }
 }
 
 export function useResetDemoData() {
-  const invalidate = useInvalidateDemoData()
   return useMutation({
     mutationFn: resetDemoData,
-    onSuccess: invalidate,
+    onSuccess: (_, _variables, _result, { client }) => client.invalidateQueries({ queryKey: ["mock"] }),
   })
 }

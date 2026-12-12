@@ -1,7 +1,6 @@
-// Run with `playwright-cli -s=shuriva-layout run-code --filename=tests/workspace-sidebar.browser.js`
-// against the local production preview on port 4179. The browser context is isolated.
-async (page) => {
+export default async function runScenario(page, origin) {
   const context = await page.context().browser().newContext({ viewport: { width: 1440, height: 900 } })
+  context.setDefaultTimeout(12_000)
   const testPage = await context.newPage()
   const errors = []
   testPage.on("pageerror", (error) => errors.push(error.message))
@@ -10,7 +9,7 @@ async (page) => {
   const result = {}
 
   try {
-    await testPage.goto("http://127.0.0.1:4179/workspaces/customer-360")
+    await testPage.goto(`${origin}/workspaces/customer-360`)
     const sidebar = testPage.getByRole("complementary", { name: "AI 工作台助手" })
     await sidebar.waitFor()
     const toolbar = testPage.locator(".workspace-toolbar")
@@ -188,7 +187,7 @@ async (page) => {
     await testPage.evaluate(() => localStorage.setItem("shuriva-demo-ui-v1", JSON.stringify({ state: { edition: "community", previewRole: "owner" }, version: 0 })))
     const editor = await context.newPage()
     editor.on("pageerror", (error) => errors.push(error.message))
-    await editor.goto("http://127.0.0.1:4179/editor/customer-360")
+    await editor.goto(`${origin}/editor/customer-360`)
     await editor.getByText("实时预览").waitFor()
     assert(await editor.getByRole("complementary", { name: "AI 工作台助手" }).isVisible(), "The older editor should use the right-side panel")
     assert(await editor.locator(".react-grid-layout, [data-workspace-grip]").count() === 0, "The older editor must not expose drag controls")
@@ -197,7 +196,7 @@ async (page) => {
 
     const creation = await context.newPage()
     creation.on("pageerror", (error) => errors.push(error.message))
-    await creation.goto("http://127.0.0.1:4179/create")
+    await creation.goto(`${origin}/create`)
     await creation.getByRole("textbox", { name: "描述你想完成的业务任务" }).fill("创建订单和客户的业务工作台")
     await creation.getByRole("button", { name: "开始构建工作台" }).click()
     await creation.getByRole("textbox", { name: "工作台名称" }).waitFor({ timeout: 15000 })
@@ -218,6 +217,9 @@ async (page) => {
     assert(errors.length === 0, `Page errors: ${errors.join("; ")}`)
     result.pageErrors = errors.length
     return result
+  } catch (error) {
+    console.error(testPage.url(), errors, (await testPage.locator("body").innerText()).slice(0, 1500))
+    throw error
   } finally {
     await context.close()
   }

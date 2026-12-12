@@ -1,0 +1,78 @@
+import type { SchemaRead } from "../../../shared/schemas/datasource-metadata.js"
+import { ServiceError } from "../../errors.js"
+import type { Storage } from "../../storage.js"
+import type { CompiledQuery, Datasource, DatasourceAccess, QueryRow } from "../contracts.js"
+import { createMysqlPool, describeMysql, executeMysql } from "./mysql.js"
+import { createPostgresPool, describePostgres, executePostgres } from "./postgresql.js"
+import { describeSqlite, executeSqlite } from "./sqlite.js"
+
+function pooled<S extends Datasource, P>(cache: Map<string, P>, source: S, open: (source: S) => P): P {
+    const existing = cache.get(source.id)
+    if (existing) return existing
+    const pool = open(source)
+    cache.set(source.id, pool)
+    return pool
+}
+
+async function waitForPoolClosures(closures: Promise<void>[]): Promise<void> {
+    const results = await Promise.allSettled(closures)
+    if (results.some((result) => result.status === "rejected")) {
+        throw new ServiceError("unavailable", "无法正常关闭数据源连接池。", "datasource_pool_close_failed")
+    }
+}
+
+/** Owns the remote connection pools of one application instance. */
+export class SourceAccess implements DatasourceAccess {
+    private readonly mysqlPools = new Map<string, ReturnType<typeof createMysqlPool>>()
+    private readonly postgresPools = new Map<string, ReturnType<typeof createPostgresPool>>()
+    private readonly releasing = new Map<string, Promise<void>>()
+    private shutdown?: Promise<void>
+
+    constructor(private readonly storage: Pick<Storage, "dataDir">) {}
+
+    private assertOpen(id: string) {
+        if (this.shutdown || this.releasing.has(id)) throw new ServiceError("unavailable", "数据源连接正在关闭。")
+    }
+
+    async describe(source: Datasource, detailed = true, signal?: AbortSignal): Promise<SchemaRead> {
+        this.assertOpen(source.id)
+        switch (source.engine) {
+            case "file":
+            case "sqlite": return describeSqlite(source, this.storage, detailed, signal)
+            case "postgresql": return describePostgres(source, pooled(this.postgresPools, source, createPostgresPool), detailed, signal)
+            case "mysql": return describeMysql(source, pooled(this.mysqlPools, source, createMysqlPool), detailed, signal)
+        }
+    }
+
+    async execute(source: Datasource, query: CompiledQuery, signal?: AbortSignal): Promise<QueryRow[]> {
+        this.assertOpen(source.id)
+        switch (source.engine) {
+            case "file":
+            case "sqlite": return executeSqlite(source, query, this.storage, signal)
+            case "postgresql": return executePostgres(pooled(this.postgresPools, source, createPostgresPool), query, signal)
+            case "mysql": return executeMysql(pooled(this.mysqlPools, source, createMysqlPool), query, signal)
+        }
+    }
+
+    release(id: string): Promise<void> {
+        const inProgress = this.releasing.get(id)
+        if (inProgress) return inProgress
+        const mysql = this.mysqlPools.get(id)
+        const postgres = this.postgresPools.get(id)
+        if (!mysql && !postgres) return Promise.resolve()
+        this.mysqlPools.delete(id)
+        this.postgresPools.delete(id)
+        const closing = waitForPoolClosures([mysql, postgres].map(async (pool) => pool?.end()))
+            .finally(() => this.releasing.delete(id))
+        this.releasing.set(id, closing)
+        return closing
+    }
+
+    close(): Promise<void> {
+        if (!this.shutdown) {
+            const ids = new Set([...this.releasing.keys(), ...this.mysqlPools.keys(), ...this.postgresPools.keys()])
+            this.shutdown = waitForPoolClosures(Array.from(ids, (id) => this.release(id)))
+        }
+        return this.shutdown
+    }
+}

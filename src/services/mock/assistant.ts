@@ -22,7 +22,8 @@ function noChange(reply: string): DraftEditResult {
 export function applyMockDraftEdit(
   text: string,
   draft: Workspace,
-  datasources: readonly Datasource[]
+  datasources: readonly Datasource[],
+  options: { allowUnboundActivity?: boolean } = {},
 ): DraftEditResult {
   const next = structuredClone(draft)
   const changes: string[] = []
@@ -63,14 +64,18 @@ export function applyMockDraftEdit(
           .map((id) => datasources.find((source) => source.id === id))
           .find((source) => source?.domain === "events")
 
-        if (!eventSource) {
+        if (!eventSource && !options.allowUnboundActivity) {
           return noChange(
             "增加趋势图需要用户行为数据源（包含 user_events 表）。请先在数据源中添加或选择一个行为数据源。"
           )
         }
 
-        next.bindings.activity = eventSource.id
-        changes.push("增加使用趋势模块，并绑定行为数据源")
+        if (eventSource) {
+          next.bindings.activity = eventSource.id
+          changes.push("增加使用趋势模块，并绑定行为数据源")
+        } else {
+          changes.push("已添加趋势占位，请在数据与模块中绑定行为数据源")
+        }
       } else {
         changes.push("使用趋势模块已显示")
       }

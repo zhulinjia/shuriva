@@ -10,7 +10,7 @@ import {
 } from "lucide-react"
 import { useState } from "react"
 import { Link } from "react-router"
-import type { Datasource, DatasourceEngine, DatasourceInput } from "@/services"
+import type { Datasource, DatasourceEngine, DatasourceInput } from "@/services/mock"
 import {
   useDatasourceActions,
   useDatasources,

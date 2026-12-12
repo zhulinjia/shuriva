@@ -1,7 +1,6 @@
-import { z } from "zod"
+import type { z } from "zod"
+import { connectionReplySchema } from "../schemas/model-output.js"
 import type { ModelOutputContract } from "./types.js"
-
-export const connectionReplySchema = z.object({ ok: z.literal(true) }).strict()
 
 export const confirmModelConnection = {
     name: "confirm_model_connection",

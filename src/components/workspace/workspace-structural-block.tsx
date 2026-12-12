@@ -1,5 +1,5 @@
 import { BarChart3, Link2, Table2, Users } from "lucide-react"
-import type { Workspace } from "@/services"
+import type { Workspace } from "@/services/mock"
 import { Badge } from "@/components/ui/badge"
 
 /** Data-free content for the same canvas used by the saved workspace. */

@@ -1,8 +1,6 @@
-// Start the test fixture on port 4620, then run this file with playwright-cli run-code --filename.
-// oxlint-disable-next-line no-unused-expressions -- Playwright CLI evaluates this function directly.
-async (page) => {
-    const origin = "http://127.0.0.1:4620"
+export default async function runScenario(page, origin) {
     const context = await page.context().browser().newContext({ viewport: { width: 1440, height: 900 } })
+    context.setDefaultTimeout(12_000)
     const view = await context.newPage()
     view.setDefaultTimeout(10_000)
     const main = view.locator("#main-content")
@@ -30,7 +28,9 @@ async (page) => {
         assert(response.ok(), method + " " + path + " returned " + response.status())
         return response
     }
+    let submittedEdits = 0
     async function edit(instruction) {
+        submittedEdits++
         await view.getByRole("textbox", { name: "描述工作台需求" }).fill(instruction)
         const response = await submit("/api/ai/generate", "POST", () => view.getByRole("button", { name: "生成修改", exact: true }).click())
         const request = response.request().postDataJSON()
@@ -58,6 +58,24 @@ async (page) => {
         await view.getByLabel("选择 验收测试库").check()
         await view.getByRole("button", { name: "确认选择", exact: true }).click()
         await submit("/api/ai/generate", "POST", () => button("开始构建工作台").click())
+        await counts(26, 26, true)
+        await table.getByRole("cell", { name: "江北", exact: true }).first().waitFor()
+        const firstRow = await table.locator("tbody tr").first().elementHandle()
+        let previewRequests = 0
+        const trackPreview = (request) => {
+            if (request.url() === origin + "/api/workspaces/preview") previewRequests++
+        }
+        view.on("request", trackPreview)
+        await button("修改指标卡：订单量告警").click()
+        await edit("超过 30 笔才提醒")
+        await counts(26, 26, false)
+        assert(previewRequests === 0, "A threshold edit in the same draft must reuse the current query results")
+        assert(await firstRow.evaluate((row) => row.isConnected), "A threshold edit must keep the displayed table rows")
+        view.off("request", trackPreview)
+        const refreshed = await submit("/api/workspaces/preview", "POST", () => alert.getByRole("button", { name: "重新查询" }).click())
+        const refreshedCard = refreshed.request().postDataJSON().document.components.find((component) => component.id === "alert")
+        assert(refreshedCard.display.props.threshold === 30, "Refreshing the draft must validate the latest complete document")
+        await edit("超过 10 笔才提醒")
         await counts(26, 26, true)
         await button("修改指标卡：订单总数").focus()
         await view.keyboard.press("Enter")
@@ -94,7 +112,6 @@ async (page) => {
         assert(saved.queries[0].filters.length === 0, "Table query unexpectedly includes the private filter")
         await button("保存修改").waitFor({ state: "hidden" })
         await view.reload()
-        await button("门店订单看板").first().click()
         await counts(26, 21, true)
         await chooseStore("江南")
         await counts(26, 20, false)
@@ -103,9 +120,9 @@ async (page) => {
         await counts(0, 0, false)
         await main.getByText("没有符合条件的数据。", { exact: true }).waitFor()
         const after = await (await view.request.get(origin + "/test-info")).json()
-        assert(after.generationRequests - info.generationRequests === 4, "Daily interactions unexpectedly invoked the model")
+        assert(after.generationRequests - info.generationRequests === 1 + submittedEdits, "Daily interactions unexpectedly invoked the model")
         assert(!errors.length, errors.join("\n"))
-        return { edits: 3, firstStore: [26, 21], secondStore: [26, 20], zero: true, discarded: true, reopened: true }
+        return { edits: submittedEdits, firstStore: [26, 21], secondStore: [26, 20], zero: true, discarded: true, reopened: true }
     } finally {
         await context.close()
     }

@@ -1,21 +1,14 @@
-import type { DatasourceEngine } from "@/services"
 import { cn } from "@/lib/utils"
 
-export type EngineMarkEngine = DatasourceEngine | "SQLite"
-
-const ENGINE_CLASSES: Record<EngineMarkEngine, string> = {
-  PostgreSQL: "bg-primary/10 text-primary",
-  MySQL: "bg-info-soft text-info",
-  ClickHouse: "bg-warning-soft text-warning",
-  SQLite: "bg-info-soft text-info",
+const ENGINE_MARKS = {
+  PostgreSQL: { letter: "P", className: "bg-primary/10 text-primary" },
+  MySQL: { letter: "M", className: "bg-info-soft text-info" },
+  ClickHouse: { letter: "C", className: "bg-warning-soft text-warning" },
+  SQLite: { letter: "S", className: "bg-info-soft text-info" },
+  文件: { letter: "F", className: "bg-success-soft text-success" },
 }
 
-const ENGINE_LETTERS: Record<EngineMarkEngine, string> = {
-  PostgreSQL: "P",
-  MySQL: "M",
-  ClickHouse: "C",
-  SQLite: "S",
-}
+export type EngineMarkEngine = keyof typeof ENGINE_MARKS
 
 type EngineMarkProps = {
   engine: EngineMarkEngine
@@ -35,12 +28,12 @@ export function EngineMark({
         size === "sm" && "size-5 text-[10px]",
         size === "md" && "size-7 text-[11px]",
         size === "lg" && "size-9 text-sm",
-        ENGINE_CLASSES[engine],
+        ENGINE_MARKS[engine].className,
         className
       )}
       aria-hidden="true"
     >
-      {ENGINE_LETTERS[engine]}
+      {ENGINE_MARKS[engine].letter}
     </span>
   )
 }

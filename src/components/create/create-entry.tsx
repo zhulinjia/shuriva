@@ -7,7 +7,8 @@ import {
   TriangleAlert,
   Users,
 } from "lucide-react"
-import type { ReactNode, RefObject } from "react"
+import { useRef } from "react"
+import type { ReactNode } from "react"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { EngineMark } from "@/components/datasources/engine-mark"
@@ -52,36 +53,49 @@ const EXAMPLES: readonly ExampleScenario[] = [
 type CreateEntrySource = { id: string; engine: EngineMarkEngine }
 
 type CreateEntryProps = {
-  prompt: string
-  onPromptChange: (value: string) => void
-  promptRef: RefObject<HTMLTextAreaElement | null>
+  initialPrompt?: string
+  onPromptChange: (value: string, origin: "input" | "example") => void
   selectedSources: readonly CreateEntrySource[]
   allSources: readonly CreateEntrySource[]
   feedback: CreateFeedback | null
   onOpenSources: () => void
   onAddSource: () => void
-  onSubmit: () => void
-  onExample: (prompt: string) => void
+  onSubmit: (prompt: string) => void
   contextNote?: string
   generating?: boolean
   modelControl?: ReactNode
 }
 
 export function CreateEntry({
-  prompt,
+  initialPrompt = "",
   onPromptChange,
-  promptRef,
   selectedSources,
   allSources,
   feedback,
   onOpenSources,
   onAddSource,
   onSubmit,
-  onExample,
   contextNote = "当前为前端 Mock：AI 生成、查询和权限判断均为本地模拟，不连接真实数据库。",
   generating = false,
   modelControl,
 }: CreateEntryProps) {
+  const promptRef = useRef<HTMLTextAreaElement>(null)
+
+  function applyExample(prompt: string) {
+    const input = promptRef.current
+    if (!input) return
+    input.value = prompt
+    input.focus()
+    onPromptChange(prompt, "example")
+  }
+
+  function submit() {
+    const input = promptRef.current
+    if (!input || generating) return
+    if (!input.value.trim()) input.focus()
+    onSubmit(input.value)
+  }
+
   const engines = [...new Set(selectedSources.map((source) => source.engine))]
   const descriptionId =
     feedback?.action === "prompt" ? "create-prompt-feedback" : undefined
@@ -119,15 +133,16 @@ export function CreateEntry({
         <textarea
           id="create-prompt"
           ref={promptRef}
-          value={prompt}
-          onChange={(event) => onPromptChange(event.target.value)}
+          defaultValue={initialPrompt}
+          readOnly={generating}
+          onChange={(event) => onPromptChange(event.target.value, "input")}
           onKeyDown={(event) => {
             if (
               (event.ctrlKey || event.metaKey) &&
               event.key === "Enter"
             ) {
               event.preventDefault()
-              onSubmit()
+              submit()
             }
           }}
           rows={4}
@@ -167,7 +182,7 @@ export function CreateEntry({
             </span>
           </Button>
 
-          <Button type="button" onClick={onSubmit} disabled={generating}>
+          <Button type="button" onClick={submit} disabled={generating}>
             {generating ? "正在生成工作台…" : "开始构建工作台"}
             <ArrowRight aria-hidden="true" />
           </Button>
@@ -244,10 +259,11 @@ export function CreateEntry({
               <button
                 key={example.title}
                 type="button"
-                onClick={() => onExample(example.prompt)}
+                disabled={generating}
+                onClick={() => applyExample(example.prompt)}
                 className={cn(
                   "rounded-lg border border-border bg-card p-4 text-left transition-colors",
-                  "hover:border-primary/20 hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                  "enabled:hover:border-primary/20 enabled:hover:bg-accent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring disabled:opacity-50"
                 )}
               >
                 <span className="grid size-8 place-items-center rounded-md bg-primary/10 text-primary">

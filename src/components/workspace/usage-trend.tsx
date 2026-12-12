@@ -6,7 +6,7 @@ import {
   XAxis,
   type TooltipContentProps,
 } from "recharts"
-import { MOCK_NOW } from "@/services"
+import { MOCK_NOW } from "@/services/mock"
 import { formatShortDate } from "@/lib/format"
 
 type UsageTrendProps = {

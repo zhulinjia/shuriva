@@ -1,4 +1,3 @@
-import { APICallError, NoObjectGeneratedError, NoOutputGeneratedError } from "ai"
 import { ServiceError } from "../errors.js"
 import type { ServiceErrorCode } from "../errors.js"
 
@@ -19,6 +18,7 @@ const FAILURES = {
     ai_provider_unavailable: ["upstream_failure", "模型服务暂时不可用，请稍后重试。"],
     ai_connection_failed: ["upstream_failure", "无法连接模型服务，请检查服务地址和服务器网络后重试。"],
     ai_endpoint_redirect: ["upstream_failure", "模型服务地址发生重定向，请填写最终接口地址后重试。"],
+    ai_context_too_large: ["invalid_input", "选中的字段说明和草稿超过模型上下文预算，请缩小 AI 可见范围或选择支持按需读取的模型。"],
     ai_response_too_large: ["upstream_failure", "模型返回的内容过大，请缩小需求后重试。"],
     ai_invalid_response: ["upstream_failure", "模型返回的内容不符合请求的结构，请确认模型支持结构化输出或指定工具调用。"],
     ai_invalid_workspace: ["upstream_failure", "模型返回的工作台不符合组件或数据源规则，请调整需求后重试。"],
@@ -33,34 +33,27 @@ export function aiFailure(reason: keyof typeof FAILURES): ServiceError {
     return new ServiceError(category, message, reason)
 }
 
-/** Inspect only error types and status codes; provider messages can contain secrets. */
-export function classifyAiFailure(error: unknown, signal: AbortSignal): ServiceError {
-    const chain: unknown[] = []
-    for (let current = error; current && chain.length < 8 && !chain.includes(current); ) {
-        chain.push(current)
-        current = typeof current === "object" && "cause" in current ? current.cause : undefined
+export function cancellationFailure(signal: AbortSignal): ServiceError {
+    const reason: unknown = signal.reason
+    return aiFailure(reason instanceof Error && reason.name === "TimeoutError" ? "ai_timeout" : "ai_cancelled")
+}
+
+export async function waitForGeneration<T>(start: () => Promise<T>, signal: AbortSignal): Promise<T> {
+    signal.throwIfAborted()
+    let abort!: () => void
+    const interrupted = new Promise<never>((_resolve, reject) => {
+        abort = () => reject(signal.reason)
+        signal.addEventListener("abort", abort, { once: true })
+    })
+    try {
+        const work = Promise.resolve().then(() => {
+            signal.throwIfAborted()
+            return start()
+        })
+        const result = await Promise.race([work, interrupted])
+        signal.throwIfAborted()
+        return result
+    } finally {
+        signal.removeEventListener("abort", abort)
     }
-    const known = chain.find((item): item is ServiceError => item instanceof ServiceError)
-    if (known) return known
-    if (signal.aborted) {
-        const reason: unknown = signal.reason
-        const cancelled = !(reason instanceof Error && reason.name === "TimeoutError")
-        return aiFailure(cancelled ? "ai_cancelled" : "ai_timeout")
-    }
-    const apiError = chain.find(APICallError.isInstance)
-    if (apiError) {
-        const status = apiError.statusCode
-        if (status === 401) return aiFailure("ai_authentication_failed")
-        if (status === 403) return aiFailure("ai_access_denied")
-        if (status === 404) return aiFailure("ai_model_unavailable")
-        if (status === 429) return aiFailure("ai_rate_limited")
-        if (status === 408 || status === 504) return aiFailure("ai_timeout")
-        if (status !== undefined && status >= 500) return aiFailure("ai_provider_unavailable")
-        if (status !== undefined && status >= 400) return aiFailure("ai_request_rejected")
-        if (status !== undefined && status >= 200 && status < 300) return aiFailure("ai_invalid_response")
-    }
-    if (chain.some((item) => NoObjectGeneratedError.isInstance(item) || NoOutputGeneratedError.isInstance(item))) {
-        return aiFailure("ai_invalid_response")
-    }
-    return aiFailure("ai_connection_failed")
 }

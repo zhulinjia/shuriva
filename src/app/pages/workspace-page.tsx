@@ -1,5 +1,6 @@
+import { useWarnBeforeUnload } from "@/hooks/use-warn-before-unload"
 import { ArrowLeft, Info, Loader2, Lock, RefreshCw, RotateCcw, Save } from "lucide-react"
-import { useEffect, useState } from "react"
+import { useState } from "react"
 import type { Dispatch, SetStateAction } from "react"
 import { Link, useBlocker, useNavigate, useParams } from "react-router"
 import { useQueryClient } from "@tanstack/react-query"
@@ -7,8 +8,8 @@ import { useDatasourceActions, useWorkspaceActions, useWorkspaceScreen, workspac
 import { useDemoStore } from "@/stores/demo-store"
 import { previewRoleLabel } from "@/lib/roles"
 import { BINDING_LABELS, findMissingBindings } from "@/lib/workspace-draft"
-import { buildWorkspaceDataset } from "@/services"
-import type { PreviewRole, Workspace, WorkspaceScreen } from "@/services"
+import { buildWorkspaceDataset } from "@/services/mock"
+import type { PreviewRole, Workspace, WorkspaceScreen } from "@/services/mock"
 import { PageContainer } from "@/components/layout/page-container"
 import { WorkspaceRenderer } from "@/components/workspace/workspace-renderer"
 import { WorkspaceAiSidebar } from "@/components/workspace/workspace-ai-sidebar"
@@ -82,12 +83,7 @@ function WorkspaceView({ data, role, previewRole, draft, setDraft, isFetching, o
   const activeDataset = canEdit && draft ? buildWorkspaceDataset(draft, datasources, role) : dataset
   const blocker = useBlocker(({ currentLocation, nextLocation }) => draftDirty && currentLocation.pathname !== nextLocation.pathname)
 
-  useEffect(() => {
-    if (!draftDirty) return
-    const beforeUnload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = "" }
-    window.addEventListener("beforeunload", beforeUnload)
-    return () => window.removeEventListener("beforeunload", beforeUnload)
-  }, [draftDirty])
+  useWarnBeforeUnload(draftDirty)
 
   const discardDraft = () => {
     setDraft(null)

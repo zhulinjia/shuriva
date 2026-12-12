@@ -6,9 +6,10 @@ import { createCipheriv, randomBytes } from "node:crypto"
 import { test } from "node:test"
 import { Worker } from "node:worker_threads"
 import Database from "better-sqlite3"
-import { createSecretCodec } from "../../server/secrets.js"
+import { SecretCodec } from "../../server/secrets.js"
 import { createStorage } from "../../server/storage.js"
-import { createSessionService } from "../../server/auth/session.js"
+import { AuthStore } from "../../server/auth/store.js"
+import { SessionService } from "../../server/auth/session.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, documentFor, TEST_PASSWORD, TEST_USERNAME, WRITE_HEADERS } from "./fixture.js"
 
@@ -47,7 +48,7 @@ test("a password reset during verification cannot issue a stale session", async 
   let resumeVerification!: () => void
   const started = new Promise<void>((resolve) => { verificationStarted = resolve })
   const resume = new Promise<void>((resolve) => { resumeVerification = resolve })
-  const sessions = createSessionService(storage, async () => {
+  const sessions = new SessionService(new AuthStore(storage.db), async () => {
     verificationStarted()
     await resume
     return true
@@ -55,13 +56,24 @@ test("a password reset during verification cannot issue a stale session", async 
 
   const login = sessions.login("127.0.0.1", TEST_USERNAME, TEST_PASSWORD)
   await started
-  storage.db.transaction(() => {
-    storage.db.prepare("UPDATE admin SET password_hash = ? WHERE id = 1").run("replacement-hash")
-    storage.db.prepare("DELETE FROM sessions").run()
-  })()
+  const accountStore = new AuthStore(storage.db)
+  accountStore.saveAdmin(TEST_USERNAME, "replacement-hash", accountStore.readCredentials()!.passwordHash)
   resumeVerification()
   await assert.rejects(login, /Invalid credentials/)
   assert.equal((storage.db.prepare("SELECT count(*) AS count FROM sessions").get() as { count: number }).count, 0)
+})
+
+test("a duplicate administrator setup preserves the account and session; recovery revokes it", async (t) => {
+    const { app, storage, login } = await createFixture(t)
+    const store = new AuthStore(storage.db)
+    const cookie = await login()
+    const readSession = () => app.inject({ method: "GET", url: "/api/auth/session", headers: { cookie } })
+    const original = store.readCredentials()
+    assert.throws(() => store.saveAdmin("second-admin", "replacement-hash"), { code: "conflict" })
+    assert.deepEqual(store.readCredentials(), original)
+    assert.equal((await readSession()).statusCode, 200)
+    store.saveAdmin(TEST_USERNAME, "replacement-hash", store.readCredentials()!.passwordHash)
+    assert.equal((await readSession()).statusCode, 401)
 })
 
 test("multiple SQLite sources stay isolated and workspace references prevent deletion", async (t) => {
@@ -131,11 +143,11 @@ test("application metadata cannot be connected through a hard link", async (t) =
 })
 
 test("encrypted settings reject tampering, malformed values and the wrong key", () => {
-  const codec = createSecretCodec(randomBytes(32))
+  const codec = new SecretCodec(randomBytes(32))
   const encrypted = codec.seal({ password: "private-test-value" })
   assert.ok(!encrypted.includes("private-test-value"))
   assert.deepEqual(codec.open(encrypted), { password: "private-test-value" })
-  assert.throws(() => createSecretCodec(randomBytes(32)).open(encrypted))
+  assert.throws(() => new SecretCodec(randomBytes(32)).open(encrypted))
   assert.throws(() => codec.open(encrypted + ":extra"))
   const parts = encrypted.split(":")
   const bytes = Buffer.from(parts[3]!, "base64")
@@ -151,7 +163,7 @@ test("existing v1 encrypted settings remain readable", () => {
   const plaintext = JSON.stringify({ apiKey: "legacy-test-key" })
   const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()])
   const legacy = ["v1", iv.toString("base64"), cipher.getAuthTag().toString("base64"), ciphertext.toString("base64")].join(":")
-  assert.deepEqual(createSecretCodec(key).open(legacy), { apiKey: "legacy-test-key" })
+  assert.deepEqual(new SecretCodec(key).open(legacy), { apiKey: "legacy-test-key" })
 })
 
 test("an existing data directory is not silently re-keyed when its master key is missing", async (t) => {

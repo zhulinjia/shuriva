@@ -1,5 +1,3 @@
-import { copyFile } from "node:fs/promises"
+import { cp } from "node:fs/promises"
 
-for (const file of ["workspace-prompt.md", "connection-test-prompt.md"]) {
-    await copyFile(new URL(`../server/ai/${file}`, import.meta.url), new URL(`../dist-server/server/ai/${file}`, import.meta.url))
-}
+await cp(new URL("../server/ai/prompts/", import.meta.url), new URL("../dist-server/server/ai/prompts/", import.meta.url), { recursive: true })

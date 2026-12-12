@@ -1,16 +1,11 @@
-import { z } from "zod"
-import { countDisplayDefinitions } from "../../../src/shared/count-displays/registry.js"
+import { workspaceControlTypes } from "../../../shared/workspace-controls.js"
+import { listCapabilitiesInputSchema } from "../schemas/workspace-tool-input.js"
+import { countDisplayDefinitions } from "../../../shared/count-displays/registry.js"
 import type { WorkspaceToolDefinition } from "./types.js"
-
-const inputSchema = z
-    .object({
-        category: z.enum(["query", "component", "interaction"]).optional().describe("可选。只查看查询、组件或交互的一类能力。"),
-    })
-    .strict()
 
 const capabilities = {
     query: {
-        modes: ["single_table_rows", "single_table_count"],
+        modes: ["single_table_rows", "single_table_count", "confirmed_file_lookup"],
         operators: ["eq", "ne", "gt", "gte", "lt", "lte", "contains"],
         features: ["field_projection", "fixed_filters", "sorting", "pagination"],
     },
@@ -26,11 +21,7 @@ const capabilities = {
     },
     interaction: {
         minimumDocumentVersion: 2,
-        controls: {
-            contains: ["text"],
-            eq: ["text", "integer", "number", "boolean", "date"],
-            range: ["integer", "number", "date"],
-        },
+        controls: workspaceControlTypes,
         rowDetail: "使用已投影的单列整数或文本主键打开同一数据源与同一张表的详情。",
     },
 }
@@ -38,11 +29,11 @@ const capabilities = {
 export const listWorkspaceCapabilities = {
     name: "list_workspace_capabilities",
     description: "查看当前可执行的工作台版本、查询、界面组件和用户交互。可按类别缩小结果。",
-    inputSchema,
+    inputSchema: listCapabilitiesInputSchema,
     execute({ category }) {
         return {
             ok: true,
             data: { versions: [1, 2], capabilities: category ? { [category]: capabilities[category] } : capabilities },
         }
     },
-} satisfies WorkspaceToolDefinition<"list_workspace_capabilities", typeof inputSchema, unknown>
+} satisfies WorkspaceToolDefinition<"list_workspace_capabilities", typeof listCapabilitiesInputSchema, unknown>

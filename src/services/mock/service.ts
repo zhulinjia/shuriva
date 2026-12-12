@@ -1,9 +1,9 @@
 import {
   MOCK_TREND,
-  createInitialMockState,
   makeCustomers,
   makeOrders,
-} from "./fixtures"
+} from "./fixtures.js"
+import { MockStore } from "./store.js"
 import type {
   BindingKey,
   CustomerRecord,
@@ -11,7 +11,6 @@ import type {
   DatasourceInput,
   DatasourceStatus,
   ModuleAccess,
-  MockDatabaseState,
   OrderRecord,
   PermissionPolicy,
   PolicySet,
@@ -20,10 +19,10 @@ import type {
   Workspace,
   WorkspaceDataset,
   WorkspaceScreen,
-} from "./types"
+} from "./types.js"
 
 const MOCK_LATENCY_MS = 180
-const STORAGE_KEY = "shuriva-demo-v1"
+const store = new MockStore()
 
 const REQUIRED_TABLES: Record<BindingKey, string> = {
   orders: "orders",
@@ -43,56 +42,6 @@ function wait(ms = MOCK_LATENCY_MS) {
   })
 }
 
-function isMockDatabaseState(value: unknown): value is MockDatabaseState {
-  if (!value || typeof value !== "object") return false
-  const candidate = value as Partial<MockDatabaseState>
-  return (
-    candidate.schemaVersion === 1 &&
-    Array.isArray(candidate.datasources) &&
-    Array.isArray(candidate.workspaces) &&
-    typeof candidate.policies === "object" &&
-    candidate.policies !== null
-  )
-}
-
-function readState(): MockDatabaseState {
-  try {
-    const raw = globalThis.localStorage?.getItem(STORAGE_KEY)
-    if (!raw) return createInitialMockState()
-    const parsed: unknown = JSON.parse(raw)
-    return isMockDatabaseState(parsed) ? parsed : createInitialMockState()
-  } catch {
-    return createInitialMockState()
-  }
-}
-
-/** A write must not replace unreadable existing data with fresh fixtures. */
-function readStateForWrite(): MockDatabaseState {
-  try {
-    if (!globalThis.localStorage) throw new Error("missing storage")
-    const raw = globalThis.localStorage.getItem(STORAGE_KEY)
-    if (!raw) return createInitialMockState()
-    const parsed: unknown = JSON.parse(raw)
-    if (isMockDatabaseState(parsed)) return parsed
-  } catch {
-    throw new Error("浏览器存储无法读取，未覆盖已有数据；当前草稿仍保留。")
-  }
-  throw new Error("浏览器存储数据格式无效，未覆盖已有数据；当前草稿仍保留。")
-}
-
-let db = readState()
-
-function persist() {
-  try {
-    if (!globalThis.localStorage) return false
-    globalThis.localStorage.setItem(STORAGE_KEY, JSON.stringify(db))
-    return true
-  } catch {
-    // The preview still works in memory when browser storage is unavailable.
-    return false
-  }
-}
-
 function clone<T>(value: T): T {
   return structuredClone(value)
 }
@@ -105,7 +54,7 @@ function makeId(prefix: string) {
 
 function resolvePolicy(role?: PreviewRole): PermissionPolicy | null {
   if (!role || role === "owner") return null
-  return db.policies[role] ?? null
+  return store.read().policies[role] ?? null
 }
 
 function rowAllowed(
@@ -274,7 +223,7 @@ export function buildWorkspaceDataset(
 
 export async function listWorkspaces(): Promise<Workspace[]> {
   await wait()
-  return clone(db.workspaces)
+  return clone(store.read().workspaces)
 }
 
 export async function listRecentWorkspaces(
@@ -286,18 +235,18 @@ export async function listRecentWorkspaces(
 
 export async function getWorkspace(id: string): Promise<Workspace | null> {
   await wait()
-  const workspace = db.workspaces.find((item) => item.id === id)
+  const workspace = store.read().workspaces.find((item) => item.id === id)
   return workspace ? clone(workspace) : null
 }
 
 export async function listDatasources(): Promise<Datasource[]> {
   await wait()
-  return clone(db.datasources)
+  return clone(store.read().datasources)
 }
 
 export async function listPermissionPolicies(): Promise<PolicySet> {
   await wait()
-  return clone(db.policies)
+  return clone(store.read().policies)
 }
 
 export async function getWorkspaceScreen(
@@ -305,10 +254,10 @@ export async function getWorkspaceScreen(
   role?: PreviewRole
 ): Promise<WorkspaceScreen | null> {
   await wait()
-  const workspace = db.workspaces.find((item) => item.id === id)
+  const workspace = store.read().workspaces.find((item) => item.id === id)
   if (!workspace) return null
 
-  const datasources = clone(db.datasources)
+  const datasources = clone(store.read().datasources)
   return {
     workspace: clone(workspace),
     datasources,
@@ -318,75 +267,65 @@ export async function getWorkspaceScreen(
 
 export async function saveWorkspace(input: Workspace): Promise<Workspace> {
   await wait(140)
-  // Read the latest saved version so another tab cannot be silently overwritten.
-  const latest = readStateForWrite()
-  const existing = latest.workspaces.find((item) => item.id === input.id)
-  if ((existing && existing.version !== input.version) || (!existing && input.version !== 0)) {
-    throw new Error("工作台已在其他页面修改或删除，当前草稿仍保留，请先核对其他页面的变更。")
-  }
-  const datasourceIds = [
-    ...new Set([...input.datasourceIds, ...Object.values(input.bindings).filter(Boolean)]),
-  ] as string[]
+  return store.change((latest) => {
+    const existing = latest.workspaces.find((item) => item.id === input.id)
+    if ((existing && existing.version !== input.version) || (!existing && input.version !== 0)) {
+      throw new Error("工作台已在其他页面修改或删除，当前草稿仍保留，请先核对其他页面的变更。")
+    }
+    const datasourceIds = [
+      ...new Set([...input.datasourceIds, ...Object.values(input.bindings).filter(Boolean)]),
+    ] as string[]
 
-  const workspace: Workspace = {
-    ...clone(input),
-    title: input.title.trim(),
-    datasourceIds,
-    version: existing ? existing.version + 1 : 1,
-    updatedAt: new Date().toISOString(),
-  }
+    const workspace: Workspace = {
+      ...clone(input),
+      title: input.title.trim(),
+      datasourceIds,
+      version: existing ? existing.version + 1 : 1,
+      updatedAt: new Date().toISOString(),
+    }
 
-  const previous = db
-  db = { ...latest, workspaces: existing
-    ? latest.workspaces.map((item) =>
-        item.id === workspace.id ? workspace : item
-      )
-    : [workspace, ...latest.workspaces] }
-  if (!persist()) {
-    db = previous
-    throw new Error("浏览器存储不可用，无法保存工作台；当前草稿仍保留。")
-  }
-  return clone(workspace)
+    latest.workspaces = existing
+      ? latest.workspaces.map((item) => item.id === workspace.id ? workspace : item)
+      : [workspace, ...latest.workspaces]
+    return workspace
+  })
 }
 
 export async function renameWorkspace(id: string, title: string) {
   await wait(120)
-  const latest = readStateForWrite()
-  const workspace = latest.workspaces.find((item) => item.id === id)
-  if (!workspace) throw new Error("工作台不存在")
-  workspace.title = title.trim()
-  workspace.version += 1
-  workspace.updatedAt = new Date().toISOString()
-  const previous = db
-  db = latest
-  if (!persist()) {
-    db = previous
-    throw new Error("浏览器存储不可用，无法重命名工作台。")
-  }
-  return clone(workspace)
+  return store.change((latest) => {
+    const workspace = latest.workspaces.find((item) => item.id === id)
+    if (!workspace) throw new Error("工作台不存在")
+    workspace.title = title.trim()
+    workspace.version += 1
+    workspace.updatedAt = new Date().toISOString()
+    return workspace
+  })
 }
 
 export async function duplicateWorkspace(id: string) {
   await wait(120)
-  const original = db.workspaces.find((item) => item.id === id)
-  if (!original) throw new Error("工作台不存在")
+  return store.change((state) => {
+    const original = state.workspaces.find((item) => item.id === id)
+    if (!original) throw new Error("工作台不存在")
 
-  const copy: Workspace = {
-    ...clone(original),
-    id: makeId("workspace"),
-    title: `${original.title} · 副本`,
-    version: 1,
-    updatedAt: new Date().toISOString(),
-  }
-  db.workspaces = [copy, ...db.workspaces]
-  persist()
-  return clone(copy)
+    const copy: Workspace = {
+      ...clone(original),
+      id: makeId("workspace"),
+      title: `${original.title} · 副本`,
+      version: 1,
+      updatedAt: new Date().toISOString(),
+    }
+    state.workspaces = [copy, ...state.workspaces]
+    return copy
+  })
 }
 
 export async function deleteWorkspace(id: string) {
   await wait(120)
-  db.workspaces = db.workspaces.filter((item) => item.id !== id)
-  persist()
+  return store.change((state) => {
+    state.workspaces = state.workspaces.filter((item) => item.id !== id)
+  })
 }
 
 export async function setDatasourceStatus(
@@ -394,27 +333,29 @@ export async function setDatasourceStatus(
   status: DatasourceStatus
 ) {
   await wait(120)
-  const datasource = db.datasources.find((item) => item.id === id)
-  if (!datasource) throw new Error("数据源不存在")
-  datasource.status = status
-  datasource.updatedAt = "刚刚"
-  persist()
-  return clone(datasource)
+  return store.change((state) => {
+    const datasource = state.datasources.find((item) => item.id === id)
+    if (!datasource) throw new Error("数据源不存在")
+    datasource.status = status
+    datasource.updatedAt = "刚刚"
+    return datasource
+  })
 }
 
 export async function addDatasource(
   input: DatasourceInput
 ): Promise<Datasource> {
   await wait(160)
-  const datasource: Datasource = {
-    ...clone(input),
-    id: makeId("ds"),
-    status: "connected",
-    updatedAt: "刚刚",
-  }
-  db.datasources = [...db.datasources, datasource]
-  persist()
-  return clone(datasource)
+  return store.change((state) => {
+    const datasource: Datasource = {
+      ...clone(input),
+      id: makeId("ds"),
+      status: "connected",
+      updatedAt: "刚刚",
+    }
+    state.datasources = [...state.datasources, datasource]
+    return datasource
+  })
 }
 
 export async function updateDatasource(
@@ -422,43 +363,45 @@ export async function updateDatasource(
   input: DatasourceInput
 ): Promise<Datasource> {
   await wait(160)
-  const existing = db.datasources.find((item) => item.id === id)
-  if (!existing) throw new Error("数据源不存在")
+  return store.change((state) => {
+    const existing = state.datasources.find((item) => item.id === id)
+    if (!existing) throw new Error("数据源不存在")
 
-  const referenced = db.workspaces.some((workspace) =>
-    Object.entries(workspace.bindings).some(
-      ([key, sourceId]) =>
-        sourceId === id &&
-        BINDING_DOMAINS[key as BindingKey] !== input.domain
+    const referenced = state.workspaces.some((workspace) =>
+      Object.entries(workspace.bindings).some(
+        ([key, sourceId]) =>
+          sourceId === id &&
+          BINDING_DOMAINS[key as BindingKey] !== input.domain
+      )
     )
-  )
-  if (referenced) {
-    throw new Error("此来源已被模块引用，不能直接变更其示例业务结构")
-  }
+    if (referenced) {
+      throw new Error("此来源已被模块引用，不能直接变更其示例业务结构")
+    }
 
-  const datasource: Datasource = {
-    ...existing,
-    ...clone(input),
-    id,
-    updatedAt: "刚刚",
-  }
-  db.datasources = db.datasources.map((item) =>
-    item.id === id ? datasource : item
-  )
-  persist()
-  return clone(datasource)
+    const datasource: Datasource = {
+      ...existing,
+      ...clone(input),
+      id,
+      updatedAt: "刚刚",
+    }
+    state.datasources = state.datasources.map((item) =>
+      item.id === id ? datasource : item
+    )
+    return datasource
+  })
 }
 
 export async function deleteDatasource(id: string) {
   await wait(120)
-  const referenced = db.workspaces.some((workspace) =>
-    workspace.datasourceIds.includes(id)
-  )
-  if (referenced) {
-    throw new Error("请先解除所有工作台引用")
-  }
-  db.datasources = db.datasources.filter((item) => item.id !== id)
-  persist()
+  return store.change((state) => {
+    const referenced = state.workspaces.some((workspace) =>
+      workspace.datasourceIds.includes(id)
+    )
+    if (referenced) {
+      throw new Error("请先解除所有工作台引用")
+    }
+    state.datasources = state.datasources.filter((item) => item.id !== id)
+  })
 }
 
 export async function savePermissionPolicy(
@@ -466,15 +409,15 @@ export async function savePermissionPolicy(
   policy: PermissionPolicy
 ) {
   await wait(120)
-  db.policies = { ...db.policies, [role]: clone(policy) }
-  persist()
-  return clone(db.policies)
+  return store.change((state) => {
+    state.policies = { ...state.policies, [role]: clone(policy) }
+    return state.policies
+  })
 }
 
 export async function resetDemoData() {
   await wait(120)
-  db = createInitialMockState()
-  persist()
+  await store.reset()
 }
 
 export function getBindingDomain(key: BindingKey) {

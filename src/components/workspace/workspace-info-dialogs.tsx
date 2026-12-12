@@ -11,7 +11,7 @@ import type {
   Datasource,
   PermissionPolicy,
   Workspace,
-} from "@/services"
+} from "@/services/mock"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {

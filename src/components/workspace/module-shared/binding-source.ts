@@ -1,4 +1,4 @@
-import type { BindingKey, Datasource, Workspace } from "@/services"
+import type { BindingKey, Datasource, Workspace } from "@/services/mock"
 
 /** Resolves the datasource a workspace module is bound to. */
 export function sourceForBinding(

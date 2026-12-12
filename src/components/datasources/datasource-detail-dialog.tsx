@@ -1,7 +1,7 @@
 import { ArrowRight, Database, Lock, RefreshCw, Trash2 } from "lucide-react"
 import { useState } from "react"
 import { Link } from "react-router"
-import type { Datasource, Workspace } from "@/services"
+import type { Datasource, Workspace } from "@/services/mock"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import {

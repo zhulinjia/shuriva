@@ -1,4 +1,4 @@
-import type { DatasourceRelation, DatasourceTable, MetadataWarning, SchemaRead } from "../../src/shared/datasource-metadata.js"
+import type { DatasourcePreferences, DatasourceRelation, DatasourceTable, MetadataWarning, SchemaRead } from "../../shared/schemas/datasource-metadata.js"
 
 export const MAX_TABLES = 500
 export const MAX_COLUMNS = 10_000
@@ -129,4 +129,17 @@ export function applyKeys(schema: SchemaRead, rows: readonly KeyRow[], currentSc
         }
         table.relations?.push(relation)
     }
+}
+
+export function relationExists(relation: DatasourcePreferences["relations"][number], tables: readonly DatasourceTable[]): boolean {
+    const from = tables.find((table) => table.name === relation.fromTable)
+    const to = tables.find((table) => table.name === relation.toTable)
+    return Boolean(
+        from &&
+        to &&
+        relation.mappings.every(
+            (mapping) =>
+                from.columns.some((column) => column.name === mapping.from) && to.columns.some((column) => column.name === mapping.to),
+        ),
+    )
 }

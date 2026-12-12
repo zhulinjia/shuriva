@@ -1,4 +1,4 @@
-import type { PreviewRole } from "@/services"
+import type { PreviewRole } from "@/services/mock"
 
 export const PREVIEW_ROLES = [
   { value: "owner", label: "数据管理员" },

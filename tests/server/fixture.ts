@@ -39,7 +39,7 @@ export async function createFixture(t: TestContext) {
 
   t.after(async () => {
     await app.close()
-    storage.db.close()
+    storage.close()
     const target = realpathSync(directory)
     const parent = realpathSync(tmpdir())
     if (!target.startsWith(parent + sep) || !resolve(target).includes("shuriva-security-test-")) {

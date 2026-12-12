@@ -1,9 +1,66 @@
 import { strict as assert } from "node:assert"
 import { renameSync } from "node:fs"
 import { test } from "node:test"
-import { workspaceDocumentSchema, type WorkspaceRuntimeParams } from "../../src/shared/workspace-schema.js"
+import Database from "better-sqlite3"
+import { WORKSPACE_ROW_KEY_MAX_LENGTH, workspaceDocumentSchema, type WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
+import { WorkspaceStore } from "../../server/workspaces/store.js"
+import { executeSavedComponent } from "../../server/workspaces/saved-queries.js"
 import { createWorkspaceScenarioData } from "../fixtures/workspace-scenario-data.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
+
+test("text row identities have their own limit while ordinary filters retain theirs", async (t) => {
+    const { app, directory, login, createSource } = await createFixture(t)
+    const { servicesPath } = createWorkspaceScenarioData(directory)
+    const key = "x".repeat(WORKSPACE_ROW_KEY_MAX_LENGTH)
+    const db = new Database(servicesPath)
+    try { db.prepare("INSERT INTO member_cards VALUES (?, 'long key', 'gold')").run(key) } finally { db.close() }
+    const cookie = await login()
+    const datasourceId = await createSource(cookie, "cards", servicesPath)
+    const document = {
+        version: 2, title: "Cards",
+        queries: [
+            { id: "list", datasourceId, table: "member_cards", fields: ["card_no"] },
+            { id: "detail", datasourceId, table: "member_cards", fields: ["nickname"] },
+        ],
+        components: [
+            { id: "list", queryId: "list", type: "table", title: "Cards" },
+            { id: "detail", queryId: "detail", type: "detail", title: "Details", rowFrom: { componentId: "list", keyField: "card_no" } },
+        ],
+    }
+    const preview = (rowKey: string) => app.inject({ method: "POST", url: "/api/workspaces/preview", headers: { ...WRITE_HEADERS, cookie },
+        payload: { document, componentId: "detail", params: { rowKey } } })
+    const found = await preview(key)
+    assert.equal(found.statusCode, 200, found.body)
+    assert.deepEqual(found.json().rows, [{ nickname: "long key" }])
+    assert.equal((await preview(key + "x")).statusCode, 400)
+    const filter = { field: "card_no", operator: "eq", value: key }
+    assert.equal(workspaceDocumentSchema.safeParse({ ...document, queries: document.queries.map((q) => ({ ...q, filters: [filter] })) }).success, false)
+})
+
+test("saved component reads recheck only the revision and reject concurrent update or removal", async (t) => {
+    const { storage } = await createFixture(t)
+    const store = new WorkspaceStore(storage.db)
+    const document = workspaceDocumentSchema.parse(documentFor("fdd60853-5bd6-41b4-b186-8be4c1fce41b"))
+    const saved = store.create(document)
+    const fullReads = t.mock.method(store, "get")
+    for (const change of ["read", "update", "remove"]) {
+        const revision = store.revision(saved.id)!
+        const result = executeSavedComponent(store, {
+            getPublic: () => null, describe: async () => { throw new Error("Unexpected schema read") },
+            execute: async () => {
+                if (change === "update") store.update(saved.id, revision, document)
+                if (change === "remove") store.remove(saved.id, revision)
+                return []
+            },
+        }, saved.id, revision, "table")
+        if (change === "read") {
+            assert.deepEqual(await result, { rows: [] })
+            assert.equal(fullReads.mock.callCount(), 1)
+        } else {
+            await assert.rejects(result, { reason: "workspace_revision_conflict" })
+        }
+    }
+})
 
 test("interactive workspaces filter, sort, resolve keys and persist independently across sources", async (t) => {
     const { app, createSource, directory, login } = await createFixture(t)

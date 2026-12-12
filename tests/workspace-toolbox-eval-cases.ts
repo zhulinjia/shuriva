@@ -1,8 +1,8 @@
 import { strict as assert } from "node:assert"
-import type { GenerationInput } from "../server/ai/contracts.js"
+import type { GenerationInput } from "../shared/schemas/generation.js"
 import type { DatasourceService } from "../server/datasources/service.js"
 import { executeWorkspaceComponent } from "../server/workspaces/runtime.js"
-import type { WorkspaceControl, WorkspaceDocument, WorkspaceRuntimeParams } from "../src/shared/workspace-schema.js"
+import type { WorkspaceControl, WorkspaceDocument, WorkspaceRuntimeParams } from "../shared/schemas/workspace.js"
 import { createWorkspaceScenarioData } from "./fixtures/workspace-scenario-data.js"
 
 type ToolboxEvalCase = {

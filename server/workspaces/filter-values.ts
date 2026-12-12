@@ -1,5 +1,6 @@
-import type { WorkspaceControl, WorkspaceQuery } from "../../src/shared/workspace-schema.js"
-import type { DatasourceEngine } from "../datasources/contracts.js"
+import type { WorkspaceControl, WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
+import { supportsExactIntegerText } from "../datasources/field-capabilities.js"
 import { ServiceError } from "../errors.js"
 
 type Filter = WorkspaceQuery["filters"][number]
@@ -28,6 +29,8 @@ function compareNumeric(left: Scalar, right: Scalar): boolean {
     return from.digits * 10n ** BigInt(from.exponent - common) > to.digits * 10n ** BigInt(to.exponent - common)
 }
 
+export function parseFilterValue(value: unknown, type: "integer" | "text", engine: DatasourceEngine): string | number
+export function parseFilterValue(value: unknown, type: WorkspaceControl["valueType"], engine: DatasourceEngine): Scalar
 export function parseFilterValue(value: unknown, type: WorkspaceControl["valueType"], engine: DatasourceEngine): Scalar {
     if (type === "text") {
         if (typeof value !== "string" || value.length === 0) invalidParams("请填写有效的文本。")
@@ -55,7 +58,7 @@ export function parseFilterValue(value: unknown, type: WorkspaceControl["valueTy
         if (exact < -(2n ** 63n) || exact >= 2n ** 63n) invalidParams("整数超出了可查询的范围。")
         const numeric = Number(exact)
         if (Number.isSafeInteger(numeric)) return numeric
-        if (engine === "mysql") invalidParams("当前 MySQL 连接暂不支持使用超出安全整数范围的值筛选或查看详情。")
+        if (!supportsExactIntegerText(engine)) invalidParams("当前 MySQL 连接暂不支持使用超出安全整数范围的值筛选或查看详情。")
         return exact.toString()
     }
     parseNumeric(text)

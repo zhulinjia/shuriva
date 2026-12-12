@@ -6,18 +6,17 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import { readAiConfig } from "../server/ai/config-store.js"
-import type { AiConfig } from "../server/ai/contracts.js"
+import type { AiConfig } from "../server/ai/schemas/configuration.js"
 import { WORKSPACE_SYSTEM_PROMPT } from "../server/ai/prompt.js"
-import { requestWorkspace } from "../server/ai/provider.js"
-import { generateWorkspace } from "../server/ai/service.js"
-import { createDatasourceService } from "../server/datasources/service.js"
+import { ConfiguredWorkspaceModel, requestWorkspace } from "../server/ai/provider.js"
+import { WorkspaceGenerator } from "../server/ai/service.js"
+import { createApplication } from "../server/application.js"
 import type { DatasourceService } from "../server/datasources/service.js"
 import { ServiceError } from "../server/errors.js"
 import { createStorage, openStorageReadOnly } from "../server/storage.js"
-import type { Storage } from "../server/storage.js"
-import { createWorkspaceStore } from "../server/workspaces/store.js"
-import { AI_PROVIDER_PRESETS } from "../src/shared/ai-settings.js"
-import type { WorkspaceDocument } from "../src/shared/workspace-schema.js"
+import type { WorkspaceService } from "../server/workspaces/service.js"
+import { AI_PROVIDER_PRESETS } from "../shared/ai-settings.js"
+import type { WorkspaceDocument } from "../shared/schemas/workspace.js"
 import { createWorkspacePromptCases } from "./workspace-prompt-eval-cases.js"
 import { createWorkspaceToolboxCases } from "./workspace-toolbox-eval-cases.js"
 
@@ -29,7 +28,7 @@ function readSavedOpenAi(directory: string): AiConfig | null {
         try {
             return readAiConfig(storage, "openai")
         } finally {
-            storage.db.close()
+            storage.close()
         }
     } catch {
         throw new EvaluationInputError("无法读取 Shuriva 数据目录。请用 --config-dir 指定保存了 OpenAI 配置的目录，或设置 OPENAI_API_KEY。")
@@ -95,7 +94,7 @@ function summarizeDocument(document: WorkspaceDocument | undefined) {
 }
 
 async function evaluateToolbox(
-    storage: Storage,
+    workspaces: WorkspaceService,
     sources: DatasourceService,
     directory: string,
     model: string,
@@ -111,7 +110,7 @@ async function evaluateToolbox(
     writeResult({ suite, model, runs, promptSha256, cases: cases.map(({ id }) => id) })
     if (!config) return
 
-    const workspaces = createWorkspaceStore(storage)
+    const generator = new WorkspaceGenerator(sources, () => new ConfiguredWorkspaceModel(config))
     let passed = 0
     let failed = 0
     for (let run = 1; run <= runs; run++) {
@@ -121,15 +120,13 @@ async function evaluateToolbox(
             const tools: { tool: string; code: string; elapsedMs: number }[] = []
             let document: WorkspaceDocument | undefined
             try {
-                document = await generateWorkspace(storage, sources, testCase.input, {
-                    config,
+                document = await generator.generate(testCase.input, {
                     onToolEvent: ({ tool, code, elapsedMs }) => tools.push({ tool, code, elapsedMs }),
                 })
                 const expectedTool = testCase.input.targetComponentId ? "validate_count_edit" : "describe_dataset"
                 assert.ok(tools.some(({ tool, code }) => tool === expectedTool && code === "ok"), `缺少成功的 ${expectedTool} 工具调用。`)
-                const saved = workspaces.create(document)
-                const reopened = workspaces.get(saved.id)
-                assert.ok(reopened, "保存后应当可以重新读取。")
+                const saved = await workspaces.create(document)
+                const reopened = workspaces.requireWorkspace(saved.id)
                 assert.deepEqual(reopened.document, document)
                 await testCase.verify(reopened.document)
                 passed++
@@ -173,7 +170,7 @@ async function main() {
     const { values } = parseArgs({
         options: {
             baseline: { type: "string", default: fixturePath("workspace-prompt-baseline.md") },
-            candidate: { type: "string", default: fileURLToPath(new URL("../server/ai/workspace-prompt.md", import.meta.url)) },
+            candidate: { type: "string", default: fileURLToPath(new URL("../server/ai/prompts/workspace-prompt.md", import.meta.url)) },
             model: { type: "string" },
             "config-dir": { type: "string" },
             runs: { type: "string", default: "1" },
@@ -200,9 +197,9 @@ async function main() {
     try {
         const storage = createStorage(join(directory, "app"))
         try {
-            const sources = createDatasourceService(storage)
+            const { sources, workspaces } = createApplication(storage)
             if (values.toolbox) {
-                await evaluateToolbox(storage, sources, directory, model, runs, config, values.case)
+                await evaluateToolbox(workspaces, sources, directory, model, runs, config, values.case)
                 return
             }
             const prompts = [
@@ -221,10 +218,11 @@ async function main() {
                         const result = { run, case: testCase.id, variant: prompt.variant }
                         let document: WorkspaceDocument | undefined
                         try {
-                            document = await generateWorkspace(storage, sources, testCase.input, {
-                                config,
-                                request: (selectedConfig, context) => requestWorkspace(selectedConfig, context, prompt.text),
-                            })
+                            const generator = new WorkspaceGenerator(sources, () => ({
+                                supportsTools: false,
+                                request: (context, { signal, beforeSend }) => requestWorkspace(config, context, prompt.text, { signal, beforeSend }),
+                            }))
+                            document = await generator.generate(testCase.input)
                             await testCase.verify(document)
                             prompt.passed++
                             writeResult({
@@ -259,7 +257,7 @@ async function main() {
             writeResult({ totals: prompts.map(({ variant, passed, failed }) => ({ variant, passed, failed })) })
             if (prompts.some(({ variant, failed }) => variant === "candidate" && failed > 0)) process.exitCode = 1
         } finally {
-            storage.db.close()
+            storage.close()
         }
     } finally {
         rmSync(directory, { recursive: true, force: true })

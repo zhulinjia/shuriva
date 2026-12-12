@@ -9,7 +9,7 @@ import {
 } from "lucide-react"
 import { useState } from "react"
 import { Link, useNavigate } from "react-router"
-import type { Workspace } from "@/services"
+import type { Workspace } from "@/services/mock"
 import {
   useDatasources,
   useWorkspaceActions,

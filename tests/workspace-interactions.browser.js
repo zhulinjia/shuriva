@@ -1,11 +1,7 @@
-// Start a fresh fixture with SHURIVA_BROWSER_FIXTURE_PORT=4618 pnpm demo.
-// Open a browser session with playwright-cli -s=shuriva-interactions open.
-// Run with playwright-cli -s=shuriva-interactions run-code --filename=tests/workspace-interactions.browser.js.
-// oxlint-disable-next-line no-unused-expressions -- Playwright CLI evaluates this function directly.
-async (page) => {
-    const origin = "http://127.0.0.1:4618"
+export default async function runScenario(page, origin) {
     const title = "可交互记录工作台"
     const context = await page.context().browser().newContext({ viewport: { width: 1440, height: 900 } })
+    context.setDefaultTimeout(12_000)
     const testPage = await context.newPage()
     const errors = []
     let generationRequests = 0
@@ -127,6 +123,8 @@ async (page) => {
         await newPrompt.waitFor()
         assert(await newPrompt.inputValue() === "", "Create should open a fresh workspace")
         await testPage.reload()
+        await newPrompt.waitFor()
+        await testPage.getByRole("button", { name: "我的工作台", exact: true }).first().click()
         const savedQueryPath = `/api/workspaces/${encodeURIComponent(workspace.id)}/query`
         const reopened = await postFromUi(savedQueryPath, () => main.getByRole("button", { name: title, exact: true }).click())
         assert(reopened.request().postDataJSON()?.revision === workspace.revision, "Expected the saved workspace revision")

@@ -1,3 +1,4 @@
+import { clearEditorDrafts } from "@/services/mock/editor-draft-storage"
 import {
   ArrowRight,
   Check,
@@ -25,17 +26,6 @@ import { Notice } from "@/components/common/notice"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Skeleton } from "@/components/ui/skeleton"
-
-const DRAFT_KEY_PREFIX = "shuriva-editor-draft-v1:"
-
-function clearEditorDrafts() {
-  for (let index = sessionStorage.length - 1; index >= 0; index -= 1) {
-    const key = sessionStorage.key(index)
-    if (key?.startsWith(DRAFT_KEY_PREFIX)) {
-      sessionStorage.removeItem(key)
-    }
-  }
-}
 
 export function SettingsPage() {
   const navigate = useNavigate()

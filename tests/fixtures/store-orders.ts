@@ -1,5 +1,5 @@
 import type Database from "better-sqlite3"
-import type { WorkspaceDocument } from "../../src/shared/workspace-schema.js"
+import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 
 export function seedStoreOrders(db: Database.Database) {
     if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'store_orders'").get()) return

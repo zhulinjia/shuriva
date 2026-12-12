@@ -79,40 +79,46 @@ export async function loadHighlighter(language: string) {
     await shiki.loadLanguage(languages[lang])
   }
 
-  return {
-    // Returns one React node per line, and the grammar state after the last
-    // line. Pass that state back to continue where the code left off.
-    highlight(code: string, state?: GrammarState) {
-      const tokenize = (text: string) =>
-        shiki.codeToTokens(text, {
-          lang,
-          themes: { light: "github-light", dark: "github-dark" },
-          defaultColor: false,
-          grammarState: state,
-        }).tokens
+  return new LanguageHighlighter(shiki, lang)
+}
 
-      // ANSI has no grammar state, so each line is tokenized on its own and
-      // gets the same colors whether it arrives in one piece or streams.
-      const tokens =
-        lang === "ansi"
-          ? code.split("\n").flatMap((line) => tokenize(line))
-          : tokenize(code)
+class LanguageHighlighter {
+  readonly #shiki: HighlighterCore
+  readonly #lang: keyof typeof languages | "ansi"
 
-      return {
-        lines: tokens.map((line) =>
-          line.map((token, index) => (
-            <span
-              key={index}
-              style={token.htmlStyle as React.CSSProperties}
-              className="text-(--shiki-light) dark:text-(--shiki-dark)"
-            >
-              {token.content}
-            </span>
-          ))
-        ),
-        state: shiki.getLastGrammarState(tokens),
-      }
-    },
+  constructor(shiki: HighlighterCore, lang: keyof typeof languages | "ansi") {
+    this.#shiki = shiki
+    this.#lang = lang
+  }
+
+  // Pass the grammar state of the previous chunk to continue highlighting a stream.
+  highlight(code: string, state?: GrammarState) {
+    const options = {
+      lang: this.#lang,
+      themes: { light: "github-light", dark: "github-dark" },
+      defaultColor: false as const,
+      grammarState: state,
+    }
+
+    // ANSI has no grammar state. Tokenizing line by line gives streamed and complete output the same colors.
+    const tokens = this.#lang === "ansi"
+      ? code.split("\n").flatMap((line) => this.#shiki.codeToTokens(line, options).tokens)
+      : this.#shiki.codeToTokens(code, options).tokens
+
+    return {
+      lines: tokens.map((line) =>
+        line.map((token, index) => (
+          <span
+            key={index}
+            style={token.htmlStyle as React.CSSProperties}
+            className="text-(--shiki-light) dark:text-(--shiki-dark)"
+          >
+            {token.content}
+          </span>
+        ))
+      ),
+      state: this.#shiki.getLastGrammarState(tokens),
+    }
   }
 }
 

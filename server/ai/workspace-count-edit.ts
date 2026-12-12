@@ -1,6 +1,6 @@
-import type { WorkspaceDocument } from "../../src/shared/workspace-schema.js"
+import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
-import { countEditSchema } from "./tools/count-edit.js"
+import { countEditSchema } from "./schemas/model-output.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 
 export function prepareCountEdit(current: WorkspaceDocument | null, id: string) {
@@ -10,19 +10,21 @@ export function prepareCountEdit(current: WorkspaceDocument | null, id: string) 
     const query = current.queries.find((item) => item.id === component.queryId)
     if (!query) throw new ServiceError("invalid_input", "所选计数卡缺少查询绑定。")
 
-    return {
-        component,
-        query,
-        apply(candidate: unknown): { document: WorkspaceDocument } | { issues: WorkspaceDraftIssue[] } {
-            const parsed = countEditSchema.safeParse(candidate)
-            if (!parsed.success) {
-                return { issues: [{ code: "invalid_document", path: [], message: "仅可更新选中卡片的 title、display 和 filters。请核对属性类型。" }] }
-            }
-            const { display, ...changes } = parsed.data
-            const updated = { ...component, ...changes }
-            if (display === null) delete updated.display
-            else if (display !== undefined) updated.display = display
-            return { document: { ...current, components: current.components.map((item) => item.id === id ? updated : item) } }
-        },
+    return { current, component, query }
+}
+
+export function applyCountEdit(
+    target: ReturnType<typeof prepareCountEdit>,
+    candidate: unknown,
+): { document: WorkspaceDocument } | { issues: WorkspaceDraftIssue[] } {
+    const parsed = countEditSchema.safeParse(candidate)
+    if (!parsed.success) {
+        return { issues: [{ code: "invalid_document", path: [], message: "仅可更新选中卡片的 title、display 和 filters。请核对属性类型。" }] }
     }
+    const { display, ...changes } = parsed.data
+    const { current, component } = target
+    const updated = { ...component, ...changes }
+    if (display === null) delete updated.display
+    else if (display !== undefined) updated.display = display
+    return { document: { ...current, components: current.components.map((item) => item.id === component.id ? updated : item) } }
 }

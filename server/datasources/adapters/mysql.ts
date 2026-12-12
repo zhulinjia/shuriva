@@ -1,0 +1,117 @@
+import { isIP } from "node:net"
+import mysql from "mysql2"
+import { promisify } from "node:util"
+import { withReadTransaction } from "./connection.js"
+import { ResultBuffer } from "../result-rows.js"
+import type { RowDataPacket } from "mysql2"
+import type { Pool } from "mysql2/promise"
+import type { SchemaRead } from "../../../shared/schemas/datasource-metadata.js"
+import type { CompiledQuery, Datasource, QueryRow } from "../contracts.js"
+import { addWarning, applyKeys, groupColumns, MAX_COLUMNS, MAX_KEYS } from "../metadata.js"
+import type { ColumnRow, KeyRow } from "../metadata.js"
+
+type MysqlDatasource = Extract<Datasource, { engine: "mysql" }>
+
+export function createMysqlPool(source: MysqlDatasource) {
+    const { host, port, database, user, password, ssl } = source.config
+    // mysql2 does not reliably pass IP literals to its TLS identity check.
+    if (ssl && isIP(host)) throw new Error("MySQL TLS requires a DNS hostname")
+    return mysql.createPool({
+        connectionLimit: 4,
+        maxIdle: 2,
+        idleTimeout: 30_000,
+        queueLimit: 16,
+        dateStrings: ["DATE"],
+        host,
+        port,
+        database,
+        user,
+        password,
+        ssl: ssl ? { rejectUnauthorized: true, verifyIdentity: true, minVersion: "TLSv1.2" } : undefined,
+        connectTimeout: 5000,
+        multipleStatements: false,
+        supportBigNumbers: true,
+    }).promise()
+}
+
+function withConnection<T>(pool: Pool, signal: AbortSignal | undefined, operation: (connection: mysql.PoolConnection) => Promise<T>) {
+    // The callback driver exposes streaming rows on the leased connection.
+    const driver = pool.pool
+    return withReadTransaction(
+        promisify(driver.getConnection.bind(driver)),
+        (c) => c.promise().query("START TRANSACTION READ ONLY"),
+        (c) => c.promise().rollback(),
+        (c, broken) => (broken ? c.destroy() : c.release()),
+        operation,
+        signal,
+    )
+}
+
+export async function describeMysql(source: MysqlDatasource, pool?: Pool, detailed = true, signal?: AbortSignal): Promise<SchemaRead> {
+    if (!pool) {
+        const temporary = createMysqlPool(source)
+        try { return await describeMysql(source, temporary, detailed, signal) } finally { await temporary.end() }
+    }
+    return withConnection(pool, signal, async (lease) => {
+        const connection = lease.promise()
+        const basic = async () => {
+            const [rows] = await connection.execute<(ColumnRow & RowDataPacket)[]>(
+                {
+                    sql: `SELECT table_name AS table_name, column_name AS column_name, data_type AS data_type FROM information_schema.columns
+          WHERE table_schema = ? ORDER BY table_name, ordinal_position LIMIT ${MAX_COLUMNS + 1}`,
+                    timeout: 7000,
+                },
+                [source.config.database],
+            )
+            return groupColumns(rows)
+        }
+        if (!detailed) return basic()
+        await connection.query("SAVEPOINT metadata_details")
+        try {
+            const [columns] = await connection.execute<(ColumnRow & RowDataPacket)[]>(
+                {
+                    sql: `SELECT c.table_name AS table_name, c.column_name AS column_name, c.data_type AS data_type,
+          c.is_nullable AS is_nullable, t.table_type AS table_type,
+          CASE WHEN t.table_type = 'VIEW' THEN NULL ELSE LEFT(t.table_comment, 1501) END AS table_comment,
+          LEFT(c.column_comment, 1501) AS column_comment
+          FROM information_schema.columns c
+          LEFT JOIN information_schema.tables t ON t.table_schema = c.table_schema AND t.table_name = c.table_name
+          WHERE c.table_schema = ? ORDER BY c.table_name, c.ordinal_position LIMIT ${MAX_COLUMNS + 1}`,
+                    timeout: 7000,
+                },
+                [source.config.database],
+            )
+            const [keys] = await connection.execute<(KeyRow & RowDataPacket)[]>(
+                {
+                    sql: `SELECT table_name AS table_name, column_name AS column_name, constraint_name AS constraint_name,
+          CASE WHEN constraint_name = 'PRIMARY' THEN 'PRIMARY KEY' ELSE 'FOREIGN KEY' END AS constraint_type,
+          ordinal_position AS ordinal_position, referenced_table_schema AS referenced_table_schema,
+          referenced_table_name AS referenced_table_name, referenced_column_name AS referenced_column_name
+          FROM information_schema.key_column_usage
+          WHERE table_schema = ? AND (constraint_name = 'PRIMARY' OR referenced_table_name IS NOT NULL)
+          ORDER BY table_name, constraint_name, ordinal_position LIMIT ${MAX_KEYS + 1}`,
+                    timeout: 7000,
+                },
+                [source.config.database],
+            )
+            const schema = groupColumns(columns)
+            applyKeys(schema, keys, source.config.database)
+            return schema
+        } catch {
+            await connection.query("ROLLBACK TO SAVEPOINT metadata_details")
+            const schema = await basic()
+            addWarning(schema.warnings, "details_unavailable", "无法读取完整的主键、关系或数据库注释，仅显示基础字段。")
+            return schema
+        }
+    })
+}
+
+export function executeMysql(pool: Pool, query: CompiledQuery, signal?: AbortSignal): Promise<QueryRow[]> {
+    return withConnection(pool, signal, async (connection) => {
+        const buffer = new ResultBuffer()
+        const statement = connection.execute<RowDataPacket[]>({ sql: query.sql, timeout: 7000 }, query.parameters)
+        const stream = statement.stream({ highWaterMark: 1 })
+        for await (const row of stream) buffer.append(row as QueryRow)
+        return buffer.rows
+    })
+}

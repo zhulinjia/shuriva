@@ -1,6 +1,6 @@
 import { ArrowLeft, Check, Database, Loader2, Lock, RotateCcw } from "lucide-react"
-import { useEffect, useState } from "react"
-import type { Datasource, Workspace, WorkspaceConfig } from "@/services"
+import { useState } from "react"
+import type { Datasource, Workspace, WorkspaceConfig } from "@/services/mock"
 import { ConfirmDialog } from "@/components/common/confirm-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -30,14 +30,9 @@ export function CreateDraftScreen({ draft, datasources, titleError, saveError, s
   const [exitOpen, setExitOpen] = useState(false)
   const [generating, setGenerating] = useState(false)
 
-  useEffect(() => {
-    const onBeforeUnload = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = "" }
-    window.addEventListener("beforeunload", onBeforeUnload)
-    return () => window.removeEventListener("beforeunload", onBeforeUnload)
-  }, [])
-
   return (
     <>
+      <fieldset className="m-0 min-w-0 border-0 p-0" disabled={saving} aria-label="创建工作台草稿">
       <WorkspaceSplitView sidebar={<DraftChat draft={draft} datasources={datasources} onDraftChange={onDraftChange} onOpenBindings={onOpenBindings} onRunningChange={setGenerating} readOnly={saving} readOnlyMessage="正在保存，请稍候。" />}>
         <div className="mx-auto w-full max-w-(--spacing-page) px-6 pt-5 pb-8 max-[700px]:px-4">
           <div className="sticky top-0 z-10 -mx-2 flex flex-wrap items-center gap-2 border-b border-border bg-background px-2 py-3">
@@ -51,6 +46,7 @@ export function CreateDraftScreen({ draft, datasources, titleError, saveError, s
           <div className="mt-4 flex flex-wrap items-center gap-2 text-caption text-muted-foreground"><Lock className="size-3.5 shrink-0" aria-hidden="true" /><p className="min-w-0 flex-1">这是本地 Mock 草稿，不连接真实数据库；正式权限与查询限制必须由可信服务端执行。</p><Button type="button" variant="ghost" size="xs" onClick={onOpenSourcePicker}><Database aria-hidden="true" />数据源</Button></div>
         </div>
       </WorkspaceSplitView>
+      </fieldset>
       <ConfirmDialog open={discardOpen} onOpenChange={setDiscardOpen} title="放弃这次生成的工作台？" description="当前草稿和对话会被丢弃，已保存的工作台不受影响。" confirmLabel="放弃修改" cancelLabel="继续编辑" onConfirm={() => { setDiscardOpen(false); onDiscard() }} />
       <ConfirmDialog open={exitOpen} onOpenChange={setExitOpen} title="离开当前草稿？" description="当前草稿尚未保存，离开后需要重新生成。" confirmLabel="离开并丢弃草稿" cancelLabel="继续编辑" onConfirm={() => { setExitOpen(false); onExit() }} />
     </>

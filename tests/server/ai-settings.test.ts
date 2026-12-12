@@ -82,7 +82,7 @@ test("connection testing is authenticated, contains no business context, and nev
     assert.equal(call.body.tool_choice?.function.name, "confirm_model_connection")
     const system = call.body.messages.find((message) => message.role === "system")
     const user = call.body.messages.find((message) => message.role === "user")
-    const prompt = await readFile(new URL("../../server/ai/connection-test-prompt.md", import.meta.url), "utf8")
+    const prompt = await readFile(new URL("../../server/ai/prompts/connection-test-prompt.md", import.meta.url), "utf8")
     assert.equal(system?.content, prompt.trim())
     assert.deepEqual(JSON.parse(user?.content ?? "null"), { purpose: "connection_test" })
     assert.ok(!JSON.stringify(call.body).includes("private-source-not-for-test"))
@@ -90,7 +90,7 @@ test("connection testing is authenticated, contains no business context, and nev
     assert.deepEqual(storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get(), before)
 
     const current = await app.inject({ method: "GET", url: "/api/settings/ai", headers: { cookie } })
-    assert.deepEqual(current.json(), { configured: true, provider: "custom", baseUrl: model.baseUrl, model: "saved-model" })
+    assert.deepEqual(current.json(), { configured: true, provider: "custom", baseUrl: model.baseUrl, model: "saved-model", revision: 1 })
 })
 
 test("saved keys can be reused only at the same normalized endpoint, including during save", async (t) => {
@@ -112,7 +112,7 @@ test("saved keys can be reused only at the same normalized endpoint, including d
         ["/api/settings/ai/test", "POST"],
         ["/api/settings/ai", "PUT"],
     ] as const) {
-        const changed = await write(url, { baseUrl: second.baseUrl, model: "model" }, method)
+        const changed = await write(url, { baseUrl: second.baseUrl, model: "model", revision: 1 }, method)
         assert.equal(changed.statusCode, 400)
         assert.equal(changed.json().code, "ai_key_endpoint_changed")
         assert.ok(!changed.body.includes("first-secret"))
@@ -124,10 +124,10 @@ test("saved keys can be reused only at the same normalized endpoint, including d
     const afterTest = await app.inject({ method: "GET", url: "/api/settings/ai", headers: { cookie } })
     assert.equal(afterTest.json().baseUrl, first.baseUrl)
 
-    await write("/api/settings/ai", { baseUrl: second.baseUrl, model: "model", apiKey: "second-secret" }, "PUT")
-    const updated = await write("/api/settings/ai", { baseUrl: second.baseUrl, model: "updated-model" }, "PUT")
+    const replacement = await write("/api/settings/ai", { baseUrl: second.baseUrl, model: "model", apiKey: "second-secret", revision: afterTest.json().revision }, "PUT")
+    const updated = await write("/api/settings/ai", { baseUrl: second.baseUrl, model: "updated-model", revision: replacement.json().revision }, "PUT")
     assert.equal(updated.statusCode, 200)
-    assert.deepEqual(updated.json(), { configured: true, provider: "custom", baseUrl: second.baseUrl, model: "updated-model" })
+    assert.deepEqual(updated.json(), { configured: true, provider: "custom", baseUrl: second.baseUrl, model: "updated-model", revision: 3 })
     const encrypted = storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get() as { value: string }
     assert.ok(!encrypted.value.includes("second-secret"))
     assert.equal((storage.open(encrypted.value) as { profiles: { custom: { apiKey: string } } }).profiles.custom.apiKey, "second-secret")
@@ -261,4 +261,26 @@ test("a generation failure preserves the saved workspace and returns the same sa
     assert.ok(!failed.body.includes("provider-private"))
     const reopened = await app.inject({ method: "GET", url: `/api/workspaces/${saved.json().id}`, headers: { cookie } })
     assert.deepEqual(reopened.json(), saved.json())
+})
+
+test("both settings endpoints compare the same provider revision before writing", async (t) => {
+    const { app, login } = await createFixture(t)
+    const cookie = await login()
+    const headers = { ...WRITE_HEADERS, cookie }
+    const legacy = { provider: "custom", baseUrl: "http://127.0.0.1:1", model: "a" }
+    const put = (path: string, payload: object) => app.inject({ method: "PUT", url: "/api/settings/ai" + path, headers, payload })
+    const first = await put("", { ...legacy, apiKey: "fixture" })
+    assert.equal(first.json().revision, 1)
+    const profile = { provider: "custom", baseUrl: legacy.baseUrl, models: [{ id: "b", label: "B", enabled: true }], defaultModel: "b", revision: 1 }
+    assert.equal((await put("/providers", profile)).statusCode, 200)
+    for (const stale of [legacy, { ...legacy, revision: 1 }]) {
+        const result = await put("", stale)
+        assert.equal(result.statusCode, 409)
+        assert.equal(result.json().code, "ai_provider_revision_conflict")
+    }
+    const read = await app.inject({ method: "GET", url: "/api/settings/ai", headers: { cookie } })
+    assert.equal(read.json().model, "b")
+    assert.equal(read.json().revision, 2)
+    assert.equal((await put("", { ...legacy, revision: read.json().revision })).json().revision, 3)
+    assert.equal((await put("/providers", { ...profile, revision: 2 })).statusCode, 409)
 })

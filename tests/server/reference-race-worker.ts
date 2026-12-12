@@ -1,9 +1,8 @@
 import { parentPort, workerData } from "node:worker_threads"
-import { workspaceDocumentSchema } from "../../src/shared/workspace-schema.js"
-import { createDatasourceService } from "../../server/datasources/service.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { createApplication } from "../../server/application.js"
 import { ServiceError } from "../../server/errors.js"
 import { createStorage } from "../../server/storage.js"
-import { createWorkspaceStore } from "../../server/workspaces/store.js"
 
 type RaceJob = {
   directory: string
@@ -15,19 +14,20 @@ type RaceJob = {
 
 const job = workerData as RaceJob
 const storage = createStorage(job.directory)
+const { workspaces, sources } = createApplication(storage)
 const signal = new Int32Array(job.signal)
 parentPort?.postMessage({ ready: true })
 while (Atomics.load(signal, 0) === 0) Atomics.wait(signal, 0, 0)
 
 try {
   if (job.operation === "create") {
-    createWorkspaceStore(storage).create(workspaceDocumentSchema.parse(job.document))
+    await workspaces.create(workspaceDocumentSchema.parse(job.document))
   } else {
-    createDatasourceService(storage).remove(job.sourceId)
+    await sources.remove(job.sourceId)
   }
   parentPort?.postMessage({ outcome: "ok" })
 } catch (error) {
   parentPort?.postMessage({ outcome: error instanceof ServiceError ? error.code : "unexpected" })
 } finally {
-  storage.db.close()
+  storage.close()
 }

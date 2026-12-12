@@ -1,11 +1,24 @@
 import { strict as assert } from "node:assert"
 import { join } from "node:path"
 import { test } from "node:test"
-import { datasourceInputSchema } from "../../server/datasources/contracts.js"
+import { datasourceInputSchema } from "../../shared/schemas/datasource.js"
 import { compileQuery } from "../../server/datasources/query.js"
-import { querySchema } from "../../src/shared/workspace-schema.js"
-import type { WorkspaceQuery } from "../../src/shared/workspace-schema.js"
+import { querySchema } from "../../shared/schemas/workspace.js"
+import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import { workspaceQueryPageSchema, workspaceQueryResultSchema } from "../../shared/schemas/workspace-results.js"
 import { createFixture, documentFor, TEST_PASSWORD, TEST_USERNAME, WRITE_HEADERS } from "./fixture.js"
+
+test("query response validation preserves decoded rows and requires pagination metadata only for page requests", () => {
+  const rows = JSON.parse('[{"__proto__":"column","attributes":{"labels":["open",null]}}]')
+  const result = workspaceQueryResultSchema.parse({ rows })
+  assert.equal(result.rows, rows)
+  assert.equal(result.rows[0], rows[0])
+  assert.equal(result.hasMore, false)
+  assert.equal(workspaceQueryPageSchema.safeParse({ rows }).success, false)
+  assert.equal(workspaceQueryPageSchema.safeParse({ rows, hasMore: "true" }).success, false)
+  assert.equal(workspaceQueryPageSchema.parse({ rows, hasMore: true }).hasMore, true)
+  assert.equal(workspaceQueryResultSchema.safeParse({ rows: [null] }).success, false)
+})
 
 test("sessions are independent and protected writes require an origin header", async (t) => {
   const { app, login } = await createFixture(t)
@@ -115,6 +128,7 @@ test("workspace revisions prevent lost updates and preserve supported placeholde
     method: "DELETE",
     url: `/api/workspaces/${workspace.id}`,
     headers: { ...WRITE_HEADERS, cookie },
+    payload: { revision: updates.find((response) => response.statusCode === 200)!.json().revision },
   })
   assert.equal(removed.statusCode, 200)
 })

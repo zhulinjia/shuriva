@@ -1,12 +1,9 @@
-// Run with playwright-cli against the isolated tests/browser-fixture.ts service.
-// oxlint-disable-next-line no-unused-vars -- playwright-cli evaluates this function directly.
-async function aiModelsRegression(page) {
+export default async function aiModelsRegression(page, origin) {
     const context = await page
         .context()
         .browser()
         .newContext({ viewport: { width: 1440, height: 1000 } })
     const view = await context.newPage()
-    const origin = "http://127.0.0.1:4318"
     const headers = { "x-shuriva-request": "1", origin }
     const assert = (condition, message) => {
         if (!condition) throw new Error(message)
@@ -60,10 +57,29 @@ async function aiModelsRegression(page) {
         await view.getByText("配置已保存。", { exact: true }).waitFor()
         await view.getByText("密钥已保存", { exact: true }).waitFor()
         await view.reload()
-        await view.getByRole("heading", { name: "我的工作台", exact: true }).waitFor()
-        await view.getByRole("button", { name: "设置", exact: true }).first().click()
+        await view.getByRole("heading", { name: "AI 设置", exact: true }).waitFor()
         await view.getByText("密钥已保存", { exact: true }).waitFor()
         assert((await key.inputValue()) === "", "Refreshing must show saved state without exposing a key")
+        const baselineLabel = await labels.first().inputValue()
+        await labels.first().fill("本地未保存的名称")
+        const navigationAttempt = view.waitForEvent("dialog").then((dialog) => dialog.dismiss())
+        await view.getByRole("button", { name: "我的工作台", exact: true }).first().click()
+        await navigationAttempt
+        assert((await labels.first().inputValue()) === "本地未保存的名称", "Cancelling navigation must preserve the draft")
+
+        const { providers } = await (await view.request.get(origin + "/api/settings/ai/providers")).json()
+        const { baseUrl, defaultModel, models, revision } = providers.find((profile) => profile.provider === "custom")
+        const externalSave = await view.request.put(origin + "/api/settings/ai/providers", {
+            headers,
+            data: { provider: "custom", baseUrl, defaultModel, models, revision },
+        })
+        assert(externalSave.ok(), "The second settings client must save its revision")
+        const conflict = view.waitForResponse((response) => response.request().method() === "PUT" && response.url().endsWith("/api/settings/ai/providers"))
+        await view.getByRole("button", { name: "保存配置", exact: true }).click()
+        assert((await conflict).status() === 409, "A stale settings client must receive a version conflict")
+        assert((await labels.first().inputValue()) === "本地未保存的名称", "Version conflicts must preserve the local draft")
+        await view.getByRole("button", { name: "放弃当前提供商草稿并读取最新配置", exact: true }).click()
+        await view.waitForFunction((expected) => document.querySelector('input[name="models.0.label"]')?.value === expected, baselineLabel)
         await view.getByRole("button", { name: "添加模型", exact: true }).click()
         await labels.nth(1).fill("备用本地模型")
         await ids.nth(1).fill(" test-alt-model ")
@@ -120,8 +136,7 @@ async function aiModelsRegression(page) {
         )
         assert((await view.getByLabel("API 密钥", { exact: true }).inputValue()) === "", "Saving must not expose the stored key")
         await view.reload()
-        await view.getByRole("heading", { name: "我的工作台", exact: true }).waitFor()
-        await view.getByRole("button", { name: "设置", exact: true }).first().click()
+        await view.getByRole("heading", { name: "AI 设置", exact: true }).waitFor()
         await ids.nth(1).waitFor()
         assert(
             (await ids.evaluateAll((elements) => elements.map((element) => element.value))).includes("test-alt-model"),
@@ -248,18 +263,27 @@ async function aiModelsRegression(page) {
             pageErrors: errors.length,
         }
     } finally {
-        if (workspaceId) await view.request.delete(origin + "/api/workspaces/" + workspaceId, { headers })
-        if (original?.configured)
-            await view.request.put(origin + "/api/settings/ai/providers", {
+        if (workspaceId) {
+            const workspaceUrl = origin + "/api/workspaces/" + workspaceId
+            const { revision } = await (await view.request.get(workspaceUrl)).json()
+            assert((await view.request.delete(workspaceUrl, { headers, data: { revision } })).ok(), "Workspace cleanup failed")
+        }
+        if (original?.configured) {
+            const { providers } = await (await view.request.get(origin + "/api/settings/ai/providers")).json()
+            const current = providers.find((profile) => profile.provider === "custom")
+            const restored = await view.request.put(origin + "/api/settings/ai/providers", {
                 headers,
                 data: {
                     provider: "custom",
+                    revision: current.revision,
                     baseUrl: original.baseUrl,
                     models: original.models,
                     defaultModel: original.defaultModel,
                     apiKey: "test-only-key",
                 },
             })
+            assert(restored.ok(), "Provider cleanup failed")
+        }
         if (activeProvider) await view.request.post(origin + "/api/settings/ai/active", { headers, data: { provider: activeProvider } })
         await context.close()
     }

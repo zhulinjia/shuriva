@@ -1,4 +1,4 @@
-import type { DatasourceStatus } from "@/services"
+import type { DatasourceStatus } from "@/services/mock"
 import { cn } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 

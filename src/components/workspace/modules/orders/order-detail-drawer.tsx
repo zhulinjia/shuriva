@@ -4,7 +4,7 @@ import type {
   OrderRecord,
   PermissionPolicy,
   Workspace,
-} from "@/services"
+} from "@/services/mock"
 import { cn } from "@/lib/utils"
 import { formatCurrency, formatDateTime } from "@/lib/format"
 import { Badge } from "@/components/ui/badge"

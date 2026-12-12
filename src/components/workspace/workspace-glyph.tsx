@@ -1,5 +1,5 @@
 import { LayoutGrid, Table2, Users } from "lucide-react"
-import type { WorkspaceKind } from "@/services"
+import type { WorkspaceKind } from "@/services/mock"
 import { cn } from "@/lib/utils"
 
 const ICONS = {

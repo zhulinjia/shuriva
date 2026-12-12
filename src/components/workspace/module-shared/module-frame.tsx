@@ -1,7 +1,7 @@
 import { Database, Lock, RefreshCw } from "lucide-react"
 import type { LucideIcon } from "lucide-react"
 import type { ReactNode } from "react"
-import type { Datasource, ModuleAccess } from "@/services"
+import type { Datasource, ModuleAccess } from "@/services/mock"
 import { cn } from "@/lib/utils"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"

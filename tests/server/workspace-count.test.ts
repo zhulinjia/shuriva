@@ -3,9 +3,9 @@ import { renameSync } from "node:fs"
 import { join } from "node:path"
 import { test } from "node:test"
 import Database from "better-sqlite3"
-import { datasourceInputSchema } from "../../server/datasources/contracts.js"
+import { datasourceInputSchema } from "../../shared/schemas/datasource.js"
 import { compileQuery } from "../../server/datasources/query.js"
-import { querySchema } from "../../src/shared/workspace-schema.js"
+import { querySchema } from "../../shared/schemas/workspace.js"
 import { createWorkspaceScenarioData } from "../fixtures/workspace-scenario-data.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
@@ -175,9 +175,9 @@ test("a count card intersects its own conditions with the query and shared contr
         assert.equal(result.statusCode, 200, result.body)
         assert.deepEqual(result.json().rows, [{ count }])
     }
-    // Legacy query filters retain their previous comparison rules.
+    // New v2 writes validate fixed query conditions against the same field types as count conditions.
     const legacyQuery = { ...query, filters: [{ field: "payment", operator: "eq", value: 0 }] }
-    assert.equal((await post("/api/workspaces", { ...document, queries: [legacyQuery], components: [table, total] })).statusCode, 201)
+    assert.equal((await post("/api/workspaces", { ...document, queries: [legacyQuery], components: [table, total] })).statusCode, 400)
 
     const changed = new Database(file)
     try {

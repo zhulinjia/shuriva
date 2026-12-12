@@ -3,15 +3,11 @@ import cookie from "@fastify/cookie"
 import fastifyStatic from "@fastify/static"
 import { existsSync } from "node:fs"
 import { resolve } from "node:path"
-import { registerAiRoutes } from "./ai/routes.js"
-import { registerAuthRoutes } from "./auth/routes.js"
-import { createSessionService } from "./auth/session.js"
-import { registerDatasourceRoutes } from "./datasources/routes.js"
-import { createDatasourceService } from "./datasources/service.js"
-import { registerErrorHandler } from "./http.js"
+import { fileURLToPath } from "node:url"
+import { createApplication } from "./application.js"
+import { registerErrorHandler } from "./http/error-handler.js"
+import { API_PREFIX, registerApiRoutes } from "./routes/index.js"
 import type { Storage } from "./storage.js"
-import { registerWorkspaceRoutes } from "./workspaces/routes.js"
-import { createWorkspaceStore } from "./workspaces/store.js"
 
 type AppOptions = {
   serveStatic?: boolean
@@ -29,22 +25,19 @@ export async function createApp(storage: Storage, options: AppOptions = {}) {
   registerErrorHandler(app)
   await app.register(cookie)
 
-  const sessions = createSessionService(storage)
-  const sources = createDatasourceService(storage)
-  const workspaces = createWorkspaceStore(storage)
-  registerAuthRoutes(app, sessions, {
+  const application = createApplication(storage)
+  app.addHook("onClose", async () => { await application.sources.close() })
+  registerApiRoutes(app, application, {
     allowedOrigin: process.env.SHURIVA_ORIGIN,
     secureCookie: process.env.SHURIVA_SECURE_COOKIE === "true",
   })
-  registerDatasourceRoutes(app, sources)
-  registerWorkspaceRoutes(app, workspaces, sources)
-  registerAiRoutes(app, storage, sources)
 
-  const assets = resolve("dist")
-  if (options.serveStatic && existsSync(resolve(assets, "index.html"))) {
+  if (options.serveStatic) {
+    const assets = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../dist/" : "../../dist/", import.meta.url))
+    if (!existsSync(resolve(assets, "index.html"))) throw new Error("Frontend assets are missing. Run pnpm build:app before starting the service.")
     await app.register(fastifyStatic, { root: assets, wildcard: false })
     app.setNotFoundHandler((request, reply) => {
-      if (request.url.startsWith("/api/")) return reply.code(404).send({ error: "Not found" })
+      if (request.url.startsWith(API_PREFIX + "/")) return reply.code(404).send({ error: "Not found" })
       return reply.sendFile("index.html")
     })
   }

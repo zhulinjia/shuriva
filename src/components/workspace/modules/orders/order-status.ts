@@ -1,4 +1,4 @@
-import type { OrderRecord } from "@/services"
+import type { OrderRecord } from "@/services/mock"
 
 export const ORDER_STATUS_TONES: Record<OrderRecord["status"], string> = {
   履约超时: "border-warning-border bg-warning-soft text-warning",

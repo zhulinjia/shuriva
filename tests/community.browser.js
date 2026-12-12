@@ -1,6 +1,6 @@
-// Run against the isolated tests/browser-fixture.ts service on port 4318.
-async (page) => {
+export default async function runScenario(page, origin) {
   const context = await page.context().browser().newContext({ viewport: { width: 1440, height: 900 } })
+  context.setDefaultTimeout(12_000)
   const testPage = await context.newPage()
   const errors = []
   const dialogs = []
@@ -8,8 +8,8 @@ async (page) => {
   testPage.on("dialog", async (dialog) => { dialogs.push(dialog.message()); await dialog.dismiss() })
   const assert = (condition, message) => { if (!condition) throw new Error(message) }
   try {
-    await testPage.goto("http://127.0.0.1:4318/")
-    const info = await (await testPage.request.get("http://127.0.0.1:4318/test-info")).json()
+    await testPage.goto(`${origin}/`)
+    const info = await (await testPage.request.get(`${origin}/test-info`)).json()
     await testPage.getByLabel("管理员账号").fill("admin")
     await testPage.getByLabel("密码", { exact: true }).fill("shuriva")
     await testPage.getByRole("button", { name: "登录", exact: true }).click()
@@ -38,9 +38,28 @@ async (page) => {
     await testPage.getByRole("button", { name: "选择数据源" }).click()
     await testPage.getByLabel("选择 测试记录").check()
     await testPage.getByRole("button", { name: "确认选择" }).click()
-    await testPage.getByRole("textbox", { name: "描述你想完成的业务任务" }).fill("查看记录")
+    const prompt = testPage.getByRole("textbox", { name: "描述你想完成的业务任务" })
+    await prompt.fill("查看记录")
     await testPage.getByRole("button", { name: "数据源", exact: true }).click()
-    assert((await testPage.getByRole("textbox", { name: "描述你想完成的业务任务" }).inputValue()) === "查看记录", "Dismissing navigation must preserve the creation form")
+    assert(await prompt.inputValue() === "查看记录", "Dismissing navigation must preserve the creation form")
+    const delayed = Promise.withResolvers()
+    await testPage.route("**/api/ai/generate", async (route) => {
+      await delayed.promise
+      await route.fulfill({ status: 503, json: { error: "测试模型暂不可用" } })
+    }, { times: 1 })
+    const example = testPage.getByRole("button", { name: /^订单管理/ })
+    try {
+      await testPage.getByRole("button", { name: "开始构建工作台" }).click()
+      await testPage.getByRole("button", { name: "正在生成工作台…" }).waitFor()
+      assert(!(await prompt.isEditable()), "A pending generation must keep the submitted text read-only")
+      assert(await example.isDisabled(), "A pending generation must prevent examples from replacing the submitted text")
+    } finally {
+      delayed.resolve()
+    }
+    await testPage.getByText("测试模型暂不可用 当前输入已保留。").waitFor()
+    assert(await prompt.isEditable() && await prompt.inputValue() === "查看记录", "Failure must restore the original input for editing")
+    assert(await example.isEnabled(), "Examples must become available after a failed generation")
+    await prompt.fill("查看记录详情")
     await testPage.getByRole("button", { name: "开始构建工作台" }).click()
     await testPage.getByRole("heading", { name: "记录工作台" }).waitFor()
     await testPage.getByText("Alpha", { exact: true }).waitFor()
@@ -79,7 +98,10 @@ async (page) => {
     await testPage.getByRole("button", { name: "保存工作台" }).waitFor({ state: "hidden" })
     await testPage.getByRole("button", { name: "返回工作台列表" }).click()
     await testPage.locator("#main-content").getByRole("button", { name: "记录工作台", exact: true }).click()
-    assert(await testPage.getByRole("complementary", { name: "AI 工作台助手" }).isVisible(), "The AI sidebar should stay open beside the workspace")
+    await expandAi.waitFor()
+    assert(await expandAi.getAttribute("aria-expanded") === "false", "Saved workspaces must open in use mode")
+    await expandAi.click()
+    await aiSidebar.waitFor()
     await testPage.getByLabel("描述工作台需求").fill("增加图表")
     await testPage.getByRole("button", { name: "生成修改" }).click()
     await testPage.getByText("图表功能待接入").waitFor()
@@ -93,6 +115,7 @@ async (page) => {
     await testPage.getByRole("button", { name: "返回工作台列表" }).click()
     await testPage.locator("#main-content").getByRole("button", { name: "记录工作台", exact: true }).click()
     await testPage.getByText("图表功能待接入").waitFor()
+    await expandAi.click()
     await testPage.getByLabel("描述工作台需求").fill("修改标题")
     await testPage.getByRole("button", { name: "生成修改" }).click()
     await testPage.getByRole("heading", { name: "已修改的记录" }).waitFor()

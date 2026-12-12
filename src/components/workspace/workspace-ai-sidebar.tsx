@@ -1,5 +1,5 @@
 import type { ThreadMessageLike } from "@assistant-ui/react"
-import type { Datasource, Workspace } from "@/services"
+import type { Datasource, Workspace } from "@/services/mock"
 import { DraftChat } from "@/components/create/draft-chat"
 
 const AI_INITIAL_MESSAGES: readonly ThreadMessageLike[] = [

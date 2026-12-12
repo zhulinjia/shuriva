@@ -1,3 +1,5 @@
+import { clearSavedEditorDraft, readStoredDraft, storeEditorDraft } from "@/services/mock/editor-draft-storage"
+import { useDraftNavigation } from "@/hooks/use-draft-navigation"
 import {
   ArrowLeft,
   ArrowRight,
@@ -14,29 +16,29 @@ import {
   Table2,
   Users,
 } from "lucide-react"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useEffectEvent, useRef, useState } from "react"
 import { Link, useNavigate, useParams, useSearchParams } from "react-router"
 import {
   buildWorkspaceDataset,
   getBindingDomain,
-  isBindingCompatible,
-} from "@/services"
+} from "@/services/mock"
 import type {
   BindingKey,
   Datasource,
   Workspace,
   WorkspaceKind,
-} from "@/services"
+} from "@/services/mock"
 import {
   useDatasources,
   useWorkspaceActions,
   useWorkspaces,
 } from "@/hooks/use-workspaces"
+import { applyMockDraftEdit } from "@/services/mock/assistant"
 import { useDemoStore } from "@/stores/demo-store"
 import {
   BINDING_LABELS,
   buildNewDraft,
-  requiredBindings,
+  findMissingBindings,
 } from "@/lib/workspace-draft"
 import { cn } from "@/lib/utils"
 import { PageContainer } from "@/components/layout/page-container"
@@ -75,31 +77,6 @@ type Message = {
   role: "user" | "assistant"
   text: string
   changes?: string[]
-}
-
-const DRAFT_KEY_PREFIX = "shuriva-editor-draft-v1:"
-
-function readStoredDraft(original: Workspace): Workspace | null {
-  try {
-    const raw = sessionStorage.getItem(`${DRAFT_KEY_PREFIX}${original.id}`)
-    if (!raw) return null
-    const parsed: unknown = JSON.parse(raw)
-    if (!parsed || typeof parsed !== "object") return null
-    const candidate = parsed as Workspace
-    if (
-      candidate.id !== original.id ||
-      candidate.kind !== original.kind ||
-      typeof candidate.title !== "string" ||
-      !candidate.bindings ||
-      !candidate.config ||
-      !Array.isArray(candidate.datasourceIds)
-    ) {
-      return null
-    }
-    return candidate
-  } catch {
-    return null
-  }
 }
 
 function initialMessages(original: Workspace | null, prompt: string): Message[] {
@@ -224,8 +201,9 @@ function EditorScreen({
   const canEdit = edition !== "team" || previewRole === "owner"
   const actions = useWorkspaceActions()
 
+  const [restoredDraft] = useState(() => original ? readStoredDraft(original) : null)
   const [draft, setDraft] = useState<Workspace>(() => {
-    if (original) return readStoredDraft(original) ?? structuredClone(original)
+    if (original) return restoredDraft ?? structuredClone(original)
     const ids =
       allowedIds?.filter((id) =>
         datasources.some((source) => source.id === id)
@@ -235,17 +213,13 @@ function EditorScreen({
         .map((source) => source.id)
     return buildNewDraft(kind, ids, datasources)
   })
-  const [restoredDraft] = useState(
-    () => Boolean(original && readStoredDraft(original))
-  )
   const [messages, setMessages] = useState<Message[]>(() =>
     initialMessages(original ?? null, prompt)
   )
-  const [input, setInput] = useState("")
+  const unsentInstruction = useRef("")
   const [tab, setTab] = useState<"chat" | "data">("chat")
-  const [generating, setGenerating] = useState(false)
-  const generationTimer = useRef<number | null>(null)
-  const generationToken = useRef(0)
+  const [pendingInstruction, setPendingInstruction] = useState<string | null>(null)
+  const generating = pendingInstruction !== null
   const [saving, setSaving] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [pickerOpen, setPickerOpen] = useState(false)
@@ -259,136 +233,42 @@ function EditorScreen({
     ? `/workspaces/${original.id}`
     : "/workspaces"
 
+  const navigateConfirmed = useDraftNavigation(dirty)
+  const storedId = original?.id
   useEffect(() => {
-    if (!dirty) return
-    const onBeforeUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault()
-      event.returnValue = ""
-    }
-    window.addEventListener("beforeunload", onBeforeUnload)
-    return () => window.removeEventListener("beforeunload", onBeforeUnload)
-  }, [dirty])
+    if (storedId) storeEditorDraft(storedId, dirty ? draft : null)
+  }, [draft, dirty, storedId])
+
+  const finishGeneration = useEffectEvent((text: string) => {
+    if (pendingInstruction !== text) return
+    setPendingInstruction(null)
+    if (!canEdit) return
+    const result = applyMockDraftEdit(text, draft, datasources, { allowUnboundActivity: true })
+    if (result.draft) setDraft(result.draft)
+    setMessages((current) => [...current, { role: "assistant", text: result.reply }])
+  })
 
   useEffect(() => {
-    if (!original || !dirty) return
-    try {
-      sessionStorage.setItem(
-        `${DRAFT_KEY_PREFIX}${original.id}`,
-        JSON.stringify(draft)
-      )
-    } catch {
-      // Editing still works when browser storage is unavailable.
-    }
-  }, [draft, dirty, original])
-
-  useEffect(() => {
-    return () => {
-      if (generationTimer.current !== null) {
-        window.clearTimeout(generationTimer.current)
-      }
-      generationToken.current += 1
-    }
-  }, [])
+    if (pendingInstruction === null) return
+    const timer = window.setTimeout(() => finishGeneration(pendingInstruction), 1100)
+    return () => window.clearTimeout(timer)
+  }, [pendingInstruction])
 
   const updateDraft = (updater: (current: Workspace) => Workspace) => {
+    if (saving) return
     setDraft((current) => updater(current))
     setFormError(null)
   }
 
-  const send = () => {
-    const text = input.trim()
-    if (!text || generating) return
-    if (!canEdit) return
-
-    setInput("")
+  const send = (text: string) => {
+    if (!canEdit || generating || saving) return
     setFormError(null)
     setMessages((current) => [...current, { role: "user", text }])
-    setGenerating(true)
-    const token = generationToken.current + 1
-    generationToken.current = token
-
-    generationTimer.current = window.setTimeout(() => {
-      if (token !== generationToken.current) return
-      generationTimer.current = null
-
-      const changes: string[] = []
-      const next = structuredClone(draft)
-      const hide = /隐藏|移除|去掉/.test(text)
-
-      if (/手机/.test(text)) {
-        next.config.showPhone = !hide
-        changes.push(
-          hide
-            ? "在布局中隐藏手机号，不改变底层数据权限"
-            : "显示已授权的手机号；成员脱敏规则仍然生效"
-        )
-      }
-      if (/成本/.test(text)) {
-        next.config.showCost = !hide
-        changes.push(
-          next.config.showCost ? "显示有权读取的订单成本" : "隐藏成本列"
-        )
-      }
-      if (/趋势|行为/.test(text)) {
-        if (hide) {
-          next.config.showActivity = false
-          changes.push("隐藏使用趋势模块")
-        } else if (next.kind !== "customer") {
-          changes.push(
-            "此演示只在客户总览模板支持使用趋势，当前模板未修改"
-          )
-        } else {
-          next.config.showActivity = true
-          if (!next.bindings.activity) {
-            const eventSource = next.datasourceIds.find(
-              (id) =>
-                datasources.find((source) => source.id === id)?.domain ===
-                "events"
-            )
-            if (eventSource) {
-              next.bindings.activity = eventSource
-              changes.push("增加使用趋势；沿用已确认的客户标识映射")
-            } else {
-              changes.push(
-                "已添加趋势占位，请在数据与模块中绑定行为数据源"
-              )
-            }
-          } else {
-            changes.push("使用趋势已显示")
-          }
-        }
-      }
-
-      setGenerating(false)
-      if (changes.length > 0) {
-        setDraft(next)
-        setMessages((current) => [
-          ...current,
-          {
-            role: "assistant",
-            text: "草稿预览已更新，请核对后保存。",
-            changes,
-          },
-        ])
-      } else {
-        setMessages((current) => [
-          ...current,
-          {
-            role: "assistant",
-            text: "这个请求超出当前 Mock 范围。可以试试「隐藏手机号」「显示成本」或「增加使用趋势」，也可以直接在「数据与模块」中调整来源与显示配置。",
-          },
-        ])
-      }
-    }, 1100)
+    setPendingInstruction(text)
   }
 
   const stop = () => {
-    if (generationTimer.current !== null) {
-      window.clearTimeout(generationTimer.current)
-      generationTimer.current = null
-    }
-    generationToken.current += 1
-    setGenerating(false)
+    setPendingInstruction(null)
     setMessages((current) => [
       ...current,
       { role: "assistant", text: "已停止模拟生成，未应用这次请求。" },
@@ -404,13 +284,7 @@ function EditorScreen({
       return
     }
 
-    const missing = requiredBindings(draft).some((key) => {
-      const sourceId = draft.bindings[key]
-      const source = datasources.find((item) => item.id === sourceId)
-      return !source || !isBindingCompatible(key, source)
-    })
-
-    if (missing) {
+    if (findMissingBindings(draft, datasources).length) {
       setTab("data")
       setFormError("请先为所有显示中的模块绑定兼容的数据源。")
       return
@@ -423,14 +297,8 @@ function EditorScreen({
         ...draft,
         title,
       })
-      if (original) {
-        try {
-          sessionStorage.removeItem(`${DRAFT_KEY_PREFIX}${original.id}`)
-        } catch {
-          // Nothing to clean up when storage is unavailable.
-        }
-      }
-      navigate(`/workspaces/${saved.id}`, { replace: true })
+      if (storedId) clearSavedEditorDraft(draft)
+      await navigateConfirmed(`/workspaces/${saved.id}`, { replace: true })
     } catch {
       setFormError("保存失败，请重试。已保存的工作台没有被修改。")
     } finally {
@@ -444,31 +312,16 @@ function EditorScreen({
   }
 
   const confirmLeave = () => {
-    stopGenerationSilently()
+    setPendingInstruction(null)
     setLeaveOpen(false)
-    navigate(workspaceHref)
+    void navigateConfirmed(workspaceHref)
   }
 
   const confirmDiscard = () => {
-    stopGenerationSilently()
-    if (original) {
-      try {
-        sessionStorage.removeItem(`${DRAFT_KEY_PREFIX}${original.id}`)
-      } catch {
-        // Ignore unavailable storage.
-      }
-    }
+    setPendingInstruction(null)
+    if (storedId) storeEditorDraft(storedId, null)
     setDiscardOpen(false)
-    navigate(workspaceHref, { replace: true })
-  }
-
-  const stopGenerationSilently = () => {
-    if (generationTimer.current !== null) {
-      window.clearTimeout(generationTimer.current)
-      generationTimer.current = null
-    }
-    generationToken.current += 1
-    setGenerating(false)
+    void navigateConfirmed(workspaceHref, { replace: true })
   }
 
   const dataset = buildWorkspaceDataset(draft, datasources, "owner")
@@ -508,6 +361,7 @@ function EditorScreen({
           size="icon-sm"
           aria-label="退出编辑"
           onClick={requestLeave}
+          disabled={saving}
         >
           <ArrowLeft aria-hidden="true" />
         </Button>
@@ -578,6 +432,7 @@ function EditorScreen({
 
       <WorkspaceSplitView sidebar={
         <aside className="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-card">
+          <fieldset className="contents" disabled={saving} aria-label="工作台编辑控件">
           <div
             role="tablist"
             aria-label="编辑面板"
@@ -690,62 +545,12 @@ function EditorScreen({
                 </p>
               </div>
 
-              <div className="shrink-0 border-t border-border p-3">
-                <div className="mb-2 flex flex-wrap gap-1.5">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    className="bg-card"
-                    onClick={() => setInput("增加使用趋势")}
-                  >
-                    增加使用趋势
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="xs"
-                    className="bg-card"
-                    onClick={() => setInput("隐藏手机号")}
-                  >
-                    隐藏手机号
-                  </Button>
-                </div>
-                <label htmlFor="editor-prompt" className="sr-only">
-                  描述如何修改工作台
-                </label>
-                <textarea
-                  id="editor-prompt"
-                  value={input}
-                  onChange={(event) => setInput(event.target.value)}
-                  onKeyDown={(event) => {
-                    if (
-                      (event.ctrlKey || event.metaKey) &&
-                      event.key === "Enter"
-                    ) {
-                      event.preventDefault()
-                      send()
-                    }
-                  }}
-                  rows={3}
-                  placeholder="描述如何修改，比如：隐藏手机号……"
-                  className="w-full resize-y rounded-md border border-input bg-card px-2.5 py-2 text-label leading-relaxed text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring"
-                />
-                <div className="mt-1.5 flex items-center justify-between gap-2">
-                  <span className="text-caption text-muted-foreground">
-                    仅修改当前草稿
-                  </span>
-                  <Button
-                    type="button"
-                    size="icon-sm"
-                    aria-label="发送修改指令"
-                    disabled={!input.trim() || generating}
-                    onClick={send}
-                  >
-                    <Send aria-hidden="true" />
-                  </Button>
-                </div>
-              </div>
+              <EditorComposer
+                  readDraft={() => unsentInstruction.current}
+                  onDraftChange={(value) => { unsentInstruction.current = value }}
+                  generating={generating}
+                  onSend={send}
+              />
             </>
           ) : (
             <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
@@ -823,6 +628,7 @@ function EditorScreen({
                         {BINDING_LABELS[key]}数据源
                       </label>
                       <Select
+                        disabled={saving}
                         items={[
                           { value: "none", label: "请选择兼容数据源" },
                           ...compatible.map((source) => ({
@@ -908,6 +714,7 @@ function EditorScreen({
                   </label>
                   <Checkbox
                     id="config-showPhone"
+                    disabled={saving}
                     checked={draft.config.showPhone}
                     onCheckedChange={(value) =>
                       updateDraft((current) => ({
@@ -929,6 +736,7 @@ function EditorScreen({
                   </label>
                   <Checkbox
                     id="config-showCost"
+                    disabled={saving}
                     checked={draft.config.showCost}
                     onCheckedChange={(value) =>
                       updateDraft((current) => ({
@@ -956,7 +764,7 @@ function EditorScreen({
                   <Checkbox
                     id="config-showActivity"
                     checked={draft.config.showActivity}
-                    disabled={draft.kind !== "customer"}
+                    disabled={saving || draft.kind !== "customer"}
                     onCheckedChange={(value) =>
                       updateDraft((current) => ({
                         ...current,
@@ -979,6 +787,7 @@ function EditorScreen({
               </p>
             </div>
           )}
+          </fieldset>
         </aside>
       }>
         <div className="min-w-0 overflow-hidden bg-background">
@@ -1077,8 +886,8 @@ function EditorScreen({
         open={leaveOpen}
         onOpenChange={setLeaveOpen}
         title="离开未保存的草稿？"
-        description="当前草稿会保留在这个浏览器的编辑器中；已保存的工作台不会被修改。"
-        confirmLabel="保留草稿并离开"
+        description={original ? "当前草稿会保留在这个浏览器的编辑器中。" : "离开后会丢弃这个尚未保存的工作台。"}
+        confirmLabel={original ? "保留草稿并离开" : "离开并丢弃草稿"}
         cancelLabel="继续编辑"
         tone="primary"
         onConfirm={confirmLeave}
@@ -1094,4 +903,56 @@ function EditorScreen({
       />
     </div>
   )
+}
+
+function EditorComposer({ readDraft, onDraftChange, generating, onSend }: {
+    readDraft: () => string
+    onDraftChange: (text: string) => void
+    generating: boolean
+    onSend: (text: string) => void
+}) {
+    // Keep unsent text across panel switches without updating the workspace on each keystroke.
+    const [input, setInput] = useState(readDraft)
+    const change = (value: string) => {
+        onDraftChange(value)
+        setInput(value)
+    }
+    const send = () => {
+        const text = input.trim()
+        if (!text || generating) return
+        onSend(text)
+        change("")
+    }
+    return (
+        <div className="shrink-0 border-t border-border p-3">
+            <div className="mb-2 flex flex-wrap gap-1.5">
+                {["增加使用趋势", "隐藏手机号"].map((suggestion) => (
+                    <Button key={suggestion} type="button" variant="outline" size="xs" className="bg-card" onClick={() => change(suggestion)}>
+                        {suggestion}
+                    </Button>
+                ))}
+            </div>
+            <label htmlFor="editor-prompt" className="sr-only">描述如何修改工作台</label>
+            <textarea
+                id="editor-prompt"
+                value={input}
+                onChange={(event) => change(event.target.value)}
+                onKeyDown={(event) => {
+                    if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+                        event.preventDefault()
+                        send()
+                    }
+                }}
+                rows={3}
+                placeholder="描述如何修改，比如：隐藏手机号……"
+                className="w-full resize-y rounded-md border border-input bg-card px-2.5 py-2 text-label leading-relaxed text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring"
+            />
+            <div className="mt-1.5 flex items-center justify-between gap-2">
+                <span className="text-caption text-muted-foreground">仅修改当前草稿</span>
+                <Button type="button" size="icon-sm" aria-label="发送修改指令" disabled={!input.trim() || generating} onClick={send}>
+                    <Send aria-hidden="true" />
+                </Button>
+            </div>
+        </div>
+    )
 }
