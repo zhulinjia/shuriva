@@ -44,6 +44,15 @@ test("Chrome keeps the chooser open for oversized CSV and checks only visible au
     assert.deepEqual(fixture.storage.db.prepare("SELECT row_count FROM export_audit WHERE event='released'").all(), [{ row_count: 6 }])
 })
 
+test("Chrome discards a pending refund preview on paging without unmounting the table", async (t) => {
+    const sandbox = await startRefundSandbox()
+    t.after(() => sandbox.close())
+    const fixture = await workflowFixture(t, sandbox.endpoint)
+    const { page, origin, scenario } = await openSaved(fixture)
+    await scenario.testPendingRefund(page, origin)
+    assert.equal(sandbox.calls.posts, 0)
+})
+
 test("Chrome cancels safely, submits once and reconciles the original application after a lost response and reload", async (t) => {
     const sandbox = await startRefundSandbox()
     t.after(() => sandbox.close())

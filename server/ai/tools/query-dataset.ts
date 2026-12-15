@@ -5,7 +5,7 @@ import type { WorkspaceToolDefinition } from "./types.js"
 /** Build a single read-only candidate. No rows are read or sent back to the model. */
 export const queryDataset = {
     name: "query_dataset",
-    description: "优先用于单表实时列表、总笔数或按字段分组计数。先 describe_dataset，再用其 sourceId 和准确表名。成功即完成本轮。",
+    description: "仅用于独立的单表实时列表、总笔数或按字段分组计数，不能用来探索字段值或向现有工作台添加组件。先 describe_dataset，再用其 sourceId 和准确表名。成功即完成本轮。",
     inputSchema: queryDatasetInputSchema,
     execute(input, { getDataset, observedColumns, propose }) {
         const { sourceId, tableName, mode, fields, filters, groupBy, orderBy, limit, distinct, includeCount } = input

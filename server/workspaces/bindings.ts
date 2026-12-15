@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util"
 import { controlBinding } from "../../shared/control-binding.js"
+import { displayChanges } from "../../shared/display-plan/document.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
 import { ServiceError } from "../errors.js"
@@ -14,14 +15,22 @@ export function assertReadEnabled(catalog: ReadActionCatalog, related = false) {
 
 function bindingOf(component: DataComponent) {
     const { title: _title, ...binding } = component
+    if ("layout" in binding) delete binding.layout
     if (binding.type === "count") {
         const { display: _display, ...data } = binding
         return data
     }
+    if (binding.type === "chart" || binding.type === "metric") {
+        if ("valueFormat" in binding) delete binding.valueFormat
+        if ("fieldLabels" in binding) delete binding.fieldLabels
+        if (binding.type === "chart") {
+            const { chartType, xFormat: _horizontal, appearance: _appearance, series, ...data } = binding
+            return { ...data, numericX: chartType === "scatter", series: series?.map(({ field }) => field) }
+        }
+    }
     if (binding.type === "table") {
         // Only presentation fields may be ignored here. Keep relations and every data-bearing option.
         if ("columns" in binding) delete binding.columns
-        if ("computed" in binding) delete binding.computed
         if ("views" in binding) delete binding.views
     }
     if ("controls" in binding) return { ...binding, controls: binding.controls?.map(controlBinding) }
@@ -54,6 +63,25 @@ export function changedBindingQueries(document: WorkspaceDocument, previous?: Wo
             if (component.type !== "table" && component.type !== "detail") continue
             const parent = component.type === "table" ? component.rowsFrom : component.rowFrom
             if (parent && changedTables.has(parent.componentId)) changed.add(component.queryId)
+        }
+        // Recheck only the edited rule's binding. Other column settings and
+        // dependent components do not gain new data access from presentation.
+        for (const { componentId } of displayChanges(previous, document)?.columns ?? []) {
+            const target = document.components.find((item) => item.id === componentId)
+            if (target?.type === "table") changed.add(target.queryId)
+        }
+        // A changed link reads both bindings. Recheck the other endpoint even if its
+        // saved query alone would still be available outside the current editing scope.
+        const edited = new Set(changed)
+        for (const source of document.components) {
+            if (source.type !== "chart" || !source.links?.length) continue
+            for (const target of document.components) {
+                if (target.type === "placeholder" || !source.links.includes(target.id)) continue
+                if (edited.has(source.queryId) || edited.has(target.queryId)) {
+                    changed.add(source.queryId)
+                    changed.add(target.queryId)
+                }
+            }
         }
     }
     return changed

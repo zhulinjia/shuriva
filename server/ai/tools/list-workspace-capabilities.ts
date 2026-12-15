@@ -1,14 +1,16 @@
 import { workspaceControlTypes } from "../../../shared/workspace-controls.js"
-import { workspaceFilterOperators } from "../../../shared/schemas/workspace-query.js"
+import { workspaceAggregateFunctions, workspaceFilterOperators } from "../../../shared/schemas/workspace-query.js"
 import { listCapabilitiesInputSchema } from "../schemas/workspace-tool-input.js"
-import { workspaceBlockCapabilities } from "../../../shared/schemas/workspace-blocks/capabilities.js"
+import { editCatalog, workspaceBlockCapabilities } from "../../../shared/schemas/workspace-blocks/capabilities.js"
 import type { WorkspaceToolDefinition } from "./types.js"
 
 const capabilities = {
     query: {
         modes: ["rows", "distinct", "count", "grouped_aggregates"],
         operators: workspaceFilterOperators,
-        features: ["field_projection", "fixed_filters", "sorting", "pagination", "groupBy", "sum", "avg", "min", "max", "having", "timeBucket.day"],
+        features: [
+            "field_projection", "fixed_filters", "sorting", "pagination", "groupBy", ...workspaceAggregateFunctions, "having", "timeBucket.day",
+        ],
     },
     component: workspaceBlockCapabilities,
     interaction: {
@@ -36,6 +38,7 @@ export const listWorkspaceCapabilities = {
             action: actions,
             query: queries.length ? { ...capabilities.query, modes } : undefined,
             component: capabilities.component,
+            edit: editCatalog,
             interaction: actions.some(({ id }) => id === "data.relatedRows") ? {
                 ...capabilities.interaction,
                 rowsFrom: "子表用 {componentId,relationId} 绑定同源普通父表。父表输出完整单列主键，子表查询独占。选中父行后才取数。",

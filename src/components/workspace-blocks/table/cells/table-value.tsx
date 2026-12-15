@@ -8,7 +8,7 @@ import type { TableFormatOptions, TableTone } from "@shared/schemas/workspace-bl
 import type { WorkspaceCellValue, WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import { matchingRule, toneClasses } from "./conditions"
 import { dictionaryEntry, formatCellText, safeCellHref, tagValues } from "./format-value"
-import { displayTimestamp } from "./scalar"
+import { displayTimestamp } from "../../shared/scalar"
 
 const badgeColors = [
     "border-chart-1/35 bg-chart-1/20 dark:bg-chart-1/35",

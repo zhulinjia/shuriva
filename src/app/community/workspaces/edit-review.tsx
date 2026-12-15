@@ -8,7 +8,7 @@ export function EditReviewDialog({ review, onClose }: { review: EditReview; onCl
             <DialogContent>
                 <DialogHeader>
                     <DialogTitle>确认工作台变更</DialogTitle>
-                    <DialogDescription>此次修改涉及操作或关联绑定，确认后将自动保存。</DialogDescription>
+                    <DialogDescription>{review.description ?? "此次修改涉及操作或关联绑定，确认后将自动保存。"}</DialogDescription>
                 </DialogHeader>
                 <ul className="max-h-[50vh] list-disc space-y-2 overflow-auto pl-5 text-sm wrap-break-word">
                     {review.changes.map((change, index) => <li key={index}>{change}</li>)}

@@ -41,6 +41,7 @@ export function TableViews({ fields, columns, value, views = [], fixedCount, act
     const [error, setError] = useState("")
     const selected = views.find((item) => item.name === active)
     if (!onCommit && !views.length) return null
+    const label = selected?.name ?? (views.length ? "切换视图" : "保存视图")
 
     function select(view?: TableView) {
         setOpen(false)
@@ -82,17 +83,18 @@ export function TableViews({ fields, columns, value, views = [], fixedCount, act
             setOpen(next)
             if (next) { setName(""); confirm() }
         }}>
-            <PopoverTrigger render={<Button type="button" variant="ghost" size="sm" aria-label="表格视图" />}>
-                <span className="max-w-28 truncate">{selected?.name ?? "视图"}</span><ChevronDown aria-hidden />
+            <PopoverTrigger render={<Button type="button" variant="ghost" size="sm" aria-label={label + "（表格视图）"}
+                title={views.length ? "切换已保存的表格视图" : "保存列布局、搜索、高级筛选、排序和每页条数"} />}>
+                <span className="max-w-28 truncate">{label}</span><ChevronDown aria-hidden />
             </PopoverTrigger>
             <PopoverContent align="start" className="max-h-[min(76dvh,var(--available-height))] w-80 max-w-[calc(100vw-1.5rem)] overflow-y-auto">
-                <PopoverTitle>表格视图</PopoverTitle>
+                <PopoverTitle>{views.length ? "切换视图" : "保存当前视图"}</PopoverTitle>
                 {onCommit && (
                     <PopoverDescription className="text-xs">
-                        列布局、搜索内容、高级筛选值、排序和每页条数会保存在工作台中。普通筛选控件不随视图切换。
+                        把列布局、搜索内容、高级筛选值、排序和每页条数保存到工作台，下次可一键切换。普通筛选控件不受影响。
                     </PopoverDescription>
                 )}
-                <div className="grid gap-1">
+                {views.length > 0 && <div className="grid gap-1">
                     <div className="flex">
                         <ViewChoice name={DEFAULT_TABLE_VIEW} current={!selected} select={() => select()} />
                     </div>
@@ -113,7 +115,7 @@ export function TableViews({ fields, columns, value, views = [], fixedCount, act
                             )}
                         </div>
                     ))}
-                </div>
+                </div>}
                 {onCommit && (pending ? (
                     <div className="grid gap-2 border-t pt-2">
                         <p className="text-xs wrap-anywhere">
@@ -129,7 +131,7 @@ export function TableViews({ fields, columns, value, views = [], fixedCount, act
                 ) : (
                     <form onSubmit={(e) => { e.preventDefault(); commit() }} className="flex items-center gap-2 border-t pt-2">
                         <Input
-                            aria-label="视图名称" placeholder="为当前视图命名" className="h-7 min-w-0" value={name}
+                            aria-label="视图名称" placeholder="输入视图名称" className="h-7 min-w-0" value={name}
                             onChange={(event) => { setName(event.target.value); setError("") }}
                         />
                         <Button type="submit" size="sm">保存视图</Button>

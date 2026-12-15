@@ -224,10 +224,11 @@ test("each preset uses its own protocol for connection tests and controlled work
             assert.equal(model.calls.length, 4)
             const generation = model.calls[1]!.body
             assert.ok(!JSON.stringify(generation).includes(rowName))
-            if (provider === "openai") {
+            if (provider === "openai" || provider === "deepseek") {
                 assert.ok(generation.tools?.some((tool) => tool.function.name === "describe_dataset"))
                 assert.ok(generation.tools?.some((tool) => tool.function.name === "finish_turn"))
                 assert.equal(generation.tool_choice, "required")
+                if (provider === "deepseek") assert.equal(generation.thinking?.type, "disabled")
             } else if (provider === "anthropic") {
                 assert.equal(generation.output_config?.format?.type, "json_schema")
             } else {
@@ -236,7 +237,6 @@ test("each preset uses its own protocol for connection tests and controlled work
                 assert.equal(generation.tools[0]?.function.name, "assistant_step")
                 assert.ok(generation.tools[0]?.function.parameters.properties)
                 assert.equal(generation.tool_choice?.function.name, "assistant_step")
-                if (provider === "deepseek") assert.equal(generation.thinking?.type, "disabled")
             }
             const preview = await app.inject({
                 method: "POST",

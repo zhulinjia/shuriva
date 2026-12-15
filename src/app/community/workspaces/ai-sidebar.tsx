@@ -32,12 +32,14 @@ type InstructionFormProps = {
 
 export function LiveAiSidebar({
     messages,
+    script,
     sourceCount,
     error,
     diagnostic,
     onChooseSources,
     ...formProps
 }: InstructionFormProps & {
+    script?: { checking: boolean; dismiss: () => void }
     messages: readonly AiMessage[]
     sourceCount: number
     error: string | null
@@ -116,6 +118,10 @@ export function LiveAiSidebar({
                     )}
                 </div>
             </div>
+            {script && <div className="flex items-center justify-between gap-2 border-t px-3 py-2 text-label">
+                <span role="status">{script.checking ? "正在检查脚本，不读取记录…" : "请在目标组件试运行。行详情需先打开记录。"}</span>
+                <Button variant="ghost" size="sm" type="button" onClick={script.dismiss}>取消提案</Button>
+            </div>}
             <InstructionForm {...formProps} />
         </div>
     )
@@ -137,7 +143,7 @@ function InstructionHelp({ targetTitle }: { targetTitle?: string }) {
                     {targetTitle
                         ? "模型会收到你的要求、这张卡的配置、绑定查询和目标表结构。"
                         : "按需发送需求、获准的结构和工作台配置。"}
-                    已有筛选值会先遮蔽。选择 AI 数据源不会直接更改查询绑定。
+                    已有筛选值会先遮蔽。请输入需求，勿粘贴密钥或记录。脚本源码请在组件内编辑，试运行结果不会发送给模型。
                 </PopoverDescription>
                 <p>修改会自动保存，可在标题栏撤销或重做最近 20 步。独立查询不会覆盖当前工作台。</p>
                 <p className="text-caption text-muted-foreground">Ctrl / ⌘ + Enter 发送，Esc 收起对话。</p>

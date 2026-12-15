@@ -1,13 +1,19 @@
+import { TRANSFORM_READ_HEADER } from "@shared/schemas/transform-access"
 import type {
     CreateWorkspaceRequest, PreviewWorkspaceRequest, QueryWorkspaceRequest,
     UpdateWorkspaceRequest, VersionPreviewRequest, VersionQueryRequest, WorkspaceHistoryRequest,
 } from "@shared/schemas/workspace-requests"
 import type { WorkspaceDocument, WorkspaceRuntimeParams } from "@shared/schemas/workspace"
-import { versionPreviewSchema, workspaceVersionsSchema } from "@shared/schemas/workspace-versions"
+import {
+    matchesVersionRead, VERSION_DISPLAY_HEADER, VERSION_READ_HEADER, versionDisplayPreviewSchema,
+    versionQueryPageSchema, versionQueryResultSchema, workspaceVersionsSchema, type VersionDisplayColumn,
+} from "@shared/schemas/workspace-versions"
+import { createClientId } from "@/lib/client-id"
 import { workspaceSummaryListSchema } from "@shared/schemas/workspace-summary"
-import { workspaceQueryPageSchema, workspaceQueryResultSchema } from "@shared/schemas/workspace-results"
+import { workspaceQueryPageSchema, workspaceQueryResultSchema, workspaceQueryTotalSchema } from "@shared/schemas/workspace-results"
 import { workspaceResponseSchema, type StoredWorkspace } from "@shared/schemas/workspace-response"
 import { api, ApiError } from "./http"
+import { comparableDisplayDocument, displayChanges } from "@shared/display-plan/document"
 
 const workspaceResponse = { schema: workspaceResponseSchema, message: "服务端返回了无法读取的工作台文档。" }
 const summaryListResponse = { schema: workspaceSummaryListSchema, message: "无法读取工作台目录。" }
@@ -23,7 +29,8 @@ export type VersionPreviewTarget = { id: string } & VersionPreviewRequest
 export function getVersionPreview({ id, revision, targetRevision }: VersionPreviewTarget, signal: AbortSignal) {
     return api(`/workspaces/${encodeURIComponent(id)}/versions/preview`, {
         method: "POST", body: { revision, targetRevision }, signal,
-        response: { schema: versionPreviewSchema, message: "无法读取此版本的工作台布局。" },
+        headers: { [VERSION_DISPLAY_HEADER]: "1" },
+        response: { schema: versionDisplayPreviewSchema, message: "无法读取此版本的工作台布局。" },
     })
 }
 
@@ -33,55 +40,86 @@ export const createWorkspace = (body: CreateWorkspaceRequest, key: string) =>
 export const restoreWorkspace = (id: string, body: WorkspaceHistoryRequest) =>
     api(`/workspaces/${encodeURIComponent(id)}`, { method: "PUT", body, response: workspaceResponse })
 
-export const updateWorkspace = ({ id, revision }: Pick<StoredWorkspace, "id" | "revision">, document: WorkspaceDocument) =>
-    api(`/workspaces/${encodeURIComponent(id)}`, {
-        method: "PUT",
-        body: { revision, document } satisfies UpdateWorkspaceRequest,
-        response: workspaceResponse,
-    })
+export async function updateWorkspace(saved: Pick<StoredWorkspace, "id" | "revision" | "document">, document: WorkspaceDocument) {
+    const { id, revision } = saved
+    const changes = displayChanges(saved.document, document)
+    try {
+        return await api(`/workspaces/${encodeURIComponent(id)}`, {
+            method: "PUT",
+            body: { revision, document, displayChanges: changes } satisfies UpdateWorkspaceRequest,
+            response: workspaceResponse,
+        })
+    } catch (error) {
+        if (!changes || !(error instanceof ApiError) || (error.status !== 0 && error.status < 500)) throw error
+        const latest = await getWorkspace(id)
+        if (latest.revision === revision + 1 &&
+            comparableDisplayDocument(latest.document) === comparableDisplayDocument(document)) return latest
+        if (latest.revision !== revision) throw new ApiError(409, "工作台已更新，请核对版本后重试。", "workspace_revision_conflict")
+        throw error
+    }
+}
 
-async function readWorkspaceRows(
-    path: string, body: QueryWorkspaceRequest | PreviewWorkspaceRequest | VersionQueryRequest, signal?: AbortSignal, pageInfo = false,
+type SavedVersion = Pick<StoredWorkspace, "id" | "revision">
+type ComponentTarget = {
+    document: WorkspaceDocument
+    scope: { kind: "saved"; version: SavedVersion } | { kind: "draft"; baseline?: SavedVersion }
+        | { kind: "version"; version: VersionPreviewTarget; displayColumns?: readonly VersionDisplayColumn[] }
+}
+
+function componentRequest({ document, scope }: ComponentTarget, componentId: string, params: WorkspaceRuntimeParams) {
+    if (scope.kind === "draft") {
+        const body = { document, componentId, params, baseline: scope.baseline } satisfies PreviewWorkspaceRequest
+        return { path: "/workspaces/preview", body }
+    }
+    const { id, revision } = scope.version
+    const path = `/workspaces/${encodeURIComponent(id)}`
+    if (scope.kind === "version") {
+        const body = { revision, targetRevision: scope.version.targetRevision, componentId, params } satisfies VersionQueryRequest
+        return { path: path + "/versions/query", body }
+    }
+    return { path: path + "/query", body: { revision, componentId, params } satisfies QueryWorkspaceRequest }
+}
+
+export async function readWorkspaceRows(
+    target: ComponentTarget, componentId: string, params: WorkspaceRuntimeParams, signal: AbortSignal, pageInfo = false, transformRead = false,
 ) {
-    const result = await api(path, { method: "POST", body, signal, headers: pageInfo ? { "x-shuriva-page-info": "1" } : undefined })
+    const { path, body } = componentRequest(target, componentId, params)
+    const headers: Record<string, string> = pageInfo ? { "x-shuriva-page-info": "1" } : {}
+    if (transformRead) headers[TRANSFORM_READ_HEADER] = "1"
+    if (target.scope.kind === "version") {
+        const { version, displayColumns } = target.scope
+        const readId = createClientId()
+        const result = await api(path, {
+            method: "POST", body, signal, headers: { ...headers, [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: readId },
+        })
+        const parsed = (pageInfo ? versionQueryPageSchema : versionQueryResultSchema).safeParse(result)
+        if (!parsed.success || !displayColumns || !matchesVersionRead(parsed.data.versionDisplay,
+            { ...version, componentId, readId }, displayColumns)) {
+            throw new ApiError(502, "历史显示标记不完整或已过期，此模块不可预览。", "invalid_query_result")
+        }
+        const { rows, versionDisplay } = parsed.data
+        return { rows, transformRead: parsed.data.transformRead, hasMore: "hasMore" in parsed.data && parsed.data.hasMore === true, versionDisplay: versionDisplay.columns }
+    }
+    const result = await api(path, { method: "POST", body, signal, headers })
     const schema = pageInfo ? workspaceQueryPageSchema : workspaceQueryResultSchema
     const parsed = schema.safeParse(result)
     if (!parsed.success) {
         const invalidPage = parsed.error.issues[0]?.path[0] === "hasMore"
         throw new ApiError(502, invalidPage ? "服务端返回了无效的分页结果。" : "服务端返回了无法显示的查询结果。", "invalid_query_result")
     }
-    return parsed.data
+    return { ...parsed.data, versionDisplay: undefined }
 }
 
-export function previewWorkspaceComponent(
-    document: WorkspaceDocument,
-    componentId: string,
-    params: WorkspaceRuntimeParams,
-    signal: AbortSignal,
-    pageInfo = false,
-    baseline?: Pick<StoredWorkspace, "id" | "revision">,
+export async function readWorkspaceTotal(
+    target: ComponentTarget, componentId: string, params: WorkspaceRuntimeParams, signal: AbortSignal,
 ) {
-    return readWorkspaceRows("/workspaces/preview", { document, componentId, params, baseline } satisfies PreviewWorkspaceRequest, signal, pageInfo)
-}
-
-export function queryWorkspaceComponent(
-    { id, revision }: Pick<StoredWorkspace, "id" | "revision">,
-    componentId: string,
-    params: WorkspaceRuntimeParams,
-    signal: AbortSignal,
-    pageInfo = false,
-) {
-    return readWorkspaceRows(`/workspaces/${encodeURIComponent(id)}/query`, { revision, componentId, params } satisfies QueryWorkspaceRequest, signal, pageInfo)
-}
-
-export function queryVersionComponent(
-    { id, revision, targetRevision }: VersionPreviewTarget,
-    componentId: string,
-    params: WorkspaceRuntimeParams,
-    signal: AbortSignal,
-    pageInfo = false,
-) {
-    return readWorkspaceRows(`/workspaces/${encodeURIComponent(id)}/versions/query`, {
-        revision, targetRevision, componentId, params,
-    } satisfies VersionQueryRequest, signal, pageInfo)
+    const { path, body } = componentRequest(target, componentId, params)
+    const result = await api(path, {
+        method: "POST", body, signal, headers: {
+            "x-shuriva-page-info": "total",
+            ...(target.scope.kind === "version" && { [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: createClientId() }),
+        },
+        response: { schema: workspaceQueryTotalSchema, message: "服务端返回了无效的总条数。" },
+    })
+    return result.total
 }

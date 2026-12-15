@@ -1,4 +1,3 @@
-import { validateComputedReferences } from "../../shared/schemas/workspace-blocks/computed.js"
 import { reservedConditions, validateViewReferences } from "../../shared/schemas/workspace-blocks/table-views.js"
 import type { WorkspaceDocument, WorkspaceTableColumn } from "../../shared/schemas/workspace.js"
 import { validateFormatReferences } from "../../shared/schemas/workspace-blocks/table-format.js"
@@ -20,23 +19,12 @@ export function retainPrivateColumns(before: WorkspaceDocument, next: WorkspaceD
             ...view, columns: view.columns.filter(({ field }) => query.fields.includes(field)),
         })).filter((view) => view.columns.some((column) => !column.hidden) && validateViewReferences([view], query.fields, fixed))
         if (views?.length) component.views = views
-        if (table.computed) {
-            const computed = component.computed ?? []
-            const merged = computed.map((item) => {
-                const prior = table.computed?.find(({ field }) => field === item.field)
-                return item.operation === "concat" && prior?.operation === "concat" && item.separator === undefined
-                    ? { ...item, separator: prior.separator } : item
-            })
-            for (const item of table.computed) {
-                if (item.operation === "status" && validateComputedReferences([...merged, item], query.fields, Boolean(query.lookup))) merged.push(item)
-            }
-            if (merged.length) component.computed = merged
-        }
         if (!table.columns) continue
         const merged = new Map(component.columns?.map((column) => [column.field, column]))
-        for (const { field, rules, hint, dictionary } of table.columns) {
-            if ((!query.fields.includes(field) && !component.computed?.some((item) => item.field === field)) || (!rules && !hint && !dictionary)) continue
+        for (const { field, rules, hint, dictionary, displayPlan } of table.columns) {
+            if (!query.fields.includes(field) || (!rules && !hint && !dictionary && !displayPlan)) continue
             const column: WorkspaceTableColumn = { field, ...merged.get(field) }
+            if (displayPlan) column.displayPlan = displayPlan
             if (hint && column.hint === undefined) column.hint = hint
             if (dictionary && !column.dictionary) column.dictionary = dictionary
             if (rules && !column.rules && validateFormatReferences([{ rules }], query.fields)) column.rules = rules

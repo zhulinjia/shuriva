@@ -29,7 +29,7 @@ export default async function assistantRecords(page, origin) {
     const editor = page.getByLabel("描述工作台需求", { exact: true })
     const table = page.getByRole("region", { name: "充值用户", exact: true })
     const chart = page.getByRole("region", { name: "每日充值金额（全部成功交易）", exact: true })
-    const rows = table.getByRole("cell")
+    const rows = table.getByRole("cell").filter({ hasNot: page.getByRole("checkbox") })
     const turns = []
     const previews = []
     const queries = []
@@ -39,6 +39,7 @@ export default async function assistantRecords(page, origin) {
     page.on("request", (request) => {
         const path = new URL(request.url()).pathname
         if (path === "/api/assistant/turns") turns.push(request.postDataJSON())
+        if (request.headers()["x-shuriva-page-info"] === "total") return
         if (path === "/api/workspaces/preview") previews.push(request.postDataJSON())
         else if (path.endsWith("/query")) queries.push(request.postDataJSON())
         else if (path.startsWith("/api/workspaces") && request.method() !== "GET") writes.push(request.postDataJSON())
@@ -101,8 +102,9 @@ export default async function assistantRecords(page, origin) {
         await chart.locator("path.recharts-line-curve").waitFor()
         await chart.getByText(/折线图.*paid_day.*daily_total/).waitFor()
         const plot = chart.locator("[data-chart]")
-        await plot.getByText("2026-05-01", { exact: true }).waitFor()
-        await plot.getByText("2026-05-02", { exact: true }).waitFor()
+        const surface = plot.getByRole("application")
+        await surface.getByText("2026-05-01", { exact: true }).waitFor()
+        await surface.getByText("2026-05-02", { exact: true }).waitFor()
         assert.ok(await plot.evaluate((element) => {
             const bounds = element.getBoundingClientRect()
             return [...element.querySelectorAll("svg text")].every((label) => {
@@ -110,10 +112,15 @@ export default async function assistantRecords(page, origin) {
                 return rect.left >= bounds.left && rect.right <= bounds.right
             })
         }), "The chart must not clip its axis labels")
-        const toggle = chart.getByText(/查看图表数据/)
-        await toggle.click()
-        assert.deepEqual(await chart.getByRole("cell").allTextContents(), ["2026-05-01", "1100", "2026-05-02", "1900"])
-        await toggle.click()
+        assert.equal(await chart.locator("details, table").count(), 0)
+        await page.mouse.move(0, 0)
+        await surface.focus()
+        const tip = plot.getByRole("status")
+        await tip.getByText("daily_total · 1100", { exact: true }).waitFor()
+        await tip.getByText("2026-05-01", { exact: true }).waitFor()
+        await surface.press("ArrowRight")
+        await tip.getByText("daily_total · 1900", { exact: true }).waitFor()
+        await tip.getByText("2026-05-02", { exact: true }).waitFor()
     }
 
     await page.setViewportSize({ width: 375, height: 667 })
@@ -194,7 +201,7 @@ export default async function assistantRecords(page, origin) {
         }
     })
     await button("下一页").click()
-    await table.getByText("正在读取数据…").waitFor()
+    await table.locator('table[aria-busy="true"] tbody[inert]').waitFor()
     const original = saved
     await autosave(() => send(editor, "只看累计充值超过 1000 元的人"))
     await expectFiltered()
@@ -255,9 +262,22 @@ export default async function assistantRecords(page, origin) {
     assert.ok(queries.slice(queryCount).every((request) => request.revision === saved.revision && !request.document))
 
     // Simulated transport error only. Retry must fetch the original SQLite chart without changing the table.
-    await page.route(origin + "/api/workspaces/" + saved.id + "/query", (route) =>
-        route.fulfill({ status: 503, json: { error: "测试用暂时离线" } }), { times: 1 })
-    await chart.getByRole("button", { name: "重新查询" }).click()
+    const gate = Promise.withResolvers()
+    await page.route(origin + "/api/workspaces/" + saved.id + "/query", async (route) => {
+        await gate.promise
+        return route.fulfill({ status: 503, json: { error: "测试用暂时离线" } })
+    }, { times: 1 })
+    const refresh = chart.getByRole("button", { name: "重新查询", exact: true })
+    assert.match(await refresh.getAttribute("title"), /^重新查询 · 上次更新 /)
+    assert.equal(await refresh.innerText(), "")
+    try {
+        await refresh.click()
+        await refresh.locator("svg.animate-spin").waitFor()
+        assert.equal(await refresh.getAttribute("aria-busy"), "true")
+        assert.ok(await refresh.isDisabled())
+    } finally {
+        gate.resolve()
+    }
     await chart.getByRole("alert").waitFor()
     await expectFiltered()
     await chart.getByRole("button", { name: "重试" }).click()
@@ -285,6 +305,8 @@ export default async function assistantRecords(page, origin) {
     await rows.first().waitFor()
     assert.deepEqual(await rows.allTextContents(), first)
     assert.equal(turns.at(-1).continuation.goal, "有哪些充值的人")
+    assert.ok(turns.at(-1).continuation.choicesRef)
+    assert.deepEqual(turns.at(-1).continuation.choices, [])
     await setScope({ mode: "selected", tables: [{ name: "payments", columns: ["state", "user_id"] }] })
     const next = page.waitForResponse(origin + "/api/workspaces/preview")
     await button("下一页").click()

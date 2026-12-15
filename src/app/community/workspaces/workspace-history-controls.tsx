@@ -64,9 +64,9 @@ export function WorkspaceHistoryControls({ session, sourceNames, disabled, onRes
                         setOpen(false)
                         session.readLatest(onRestored, true)
                     }}
-                    onRestore={(revision) => {
+                    onRestore={(revision, options) => {
                         setOpen(false)
-                        session.restoreVersion(revision, onRestored)
+                        session.restoreVersion(revision, onRestored, options)
                     }}
                 />
             )}
@@ -76,7 +76,7 @@ export function WorkspaceHistoryControls({ session, sourceNames, disabled, onRes
                     tone="primary"
                     title={`确认${label}绑定变更？`}
                     description={`${review.message}确认后自动保存，已执行的业务操作和业务记录不会改变。`}
-                    confirmLabel={`确认${label}`}
+                    confirmLabel={review.script ? "恢复配置并暂停脚本" : `确认${label}`}
                     onOpenChange={(open) => { if (!open) session.cancelReview() }}
                     onConfirm={() => session.confirmHistory(onRestored)}
                 />

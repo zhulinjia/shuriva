@@ -49,6 +49,8 @@ export type WorkspaceToolDataset = {
 
 export type WorkspaceDraftIssue = {
     repairable?: true
+    missingPages?: { sourceId: string; tableName: string; cursor: number }[]
+    options?: { label: string }[]
     code: "invalid_document" | "invalid_filter" | "invalid_binding" | "unconfirmed_filter_value" | "unconfirmed_query_value"
     path: readonly (string | number)[]
     message: string

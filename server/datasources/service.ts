@@ -5,11 +5,12 @@ import { randomUUID } from "node:crypto"
 import type { DatasourceInput, PublicDatasource } from "../../shared/schemas/datasource.js"
 import type { DatasourcePreferences, DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import type { ChartQueryParams } from "../../shared/schemas/workspace-query.js"
 import type { TableQueryParams } from "../../shared/schemas/table-query.js"
 import { ServiceError } from "../errors.js"
 import type { DatasourceCatalog } from "./catalog.js"
 import type {
-    Datasource, DatasourceAccess, ParentConstraint, QueryExecutionOptions, QueryResultMode, QueryRow, RowIdentity, WorkspaceReferences,
+    ChartLinkConstraint, Datasource, DatasourceAccess, ParentConstraint, QueryExecutionOptions, QueryResultMode, QueryRow, RowIdentity, WorkspaceReferences,
 } from "./contracts.js"
 import type { FileRelationMapping } from "../../shared/schemas/file-import.js"
 import type { FileSnapshots } from "./files/snapshot.js"
@@ -62,7 +63,7 @@ export class DatasourceService {
         }
     }
 
-    async create(input: DatasourceInput, operation?: CreateOperation): Promise<PublicDatasource> {
+    async create(input: DatasourceInput, operation?: CreateOperation, assertCurrent?: () => void): Promise<PublicDatasource> {
         let source: Datasource = { ...input, id: randomUUID() }
         try {
             if (source.engine === "sqlite") source = { ...source, config: { path: realpathSync(source.config.path) } }
@@ -73,6 +74,7 @@ export class DatasourceService {
         }
         try {
             return this.#catalog.write(() => {
+                assertCurrent?.()
                 const replay = operation?.replay<PublicDatasource>()
                 if (replay) return replay
                 this.#catalog.insert(source)
@@ -84,7 +86,7 @@ export class DatasourceService {
         }
     }
 
-    async rebindSqlite(id: string, path: string) {
+    async rebindSqlite(id: string, path: string, assertCurrent?: () => void) {
         const current = this.#catalog.requireSource(id)
         if (current.engine !== "sqlite" || isAbsolute(current.config.path))
             throw new ServiceError("conflict", "仅历史相对路径连接需要重新绑定。")
@@ -97,6 +99,7 @@ export class DatasourceService {
             throw new ServiceError("invalid_input", "无法读取指定的数据库，请核对原文件。")
         }
         return this.#catalog.write(() => {
+            assertCurrent?.()
             const latest = this.#catalog.requireSource(id)
             if (latest.engine !== "sqlite" || latest.config.path !== current.config.path)
                 throw new ServiceError("conflict", "连接已在其他页面修改。")
@@ -120,14 +123,16 @@ export class DatasourceService {
         }
     }
 
-    async updateMetadata(id: string, preferences: DatasourcePreferences): Promise<DatasourcePreferences> {
+    async updateMetadata(id: string, preferences: DatasourcePreferences, assertCurrent?: () => void): Promise<DatasourcePreferences> {
         const schema = await this.describe(id)
+        assertCurrent?.()
         const prior = new Map(schema.preferences.relations.map((relation) => [relation.id, relation]))
         const changed = preferences.relations.filter((relation) => JSON.stringify(prior.get(relation.id)) !== JSON.stringify(relation))
         if (preferences.revision !== schema.preferences.revision)
             throw new ServiceError("conflict", "数据源说明已在其他页面更新，请重新读取后再保存。")
         if (schema.fileRevision !== undefined && changed.length) await this.#snapshots.validateRelations(id, changed)
         return this.#catalog.write(() => {
+            assertCurrent?.()
             if (!this.#catalog.getPublic(id)) throw new ServiceError("not_found", "数据源不存在。")
             if (schema.fileRevision !== undefined && this.#snapshots.revision(id) !== schema.fileRevision)
                 throw new ServiceError("conflict", "文件数据源已更新，请刷新结构后重试。")
@@ -146,6 +151,8 @@ export class DatasourceService {
             rowIdentity?: RowIdentity
             parent?: ParentConstraint
             table?: TableQueryParams
+            chart?: ChartQueryParams
+            link?: ChartLinkConstraint
         } = {}): Promise<QueryRow[]> {
         const source = this.#catalog.requireSource(query.datasourceId)
         try {
@@ -222,8 +229,9 @@ export class DatasourceService {
         this.#catalog.finishCleanup(id)
     }
 
-    async remove(id: string): Promise<void> {
+    async remove(id: string, assertCurrent?: () => void): Promise<void> {
         const cleanup = this.#catalog.write(() => {
+            assertCurrent?.()
             const source = this.#catalog.getPublic(id)
             if (!source) {
                 if (this.#catalog.hasCleanup(id)) return true

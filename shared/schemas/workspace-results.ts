@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { transformReadSchema } from "./transform-access.js"
 
 export type WorkspaceCellValue = string | number | boolean | null | WorkspaceCellValue[] | { [key: string]: WorkspaceCellValue }
 export type WorkspaceQueryRow = Record<string, WorkspaceCellValue>
@@ -10,7 +11,9 @@ const rows = z.custom<WorkspaceQueryRow[]>((value) =>
 
 export const workspaceQueryResultSchema = z.object({
     rows,
+    transformRead: transformReadSchema.optional(),
     hasMore: z.unknown().optional().transform((value) => value === true),
 })
 
 export const workspaceQueryPageSchema = workspaceQueryResultSchema.extend({ hasMore: z.boolean() })
+export const workspaceQueryTotalSchema = z.strictObject({ total: z.int().nonnegative() })

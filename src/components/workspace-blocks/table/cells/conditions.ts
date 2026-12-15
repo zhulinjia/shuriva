@@ -1,6 +1,6 @@
 import type { TableFormatCondition, TableFormatOptions, TableTone } from "@shared/schemas/workspace-blocks/table-format"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
-import { compareNumbers, parseTimestamp } from "./scalar.js"
+import { compareNumbers, parseTimestamp } from "../../shared/scalar.js"
 
 export const toneClasses: Record<TableTone, string> = {
     gray: "bg-muted text-muted-foreground",

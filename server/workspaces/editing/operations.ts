@@ -1,16 +1,19 @@
 import { compatibleScale } from "../../../shared/schemas/workspace-blocks/table-format.js"
 import { isDeepStrictEqual } from "node:util"
 import type { WorkspaceDocument } from "../../../shared/schemas/workspace.js"
-import type { WorkspaceOperation } from "./schemas/operations.js"
+import { isStructureOperation, type StructureOperation, type WorkspaceOperation } from "./schemas/operations.js"
+import { applyStructure } from "./structure.js"
 
 export type EditTarget =
     | { type: "workspace.rename" }
     | { type: "component.rename"; componentId: string }
     | { type: "table.columns"; componentId: string; appendFields?: string[] }
     | { type: "query.addFilter"; queryId: string }
+    | { type: "structure"; operations: StructureOperation[] }
 
 /** Edits apply atomically to a private copy. Validate the resulting document before use. */
 export function applyOperations(current: WorkspaceDocument, operations: WorkspaceOperation[]): WorkspaceDocument | undefined {
+    if (operations.every(isStructureOperation)) return applyStructure(current, operations)
     const draft = structuredClone(current)
     for (const operation of operations) {
         switch (operation.type) {
@@ -55,6 +58,8 @@ export function applyOperations(current: WorkspaceDocument, operations: Workspac
                 query.filters.push(operation.filter)
                 break
             }
+            default:
+                return
         }
     }
     return draft
@@ -64,6 +69,9 @@ export function applyOperations(current: WorkspaceDocument, operations: Workspac
 export function matchesEdit(current: WorkspaceDocument, draft: WorkspaceDocument, target: EditTarget): boolean {
     let operations: WorkspaceOperation[]
     switch (target.type) {
+        case "structure":
+            operations = target.operations
+            break
         case "workspace.rename":
             operations = [{ ...target, title: draft.title }]
             break

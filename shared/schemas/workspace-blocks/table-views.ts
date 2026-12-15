@@ -19,10 +19,6 @@ const viewColumn = z.strictObject({
     wrap: z.boolean().optional(),
 })
 
-const { pageSize, sorts, search, where } = tableQueryParamsSchema.shape
-const viewOptions = z.strictObject({ pageSize, sorts, search, where })
-    .refine((options) => Boolean(options.pageSize || options.sorts || options.search || options.where), "视图查询条件不能为空。")
-
 const viewSchema = z.strictObject({
     name: z.string().trim().min(1, "请输入视图名称。").max(60, "视图名称最多 60 个字符。")
         .refine((name) => name !== DEFAULT_TABLE_VIEW, "请使用其他名称，默认视图由系统保留。"),
@@ -30,7 +26,7 @@ const viewSchema = z.strictObject({
         .refine((items) => new Set(items.map(({ field }) => field)).size === items.length, "同一列只能设置一次。")
         .refine((items) => new Set(items.map(({ order }) => order)).size === items.length, "视图列顺序不能重复。")
         .refine((items) => items.some((item) => !item.hidden), "请至少保留一个可见的查询列。"),
-    options: viewOptions.optional(),
+    options: tableQueryParamsSchema.optional(),
 })
 
 export type TableView = z.infer<typeof viewSchema>

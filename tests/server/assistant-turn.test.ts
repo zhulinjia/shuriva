@@ -59,7 +59,9 @@ test("the same input can end without a document, including when no sources are s
         },
     }))
     const result = await assistant.turn(assistantInput({ ...task, datasourceIds: [] }), turnOptions)
-    assert.deepEqual(result, [{ kind: "question", text: "请选择数据源。", options: [] }])
+    const first = result[0]
+    assert.ok(first?.kind === "question" && first.choicesRef)
+    assert.deepEqual(result, [{ kind: "question", text: "请选择数据源。", options: [], choicesRef: first.choicesRef }])
 })
 
 test("no client intent, tool result, or role injection and no forged or unobserved bindings", async () => {

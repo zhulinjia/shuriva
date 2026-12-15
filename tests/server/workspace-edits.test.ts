@@ -1,4 +1,4 @@
-import { assistantInput, scriptedDraft, turnOptions, toolCall, finishDraft } from "../fixtures/assistant-input.js"
+import { assistantInput, scriptedDraft, turnOptions, toolCall } from "../fixtures/assistant-input.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -111,11 +111,14 @@ test("appending a column is explicit, scoped to the observed table and preserves
     const inspect = toolCall("describe_dataset", { sourceId: id, tableName: "orders" })
     const columns = [{ field: "status", label: "进度", format: "badge" }]
     const operation = { type: "table.columns", componentId: "list", appendFields: ["status"], columns }
-    const run = (steps: unknown[], patch: object = {}) => {
+    const run = (steps: unknown[], patch: object = {}, planned = false) => {
         steps.push(toolCall("propose_workspace", {
             mode: "operations", presentation: "live", candidate: { operations: [{ ...operation, ...patch }] },
         }))
         return new WorkspaceAssistant(sources, () => ({
+            ...(planned && { async planEdit() {
+                return toolCall("plan_workspace", { actions: [{ kind: "update", targetId: "list", aspect: "appendFields" }] })
+            } }),
             async request(context) {
                 assert.doesNotMatch(JSON.stringify(context), /private-value/)
                 return steps.shift()
@@ -127,6 +130,8 @@ test("appending a column is explicit, scoped to the observed table and preserves
     assert.ok(draft?.kind === "draft" && draft.presentation === "live")
     assert.deepEqual(draft.document.queries, [{ ...query, fields: ["id", "status"] }])
     assert.deepEqual(draft.document.components, [{ ...current.components[0], columns }])
+    assert.deepEqual((await run([inspect], {}, true))[0], draft)
+    await assert.rejects(run([], {}, true), { reason: "ai_invalid_workspace" })
     assert.deepEqual(query.fields, ["id"])
     for (const patch of [
         { appendFields: ["id"] }, { appendFields: ["status", "status"] },
@@ -204,7 +209,9 @@ test("a model can select a named component or ask about ambiguous titles without
     }))
     for (const instruction of ["把表格标题改为销售明细", "把工作台中订单明细的标题改为销售明细", "把组件标题改为销售明细"]) {
         const blocks = await generator.turn(assistantInput({ ...input, current: multiple, instruction }), turnOptions)
-        assert.deepEqual(blocks, [{ kind: "question", text: "想改哪一张表？", options: [] }])
+        const first = blocks[0]
+        assert.ok(first?.kind === "question" && first.choicesRef)
+        assert.deepEqual(blocks, [{ kind: "question", text: "想改哪一张表？", options: [], choicesRef: first.choicesRef }])
     }
     assert.equal(calls, 3)
     for (const instruction of ["只改标题", "把工作台标题改为 Sales"]) {
@@ -227,29 +234,42 @@ test("append filter preserves protected values and validates fields, target IDs 
     assert.equal(original.queries[0]!.filters.length, 1)
 })
 
-test("only one validated candidate can be cited per turn, even with native tools", async (t) => {
+test("a complete native tool edit is terminal before a second proposal can override it", async (t) => {
     const events: string[] = []
     const calls = [rename, { operations: [addFilter] }]
-    t.mock.method(globalThis, "fetch", async () =>
-        Response.json(chatToolReply({ mode: "operations", candidate: calls.shift() }, "propose_workspace")))
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+        const body = JSON.parse(String(init.body))
+        if (body.tools[0].function.name === "plan_workspace") {
+            return Response.json(chatToolReply({ actions: [{ kind: "workspace", aspect: "title" }] }, "plan_workspace"))
+        }
+        return Response.json(chatToolReply({ mode: "operations", candidate: calls.shift() }, "propose_workspace"))
+    })
     const preset = AI_PROVIDER_PRESETS.openai
     const assistant = new WorkspaceAssistant(sources, () => new ConfiguredWorkspaceModel({
         provider: "openai", baseUrl: preset.baseUrl, model: preset.defaultModel, apiKey: "fixture",
     }))
-    await assert.rejects(assistant.turn(assistantInput(input), { ...turnOptions, onToolEvent: ({ code }) => events.push(code) }),
-        { reason: "ai_invalid_workspace" })
-    assert.deepEqual(events, ["ok", "invalid_draft"])
+    const [block] = await assistant.turn(assistantInput(input), { ...turnOptions, onToolEvent: ({ code }) => events.push(code) })
+    assert.ok(block?.kind === "draft" && block.mode === "edit")
+    assert.deepEqual(block.document, { ...original, title: "Sales" })
+    assert.deepEqual(events, ["ok"])
+    assert.equal(calls.length, 1)
 })
 
 test("custom services choose an operation or inspect the masked workspace before a complete edit", async (t) => {
-    const replies = [toolCall("propose_workspace", { mode: "operations", candidate: rename }), finishDraft("r1"),
-        toolCall("describe_workspace", {}), null, finishDraft("r2")]
+    const replies = [toolCall("propose_workspace", { mode: "operations", candidate: rename }),
+        toolCall("describe_workspace", {}), null]
     t.mock.method(globalThis, "fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
         const text = String(init?.body)
         assert.ok(!text.includes("private-value"))
         const request = JSON.parse(text)
         assert.equal(request.tools[0].function.name, "assistant_step")
-        const { results } = JSON.parse(request.messages[1].content)
+        const { purpose, results, editPlan, components } = JSON.parse(request.messages[1].content)
+        const plan = { actions: [{ kind: "workspace", aspect: "title" }] }
+        if (purpose === "edit_plan") {
+            assert.ok(components.length && !("columns" in components[0]))
+            return Response.json(chatToolReply(toolCall("plan_workspace", plan), "assistant_step"))
+        }
+        assert.deepEqual(editPlan, plan)
         const reply = replies.shift() ?? toolCall("propose_workspace", {
             mode: "replace", candidate: { ...results[0].data, title: "Sales" },
         })

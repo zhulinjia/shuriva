@@ -155,9 +155,9 @@ export default async function runScenario(page, origin) {
     await testPage.getByLabel("描述工作台需求").fill("增加图表")
     await testPage.getByRole("button", { name: "发送" }).click()
     await testPage.getByRole("alert").filter({ hasText: "保存失败" }).waitFor()
-    await testPage.getByText("图表功能待接入").waitFor()
+    await testPage.getByText("各状态记录数", { exact: true }).waitFor()
     await testPage.getByRole("button", { name: "放弃修改" }).click()
-    await testPage.getByText("图表功能待接入").waitFor({ state: "hidden" })
+    await testPage.getByText("各状态记录数", { exact: true }).waitFor({ state: "hidden" })
     async function submitEdit(action, revision) {
       const [updated] = await Promise.all([
         testPage.waitForResponse((res) => res.request().method() === "PUT" && res.url() === workspaceUrl),
@@ -174,11 +174,12 @@ export default async function runScenario(page, origin) {
     await instruction.fill("增加图表")
     const withChart = await submitEdit("发送", workspace.revision)
     assert(await aiSidebar.isVisible(), "Saving must keep the assistant open")
-    await testPage.getByText("图表功能待接入").waitFor()
+    assert(withChart.document.components.some((item) => item.type === "chart" && item.chartType === "bar"), "Persist a bound chart")
+    await testPage.getByText("各状态记录数", { exact: true }).waitFor()
     await testPage.getByText("未保存草稿", { exact: true }).waitFor({ state: "hidden" })
     await testPage.getByRole("button", { name: "返回工作台列表" }).click()
     await testPage.locator("#main-content").getByRole("button", { name: "记录工作台", exact: true }).click()
-    await testPage.getByText("图表功能待接入").waitFor()
+    await testPage.getByText("各状态记录数", { exact: true }).waitFor()
     await expandAi.click()
     await instruction.fill("修改标题")
     const renamed = await submitEdit("发送", withChart.revision)

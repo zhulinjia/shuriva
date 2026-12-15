@@ -6,14 +6,13 @@ import { applyViewColumns, captureView } from "../../src/components/workspace-bl
 const fields = ["__proto__", "owner"]
 const saved = captureView("  Best  ", fields, [
     { field: "owner", hidden: true, width: 99, dictionary: [{ value: "secret", label: "隐藏" }] },
-    { field: "formula", label: "合计" },
+    { field: "amount", label: "金额" },
     { field: "__proto__", label: "编号", align: "right", format: "number", pin: "left" },
 ], {
     sorts: [{ field: "__proto__", direction: "desc" }],
     pageSize: 10,
     search: { fields: ["owner"], value: "100%" },
     where: { join: "or", groups: [{ join: "and", rules: [{ field: "__proto__", operator: "gte", values: ["9007199254740993"] }] }] },
-    summary: { fn: "count" },
 })
 
 test("a named table view stores the raw-field layout and explicit conditions only", () => {
@@ -27,8 +26,8 @@ test("a named table view stores the raw-field layout and explicit conditions onl
     assert.equal(view.options?.search?.value, "100%")
     assert.equal(view.options?.pageSize, 10)
     assert.equal(Object.hasOwn(view.options!, "summary"), false)
-    assert.doesNotMatch(JSON.stringify(view), /secret|formula|编号/)
-    const onlyLayout = captureView("无条件", fields, [{ field: "owner" }], { summary: { fn: "count" } })
+    assert.doesNotMatch(JSON.stringify(view), /secret|amount|编号/)
+    const onlyLayout = captureView("无条件", fields, [{ field: "owner" }])
     assert.equal(Object.hasOwn(onlyLayout, "options"), false)
     assert.ok(tableViewsSchema.safeParse([onlyLayout]).success)
 })
@@ -63,16 +62,16 @@ test("all view references are checked against query output, including removals a
     }
 })
 
-test("activating a view preserves formatting and computed columns, returning to default leaves the source untouched", () => {
+test("activating a view preserves formatting on unrelated query columns, returning to default leaves the source untouched", () => {
     const columns = [
         { field: "__proto__", width: 320, label: "最新编号" },
-        { field: "formula", label: "合计" },
+        { field: "amount", label: "金额" },
     ]
     const merged = applyViewColumns(columns, saved)
     assert.equal(merged?.find((item) => item.field === "__proto__")?.width, undefined)
     assert.equal(merged?.find((item) => item.field === "__proto__")?.label, "最新编号")
     assert.equal(merged?.find((item) => item.field === "owner")?.hidden, true)
-    assert.equal(merged?.find((item) => item.field === "formula")?.label, "合计")
+    assert.equal(merged?.find((item) => item.field === "amount")?.label, "金额")
     assert.equal(applyViewColumns(columns), columns)
     assert.equal(columns[0]?.width, 320)
 })

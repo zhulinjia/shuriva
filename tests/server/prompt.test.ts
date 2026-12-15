@@ -1,4 +1,6 @@
 import { strict as assert } from "node:assert"
+import { randomUUID } from "node:crypto"
+import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { readFile } from "node:fs/promises"
 import { test } from "node:test"
 import { z } from "zod"
@@ -68,10 +70,77 @@ test("the workflow prompt advertises just the registered tools and reserves actu
     assert.deepEqual(sizes, requests.map((body) => Buffer.byteLength(body)))
 })
 
+test("an invalid assistant envelope is a response format error, unknown tools remain rejected", async (t) => {
+    const finish = { kind: "finish", blocks: [{ kind: "question", text: "请选择单位", options: ["分"] }] }
+    const replies = [chatToolReply(finish, "assistant_step"), chatToolReply(finish, "not_registered"),
+        chatToolReply({ kind: "call", tool: "not_registered", args: {} }, "assistant_step")]
+    t.mock.method(globalThis, "fetch", async () => Response.json(replies.shift()))
+    const model = new ConfiguredWorkspaceModel(config)
+    await assert.rejects(model.request(context, modelOptions), { reason: "ai_invalid_response" })
+    await assert.rejects(model.request(context, modelOptions), { reason: "ai_invalid_tool_call" })
+    await assert.rejects(model.request(context, modelOptions), { reason: "ai_invalid_tool_call" })
+})
+
+test("DeepSeek metadata reads are deduplicated and run serially, mixed calls never start", async (t) => {
+    const id = randomUUID()
+    const read = (name: string, args: object) => chatToolReply(args, name).choices[0]!.message.tool_calls[0]!
+    const describe = (tableName: string) => read("describe_dataset", { sourceId: id, tableName })
+    const batch = (...calls: ReturnType<typeof read>[]) => {
+        const reply = chatToolReply({}, "unused")
+        reply.choices[0]!.message.tool_calls = calls.map((call, index) => ({ ...call, id: "call_" + index }))
+        return reply
+    }
+    const replies = [
+        batch(describe("a"), describe("a"), describe("b")),
+        chatToolReply({ blocks: [{ kind: "question", text: "请选择统计范围" }] }, "finish_turn"),
+        ...[read("unknown", {}), read("finish_turn", { blocks: [{ kind: "text", text: "提前结束" }] }),
+            read("query_dataset", { sourceId: id, tableName: "a", mode: "count" }),
+            read("propose_workspace", { mode: "create", candidate: {} }), read("describe_dataset", {})]
+            .map((invalid) => batch(describe("a"), invalid)),
+        chatToolReply({ sourceId: id, tableName: "a" }, "describe_dataset"),
+        chatToolReply({ sourceId: id, tableName: "a", mode: "count", title: "x".repeat(160) }, "query_dataset"),
+        chatToolReply({ sourceId: id, tableName: "a", mode: "count", title: "记录数" }, "query_dataset"),
+    ]
+    const requests: string[] = []
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+        requests.push(JSON.parse(String(init.body)).messages[1].content)
+        return Response.json(replies.shift())
+    })
+    const assistant = new WorkspaceAssistant({
+        getPublic: () => ({ id, name: "测试", engine: "sqlite" as const }), isScopeCurrent: () => true,
+        describe: async () => ({ preferences: emptyDatasourcePreferences(), warnings: [],
+            tables: ["a", "b"].map((name) => ({ name, columns: [{ name: "id", type: "INTEGER" }] })) }),
+    }, () => new ConfiguredWorkspaceModel({ ...config, provider: "deepseek" }))
+    const events: string[] = []
+    const run = () => assistant.turn(assistantInput({ datasourceIds: [id], instruction: "统计人数" }), {
+        ...turnOptions, onToolEvent: (event) => events.push(event.tool),
+    })
+    assert.equal((await run())[0]?.kind, "question")
+    assert.deepEqual(events.splice(0), ["describe_dataset", "describe_dataset"])
+    assert.deepEqual(JSON.parse(requests[1]!).results.map((result: { data: { name: string } }) => result.data.name), ["a", "b"])
+    for (let i = 0; i < 5; i++) await assert.rejects(run(), { reason: "ai_invalid_tool_call" })
+    assert.deepEqual(events, [])
+    assert.equal((await run())[0]?.kind, "draft")
+    assert.equal(JSON.parse(requests.at(-1)!).queryCorrection, "invalid_arguments")
+    assert.equal(replies.length, 0)
+})
+
+test("a broken native proposal can be requested again, a well-formed illegal operation cannot", async (t) => {
+    const broken = chatToolReply({}, "propose_workspace")
+    broken.choices[0]!.message.tool_calls[0]!.function.arguments = '{"mode":"operations","candidate":'
+    const denied = chatToolReply({ mode: "unregistered" }, "propose_workspace")
+    const replies = [broken, denied]
+    t.mock.method(globalThis, "fetch", async () => Response.json(replies.shift()))
+    const model = new ConfiguredWorkspaceModel({ ...config, provider: "deepseek" })
+    const options = { ...modelOptions, tools: { propose_workspace: { ...tool, inputSchema: z.strictObject({ mode: z.literal("operations") }) } } }
+    await assert.rejects(model.request(context, options), { reason: "ai_invalid_response" })
+    await assert.rejects(model.request(context, options), { reason: "ai_invalid_tool_call" })
+})
+
 test("a missing structured step gets one bounded reminder without replaying the provider's text", async (t) => {
     const marker = "ignored-model-text"
     const omitted = { choices: [{ index: 0, message: { role: "assistant", content: marker }, finish_reason: "stop" }] }
-    const answer = chatToolReply({ kind: "finish", blocks: [{ kind: "text", text: "收到" }] }, "assistant_step")
+    const answer = chatToolReply({ blocks: [{ kind: "text", text: "收到" }] }, "finish_turn")
     const replies = [omitted, answer, omitted, omitted]
     const requests: string[] = []
     t.mock.method(globalThis, "fetch", async (_input: unknown, init: RequestInit) => {

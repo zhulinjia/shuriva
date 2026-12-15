@@ -9,6 +9,7 @@ import { createApplication, type PilotOptions } from "./application.js"
 import { DEFAULT_REQUEST_BODY_BYTES } from "./request-limits.js"
 import { registerErrorHandler } from "./http/error-handler.js"
 import { API_PREFIX, registerApiRoutes } from "./routes/index.js"
+import { transformWorkerPolicy } from "../shared/transform-csp.js"
 import type { Storage } from "./storage.js"
 
 type AppOptions = {
@@ -40,7 +41,12 @@ export async function createApp(storage: Storage, options: AppOptions = {}) {
   if (options.serveStatic) {
     const assets = fileURLToPath(new URL(import.meta.url.endsWith(".ts") ? "../dist/" : "../../dist/", import.meta.url))
     if (!existsSync(resolve(assets, "index.html"))) throw new Error("Frontend assets are missing. Run pnpm build:app before starting the service.")
-    await app.register(fastifyStatic, { root: assets, wildcard: false })
+    await app.register(fastifyStatic, {
+      root: assets, wildcard: false,
+      setHeaders(response, path) {
+        if (/[\\/]sandbox-worker-[^\\/]+\.js$/.test(path)) response.setHeader("Content-Security-Policy", transformWorkerPolicy)
+      },
+    })
     app.setNotFoundHandler((request, reply) => {
       if (request.url.startsWith(API_PREFIX + "/")) return reply.code(404).send({ error: "Not found" })
       return reply.sendFile("index.html")

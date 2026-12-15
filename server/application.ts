@@ -13,13 +13,17 @@ import { CreateOperations } from "./create-operation.js"
 import { AiSettingsStore } from "./ai/config-store.js"
 import { ConfiguredWorkspaceModel, testAiConnection } from "./ai/provider.js"
 import { WorkspaceAssistant } from "./ai/service.js"
+import { TransformTickets } from "./ai/transform-tickets.js"
 import { AiSettingsService } from "./ai/settings-service.js"
 import { SessionService } from "./auth/session.js"
 import { AuthStore } from "./auth/store.js"
 import { createDatasourceModule } from "./datasources/module.js"
 import type { Storage } from "./storage.js"
 import { WorkspaceService } from "./workspaces/service.js"
+import { assertOrdinaryTransformWrite } from "./workspaces/transform-policy.js"
 import { WorkspaceStore } from "./workspaces/store.js"
+import { TransformAccess } from "./workspaces/transform-access.js"
+import { TransformStore } from "./workspaces/transform-store.js"
 
 /** Wire the Community use cases and their persistence adapters once per instance. */
 export type PilotOptions = { pilot: NotePilot; driver?: NoteDriver }
@@ -40,12 +44,15 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
     const catalog = new ReadActionCatalog(
         process.env.SHURIVA_DISABLE_RELATED_ROWS === "1" ? ["schema.describe", "data.query"] : undefined, policy, workflowPolicy,
     )
+    const scripts = new TransformStore(storage)
+    const transformTickets = new TransformTickets((id, bindingId) => scripts.state(id, bindingId)?.epoch)
+    const transforms = new TransformAccess(workspaceStore, scripts, sources, catalog, transformTickets)
     const workspaces = new WorkspaceService(workspaceStore, sources, catalog, {
         assertMutable(id) {
             ledger?.assertMutable(id)
             refundLedger?.assertMutable(id)
         },
-    })
+    }, transforms)
     const pages = workflowPolicy && new WorkflowPages(workspaces, sources, workflowPolicy, storage)
     const refunds = pages && sandbox && workflows && refundLedger ? new RefundService(refundLedger, pages.refundRow, workflows) : undefined
     const exports = pages && workflows?.exports ? new PageExport(storage, pages.exportPage) : undefined
@@ -57,19 +64,29 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
         refundLedger?.recoverPending()
     }
     const close = async () => {
+        transformTickets.dispose()
         exports?.close()
         try { await Promise.all([driver?.close(), refunds?.close()]) } finally { await sources.close() }
     }
     const config = new AiSettingsStore(storage)
     const settings = new AiSettingsService(config, testAiConnection)
     const assistant = new WorkspaceAssistant(sources, (selection) => new ConfiguredWorkspaceModel(settings.select(selection)), {
-        catalog,
+        catalog, transformTickets,
+        assertTransformRevision(workspace) {
+            if (workspace) workspaces.assertRevision(workspace.id, workspace.revision)
+        },
+        assertSavedEditor(editor, negotiated) {
+            workspaces.assertRevision(editor.workspaceId, editor.revision)
+            const prior = workspaceStore.requireWorkspace(editor.workspaceId)
+            assertOrdinaryTransformWrite(prior.document, editor.document, negotiated)
+        },
         assertVersions({ aiModel, editor }) {
             if (editor?.kind === "saved") workspaces.assertRevision(editor.workspaceId, editor.revision)
             settings.select(aiModel)
         },
     })
-    return { catalog, notes, exports, refunds, close, recover, operations: new CreateOperations(storage), sessions, sources, fileImports, workspaces, settings, assistant }
+    return { catalog, notes, exports, refunds, close, recover, operations: new CreateOperations(storage), sessions, sources,
+        fileImports, workspaces, transforms, transformTickets, settings, assistant }
 }
 
 export type Application = ReturnType<typeof createApplication>

@@ -4,7 +4,7 @@ import { createOpenAI } from "@ai-sdk/openai"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
 import type { z } from "zod"
 import {
-    APICallError, asSchema, generateText, NoObjectGeneratedError, NoOutputGeneratedError, Output,
+    APICallError, asSchema, generateText, InvalidToolInputError, JSONParseError, jsonSchema, NoObjectGeneratedError, NoOutputGeneratedError, Output,
     stepCountIs, ToolChoiceViolationError, type ToolSet,
 } from "ai"
 import type { AiConnectionResult } from "../../shared/schemas/ai-settings.js"
@@ -12,12 +12,16 @@ import { workspaceProposalSchema } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
 import { workspaceOperationsSchema } from "../workspaces/editing/schemas/operations.js"
 import { aiFailure, cancellationFailure, MissingModelStep } from "./failure.js"
-import { CONNECTION_TEST_SYSTEM_PROMPT, WORKSPACE_SYSTEM_PROMPT } from "./prompt.js"
+import {
+    CONNECTION_TEST_SYSTEM_PROMPT, EDIT_PLAN_PROMPT, STATISTIC_LABELS_PROMPT, TRANSFORM_PLAN_PROMPT,
+    TRANSFORM_SOURCE_PROMPT, WORKSPACE_SYSTEM_PROMPT,
+} from "./prompt.js"
 import type { AiConfig } from "./schemas/configuration.js"
 import {
     connectionReplySchema, countEditSchema, finishTurnSchema, modelStepSchema, stepEnvelopeSchema, structuredStepSchema,
 } from "./schemas/model-output.js"
 import { confirmModelConnection } from "./tools/confirm-model-connection.js"
+import { metadataRead } from "./turn-reads.js"
 import type { WorkspaceModel, WorkspaceModelOptions } from "./workspace-model.js"
 
 type UsageObserver = (tokens: { inputTokens?: number; outputTokens?: number }) => void
@@ -148,7 +152,15 @@ function instructions(prompt: string, tools: ToolSet, native: boolean) {
 
 function nativeDeclarations(tools: ToolSet): ToolSet {
     // Never give the SDK an execution function or a tool that could auto-continue.
-    const declarations = Object.entries(tools).map(([name, { description, inputSchema }]) => [name, { description, inputSchema }])
+    const declarations = Object.entries(tools).map(([name, { description, inputSchema }]) => [name, {
+        description,
+        // Let the query boundary validate the original arguments. SDK defaults
+        // would change the plan before the bounded title/target correction.
+        inputSchema: name === "query_dataset" ? jsonSchema(asSchema(inputSchema).jsonSchema) : inputSchema,
+    }])
+    if (Object.hasOwn(tools, "plan_workspace") || Object.hasOwn(tools, "name_fields") || Object.hasOwn(tools, "write_transform")) {
+        return Object.fromEntries(declarations)
+    }
     return { ...Object.fromEntries(declarations), finish_turn: finishTurn }
 }
 
@@ -175,12 +187,19 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
         this.#prompt = prompt
     }
 
-    async request(context: unknown, { signal, beforeSend, tools }: WorkspaceModelOptions) {
+    planEdit(context: unknown, options: WorkspaceModelOptions) {
+        const prompt = Object.hasOwn(options.tools, "write_transform") ? TRANSFORM_SOURCE_PROMPT
+            : Object.hasOwn(options.tools, "plan_transform") ? EDIT_PLAN_PROMPT + "\n\n" + TRANSFORM_PLAN_PROMPT
+            : Object.hasOwn(options.tools, "name_fields") ? STATISTIC_LABELS_PROMPT : EDIT_PLAN_PROMPT
+        return this.request(context, options, prompt)
+    }
+
+    async request(context: unknown, { signal, beforeSend, tools }: WorkspaceModelOptions, prompt = this.#prompt) {
         const config = this.#config
-        const native = config.provider === "openai"
+        const native = config.provider === "openai" || config.provider === "deepseek"
         const request = {
             model: createLanguageModel(config, beforeSend),
-            system: instructions(this.#prompt, tools, native),
+            system: instructions(prompt, tools, native),
             prompt: JSON.stringify(context),
             maxRetries: 0,
             abortSignal: signal,
@@ -199,13 +218,31 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
                 const result = await generateText({
                     ...request,
                     tools: native ? nativeDeclarations(tools) : { assistant_step: nextAction },
+                    ...(config.provider === "deepseek" && { temperature: 0 }),
                     toolChoice: native ? "required" : { type: "tool", toolName: "assistant_step" },
-                    providerOptions: native ? { openai: { parallelToolCalls: false, strictJsonSchema: false } }
+                    providerOptions: config.provider === "openai" ? { openai: { parallelToolCalls: false, strictJsonSchema: false } }
                         : config.provider === "deepseek" ? { deepseek: { thinking: { type: "disabled" } } } : undefined,
                 })
                 const [call] = result.toolCalls
-                if (result.toolCalls.length !== 1 || !call || call.invalid) throw aiFailure("ai_invalid_tool_call")
+                if (config.provider === "deepseek" && result.toolCalls.length > 1) {
+                    const calls = result.toolCalls.map((item) => {
+                        const step = modelStepSchema.safeParse({ kind: "call", tool: item.toolName, args: item.input })
+                        if (item.invalid || !step.success || step.data.kind !== "call" || !Object.hasOwn(tools, item.toolName)
+                            || !metadataRead(step.data.tool, step.data.args)) throw aiFailure("ai_invalid_tool_call")
+                        return step.data
+                    })
+                    return { kind: "metadata", calls }
+                }
+                if (result.toolCalls.length !== 1 || !call) throw aiFailure("ai_invalid_tool_call")
                 if (!native && call.toolName !== "assistant_step") throw aiFailure("ai_invalid_tool_call")
+                // A malformed decision envelope is different from a rejected tool.
+                // No inner tool has been selected or executed at this point.
+                if (call.invalid) {
+                    const brokenProposal = call.toolName === "propose_workspace" && Object.hasOwn(tools, call.toolName) &&
+                        InvalidToolInputError.isInstance(call.error) && JSONParseError.isInstance(call.error.cause)
+                    if (!native || call.toolName === "finish_turn" || brokenProposal) throw aiFailure("ai_invalid_response")
+                    throw aiFailure("ai_invalid_tool_call")
+                }
                 if (!native) proposal = call.input
                 else if (call.toolName === "finish_turn") proposal = { kind: "finish", ...finishTurnSchema.parse(call.input) }
                 else proposal = { kind: "call", tool: call.toolName, args: call.input }
@@ -216,7 +253,8 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
             return parsed.data
         } catch (error) {
             if (ToolChoiceViolationError.isInstance(error)) {
-                if (error.toolChoice.type === "tool" && error.toolChoice.toolName === "assistant_step" &&
+                if (((error.toolChoice.type === "tool" && error.toolChoice.toolName === "assistant_step") ||
+                    (config.provider === "deepseek" && error.toolChoice.type === "required")) &&
                     error.finishReason === "stop" && !error.content.some((item) => item.type === "tool-call")) {
                     throw new MissingModelStep()
                 }

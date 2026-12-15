@@ -1,0 +1,173 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import test from "node:test"
+import { workspaceV2DocumentSchema, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { versionLayout } from "../../server/workspaces/version-preview.js"
+import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
+import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { WorkspaceAssistant } from "../../server/ai/service.js"
+import { matchesPlan } from "../../server/ai/edit-result.js"
+import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { matchesEdit } from "../../server/workspaces/editing/operations.js"
+
+const chart = { id: "trend", type: "chart", title: "趋势", chartType: "line", queryId: "q", xField: "day", yField: "total" }
+const original = workspaceV2DocumentSchema.parse({
+    version: 2, title: "统计",
+    queries: [{ id: "q", datasourceId: randomUUID(), table: "data", fields: ["day", "total"],
+        filters: [{ field: "state", operator: "eq", value: "private-value" }],
+        timeBucket: { field: "created", as: "day", unit: "day" }, groupBy: ["day"],
+        aggregates: [{ field: "user", fn: "countDistinct", as: "total" }] }],
+    components: [chart, { ...chart, chartType: "bar", id: "bars" },
+        { id: "metric", queryId: "q", type: "metric", field: "total", title: "每日统计" },
+        { id: "table", type: "table", title: "表格", queryId: "q" }],
+})
+const fieldLabels = ["created", "day", "state", "user", "total"].map((field, i) =>
+    ({ field, label: ["创建时间", "日期", "状态", "用户编号", "人数"][i]! }))
+const change = (componentId: string, labels: unknown) => ({ type: "component.update", componentId, changes: { fieldLabels: labels } })
+
+test("shared statistics retain query bindings and historical previews omit labels for redacted filters", () => {
+    const edit = prepareWorkspaceEdit(original, { operations: ["trend", "bars", "metric"].map((id) => change(id, fieldLabels)) })
+    assert.ok(edit)
+    const saved = workspaceDocumentSchema.parse(edit.document)
+    assert.ok(matchesEdit(original, saved, edit.target))
+    assert.deepEqual(saved.queries, original.queries)
+    assert.deepEqual(saved.components.at(-1), original.components.at(-1))
+    assert.equal(describeVersionChanges(original, saved).filter((line) => line.includes("字段显示名")).length, 3)
+    assert.doesNotMatch(JSON.stringify(describeVersionChanges(original, saved)), /状态|private-value/)
+    const preview = versionLayout(saved)
+    assert.doesNotMatch(JSON.stringify(preview.document), /private-value|state/)
+    assert.ok(workspaceDocumentSchema.safeParse(preview.document).success)
+})
+
+test("labels cannot change a binding, reference an unknown field, duplicate a key or attach to a table", () => {
+    assert.equal(prepareWorkspaceEdit(original, { operations: [change("table", fieldLabels)] }), undefined)
+    for (const labels of [[], [fieldLabels[0], fieldLabels[0]], [{ field: "created", label: " " }],
+        [{ field: "outside", label: "未授权" }], [{ field: "day", label: "日期", value: 1 }]]) {
+        const edit = prepareWorkspaceEdit(original, { operations: [change("trend", labels)] })
+        assert.ok(!edit || !workspaceDocumentSchema.safeParse(edit.document).success)
+    }
+})
+
+const id = original.queries[0]!.datasourceId
+const source = {
+    getPublic: () => ({ id, name: "test", engine: "sqlite" as const }),
+    isScopeCurrent: () => true,
+    describe: async () => ({
+        preferences: emptyDatasourcePreferences(), warnings: [],
+        tables: [{ name: "data", columns: [
+            { name: "created", type: "DATE" }, { name: "user", type: "INTEGER" }, { name: "state", type: "TEXT" },
+            { name: "unused", type: "TEXT" },
+        ] }],
+    }),
+}
+const all = { kind: "labelFields", scope: "statistics", language: "zh" } as const
+const selected = { ...all, scope: "selected" as const, targetIds: ["trend"] }
+
+async function labelTurn(action: object, current = original, failures = 0, revoke = false) {
+    let naming = 0
+    let repair
+    const assistant = new WorkspaceAssistant(source, () => ({
+        async planEdit(input, options) {
+            const context = input as { purpose: string; groups: { fields: { ref: string; field: string }[] }[] }
+            assert.doesNotMatch(JSON.stringify(context), /private-value|unused|datasourceId|queryId/)
+            if (context.purpose === "edit_plan") return toolCall("plan_workspace", { actions: [action] })
+            assert.deepEqual(Object.keys(options.tools), ["name_fields"])
+            assert.equal(context.purpose, "statistic_labels")
+            assert.equal(context.groups.length, 1)
+            const fields = context.groups[0]!.fields
+            assert.equal(fields.length, fieldLabels.length)
+            const labels = fields.map(({ field, ref }) => ({ ref, label: fieldLabels.find((item) => item.field === field)?.label }))
+            naming++
+            return toolCall("name_fields", { labels: naming <= failures ? labels.slice(0, 2) : labels })
+        },
+        async request() { throw Error("Unexpected general model call") },
+    }))
+    const [block] = await assistant.turn(assistantInput({ current, datasourceIds: [id], instruction: "统计里面的字段使用中文" }), {
+        ...turnOptions,
+        assertCurrent() { if (revoke && naming === 2) throw Error("revoked") },
+        onUsage(usage) { repair = usage.repair },
+    })
+    return { block, naming, repair }
+}
+
+test("a partial translation is corrected before validation, then identical requests are a no-op", async () => {
+    const { block, naming, repair } = await labelTurn(all, original, 1)
+    assert.equal(naming, 2)
+    assert.equal(repair, "accepted")
+    assert.ok(block?.kind === "draft" && block.document.version === 2)
+    const updated = block.document
+    assert.deepEqual(updated.queries, original.queries)
+    assert.deepEqual(updated.components.at(-1), original.components.at(-1))
+    for (const item of updated.components.slice(0, 3)) {
+        assert.ok(item.type === "metric" || item.type === "chart")
+        assert.deepEqual(new Set(item.fieldLabels), new Set(fieldLabels))
+    }
+    const again = await labelTurn(all, updated)
+    assert.equal(again.block?.kind, "text")
+    assert.equal(again.naming, 0)
+})
+
+test("selected statistics change only labels, never titles, layout, scope, or other views of the same query", async () => {
+    const { block } = await labelTurn(selected)
+    assert.ok(block?.kind === "draft" && block.document.version === 2)
+    const document = block.document
+    assert.deepEqual(document.components.slice(1), original.components.slice(1))
+    assert.ok(matchesPlan(original, document, { actions: [selected] }))
+    for (const index of [0, 1, 2, 3]) {
+        const changed = structuredClone(document)
+        changed.components[index]!.title += "!"
+        assert.equal(matchesPlan(original, changed, { actions: [selected] }), false)
+    }
+    for (const targetIds of [undefined, ["table"], ["trend", "unknown"]]) {
+        const missing = await labelTurn({ ...selected, targetIds })
+        assert.equal(missing.block?.kind, "question")
+        assert.equal(missing.naming, 0)
+    }
+})
+
+test("incomplete names never lead to a partial write, and authorization is rechecked on retry", async () => {
+    const failed = await labelTurn(all, original, 2)
+    assert.equal(failed.naming, 2)
+    assert.equal(failed.block?.kind, "question")
+    await assert.rejects(labelTurn(all, original, 1, true), /revoked/)
+})
+
+test("an incomplete list cannot silently narrow the requested scope or pass the final document check", async () => {
+    for (const scope of ["statistics", "charts"]) {
+        const conflict = await labelTurn({ ...all, scope, targetIds: ["trend"] })
+        assert.equal(conflict.block?.kind, "question")
+        assert.equal(conflict.naming, 0)
+    }
+    const { block } = await labelTurn(selected)
+    assert.ok(block?.kind === "draft")
+    assert.ok(!matchesPlan(original, block.document, { actions: [all] }))
+    const complete = await labelTurn({ ...all, targetIds: ["trend", "metric", "bars"] })
+    assert.equal(complete.block?.kind, "draft")
+})
+
+test("a partial name change alongside a title edit preserves every other field label", () => {
+    const labeled = prepareWorkspaceEdit(original, { operations: [change("trend", fieldLabels)] })
+    assert.ok(labeled)
+    const patch = { ...change("trend", []), changes: { title: "新标题", fieldLabels: [{ field: "day", label: "登记日" }] } }
+    const revised = prepareWorkspaceEdit(labeled.document, { operations: [patch] })
+    assert.ok(revised)
+    const item = revised.document.components[0]
+    assert.ok(item?.type === "chart")
+    assert.equal(item.title, "新标题")
+    assert.deepEqual(item.fieldLabels, fieldLabels.map((entry) => entry.field === "day" ? { ...entry, label: "登记日" } : entry))
+    assert.deepEqual(revised.document.queries, original.queries)
+})
+
+test("an undecided plan followed by a batch of title renames asks about the distinction and never saves", async () => {
+    const assistant = new WorkspaceAssistant(source, () => ({
+        async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "other" }] }) },
+        async request() {
+            return toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: {
+                operations: ["trend", "bars", "metric"].map((componentId) => ({ type: "component.rename", componentId, title: "新标题" })),
+            } })
+        },
+    }))
+    const [block] = await assistant.turn(assistantInput({ current: original, datasourceIds: [id], instruction: "字段用中文" }), turnOptions)
+    assert.ok(block?.kind === "question" && block.text.includes("字段显示名") && block.text.includes("标题"))
+})

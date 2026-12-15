@@ -1,23 +1,31 @@
+import type { ComparisonResult } from "./comparison"
+import type { WorkspaceDocument, WorkspaceRuntimeParams } from "@shared/schemas/workspace"
+import type { Chart } from "./series"
 import { lazy, Suspense } from "react"
-import { BlockIssue } from "../shared/block-status"
-import { QueryBlock } from "../shared/query-content"
+import type { ChartTime } from "@shared/schemas/workspace-blocks/chart"
 import type { QueryBlockProps } from "../shared/types"
+import type { CalendarWindow } from "./calendar"
 
-const ChartView = lazy(() => import("./chart-view"))
+export type ChartProps = QueryBlockProps<"chart"> & {
+    commitChart?: (chart: Chart) => void
+    readOnly?: boolean
+    pendingScript?: boolean
+    comparison?: ComparisonResult
+    document?: Extract<WorkspaceDocument,{version:2}>
+    linked?: string
+    onLink?: (params?: WorkspaceRuntimeParams["link"], label?: string) => void
+    time?: ChartTime
+    window?: CalendarWindow
+    today: string
+    changeTime?: (time: ChartTime) => void
+}
 
-export function ChartBlock({ component, query, source, result }: QueryBlockProps<"chart">) {
+const ChartPanel = lazy(() => import("./chart-panel"))
+
+export function ChartBlock(props: ChartProps) {
     return (
-        <QueryBlock title={component.title} source={source} query={query} result={result}>
-            {(rows) => (
-                <Suspense fallback={(
-                    <p role="status" className="p-5 text-label text-muted-foreground">
-                        <BlockIssue status="loading" />
-                        正在加载图表…
-                    </p>
-                )}>
-                    <ChartView component={component} rows={rows} query={query} />
-                </Suspense>
-            )}
-        </QueryBlock>
+        <Suspense fallback={<p role="status" className="p-4 text-sm">正在加载图表…</p>}>
+            <ChartPanel {...props} />
+        </Suspense>
     )
 }

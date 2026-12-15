@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import type { WorkspaceTableColumn } from "@shared/schemas/workspace"
 import { copyCellText, type CopyResult } from "./copy-text"
+import type { DisplayPage } from "../cells/display-page"
 
 export function useClipboard() {
     const writing = useRef(false)
@@ -44,9 +45,10 @@ export function handleCellKey(
     columns: readonly WorkspaceTableColumn[],
     lookup: Parameters<typeof copyCellText>[2],
     write: ReturnType<typeof useClipboard>["write"],
+    decisions?: DisplayPage,
 ) {
     const cell = event.target
-    if (!(cell instanceof HTMLTableCellElement) || cell.dataset.copyColumn === undefined || event.altKey || event.shiftKey) return
+    if (!(cell instanceof HTMLTableCellElement) || !cell.hasAttribute("tabindex") || event.altKey || event.shiftKey) return
     const row = cell.parentElement
     if (!(row instanceof HTMLTableRowElement) || row.parentElement !== event.currentTarget) return
     const index = row.sectionRowIndex
@@ -54,7 +56,9 @@ export function handleCellKey(
         if (event.key.toLowerCase() !== "c" || window.getSelection()?.isCollapsed === false) return
         event.preventDefault()
         const column = columns[Number(cell.dataset.copyColumn)]
-        if (rows[index] && column && !event.repeat) void write(copyCellText(rows[index], column, lookup), "已复制单元格")
+        if (rows[index] && column && !event.repeat) {
+            void write(copyCellText(rows[index], column, lookup, decisions?.get(column.field)?.[index]), "已复制单元格")
+        }
         return
     }
     const { cellIndex } = cell
@@ -66,7 +70,7 @@ export function handleCellKey(
     }
     if (!Object.hasOwn(next, event.key)) return
     const target = next[event.key as keyof typeof next]
-    if (target?.dataset.copyColumn === undefined) return
+    if (!target?.hasAttribute("tabindex")) return
     event.preventDefault()
     target.focus()
 }

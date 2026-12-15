@@ -10,10 +10,11 @@ import { useNoteAction } from "./use-note-action"
 
 type RenderRows = (button?: (row: WorkspaceQueryRow) => ReactNode) => ReactNode
 
-export function NoteActionRows({ binding, context, table, enabledActionIds, onUpdated, children }: {
+export function NoteActionRows({ binding, context, table, keyTransformed, enabledActionIds, onUpdated, children }: {
     binding?: NoteBinding
     context: QueryContext
     table: string
+    keyTransformed: boolean
     enabledActionIds?: string[]
     onUpdated(): void
     children: RenderRows
@@ -31,10 +32,13 @@ export function NoteActionRows({ binding, context, table, enabledActionIds, onUp
     }
     const { id, revision } = context.scope.version
     const target = { workspaceId: id, revision, datasourceId: context.datasourceId, table, actionId: binding.id, keyField: binding.keyField }
-    return <SavedNoteRows key={`${id}:${revision}:${binding.id}`} target={target} onUpdated={onUpdated}>{children}</SavedNoteRows>
+    return <SavedNoteRows key={`${id}:${revision}:${binding.id}`} target={target} keyTransformed={keyTransformed}
+        onUpdated={onUpdated}>{children}</SavedNoteRows>
 }
 
-function SavedNoteRows({ target, onUpdated, children }: { target: NoteTarget; onUpdated(): void; children: RenderRows }) {
+function SavedNoteRows({ target, keyTransformed, onUpdated, children }: {
+    target: NoteTarget; keyTransformed: boolean; onUpdated(): void; children: RenderRows
+}) {
     const action = useNoteAction(target, onUpdated)
     const { view, setView, busy } = action
     const trigger = useRef<HTMLButtonElement>(null)
@@ -55,7 +59,8 @@ function SavedNoteRows({ target, onUpdated, children }: { target: NoteTarget; on
                 const key = row[target.keyField]
                 if (typeof key !== "number" || !Number.isSafeInteger(key)) return <span>记录标识不可用</span>
                 return (
-                    <Button type="button" size="sm" variant="outline" aria-haspopup="dialog" aria-label={`修改客服备注：${key}`}
+                    <Button type="button" size="sm" variant="outline" aria-haspopup="dialog"
+                        aria-label={keyTransformed ? "修改客服备注" : `修改客服备注：${key}`}
                         disabled={view.step !== "idle" && !active}
                         onClick={(event) => {
                             trigger.current = event.currentTarget

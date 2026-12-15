@@ -1,4 +1,6 @@
-import { useState } from "react"
+import { privateKey, transformScheduler } from "./runtime/transforms/runtime"
+import { saveTransform, type ScriptWrite } from "@/services/api/transform-write"
+import { useRef, useState } from "react"
 import { replaceEqualDeep, useMutation, useQueryClient } from "@tanstack/react-query"
 import type { HistoryAction, HistoryDirection } from "@shared/schemas/workspace-requests"
 import type { StoredWorkspace } from "@shared/schemas/workspace-response"
@@ -8,14 +10,16 @@ import { createWorkspace, getWorkspace, restoreWorkspace, updateWorkspace } from
 import { useCreateOperation } from "../use-create-operation"
 import { workspaceListQuery } from "../queries"
 
-type SaveInput = { document: WorkspaceDocument; automatic: boolean }
-    | { history: HistoryDirection; confirmBindings?: true }
-    | { history: "restore"; targetRevision: number; confirmBindings?: true }
+export type OnEditSaved = (workspace: StoredWorkspace) => void
+export type TransformRestore = { transformMode?: "pause" | "enable"; transformLeases?: string[] }
+type SaveInput = { document: WorkspaceDocument; automatic: boolean; onEditSaved?: OnEditSaved }
+    | (TransformRestore & { history: HistoryDirection; confirmBindings?: true })
+    | (TransformRestore & { history: "restore"; targetRevision: number; confirmBindings?: true })
 export type OnWorkspaceRestored = (document: WorkspaceDocument, direction?: HistoryAction) => void
 
 function saveFailure(error: Error | null, hasSavedVersion: boolean, direction?: HistoryAction) {
-    const review = direction && error instanceof ApiError && error.code === "workspace_history_review"
-        ? { direction, message: error.message } : undefined
+    const review = direction && error instanceof ApiError && (error.code === "workspace_history_review" || error.code === "workspace_transform_review")
+        ? { direction, script: error.code === "workspace_transform_review", message: error.message } : undefined
     const conflict = hasSavedVersion && error instanceof ApiError && error.status === 409 && error.code === "workspace_revision_conflict"
     let saveError: string | null = null
     if (conflict) saveError = direction
@@ -28,10 +32,15 @@ function saveFailure(error: Error | null, hasSavedVersion: boolean, direction?: 
 }
 
 export function useWorkspaceDraft(
-    saved: StoredWorkspace | null,
+    stored: StoredWorkspace | null,
     initialDocument: WorkspaceDocument | undefined,
     onSaved: (workspace: StoredWorkspace) => void,
 ) {
+    // The create response can arrive one render before the router publishes its ID.
+    // Keep the same committed revision during that hand-off, including the editor scope.
+    const [created, setCreated] = useState<StoredWorkspace | null>(null)
+    if (created && stored) setCreated(null)
+    const saved = stored ?? created
     const client = useQueryClient()
     const [localRevision, bumpRevision] = useState(0)
     // Keep the rendered bindings stable across a title edit, including the selected parent row.
@@ -44,6 +53,9 @@ export function useWorkspaceDraft(
     const dirty = draft !== null && draft !== saved?.document && JSON.stringify(draft) !== JSON.stringify(saved?.document ?? null)
 
     const creation = useCreateOperation()
+    const scriptLock = useRef(false)
+    const [writing, setWriting] = useState(false)
+    const [writeError, setWriteError] = useState<Error | null>(null)
     const save = useMutation({
         networkMode: "always",
         retry: false,
@@ -66,7 +78,8 @@ export function useWorkspaceDraft(
         onSuccess: () => { void client.invalidateQueries({ queryKey: workspaceListQuery.queryKey }) },
     })
     const direction = save.variables && "history" in save.variables ? save.variables.history : undefined
-    const { conflict, review, saveError } = saveFailure(save.error, !!saved, direction)
+    const createUncertain = !saved && !!writeError
+    const { conflict, review, saveError } = saveFailure(writeError ?? save.error, !!saved, direction)
 
     function replaceDraft(document: WorkspaceDocument) {
         bumpRevision((revision) => revision + 1)
@@ -76,18 +89,28 @@ export function useWorkspaceDraft(
 
     // Submit the exact document accepted by this event. A render or remount must never initiate a write.
     function persist(input: SaveInput, onRestored?: OnWorkspaceRestored) {
-        if (save.isPending || refresh.isPending || conflict) return
+        if (createUncertain || scriptLock.current || save.isPending || refresh.isPending || conflict) return
+        setWriteError(null)
         if ("history" in input) {
             if (dirty || requiresOverwrite || !saved) return
             if (input.history !== "restore" && !saved.history?.[input.history]) return
         } else if (input.automatic && requiresOverwrite) return
         save.mutate(input, {
             onSuccess(workspace) {
+                if ("history" in input && input.transformMode === "enable" && workspace.document.version === 2) {
+                    for (const c of workspace.document.components) {
+                        if ("transforms" in c) for (const binding of c.transforms ?? []) {
+                            transformScheduler().resume(privateKey(workspace.id, c.id, binding.digest))
+                        }
+                    }
+                }
                 creation.complete()
+                if (!saved && "onEditSaved" in input && input.onEditSaved) setCreated(workspace)
                 replaceDraft(workspace.document)
                 setRequiresOverwrite(false)
                 onSaved(workspace)
                 if ("history" in input) onRestored?.(workspace.document, input.history)
+                else input.onEditSaved?.(workspace)
             },
         })
     }
@@ -101,8 +124,37 @@ export function useWorkspaceDraft(
         conflict,
         // Resolve a stale revision or an uncertain create before accepting another document.
         editingLocked: !!review || conflict || requiresOverwrite || (!saved && !!saveError),
-        saveError,
-        saving: save.isPending,
+        createUncertain,
+        saveError: createUncertain ? "未能核对首次保存的回执。请返回工作台列表确认保存结果，避免重复创建。" : saveError,
+        saving: save.isPending || writing,
+        async commitScript(write: ScriptWrite) {
+            if (createUncertain || !draft || scriptLock.current || save.isPending || refresh.isPending || conflict || requiresOverwrite || !!review) {
+                throw new Error("请先完成当前修改。")
+            }
+            scriptLock.current = true
+            setWriting(true)
+            setWriteError(null)
+            try {
+                // Keep source and trial tokens out of mutation caches and operation identities.
+                const key = creation.key({ document: draft, digest: write.digest, componentId: write.change.componentId })
+                const result = await saveTransform(saved, draft, initialDocument, write, key)
+                creation.complete()
+                if (!saved) setCreated(result)
+                replaceDraft(result.document)
+                save.reset()
+                onSaved(result)
+                void client.invalidateQueries({ queryKey: workspaceListQuery.queryKey })
+            } catch (error) {
+                if (error instanceof ApiError && error.code === "workspace_revision_conflict") {
+                    setWriteError(error)
+                    void client.invalidateQueries({ queryKey: workspaceListQuery.queryKey })
+                }
+                throw error
+            } finally {
+                setWriting(false)
+                scriptLock.current = false
+            }
+        },
         autoSaved: save.isSuccess && ("history" in save.variables || save.variables.automatic) && !dirty,
         savedId: saved?.id,
         revision: saved?.revision,
@@ -113,12 +165,12 @@ export function useWorkspaceDraft(
         moveHistory(history: HistoryDirection, onRestored: OnWorkspaceRestored) {
             persist({ history }, onRestored)
         },
-        restoreVersion(targetRevision: number, onRestored: OnWorkspaceRestored) {
-            persist({ history: "restore", targetRevision }, onRestored)
+        restoreVersion(targetRevision: number, onRestored: OnWorkspaceRestored, options?: TransformRestore) {
+            persist({ history: "restore", targetRevision, ...options }, onRestored)
         },
         confirmHistory(onRestored: OnWorkspaceRestored) {
             if (review && save.variables && "history" in save.variables) {
-                persist({ ...save.variables, confirmBindings: true }, onRestored)
+                persist({ ...save.variables, ...(review.script ? { transformMode: "pause" as const } : { confirmBindings: true as const }) }, onRestored)
             }
         },
         refreshing: refresh.isPending,
@@ -129,11 +181,11 @@ export function useWorkspaceDraft(
             setTitleOverride(title)
             persist({ document: { ...draft, title }, automatic: true })
         },
-        applyGenerated(document: WorkspaceDocument) {
+        applyGenerated(document: WorkspaceDocument, onEditSaved?: OnEditSaved) {
             const next = replaceEqualDeep(draft, document)
             if (next === draft) return false
             replaceDraft(next)
-            persist({ document: next, automatic: true })
+            persist({ document: next, automatic: true, onEditSaved })
             return true
         },
         saveDraft() {
@@ -141,9 +193,10 @@ export function useWorkspaceDraft(
         },
         readLatest(onRestored: OnWorkspaceRestored, staleHistory = false) {
             if (!saved || refresh.isPending || save.isPending || (!conflict && !staleHistory) || (staleHistory && dirty)) return
-            const syncHistory = !!direction || staleHistory
+            const syncHistory = !!direction || staleHistory || !!writeError
             refresh.mutate(saved.id, {
                 onSuccess(workspace) {
+                    setWriteError(null)
                     const matchesDraft = JSON.stringify(workspace.document) === JSON.stringify(draft)
                     if (matchesDraft || syncHistory) replaceDraft(workspace.document)
                     if (syncHistory) onRestored(workspace.document)

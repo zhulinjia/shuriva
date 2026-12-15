@@ -1,3 +1,5 @@
+import { TransformHost } from "./runtime/transforms/host"
+import { sessionQuery } from "../auth/session-query"
 import { labelSources } from "@shared/datasource-labels"
 import type { WorkspaceInputs } from "./workspace-inputs"
 import { useReportDirty, useReportPending } from "../use-report-dirty"
@@ -26,10 +28,12 @@ import { WorkspacePreview, SeparatePreview } from "./workspace-preview"
 import type { AssistantReply } from "./use-assistant-turn"
 import { WorkspaceDraftChanges } from "./workspace-draft-changes"
 import { MobileNavigation } from "../layout/community-sidebar"
+import { WorkspaceLayoutEditor } from "./workspace-layout-editor"
 import { WorkspaceHistoryControls } from "./workspace-history-controls"
 import { WorkspaceTitle, type TitleEdit } from "./workspace-title"
 import { EditReviewDialog } from "./edit-review"
 
+type CommitComponents = (components: Extract<WorkspaceDocument, { version: 2 }>["components"]) => void
 type AiModelSelection = AssistantTurn["aiModel"]
 
 export function LiveWorkspacesPage({
@@ -109,6 +113,7 @@ function WorkspaceEditor(props: WorkspaceEditorProps) {
     const aiModel = useAiModelSelection(initialAiModel, !sidebarCollapsed)
     const sources = useQuery(datasourceListQuery)
     const session = useWorkspaceDraft(saved, initialDocument, onSaved)
+    const scripts = useQuery({ ...sessionQuery, enabled: false }).data?.browserTransforms === true
     const { draft, dirty, requiresOverwrite } = session
     const [titleInput, setTitleInput] = useState<string | null>(null)
     const titleChanged = titleInput !== null && titleInput.trim() !== draft?.title
@@ -122,9 +127,10 @@ function WorkspaceEditor(props: WorkspaceEditorProps) {
 
     const assistant = useWorkspaceAssistant({
         inputs: props.inputs,
-        workspaceId: saved?.id,
-        revision: saved?.revision,
+        workspaceId: session.savedId,
+        revision: session.revision,
         localRevision: session.localRevision,
+        dirty,
         initialAnswer: props.initialAnswer,
         draft,
         sourceNames,
@@ -141,6 +147,10 @@ function WorkspaceEditor(props: WorkspaceEditorProps) {
     useReportDirty(dirty || dialogDirty || titleChanged, onDirtyChange)
     useReportPending(session.saving || dialogPending, props.onPendingChange)
 
+    const commitComponents: CommitComponents | undefined = draft?.version === 2 && !busy && !editBlocked && !session.editingLocked
+        ? (components) => {
+            if (session.applyGenerated({ ...draft, components })) assistant.tableEdited()
+        } : undefined
     const { saveDraft } = session
     const discard = () => {
         if (!saved) {
@@ -175,6 +185,7 @@ function WorkspaceEditor(props: WorkspaceEditorProps) {
                     <WorkspaceEditorToolbar
                         session={session}
                         sourceNames={sourceNames}
+                        onLayoutChange={commitComponents}
                         titleEdit={{ value: titleInput, setValue: setTitleInput }}
                         hasSavedVersion={!!saved}
                         busy={busy}
@@ -192,6 +203,11 @@ function WorkspaceEditor(props: WorkspaceEditorProps) {
                         <WorkspaceDraftChanges previous={saved.document} draft={draft} sourceNames={sourceNames} />
                     )}
                     {session.previewDocument ? (
+                        <TransformHost value={{ enabled: scripts, commit: session.commitScript,
+                            candidate: assistant.proposal.current?.checking ? undefined : assistant.proposal.current?.value.candidate,
+                            proposalRef: assistant.proposal.current?.value.ref, note: assistant.proposal.current?.note,
+                            dismiss: (applied) => assistant.scriptFinished(!!applied),
+                            locked: busy || !!editBlocked || session.editingLocked || (!!saved && dirty) }}>
                         <WorkspacePreview
                             document={session.previewDocument}
                             displayTitle={draft?.title}
@@ -200,12 +216,11 @@ function WorkspaceEditor(props: WorkspaceEditorProps) {
                             actionsEnabled={!!saved && !dirty && !busy && !session.editingLocked && sidebarCollapsed}
                             sourceNames={sourceNames}
                             editCount={assistant.editCount}
-                            commitTable={draft?.version === 2 && !busy && !editBlocked && !session.editingLocked && !assistant.review
-                                ? (table) => {
-                                    const components = draft.components.map((item) => item.id === table.id ? table : item)
-                                    if (session.applyGenerated({ ...draft, components })) assistant.tableEdited()
-                                } : undefined}
+                            commitBlock={draft?.version === 2 && commitComponents
+                                ? (block) => commitComponents(draft.components.map((item) => item.id === block.id ? block : item))
+                                : undefined}
                         />
+                        </TransformHost>
                     ) : (
                         <p className="py-8 text-label text-muted-foreground">工作台草稿不可用，请返回创建入口。</p>
                     )}
@@ -286,6 +301,7 @@ function WorkspaceEditorToolbar({
     session,
     sourceNames,
     titleEdit,
+    onLayoutChange,
     hasSavedVersion,
     busy,
     editBlocked,
@@ -301,6 +317,7 @@ function WorkspaceEditorToolbar({
     session: ReturnType<typeof useWorkspaceDraft>
     sourceNames: ReadonlyMap<string, string>
     titleEdit: TitleEdit
+    onLayoutChange?: CommitComponents
     hasSavedVersion: boolean
     busy: boolean
     editBlocked: boolean
@@ -355,6 +372,9 @@ function WorkspaceEditorToolbar({
                         </span>
                     )}
                 </div>
+                {draft?.version === 2 && !editingTitle && (
+                    <WorkspaceLayoutEditor components={draft.components} onApply={onLayoutChange} />
+                )}
                 {hasSavedVersion && !dirty && !editingTitle && (
                     <WorkspaceHistoryControls
                         session={session} sourceNames={sourceNames} disabled={busy || editBlocked} onRestored={onRestored}
@@ -389,7 +409,7 @@ function WorkspaceEditorToolbar({
                             type="button"
                             size="sm"
                             onClick={onSave}
-                            disabled={editBlocked || busy || session.conflict}
+                            disabled={editBlocked || busy || session.conflict || session.createUncertain}
                         >
                             <Check aria-hidden="true" />
                             {hasSavedVersion ? "保存修改" : "保存工作台"}

@@ -1,11 +1,14 @@
-import { losesTableSettings, lostCalculations } from "./table-edit-review"
+import { describeWidthChange } from "@shared/workspace-layout"
+import { describeColumnStyle, losesTableSettings } from "./table-edit-review"
+import { displayEdit } from "./display-feedback"
 import { columnChanges, tableFormatLabels as columnFormats } from "@shared/table-presentation"
 import type { ActionBinding } from "@shared/schemas/action-binding"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery, WorkspaceTableColumn } from "@shared/schemas/workspace"
 import { countDraftChanges } from "./count-draft-changes"
+import { statisticDraftChanges } from "./statistic-draft-changes"
 import { describeChart, describeFilters, describeGrouping, describeRowsFrom } from "@/components/workspace-blocks/shared/query-description"
 
-export type EditReview = { changes: string[]; apply: () => void }
+export type EditReview = { changes: string[]; apply: () => void; description?: string }
 
 const operationDetails = {
     "support.note.update": { label: "写入操作「修改客服备注」", summary: "每次仅可确认修改一条记录。" },
@@ -57,7 +60,7 @@ function reviewActionBindings(before: WorkspaceDocument, after: WorkspaceDocumen
 
 // A live draft needs explicit confirmation before an existing selection can follow a different mapping.
 export function requiresBindingReview(before: WorkspaceDocument, after: WorkspaceDocument) {
-    if (losesTableSettings(before, after)) return true
+    if (losesTableSettings(before, after) && displayEdit(before, after)?.action !== "remove") return true
     if (JSON.stringify(actionBindings(before)) !== JSON.stringify(actionBindings(after))) return true
     return before.components.some((item) => {
         if (!("rowsFrom" in item) || !item.rowsFrom) return false
@@ -87,7 +90,9 @@ function reviewColumns(title: string, previous: WorkspaceTableColumn[] = [], cur
         const details = []
         if (label !== newLabel) details.push(`标题从「${label}」改为「${newLabel}」`)
         if (format !== newFormat) details.push(`格式从${format}改为${newFormat}`)
-        details.push(...columnChanges(prior, next))
+        details.push(...describeColumnStyle(prior, next))
+        details.push(...columnChanges(prior && { ...prior, rules: undefined, dictionary: undefined },
+            next && { ...next, rules: undefined, dictionary: undefined }))
         if (details.length) changes.push(`「${title}」的列「${field}」${details.join("，")}`)
     }
     return changes
@@ -160,6 +165,8 @@ export function reviewWorkspaceEdit(before: WorkspaceDocument, after: WorkspaceD
             changes.push(`移除${next ? "原来的" : ""}「${original.title}」${previous ? "，原设置为" + previous : ""}`)
             continue
         }
+        const widthChange = describeWidthChange(original, next)
+        if (widthChange) changes.push(`「${original.title}」${widthChange}`)
         if (original.type === "placeholder" && next.type === "placeholder" && original.description !== next.description) {
             changes.push(`「${original.title}」说明改为「${next.description}」`)
         }
@@ -173,8 +180,13 @@ export function reviewWorkspaceEdit(before: WorkspaceDocument, after: WorkspaceD
         if (original.type === "metric" && next.type === "metric" && original.field !== next.field) {
             changes.push(`「${original.title}」的指标字段从 ${original.field} 改为 ${next.field}`)
         }
-        if (original.type === "chart" && next.type === "chart" && describeChart(original) !== describeChart(next)) {
-            changes.push(`「${original.title}」从「${describeChart(original)}」改为「${describeChart(next)}」`)
+        if ((original.type === "metric" || original.type === "chart") && original.type === next.type) {
+            changes.push(...statisticDraftChanges(original, next))
+            if (original.type === "chart" && next.type === "chart" && describeChart(original) !== describeChart(next)) {
+                changes.push(`「${original.title}」从「${describeChart(original)}」改为「${describeChart(next)}」`)
+            } else if (JSON.stringify(original.fieldLabels) !== JSON.stringify(next.fieldLabels)) {
+                changes.push(`「${original.title}」更新了字段显示名`)
+            }
         }
         if (original.type === "table" && next.type === "table") {
             const oldColumns = "columns" in original ? original.columns : undefined
@@ -182,11 +194,6 @@ export function reviewWorkspaceEdit(before: WorkspaceDocument, after: WorkspaceD
             changes.push(...reviewColumns(original.title, oldColumns, newColumns))
             const lost = ("views" in original ? original.views?.length ?? 0 : 0) - ("views" in next ? next.views?.length ?? 0 : 0)
             if (lost > 0) changes.push(`「${original.title}」将移除 ${lost} 个无法继续使用的视图`)
-            const oldComputed = "computed" in original ? original.computed ?? [] : []
-            const newComputed = "computed" in next ? next.computed ?? [] : []
-            const removed = lostCalculations(oldComputed, newComputed)
-            if (removed.length) changes.push(`「${original.title}」将移除或替换计算列「${removed.map((item) => item.label).join("、")}」`)
-            else if (JSON.stringify(oldComputed) !== JSON.stringify(newComputed)) changes.push(`「${original.title}」的计算列已更改`)
             const oldBinding = "rowsFrom" in original ? original.rowsFrom : undefined
             const newBinding = "rowsFrom" in next ? next.rowsFrom : undefined
             if (JSON.stringify(oldBinding) !== JSON.stringify(newBinding)) {

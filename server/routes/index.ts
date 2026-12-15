@@ -15,6 +15,7 @@ import { cancelNote } from "./actions/cancel.js"
 import { statusNote } from "./actions/status.js"
 import { readEvidencePage } from "./ai/evidence-page.js"
 import { submitTurn } from "./ai/turn.js"
+import { cancelTransform, repairTransform } from "./ai/transform-repair.js"
 import { login } from "./auth/login.js"
 import { logout } from "./auth/logout.js"
 import { getSession } from "./auth/session.js"
@@ -36,6 +37,7 @@ import { updateAiProviders } from "./settings/update-ai-providers.js"
 import { updateAiSettings } from "./settings/update-ai-settings.js"
 import { createWorkspace } from "./workspaces/create.js"
 import { deleteWorkspace } from "./workspaces/delete.js"
+import { checkDisplayFormula } from "./workspaces/display-formula.js"
 import { getWorkspace } from "./workspaces/get.js"
 import { runLegacyQuery } from "./workspaces/legacy-query.js"
 import { listWorkspaces } from "./workspaces/list.js"
@@ -45,6 +47,11 @@ import { updateWorkspace } from "./workspaces/update.js"
 import { previewVersion } from "./workspaces/version-preview.js"
 import { queryVersion } from "./workspaces/version-query.js"
 import { getWorkspaceVersions } from "./workspaces/versions.js"
+import { transformTrial } from "./workspaces/transform-trial.js"
+import { transformRun } from "./workspaces/transform-run.js"
+import { transformRenew } from "./workspaces/transform-renew.js"
+import { transformPause } from "./workspaces/transform-pause.js"
+import { transformSource } from "./workspaces/transform-source.js"
 
 export const API_PREFIX = "/api"
 const loginPath = "/auth/login"
@@ -53,38 +60,50 @@ const uploadOptions = { bodyLimit: MAX_IMPORT_REQUEST_BYTES }
 
 export function registerApiRoutes(
     app: FastifyInstance,
-    { notes, exports, refunds, operations, sessions, sources, fileImports, workspaces, settings, assistant }: Application,
+    { notes, exports, refunds, operations, sessions, sources, fileImports, workspaces, transforms, transformTickets, settings, assistant }: Application,
     access: { allowedOrigin?: string; secureCookie: boolean },
 ): void {
     registerApiAccess(app, sessions, { prefix: API_PREFIX, loginPath: API_PREFIX + loginPath, allowedOrigin: access.allowedOrigin })
     app.register(
         async (api) => {
-            api.post(loginPath, (request, reply) => login(request, reply, sessions, access.secureCookie))
+            api.post(loginPath, (request, reply) => login(request, reply, sessions, access.secureCookie, transforms.available))
             api.post("/auth/logout", (request, reply) => logout(request, reply, sessions))
-            api.get("/auth/session", () => getSession(sessions))
+            api.get("/auth/session", () => getSession(sessions, transforms.available))
 
             api.get("/datasources", () => listDatasources(sources))
-            api.post("/datasources", (request, reply) => createDatasource(request, reply, sources, operations))
-            api.get("/datasources/:id/schema", (request, reply) => getDatasourceSchema(request, reply, sources))
-            api.put("/datasources/:id/sqlite-path", (request) => rebindSqlite(request, sources))
-            api.put("/datasources/:id/metadata", (request) => updateDatasourceMetadata(request, sources))
-            api.delete("/datasources/:id", (request) => deleteDatasource(request, sources))
-            api.post("/file-import/preview", uploadOptions, (request) => previewFileImport(request, fileImports))
-            api.post("/file-import", uploadOptions, (request, reply) => createFileSource(request, reply, fileImports, operations))
-            api.post("/datasources/:id/file-import", uploadOptions, (request) => updateFileSource(request, fileImports))
-            api.post("/datasources/:id/file-relations/preview", (request) => previewFileRelation(request, sources))
+            api.post("/datasources", (request, reply) => createDatasource(request, reply, sources, operations, sessions))
+            api.get("/datasources/:id/schema", (request, reply) => getDatasourceSchema(request, reply, sources, sessions))
+            api.put("/datasources/:id/sqlite-path", (request) => rebindSqlite(request, sources, sessions))
+            api.put("/datasources/:id/metadata", (request) => updateDatasourceMetadata(request, sources, sessions))
+            api.delete("/datasources/:id", (request) => deleteDatasource(request, sources, sessions))
+            api.post("/file-import/preview", uploadOptions, (request) => previewFileImport(request, fileImports, sessions))
+            api.post("/file-import", uploadOptions, (request, reply) => createFileSource(request, reply, fileImports, operations, sessions))
+            api.post("/datasources/:id/file-import", uploadOptions, (request) => updateFileSource(request, fileImports, sessions))
+            api.post("/datasources/:id/file-relations/preview", (request) => previewFileRelation(request, sources, sessions))
 
+            api.post("/workspaces/display-formula", { bodyLimit: 16 * 1024 },
+                (request) => checkDisplayFormula(request, workspaces, sessions))
+            api.post("/workspaces/transforms/trial", { bodyLimit: 128 * 1024 },
+                (request) => transformTrial(request, transforms, sessions))
+            api.post("/workspaces/transforms/run", { bodyLimit: 8 * 1024 },
+                (request) => transformRun(request, transforms, sessions))
+            api.post("/workspaces/transforms/renew", { bodyLimit: 8 * 1024 },
+                (request) => transformRenew(request, transforms, sessions))
+            api.post("/workspaces/transforms/pause", { bodyLimit: 8 * 1024 },
+                (request) => transformPause(request, transforms, sessions))
+            api.post("/workspaces/transforms/source", { bodyLimit: 8 * 1024 },
+                (request) => transformSource(request, transforms, sessions))
             api.get("/workspaces", (request) => listWorkspaces(request, workspaces))
             api.get("/workspaces/:id", (request) => getWorkspace(request, workspaces))
             api.get("/workspaces/:id/versions", (request) => getWorkspaceVersions(request, workspaces))
             api.post("/workspaces/:id/versions/preview", (request) => previewVersion(request, workspaces))
-            api.post("/workspaces/:id/versions/query", (request, reply) => queryVersion(request, reply, workspaces, sessions))
+            api.post("/workspaces/:id/versions/query", (request, reply) => queryVersion(request, reply, workspaces, sessions, transforms))
             api.post("/workspaces", createWorkspaceOptions, (request, reply) => createWorkspace(request, reply, workspaces, operations, sessions))
-            api.post("/workspaces/preview", (request, reply) => previewWorkspace(request, reply, workspaces, sessions))
+            api.post("/workspaces/preview", (request, reply) => previewWorkspace(request, reply, workspaces, sessions, transforms))
             api.put("/workspaces/:id", (request) => updateWorkspace(request, workspaces, sessions))
             api.delete("/workspaces/:id", (request) => deleteWorkspace(request, workspaces))
             api.get("/workspaces/:id/queries/:queryId", (request, reply) => runLegacyQuery(request, reply, workspaces, sessions))
-            api.post("/workspaces/:id/query", (request, reply) => runWorkspaceQuery(request, reply, workspaces, sessions))
+            api.post("/workspaces/:id/query", (request, reply) => runWorkspaceQuery(request, reply, workspaces, sessions, transforms))
 
             api.post("/workspaces/:id/actions/:actionId/prepare", (request) => prepareNote(request, notes, sessions))
             api.post("/workspaces/:id/actions/:actionId/execute", (request) => executeNote(request, notes, sessions))
@@ -108,6 +127,10 @@ export function registerApiRoutes(
 
             api.post("/assistant/evidence-page", (request, reply) => readEvidencePage(request, reply, { assistant, sessions }))
             api.post("/assistant/turns", (request, reply) => submitTurn(request, reply, { assistant, sessions }))
+            api.post("/assistant/transform-repair", { bodyLimit: 1024 },
+                (request, reply) => repairTransform(request, reply, { transformTickets, sessions }))
+            api.post("/assistant/transform-cancel", { bodyLimit: 1024 },
+                (request) => cancelTransform(request, { transformTickets, sessions }))
         },
         { prefix: API_PREFIX },
     )

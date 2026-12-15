@@ -15,6 +15,17 @@ import type { WorkspaceToolDataset } from "./tools/types.js"
 export type GenerationSources = Pick<DatasourceService, "getPublic" | "describe" | "isScopeCurrent">
 export type GenerationTarget = { sourceId: string; tableName: string; lookup?: WorkspaceQuery["lookup"] }
 type SourceWarning = { name: string; message: string }
+type ActionGrant = { sourceId: string; operation: ActionReference["operation"]; stamp: string }
+type SourceVersion = Pick<GenerationSource, "id" | "metadataRevision" | "fileRevision">
+
+function assertVersions(sources: GenerationSources, versions: Iterable<SourceVersion>, catalog: ReadActionCatalog, grants: ActionGrant[]) {
+    for (const { sourceId, operation, stamp } of grants) {
+        if (catalog.stamp(sourceId, operation) !== stamp) throw aiFailure("ai_source_scope_changed")
+    }
+    for (const { id, metadataRevision, fileRevision } of versions) {
+        if (!sources.isScopeCurrent(id, metadataRevision, fileRevision)) throw aiFailure("ai_source_scope_changed")
+    }
+}
 
 type GenerationSource = Omit<WorkspaceBindingSource, "relations"> & {
     id: string
@@ -125,7 +136,7 @@ export class GenerationScope {
     readonly #metadata: ReadonlyMap<string, GenerationSource>
     readonly #sources: GenerationSources
     readonly #catalog: ReadActionCatalog
-    readonly #actionGrants: { sourceId: string; operation: ActionReference["operation"]; stamp: string }[] = []
+    readonly #actionGrants: ActionGrant[] = []
     readonly #actions: ReadonlyMap<string, ReturnType<ReadActionCatalog["describe"]>>
 
     constructor(
@@ -165,11 +176,26 @@ export class GenerationScope {
     }
 
     assertScopeCurrent(): void {
-        for (const { sourceId, operation, stamp } of this.#actionGrants) {
-            if (this.#catalog.stamp(sourceId, operation) !== stamp) throw aiFailure("ai_source_scope_changed")
-        }
-        for (const { id, metadataRevision, fileRevision } of this.#metadata.values()) {
-            if (!this.#sources.isScopeCurrent(id, metadataRevision, fileRevision)) throw aiFailure("ai_source_scope_changed")
+        assertVersions(this.#sources, this.#metadata.values(), this.#catalog, this.#actionGrants)
+    }
+
+    // A repair ticket outlives the original turn. Retain only the revisions and fingerprint,
+    // not a copy of every table's metadata or the source's private reserved-name set.
+    deferredValidation() {
+        const versions = Array.from(this.#metadata.values(), ({ id, metadataRevision, fileRevision }) => ({ id, metadataRevision, fileRevision }))
+        const sources = this.#sources
+        const catalog = this.#catalog
+        const grants = this.#actionGrants
+        const target = this.target
+        const fingerprint = this.fingerprint()
+        const assertScopeCurrent = () => assertVersions(sources, versions, catalog, grants)
+        return {
+            assertScopeCurrent,
+            async assertStructureCurrent(signal: AbortSignal) {
+                assertScopeCurrent()
+                const latest = await prepareSources(sources, new Set(versions.map((entry) => entry.id)), signal, target, catalog)
+                if (latest.fingerprint() !== fingerprint) throw aiFailure("ai_source_scope_changed")
+            },
         }
     }
 

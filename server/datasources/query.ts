@@ -2,16 +2,17 @@ import { ServiceError } from "../errors.js"
 import { getLookupMatchField } from "../../shared/file-lookup.js"
 import { querySchema, WORKSPACE_QUERY_FILTER_LIMIT, workspaceRowKeySchema } from "../../shared/schemas/workspace.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import { chartQueryParamsSchema, type ChartQueryParams } from "../../shared/schemas/workspace-query.js"
 import type { TableQueryParams } from "../../shared/schemas/table-query.js"
-import type { CompiledQuery, Datasource, ParentConstraint, QueryParameter, QueryResultMode, RowIdentity, TableInfo } from "./contracts.js"
+import type { ChartLinkConstraint, CompiledQuery, Datasource, ParentConstraint, QueryParameter, QueryResultMode, RowIdentity, TableInfo } from "./contracts.js"
+import { resolveChartLink } from "./chart-link.js"
 import { sqlDialect } from "./dialects/sql.js"
 import { datasourceFieldType } from "./field-capabilities.js"
 import { invalidParams, parseFilterValue } from "./filter-values.js"
 import { resolveQueryTable } from "./query-binding.js"
 import type { QueryRelation } from "./query-relations.js"
 import { resolveParentConstraint } from "./related-rows.js"
-import { containsSql, tableConditions, validateTableQuery } from "./table-query.js"
-import { tableSummarySql } from "./table-summary.js"
+import { containsSql, ruleSql, tableConditions, validateTableQuery } from "./table-query.js"
 
 export { quoteIdentifier } from "./dialects/sql.js"
 export { resolveQueryTable } from "./query-binding.js"
@@ -28,6 +29,15 @@ export function validateFilterOperands(filter: Filter): void {
     }
 }
 
+export function validateChartQuery(input: ChartQueryParams, query: WorkspaceQuery) {
+    const parsed = chartQueryParamsSchema.safeParse(input)
+    if (!parsed.success || !query.timeBucket) invalidParams("图表时间范围或分组无效。")
+    if (parsed.data.from && query.filters.length + 2 > WORKSPACE_QUERY_FILTER_LIMIT) {
+        invalidParams("固定条件和日期区间超出查询限制，请减少筛选条件。")
+    }
+    return parsed.data
+}
+
 const operators = { eq: "=", ne: "<>", gt: ">", gte: ">=", lt: "<", lte: "<=" }
 const functions = { count: "COUNT", sum: "SUM", avg: "AVG", min: "MIN", max: "MAX" }
 
@@ -40,19 +50,29 @@ export function compileQuery(
     resultMode: QueryResultMode = "rows",
     relations: readonly QueryRelation[] = [],
     {
-        pageInfo = false, rowIdentity, parent, table: tableParams,
-    }: { pageInfo?: boolean; rowIdentity?: RowIdentity; parent?: ParentConstraint; table?: TableQueryParams } = {},
+        pageInfo = false, rowIdentity, parent, table: tableParams, chart: chartParams, link,
+    }: {
+        pageInfo?: boolean; rowIdentity?: RowIdentity; parent?: ParentConstraint; table?: TableQueryParams;
+        chart?: ChartQueryParams; link?: ChartLinkConstraint
+    } = {},
 ): CompiledQuery {
     const parsed = querySchema.safeParse(input)
     if (!parsed.success) invalidParams("查询格式或分页参数无效。")
     const query = parsed.data
     if (query.datasourceId !== source.id) throw new ServiceError("invalid_input", "查询与数据源绑定不符。", "workspace_datasource_mismatch")
-    if (resultMode !== "rows" && resultMode !== "count") invalidParams("查询结果类型无效。")
-    if (tableParams !== undefined && (rowIdentity || resultMode !== "rows")) invalidParams("表格查询选项只能用于记录列表。")
+    if (resultMode !== "rows" && resultMode !== "count" && resultMode !== "tableTotal") invalidParams("查询结果类型无效。")
+    if (resultMode === "tableTotal" && (rowIdentity || pageInfo)) invalidParams("表格总数不能用于行操作或读取分页记录。")
+    if (tableParams !== undefined && (rowIdentity || resultMode === "count")) invalidParams("表格查询选项只能用于记录列表。")
+    if (chartParams !== undefined && (resultMode !== "rows" || rowIdentity || parent || tableParams !== undefined)) {
+        invalidParams("图表查询选项只能用于时间图表。")
+    }
+    const chart = chartParams === undefined ? undefined : validateChartQuery(chartParams, query)
     const options = tableParams === undefined ? undefined : validateTableQuery(tableParams, query)
+    if (link !== undefined && (parent || rowIdentity || resultMode === "count")) invalidParams("联动只支持独立表格或图表。")
+    const linked = link === undefined ? undefined : resolveChartLink(link, query, source, tables, chart, options)
     const { table, inputTable, outputTable, relation, grouped } = resolveQueryTable(query, tables, source.engine, relations)
     const derived = grouped || query.distinct
-    if (parent !== undefined && (rowIdentity || resultMode !== "rows")) invalidParams("关联列表不能用于行详情或计数。")
+    if (parent !== undefined && (rowIdentity || resultMode === "count")) invalidParams("关联列表不能用于行详情或计数卡。")
     const related = parent === undefined ? undefined : resolveParentConstraint(source, query, tables, relations, parent)
     if (rowIdentity) {
         const keys = inputTable.columns.filter((column) => column.primaryKeyPosition)
@@ -71,9 +91,13 @@ export function compileQuery(
         return targetField !== undefined ? `t.${quote(targetField)}` : `s.${quote(name)}`
     }
     const expressions = new Map<string, string>()
-    if (query.timeBucket) expressions.set(query.timeBucket.as, dialect.day(columnExpression(query.timeBucket.field)))
+    if (query.timeBucket) {
+        const { as, field, unit } = query.timeBucket
+        expressions.set(as, dialect.timeBucket(columnExpression(field), chart?.unit ?? unit))
+    }
     for (const { field, fn, as } of query.aggregates ?? []) {
-        expressions.set(as, `${functions[fn]}(${columnExpression(field)})`)
+        const column = columnExpression(field)
+        expressions.set(as, fn === "countDistinct" ? `COUNT(DISTINCT ${column})` : `${functions[fn]}(${column})`)
     }
     const expression = (field: string) => expressions.get(field) ?? columnExpression(field)
     const parameters: QueryParameter[] = []
@@ -104,6 +128,22 @@ export function compileQuery(
         from += ` AS s LEFT JOIN ${qualifier}${quote(relation.toTable)} AS t ON ${on}`
     }
     const where = query.filters.map((filter) => predicate(filter, false))
+    if (linked) {
+        const { filters, column, range, value } = linked
+        for (const filter of filters) where.push(predicate(filter, false, columnExpression(filter.field)))
+        if (range) {
+            const bucket = dialect.timeBucket(columnExpression(column.name), range.hourly ? "hour" : "day")
+            where.push(`${bucket} >= ${bind(range.from)} AND ${bucket} ${range.final ? "<=" : "<"} ${bind(range.until)}`)
+        } else {
+            where.push(ruleSql({ field: column.name, operator: "eq", exact: true, values: [value] }, column.type,
+                { dialect, bind, engine: source.engine, expression: columnExpression }))
+        }
+    }
+    if (chart?.from && chart.to && query.timeBucket) {
+        // Intersect the inclusive calendar days with the original input rows, before any aggregation.
+        const day = dialect.day(columnExpression(query.timeBucket.field))
+        where.push(`${day} BETWEEN ${bind(chart.from)} AND ${bind(chart.to)}`)
+    }
     if (rowIdentity) where.push(`${columnExpression(rowIdentity.field)} = ${bind(rowIdentity.value)}`)
     if (related) {
         from += " AS s"
@@ -127,16 +167,14 @@ export function compileQuery(
 
     const selected = query.fields.map((field) => targetFields.has(field) || expressions.has(field)
         ? `${expression(field)} AS ${quote(field)}` : expression(field))
-    if (relation && !derived && resultMode !== "count" && !options?.summary) {
+    if (relation && !derived && resultMode === "rows") {
         const key = relation.mappings[0]!.to!
         selected.push(`CASE WHEN t.${quote(key)} IS NOT NULL THEN 1 ELSE 0 END AS ${quote(getLookupMatchField(query.fields))}`)
     }
     const projection = `${query.distinct ? "DISTINCT " : ""}${selected.join(", ")} FROM ${from}`
-    if (options?.summary) {
-        return { sql: tableSummarySql(options.summary, projection, outputTable, source.engine, dialect, pageInfo), parameters }
-    }
-    if (resultMode === "count") {
-        const data = derived ? `(SELECT ${projection}) AS result_rows` : from
+    if (resultMode === "count" || resultMode === "tableTotal") {
+        // Retain the table projection for the same column grants and result cardinality, before ordering or paging.
+        const data = derived || resultMode === "tableTotal" ? `(SELECT ${projection}) AS result_rows` : from
         return { sql: `SELECT${selectHint} COUNT(*) AS ${quote("count")} FROM ${data}`, parameters }
     }
 

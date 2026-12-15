@@ -69,7 +69,8 @@ export class SharedReads implements WorkspaceSources {
         if (this.getPublic(id)?.engine === "file") return this.#sources.execute(query, mode, options)
         const prepared = options.prepared ?? { id, schema: await this.describe(id, options.signal) }
         const key = JSON.stringify([
-            query, mode, options.pageInfo, options.rowIdentity, options.parent, options.table, prepared.schema.preferences.revision,
+            query, mode, options.pageInfo, options.rowIdentity, options.parent, options.table, options.chart, options.link,
+            prepared.schema.preferences.revision,
         ])
         return this.#rows.read(key, options.signal, (signal) => this.#sources.execute(query, mode, { ...options, prepared, signal }))
     }

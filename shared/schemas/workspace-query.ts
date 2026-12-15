@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { uuidSchema } from "./identifiers.js"
-import { identifier, orderBySchema, tableQueryParamsSchema, WORKSPACE_QUERY_FILTER_LIMIT, WORKSPACE_QUERY_ROW_LIMIT } from "./table-query.js"
+import { identifier, orderBySchema, tableQueryParamsSchema, WORKSPACE_QUERY_FIELD_LIMIT, WORKSPACE_QUERY_FILTER_LIMIT, WORKSPACE_QUERY_ROW_LIMIT } from "./table-query.js"
 
 export { identifier, WORKSPACE_QUERY_FILTER_LIMIT, WORKSPACE_QUERY_ROW_LIMIT }
 
@@ -20,9 +20,10 @@ export const filterSchema = z
     .strict()
 
 export const fixedFiltersSchema = z.array(filterSchema).max(WORKSPACE_QUERY_FILTER_LIMIT)
+export const workspaceAggregateFunctions = ["sum", "avg", "count", "countDistinct", "min", "max"] as const
 const aggregateSchema = z.strictObject({
-    fn: z.enum(["sum", "avg", "count", "min", "max"]),
-    field: identifier.describe("源字段或已确认的关联字段别名，count 统计非空值。"),
+    fn: z.enum(workspaceAggregateFunctions),
+    field: identifier.describe("源字段或已确认的关联字段别名。count 统计非空值数量，countDistinct 统计该字段去重后的非空值数量。"),
     as: identifier,
 })
 
@@ -32,7 +33,7 @@ export const querySchema = z
         datasourceId: uuidSchema,
         operation: z.strictObject({ id: z.literal(queryOperation.id), version: z.literal(queryOperation.version) }).optional(),
         table: identifier,
-        fields: z.array(identifier).min(1).max(100).describe("最终输出列，聚合查询列出全部分组维度及聚合别名。"),
+        fields: z.array(identifier).min(1).max(WORKSPACE_QUERY_FIELD_LIMIT).describe("最终输出列，聚合查询列出全部分组维度及聚合别名。"),
         distinct: z.boolean().optional().describe("对普通查询的输出列组合去重，再排序和分页。"),
         groupBy: z.array(identifier).min(1).max(16).optional(),
         aggregates: z.array(aggregateSchema).min(1).max(16).optional(),
@@ -40,7 +41,7 @@ export const querySchema = z
         timeBucket: z.strictObject({ field: identifier, as: identifier, unit: z.literal("day") }).optional(),
         lookup: z.strictObject({
             relationId: uuidSchema,
-            fields: z.array(z.strictObject({ field: identifier, as: identifier })).min(1).max(100),
+            fields: z.array(z.strictObject({ field: identifier, as: identifier })).min(1).max(WORKSPACE_QUERY_FIELD_LIMIT),
         }).optional().describe("沿同源已确认的多对一关系带出字段，引用 describe_dataset 提供的关系 ID，as 是唯一别名。"),
         filters: fixedFiltersSchema.default([]),
         orderBy: orderBySchema.optional(),
@@ -76,9 +77,33 @@ const runtimeValueSchema = z.union([
     z.object({ from: rangeBoundSchema.optional(), to: rangeBoundSchema.optional() }).strict(),
 ])
 
+// Only the bound chart can override its grouping. No field names or expressions come from the request.
+export const chartTimeUnits = ["hour", "day", "week", "month", "quarter", "year"] as const
+export type ChartTimeUnit = typeof chartTimeUnits[number]
+const chartDate = z.iso.date().refine((value) => !value.startsWith("0000-"))
+export const chartQueryParamsSchema = z.strictObject({
+    from: chartDate.optional(),
+    to: chartDate.optional(),
+    unit: z.enum(chartTimeUnits).optional(),
+}).refine(({ from, to, unit }) => from === undefined && to === undefined
+    ? unit !== undefined
+    : from !== undefined && to !== undefined && from <= to, "请指定时间粒度或完整、有效的日期区间。")
+export type ChartQueryParams = z.infer<typeof chartQueryParamsSchema>
+
+export const chartLinkParamsSchema = z.strictObject({
+    componentId: identifier,
+    value: z.union([z.string().max(4000), z.number().finite(), z.boolean()]).refine((value) =>
+        typeof value === "boolean" || (typeof value === "number" && !Number.isInteger(value)) || isSelectableRowKey(value),
+    "图表分组值无法无损识别。"),
+    chart: chartQueryParamsSchema.optional(),
+})
+export type ChartLinkParams = z.infer<typeof chartLinkParamsSchema>
+
 export const workspaceRuntimeParamsSchema = z
     .object({
         table: tableQueryParamsSchema.optional(),
+        chart: chartQueryParamsSchema.optional(),
+        link: chartLinkParamsSchema.optional(),
         controls: z.record(identifier, runtimeValueSchema).optional(),
         offset: offsetSchema.optional(),
         orderBy: orderBySchema.optional(),

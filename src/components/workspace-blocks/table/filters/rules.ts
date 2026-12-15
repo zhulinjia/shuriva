@@ -42,7 +42,7 @@ export function ruleLabel(rule: TableFilterRule, column?: WorkspaceTableColumn) 
         return mapping?.label ?? String(item)
     })
     const suffix = op === "emptyString" || op === "notEmptyString" ? "" : values?.join(op === "between" ? " 至 " : "、")
-    return [column?.label ?? rule.field, rule.exact && op === "eq" ? "分组等于" : operations[op], suffix].filter(Boolean).join(" ")
+    return [column?.label ?? rule.field, rule.exact && op === "eq" ? "精确等于" : operations[op], suffix].filter(Boolean).join(" ")
 }
 
 export function removeRule(where: Where, groupIndex: number, ruleIndex: number): Where | undefined {
@@ -68,7 +68,7 @@ export function queryError(params: TableQueryParams, fixed: number) {
 
 export function updateQuery(props: SearchProps, patch: Pick<TableQueryParams, "where" | "search">) {
     const next = { ...props.value, ...patch }
-    if (!next.search && !next.where && !next.sorts && !next.pageSize && !next.summary) {
+    if (!next.search && !next.where && !next.sorts && !next.pageSize) {
         props.onChange(undefined)
         return
     }

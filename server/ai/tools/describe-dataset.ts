@@ -3,7 +3,7 @@ import { describeDatasetInputSchema } from "../schemas/workspace-tool-input.js"
 import { datasourceFieldType } from "../../datasources/field-capabilities.js"
 import type { WorkspaceToolContext, WorkspaceToolDefinition } from "./types.js"
 
-const pageSize = 40
+export const datasetPageSize = 40
 const operators = Object.keys(workspaceControlTypes) as (keyof typeof workspaceControlTypes)[]
 
 export const describeDataset = {
@@ -13,7 +13,7 @@ export const describeDataset = {
     execute({ sourceId, tableName, cursor = 0, relationCursor = 0 }, { getDataset, recordPage }: Pick<WorkspaceToolContext, "getDataset" | "recordPage">) {
         const dataset = getDataset(sourceId, tableName)
         if (!dataset) return { ok: false, code: "scope_restricted", message: "该数据集在本次可用范围之外。" }
-        const end = cursor + pageSize
+        const end = cursor + datasetPageSize
         const columns = dataset.columns.slice(cursor, end).map((column) => {
             const valueType = datasourceFieldType(column.type, dataset.engine)
             return {

@@ -22,6 +22,68 @@ const sources = {
 const task = { datasourceIds: [id, second], instruction: "帮我看看项目里可做关联的标识符" }
 const finish = (block: object) => ({ kind: "finish", blocks: [block] })
 
+test("a validator question survives a short answer without becoming evidence for a null predicate", async () => {
+    const input = assistantInput({ datasourceIds: [id], instruction: "增加人数统计和每日趋势图" })
+    const observed: { question?: string; goal?: string; instruction: string }[] = []
+    const assistant = new WorkspaceAssistant(sources, () => ({
+        async request(raw) {
+            const ctx = raw as MockContext & (typeof observed)[number]
+            if (!ctx.results.length) {
+                observed.push(ctx)
+                return toolCall("describe_dataset", { sourceId: id, tableName: "shared" })
+            }
+            const candidate = {
+                version: 2, title: "人数", queries: [{ id: "q", datasourceId: id, table: "shared", fields: ["people"],
+                    aggregates: [{ field: "alpha", fn: "countDistinct", as: "people" }],
+                    filters: [{ field: "alpha", operator: "ne", value: null }] }],
+                components: [{ id: "card", type: "metric", title: "人数", field: "people", queryId: "q" }],
+            }
+            return toolCall("propose_workspace", { mode: "create", presentation: "live", candidate })
+        },
+    }))
+    const [first] = await assistant.turn(input, turnOptions)
+    assert.ok(first?.kind === "question" && first.choicesRef && first.text.includes("非空"))
+    assert.ok(!first.text.includes("字段名=实际值"))
+    const continuation = { goal: input.instruction, choicesRef: first.choicesRef, choices: first.options }
+    const next = { ...input, requestId: randomUUID(), instruction: "会员充值金额", continuation }
+    const [again] = await assistant.turn(next, turnOptions)
+    assert.equal(again?.kind, "question")
+    assert.equal(observed[1]?.goal, input.instruction)
+    assert.equal(observed[1]?.instruction, next.instruction)
+    assert.equal(observed[1]?.question, first.text)
+    await assert.rejects(assistant.turn(next, { ...turnOptions, session: "changed" }), { reason: "ai_source_scope_changed" })
+    assert.equal(observed.length, 2)
+    for (const instruction of ["不按 alpha 筛选", "不要按 alpha != null 筛选", "只统计 alpha 为空的记录", "不要筛选"]) {
+        const [declined] = await assistant.turn({ ...next, instruction, continuation: {
+            ...continuation, goal: "只统计 alpha 非空的记录", clarification: "alpha != null",
+        } }, turnOptions)
+        assert.equal(declined?.kind, "question")
+    }
+    const [accepted] = await assistant.turn({ ...next, instruction: first.options[0]!.label }, turnOptions)
+    assert.ok(accepted?.kind === "draft")
+    assert.deepEqual(accepted.document.queries[0]?.filters, [{ field: "alpha", operator: "ne", value: null }])
+})
+
+test("a free-form question with zero choices is resumable without replaying a fabricated or stale question", async () => {
+    const text = "希望统计哪个日期范围？"
+    const assistant = new WorkspaceAssistant(sources, () => ({
+        async request(raw) {
+            const ctx = raw as { question?: string; choices?: unknown[] }
+            if (!ctx.question) return finish({ kind: "question", text })
+            assert.equal(ctx.question, text)
+            assert.equal(ctx.choices, undefined)
+            return finish({ kind: "text", text: "已收到范围" })
+        },
+    }))
+    const [q] = await assistant.turn(assistantInput(task), turnOptions)
+    assert.ok(q?.kind === "question" && q.choicesRef)
+    const continuation = { goal: task.instruction, choices: [], choicesRef: q.choicesRef }
+    const reply = assistantTurnSchema.parse({ ...assistantInput(task), instruction: "本周", continuation })
+    assert.equal((await assistant.turn(reply, turnOptions))[0]?.kind, "text")
+    await assert.rejects(assistant.turn({ ...reply, datasourceIds: [id] }, turnOptions), { reason: "ai_source_scope_changed" })
+    assert.equal(assistantTurnSchema.safeParse({ ...reply, continuation: { ...continuation, question: "自造问题" } }).success, false)
+})
+
 test("new registered capabilities can be selected and cited without a business intent branch", async () => {
     const name = "inspect_key_types"
     let uses = 0

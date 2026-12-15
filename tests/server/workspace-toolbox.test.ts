@@ -58,7 +58,7 @@ function nativeReply(body: ModelRequest, action: ReturnType<typeof toolCall>) {
     return completion({ content: null, tool_calls: [action] }, "tool_calls")
 }
 
-function editedDraft(
+function editAssistant(
     sources: ConstructorParameters<typeof WorkspaceAssistant>[0],
     task: Parameters<typeof assistantInput>[0],
     candidate: (current: unknown) => unknown,
@@ -75,7 +75,11 @@ function editedDraft(
             return { kind: "call", tool: "propose_workspace", args: { mode, candidate: candidate(current.data) } }
         },
     }))
-    return turnDraft(assistant, task)
+    return assistant
+}
+
+function editedDraft(...args: Parameters<typeof editAssistant>) {
+    return turnDraft(editAssistant(...args), args[1])
 }
 
 async function turnDraft(
@@ -115,6 +119,11 @@ test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draf
         const body = JSON.parse(String(init?.body)) as ModelRequest
         const user = JSON.parse(body.messages.find(({ role }) => role === "user")!.content)
         requests.push(body)
+        if (user.purpose === "edit_plan") {
+            assert.deepEqual(body.tools?.map((t) => t.function.name), ["plan_workspace"])
+            assert.deepEqual(user.components, [{ id: "orders", type: "table", title: "订单" }])
+            return nativeReply(body, toolCall(0, "plan_workspace", { actions: [{ kind: "workspace", aspect: "title" }] }))
+        }
         const target = { sourceId: invalid === "source" ? services.id : sales.id, tableName: "sales_orders" }
         if (!result(user, "list_datasets")) return nativeReply(body, toolCall(1, "list_datasets", {}))
         if (!result(user, "describe_dataset")) return nativeReply(body, toolCall(2, "describe_dataset", target))
@@ -148,18 +157,18 @@ test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draf
         "propose_workspace:ok",
     ])
     assert.equal(requests.length, 6)
-    const initialContext = JSON.parse(requests[0]!.messages.find(({ role }) => role === "user")!.content)
+    const initialContext = JSON.parse(requests[1]!.messages.find(({ role }) => role === "user")!.content)
     assert.ok(initialContext.sources.every((source: object) => !("tables" in source)))
     assert.deepEqual(initialContext.results, [])
-    assert.ok(JSON.stringify(requests[2]!.messages).includes("reference_code"))
+    assert.ok(JSON.stringify(requests[3]!.messages).includes("reference_code"))
     invalid = "source"
     await assert.rejects(run(), { reason: "ai_invalid_tool_call" })
     assert.equal(observed.at(-1), "describe_dataset:scope_restricted")
-    assert.equal(requests.length, 8)
+    assert.equal(requests.length, 9)
     invalid = "field"
     await assert.rejects(run(), { reason: "ai_invalid_workspace" })
     assert.equal(observed.at(-1), "propose_workspace:invalid_draft")
-    assert.equal(requests.length, 13)
+    assert.equal(requests.length, 15)
     assert.ok(!JSON.stringify(requests).includes("warehouse_note"))
     assert.ok(!JSON.stringify(requests).includes("protected-example-value"))
     assert.ok(!JSON.stringify(requests).includes(config.apiKey))
@@ -295,6 +304,7 @@ test("editing a saved draft preserves its protected values and existing controls
         assert.ok(!String(init?.body).includes("legacy_boundary"))
         const body = JSON.parse(String(init?.body)) as ModelRequest
         const context = JSON.parse(body.messages.find(({ role }) => role === "user")!.content)
+        if (context.purpose === "edit_plan") return nativeReply(body, toolCall(0, "plan_workspace", { actions: [{ kind: "workspace", aspect: "title" }] }))
         const prior = result(context, "describe_workspace")
         if (!prior) return nativeReply(body, toolCall(1, "describe_workspace", {}))
         const accepted = result(context, "propose_workspace")
@@ -459,10 +469,12 @@ test("AI count conditions require field-compatible values grounded in the instru
     const run = (field: string, value: string | number | boolean | null, instruction: string, targeted = true, operator = "eq") => {
         const filters = [{ field, value, operator }]
         const task = { current, instruction, datasourceIds: [source.id], targetComponentId: targeted ? "count" : undefined }
-        return editedDraft(sources, task, () =>
+        const assistant = editAssistant(sources, task, () =>
             targeted ? { filters } : { ...current, components: [{ ...current.components[0], filters }] },
             { sourceId: source.id, tableName: "payments" },
         )
+        if (value !== null) return turnDraft(assistant, task)
+        return assistant.turn(assistantInput(task), turnOptions)
     }
     const unknownValue = (e: unknown) => e instanceof ServiceError && e.reason === "ai_unconfirmed_filter_value"
     for (const value of [0, false]) {
@@ -473,10 +485,11 @@ test("AI count conditions require field-compatible values grounded in the instru
         await assert.rejects(run("settled", false, "只统计待付款", targeted), unknownValue)
         await assert.rejects(run("label", "", "只统计待付款", targeted), unknownValue)
         await assert.rejects(run("label", " ", "只统计待付款", targeted), unknownValue)
-        await assert.rejects(run("label", null, "只统计待付款", targeted), unknownValue)
-        await assert.rejects(run("label", null, "只统计空字符串", targeted), unknownValue)
-        await assert.rejects(run("label", null, "只统计非空", targeted), unknownValue)
-        await assert.rejects(run("label", null, "只统计为空", targeted, "ne"), unknownValue)
+        for (const [message, operator] of [["只统计待付款", "eq"], ["只统计空字符串", "eq"], ["只统计非空", "eq"], ["只统计为空", "ne"]] as const) {
+            const blocks = await run("label", null, message, targeted, operator)
+            assert.ok(Array.isArray(blocks) && blocks.length === 1 && blocks[0]?.kind === "question")
+            assert.ok(blocks[0].choicesRef && blocks[0].options[0]?.label.includes(operator === "ne" ? "非空" : "为空"))
+        }
         await assert.rejects(run("code", 2, "只统计 20、-2、1.2 和 A2", targeted), unknownValue)
     }
     await run("code", 0, "状态码等于 0")
@@ -485,6 +498,7 @@ test("AI count conditions require field-compatible values grounded in the instru
     await run("documented_code", 0, "只统计待付款")
     await run("documented_flag", false, "只统计待付款")
     await run("label", "", "只统计空字符串")
-    await run("label", null, "只统计字段为 SQL NULL 的记录")
-    await run("label", null, "只统计字段非空的记录", true, "ne")
+    for (const blocks of [await run("label", null, "只统计字段为 SQL NULL 的记录"), await run("label", null, "只统计字段非空的记录", true, "ne")]) {
+        assert.ok(Array.isArray(blocks) && blocks[0]?.kind === "draft")
+    }
 })

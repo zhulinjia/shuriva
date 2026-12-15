@@ -23,8 +23,14 @@ export function componentReadKey(document: WorkspaceDocument, id: string) {
     const controls = component.type === "count" && table?.type === "table"
         ? table.controls?.filter((control) => component.filtersFrom?.controlIds.includes(control.id))
         : rowsFrom && table?.type === "table" ? table.controls : undefined
+    // A linked read also executes its source's fixed filters. A draft must not
+    // reuse a saved result after either end of that relationship changes.
+    const incoming = document.components.flatMap((item) => item.type === "chart" && item.links?.includes(id)
+        ? [[item.id, item.xField, document.queries.find((q) => q.id === item.queryId)]] : [])
     return JSON.stringify([
-        document.version, component.type, query,
+        document.version, component.type, query, incoming,
+        component.type === "chart" ? [component.links, component.xField, component.yField, component.chartType === "scatter",
+            component.splitBy, component.series?.map((s) => s.field)] : undefined,
         "controls" in component ? component.controls?.map(controlBinding) : undefined,
         component.type === "count" ? [component.filters, component.filtersFrom, component.display?.type] : undefined,
         "rowFrom" in component ? component.rowFrom : rowsFrom,

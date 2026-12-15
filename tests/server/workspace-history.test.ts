@@ -8,7 +8,7 @@ import { resolveRowsRelation } from "../../server/datasources/related-rows.js"
 import { DatasourceService } from "../../server/datasources/service.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema, workspaceProposalSchema } from "../../shared/schemas/workspace.js"
 import { workspaceResponseSchema } from "../../shared/schemas/workspace-response.js"
 import { versionPreviewSchema, workspaceVersionsSchema } from "../../shared/schemas/workspace-versions.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
@@ -54,6 +54,33 @@ async function historyFixture(t: TestContext) {
     const snapshots = storage.db.prepare<[string], { payload: string }>("SELECT payload FROM workspace_history WHERE workspace_id = ?")
     return { app, storage, headers, path, document, create, read, versions, preview, put, update, snapshots, createSource, createSqliteFile }
 }
+
+test("retired display columns disappear from persisted tables, previews and restored revisions only", async (t) => {
+    const { storage, document, read, preview, update, put, snapshots } = await historyFixture(t)
+    const computed = [{ field: "extra", label: "组合", operation: "concat", fields: ["name", "status"], separator: "-" }]
+    const legacy = structuredClone(document)
+    Object.assign(legacy.components[0]!, { computed })
+    assert.equal(workspaceProposalSchema.safeParse(legacy).success, false)
+    assert.equal(workspaceDocumentSchema.safeParse(legacy).success, false)
+    Object.assign(legacy.components[0]!, { columns: [{ field: "extra", label: "组合" }] })
+    const { id, revision } = new WorkspaceStore(storage).create(document, { ...legacy, title: "Earlier" })
+    const current = structuredClone(legacy)
+    Object.assign(current.components[0]!, { columns: [{ field: "extra", width: 100 }, { field: "name", label: "姓名" }] })
+    storage.db.prepare("UPDATE workspaces SET document = ? WHERE id = ?").run(JSON.stringify(current), id)
+    const expected = structuredClone(document)
+    Object.assign(expected.components[0]!, { columns: [{ field: "name", label: "姓名" }] })
+    const before = snapshots.all(id)
+    assert.deepEqual((await read(id)).document, expected)
+    assert.equal((await put(id, { revision, document: current })).statusCode, 400)
+    const result = await preview(id, "preview", { revision, targetRevision: 0 })
+    assert.equal(result.statusCode, 200, result.body)
+    assert.doesNotMatch(result.body, /computed|extra|组合/)
+    assert.deepEqual(snapshots.all(id), before)
+    const restored = await update(id, revision, { history: "restore", targetRevision: 0 })
+    assert.deepEqual(restored.document, { ...document, title: "Earlier" })
+    const undone = await update(id, restored.revision, { history: "undo" })
+    assert.deepEqual(undone.document, expected)
+})
 
 test("version preview renders only the selected layout and executes its original private conditions without writing", async (t) => {
     const { storage, document, read, preview, snapshots, versions } = await historyFixture(t)

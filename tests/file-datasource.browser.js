@@ -14,7 +14,7 @@ export default async function runScenario(page, origin) {
         const table = target.getByRole("table").filter({ has: target.getByRole("columnheader", { name: "客户名称" }) })
         await table.getByRole("cell", { name: customerName, exact: true }).waitFor()
         const rows = await table.locator("tbody tr").evaluateAll((items) =>
-            items.map((row) => Array.from(row.querySelectorAll("td"), (td) => td.textContent)),
+            items.map((row) => Array.from(row.querySelectorAll('td:not(:has([role="checkbox"]))'), (td) => td.textContent)),
         )
         assert(rows.length === 5, "Looking up customer names must preserve all five orders")
         const expected = { "SO-01": customerName, "SO-02": "一号", "SO-03": "—", "SO-04": "未匹配", "SO-05": "未匹配" }

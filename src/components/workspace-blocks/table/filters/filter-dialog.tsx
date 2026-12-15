@@ -26,7 +26,7 @@ function RuleEditor({ fields, columns, rule, change, remove }: Pick<SearchProps,
                     className="w-full min-w-0" aria-label="筛选字段" value={rule.field}
                     onChange={(event) => change(makeRule(event.target.value))}
                 >
-                    {!fields.includes(rule.field) && <option disabled value={rule.field}>{rule.field}（已隐藏）</option>}
+                    {!fields.includes(rule.field) && <option disabled value={rule.field}>{columns?.find((item) => item.field === rule.field)?.label ?? rule.field}（已隐藏）</option>}
                     {fields.map((field) => (
                         <option key={field} value={field}>{columns?.find((item) => item.field === field)?.label ?? field}</option>
                     ))}

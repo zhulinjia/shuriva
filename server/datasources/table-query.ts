@@ -7,21 +7,19 @@ import type { sqlDialect } from "./dialects/sql.js"
 import { datasourceFieldType } from "./field-capabilities.js"
 import { compareNumeric, invalidParams, parseFilterValue } from "./filter-values.js"
 import { isDateTime } from "./query-binding.js"
-import { groupTextScalar } from "./table-summary.js"
 
 export function validateTableQuery(input: TableQueryParams, query: WorkspaceQuery) {
     const parsed = tableQueryParamsSchema.safeParse(input)
     if (!parsed.success) invalidParams("表格筛选、排序或分页选项无效。")
-    const { search, where, sorts, summary } = parsed.data
+    const { search, where, sorts } = parsed.data
     const rules = where?.groups.flatMap((group) => group.rules) ?? []
     if (query.filters.length + rules.length + Number(Boolean(search)) > WORKSPACE_QUERY_FILTER_LIMIT) {
         invalidParams("固定条件、表格筛选与搜索最多合计 20 项，请减少条件。")
     }
     const fields = new Set(query.fields)
     if (search?.fields.some((field) => !fields.has(field)) || sorts?.some(({ field }) => !fields.has(field)) ||
-        rules.some(({ field }) => !fields.has(field)) ||
-        (summary?.field && !fields.has(summary.field)) || (summary?.groupBy && !fields.has(summary.groupBy))) {
-        invalidParams("搜索、筛选、排序和汇总只能使用当前表格的查询输出字段。")
+        rules.some(({ field }) => !fields.has(field))) {
+        invalidParams("搜索、筛选和排序只能使用当前表格的查询输出字段。")
     }
     return parsed.data
 }
@@ -40,7 +38,16 @@ export function containsSql(context: Pick<SqlContext, "dialect" | "bind">, field
 
 const comparison = { eq: "=", ne: "<>", gt: ">", gte: ">=", lt: "<", lte: "<=" }
 
-function ruleSql(rule: TableFilterRule, columnType: string, context: SqlContext) {
+// Preserve saved exact comparisons without a JS date conversion or MySQL's lossy numeric coercion.
+function exactTextExpression(field: string, columnType: string, engine: Datasource["engine"]) {
+    const temporal = isDateTime(columnType) && columnType.trim().toLowerCase() !== "date"
+    if (engine === "postgresql" && temporal) return `CAST(${field} AS TEXT)`
+    if (engine === "mysql" && (temporal || /^(?:bigint|numeric|decimal|dec)\b/i.test(columnType.trim()))) {
+        return `CAST(${field} AS CHAR)`
+    }
+}
+
+export function ruleSql(rule: TableFilterRule, columnType: string, context: SqlContext) {
     const { engine, dialect, bind } = context
     const { operator, values = [] } = rule
     let field = context.expression(rule.field)
@@ -65,10 +72,10 @@ function ruleSql(rule: TableFilterRule, columnType: string, context: SqlContext)
     const sqlite = engine === "sqlite" || engine === "file"
     if (rule.exact) {
         const value = values[0]!
-        const scalar = groupTextScalar(field, columnType, engine)
+        const scalar = exactTextExpression(field, columnType, engine)
         if (type === "date" && (sqlite || scalar)) {
             // SQLite also permits numeric timestamps and unformatted date-only values in DATETIME.
-            if (typeof value !== "string" && !(sqlite && typeof value === "number")) invalidParams("分组时间无效。")
+            if (typeof value !== "string" && !(sqlite && typeof value === "number")) invalidParams("精确时间筛选值无效。")
             return `${scalar ?? field} = ${bind(value)}`
         }
         if (scalar) return `${scalar} = ${bind(parseFilterValue(value, "number", engine))}`

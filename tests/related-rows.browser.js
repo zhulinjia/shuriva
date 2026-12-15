@@ -6,7 +6,7 @@ async function holdNextChildPage(page) {
         const fetch = window.fetch.bind(window)
         const hold = Promise.withResolvers()
         window.fetch = async (input, init) => {
-            if (!String(input).endsWith("/query") || JSON.parse(init.body).componentId !== "payments") return fetch(input, init)
+            if (!String(input).endsWith("/query") || init.headers["x-shuriva-page-info"] === "total" || JSON.parse(init.body).componentId !== "payments") return fetch(input, init)
             window.fetch = fetch
             const response = await fetch(input, { ...init, signal: undefined })
             window.latePage = { signal: init.signal, release: hold.resolve }
@@ -36,6 +36,7 @@ export default async function relatedRows(page, origin) {
     page.on("request", (request) => {
         const path = new URL(request.url()).pathname
         if (path === "/api/assistant/turns") turns++
+        if (request.headers()["x-shuriva-page-info"] === "total") return
         if (path === "/api/workspaces/preview" || path.endsWith("/query")) reads.push(request.postDataJSON())
     })
     const childReads = () => reads.filter((read) => read.componentId === "payments")
@@ -46,9 +47,11 @@ export default async function relatedRows(page, origin) {
         assert.equal(await members.getByRole("button", { pressed: true }).count(), 0)
     }
     async function showRows(...cells) {
-        if (cells.length) await payments.getByRole("cell", { name: cells[0], exact: true }).waitFor()
-        else await payments.getByText("没有符合条件的数据。").waitFor()
-        assert.deepEqual(await payments.getByRole("cell").allTextContents(), cells)
+        if (cells.length) {
+            // The previous rows may still have the same text while the retry is in flight.
+            await payments.locator('table[aria-busy="false"] tbody:not([inert])').getByRole("cell", { name: cells[0], exact: true }).waitFor()
+        } else await payments.getByText("没有符合条件的数据。").waitFor()
+        assert.deepEqual(await payments.getByRole("cell").filter({ hasNot: page.getByRole("checkbox") }).allTextContents(), cells)
     }
     async function changeParent(action) {
         const count = childReads().length
@@ -56,7 +59,7 @@ export default async function relatedRows(page, origin) {
         await action()
         await waiting()
         assert.ok((await response).ok())
-        await members.getByRole("cell").first().waitFor()
+        await members.locator('table[aria-busy="false"] tbody:not([inert])').getByRole("cell").first().waitFor()
         assert.equal(childReads().length, count, "The child must wait for a new selection")
     }
 
@@ -81,17 +84,26 @@ export default async function relatedRows(page, origin) {
     await waiting()
     await members.getByRole("cell", { name: "小林", exact: true }).nth(1).waitFor()
     assert.deepEqual(reads.map((request) => request.componentId), ["members"])
+    const checkedMember = members.getByRole("checkbox", { name: "选择第 1 行", exact: true })
+    await checkedMember.click()
     await select(1)
     await showRows("13", "130", "12", "120")
+    await members.getByText("收起关联", { exact: true }).waitFor()
+    assert.ok(await checkedMember.isChecked())
+    await payments.getByText("共 3 条", { exact: true }).waitFor()
     assert.deepEqual(childReads().at(-1).params.parent, { key: 1, controls: {} })
     await button("下一页", payments).click()
     await showRows("11", "110")
     assert.equal(childReads().at(-1).params.offset, 2)
     await select(2)
     await showRows("21", "210")
+    await payments.getByText("共 1 条", { exact: true }).waitFor()
     assert.equal(childReads().at(-1).params.offset, 0)
     await select(2)
     await waiting()
+    assert.ok(await checkedMember.isChecked())
+    await button("清空选择", members).click()
+    assert.equal(await checkedMember.isChecked(), false)
     await select(1)
     await showRows("13", "130", "12", "120")
 
@@ -118,8 +130,20 @@ export default async function relatedRows(page, origin) {
     await holdNextChildPage(page)
     await button("下一页", payments).click()
     await page.waitForFunction(() => !!window.latePage)
-    await payments.getByText("正在读取数据…").waitFor()
-    await select(2)
+    await payments.locator('table[aria-busy="true"] tbody[inert]').waitFor()
+    assert.equal(await payments.locator("tbody tr").count(), 2)
+    const switched = Promise.withResolvers()
+    await page.route(origin + "/api/workspaces/" + saved.id + "/query", async (route) => {
+        await switched.promise
+        await route.continue()
+    }, { times: 1 })
+    try {
+        await select(2)
+        await payments.getByText("正在读取数据…").waitFor()
+        assert.equal(await payments.locator("tbody").count(), 0)
+    } finally {
+        switched.resolve()
+    }
     await showRows("21", "210")
     assert.ok(await page.evaluate(() => window.latePage.signal.aborted))
     await page.evaluate(async () => {
@@ -163,7 +187,8 @@ export default async function relatedRows(page, origin) {
     await page.route(url, (route) => route.fulfill({ status: 503, json: { error: "临时离线" } }), { times: 1 })
     await button("重新查询", payments).click()
     await payments.getByRole("alert").waitFor()
-    assert.equal(await payments.getByRole("cell").count(), 0)
+    await payments.getByText(/仍显示上次结果/).waitFor()
+    assert.equal(await payments.locator("tbody[inert] tr").count(), 1)
     await button("重试", payments).click()
     await showRows("21", "210")
     await fixture("revoke")

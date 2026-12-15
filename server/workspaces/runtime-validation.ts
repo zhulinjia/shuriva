@@ -1,15 +1,18 @@
 import type { DatasourceColumn, DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import { datasourceFieldType } from "../datasources/field-capabilities.js"
 import { supportsWorkspaceControl } from "../../shared/workspace-controls.js"
-import { isPlainRowsQuery, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
+import { chartLinkTargets, isPlainRowsQuery, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import { isRowsMetadataComplete } from "../actions/read-catalog.js"
 import type { QueryRelation } from "../datasources/query.js"
 import { validateFilterOperands, resolveQueryTable } from "../datasources/query.js"
+import { isDateTime } from "../datasources/query-binding.js"
 import { resolveRowsRelation } from "../datasources/related-rows.js"
 import { ServiceError } from "../errors.js"
-import { parseFilterValue } from "../datasources/filter-values.js"
+import { invalidParams, parseFilterValue } from "../datasources/filter-values.js"
+import { validateDisplayBinding, type DisplayBindingMode } from "./display-binding.js"
+import { validateTransformBindings } from "./transform-policy.js"
 
 export type WorkspaceBindingSource = {
     engine: DatasourceEngine
@@ -135,6 +138,16 @@ function validateBoundQuery(query: WorkspaceQuery, sources: WorkspaceBindingSour
     return { source, ...resolved }
 }
 
+export function getChartLinkBinding(document: WorkspaceDocument, sourceId: string, targetId: string) {
+    if (document.version !== 2) invalidParams("当前工作台不支持图表联动。")
+    const source = document.components.find((item) => item.id === sourceId)
+    if (source?.type !== "chart" || !source.links?.includes(targetId) ||
+        !chartLinkTargets(document, source).some((target) => target.id === targetId)) {
+        invalidParams("当前组件未绑定该图表联动。")
+    }
+    return getWorkspaceComponentBinding(document, sourceId)
+}
+
 function validateControls(
     controls: readonly WorkspaceControl[],
     table: DatasourceTable,
@@ -180,15 +193,45 @@ function validateFixedFilters(filters: WorkspaceQuery["filters"], table: Datasou
 export function validateWorkspaceComponentBinding(
     binding: ComponentBinding,
     sources: WorkspaceBindingSources,
+    displayMode: DisplayBindingMode = "draft",
+    capture?: (projection: ReturnType<typeof resolveQueryTable>) => void,
 ): "text" | "integer" | undefined {
     const { component, controls, query, row, parent } = binding
-    const { source, inputTable, outputTable } = validateBoundQuery(query, sources)
+    const projection = validateBoundQuery(query, sources)
+    const { source, inputTable, outputTable } = projection
+    capture?.(projection)
+    if ("transforms" in component && component.transforms?.length) {
+        validateTransformBindings(component, query, source.engine, projection)
+    }
+    if (component.type === "table" && "columns" in component) {
+        validateDisplayBinding(component, query, source.engine, projection, displayMode)
+    }
     if (component.type === "chart") {
-        const x = outputTable.columns.find(({ name }) => name === component.xField)
-        const y = outputTable.columns.find(({ name }) => name === component.yField)
-        const type = y && datasourceFieldType(y.type, source.engine)
-        if (!x || x === y || (type !== "integer" && type !== "number")) {
-            throw new ServiceError("invalid_input", "图表需要两个不同的查询结果字段，纵轴须为数值。", "workspace_invalid_chart_binding")
+        const columns = new Map(outputTable.columns.map(({ name, type }) => [name, type]))
+        const measures = [component.yField, ...(component.series ?? []).map(({ field }) => field)]
+        const numeric = (field: string) => {
+            const column = columns.get(field)
+            const type = column && datasourceFieldType(column, source.engine)
+            return type === "integer" || type === "number"
+        }
+        if (!columns.has(component.xField) || measures.some((field) => field === component.xField || !numeric(field))) {
+            throw new ServiceError("invalid_input", "图表横轴和各项指标须绑定不同的输出字段，指标须为数值。", "workspace_invalid_chart_binding")
+        }
+        if (component.chartType === "scatter" && (!numeric(component.xField) ||
+            component.transforms?.some((script) => script.target === component.xField))) {
+            throw new ServiceError("invalid_input", "散点图横轴须绑定未使用显示脚本的数值字段。", "workspace_invalid_chart_binding")
+        }
+        if (component.links?.length) {
+            const type = columns.get(component.xField)!
+            if (!datasourceFieldType(type, source.engine) && !isDateTime(type) && type.trim().toLowerCase() !== "uuid") {
+                invalidParams("联动横轴需要可精确比较的分组字段。")
+            }
+        }
+        if (component.splitBy) {
+            const split = columns.get(component.splitBy)
+            if (!split || (!datasourceFieldType(split, source.engine) && !isDateTime(split) && split.trim().toLowerCase() !== "uuid")) {
+                throw new ServiceError("invalid_input", "系列拆分需要可识别的标量分组字段。", "workspace_invalid_chart_binding")
+            }
         }
     }
     if (component.type === "count" && component.filters?.length) {
@@ -264,6 +307,7 @@ export function validateWorkspaceBindings(
     sources: WorkspaceBindingSources,
     previousQueries?: ReadonlyMap<string, WorkspaceQuery>,
     selectedQueries?: ReadonlySet<string>,
+    displayMode: DisplayBindingMode = "draft",
 ): void {
     for (const query of document.queries) {
         if (selectedQueries && !selectedQueries.has(query.id)) continue
@@ -274,6 +318,6 @@ export function validateWorkspaceBindings(
     for (const component of document.components) {
         if (component.type === "placeholder" || (selectedQueries && !selectedQueries.has(component.queryId))) continue
         const binding = getWorkspaceComponentBinding(document, component.id)
-        validateWorkspaceComponentBinding(binding, sources)
+        validateWorkspaceComponentBinding(binding, sources, displayMode)
     }
 }

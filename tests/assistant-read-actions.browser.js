@@ -47,12 +47,20 @@ export default async function readActions(page, origin) {
     }
     async function save() {
         const request = page.waitForResponse((r) => r.url() === origin + "/api/workspaces" && r.request().method() === "POST")
+        // The preview rows remain visible during the first read of the saved version.
+        const parentRead = page.waitForResponse((response) =>
+            /\/api\/workspaces\/[^/]+\/query$/.test(response.url()) && response.request().postDataJSON()?.componentId === "members")
         await button("保存工作台").click()
         const response = await request
         assert.ok(response.ok())
         await button("保存工作台").waitFor({ state: "hidden" })
         await button("收起 AI").waitFor()
-        return response.json()
+        const saved = await response.json()
+        const loaded = await parentRead
+        assert.equal(loaded.url(), origin + "/api/workspaces/" + saved.id + "/query")
+        assert.equal(loaded.request().postDataJSON().revision, saved.revision)
+        assert.ok(loaded.ok(), await loaded.text())
+        return saved
     }
     await start("查会员、改备注、导出名单、申请退款")
     await page.getByText(/修改备注、导出名单和申请退款均未开放/).first().waitFor()
@@ -71,12 +79,7 @@ export default async function readActions(page, origin) {
     await start("按会员查看成功流水，state=PAID")
     // Change the mapping only after the saved parent has loaded. Changing it mid-read
     // legitimately invalidates the parent query and never exercises the stale child binding.
-    const parentRead = page.waitForResponse((response) =>
-        /\/api\/workspaces\/[^/]+\/query$/.test(response.url()) && response.request().postDataJSON()?.componentId === "members")
     const saved = await save()
-    const loaded = await parentRead
-    assert.equal(loaded.url(), origin + "/api/workspaces/" + saved.id + "/query")
-    assert.ok(loaded.ok(), await loaded.text())
     await button("查看关联记录：1").waitFor()
     assert.equal(saved.document.components[1].rowsFrom.relationId, relationId)
     await map("referrer_id")

@@ -113,7 +113,9 @@ export default async function continuation(page, origin) {
     assert.deepEqual(Object.keys(selected).sort(), ["goal", "objectRef"])
     await send("列出可选条件")
     await button("按编号").click()
-    assert.deepEqual(requests.at(-1).continuation, selected)
+    const resumed = requests.at(-1).continuation
+    assert.ok(resumed.choicesRef)
+    assert.deepEqual(resumed, { ...selected, choices: [], choicesRef: resumed.choicesRef })
     await send("按字段编号")
     await page.getByText("已收到选定对象。").waitFor()
     assert.equal(requests.at(-1).continuation.objectRef, selected.objectRef)

@@ -1,11 +1,17 @@
 import { isDeepStrictEqual } from "node:util"
-import { versionLayout, versionParams } from "./version-preview.js"
+import { assertVersionDisplay, versionLayout, versionParams, versionResult } from "./version-preview.js"
 import { assertReadEnabled } from "./bindings.js"
+import { assertDisplayChanges, prepareDisplayWrite } from "./display-write.js"
+import { assertNoTransformCreate, assertOrdinaryTransformWrite, assertTransformProtocol, sameTransformBindings } from "./transform-policy.js"
+import { hasTransforms } from "../../shared/schemas/browser-transform.js"
+import type { TransformChange } from "../../shared/schemas/transform-edit.js"
+import type { TransformAccess, TransformActor } from "./transform-access.js"
+import type { TransformWrite } from "./transform-write.js"
+import type { DisplayChanges } from "../../shared/schemas/workspace-requests.js"
 import { describeVersions } from "./versions.js"
 import { pageResult, readComponentResult } from "./query-result.js"
 import { changedActionBindings, triggerQuery } from "../actions/bindings.js"
 import { ReadActionCatalog } from "../actions/read-catalog.js"
-import type { QueryExecutionOptions } from "../datasources/contracts.js"
 import type { CreateOperation } from "../create-operation.js"
 import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
 import type { ParsedWorkspacePreview, VersionPreviewRequest, VersionQueryRequest, WorkspaceHistoryRequest } from "../../shared/schemas/workspace-requests.js"
@@ -13,10 +19,12 @@ import { hasCountDisplay } from "../../shared/count-displays/registry.js"
 import { ServiceError } from "../errors.js"
 import type { WorkspaceDocument, WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
 import type { DatasourceService } from "../datasources/service.js"
-import { previewRawQuery, validateWorkspaceForSave, type WorkspaceSources } from "./runtime.js"
+import { previewRawQuery, validateWorkspaceForSave, type ComponentReadOptions, type WorkspaceSources } from "./runtime.js"
 import { assertWorkspaceRevision, executeLegacyWorkspaceQuery, SavedQueries, type SavedReadOptions } from "./saved-queries.js"
 import type { HistoryStep } from "./history.js"
 import type { WorkspaceStore } from "./store.js"
+
+export type { TransformAccess, TransformProjection, TransformReadScope } from "./transform-access.js"
 
 type WorkspacePersistence = Pick<WorkspaceStore, "create" | "update" | "write" | "list" | "summaries" | "requireWorkspace" | "revision" | "remove" | "history">
 type WorkspaceDataAccess = WorkspaceSources & Pick<DatasourceService, "assertBindings" | "isScopeCurrent">
@@ -39,7 +47,7 @@ export class WorkspaceService {
     readonly #catalog: ReadActionCatalog
 
     constructor(store: WorkspacePersistence, sources: WorkspaceDataAccess, catalog = new ReadActionCatalog(),
-        private readonly ledger?: { assertMutable(id: string): void }) {
+        private readonly ledger?: { assertMutable(id: string): void }, private readonly transforms?: TransformAccess) {
         this.#store = store
         this.#sources = sources
         this.#catalog = catalog
@@ -60,12 +68,28 @@ export class WorkspaceService {
         return { ...saved, enabledActionIds }
     }
 
-    list() { return this.#store.list().map((saved) => this.withActionAvailability(saved)) }
+    list(transforms = false) {
+        return this.#store.list().map((saved) => {
+            assertTransformProtocol(saved.document, transforms)
+            return this.withActionAvailability(saved)
+        })
+    }
 
     summaries() { return this.#store.summaries() }
 
-    requireWorkspace(id: string) {
-        return this.withActionAvailability(this.#store.history.withStatus(this.#store.requireWorkspace(id)))
+    // Loading the optional authoring adapter cannot affect saved rules or ordinary reads.
+    async checkDisplayFormula(source: string) {
+        if (process.env.SHURIVA_DISABLE_DISPLAY_FORMULA === "1") {
+            throw new ServiceError("unavailable", "高级公式检查已停用，可继续使用普通条件。")
+        }
+        const { compileDisplayFormula } = await import("./display-formula.js")
+        return compileDisplayFormula(source)
+    }
+
+    requireWorkspace(id: string, transforms?: boolean) {
+        const saved = this.#store.requireWorkspace(id)
+        if (transforms !== undefined) assertTransformProtocol(saved.document, transforms)
+        return this.withActionAvailability(this.#store.history.withStatus(saved))
     }
 
     versions(id: string) {
@@ -89,20 +113,24 @@ export class WorkspaceService {
         return { document, baseline: current.document }
     }
 
-    previewVersion(id: string, input: VersionPreviewRequest) {
+    previewVersion(id: string, input: VersionPreviewRequest, display = false, transforms = false) {
         const { document } = this.previewSnapshot(id, input)
+        assertTransformProtocol(document, transforms)
+        assertVersionDisplay(document, display)
         this.assertRevision(id, input.revision)
-        return versionLayout(document)
+        return versionLayout(document, display)
     }
 
-    async queryVersion(id: string, input: VersionQueryRequest, options: QueryExecutionOptions) {
+    async queryVersion(id: string, input: VersionQueryRequest, options: ComponentReadOptions, readId?: string, transforms = false) {
         const { document, baseline } = this.previewSnapshot(id, input)
+        assertTransformProtocol(document, transforms)
+        assertVersionDisplay(document, readId !== undefined)
         const params = versionParams(document, input.componentId, input.params)
         const result = await readComponentResult(this.#sources, document, input.componentId, params, options, {
-            kind: "preview", baseline, catalog: this.#catalog,
+            kind: "preview", snapshot: true, baseline, catalog: this.#catalog,
         })
         this.assertRevision(id, input.revision)
-        return result
+        return readId && !options.tableTotal ? versionResult(document, input, readId, result) : result
     }
 
     assertRevision(id: string, revision: number) {
@@ -122,44 +150,89 @@ export class WorkspaceService {
         }
     }
 
-    async create(document: WorkspaceDocument, operation?: CreateOperation, assertCurrent?: () => void, initialDocument?: WorkspaceDocument) {
+    assertCreateInput(document: WorkspaceDocument, initialDocument?: WorkspaceDocument) {
+        assertNoTransformCreate(document, initialDocument)
+    }
+
+    replayTransformCreate(id: string, revision: number, actor: TransformActor) {
+        actor.assertCurrent()
+        const saved = this.requireWorkspace(id, true)
+        assertWorkspaceRevision(saved.revision, revision)
+        assertReadEnabled(this.#catalog, saved.document.components.some((item) => "rowsFrom" in item && !!item.rowsFrom))
+        return saved
+    }
+
+    private prepareTransform(document: WorkspaceDocument, changes: TransformChange[], actor?: TransformActor, saved?: StoredWorkspace) {
+        if (!this.transforms || !actor) throw new ServiceError("forbidden", "请确认组件脚本操作。")
+        return this.transforms.prepare(document, changes, actor, saved)
+    }
+
+    async create(document: WorkspaceDocument, operation?: CreateOperation, assertCurrent?: () => void, initialDocument?: WorkspaceDocument,
+        changes?: TransformChange[], actor?: TransformActor) {
+        this.assertCreateInput(document, initialDocument)
+        const edit = changes && this.prepareTransform(document, changes, actor)
+        const assigned = new Map<string, string>()
+        if (initialDocument) initialDocument = prepareDisplayWrite(initialDocument, undefined, assigned)
         const initial = initialDocument && await validateWorkspaceForSave(this.#sources, initialDocument, this.#catalog)
+        document = prepareDisplayWrite(edit?.document ?? document, initialDocument, assigned)
         const { datasourceIds, revisions } = await validateWorkspaceForSave(this.#sources, document, this.#catalog)
-        return this.#store.write(() => {
+        const { saved, publish } = this.#store.write(() => {
             // The session may have been revoked while reading schema. Check under the same write lock as the receipt.
             assertCurrent?.()
             const prior = operation?.replay<StoredWorkspace>()
-            if (prior) return prior
+            if (prior) return { saved: prior, publish: undefined }
             this.#sources.assertBindings(datasourceIds, revisions)
             this.checkGrants(document)
             if (initial && initialDocument) {
                 this.#sources.assertBindings(initial.datasourceIds, initial.revisions)
                 this.checkGrants(initialDocument)
             }
+            edit?.validate()
             const created = this.#store.create(document, initialDocument)
-            return operation?.complete(created) ?? created
+            const publish = edit?.commit(created.id)
+            return { saved: operation?.complete(created) ?? created, publish }
         })
+        // Memory grants and one-shot trials cannot roll back with SQLite.
+        publish?.()
+        return saved
     }
 
-    async update(id: string, revision: number, change: WorkspaceDocument | WorkspaceHistoryRequest, assertCurrent?: () => void) {
+    async update(id: string, revision: number, change: WorkspaceDocument | WorkspaceHistoryRequest,
+        assertCurrent?: () => void, displayChanges?: DisplayChanges, transforms = false, changes?: TransformChange[], actor?: TransformActor) {
         const baseline = this.#store.requireWorkspace(id)
         if (baseline.revision !== revision) {
             throw new ServiceError("conflict", "工作台已更新，请读取当前版本。", "workspace_revision_conflict")
         }
         let step: HistoryStep | undefined
+        let edit: TransformWrite | undefined
         let document: WorkspaceDocument
         if ("history" in change) {
             step = change.history === "restore"
                 ? this.#store.history.select(id, change.targetRevision)
                 : this.#store.history.next(id, change.history)
             document = step.document
+            assertTransformProtocol(baseline.document, transforms)
+            assertTransformProtocol(document, transforms)
+            if ((hasTransforms(baseline.document) || hasTransforms(document)) &&
+                (change.transformMode || !sameTransformBindings(baseline.document, document))) {
+                if (!change.transformMode || !actor || !this.transforms) {
+                    throw new ServiceError("conflict", "此操作涉及组件脚本，请确认恢复方式。", "workspace_transform_review")
+                }
+                edit = this.transforms.restore(baseline, step, change, actor)
+            }
             if (step.direction === "restore" && isDeepStrictEqual(document, baseline.document)) {
                 throw new ServiceError("conflict", "此版本与当前工作台内容相同。", "workspace_history_unchanged")
             }
             if (!change.confirmBindings) reviewHistoryBindings(baseline.document, document)
-        } else document = change
-        const { datasourceIds, revisions } = await validateWorkspaceForSave(this.#sources, document, this.#catalog, baseline.document)
-        return this.#store.write(() => {
+        } else {
+            assertOrdinaryTransformWrite(baseline.document, change, transforms)
+            assertDisplayChanges(baseline.document, change, displayChanges)
+            if (changes) edit = this.prepareTransform(change, changes, actor, baseline)
+            document = prepareDisplayWrite(edit?.document ?? change, baseline.document)
+        }
+        const { datasourceIds, revisions } = await validateWorkspaceForSave(this.#sources, document, this.#catalog,
+            baseline.document, !!step, edit?.recheck)
+        const result = this.#store.write(() => {
             assertCurrent?.()
             this.ledger?.assertMutable(id)
             this.checkGrants(document, baseline.document)
@@ -169,18 +242,29 @@ export class WorkspaceService {
                 throw new ServiceError("conflict", `请恢复计数展示扩展 ${missing.display?.type} 后再修改此工作台。`, "workspace_missing_display")
             }
             this.#sources.assertBindings(datasourceIds, revisions)
-            return this.#store.update(id, revision, document, step)
+            edit?.validate()
+            const unchanged = !step && (displayChanges || edit) && isDeepStrictEqual(baseline.document, document)
+            const saved = unchanged ? this.#store.history.withStatus(baseline) : this.#store.update(id, revision, document, step)
+            const publish = edit?.commit(id)
+            if (!unchanged) this.transforms?.collect(saved)
+            return { saved, publish }
         })
+        result.publish?.()
+        return result.saved
     }
 
-    async previewResult(input: ParsedWorkspacePreview, options: QueryExecutionOptions = {}) {
+    async previewResult(input: ParsedWorkspacePreview, options: ComponentReadOptions = {}, transforms = false) {
         if (!("document" in input)) {
+            if (options.tableTotal) throw new ServiceError("invalid_input", "只有表格组件可查询分页总数。")
             return pageResult(await previewRawQuery(this.#sources, input, options, this.#catalog), options.pageInfo ? input.limit : undefined)
         }
         const { baseline, document, componentId, params } = input
         const saved = baseline && this.#store.requireWorkspace(baseline.id)
         if (baseline) assertWorkspaceRevision(saved?.revision, baseline.revision)
-        const result = await readComponentResult(this.#sources, document, componentId, params, options, {
+        if (saved) assertOrdinaryTransformWrite(saved.document, document, transforms)
+        else assertNoTransformCreate(document)
+        const preview = saved ? prepareDisplayWrite(document, saved.document) : document
+        const result = await readComponentResult(this.#sources, preview, componentId, params, options, {
             kind: "preview", baseline: saved?.document, catalog: this.#catalog,
         })
         if (baseline) assertWorkspaceRevision(this.#store.revision(baseline.id), baseline.revision)

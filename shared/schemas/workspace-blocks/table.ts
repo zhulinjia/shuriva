@@ -1,4 +1,5 @@
-import { computedColumnsSchema } from "./computed.js"
+import { displayPlanSchema } from "./display-plan.js"
+import { layoutShape } from "./layout.js"
 import { tableViewsSchema } from "./table-views.js"
 import { z } from "zod"
 import { compatibleScale, formatOptionsShape } from "./table-format.js"
@@ -32,7 +33,7 @@ const rowsBindingSchema = rowsReferenceSchema.extend({
 })
 
 export { tableColumnFormats } from "./table-format.js"
-const tableColumnSchema = z.strictObject({
+const publicColumn = z.strictObject({
     field: identifier.describe("查询 fields 中的原始输出名，不可改成显示标题。"),
     label: z.string().trim().min(1).max(120).optional().describe("表头显示文字，不改变查询绑定。"),
     ...formatOptionsShape,
@@ -46,18 +47,23 @@ const tableColumnSchema = z.strictObject({
     hint: z.string().trim().max(240).optional(),
 }).refine((item) => !item.format || compatibleScale(item), "显示单位与列格式不匹配。")
     .refine(({ field: _field, ...settings }) => Object.values(settings).some((value) => value !== undefined), "请提供列展示配置。")
+const tableColumnSchema = publicColumn.safeExtend({ displayPlan: displayPlanSchema.optional() })
+export const proposalColumnsSchema = z.array(publicColumn).min(1).max(100)
+    .refine((items) => new Set(items.map(({ field }) => field)).size === items.length, "每个字段只能有一项展示配置。")
 export type WorkspaceTableColumn = z.infer<typeof tableColumnSchema>
 export const tableColumnsSchema = z.array(tableColumnSchema).min(1).max(100)
     .refine((items) => new Set(items.map(({ field }) => field)).size === items.length, "每个字段只能有一项展示配置。")
 
 export const interactiveTable = tableSchema
     .extend({
+        ...layoutShape,
         columns: tableColumnsSchema.optional(),
         views: tableViewsSchema.optional(),
-        computed: computedColumnsSchema.optional(),
         controls: z.array(workspaceControlSchema).max(8).optional(),
         rowsFrom: rowsBindingSchema.optional(),
     })
     .describe("展示列表，可按字段添加运行时筛选控件。")
 
-export const proposalTable = interactiveTable.omit({ views: true }).extend({ rowsFrom: rowsReferenceSchema.optional() })
+export const proposalTable = interactiveTable.omit({ views: true }).extend({
+    columns: proposalColumnsSchema.optional(), rowsFrom: rowsReferenceSchema.optional(),
+})

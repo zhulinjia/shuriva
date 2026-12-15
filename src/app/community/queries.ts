@@ -10,6 +10,20 @@ export const datasourceListQuery = queryOptions({ queryKey: ["live-sources"], qu
 export const providerListQuery = queryOptions({ queryKey: ["live-ai-providers"], queryFn: getAiProviders, retry: false })
 export const workspaceResultsKey = (datasourceId: string) => ["live-workspace-query", datasourceId] as const
 
+// A reset also invalidates pages still visible while a replacement query is pending.
+// Cancelling an individual query (for example, typing a new filter) does not.
+const resetListeners = new Set<(client: QueryClient, datasourceId: string) => void>()
+
+export function onWorkspaceResultsReset(listener: (client: QueryClient, datasourceId: string) => void) {
+    resetListeners.add(listener)
+    return () => { resetListeners.delete(listener) }
+}
+
+export function resetWorkspaceResults(client: QueryClient, id: string) {
+    void client.resetQueries({ queryKey: workspaceResultsKey(id) })
+    for (const listener of resetListeners) listener(client, id)
+}
+
 export const schemaQueryKey = (id: string) => ["datasource-schema", id] as const
 
 export function updateSourcePreferencesCache(client: QueryClient, source: PublicDatasource, preferences: DatasourcePreferences) {
@@ -18,7 +32,7 @@ export function updateSourcePreferencesCache(client: QueryClient, source: Public
     const relationsChanged = JSON.stringify(previous?.preferences.relations) !== JSON.stringify(preferences.relations)
     const scopeChanged = JSON.stringify(previous?.preferences.aiScope) !== JSON.stringify(preferences.aiScope)
     if (relationsChanged || scopeChanged) {
-        void client.resetQueries({ queryKey: workspaceResultsKey(source.id) })
+        resetWorkspaceResults(client, source.id)
     }
     if (previous) client.setQueryData(queryKey, { ...previous, preferences })
 }
@@ -26,5 +40,5 @@ export function updateSourcePreferencesCache(client: QueryClient, source: Public
 export function refreshSourceContent(client: QueryClient, id: string) {
     // After a replacement or rebind, the previous table list and revision cannot be reused.
     void client.resetQueries({ queryKey: schemaQueryKey(id) })
-    void client.resetQueries({ queryKey: workspaceResultsKey(id) })
+    resetWorkspaceResults(client, id)
 }

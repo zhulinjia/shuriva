@@ -8,6 +8,7 @@ import { TableBlock } from "./table"
 import type { BlockType, QueryBlockProps } from "./shared/types"
 
 type SpecialViews = {
+    chart: typeof ChartBlock
     table: typeof TableBlock
     count: typeof CountBlock
     placeholder: typeof PlaceholderBlock

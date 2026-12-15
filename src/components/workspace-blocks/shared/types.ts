@@ -1,20 +1,31 @@
 import type { WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
+import type { VersionDisplay } from "@shared/schemas/workspace-versions"
 
 type Component = Extract<WorkspaceDocument, { version: 2 }>["components"][number]
 type Configs = { [C in Component as C["type"]]: C }
 export type BlockType = keyof Configs
 export type BlockConfig<T extends BlockType> = Configs[T]
 
+export type TransformDisplay =
+    | { state: "ready"; values: readonly (string | number | null | undefined)[]; deadline: number }
+    | { state: "pending" | "paused" | "failed" | "confirmation" }
+
 export type BlockResult = {
+    /** A configured target without a ready display must never use its underlying value. */
+    transforms?: ReadonlyMap<string, TransformDisplay>
+    transformControl?: import("react").ReactNode
+    transformScope?: string
     rows: WorkspaceQueryRow[]
+    /** Present only in read-only history. Marks use the same response row order. */
+    versionDisplay?: VersionDisplay
     hasMore: boolean
     status: "loading" | "paused" | "ready" | "error"
     pending: boolean
     refreshing: boolean
     updatedAt?: number
     refresh: () => void
-    failure?: { message: string; retryable: boolean }
+    failure?: { message: string; retryable: boolean; transient?: boolean }
 }
 
 export type QueryBlockProps<T extends Exclude<BlockType, "placeholder">> = {

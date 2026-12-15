@@ -11,11 +11,13 @@ import type { QueryContext } from "./use-workspace-component"
 
 type RenderRows = (button?: (row: WorkspaceQueryRow) => ReactNode) => ReactNode
 
-export function RefundActionRows({ binding, context, query, params, enabledActionIds, children }: {
+export function RefundActionRows({ binding, context, query, params, keyTransformed, enabledActionIds, ready, children }: {
     binding?: Extract<WorkflowBinding, { operation: "refund.request" }>
     context: QueryContext
     query: WorkspaceQuery
+    keyTransformed: boolean
     params: RefundRequest["params"]
+    ready: boolean
     enabledActionIds?: string[]
     children: RenderRows
 }) {
@@ -34,22 +36,25 @@ export function RefundActionRows({ binding, context, query, params, enabledActio
     const { id, revision } = context.scope.version
     const target = { workspaceId: id, actionId: binding.id, keyField: binding.keyField, query }
     return (
-        <SavedRefundRows key={JSON.stringify([id, revision, binding.id, params])} target={target} revision={revision} params={params}>
+        <SavedRefundRows key={JSON.stringify([id, revision, binding.id])} target={target} keyTransformed={keyTransformed}
+            revision={revision} params={params} ready={ready}>
             {children}
         </SavedRefundRows>
     )
 }
 
-function SavedRefundRows({ target, revision, params, children }: {
+function SavedRefundRows({ target, keyTransformed, revision, params, ready, children }: {
     target: WorkflowTarget & { keyField: string }
+    keyTransformed: boolean
     revision: number
     params: RefundRequest["params"]
+    ready: boolean
     children: RenderRows
 }) {
-    const { view, prepare, submit, check, cancel } = useRefundAction(target, revision, params)
+    const { view, prepare, submit, check, cancel } = useRefundAction(target, revision, params, ready)
     const trigger = useRef<HTMLButtonElement>(null)
     const heading = useRef<HTMLHeadingElement>(null)
-    const preview = view.step === "review" || view.step === "submitting" ? view.preview : undefined
+    const preview = (ready && view.step === "review") || view.step === "submitting" ? view.preview : undefined
     const busy = view.step === "submitting"
     return (
         <>
@@ -58,8 +63,9 @@ function SavedRefundRows({ target, revision, params, children }: {
                 const key = row[target.keyField]
                 if (typeof key !== "number" || !Number.isSafeInteger(key) || key <= 0) return <span>退款记录标识不可用</span>
                 return (
-                    <Button type="button" size="sm" variant="outline" aria-haspopup="dialog" aria-label={`申请退款（沙箱）：${key}`}
-                        disabled={view.step !== "idle" && view.step !== "review"}
+                    <Button type="button" size="sm" variant="outline" aria-haspopup="dialog"
+                        aria-label={keyTransformed ? "申请退款（沙箱）" : `申请退款（沙箱）：${key}`}
+                        disabled={!ready || (view.step !== "idle" && view.step !== "review")}
                         onClick={(event) => {
                             trigger.current = event.currentTarget
                             void prepare(key)

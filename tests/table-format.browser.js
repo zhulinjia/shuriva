@@ -47,4 +47,27 @@ export default async function tableFormat(page, origin) {
     await page.reload()
     await alpha.getByText(/0\.01/).waitFor()
     assert.equal(await page.getByRole("columnheader", { name: "status" }).count(), 0)
+
+    const grouped = await page.request.post(origin + "/api/workspaces", { headers, data: {
+        version: 2, title: "统计格式验收",
+        queries: [{ id: "q", datasourceId: source.id, table: "records", fields: ["volume"],
+            aggregates: [{ field: "id", fn: "count", as: "volume" }] }],
+        components: [{ id: "counts", type: "table", title: "总数", queryId: "q" }],
+    } })
+    assert.equal(grouped.status(), 201, await grouped.text())
+    const initial = await grouped.json()
+    await page.goto(origin + "/community?workspace=" + initial.id)
+    await button("列设置").click()
+    await button("设置列 volume").click()
+    await page.getByText("表头与格式", { exact: true }).click()
+    const format = page.getByLabel("显示格式", { exact: true })
+    assert.equal(await format.locator("option[value=currency],option[value=percent],option[value=date]").count(), 0)
+    await format.selectOption("number")
+    assert.deepEqual(await page.getByLabel("显示单位").locator("option").allTextContents(), ["原单位"])
+    await page.getByLabel("小数位").selectOption("0")
+    const saveCount = page.waitForResponse((r) => r.request().method() === "PUT" && r.url().endsWith("/" + initial.id))
+    await button("保存列格式到工作台").click()
+    const updated = await saveCount
+    assert.equal(updated.status(), 200, await updated.text())
+    assert.deepEqual((await updated.json()).document.queries, initial.document.queries)
 }

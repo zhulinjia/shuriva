@@ -51,10 +51,13 @@ export default async function assistantRepair(page, origin) {
     }
 
     const repeated = await submit("重复读取记录结构", 3)
-    assert.equal(repeated.code, "ai_no_progress")
-    assert.equal(repeated.stage, "tool")
-    assert.equal(repeated.action, "retry")
+    assert.deepEqual(repeated.blocks.map(({ kind }) => kind), ["evidence", "question"])
+    assert.equal(repeated.blocks[0].ref, "r1")
+    await page.getByText(/请补充要使用的字段或统计口径/).waitFor()
+    assert.equal(await button("重试本次请求").count(), 0)
+    assert.equal(await button("保存工作台").count(), 0)
     const failed = await submit("连续两次缺少记录标题", 3)
+    assert.equal(turns[1].continuation?.goal, "重复读取记录结构")
     assert.equal(failed.code, "ai_invalid_workspace")
     assert.equal(failed.stage, "validation")
     assert.equal(failed.action, "retry")

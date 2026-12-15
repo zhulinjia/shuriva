@@ -23,11 +23,19 @@ function failure(error: unknown) {
     return "暂时无法核对退款申请，请稍后重试。"
 }
 
-export function useRefundAction(target: WorkflowTarget & { keyField: string }, revision: number, params: RefundRequest["params"]) {
+export function useRefundAction(target: WorkflowTarget & { keyField: string }, revision: number, params: RefundRequest["params"], ready: boolean) {
     const storageKey = `shuriva:refund:${target.workspaceId}:${revision}:${target.actionId}`
     const [view, setView] = useState<View>(() => restoreExecution(storageKey, "unknown"))
     const running = useRef<AbortController | null>(null)
     useEffect(() => () => running.current?.abort(), [])
+
+    // Changing pages invalidates an outstanding preview, never a submitted execution.
+    if (!ready && (view.step === "preparing" || view.step === "review")) setView({ step: "idle" })
+    useEffect(() => {
+        if (ready || view.step !== "idle") return
+        running.current?.abort()
+        running.current = null
+    }, [ready, view.step])
 
     const expiresAt = view.step === "review" ? view.preview.expiresAt : undefined
     useEffect(() => {
@@ -39,18 +47,18 @@ export function useRefundAction(target: WorkflowTarget & { keyField: string }, r
     }, [expiresAt])
 
     async function prepare(key: number) {
-        if (view.step !== "idle" || running.current) return
+        if (!ready || view.step !== "idle" || running.current) return
         const controller = new AbortController()
         running.current = controller
         setView({ step: "preparing", key })
         try {
             const input = { revision, params, key, idempotencyKey: createClientId() }
             const preview = await prepareRefund(target, input, AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]))
-            setView({ step: "review", preview, input })
+            if (!controller.signal.aborted) setView({ step: "review", preview, input })
         } catch (error) {
-            setView({ step: "idle", error: failure(error) })
+            if (!controller.signal.aborted) setView({ step: "idle", error: failure(error) })
         } finally {
-            running.current = null
+            if (running.current === controller) running.current = null
         }
     }
 
@@ -85,7 +93,7 @@ export function useRefundAction(target: WorkflowTarget & { keyField: string }, r
     }
 
     function submit() {
-        if (view.step !== "review" || running.current) return
+        if (!ready || view.step !== "review" || running.current) return
         const { input, preview } = view
         if (Date.now() >= preview.expiresAt) return setView({ step: "idle", error: expired })
         try {

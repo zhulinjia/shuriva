@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button"
 import { isSelectableParentKey, type WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import type { Controls } from "../shared/control-values"
+import type { BlockConfig } from "../shared/types"
 
 export type RelatedRows = {
     keyField: string
@@ -12,8 +13,9 @@ export type RelatedRows = {
     select: (parent?: WorkspaceRuntimeParams["parent"]) => void
 }
 
-export function RowActions({ row, relatedRows, controls, detailField, onDetail, children }: {
+export function RowActions({ row, relatedRows, controls, detailField, onDetail, children, transforms }: {
     row: WorkspaceQueryRow
+    transforms?: BlockConfig<"table">["transforms"]
     relatedRows?: RelatedRows
     controls: Controls
     detailField?: string
@@ -32,11 +34,11 @@ export function RowActions({ row, relatedRows, controls, detailField, onDetail, 
                     type="button"
                     size="sm"
                     variant={active ? "secondary" : "outline"}
-                    aria-label={`查看关联记录：${parentKey}`}
+                    aria-label={transforms?.some(({ target }) => target === relatedRows.keyField) ? "查看关联记录" : `查看关联记录：${parentKey}`}
                     aria-pressed={active}
                     onClick={() => relatedRows.select(active ? undefined : { key: parentKey, controls })}
                 >
-                    {active ? "取消选择" : "查看关联"}
+                    {active ? "收起关联" : "查看关联"}
                 </Button>
             )}
             {detailKey !== undefined && (
@@ -45,7 +47,7 @@ export function RowActions({ row, relatedRows, controls, detailField, onDetail, 
                     size="sm"
                     variant="ghost"
                     aria-haspopup="dialog"
-                    aria-label={`查看详情：${detailKey}`}
+                    aria-label={transforms?.some(({ target }) => target === detailField) ? "查看详情" : `查看详情：${detailKey}`}
                     onClick={(event) => onDetail(detailKey, event.currentTarget)}
                 >
                     查看详情

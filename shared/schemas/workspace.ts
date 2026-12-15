@@ -1,13 +1,17 @@
-import { validateComputedReferences } from "./workspace-blocks/computed.js"
+import { chartTypeIssue } from "./workspace-blocks/chart.js"
+import { supportsColumnFormat, supportsValueFormat } from "./workspace-blocks/value-format.js"
+import { statisticFields } from "./workspace-blocks/statistic-labels.js"
 import { reservedConditions, validateViewReferences } from "./workspace-blocks/table-views.js"
 import { z } from "zod"
+import { transformAllowed, transformLimits, transformShape } from "./browser-transform.js"
 import { compatibleScale, validateFormatReferences } from "./workspace-blocks/table-format.js"
 import { actionBindingSchema, actionReferenceSchema } from "./action-binding.js"
 import { supportsWorkspaceControl } from "../workspace-controls.js"
 import type { CountDisplayConfig } from "../count-displays/definition.js"
 import { installedCountDisplaySchema } from "./count-display.js"
+import { displayLimits, planSize } from "./workspace-blocks/display-plan.js"
 import { interactiveTable, makeWorkspaceBlockSchema, proposalTable, workspaceComponentSchema } from "./workspace-blocks/index.js"
-import { isPlainRowsQuery, querySchema } from "./workspace-query.js"
+import { isPlainRowsQuery, querySchema, WORKSPACE_QUERY_FILTER_LIMIT } from "./workspace-query.js"
 
 export {
     countSchema,
@@ -44,20 +48,45 @@ const documentShape = {
     queries: documentQueries(querySchema),
 }
 
-function buildDocument<T extends typeof interactiveTable | typeof proposalTable>(display: z.ZodType<CountDisplayConfig>, table: T) {
-    const component = makeWorkspaceBlockSchema(display, table)
+function buildDocument<T extends typeof interactiveTable | typeof proposalTable, S extends z.ZodRawShape>(
+    display: z.ZodType<CountDisplayConfig>, table: T, extra: S,
+) {
+    const component = makeWorkspaceBlockSchema(display, table, extra)
     return z.strictObject({ ...documentShape, version: z.literal(2), components: z.array(component).min(1).max(40) })
 }
 
-export const workspaceProposalSchema = buildDocument(installedCountDisplaySchema, proposalTable).extend({
+export const workspaceProposalSchema = buildDocument(installedCountDisplaySchema, proposalTable, {}).extend({
     actions: z.array(actionReferenceSchema).max(20).optional(),
 })
 
 export function makeInteractiveDocument(display: z.ZodType<CountDisplayConfig>) {
-    return buildDocument(display, interactiveTable).extend({ actions: z.array(actionBindingSchema).max(20).optional() })
+    return buildDocument(display, interactiveTable.extend(transformShape), transformShape).extend({ actions: z.array(actionBindingSchema).max(20).optional() })
 }
 
 export const interactiveDocument = makeInteractiveDocument(installedCountDisplaySchema)
+
+type LinkScope = Pick<z.infer<typeof interactiveDocument>, "queries" | "components" | "actions">
+type LinkSource = Extract<LinkScope["components"][number], { type: "chart" }>
+
+// A linked chart can only narrow independent views of the same physical dataset.
+export function chartLinkTargets(document: LinkScope, source: LinkSource) {
+    const base = document.queries.find((q) => q.id === source.queryId)
+    if (!base || base.lookup || base.having?.length || base.groupBy?.length !== 1 || base.groupBy[0] !== source.xField ||
+        source.transforms?.length || source.splitBy || document.components.some((c) => c.type === "chart" && c.links?.includes(source.id))) return []
+    const excluded = new Set(document.actions?.map((a) => a.trigger.componentId))
+    for (const c of document.components) {
+        if (c.type === "table" && c.rowsFrom) excluded.add(c.rowsFrom.componentId)
+        if (c.type === "detail" && c.rowFrom) excluded.add(c.rowFrom.componentId)
+        if (c.type === "count" && c.filtersFrom) excluded.add(c.filtersFrom.tableId)
+    }
+    return document.components.filter((c) => {
+        if ((c.type !== "chart" && c.type !== "table") || c.id === source.id || excluded.has(c.id) || c.transforms?.length) return false
+        if (c.type === "chart" ? c.links?.length : c.rowsFrom) return false
+        const q = document.queries.find((item) => item.id === c.queryId)
+        return q && q.datasourceId === base.datasourceId && q.table === base.table && !q.lookup &&
+            (c.type !== "table" || isPlainRowsQuery(q))
+    })
+}
 
 export function validateReferences(document: Pick<z.infer<typeof interactiveDocument>, "queries" | "components" | "actions">, context: z.RefinementCtx) {
     const queries = new Map(document.queries.map((query) => [query.id, query]))
@@ -80,6 +109,8 @@ export function validateReferences(document: Pick<z.infer<typeof interactiveDocu
         triggers.add(target)
     }
 
+    const transformIds = new Set<string>()
+    let displayBytes = 0
     const linkedTables = new Set<string>()
     for (const [index, component] of document.components.entries()) {
         if (component.type === "placeholder") continue
@@ -88,6 +119,67 @@ export function validateReferences(document: Pick<z.infer<typeof interactiveDocu
         if (!query) {
             context.addIssue({ code: "custom", path: [...path, "queryId"], message: `Unknown query: ${component.queryId}` })
             continue
+        }
+        if ("transforms" in component && component.transforms) {
+            const targets = new Set<string>()
+            for (const binding of component.transforms) {
+                if (transformIds.has(binding.id) || transformIds.size >= transformLimits.sources || targets.has(binding.target)
+                    || !transformAllowed(component, query, binding)) {
+                    context.addIssue({ code: "custom", path: [...path, "transforms"], message: "脚本与当前组件字段或显示规则不匹配。" })
+                    break
+                }
+                targets.add(binding.target)
+                transformIds.add(binding.id)
+            }
+        }
+        if (component.type === "chart") {
+            if (component.links) {
+                const targets = new Set(chartLinkTargets(document, component).map((c) => c.id))
+                if (new Set(component.links).size !== component.links.length || component.links.some((id) => !targets.has(id))) {
+                    context.addIssue({ code: "custom", path: [...path, "links"], message: "图表仅可按一个分组维度联动同库同表的独立图表或明细表，不能重复或串联。" })
+                }
+            }
+            const stats = component.analysis
+            const aggregate = query.aggregates?.find((item) => item.as === component.yField)
+            if (stats && (component.transforms?.length ||
+                ((stats.cumulative || stats.movingAverage) && query.timeBucket?.as !== component.xField) ||
+                ((stats.cumulative || stats.share) && (!aggregate || !["sum", "count"].includes(aggregate.fn))))) {
+                context.addIssue({ code: "custom", path: [...path, "analysis"], message: "仅普通求和或计数可累计、算占比。移动平均及累计需时间轴，分析不可与显示脚本混用。" })
+            }
+            const issue = chartTypeIssue(component)
+            if (issue) context.addIssue({ code: "custom", path: [...path, "chartType"], message: issue })
+            const { series = [], splitBy, xField, yField } = component
+            const keys = [xField, yField, ...series.map((s) => s.field)]
+            if (new Set(keys).size !== keys.length || series.some((s) => !query.fields.includes(s.field) ||
+                s.format && !supportsValueFormat(query, s.field, s.format, true))) {
+                context.addIssue({ code: "custom", path: [...path, "series"], message: "图表系列需要互不重复的查询输出和对应数值格式。" })
+            }
+            if (splitBy && (series.length || keys.includes(splitBy) || !query.fields.includes(splitBy) ||
+                !query.groupBy?.includes(splitBy) || !(query.groupBy.includes(xField) || query.timeBucket?.as === xField))) {
+                context.addIssue({ code: "custom", path: [...path, "splitBy"], message: "系列拆分需要另一个已输出的分组维度，且只支持一个数值指标。" })
+            }
+        }
+        if (component.type === "chart" && component.time) {
+            const { range, from, to, unit } = component.time
+            const badRange = range === "custom" ? !from || !to || from > to : from !== undefined || to !== undefined
+            if (badRange || (range !== "all" && query.filters.length > WORKSPACE_QUERY_FILTER_LIMIT - 2) || query.timeBucket?.as !== component.xField || (component.transforms?.length && unit && unit !== "day")) {
+                context.addIssue({ code: "custom", path: [...path, "time"], message: "时间设置需要日期分组横轴和有效区间，已绑定脚本的图表只允许按日统计。" })
+            }
+        }
+        if (component.type === "metric" || component.type === "chart") {
+            const field = component.type === "metric" ? component.field : component.yField
+            if (component.valueFormat && !supportsValueFormat(query, field, component.valueFormat, component.type === "chart")) {
+                context.addIssue({ code: "custom", path: [...path, "valueFormat"], message: "显示格式与统计口径不匹配。" })
+            }
+            if (component.type === "chart" && component.xFormat && !supportsValueFormat(query, component.xField, component.xFormat)) {
+                context.addIssue({ code: "custom", path: [...path, "xFormat"], message: "横轴格式与字段不匹配。" })
+            }
+        }
+        if ((component.type === "metric" || component.type === "chart") && component.fieldLabels) {
+            const allowed = statisticFields(component, query)
+            if (component.fieldLabels.some(({ field }) => !allowed.has(field))) {
+                context.addIssue({ code: "custom", path: [...path, "fieldLabels"], message: "统计显示名只能对应当前展示中的字段。" })
+            }
         }
         if (component.type === "metric" && !query.fields.includes(component.field)) {
             context.addIssue({ code: "custom", path: [...path, "field"], message: `Metric field is not in its query: ${component.field}` })
@@ -105,17 +197,24 @@ export function validateReferences(document: Pick<z.infer<typeof interactiveDocu
                 context.addIssue({ code: "custom", path: [...path, "filtersFrom"], message: "计数卡只能共享同一查询的表格已声明的筛选控件。" })
             }
         }
-        if (component.type === "table" && !validateComputedReferences(component.computed, query.fields, Boolean(query.lookup))) {
-            context.addIssue({ code: "custom", path: [...path, "computed"], message: "计算列必须使用不重名的标识和本表的查询字段。" })
-        }
-        if (component.type === "table" && component.columns?.some(({ field }) =>
-            !query.fields.includes(field) && !component.computed?.some((column) => field === column.field))) {
+        if (component.type === "table" && component.columns?.some(({ field }) => !query.fields.includes(field))) {
             context.addIssue({ code: "custom", path: [...path, "columns"], message: "列展示只能绑定该表格已有的查询输出字段。" })
         }
         if (component.type === "table" && !validateViewReferences(component.views, query.fields, reservedConditions(query.filters.length, component.controls))) {
             context.addIssue({ code: "custom", path: [...path, "views"], message: "请检查视图中的列和筛选范围。" })
         }
         if (component.type === "table" && component.columns) {
+            for (const column of component.columns) {
+                if (!column.displayPlan) continue
+                displayBytes += planSize(column.displayPlan)
+                if (displayBytes > displayLimits.documentBytes) {
+                    context.addIssue({ code: "custom", path, message: "工作台显示规则过多，请减少规则或缩短文字。" })
+                    return
+                }
+            }
+            if (component.columns.some((column) => !supportsColumnFormat(query, column))) {
+                context.addIssue({ code: "custom", path: [...path, "columns"], message: "列显示格式与统计口径不匹配。" })
+            }
             if (!component.columns.every(compatibleScale)) context.addIssue({ code: "custom", path, message: "列格式不支持所选单位。" })
             if (!validateFormatReferences(component.columns, query.fields)) {
                 context.addIssue({ code: "custom", path: [...path, "columns"], message: "条件格式只能使用本表已输出的字段。" })

@@ -109,6 +109,17 @@ test("evidence distinguishes complete Chinese values and field-specific NULL ass
     assert.equal(check("只统计待付款订单号", "status", "待付款"), false)
     assert.equal(check("备注为空，且状态为已付款", "状态", null), false)
     assert.equal(check("备注为空，且状态为已付款", "备注", null), true)
+    for (const text of ["paidAt 非空", "只统计 paidAt 非空 的记录", "paidAt != null", "paidAt=非空", "paidAt IS NOT NULL"]) {
+        assert.equal(check(text, "paidAt", null, "ne"), true)
+        assert.equal(check(text, "paidAt", null), false)
+    }
+    assert.equal(check("paidAt = null", "paidAt", null), true)
+    assert.equal(check("paidAt = 'null'", "paidAt", null), false)
+    assert.equal(check("paidAt != null", "createdAt", null, "ne"), false)
+    assert.equal(check("会员充值金额", "paidAt", null, "ne"), false)
+    assert.equal(check("不考虑 paidAt 非空", "paidAt", null, "ne"), false)
+    assert.equal(check("paid.(time) 非空", "paid.(time)", null, "ne"), true)
+    assert.equal(check("paidXtime 非空", "paid.(time)", null, "ne"), false)
     assert.equal(check("名称为空值，且状态非空", "名称", null), true)
     assert.equal(check("名称为空值，且状态非空", "名称", null, "ne"), false)
     assert.equal(check("名称为空值，且状态非空", "状态", null, "ne"), true)

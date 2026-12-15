@@ -3,21 +3,25 @@ import { resolveQueryTable } from "../datasources/query.js"
 import { ServiceError } from "../errors.js"
 import { matchesEdit, type EditTarget } from "../workspaces/editing/operations.js"
 import { getWorkspaceComponentBinding, validateWorkspaceComponentBinding, validateWorkspaceBindings, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
-import { confirmsControlDefault, mentionsCountFilterValue } from "./count-filter-evidence.js"
+import { confirmsControlDefault, mentionsCountFilterValue, nullFilterDecision } from "./count-filter-evidence.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 import { restoreFilters, type redactFilters } from "./workspace-filter-values.js"
 
 const TEMPLATE_VARIABLE = /^\{\{\s*[\p{L}_][\p{L}\p{N}_.-]*\s*\}\}$/u
 const DRAFT_SCHEMA_PROPERTIES = new Set([
-    "width", "order", "pin", "hidden", "wrap", "align", "group", "hint",
+    "editPlan", "fieldLabels", "layout", "width", "order", "pin", "hidden", "wrap", "align", "group", "hint",
     "precision", "currency", "scale", "timeZone", "dictionary", "rules", "color", "when", "scope", "join", "compareField", "values", "bold", "icon",
     "version", "title", "description", "queries", "components", "id", "datasourceId", "table", "fields",
     "filters", "field", "operator", "value", "orderBy", "direction", "limit", "offset", "type", "queryId",
     "columns", "format", "controls", "label", "valueType", "rowsFrom", "operation", "rowFrom", "componentId", "keyField", "filtersFrom", "tableId", "controlIds",
     "display", "props", "defaultValue", "lookup", "relationId", "as", "operations", "actions", "trigger", "event",
     "groupBy", "having", "timeBucket", "unit", "aggregates", "fn", "distinct", "chartType", "xField", "yField",
+    "time", "range", "from", "to", "fill", "series", "splitBy", "axis", "mark",
+    "appearance", "legend", "grid", "labels", "smooth", "height", "palette", "xTitle", "yTitle",
+    "analysis", "comparison", "cumulative", "movingAverage", "summary", "top", "share", "target", "warning", "anomaly", "links",
 ])
 const BINDING_PROBLEM_PATHS: Record<string, readonly string[]> = {
+    workspace_invalid_params: ["queries"],
     workspace_invalid_chart_binding: ["components", "yField"],
     workspace_invalid_query: ["components", "queryId"],
     workspace_source_unavailable: ["queries", "datasourceId"],
@@ -44,7 +48,7 @@ export function checkDraft(
     candidate: unknown,
     redacted: ReturnType<typeof redactFilters>,
     sources: WorkspaceBindingSources,
-    { instruction, goal, clarification }: DraftRequest,
+    { instruction }: DraftRequest,
     targetComponentId?: string,
     previousQueries?: ReadonlyMap<string, WorkspaceQuery>,
     target?: EditTarget,
@@ -73,7 +77,14 @@ export function checkDraft(
     }
     let document
     try {
-        document = restoreFilters(parsed.data, redacted.values, { instruction, targetComponentId })
+        // Only a replayed removal can retire the deleted owner's private filters.
+        // A batch that also adds a replacement must still preserve every token.
+        const removing = target?.type === "structure" && target.operations.some((op) => op.type === "component.remove")
+            && !target.operations.some((op) => op.type === "component.add" || op.type === "query.add")
+        const values = removing ? new Map([...redacted.values].filter(([, { kind, owner }]) =>
+            (kind === "query" || kind === "having" ? parsed.data.queries : parsed.data.components).some(({ id }) => id === owner),
+        )) : redacted.values
+        document = restoreFilters(parsed.data, values, { instruction, targetComponentId })
     } catch {
         return { issues: [{ code: "invalid_filter", path: ["queries"], message: "请保留原筛选占位符与其查询、字段和运算的绑定。" }] }
     }
@@ -86,22 +97,60 @@ export function checkDraft(
         const path = reason && Object.hasOwn(BINDING_PROBLEM_PATHS, reason) ? BINDING_PROBLEM_PATHS[reason]! : []
         return { issues: [{ code: "invalid_binding", path, message }] }
     }
-    // Each user message can establish a literal for a new count filter.
-    // Only this turn's instruction can authorize removing or replacing a protected value above.
-    const statements = [instruction, goal, clarification].filter((text): text is string => !!text)
-    const issues = checkGeneratedFilters(parsed.data, redacted, sources, statements, targetComponentId)
+    const issues = checkRangeControls(parsed.data, redacted.current, targetComponentId)
     if (issues.length) return { issues }
     return { document, proposed: parsed.data }
+}
+
+function confirmedFilter(statements: string[], filter: WorkspaceQuery["filters"][number], note?: string | false) {
+    for (const text of statements) {
+        if (filter.value !== null) {
+            if (mentionsCountFilterValue(text, filter)) return true
+        } else {
+            const decision = nullFilterDecision(text, filter)
+            if (decision !== undefined) return decision
+        }
+    }
+    return !!note && mentionsCountFilterValue(note.slice(0, 350), filter, true)
+}
+
+// SQL NULL is a predicate, not a scalar value for the user to supply.
+function nullQuestion(table: string, filter: WorkspaceQuery["filters"][number], path: WorkspaceDraftIssue["path"]): WorkspaceDraftIssue {
+    const { field, operator } = filter
+    const condition = field + (operator === "ne" ? " 非空" : " 为空")
+    const labels = ["只统计 " + condition + "的记录", "不按 " + field + " 筛选"]
+    return {
+        code: "unconfirmed_query_value", path,
+        message: `统计「${table}」时，是否只包含「${condition}」的记录？可以直接说明统计范围，无需填写具体值。`,
+        options: labels.every((label) => label.length <= 255) ? labels.map((label) => ({ label })) : [],
+    }
 }
 
 /** Validate new literals only after the plan has passed both visibility and observation checks. */
 export function unconfirmedQueryValue(
     proposed: WorkspaceDocument, protectedValues: ReturnType<typeof redactFilters>["values"],
-    sources: WorkspaceBindingSources, request: DraftRequest,
+    sources: WorkspaceBindingSources, request: DraftRequest, targetComponentId?: string,
 ): WorkspaceDraftIssue | undefined {
-    const statements = [request.instruction, request.goal, request.clarification].filter((item): item is string => !!item)
+    const statements = [request.instruction, ...(request.clarification?.split("\n").reverse() ?? []), request.goal].filter((item): item is string => !!item)
     if (proposed.version === 2) {
         for (const [index, component] of proposed.components.entries()) {
+            if (targetComponentId && component.id !== targetComponentId) continue
+            if (component.type === "count" && component.filters?.length) {
+                const query = proposed.queries.find((item) => item.id === component.queryId)!
+                const source = sources.get(query.datasourceId)!
+                const { table } = resolveQueryTable(query, source.tables, source.engine, source.relations)
+                for (const [position, filter] of component.filters.entries()) {
+                    if (typeof filter.value === "string" && protectedValues.has(filter.value)) continue
+                    const path = ["components", index, "filters", position, "value"]
+                    if (typeof filter.value === "string" && TEMPLATE_VARIABLE.test(filter.value.trim())) {
+                        return { code: "invalid_filter", path, message: "计数卡专属筛选需要具体值。" }
+                    }
+                    const note = table.columns.find(({ name }) => name === filter.field)?.description
+                    if (confirmedFilter(statements, filter, note)) continue
+                    if (filter.value === null) return nullQuestion(query.table, filter, path)
+                    return { code: "unconfirmed_filter_value", path, message: "请根据用户原文或该字段的授权说明确认实际存储值。" }
+                }
+            }
             if (component.type !== "table") continue
             for (const [position, control] of (component.controls ?? []).entries()) {
                 const { defaultValue: value, field } = control
@@ -114,6 +163,7 @@ export function unconfirmedQueryValue(
             }
         }
     }
+    if (targetComponentId) return
     for (const [index, query] of proposed.queries.entries()) {
         const source = sources.get(query.datasourceId)!
         const { table } = resolveQueryTable(query, source.tables, source.engine, source.relations)
@@ -121,51 +171,28 @@ export function unconfirmedQueryValue(
             for (const [position, filter] of (query[clause] ?? []).entries()) {
                 if (typeof filter.value === "string" && protectedValues.has(filter.value)) continue
                 const note = clause === "filters" && table.columns.find(({ name }) => name === filter.field)?.description
-                if (statements.some((text) => mentionsCountFilterValue(text, filter))
-                    || (note && mentionsCountFilterValue(note.slice(0, 350), filter, true))) continue
+                if (confirmedFilter(statements, filter, note)) continue
+                const path = ["queries", index, clause, position, "value"]
+                if (filter.value === null) return nullQuestion(query.table, filter, path)
                 return {
-                    code: "unconfirmed_query_value", path: ["queries", index, clause, position, "value"],
+                    code: "unconfirmed_query_value", path,
                     message: clause === "having"
                         ? `请确认「${query.table}」的汇总列「${filter.field}」应使用什么筛选阈值？`
-                        : `要筛选「${query.table}」的记录，字段「${filter.field}」应取什么值？请用“字段名=实际值”补充。`,
+                        : `要筛选「${query.table}」的记录，字段「${filter.field}」应取什么值？也可以说明不需要这项筛选。`,
                 }
             }
         }
     }
 }
 
-function checkGeneratedFilters(
-    candidate: WorkspaceDocument,
-    redacted: ReturnType<typeof redactFilters>,
-    sources: WorkspaceBindingSources,
-    statements: readonly string[],
-    targetComponentId?: string,
+function checkRangeControls(
+    candidate: WorkspaceDocument, current: WorkspaceDocument | null, targetComponentId?: string,
 ): WorkspaceDraftIssue[] {
-    const { current } = redacted
     const issues: WorkspaceDraftIssue[] = []
     if (candidate.version !== 2) return issues.slice(0, 10)
 
     for (const [index, component] of candidate.components.entries()) {
         if (targetComponentId && component.id !== targetComponentId) continue
-        if (component.type === "count" && component.filters?.length) {
-            const query = candidate.queries.find(({ id }) => id === component.queryId)
-            const source = query && sources.get(query.datasourceId)
-            const table = source && query && resolveQueryTable(query, source.tables, source.engine, source.relations).table
-            for (const [filterIndex, filter] of component.filters.entries()) {
-                const value = filter.value
-                // Bound tokens have already been restored and type-checked by checkDraft.
-                if (typeof value === "string" && redacted.values.has(value)) continue
-                const column = table?.columns.find(({ name }) => name === filter.field)
-                const placeholder = typeof value === "string" && TEMPLATE_VARIABLE.test(value.trim())
-                if (placeholder || (!statements.some((text) => mentionsCountFilterValue(text, filter)) && !mentionsCountFilterValue(column?.description ?? "", filter, true))) {
-                    issues.push({
-                        code: placeholder ? "invalid_filter" : "unconfirmed_filter_value",
-                        path: ["components", index, "filters", filterIndex, "value"],
-                        message: "计数卡专属筛选需要具体值。请根据用户原文或该字段的授权说明确认实际存储值。",
-                    })
-                }
-            }
-        }
         if (component.type !== "table" || !component.controls?.some(({ operator }) => operator === "range")) continue
         const previous = current?.version === 2 && current.components.find(({ id }) => id === component.id)
         const previousQuery = previous && previous.type === "table" && current?.queries.find(({ id }) => id === previous.queryId)

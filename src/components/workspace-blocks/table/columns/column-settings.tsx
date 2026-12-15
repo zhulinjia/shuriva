@@ -1,6 +1,7 @@
 import { useState } from "react"
 import { ArrowDown, ArrowUp, ChevronDown, Columns3, Pin, RotateCcw } from "lucide-react"
-import type { WorkspaceTableColumn as Column } from "@shared/schemas/workspace"
+import type { WorkspaceQuery, WorkspaceTableColumn as Column } from "@shared/schemas/workspace"
+import type { BlockConfig, BlockResult } from "../../shared/types"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Input } from "@/components/ui/input"
@@ -9,16 +10,21 @@ import { Sheet, SheetClose, SheetContent, SheetDescription, SheetHeader, SheetTi
 import { clampWidth, maxWidth, minWidth } from "./preferences"
 import type { TableLayout } from "./use-table-layout"
 import { FormatSettings } from "./format-settings"
+import type { DisplayFormulaTools } from "./display-formula-types"
 
 type SettingsProps = {
     layout: TableLayout
-    originals?: readonly string[]
+    query: WorkspaceQuery
+    result: BlockResult
+    formula?: DisplayFormulaTools
+    transforms?: BlockConfig<"table">["transforms"]
     onLayoutCommit?: (columns: Column[]) => void
     onFormat?: (column: Column) => void
 }
 
-function ColumnOptions({ column, layout, onFormat }: SettingsProps & { column: Column }) {
+function ColumnOptions({ column, layout, query, result, formula, onFormat, transforms }: SettingsProps & { column: Column }) {
     const { field, label = field } = column
+    const scripted = transforms?.some(({ target }) => target === field)
     return (
         <div className="grid grid-cols-2 items-end gap-3 rounded-md bg-muted/40 p-3 text-xs">
             <label className="grid gap-1">
@@ -75,12 +81,13 @@ function ColumnOptions({ column, layout, onFormat }: SettingsProps & { column: C
                 />
                 自动换行
             </label>
-            {onFormat && <FormatSettings column={column} onSave={(patch) => onFormat({ field, ...patch })} />}
+            {onFormat && <FormatSettings key={scripted ? "header" : "format"} scripted={scripted} column={column}
+                columns={layout.columns} query={query} result={result} formula={formula} onSave={(patch) => onFormat({ field, ...patch })} />}
         </div>
     )
 }
 
-function ColumnList({ layout, onFormat, originals }: SettingsProps) {
+function ColumnList({ layout, query, result, formula, onFormat, transforms }: SettingsProps) {
     const [search, setSearch] = useState("")
     const [expanded, setExpanded] = useState<string>()
     const term = search.trim().toLowerCase()
@@ -104,8 +111,7 @@ function ColumnList({ layout, onFormat, originals }: SettingsProps) {
                                     aria-label={"显示列 " + label}
                                     className="mx-2"
                                     checked={!column.hidden}
-                                    disabled={!column.hidden && (layout.visible.length === 1 || (originals?.includes(field) &&
-                                        layout.visible.filter((item) => originals.includes(item.field)).length === 1))}
+                                    disabled={!column.hidden && layout.visible.length === 1}
                                     onCheckedChange={(checked) => layout.change(field, { hidden: !checked })}
                                 />
                                 <button
@@ -132,7 +138,8 @@ function ColumnList({ layout, onFormat, originals }: SettingsProps) {
                                     onClick={() => layout.move(field, layout.columns[index + 1].field)}
                                 ><ArrowDown /></Button>
                             </div>
-                            {open && <ColumnOptions column={column} layout={layout} onFormat={onFormat} />}
+                            {open && <ColumnOptions column={column} layout={layout} query={query} result={result} formula={formula}
+                                transforms={transforms} onFormat={onFormat} />}
                         </div>
                     )
                 })}
@@ -141,7 +148,7 @@ function ColumnList({ layout, onFormat, originals }: SettingsProps) {
     )
 }
 
-export function ColumnSettings({ layout, onLayoutCommit, onFormat, originals }: SettingsProps) {
+export function ColumnSettings({ layout, query, result, formula, onLayoutCommit, onFormat, transforms }: SettingsProps) {
     return (
         <Sheet>
             <SheetTrigger render={<Button type="button" size="sm" variant="ghost" />}><Columns3 aria-hidden />列设置</SheetTrigger>
@@ -164,7 +171,7 @@ export function ColumnSettings({ layout, onLayoutCommit, onFormat, originals }: 
                         ))}
                     </div>
                 </div>
-                <ColumnList originals={originals} layout={layout} onFormat={onFormat} />
+                <ColumnList layout={layout} query={query} result={result} formula={formula} transforms={transforms} onFormat={onFormat} />
                 <div className="flex flex-wrap items-center justify-between gap-1 p-3">
                     <Button size="sm" variant="ghost" onClick={layout.reset}><RotateCcw aria-hidden />恢复默认</Button>
                     {onLayoutCommit && (

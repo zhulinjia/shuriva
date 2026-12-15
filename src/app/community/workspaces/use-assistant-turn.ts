@@ -1,3 +1,4 @@
+import type { TransformProposal } from "@shared/schemas/transform-access"
 import { createClientId } from "@/lib/client-id"
 import { useLayoutEffect, useRef, useState } from "react"
 import type { AssistantBlock, AssistantTurn } from "@shared/schemas/assistant-turn"
@@ -25,16 +26,16 @@ export function useAssistantTurn(scope: string) {
         pending.current = null
     }, [scope])
 
-    async function submit(input: SubmittedTurn, onComplete: (reply: AssistantReply) => void, invalidate: () => void) {
+    async function submit(input: SubmittedTurn, onComplete: (reply: AssistantReply, proposal?: TransformProposal) => void, invalidate: () => void) {
         if (pending.current) return
         const request = new AbortController()
         pending.current = request
         setState({ scope })
         try {
-            const { blocks, requestId } = await submitAssistantTurn({ requestId: createClientId(), ...input }, request.signal)
+            const { blocks, requestId, proposal } = await submitAssistantTurn({ requestId: createClientId(), ...input }, request.signal)
             if (pending.current !== request) return
             setState(null)
-            onComplete({ requestId, instruction: input.instruction, blocks })
+            onComplete({ requestId, instruction: input.instruction, blocks }, proposal)
         } catch (error) {
             if (pending.current !== request || request.signal.aborted) return
             if (error instanceof ApiError && error.assistant?.action === "refresh") invalidate()

@@ -1,6 +1,7 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto"
 import { aiFailure } from "./failure.js"
 import type { GenerationTarget } from "./generation-sources.js"
+import type { PendingDisplay } from "./display-edit.js"
 
 export type EvidenceSelection = {
     type: "object" | "page"
@@ -11,7 +12,9 @@ export type EvidenceSelection = {
     ref?: string
 }
 
-type Reference = EvidenceSelection | { type: "choices"; digest: string; scope?: string }
+type Reference = EvidenceSelection | {
+    type: "choices"; digest: string; scope: string; question?: string; editing?: boolean; display?: PendingDisplay
+}
 
 const LIFETIME_MS = 15 * 60_000
 const NONCE_BYTES = 12

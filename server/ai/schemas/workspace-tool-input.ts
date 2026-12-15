@@ -1,6 +1,8 @@
 import { z } from "zod"
 import { uuidSchema } from "../../../shared/schemas/identifiers.js"
-import { querySchema, tableColumnsSchema } from "../../../shared/schemas/workspace.js"
+import { chartSchema } from "../../../shared/schemas/workspace-blocks/chart.js"
+import { proposalColumnsSchema } from "../../../shared/schemas/workspace-blocks/table.js"
+import { querySchema } from "../../../shared/schemas/workspace.js"
 
 export const listDatasetsInputSchema = z
     .object({
@@ -22,7 +24,7 @@ export const describeDatasetInputSchema = z
 export const listCapabilitiesInputSchema = z
     .object({
         sourceId: uuidSchema.optional().describe("限定当前已选的数据源。"),
-        category: z.enum(["query", "component", "interaction", "action"]).optional().describe("可选。只查看查询、组件、交互或操作的一类能力。"),
+        category: z.enum(["query", "component", "interaction", "action", "edit"]).optional().describe("可选。只查看查询、组件、交互、编辑或操作的一类能力。"),
     })
     .strict()
 
@@ -33,11 +35,14 @@ const queryControlSchema = z.strictObject({
     label: z.string().trim().min(1).max(120).optional(),
 })
 
+const independent = z.literal(true).optional().describe("已读取当前工作台后，仅用户要另开独立查询时填 true。增改当前页面用 operations。")
+
 export const queryDatasetInputSchema = describeDatasetInputSchema.pick({ sourceId: true, tableName: true }).extend({
+    independent,
     mode: z.enum(["rows", "count"]).describe("rows 查询列表，count 统计全部匹配记录或分组笔数。"),
     title: z.string().trim().min(1).max(120).optional(),
     fields: querySchema.shape.fields.optional().describe("仅 rows 必填，按顺序列出展示字段。"),
-    columns: tableColumnsSchema.optional().describe("仅 rows，配置输出字段的表头、列布局或格式，不能代替 fields。"),
+    columns: proposalColumnsSchema.optional().describe("仅 rows，配置输出字段的表头、列布局或格式，不能代替 fields。"),
     distinct: querySchema.shape.distinct,
     filters: querySchema.shape.filters,
     groupBy: querySchema.shape.groupBy.describe("仅 count 按字段分组时填写，省略即统计全部匹配行。"),
@@ -50,7 +55,13 @@ export const queryDatasetInputSchema = describeDatasetInputSchema.pick({ sourceI
         ? !!fields && !groupBy && !(distinct && includeCount)
         : !fields && !columns && !distinct && !controls?.length && !includeCount && (!!groupBy || !orderBy))
 
+export const chartReferenceSchema = chartSchema.pick({
+    type: true, id: true, queryId: true, xField: true, yField: true, time: true, series: true, splitBy: true, appearance: true, analysis: true,
+    links: true,
+}).strip()
+
 export const proposalSchema = z.strictObject({
+    independent,
     mode: z.enum(["create", "replace", "operations", "count"]),
     candidate: z.looseObject({}),
     presentation: z.literal("live").optional().describe("用户明确要看实际数据或继续修改查询结果时填写 live。普通布局草稿省略。"),

@@ -21,15 +21,15 @@ export function isDateTime(type: string) {
     return /^(?:date|datetime|timestamp(?: with(?:out)? time zone)?|timestamptz)(?:\(\d+\))?$/i.test(type.trim())
 }
 
-export function aggregateType(fn: NonNullable<WorkspaceQuery["aggregates"]>[number]["fn"], column: DatasourceColumn, engine: DatasourceEngine) {
+function aggregateOutput(fn: NonNullable<WorkspaceQuery["aggregates"]>[number]["fn"], column: DatasourceColumn, engine: DatasourceEngine) {
+    if (fn === "count" || fn === "countDistinct") return { type: "integer", nullable: false }
     const type = datasourceFieldType(column.type, engine)
-    if (fn === "count") return "integer"
     const numeric = type === "integer" || type === "number"
     if (fn === "sum" || fn === "avg") {
         if (!numeric) invalidParams("求和与平均值需要数值字段。")
-        return "numeric"
+        return { type: "numeric", nullable: true }
     }
-    if (numeric || type === "text" || isDateTime(column.type)) return column.type
+    if (numeric || type === "text" || isDateTime(column.type)) return { type: column.type, nullable: true }
     invalidParams("最小值与最大值需要可比较的数值、文本或日期字段。")
 }
 
@@ -108,7 +108,7 @@ export function resolveQueryTable(
         if (!column) unavailable()
         reserve(as)
         measures.add(as)
-        columns.set(as, { name: as, type: aggregateType(fn, column, engine), nullable: fn !== "count" })
+        columns.set(as, { name: as, ...aggregateOutput(fn, column, engine) })
     }
     if (having.some(({ field }) => !measures.has(field))) invalidParams("聚合筛选需要引用聚合字段别名。")
     if (grouped && (groupBy.length + measures.size !== query.fields.length ||

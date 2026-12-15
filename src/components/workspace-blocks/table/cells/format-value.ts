@@ -1,7 +1,7 @@
 import type { TableFormatOptions } from "@shared/schemas/workspace-blocks/table-format"
 import type { WorkspaceCellValue, WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import { displayValue } from "../../shared/display-value.js"
-import { displayTimestamp, formatNumber, relativeTime, secondsText } from "./scalar.js"
+import { displayTimestamp, formatNumber, relativeTime, secondsText } from "../../shared/scalar.js"
 
 export { rowHighlightClass } from "./conditions.js"
 

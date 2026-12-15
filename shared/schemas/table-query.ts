@@ -2,6 +2,7 @@ import { z } from "zod"
 
 export const identifier = z.string().min(1).max(255)
 export const orderBySchema = z.strictObject({ field: identifier, direction: z.enum(["asc", "desc"]) })
+export const WORKSPACE_QUERY_FIELD_LIMIT = 100
 export const WORKSPACE_QUERY_ROW_LIMIT = 200
 export const WORKSPACE_QUERY_FILTER_LIMIT = 20
 
@@ -13,7 +14,7 @@ export const tableFilterRuleSchema = z.strictObject({
     operator: z.enum([
         "eq", "ne", "gt", "gte", "lt", "lte", "contains", "notContains", "in", "notIn", "between", "isNull", "notNull",
     ]),
-    // Group drill-down compares the original scalar, including the time of day.
+    // Saved equality filters can specify a full timestamp instead of a calendar day.
     exact: z.literal(true).optional(),
     values: z.array(value).max(50).optional(),
 }).refine(({ operator, values = [], exact }) => {
@@ -34,27 +35,18 @@ const where = z.strictObject({ join, groups: z.array(group).min(1).max(WORKSPACE
         return rules.length <= WORKSPACE_QUERY_FILTER_LIMIT && rules.reduce((n, rule) => n + (rule.values?.length ?? 0), 0) <= 100
     }, "最多使用 20 个条件，共 100 个值。")
 
-const summary = z.strictObject({
-    fn: z.enum(["count", "sum", "avg", "min", "max", "distinct"]),
-    field: identifier.optional(),
-    groupBy: identifier.optional(),
-}).refine(({ fn, field }) => fn === "count" ? field === undefined : field !== undefined,
-    "计数无需字段，其他汇总须指定字段。")
-
-// Only transient v2 table reads accept these options. They are never part of a stored query or an AI tool.
+// Runtime table options are independent of the underlying workspace query.
 export const tableQueryParamsSchema = z.strictObject({
     pageSize: z.int().min(1).max(WORKSPACE_QUERY_ROW_LIMIT).optional(),
     sorts: z.array(orderBySchema).min(1).max(5)
         .refine((items) => new Set(items.map((item) => item.field)).size === items.length, "排序字段不能重复。").optional(),
     search: z.strictObject({
-        fields: z.array(identifier).min(1).max(100).refine((fields) => new Set(fields).size === fields.length),
+        fields: z.array(identifier).min(1).max(WORKSPACE_QUERY_FIELD_LIMIT).refine((fields) => new Set(fields).size === fields.length),
         value: z.string().min(1).max(4000),
     }).optional(),
     where: where.optional(),
-    summary: summary.optional(),
-}).refine((params) => Boolean(params.pageSize || params.sorts || params.search || params.where || params.summary), "请指定表格查询条件。")
+}).refine((params) => Boolean(params.pageSize || params.sorts || params.search || params.where), "请指定表格查询条件。")
 
 export type TableQueryParams = z.infer<typeof tableQueryParamsSchema>
 export type TableFilterRule = z.infer<typeof tableFilterRuleSchema>
 export type TableFilterGroup = z.infer<typeof group>
-export type TableSummary = z.infer<typeof summary>

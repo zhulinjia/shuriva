@@ -19,7 +19,8 @@ export default async function runScenario(page, origin) {
 
     async function postFromUi(path, action) {
         const [response] = await Promise.all([
-            testPage.waitForResponse((item) => item.request().method() === "POST" && item.url() === `${origin}${path}`),
+            testPage.waitForResponse((item) => item.request().method() === "POST" && item.url() === `${origin}${path}`
+                && item.request().headers()["x-shuriva-page-info"] !== "total"),
             action(),
         ])
         assert(response.ok(), `${path} returned HTTP ${response.status()}`)
@@ -187,7 +188,8 @@ export default async function runScenario(page, origin) {
         const persisted = await (await testPage.request.get(workspaceUrl)).json()
         assert(persisted.revision === workspace.revision + 2 && persisted.document.title === modifiedTitle, "Wrong saved revision or title")
         const finalUsage = await (await testPage.request.get(`${origin}/test-info`)).json()
-        assert(generationRequests === 3 && finalUsage.generationRequests === 9, "Only creation and the two explicit edits may call the model")
+        assert(generationRequests === 3 && finalUsage.generationRequests === 9,
+            `Expected creation plus plan, describe, propose per edit. Received ${generationRequests} turns and ${finalUsage.generationRequests} calls`)
         assert(errors.length === 0, `Browser errors: ${errors.join("; ")}`)
         return {
             version: 2,

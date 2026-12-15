@@ -1,3 +1,4 @@
+import { planKey } from "./display-plan/document.js"
 import type { WorkspaceTableColumn } from "./schemas/workspace-blocks/table.js"
 
 import { describeFormatChanges } from "./schemas/workspace-blocks/table-format.js"
@@ -9,6 +10,9 @@ const settings = {
 
 export function columnChanges(before?: WorkspaceTableColumn, after?: WorkspaceTableColumn) {
     const changed = describeFormatChanges(before, after)
+    if (planKey(before?.displayPlan) !== planKey(after?.displayPlan)) {
+        changed.push(!after?.displayPlan ? "移除显示规则" : !before?.displayPlan ? "新增显示规则" : "修改显示规则")
+    }
     if (Boolean(before?.hidden) !== Boolean(after?.hidden)) changed.push(after?.hidden ? "隐藏列" : "显示列")
     for (const key of Object.keys(settings) as (keyof typeof settings)[]) {
         if (before?.[key] !== after?.[key]) changed.push("调整" + settings[key])

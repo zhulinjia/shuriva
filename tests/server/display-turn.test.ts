@@ -1,0 +1,470 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import test from "node:test"
+import { matchesDisplayEdit } from "../../server/ai/display-result.js"
+import { displayScope } from "../../server/ai/display-scope.js"
+import { editPlanSchema } from "../../server/ai/schemas/edit-plan.js"
+import { WorkspaceAssistant } from "../../server/ai/service.js"
+import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { compileDisplayPlan } from "../../shared/display-plan/evaluate.js"
+import type { AssistantBlock, AssistantContinuation, AssistantTurn } from "../../shared/schemas/assistant-turn.js"
+import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+
+const datasourceId = randomUUID()
+const workspaceId = randomUUID()
+const table = { id: "people", type: "table", queryId: "q", title: "人员" }
+const email = {
+    field: "email", format: "email", label: "邮箱", width: 190,
+    hint: "private-hint", rules: [{ when: [{ operator: "contains", value: "private-style" }], color: "gray" }],
+    dictionary: [{ value: "private-value", label: "private-label" }],
+}
+const original = workspaceV2DocumentSchema.parse({
+    version: 2, title: "列表",
+    queries: [{ id: "q", datasourceId, table: "users", fields: ["id", "email", "nickname", "internal"],
+        filters: [{ field: "nickname", operator: "eq", value: "private-filter" }] }],
+    components: [
+        { ...table, columns: [email, { field: "internal", hidden: true }] },
+        { ...table, id: "sibling", title: "另一张表" },
+        { type: "count", id: "count", queryId: "q", title: "人数" },
+    ],
+})
+const source = {
+    getPublic: () => ({ id: datasourceId, name: "测试", engine: "sqlite" as const }),
+    isScopeCurrent: () => true,
+    describe: async () => ({
+        preferences: emptyDatasourcePreferences(), warnings: [],
+        tables: [{ name: "users", columns: ["id", "email", "nickname", "internal", "unprojected"].map((name) =>
+            ({ name, type: name === "id" ? "INTEGER" : "TEXT" })) }],
+    }),
+}
+const target = { kind: "displayRule", targetId: table.id, field: "email" }
+const add = { ...target, operation: "add", conditions: [{ operator: "emailDomain", value: "example.test" }], result: "-" }
+const instruction = "人员表的邮箱域名是 example.test 的，整格显示为 -"
+type Document = typeof original
+type Reference = { targetId: string; field: string; ruleRef: string; recent?: true }
+type Planning = { purpose: string; displayRules?: Reference[] }
+type Turn = {
+    continuation?: AssistantContinuation
+    revision?: number
+    revoke?: boolean
+}
+
+function savedRule() {
+    return {
+        id: randomUUID(), when: { op: "text.eq", input: { op: "cell" }, expected: "private-match" },
+        then: { op: "literal", value: "private-result" },
+    }
+}
+
+function withRule(rule: ReturnType<typeof savedRule>, only = false) {
+    const column = only ? { field: "email" } : email
+    return workspaceV2DocumentSchema.parse({
+        ...original, components: [
+            { ...table, columns: [{ ...column, displayPlan: { version: 1, rules: [rule] } }] },
+            ...original.components.slice(1),
+        ],
+    })
+}
+
+function draft(block: AssistantBlock) {
+    assert.ok(block.kind === "draft" && block.mode === "edit")
+    return workspaceV2DocumentSchema.parse(block.document)
+}
+
+function firstTable(current: Document) {
+    const item = current.components[0]!
+    assert.ok(item.type === "table")
+    return item
+}
+
+function rules(current: Document) {
+    return firstTable(current).columns?.find((item) => item.field === "email")?.displayPlan?.rules ?? []
+}
+
+const previous = (id: string) => ({ previousInstruction: "display-rule:" + JSON.stringify([table.id, "email", id]) })
+
+test("a legal but wrong reference cannot redirect a recent edit, nor disambiguate multiple rules on its own", async () => {
+    const first = savedRule()
+    const current = draft(await turn(withRule(first), instruction, [add]))
+    const second = rules(current)[1]!
+    const options = { continuation: previous(second.id) }
+    for (const operation of ["remove", "replace"]) {
+        const text = operation === "remove" ? "删除刚才那条显示规则" : "刚才那条改成 暂无"
+        const wrong = ({ displayRules }: Planning) => [{
+            ...target, operation, ruleRef: displayRules![0]!.ruleRef, ...(operation === "replace" && { result: "暂无" }),
+        }]
+        assert.equal((await turn(current, text, wrong, options)).kind, "question")
+        assert.equal((await turn(current, text.replace("刚才那条", "邮箱列的"), wrong)).kind, "question")
+    }
+    const changed = draft(await turn(current, "删除第一条显示规则", ({ displayRules }) => [
+        { ...target, operation: "remove", ruleRef: displayRules![0]!.ruleRef },
+    ], options))
+    assert.deepEqual(rules(changed), [second])
+    for (const text of ["删除这些显示规则", "删除这几条显示规则", "把这些规则的显示结果改成 暂无", "把这两条都改成 暂无"]) {
+        assert.equal((await turn(current, text, ({ displayRules }) => [{
+            ...target, ...(text.includes("暂无") ? { operation: "replace", result: "暂无" } : { operation: "remove" }),
+            ruleRef: displayRules![1]!.ruleRef,
+        }], options)).kind, "question")
+    }
+    const other = withRule(first)
+    firstTable(other).columns!.push({ field: "nickname", displayPlan: { version: 1, rules: [second] } })
+    for (const text of ["删除这条显示规则", "删除这两条显示规则", "把这条显示规则改成 暂无", "删除显示规则"]) {
+        const request = ({ displayRules }: Planning) => [{
+            ...target, ...(text.includes("暂无") ? { operation: "replace", result: "暂无" } : { operation: "remove" }),
+            ruleRef: displayRules![0]!.ruleRef,
+        }]
+        const recent = { previousInstruction: "display-rule:" + JSON.stringify([table.id, "nickname", second.id]) }
+        assert.equal((await turn(other, text, request, { continuation: recent })).kind, "question")
+        assert.equal((await turn(other, text, request)).kind, "question")
+    }
+})
+
+test("a display clarification uses only a sealed partial add from the same workspace and revision", async () => {
+    for (const text of [instruction, "人员表的邮箱域名是 example.test 的，整格显示"]) {
+        const wrong = await turn(original, text, [{ ...add, targetId: "sibling" }])
+        assert.ok(wrong.kind === "question" && wrong.text.includes("指定表格标题"))
+    }
+    const missing = { ...target, operation: "add", conditions: add.conditions }
+    const answer = { ...target, operation: "add", result: "-" }
+    for (const forward of [true, false]) {
+        const condition = "邮箱域名是 example.test 时替换一下"
+        const result = "邮箱整格显示为 -"
+        const originalText = forward ? condition : result
+        let response: object = forward ? missing : answer
+        let calls = 0
+        const assistant = new WorkspaceAssistant(source, () => ({
+            async planEdit(input) {
+                calls++
+                if ((input as { instruction?: string }).instruction !== originalText) {
+                    const context = input as Record<string, unknown>
+                    assert.deepEqual(context.pendingDisplay, { targetId: table.id, field: "email", missing: forward ? "result" : "conditions" })
+                    for (const key of ["goal", "previousInstruction", "clarification", "question"]) assert.equal(context[key], undefined)
+                    assert.ok(!JSON.stringify(input).includes(originalText))
+                    if (forward) assert.doesNotMatch(JSON.stringify(input), /example\.test/)
+                }
+                return toolCall("plan_workspace", { actions: [response] })
+            },
+            async request() { throw new Error("Unexpected model request") },
+        }))
+        const editor = { kind: "saved" as const, workspaceId, revision: 4, localRevision: 0, document: original }
+        const input = { ...assistantInput({ instruction: originalText, current: original, datasourceIds: [datasourceId] }), editor }
+        const [question] = await assistant.turn(input, turnOptions)
+        assert.ok(question?.kind === "question" && question.privateContext && question.choicesRef)
+        assert.match(question.text, /「人员」的「邮箱」列/)
+        assert.doesNotMatch(JSON.stringify(question), /example\.test|partial/)
+        const continuation = { choices: [], choicesRef: question.choicesRef, goal: originalText, clarification: originalText, previousInstruction: originalText }
+        const next = { ...input, continuation, instruction: forward ? result : condition }
+        for (const patch of [{ workspaceId: randomUUID() }, { revision: 5 }]) {
+            await assert.rejects(assistant.turn({ ...next, editor: { ...editor, ...patch } }, turnOptions), { reason: "ai_source_scope_changed" })
+        }
+        await assert.rejects(assistant.turn(next, { ...turnOptions, session: "another" }), { reason: "ai_source_scope_changed" })
+        assert.equal(calls, 1)
+        response = { ...(forward ? answer : missing), targetId: "sibling" }
+        assert.equal((await assistant.turn(next, turnOptions))[0]?.kind, "question")
+        response = forward ? answer : missing
+        const doc = draft((await assistant.turn(next, turnOptions))[0]!)
+        assert.equal(rules(doc)[0]!.then.value, "-")
+        assert.match(JSON.stringify(rules(doc)[0]!.when), /example\.test/)
+        if (forward) {
+            // An invented placeholder is discarded. Only the condition survives.
+            response = add
+            const [guessed] = await assistant.turn(input, turnOptions)
+            assert.ok(guessed?.kind === "question" && guessed.privateContext && guessed.choicesRef)
+            assert.match(guessed.text, /显示什么文字/)
+            response = { kind: "clarify", question: "还需确认什么？" }
+            const before = calls
+            for (const instruction of ["显示为短横线", "「暂无」", "-"]) {
+                const [reply] = await assistant.turn({ ...next, instruction,
+                    continuation: { choices: [], choicesRef: guessed.choicesRef } }, turnOptions)
+                assert.equal(rules(draft(reply!))[0]?.then.value, instruction === "「暂无」" ? "暂无" : "-")
+            }
+            assert.equal(calls, before)
+            const [uncertain] = await assistant.turn({ ...next, instruction: "先别修改" }, turnOptions)
+            assert.ok(uncertain?.kind === "question" && uncertain.privateContext)
+        }
+    }
+})
+
+test("a placeholder or short literal does not drop an unrelated date or longer identifier", () => {
+    const goal = "查询 A123 在 2026-12-01 到 2026-12-07 的充值金额"
+    for (const value of ["-", "0", "A"]) {
+        const rule = savedRule()
+        rule.when.expected = "A"
+        rule.then.value = value
+        const { project } = displayScope(withRule(rule))
+        assert.equal(project(goal), goal)
+        assert.equal(project("匹配 A 的内容"), undefined)
+        if (value !== "-") assert.equal(project("改为 " + value), undefined)
+    }
+})
+
+test("a generic planning question gets one bounded slot check and a literal answer never repeats the prompt", async () => {
+    let requests = 0
+    const assistant = new WorkspaceAssistant(source, () => ({
+        async planEdit(input) {
+            requests++
+            if (requests === 1) return toolCall("plan_workspace", { actions: [{ kind: "clarify", question: "private-question" }] })
+            assert.equal(requests, 2)
+            assert.equal((input as { invalidPlan?: string }).invalidPlan, "display_slots")
+            assert.doesNotMatch(JSON.stringify(input), /private-question/)
+            return toolCall("plan_workspace", { actions: [add] })
+        },
+        async request() { throw new Error("Unexpected general request") },
+    }))
+    const task = assistantInput({ current: original, instruction: "邮箱域名是 example.test 的替换整格显示文字", datasourceIds: [datasourceId] })
+    const [question] = await assistant.turn(task, turnOptions)
+    assert.ok(question?.kind === "question" && question.privateContext && question.choicesRef)
+    const [reply] = await assistant.turn({
+        ...task, instruction: "显示为短横线", continuation: { choices: [], choicesRef: question.choicesRef },
+    }, turnOptions)
+    assert.equal(rules(draft(reply!))[0]!.then.value, "-")
+    assert.equal(requests, 2)
+})
+
+// The model is scripted at its public boundary. Every request traverses the normal assistant and authorization checks.
+async function turn(current: Document, text: string, actions: object[] | ((context: Planning) => object[]), options: Turn = {}) {
+    const snapshot = structuredClone(current)
+    let planned = 0
+    const assistant = new WorkspaceAssistant(source, () => ({
+        async planEdit(input, model) {
+            planned++
+            const context = input as Planning
+            assert.equal(context.purpose, "edit_plan")
+            assert.deepEqual(Object.keys(model.tools), ["plan_workspace"])
+            const payload = JSON.stringify(input)
+            assert.doesNotMatch(payload, /private-|display-rule:|bindingFingerprint|unprojected/)
+            for (const rule of rules(current)) assert.ok(!payload.includes(rule.id))
+            return toolCall("plan_workspace", { actions: typeof actions === "function" ? actions(context) : actions })
+        },
+        async request() { throw Error("A direct display action must not enter the general model/tool loop") },
+    }))
+    const input: AssistantTurn = {
+        ...assistantInput({ current, instruction: text, datasourceIds: [datasourceId] }),
+        editor: { kind: "saved", workspaceId, revision: options.revision ?? 4, localRevision: 0, document: current },
+        continuation: options.continuation,
+    }
+    const blocks = await assistant.turn(input, {
+        ...turnOptions, assertCurrent() { if (options.revoke && planned) throw Error("session revoked") },
+    })
+    assert.deepEqual(current, snapshot)
+    assert.equal(blocks.length, 1)
+    assert.ok(planned >= 1 && planned <= 2)
+    return blocks[0]!
+}
+
+test("a domain rule alters exactly one existing column and never substitutes a gray formatting rule", async () => {
+    const added = draft(await turn(original, instruction, [add]))
+    const [rule] = rules(added)
+    assert.ok(rule)
+    assert.equal(rules(added).length, 1)
+    const displayPlan = { version: 1, rules: [{ id: rule.id, when: {
+        op: "text.eq", input: { op: "text.afterOnce", input: { op: "cell" }, separator: "@" },
+        expected: "example.test", case: "asciiInsensitive",
+    }, then: { op: "literal", value: "-" } }] }
+    const expected = structuredClone(original)
+    Object.assign(firstTable(expected).columns![0]!, { displayPlan })
+    assert.deepEqual(added, expected)
+    const action = editPlanSchema.parse({ actions: [add] }).actions[0]!
+    assert.ok(action.kind === "displayRule")
+    assert.ok(matchesDisplayEdit(original, added, action, new Map()))
+    const widened = structuredClone(added)
+    rules(widened)[0]!.when = { op: "text.contains", input: { op: "cell" }, expected: "example.test" }
+    assert.ok(!matchesDisplayEdit(original, widened, action, new Map()))
+    assert.deepEqual(compileDisplayPlan(displayPlan).page(["A@EXAMPLE.TEST", "B@sub.example.test", "a@b@example.test"]), [
+        { kind: "text", value: "-", ruleId: rule.id }, { kind: "inherit" }, { kind: "inherit" },
+    ])
+    assert.equal((await turn(added, instruction, [add])).kind, "text")
+    assert.equal((await turn(added, "人员表邮箱域名是 example.test 时新增显示为 未知", [{ ...add, result: "未知" }])).kind, "question")
+})
+
+test("an explicit email suffix and a domain check compile to the same whole-address condition", async () => {
+    const text = '以 @example.test 结尾的系统邮箱，整个邮箱就用 "-" 占位'
+    const expected = rules(draft(await turn(original, text, [add])))[0]!.when
+    for (const value of ["@example.test", "example.test"]) {
+        const suffix = { ...add, conditions: [{ operator: "endsWith", value }] }
+        assert.deepEqual(rules(draft(await turn(original, text, [suffix])))[0]!.when, expected)
+        assert.equal((await turn(original, text.replace("@example.test", "a@example.test"), [suffix])).kind, "question")
+    }
+})
+
+test("explicit substring or case constraints do not become domain equality", async () => {
+    const value = "@example.test"
+    const contains = { ...add, conditions: [{ operator: "contains", value }] }
+    const ends = { ...add, conditions: [{ operator: "endsWith", value }] }
+    const substring = "邮箱包含 @example.test 的显示为 -"
+    const sensitive = "邮箱以 @example.test 结尾且区分大小写，显示为 -"
+    const compile = (doc: Document) => compileDisplayPlan({ version: 1, rules: rules(doc) })
+    assert.equal((await turn(original, substring, [ends])).kind, "question")
+    assert.equal((await turn(original, substring, [add])).kind, "question")
+    assert.equal((await turn(original, sensitive, [add])).kind, "question")
+    assert.equal(compile(draft(await turn(original, substring, [contains]))).evaluate("a@example.test.xx").kind, "text")
+    const exact = compile(draft(await turn(original, sensitive, [ends])))
+    assert.equal(exact.evaluate("a@EXAMPLE.test").kind, "inherit")
+    assert.equal(exact.evaluate("a@example.test").kind, "text")
+})
+
+test("an ambiguous column edit or a style edit changing other settings cannot bypass review", async () => {
+    async function style(text: string, effect?: string, patch: object = {}) {
+        const assistant = new WorkspaceAssistant(source, () => ({
+            async planEdit() {
+                return toolCall("plan_workspace", { actions: [{ kind: "update", aspect: "columns", targetId: "people", effect }] })
+            },
+            async request(context) {
+                assert.doesNotMatch(JSON.stringify(context), /private-/)
+                const column = { field: "email", rules: [{ when: [{ operator: "contains", value: "example.test" }], color: "gray" }], ...patch }
+                return toolCall("propose_workspace", { mode: "operations", candidate: {
+                    operations: [{ type: "table.columns", componentId: "people", columns: [column] }],
+                } })
+            },
+        }))
+        const input = assistantInput({ current: original, instruction: text, datasourceIds: [datasourceId] })
+        const [result] = await assistant.turn(input, turnOptions)
+        assert.ok(result?.kind === "draft" || result?.kind === "question")
+        return result.kind === "draft" && result.styleConfirmed === true
+    }
+    const explicit = "把人员表里邮箱包含 example.test 的标为灰色"
+    assert.equal(await style(explicit, "style"), true)
+    const gray = "把人员表邮箱包含 example.test 的标为灰色"
+    assert.equal(await style(gray, "style"), true)
+    for (const [operator, value] of [["contains", "."], ["contains", "example"], ["eq", "example.test"]]) {
+        assert.equal(await style(gray, "style", { rules: [{ when: [{ operator, value }], color: "gray" }] }), false)
+    }
+    assert.equal(await style("把人员表里邮箱包含 example.test 的标红", "style"), false)
+    assert.equal(await style("把人员表里昵称包含 example.test 的标灰", "style"), false)
+    assert.equal(await style("邮箱含有 example.test 的别标灰，用短横杠占位", "style"), false)
+    assert.equal(await style("把人员表里邮箱包含 example.test 的标灰，其他保持原样", "dictionary"), false)
+    assert.equal(await style(instruction, undefined, { format: "plain" }), false)
+    assert.equal(await style(instruction, "style"), false)
+    assert.equal(await style(instruction, "style", { format: "plain" }), false)
+    assert.equal(await style(explicit, "style", { hidden: true }), false)
+})
+
+test("changing only conditions retains the private text, rule identity and all unaffected settings", async () => {
+    const first = savedRule()
+    const current = withRule(first)
+    const changed = draft(await turn(current, "把刚才的邮箱规则改为以 team 开头或以 .org 结尾，保留原来的显示文字",
+        ({ displayRules }) => [{
+            ...target, operation: "replace", ruleRef: displayRules![0]!.ruleRef, join: "any",
+            conditions: [{ operator: "startsWith", value: "team" }, { operator: "endsWith", value: ".org" }],
+        }], { continuation: previous(first.id) }))
+    const expected = structuredClone(current)
+    rules(expected)[0]!.when = { op: "any", items: [
+        { op: "text.startsWith", input: { op: "cell" }, expected: "team" },
+        { op: "text.endsWith", input: { op: "cell" }, expected: ".org" },
+    ] }
+    assert.deepEqual(changed, expected)
+})
+
+test("a recent rule reference supports replacing only its text and removing only that rule", async () => {
+    const first = savedRule()
+    const current = withRule(first)
+    const options = { continuation: previous(first.id) }
+    const updated = draft(await turn(current, "把刚才的显示结果改为 暂无", ({ displayRules }) => {
+        assert.equal(displayRules?.length, 1)
+        const ref = displayRules![0]!
+        assert.ok(ref.ruleRef && ref.ruleRef !== first.id)
+        assert.deepEqual(ref, { targetId: "people", field: "email", ruleRef: ref.ruleRef, recent: true })
+        return [{ ...target, operation: "replace", ruleRef: ref.ruleRef, result: "暂无" }]
+    }, options))
+    const expected = structuredClone(current)
+    rules(expected)[0]!.then.value = "暂无"
+    assert.deepEqual(updated, expected)
+    const withTwo = draft(await turn(updated, instruction, [add]))
+    const removed = draft(await turn(withTwo, "删除刚才那条显示规则", ({ displayRules }) => {
+        assert.equal(displayRules?.length, 2)
+        const ref = displayRules!.find((entry) => entry.recent)
+        assert.ok(ref)
+        return [{ ...target, operation: "remove", ruleRef: ref.ruleRef }]
+    }, { ...options, revision: 5 }))
+    const remaining = structuredClone(withTwo)
+    rules(remaining).shift()
+    assert.deepEqual(removed, remaining)
+})
+
+test("deleting the last rule removes an otherwise empty column definition", async () => {
+    const first = savedRule()
+    const current = withRule(first, true)
+    const clean = draft(await turn(current, "删除邮箱列的这条显示规则", ({ displayRules }) => [
+        { ...target, operation: "remove", ruleRef: displayRules![0]!.ruleRef },
+    ], { continuation: previous(first.id) }))
+    const expected = structuredClone(current)
+    delete firstTable(expected).columns
+    assert.deepEqual(clean, expected)
+})
+
+test("stale, forged and cross-target references cannot change an existing rule", async () => {
+    const first = savedRule()
+    const current = withRule(first)
+    let previousRef = ""
+    const replace = { ...target, operation: "replace", result: "未提供" }
+    const request = "把邮箱的显示结果改成 未提供"
+    const mismatch = await turn(current, request, ({ displayRules }) => {
+        previousRef = displayRules![0]!.ruleRef
+        return [{ ...replace, ruleRef: previousRef, targetId: "sibling" }]
+    })
+    assert.equal(mismatch.kind, "question")
+    assert.ok(previousRef)
+    for (const ruleRef of [previousRef, first.id, "invented"]) {
+        assert.equal((await turn(current, request, [{ ...replace, ruleRef }], { revision: 5 })).kind, "question")
+    }
+})
+
+test("unexpected constants, incomplete requests, incompatible fields and mixed goals never partially apply", async () => {
+    for (const actions of [
+        [{ ...add, result: "未说明" }],
+        [{ ...add, conditions: [{ operator: "emailDomain", value: "other.test" }] }],
+        [{ ...add, conditions: [{ operator: "emailDomain", value: "example.test" }, { operator: "contains", value: "other" }] }],
+        [{ ...target, operation: "add", result: "-" }],
+        [{ ...add, targetId: "count" }], [{ ...add, field: "id" }],
+        [{ ...add, field: "unprojected" }], [{ ...add, field: "internal" }],
+        [add, { kind: "rename", targetId: "sibling", title: "改名" }],
+        [add, { ...add, targetId: "sibling" }],
+    ]) {
+        assert.equal((await turn(original, instruction, actions)).kind, "question", JSON.stringify(actions))
+    }
+    for (const text of [instruction + "，导出时也一样", instruction.replace("example.test", "sub.example.test"),
+        instruction.replace("显示为", "不要显示为")]) {
+        assert.equal((await turn(original, text, [add])).kind, "question", text)
+    }
+    const continuation = { goal: "private-match", clarification: "private-result", previousInstruction: "private-result" }
+    const attempt = { ...add, result: "private-result" }
+    assert.equal((await turn(withRule(savedRule()), instruction, [attempt], { continuation })).kind, "question")
+})
+
+test("a focused count edit must not forward rule literals from another component to the general model", async () => {
+    const current = withRule(savedRule())
+    const payloads: string[] = []
+    const assistant = new WorkspaceAssistant(source, () => ({
+        async request(context) {
+            payloads.push(JSON.stringify(context))
+            return { kind: "finish", blocks: [{ kind: "question", text: "需要怎样调整人数？", options: [] }] }
+        },
+    }))
+    const task = { current, targetComponentId: "count", datasourceIds: [datasourceId], instruction: "改下人数" }
+    const continuation = { goal: "private-match", clarification: "private-result", previousInstruction: "private-match" }
+    const [response] = await assistant.turn({ ...assistantInput(task), continuation }, turnOptions)
+    assert.equal(response?.kind, "question")
+    assert.equal(payloads.length, 1)
+    assert.doesNotMatch(payloads[0]!, /private-|displayRules|displayPlan/)
+})
+
+test("scope checks run before planning and again before returning a successful edit", async () => {
+    const denied = new WorkspaceAssistant({
+        ...source, describe: async () => {
+            const metadata = await source.describe()
+            metadata.preferences.aiScope = { mode: "selected", tables: [{ name: "users", columns: ["id"] }] }
+            return metadata
+        },
+    }, () => ({
+        async planEdit() { throw Error("A restricted column reached the model") },
+        async request() { throw Error("Unexpected model call") },
+    }))
+    const input = assistantInput({ current: original, instruction, datasourceIds: [datasourceId] })
+    await assert.rejects(denied.turn(input, turnOptions), { reason: "ai_binding_unavailable" })
+    await assert.rejects(turn(original, instruction, [add], { revoke: true }), /session revoked/)
+    const renamed = draft(await turn(original, "把人员表改名为客户列表", [{ kind: "rename", targetId: "people", title: "客户列表" }]))
+    const expected = structuredClone(original)
+    firstTable(expected).title = "客户列表"
+    assert.deepEqual(renamed, expected)
+})

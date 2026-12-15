@@ -9,7 +9,8 @@ export type CreateOperation = {
 }
 
 type Receipt = { fingerprint: string; response: string; state: "active" | "removed" | "expired" }
-type OperationIdentity = { kind: string; key: string; fingerprint: string; document?: unknown }
+type ReloadWorkspace = (id: string, revision: number) => unknown
+type OperationIdentity = { kind: string; key: string; fingerprint: string; document?: unknown; reload?: ReloadWorkspace }
 
 function prepareReceipts(db: Database.Database) {
     return {
@@ -35,11 +36,11 @@ export class CreateOperations {
         this.#receipts = prepareReceipts(storage.db)
     }
 
-    begin(kind: string, key: string, input: unknown): CreateOperation {
+    begin(kind: string, key: string, input: unknown, reload?: ReloadWorkspace): CreateOperation {
         const fingerprint = this.#storage.fingerprint(JSON.stringify(input))
         // The fingerprint includes the preview, while replay returns only the committed document.
-        const document = kind === "workspace" ? workspaceDocument(input) : undefined
-        return new StoredCreateOperation(this.#receipts, { kind, key, fingerprint, document })
+        const document = kind === "workspace" && !reload ? workspaceDocument(input) : undefined
+        return new StoredCreateOperation(this.#receipts, { kind, key, fingerprint, document, reload })
     }
 }
 
@@ -66,6 +67,8 @@ class StoredCreateOperation implements CreateOperation {
             throw new ServiceError("conflict", "创建回执已过期，请先查看列表确认创建结果。", "receipt_expired")
         }
         const result = JSON.parse(receipt.response)
+        // Server-assigned private bindings must come from the authorized, committed revision.
+        if (kind === "workspace" && this.#identity.reload) return this.#identity.reload(result.id, result.revision) as T
         // The fingerprint matches the validated request. No second copy of the document is stored.
         if (kind === "workspace" && "revision" in result) result.document = this.#identity.document
         return result as T

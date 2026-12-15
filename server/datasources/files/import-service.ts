@@ -40,15 +40,17 @@ export class FileImportService {
         }
     }
 
-    async create(input: CreateFileSourceInput, operation?: CreateOperation): Promise<ImportedFileSource> {
+    async create(input: CreateFileSourceInput, operation?: CreateOperation, assertCurrent?: () => void): Promise<ImportedFileSource> {
         if (input.tables.some((table) => table.mode !== "add")) throw new ServiceError("invalid_input", "新数据源只能添加表。")
         const result = await this.#parser.parse(input.files, false)
+        assertCurrent?.()
         const id = randomUUID()
         const source = { id, name: input.name, engine: "file" as const }
         const staged = await this.#snapshots.prepare(id, result.tables, input.tables, 0, [])
         let published = false
         try {
             return this.#catalog.write(() => {
+                assertCurrent?.()
                 const replay = operation?.replay<ImportedFileSource>()
                 if (replay) return replay
                 staged.publish()
@@ -65,14 +67,16 @@ export class FileImportService {
         }
     }
 
-    async update(id: string, input: UpdateFileSourceInput): Promise<ImportedFileSource> {
+    async update(id: string, input: UpdateFileSourceInput, assertCurrent?: () => void): Promise<ImportedFileSource> {
         const source = this.#catalog.getPublic(id)
         if (source?.engine !== "file") throw new ServiceError("not_found", "文件数据源不存在。")
         const result = await this.#parser.parse(input.files, false)
+        assertCurrent?.()
         const preferences = this.#metadata.read(id)
         const staged = await this.#snapshots.prepare(id, result.tables, input.tables, input.revision, preferences.relations)
         try {
             return this.#catalog.write(() => {
+                assertCurrent?.()
                 if (!this.#catalog.getPublic(id)) throw new ServiceError("not_found", "文件数据源不存在。")
                 if (this.#snapshots.revision(id) !== input.revision || this.#metadata.read(id).revision !== preferences.revision)
                     throw new ServiceError("conflict", "文件数据源已更新，请读取最新结构后重试。", "file_revision_conflict")

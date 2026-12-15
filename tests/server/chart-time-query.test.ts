@@ -1,0 +1,232 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { join } from "node:path"
+import test, { type TestContext } from "node:test"
+import Database from "better-sqlite3"
+import type { Datasource, TableInfo } from "../../server/datasources/contracts.js"
+import { compileQuery } from "../../server/datasources/query.js"
+import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "../../shared/schemas/browser-transform.js"
+import { TRANSFORM_READ_HEADER } from "../../shared/schemas/transform-access.js"
+import { chartQueryParamsSchema, chartTimeUnits, querySchema, type ChartQueryParams } from "../../shared/schemas/workspace-query.js"
+import { VERSION_DISPLAY_HEADER, VERSION_READ_HEADER, versionQueryPageSchema } from "../../shared/schemas/workspace-versions.js"
+import { createFixture, WRITE_HEADERS } from "./fixture.js"
+
+const root = "/api/workspaces"
+const chart = {
+    id: "trend", type: "chart", title: "订单趋势", queryId: "orders", chartType: "line", xField: "period", yField: "people",
+}
+const day = { from: "2026-01-01", to: "2026-01-01" }
+const range = { ...day, to: "2026-04-01" }
+const row = (period: string, people: number, total: number) => ({ period, people, total })
+
+function daily(datasourceId: string) {
+    return querySchema.parse({
+        id: "orders", table: "orders", datasourceId, fields: ["period", "people", "total"],
+        filters: [{ field: "state", operator: "eq", value: "paid" }],
+        timeBucket: { unit: "day", field: "placed", as: "period" }, groupBy: ["period"],
+        aggregates: [{ fn: "countDistinct", field: "buyer", as: "people" }, { fn: "sum", field: "amount", as: "total" }],
+        having: [{ field: "total", operator: "gte", value: 10 }],
+        orderBy: { field: "period", direction: "asc" }, limit: 2,
+    })
+}
+
+async function setup(t: TestContext) {
+    const { app, directory, createSource, login } = await createFixture(t)
+    const cookie = await login()
+    const path = join(directory, "orders.sqlite")
+    const db = new Database(path)
+    try {
+        db.exec(`
+            CREATE TABLE orders (placed DATETIME, buyer INTEGER, amount INTEGER, state TEXT, secret DATETIME);
+            INSERT INTO orders (placed, buyer, amount, state) VALUES
+              ('2025-12-31 23:15:00', 1, 10, 'paid'),
+              ('2026-01-01 00:00:00', 1, 20, 'paid'),
+              ('2026-01-01 23:59:59.999', 2, 30, 'paid'),
+              ('2026-01-02T00:45:00+02:00', 1, 40, 'paid'),
+              ('2026-01-04 08:00:00', 2, 50, 'paid'),
+              ('2026-01-05 08:00:00', 3, 60, 'paid'),
+              ('2026-03-31 23:59:59', 2, 70, 'paid'),
+              ('2026-04-01 00:00:00', 1, 80, 'paid'),
+              ('2026-01-01 10:00:00', 9, 99999, 'cancelled'),
+              ('2027-01-01 10:00:00', 9, 1, 'paid');
+        `)
+    } finally {
+        db.close()
+    }
+    const datasourceId = await createSource(cookie, "Orders", path)
+    const headers = { ...WRITE_HEADERS, cookie, "x-shuriva-page-info": "1" }
+    const post = (url: string, payload: object, extra = {}) =>
+        app.inject({ method: "POST", url, payload, headers: { ...headers, ...extra } })
+    const query = daily(datasourceId)
+    const document = {
+        version: 2, title: "订单", queries: [query],
+        components: [chart, { id: "list", type: "table", title: "订单表", queryId: query.id }],
+    }
+    const initialDocument = {
+        ...document, queries: [{ ...query, filters: [...query.filters, { field: "buyer", operator: "eq", value: 1 }] }],
+    }
+    const saved = await post(root, { document, initialDocument })
+    assert.equal(saved.statusCode, 201, saved.body)
+    const { id, revision } = saved.json<{ id: string; revision: number }>()
+    const url = root + "/" + id
+    const request = { revision, componentId: chart.id }
+    const read = async (options?: ChartQueryParams) => {
+        const reply = await post(url + "/query", { ...request, params: { chart: options } })
+        assert.equal(reply.statusCode, 200, reply.body)
+        return reply.json()
+    }
+    return { app, headers, url, post, read, query, document, request }
+}
+
+test("SQLite recomputes chart groups over the filtered source rows before HAVING, limit and the hasMore probe", async (t) => {
+    const { read, post, document, query, url, request } = await setup(t)
+    const dailyPage = { rows: [row("2025-12-31", 1, 10), row("2026-01-01", 2, 90)], hasMore: true }
+    const [original, monday, monthly, quarterly, yearly, singleDay, empty] = await Promise.all([
+        read(), read({ unit: "week", ...range }), read({ unit: "month", ...range }), read({ unit: "quarter", ...range }),
+        read({ unit: "year" }), read(day), read({ from: "2026-01-02", to: "2026-01-03" }),
+    ])
+    assert.deepEqual(original, dailyPage)
+    assert.deepEqual(monday, { rows: [row("2025-12-29", 2, 140), row("2026-01-05", 1, 60)], hasMore: true })
+    assert.deepEqual(monthly, { rows: [row("2026-01-01", 3, 200), row("2026-03-01", 1, 70)], hasMore: true })
+    assert.deepEqual(quarterly, { rows: [row("2026-01-01", 3, 270), row("2026-04-01", 1, 80)], hasMore: false })
+    assert.deepEqual(yearly, { rows: [row("2025-01-01", 1, 10), row("2026-01-01", 3, 350)], hasMore: false })
+    assert.deepEqual(singleDay, { rows: [row("2026-01-01", 2, 90)], hasMore: false })
+    assert.deepEqual(empty, { rows: [], hasMore: false })
+    const preview = await post(root + "/preview", {
+        document: { ...document, queries: [{ ...query, limit: 24 }] },
+        componentId: chart.id, params: { chart: { ...day, unit: "hour" } },
+    })
+    assert.deepEqual(preview.json(), { rows: [
+        row("2026-01-01 00:00:00", 1, 20), row("2026-01-01 22:00:00", 1, 40), row("2026-01-01 23:00:00", 1, 30),
+    ], hasMore: false })
+    assert.deepEqual((await post(url + "/query", { ...request, componentId: "list" })).json(), dailyPage)
+    assert.deepEqual((await post(url + "/query", request, { "x-shuriva-page-info": "0" })).json(), { rows: original.rows })
+    const historical = await post(url + "/versions/query", {
+        ...request, targetRevision: 0, params: { chart: { ...range, unit: "quarter" } },
+    }, { [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: randomUUID() })
+    const prior = versionQueryPageSchema.parse(historical.json())
+    assert.deepEqual(prior.rows, [row("2026-01-01", 1, 60), row("2026-04-01", 1, 80)])
+    assert.equal(prior.hasMore, false)
+})
+
+test("chart options reject raw fields, unauthenticated or stale reads, foreign bindings and out-of-scope inputs", async (t) => {
+    const { app, headers, url, post, document, query, request } = await setup(t)
+    const path = url + "/query"
+    const params = { chart: { unit: "month" } }
+    const payload = { ...request, params }
+    assert.equal((await app.inject({ method: "POST", url: path, headers: WRITE_HEADERS, payload })).statusCode, 401)
+    assert.equal((await post(path, { ...payload, revision: 999 })).statusCode, 409)
+    assert.equal((await post(path, payload, { "x-shuriva-page-info": "total" })).statusCode, 400)
+    assert.equal((await post(path, { ...payload, componentId: "list" })).statusCode, 400)
+    for (const invalid of [
+        {}, { unit: "min" }, { unit: "day", field: "secret" }, { ...day, sql: "select *" }, { from: day.from }, { to: day.to },
+        { ...day, from: "0000-01-01" }, { ...day, to: "2026-02-29" }, { ...day, from: "2026-01-02" },
+        { ...day, from: "2026-01-01T00:00:00Z" }, { ...day, to: "2026-01-01' OR TRUE --" },
+    ]) {
+        const response = await post(path, { ...request, params: { chart: invalid } })
+        assert.equal(response.statusCode, 400, response.body)
+        assert.doesNotMatch(response.body, /"rows"|99999/)
+    }
+    for (const extra of [{ offset: 1 }, { table: { pageSize: 20 } }, { orderBy: query.orderBy }, { controls: { x: 1 } }]) {
+        assert.equal((await post(path, { ...request, params: { ...params, ...extra } })).statusCode, 400)
+    }
+    const preview = (change: object, xField = chart.xField) => post(root + "/preview", {
+        document: { ...document, queries: [{ ...query, ...change }], components: [{ ...chart, xField }] },
+        params: { chart: day }, componentId: chart.id,
+    })
+    assert.equal((await preview({}, "total")).statusCode, 400)
+    assert.equal((await preview({ timeBucket: undefined, groupBy: ["placed"], fields: ["placed", "people", "total"] }, "placed")).statusCode, 400)
+    assert.equal((await preview({ filters: Array(19).fill(query.filters[0]) })).statusCode, 400)
+    assert.equal((await preview({ filters: Array(18).fill(query.filters[0]) })).statusCode, 200)
+    const scope = await app.inject({
+        method: "PUT", headers, url: "/api/datasources/" + query.datasourceId + "/metadata",
+        payload: { revision: 0, tables: [], relations: [], aiScope: { mode: "selected", tables: [
+            { name: query.table, columns: ["buyer", "amount", "state", "placed"] },
+        ] } },
+    })
+    assert.equal(scope.statusCode, 200, scope.body)
+    const hidden = await preview({ timeBucket: { ...query.timeBucket, field: "secret" } })
+    assert.equal(hidden.statusCode, 400, hidden.body)
+    assert.doesNotMatch(hidden.body, /"rows"|99999/)
+})
+
+test("a regrouped chart cannot issue or reuse a browser script grant for its original daily binding", async (t) => {
+    const prior = process.env.SHURIVA_BROWSER_TRANSFORMS
+    process.env.SHURIVA_BROWSER_TRANSFORMS = "1"
+    t.after(() => {
+        if (prior === undefined) delete process.env.SHURIVA_BROWSER_TRANSFORMS
+        else process.env.SHURIVA_BROWSER_TRANSFORMS = prior
+    })
+    const { app, headers, url, post, request, document } = await setup(t)
+    const ask = { [TRANSFORM_READ_HEADER]: "1", [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL }
+    const read = (unit: string, revision = request.revision) =>
+        post(url + "/query", { ...request, revision, params: { chart: { ...day, unit } } }, ask)
+    const analysis = await post(root + "/preview", {
+        document: { ...document, components: [{ ...chart, analysis: { summary: true } }] }, componentId: chart.id,
+    }, ask)
+    assert.equal(analysis.statusCode, 200, analysis.body)
+    assert.ok(analysis.json().rows.length)
+    assert.ok(!("transformRead" in analysis.json()))
+    const token = (await read("day")).json().transformRead
+    assert.ok(token)
+    const changed = await read("month")
+    assert.equal(changed.statusCode, 200, changed.body)
+    assert.ok(!("transformRead" in changed.json()))
+    const candidate = {
+        componentId: chart.id, source: "opaque bytes", confirmed: true,
+        spec: { version: 1, kind: "browser-js", target: chart.yField, scope: "value", output: "number" },
+    }
+    const trial = await post(root + "/transforms/trial", { ...candidate, read: token }, ask)
+    assert.equal(trial.statusCode, 200, trial.body)
+    assert.deepEqual(trial.json().fields, [chart.yField])
+    const change = { ...candidate, action: "apply", priorDigest: null, trial: trial.json().trial }
+    const saved = await app.inject({
+        method: "PUT", url, headers: { ...headers, ...ask },
+        payload: { revision: request.revision, document, transformChanges: [change] },
+    })
+    assert.equal(saved.statusCode, 200, saved.body)
+    assert.ok((await read("day", saved.json().revision)).json().transformRead)
+    const denied = await read("month", saved.json().revision)
+    assert.equal(denied.statusCode, 400, denied.body)
+    assert.doesNotMatch(denied.body, /"rows"|opaque bytes|transformRead/)
+})
+
+test("time SQL uses validated units, bound dates and one stable group expression in every dialect", () => {
+    const id = randomUUID()
+    const query = daily(id)
+    const tables: TableInfo[] = [{ name: query.table, columns: [
+        { name: "state", type: "text" }, { name: "buyer", type: "integer" },
+        { name: "placed", type: "timestamp" }, { name: "amount", type: "integer" },
+    ] }]
+    const config = { host: "localhost", database: "db", user: "reader", password: "", ssl: false }
+    const sources: Datasource[] = [
+        { id, name: "SQLite", engine: "sqlite", config: { path: "test" } },
+        { id, name: "PostgreSQL", engine: "postgresql", config: { ...config, schema: "public", port: 5432 } },
+        { id, name: "MySQL", engine: "mysql", config: { ...config, port: 3306 } },
+    ]
+    assert.ok(chartQueryParamsSchema.safeParse({ from: "2024-02-29", to: "2024-02-29" }).success)
+    for (const source of sources) {
+        const groups = new Set<string>()
+        for (const unit of chartTimeUnits) {
+            const { sql, parameters } = compileQuery(source, query, tables, "rows", [], { chart: { ...day, unit }, pageInfo: true })
+            assert.deepEqual(parameters, ["paid", day.from, day.to, "10"])
+            assert.ok(!sql.includes(day.from))
+            const normalized = sql.replaceAll("`", '"')
+            const group = normalized.match(/ GROUP BY (.+) HAVING /)?.[1]
+            assert.ok(group && normalized.includes(group + ' AS "period"'))
+            groups.add(group)
+            assert.match(normalized, /ORDER BY "period" ASC LIMIT 3 OFFSET 0$/)
+            if (source.engine === "postgresql") {
+                assert.match(normalized, /WHERE "state" = \$1 AND CAST\("placed" AS DATE\) BETWEEN \$2 AND \$3 GROUP BY/)
+                assert.match(normalized, /HAVING SUM\("amount"\) >= \$4/)
+            } else {
+                assert.match(normalized, /WHERE "state" = \? AND DATE\("placed"\) BETWEEN \? AND \? GROUP BY/)
+            }
+        }
+        assert.equal(groups.size, chartTimeUnits.length)
+        const raw = { unit: "day'); SELECT 1 --" } as unknown as ChartQueryParams
+        assert.throws(() => compileQuery(source, query, tables, "rows", [], { chart: raw }))
+        assert.throws(() => compileQuery(source, query, tables, "count", [], { chart: day }))
+        assert.throws(() => compileQuery(source, query, tables, "rows", [], { chart: day, table: { pageSize: 1 } }))
+    }
+})

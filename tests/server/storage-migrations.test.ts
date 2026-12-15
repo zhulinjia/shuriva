@@ -42,7 +42,7 @@ test("unversioned instances compact old responses and preserve legitimate replay
     for (let iteration = 0; iteration < 2; iteration++) {
         const storage = createStorage(dir)
         try {
-            assert.equal(storage.db.pragma("user_version", { simple: true }), 5)
+            assert.equal(storage.db.pragma("user_version", { simple: true }), 6)
             const operations = new CreateOperations(storage)
             assert.deepEqual(operations.begin("workspace", key, document).replay(), saved)
             assert.throws(() => operations.begin("workspace", gone, document).replay(), { reason: "creation_removed" })
@@ -58,6 +58,8 @@ test("v4 encrypted undo and redo entries survive upgrade without invented timest
     const original = createStorage(dir)
     try {
         original.db.exec(`
+            DROP TABLE workspace_transform_state;
+            DROP TABLE workspace_transform_sources;
             DROP INDEX workspace_history_revision;
             ALTER TABLE workspace_history DROP COLUMN active;
             PRAGMA user_version = 4;

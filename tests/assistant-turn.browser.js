@@ -5,11 +5,15 @@ export default async function assistantTurn(page, origin) {
     const prompt = page.getByRole("textbox", { name: "描述你想完成的业务任务" })
     const calls = []
     let reads = 0
+    const previewKinds = []
     let saves = 0
     page.on("request", (request) => {
         const url = new URL(request.url())
         if (url.pathname === "/api/assistant/turns") calls.push(request.postDataJSON())
-        if (url.pathname === "/api/workspaces/preview") reads++
+        if (url.pathname === "/api/workspaces/preview") {
+            reads++
+            previewKinds.push(request.headers()["x-shuriva-page-info"])
+        }
         if (request.method() === "POST" && url.pathname === "/api/workspaces") saves++
     })
     await page.goto(origin + "/community?workspace=new")
@@ -53,9 +57,12 @@ export default async function assistantTurn(page, origin) {
     assert.equal(await page.getByRole("dialog", { name: "确认工作台变更" }).count(), 0)
     assert.equal(reads, 0)
     assert.equal(saves, 0)
+    const total = page.waitForResponse((res) => res.url().endsWith("/api/workspaces/preview") &&
+        res.request().headers()["x-shuriva-page-info"] === "total")
     await button("打开实时预览").click()
     await page.getByRole("cell", { name: "Alpha" }).waitFor()
-    assert.equal(reads, 1)
+    assert.ok((await total).ok())
+    assert.deepEqual(previewKinds.sort(), ["1", "total"])
     assert.equal(saves, 0)
     return { turns: calls.length, reads, saves }
 }

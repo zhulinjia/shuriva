@@ -29,11 +29,15 @@ const tool = z.string().min(1).max(64)
 const args = z.looseObject({})
 export const finishTurnSchema = z.strictObject({ blocks })
 
+const call = z.strictObject({ kind: z.literal("call"), tool, args })
 export const modelStepSchema = z.discriminatedUnion("kind", [
-    z.strictObject({ kind: z.literal("call"), tool, args }),
+    call,
     finishTurnSchema.extend({ kind: z.literal("finish") }),
 ])
 export type ModelStep = z.output<typeof modelStepSchema>
+
+// Internal transport only. The single-step model protocol cannot request a batch.
+export const metadataBatchSchema = z.strictObject({ kind: z.literal("metadata"), calls: z.array(call).min(2).max(8) })
 
 // A single object at the wire root avoids provider restrictions on unions.
 // The strict discriminated union above checks the conditional fields after decoding.

@@ -124,6 +124,23 @@ test("device selection applies both tables' conditions, supports paging and neve
     await assert.rejects(sources.remove(datasourceId), { code: "conflict" })
 })
 
+test("a related table total retains parent selection, both scopes and child table filters", async (t) => {
+    const { app, headers, jobs, open, sources, datasourceId, preferences } = await setup(t)
+    const { url, revision } = await open()
+    const total = (params: object) => app.inject({
+        method: "POST", url: url + "/query", headers: { ...headers, "x-shuriva-page-info": "total" },
+        payload: { componentId: jobs.id, revision, params },
+    })
+    assert.deepEqual((await total(selection)).json(), { total: 2 })
+    assert.deepEqual((await total({ ...selection, controls: { cost: { from: 20 } } })).json(), { total: 1 })
+    assert.deepEqual((await total({ ...selection, table: { search: { fields: ["ref"], value: "102" } } })).json(), { total: 1 })
+    assert.deepEqual((await total({ parent: { key: 1, controls: { area: "West" } } })).json(), { total: 0 })
+    assert.deepEqual((await total({ parent: { key: 4 } })).json(), { total: 0 })
+    assert.equal((await total({})).statusCode, 400)
+    await sources.updateMetadata(datasourceId, { ...preferences, relations: [] })
+    assert.equal((await total(selection)).statusCode, 400)
+})
+
 test("related reads reject missing, foreign or malformed controls and cannot be repurposed as count or detail", async (t) => {
     const { devices, jobs, child, parent, draft, document, preview, post, open, save, preferences, sources, connectOther } = await setup(t)
     const { query } = await open()
@@ -190,7 +207,6 @@ test("narrowing assistant scope preserves saved administration reads but parent 
     const styled = { ...draft, components: [{ ...devices, title: "新设备",
         columns: [{ field: "asset", width: 144 }],
         views: [{ name: "按设备查看", columns: [{ field: "asset", order: 0 }] }],
-        computed: [{ label: "设备名", field: "caption", operation: "concat", fields: ["asset", "label"] }],
     }, jobs] }
     assert.deepEqual(changedBindingQueries(workspaceDocumentSchema.parse(styled), document), new Set())
     assert.deepEqual((await preview(styled, selection, baseline)).json(), first)
@@ -256,6 +272,12 @@ test("an offline parent source cannot block a table from an independent source",
         read("teams"),
     ])
     assert.deepEqual(teams.rows, [{ name: "服务部" }])
+    const total = (idOfTable: string) => workspaces.queryResult(id, revision, idOfTable, {}, { sessionScope: "same", tableTotal: true })
+    const [, independentTotal] = await Promise.all([
+        assert.rejects(total(devices.id), { code: "unavailable" }),
+        total("teams"),
+    ])
+    assert.deepEqual(independentTotal.rows, [{ count: 1 }])
 })
 
 test("disabled actions refuse new bindings, raw and legacy entry points and never fall back to unfiltered child reads", async (t) => {
@@ -273,11 +295,13 @@ test("disabled actions refuse new bindings, raw and legacy entry points and neve
     await assert.rejects(basic.create(document), reason)
     await assert.rejects(basic.preview({ document, componentId: jobs.id, params: selection }), reason)
     await assert.rejects(basic.query(id, revision, jobs.id, selection), reason)
+    await assert.rejects(basic.queryResult(id, revision, jobs.id, selection, { tableTotal: true }), reason)
     await assert.rejects(disabled.create(legacy), reason)
     await assert.rejects(disabled.preview(legacy.queries[0]!), reason)
     await assert.rejects(disabled.preview({ document, componentId: devices.id }), reason)
     await assert.rejects(disabled.legacyQuery(old.id, parent.id), reason)
     await assert.rejects(disabled.query(old.id, old.revision, devices.id), reason)
+    await assert.rejects(disabled.queryResult(old.id, old.revision, devices.id, {}, { tableTotal: true }), reason)
     assert.equal(calls.mock.callCount(), 0)
     assert.deepEqual(basic.requireWorkspace(id).document, document)
     assert.equal((await basic.query(id, revision, devices.id)).length, 3)

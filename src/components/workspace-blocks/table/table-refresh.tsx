@@ -1,12 +1,13 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react"
-import { ChevronDown, RefreshCw } from "lucide-react"
+import { ChevronDown } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { NativeSelect } from "@/components/ui/native-select"
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
-import type { BlockResult } from "../shared/types"
+import { WorkspaceRefreshButton } from "../shared/query-content"
+import type { TableResult } from "./table-query-content"
 
 export function TableRefresh({ result, scheduled, paused, beforeRefresh }: {
-    result: BlockResult
+    result: TableResult
     scheduled: boolean
     paused: boolean
     beforeRefresh: () => void
@@ -31,14 +32,11 @@ export function TableRefresh({ result, scheduled, paused, beforeRefresh }: {
         return () => window.clearInterval(timer)
     }, [delay])
 
-    if (result.status !== "ready") return null
+    if (result.status !== "ready" && !result.retained) return null
     const last = result.updatedAt ? new Date(result.updatedAt).toLocaleTimeString() : undefined
     return (
         <div ref={controls} className="inline-flex items-center">
-            <Button type="button" size="icon-sm" variant="ghost" aria-label="重新查询"
-                title={last ? "重新查询 · 上次更新 " + last : "重新查询"} disabled={result.pending} onClick={refresh}>
-                <RefreshCw className={result.refreshing ? "animate-spin" : undefined} />
-            </Button>
+            <WorkspaceRefreshButton result={result} onRefresh={refresh} />
             {scheduled && (
                 <Popover open={open} onOpenChange={setOpen}>
                     <PopoverTrigger render={<Button type="button" size="xs" variant="ghost" className="gap-0 px-1" />}

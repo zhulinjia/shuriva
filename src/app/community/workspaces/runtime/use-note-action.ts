@@ -4,7 +4,7 @@ import { notePrepareSchema, type ActionStatus, type NotePrepare, type NotePrevie
 import { createClientId } from "@/lib/client-id"
 import { ApiError } from "@/services/api/http"
 import { prepareNote, readNoteStatus, submitNote, type NoteTarget } from "@/services/api/note-action"
-import { workspaceResultsKey } from "../../queries"
+import { resetWorkspaceResults } from "../../queries"
 import { clearExecution, restoreExecution } from "./pending-execution"
 
 type Draft = Pick<NotePrepare, "key" | "note">
@@ -59,7 +59,7 @@ export function useNoteAction(target: NoteTarget, onUpdated: () => void) {
         if (state === "succeeded") {
             setView({ step: "idle", message: "客服备注已更新。" })
             onUpdated()
-            void client.resetQueries({ queryKey: workspaceResultsKey(target.datasourceId) })
+            resetWorkspaceResults(client, target.datasourceId)
             return
         }
         const message = state === "expired" ? expired : state === "cancelled" ? "已取消修改。" : "修改失败，请重新核对记录后再试。"

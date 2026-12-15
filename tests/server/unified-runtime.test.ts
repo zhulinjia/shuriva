@@ -71,7 +71,7 @@ test("one daily aggregation powers the chart, paged table and filtered group cou
     const first = await preview(document)
     assert.equal(first.statusCode, 200, first.body)
     assert.deepEqual(first.json(), { rows: [{ day: "2026-01-01", total: 18 }], hasMore: true })
-    assert.deepEqual((await preview(document, chart.id)).json(), { rows: first.json().rows })
+    assert.deepEqual((await preview(document, chart.id)).json(), first.json())
     assert.deepEqual((await preview(document, count.id)).json().rows, [{ count: 2 }])
     assert.deepEqual((await preview(document, count.id, { controls: { buyer: 1 } })).json().rows, [{ count: 1 }])
     const next = await preview(document, table.id, { offset: 1 })

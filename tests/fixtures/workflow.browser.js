@@ -138,7 +138,6 @@ export async function testOversizedExport(page, origin) {
 export async function testSelectedExport(page, origin) {
     const { table, dialog, button } = controls(page, origin)
     await table.getByRole("cell", { name: "阿岚" }).waitFor()
-    await button("选择行").click()
     await table.getByRole("checkbox", { name: "选择第 2 行" }).click()
     const prepare = () => page.waitForResponse((res) => res.url().endsWith("/export/prepare"))
     const first = prepare()
@@ -172,6 +171,60 @@ export async function testSelectedExport(page, origin) {
     await button("下一页").click()
     await table.getByRole("cell", { name: "小河" }).waitFor()
     await button("导出当前页").waitFor()
+}
+
+export async function testPendingRefund(page, origin) {
+    const { table } = controls(page, origin)
+    const first = table.getByRole("button", { name: "申请退款（沙箱）：1" })
+    await first.waitFor()
+    const original = await table.locator("table").elementHandle()
+    // Return the real preflight late, even if the browser has already cancelled it.
+    await page.evaluate(() => {
+        const originalFetch = window.fetch.bind(window)
+        const hold = Promise.withResolvers()
+        window.fetch = async (input, init) => {
+            if (!String(input).endsWith("/refund/prepare")) return originalFetch(input, init)
+            window.fetch = originalFetch
+            const response = await originalFetch(input, { ...init, signal: undefined })
+            window.latePreview = { signal: init.signal, release: hold.resolve }
+            await hold.promise
+            return response
+        }
+    })
+    await first.click()
+    await page.waitForFunction(() => "latePreview" in window)
+    const release = Promise.withResolvers()
+    await page.route("**/api/workspaces/*/query", async (route) => {
+        await release.promise
+        await route.continue()
+    })
+    try {
+        await table.getByRole("button", { name: "下一页" }).click()
+        await table.locator('table[aria-busy="true"] tbody[inert]').waitFor()
+        await page.waitForFunction(() => window.latePreview.signal.aborted)
+        await page.evaluate(async () => {
+            window.latePreview.release()
+            await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+        })
+        assert.equal(await page.getByRole("dialog").count(), 0)
+        assert.ok(await original.evaluate((node) => node.isConnected))
+        assert.ok(await table.locator('[aria-label="申请退款（沙箱）：1"]').isDisabled())
+    } finally {
+        release.resolve()
+    }
+    await table.getByRole("cell", { name: "小河" }).waitFor()
+    assert.ok(await original.evaluate((node) => node.isConnected))
+    assert.equal(await page.getByRole("dialog").count(), 0)
+    const search = table.getByLabel("搜索表格")
+    await search.fill("阿岚")
+    await search.press("Enter")
+    await table.getByText(/当前查询条件不支持业务操作/).waitFor()
+    await table.getByRole("cell", { name: "阿岚" }).waitFor()
+    assert.equal(await first.count(), 0)
+    assert.ok(await original.evaluate((node) => node.isConnected))
+    await table.getByRole("button", { name: "清空搜索" }).click()
+    await first.waitFor()
+    assert.ok(await original.evaluate((node) => node.isConnected))
 }
 
 export async function testRefund(page, origin) {

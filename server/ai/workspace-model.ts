@@ -11,5 +11,7 @@ export type WorkspaceModelOptions = {
 
 export type WorkspaceModel = {
     readonly modelId?: string
+    /** Models with a separate planning pass declare it explicitly. */
+    planEdit?(context: unknown, options: WorkspaceModelOptions): Promise<unknown>
     request(context: unknown, options: WorkspaceModelOptions): Promise<unknown>
 }

@@ -58,7 +58,9 @@ export function CommunityShell({ username, onLogout }: { username: string; onLog
     }
 
     return (
-        <SidebarProvider open={sidebarOpen ?? !compact} onOpenChange={setSidebarOpen}>
+        // Settle the canvas width in one step so charts and tables don't reflow on every animation frame.
+        <SidebarProvider open={sidebarOpen ?? !compact} onOpenChange={setSidebarOpen}
+            className="[&_[data-slot=sidebar-gap]]:transition-none [&_[data-slot=sidebar-container]]:transition-none">
             <a href="#main-content" className="sr-only focus:not-sr-only focus:fixed focus:top-4 focus:left-4 focus:z-50 focus:rounded-md focus:bg-card focus:px-3 focus:py-2 focus:text-body">跳到主要内容</a>
             <CommunitySidebar section={section} selection={selection} workspaces={workspaces.data ?? []}
                 workspacesLoading={workspaces.isPending} workspacesError={workspaces.isError} username={username}

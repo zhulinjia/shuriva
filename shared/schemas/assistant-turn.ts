@@ -1,7 +1,9 @@
+import { identifier } from "./table-query.js"
 import { z } from "zod"
 import { aiModelSelectionSchema, aiServiceIdSchema } from "./ai-settings.js"
 import { uuidSchema } from "./identifiers.js"
 import { workspaceDocumentSchema } from "./workspace.js"
+import { transformProposalSchema } from "./transform-access.js"
 
 import { MAX_ASSISTANT_DATASOURCES } from "../assistant-limits.js"
 export { MAX_ASSISTANT_DATASOURCES }
@@ -14,14 +16,22 @@ const instruction = z.string().trim().min(1).max(8000)
 const choice = z.strictObject({ label, ref: reference.optional() })
 const continuation = z.strictObject({
     goal: instruction.optional(),
+    previousInstruction: instruction.optional(),
     clarification: instruction.optional(),
     objectRef: reference.optional(),
     pageRef: reference.optional(),
-    choices: z.array(choice).min(1).max(20).optional(),
+    choices: z.array(choice).max(20).optional(),
     choicesRef: reference.optional(),
 }).refine((item) => Boolean(item.choices) === Boolean(item.choicesRef)
-    && (!item.pageRef || (!item.objectRef && !item.choices)))
+    && (!item.pageRef || (!item.objectRef && !item.choices && !item.previousInstruction)))
 export type AssistantContinuation = z.infer<typeof continuation>
+
+const recentChange = z.strictObject({ id: identifier, change: z.enum(["added", "updated", "moved"]) })
+const recentEdits = z.strictObject({
+    workspaceId: uuidSchema, revision,
+    turns: z.array(z.array(recentChange).max(40)).min(1).max(3),
+})
+export type RecentEdits = z.infer<typeof recentEdits>
 
 const editor = {
     document: workspaceDocumentSchema,
@@ -36,11 +46,12 @@ export const assistantTurnSchema = z.strictObject({
     aiModel: aiModelSelectionSchema.extend({ serviceId: aiServiceIdSchema, serviceRevision: revision }),
     editor: z.discriminatedUnion("kind", [
         z.strictObject({ ...editor, kind: z.literal("newDraft") }),
-        z.strictObject({ ...editor, kind: z.literal("saved"), workspaceId: uuidSchema, revision }),
+        z.strictObject({ ...editor, kind: z.literal("saved"), workspaceId: uuidSchema, revision, recent: recentEdits.optional() }),
     ]).optional(),
     continuation: continuation.optional(),
     tableTarget: z.strictObject({ sourceId: uuidSchema, tableName: z.string().min(1).max(255) }).optional(),
 }).refine((turn) => turn.surface === "edit" ? !!turn.editor && !turn.tableTarget : !turn.editor)
+    .refine(({ surface, continuation }) => !continuation?.previousInstruction || surface === "edit" || !!continuation.objectRef)
     .refine(({ tableTarget, datasourceIds, continuation }) => !tableTarget || (
         datasourceIds.length === 1 && tableTarget.sourceId === datasourceIds[0] && !continuation?.objectRef && !continuation?.pageRef
     ))
@@ -62,15 +73,19 @@ export const evidencePageSchema = z.strictObject({ requestId: uuidSchema, pageRe
 export const evidenceResponseSchema = z.strictObject({ ...trace, block: evidence })
 const resultBlock = z.discriminatedUnion("kind", [
     evidence,
-    z.strictObject({ kind: z.literal("text"), text: instruction, refs: z.array(label).max(8) }),
-    z.strictObject({ kind: z.literal("question"), text: instruction, options: z.array(choice).max(20), choicesRef: reference.optional() }),
+    z.strictObject({ kind: z.literal("text"), text: instruction, refs: z.array(label).max(8), privateContext: z.literal(true).optional() }),
+    z.strictObject({ kind: z.literal("question"), text: instruction, options: z.array(choice).max(20),
+        choicesRef: reference.optional(), privateContext: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal("draft"), mode: z.enum(["create", "edit"]), document: workspaceDocumentSchema,
-        presentation: z.literal("live").optional() }),
+        presentation: z.literal("live").optional(), styleConfirmed: z.literal(true).optional() }),
 ])
 export type AssistantBlock = z.infer<typeof resultBlock>
+export const TRANSFORM_PROPOSAL_MESSAGE = "已准备好显示脚本。请核对目标和输入，试运行后再启用。工作台尚未修改。"
 export const assistantResponseSchema = z.strictObject({
     ...trace,
+    proposal: transformProposalSchema.optional(),
     blocks: z.array(resultBlock).min(1).max(32)
         .refine((blocks) => blocks.filter(({ kind }) => kind === "draft" || kind === "question").length <= 1),
-})
+}).refine(({ blocks, proposal }) => !proposal || (blocks.length === 1 && blocks[0]?.kind === "text"
+    && blocks[0].privateContext === true && blocks[0].refs.length === 0 && blocks[0].text === TRANSFORM_PROPOSAL_MESSAGE))
 export type AssistantResponse = z.infer<typeof assistantResponseSchema>

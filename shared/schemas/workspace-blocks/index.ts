@@ -1,3 +1,4 @@
+import { layoutShape } from "./layout.js"
 import { z } from "zod"
 import type { CountDisplayConfig } from "../../count-displays/definition.js"
 import { chartSchema } from "./chart.js"
@@ -20,16 +21,17 @@ export {
 // The first document version predates interactive controls, charts and counts.
 export const workspaceComponentSchema = z.discriminatedUnion("type", [tableSchema, metricSchema, detailSchema, placeholderSchema])
 
-export function makeWorkspaceBlockSchema<T extends typeof interactiveTable | typeof proposalTable>(
+export function makeWorkspaceBlockSchema<T extends typeof interactiveTable | typeof proposalTable, S extends z.ZodRawShape>(
     display: z.ZodType<CountDisplayConfig>,
     table: T,
+    extra: S,
 ) {
     return z.discriminatedUnion("type", [
         table,
-        metricSchema,
-        interactiveDetail,
-        placeholderSchema,
-        makeCountBlockSchema(display),
-        chartSchema,
+        metricSchema.extend(layoutShape).extend(extra).describe(metricSchema.description!),
+        interactiveDetail.extend(layoutShape).extend(extra).describe(interactiveDetail.description!),
+        placeholderSchema.extend(layoutShape).describe(placeholderSchema.description!),
+        makeCountBlockSchema(display).extend(layoutShape),
+        chartSchema.extend(layoutShape).extend(extra).describe(chartSchema.description!),
     ])
 }

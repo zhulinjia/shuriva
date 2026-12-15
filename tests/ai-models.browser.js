@@ -245,7 +245,7 @@ export default async function aiModelsRegression(page, origin) {
         )
         await view.getByRole("button", { name: "发送", exact: true }).click()
         await view.getByText("已自动保存", { exact: true }).waitFor()
-        await view.getByText("图表功能待接入", { exact: true }).waitFor()
+        await view.getByText("各状态记录数", { exact: true }).waitFor()
         assert(
             generated[1].aiModel.modelId === "test-alt-model" && generated[1].editor.document,
             "Editing must use the selected model and preserve the current document",

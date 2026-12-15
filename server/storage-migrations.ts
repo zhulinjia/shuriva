@@ -2,6 +2,7 @@ import type Database from "better-sqlite3"
 import type { SecretCodec } from "./secrets.js"
 import { expireReceipts, installReceiptLifecycle } from "./receipt-storage.js"
 import { installWorkspaceHistory } from "./workspaces/history.js"
+import { installTransformStorage } from "./workspaces/transform-store.js"
 import { installWorkspaceReferences } from "./workspaces/references.js"
 
 // Version zero includes both new instances and installations predating explicit versions.
@@ -72,7 +73,7 @@ function verifyInstanceKey(db: Database.Database, codec: SecretCodec) {
     }
 }
 
-const currentVersion = 5
+const currentVersion = 6
 
 export function migrateStorage(db: Database.Database, codec: SecretCodec) {
     db.transaction(() => {
@@ -87,6 +88,7 @@ export function migrateStorage(db: Database.Database, codec: SecretCodec) {
             ALTER TABLE workspace_history ADD COLUMN active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1));
             CREATE UNIQUE INDEX workspace_history_revision ON workspace_history(workspace_id, revision);
         `)
+        if (version < 6) installTransformStorage(db)
         if (version < currentVersion) db.pragma(`user_version = ${currentVersion}`)
         expireReceipts(db)
     }).immediate()

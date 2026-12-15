@@ -37,6 +37,9 @@ function onlyServiceTypes(node, module) {
 }
 
 function violation(file, target, node) {
+    if (/^(?:quickjs-emscripten(?:-core)?|@jitl\/quickjs[^/]*)(?:\/|$)/.test(target)
+        && !file.startsWith("src/app/community/workspaces/runtime/transforms/"))
+        return "脚本引擎依赖只能由浏览器专用沙箱加载"
     if (!ownsSchemas(file) && /^zod(?:\/|$)/.test(target) && !isTypeOnly(node))
         return "从协议文件导入已声明的 Schema，Zod 类型可使用 import type"
     if (file.startsWith("shared/") && !target.startsWith("shared/") && target !== "zod")

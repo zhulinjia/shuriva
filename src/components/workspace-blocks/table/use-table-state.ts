@@ -1,5 +1,3 @@
-import { queryError } from "./filters/rules"
-import type { TableFilterGroup } from "@shared/schemas/table-query"
 import type { TableView } from "@shared/schemas/workspace-blocks/table-views"
 import type { TableQueryParams } from "@shared/schemas/table-query"
 import { useState } from "react"
@@ -46,20 +44,6 @@ export function useTableState(localControls: WorkspaceControl[], shared: Control
             }
             const next = present ? previous.map((item) => item.field === order.field ? order : item) : [...previous, order]
             apply({ ...rest, sorts: additive ? next : [order] })
-        },
-        onDrill(field: string, value: string | number | boolean | null) {
-            const group: TableFilterGroup = {
-                join: "and", rules: [value === null ? { field, operator: "isNull" } : { field, operator: "eq", exact: true, values: [value] }],
-            }
-            const where = options?.where
-            const groups = where?.join === "or"
-                ? where.groups.flatMap((entry) => entry.join === "and" ? [{ ...entry, rules: [...entry.rules, ...group.rules] }]
-                    : entry.rules.map((rule) => ({ join: "and" as const, rules: [rule, ...group.rules] })))
-                : [...(where?.groups ?? []), group]
-            const next = { ...options, where: { join: where?.join ?? "and" as const, groups } }
-            const error = queryError(next, fixedCount)
-            if (error) setWarning(error)
-            else apply(next)
         },
         onApply(values: Controls) {
             setLocal((current) => retainControlValues(current, values))

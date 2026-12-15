@@ -1,3 +1,4 @@
+import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "@shared/schemas/browser-transform"
 import type { assistantErrorSchema, AssistantError } from "@shared/schemas/assistant-error"
 import { browserSession } from "./session-lifecycle.js"
 
@@ -34,7 +35,7 @@ async function request<T>(path: string, options: RequestOptions<unknown>, read: 
         method: options.method ?? "GET",
         credentials: "same-origin",
         signal: options.signal,
-        headers: { ...options.headers, "x-shuriva-request": "1", ...(options.body === undefined ? {} : { "content-type": "application/json" }) },
+        headers: { ...options.headers, [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL, "x-shuriva-request": "1", ...(options.body === undefined ? {} : { "content-type": "application/json" }) },
         ...(options.body === undefined ? {} : { body: JSON.stringify(options.body) }),
     }).catch((error: unknown) => {
         if (options.signal?.aborted) throw error

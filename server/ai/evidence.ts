@@ -3,11 +3,12 @@ import type { AssistantContinuation, EvidenceBlock } from "../../shared/schemas/
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
 import { EvidenceReferences, type EvidenceSelection } from "./evidence-references.js"
 import { aiFailure } from "./failure.js"
-import { prepareSources, type GenerationScope, type GenerationSources, type GenerationTarget } from "./generation-sources.js"
+import { prepareSources, type GenerationScope, type GenerationSources } from "./generation-sources.js"
 import { describeDataset } from "./tools/describe-dataset.js"
 import { listDatasets } from "./tools/list-datasets.js"
 
 export type { EvidenceSelection } from "./evidence-references.js"
+import type { PendingDisplay } from "./display-edit.js"
 
 type Choices = readonly { label: string; ref?: string }[]
 
@@ -36,9 +37,9 @@ export class AssistantEvidence {
         const signed = choicesRef ? this.#refs.read(session, choicesRef, "choices") : undefined
         if (signed && (!choices || signed.digest !== choicesDigest(choices))) throw aiFailure("ai_source_scope_changed")
         return {
-            goal, clarification: continuation.clarification, object: object(objectRef),
+            goal, clarification: continuation.clarification, previousInstruction: continuation.previousInstruction, object: object(objectRef),
             page: page && { ...page, ref: undefined, sourceIds: [...page.sourceIds].sort() },
-            scope: signed?.scope,
+            scope: signed?.scope, question: signed?.question, editing: signed?.editing, display: signed?.display,
             choices: choices?.map(({ label, ref }) => [label, object(ref)]),
         }
     }
@@ -58,8 +59,11 @@ export class AssistantEvidence {
         if (selection.fingerprint !== fingerprint) throw aiFailure("ai_source_scope_changed")
     }
 
-    bindChoices(session: string, choices: Choices, scope?: GenerationScope): string {
-        return this.#refs.issue(session, { type: "choices", digest: choicesDigest(choices), scope: scope?.fingerprint() })
+    bindChoices(session: string, choices: Choices, scope: GenerationScope, text?: string, editing?: boolean, display?: PendingDisplay): string {
+        // Keep the whole question or omit it. Bound the encrypted reference even
+        // for multibyte text and JSON escapes. Do not replay an entire transcript.
+        const question = !display && text && Buffer.byteLength(JSON.stringify(text)) <= 8_192 ? text : undefined
+        return this.#refs.issue(session, { type: "choices", digest: choicesDigest(choices), scope: scope.fingerprint(), question, editing, display })
     }
 
     resolveChoices(
@@ -68,18 +72,19 @@ export class AssistantEvidence {
         choices: Choices,
         selectedIds: ReadonlySet<string>,
         scope: GenerationScope,
-    ): { label: string; target?: GenerationTarget }[] {
+    ) {
         scope.assertScopeCurrent()
         const signed = this.#refs.read(session, choicesRef, "choices")
-        if (signed.digest !== choicesDigest(choices) || (signed.scope && signed.scope !== scope.fingerprint())) {
+        if (signed.digest !== choicesDigest(choices) || signed.scope !== scope.fingerprint()) {
             throw aiFailure("ai_source_scope_changed")
         }
-        return choices.map(({ label, ref }) => {
+        const options = choices.map(({ label, ref }) => {
             if (!ref) return { label }
             const selection = this.resolve(session, ref, selectedIds)
             this.assertCurrent(scope, selection)
             return { label, target: selection.target }
         })
+        return { question: signed.question, editing: signed.editing, display: signed.display, options }
     }
 
     async page(session: string, pageRef: string, signal: AbortSignal): Promise<EvidenceBlock> {

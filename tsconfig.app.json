@@ -27,5 +27,5 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src", "shared"]
+  "include": ["src", "shared", "tests/fixtures/transform-harness.ts", "tests/fixtures/transform-runtime.ts"]
 }

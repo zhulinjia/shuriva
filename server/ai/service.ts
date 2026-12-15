@@ -1,3 +1,12 @@
+import { assertNoTransformCreate } from "../workspaces/transform-policy.js"
+import { createTransformPlan } from "./transform-plan.js"
+import type { TransformTickets } from "./transform-tickets.js"
+import { displayScope } from "./display-scope.js"
+import { visibleEdits } from "../../shared/recent-edits.js"
+import { formatTargets } from "./presentation-plan.js"
+import { publicAnalysis, publicChartTime } from "./chart-config.js"
+import { availableEdits } from "../../shared/schemas/workspace-blocks/capabilities.js"
+import { chartLinkTargets } from "../../shared/schemas/workspace.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
 import { createHash } from "node:crypto"
 import type { AssistantBlock, AssistantTurn } from "../../shared/schemas/assistant-turn.js"
@@ -14,7 +23,10 @@ export type { TurnOptions } from "./turn-loop.js"
 
 type AssistantDependencies = {
     catalog?: ReadActionCatalog
+    transformTickets?: Pick<TransformTickets, "available" | "issue">
+    assertTransformRevision?(workspace?: { id: string; revision: number }): void
     assertVersions?(input: AssistantTurn): void
+    assertSavedEditor?(editor: Extract<NonNullable<AssistantTurn["editor"]>, { kind: "saved" }>, negotiated: boolean): void
     extensions?: readonly RegisteredTool[]
 }
 
@@ -79,19 +91,23 @@ export class WorkspaceAssistant {
     }
 
     private async run(input: AssistantTurn, options: TurnOptions, signal: AbortSignal, usage: TurnUsage) {
+        const deadline = performance.now() + WORKSPACE_GENERATION_TIMEOUT_MS
         const { session, onStage } = options
         const assertCurrent = () => {
             options.assertCurrent()
             this.#dependencies.assertVersions?.(input)
         }
         signal.throwIfAborted()
+        options.assertCurrent()
+        if (input.editor?.kind === "newDraft") assertNoTransformCreate(input.editor.document)
+        if (input.editor?.kind === "saved") this.#dependencies.assertSavedEditor?.(input.editor, options.transformProtocol === true)
         onStage?.("configuration")
         assertCurrent()
         const model = this.#selectModel(input.aiModel)
         if (model.modelId) options.onModel?.(model.modelId)
         onStage?.("sources")
         const ids = new Set(input.datasourceIds)
-        const { objectRef, pageRef, goal, choices, choicesRef } = input.continuation ?? {}
+        const { objectRef, pageRef, choices, choicesRef } = input.continuation ?? {}
         const selection = objectRef ? this.#evidence.resolve(session, objectRef, ids)
             : pageRef ? this.#evidence.resolve(session, pageRef, ids, "page") : undefined
         // A table picked in the structure browser narrows access. Authorize it against
@@ -99,6 +115,8 @@ export class WorkspaceAssistant {
         const selectedTable = selection?.target ?? input.tableTarget
         const editor = prepareEditor(input.editor, selectedTable)
         const { count, protectedDraft } = editor
+        // A table choice limits metadata access, not the destination of an edit.
+        const canInsert = editor.remainder?.version === 2
         const target = count ? { sourceId: count.query.datasourceId, tableName: count.query.table, lookup: count.query.lookup }
             : selectedTable
         const scope = await prepareSources(this.#sources, ids, signal, target, this.#dependencies.catalog)
@@ -106,13 +124,21 @@ export class WorkspaceAssistant {
         const optionsForModel = choices && choicesRef
             ? this.#evidence.resolveChoices(session, choicesRef, choices, ids, scope) : undefined
         const rebind = validateEditor(editor, scope)
+        const displayAnchor = () => createHash("sha256").update(JSON.stringify({
+            editor: input.editor, model: input.aiModel, selectedTable,
+        })).digest("hex")
+        const pendingDisplay = optionsForModel?.display
+        if (pendingDisplay && pendingDisplay.anchor !== displayAnchor()) throw aiFailure("ai_source_scope_changed")
+        const partial = pendingDisplay?.partial
+        const history = pendingDisplay ? undefined : input.continuation
         const check = () => {
             signal.throwIfAborted()
             assertCurrent()
             scope.assertScopeCurrent()
         }
         // A previous goal supplies conversational context, never permission to release protected values.
-        const candidates = new Candidates(editor, scope, { instruction: input.instruction, goal, clarification: input.continuation?.clarification })
+        const candidates = new Candidates(editor, scope, { instruction: input.instruction, goal: history?.goal, clarification: history?.clarification })
+        let continuingEdit = input.surface === "edit" && optionsForModel?.editing === true
         const tools = new WorkspaceTools({
             sources: scope.toolSources(),
             getDataset: (id, table) => scope.getDataset(id, table),
@@ -121,21 +147,68 @@ export class WorkspaceAssistant {
             observedColumns: count ? undefined : (id, table) => candidates.evidence.observedColumns(id, table),
             describeWorkspace: protectedDraft.current ? () => count
                 ? { component: count.component, query: count.query, lookupTarget: scope.targetSource(count.query.datasourceId, count.query.table, count.query.lookup).lookupTarget }
-                : describeForModel(protectedDraft.current) : undefined,
-            propose: scope.bindings.size ? (proposal) => candidates.propose(proposal) : undefined,
+                : describeForModel(protectedDraft.current)
+                : canInsert ? () => ({ version: 2, queries: [], components: [], insertionOnly: true }) : undefined,
+            propose: scope.bindings.size ? (proposal) => {
+                continuingEdit = proposal.mode !== "create"
+                return candidates.propose(proposal)
+            } : undefined,
             signal,
             onEvent: options.onToolEvent,
         }, this.#dependencies.extensions)
+        const display = displayScope(count ? undefined : editor.original, history, input.editor?.document)
         const context = {
-            instruction: input.instruction, surface: input.surface, goal, clarification: input.continuation?.clarification,
-            sources: scope.scopeSummary(), warnings: scope.modelWarnings, choices: optionsForModel, current: !!protectedDraft.current,
+            instruction: input.instruction, surface: input.surface, goal: display.project(history?.goal),
+            clarification: display.project(history?.clarification),
+            previousInstruction: display.project(history?.previousInstruction),
+            question: display.project(optionsForModel?.question),
+            ...(continuingEdit && { continuingEdit: true }),
+            choices: optionsForModel?.options.length && optionsForModel.options.every((opt) => display.project(opt.label))
+                ? optionsForModel.options : undefined,
+            sources: scope.scopeSummary(), warnings: scope.modelWarnings, current: !!protectedDraft.current || canInsert,
             restrictedEdit: !!editor.remainder,
+            ...(canInsert && { insertion: { placements: ["start", "end"], newQueriesOnly: true } }),
             ...(rebind.length && { rebind }),
             targetComponentId: input.editor?.targetComponentId,
             selection: selectedTable, page: selection?.page,
         }
-        return runTurn({
+        const visible = protectedDraft.current
+        const planning = model.planEdit && visible?.version === 2 && !count && !editor.remainder ? {
+            capabilities: availableEdits(visible.components), fields: formatTargets(visible),
+            recentEdits: !selection && input.editor?.kind === "saved" ? visibleEdits(input.editor, visible) : undefined,
+            purpose: "edit_plan", instruction: context.instruction, goal: context.goal, clarification: context.clarification,
+            displayRules: display.displayRules,
+            pendingDisplay: partial && { targetId: partial.targetId, field: partial.field, missing: partial.conditions ? "result" : "conditions" },
+            previousInstruction: context.previousInstruction, question: context.question,
+            components: visible.components.map((item) => ({
+                id: item.id, type: item.type, title: item.title, ...(item.type === "chart" && { chartType: item.chartType }),
+                ...(item.type === "chart" && item.time && { time: publicChartTime(item.time) }),
+                ...(item.type === "chart" && item.splitBy && { splitBy: item.splitBy }),
+                ...(item.type === "chart" && item.analysis && { analysis: publicAnalysis(item.analysis) }),
+                ...(item.type === "chart" && { links: item.links, linkTargets: chartLinkTargets(visible, item).map((target) => target.id) }),
+            })),
+        } : undefined
+        const tickets = this.#dependencies.transformTickets
+        const candidatePlan = planning && tickets && !pendingDisplay && !rebind.length ? createTransformPlan({
+            tickets, scope, model, signal, check, usage, input, options, deadline,
+            selectModel: this.#selectModel, assertRevision: this.#dependencies.assertTransformRevision,
+        }) : undefined
+        const expanded = candidatePlan && { ...planning, transformTargets: candidatePlan.targets }
+        const transformPlan = expanded && Buffer.byteLength(JSON.stringify(expanded)) <= 128 * 1024 ? candidatePlan : undefined
+        const blocks = await runTurn({
+            planning: transformPlan ? expanded : planning, transformPlan, displayRefs: display.refs, pendingDisplay,
             model, tools, context, scope, candidates, evidence: this.#evidence, signal, usage, options, check,
         })
+        // Questions from validators and from the model resume through the same
+        // scoped reference. Question text is context only, never filter evidence.
+        for (const block of blocks) {
+            if (block.kind === "question") {
+                const next = candidates.displayQuestion && { anchor: displayAnchor(), ...candidates.displayQuestion }
+                if (next) block.privateContext = true
+                block.choicesRef = this.#evidence.bindChoices(session, block.options, scope, block.text, continuingEdit, next)
+            }
+            if (block.kind === "text" && candidates.displayQuestion) block.privateContext = true
+        }
+        return blocks
     }
 }

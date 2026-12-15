@@ -1,0 +1,106 @@
+import type { AssistantBlock, EvidenceBlock } from "../../shared/schemas/assistant-turn.js"
+import type { ModelStep } from "./schemas/model-output.js"
+import { aiFailure } from "./failure.js"
+import {
+    describeDatasetInputSchema, listCapabilitiesInputSchema, listDatasetsInputSchema, workspaceDescriptionSchema,
+} from "./schemas/workspace-tool-input.js"
+import { withinToolInputLimit } from "./workspace-tools.js"
+
+type ReadTool = "describe_workspace" | "describe_dataset" | "list_datasets" | "list_workspace_capabilities"
+type Read = { tool: ReadTool; key: string; search?: boolean; sourceId?: string }
+type Reference = { tool: ReadTool; ref: string }
+type VerifiedRead = Reference & { evidence?: EvidenceBlock }
+
+export type ReadDecision = Reference & { action: "reuse" | "clarify" | "stalled" }
+
+// Only canonicalize validated metadata reads. Never trim a physical identifier, merge
+// pages or treat a read for one source as evidence for another.
+export function metadataRead(tool: string, args: Record<string, unknown>, onlySource?: string): Read | undefined {
+    if (tool === "propose_workspace" || tool === "query_dataset" || !withinToolInputLimit(args)) return
+    switch (tool) {
+        case "describe_workspace":
+            if (workspaceDescriptionSchema.safeParse(args).success) return { tool, key: tool }
+            return
+        case "describe_dataset": {
+            const input = describeDatasetInputSchema.safeParse(args)
+            if (!input.success) return
+            const { sourceId, tableName, cursor = 0, relationCursor = 0 } = input.data
+            return { tool, key: JSON.stringify([tool, sourceId, tableName, cursor, relationCursor]) }
+        }
+        case "list_datasets": {
+            const input = listDatasetsInputSchema.safeParse(args)
+            if (!input.success) return
+            const { sourceId = onlySource, cursor = 0, search = "" } = input.data
+            return { tool, key: JSON.stringify([tool, sourceId, cursor, search.toLowerCase()]), sourceId, search: !!search && !cursor }
+        }
+        case "list_workspace_capabilities": {
+            const input = listCapabilitiesInputSchema.safeParse(args)
+            if (!input.success) return
+            const { sourceId = onlySource, category } = input.data
+            return { tool, key: JSON.stringify([tool, sourceId, category]) }
+        }
+    }
+}
+
+/** One turn owns its verified references. A new observation allows another reminder
+ * for an older read, but alternating the same requests cannot reset the guard. */
+export class TurnReads {
+    readonly #verified = new Map<string, VerifiedRead>()
+    readonly #reminded = new Set<string>()
+    #reuse?: Reference
+
+    record(read: Read | undefined, ref: string, evidence?: EvidenceBlock) {
+        this.#reuse = undefined
+        this.#reminded.clear()
+        if (read) this.#verified.set(read.key, { tool: read.tool, ref, evidence })
+    }
+
+    get inspectedWorkspace() {
+        return this.#verified.has("describe_workspace")
+    }
+
+    find(read?: Read) {
+        return read && this.#verified.get(read.key)
+    }
+
+    // Validate every request before starting any read. Reusing only known
+    // requests must still go through the ordinary no-progress guard.
+    pending(calls: Extract<ModelStep, { kind: "call" }>[], onlySource?: string) {
+        const unique = new Map<string, (typeof calls)[number]>()
+        for (const call of calls) {
+            const read = metadataRead(call.tool, call.args, onlySource)
+            if (!read) throw aiFailure("ai_invalid_tool_call")
+            if (!this.find(read)) unique.set(read.key, call)
+        }
+        return unique.size ? [...unique.values()] : [calls[0]!]
+    }
+
+    remind({ tool, ref }: Reference) {
+        if (this.#reminded.has(ref)) return false
+        this.#reminded.add(ref)
+        this.#reuse = { tool, ref }
+        return true
+    }
+
+    prompt(remainingRequests: number, remainingTools: number, canEdit: boolean, accepted: boolean) {
+        if (!this.#verified.size) return
+        const completed = Array.from(this.#verified.values(), ({ tool, ref }) => ({ tool, ref }))
+        return {
+            reuse: this.#reuse,
+            progress: {
+                completed, remainingRequests, remainingTools,
+                next: accepted || !remainingTools ? "finish" : canEdit ? "operations" : "use_results",
+            },
+        }
+    }
+
+    clarification(prior: VerifiedRead): AssistantBlock[] {
+        // Do not offer a selectable table from a different read or source.
+        const evidence = prior.evidence
+        let text = "助手未完成本次请求。请补充要使用的数据表或业务规则。"
+        if (evidence?.objectRef) text = "已读取表结构，尚未完成本次请求。请补充要使用的字段或统计口径。"
+        else if (evidence?.rows.length) text = "请在上方选择要使用的表，或补充表的业务名称。"
+        else if (prior.tool === "describe_workspace") text = "已读取工作台，尚未应用修改。请补充目标组件或涉及的数据表。"
+        return [...(evidence?.rows.length ? [evidence] : []), { kind: "question", text, options: [] }]
+    }
+}

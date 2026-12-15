@@ -20,9 +20,9 @@ export default async function runScenario(page, origin) {
         await alert.getByText(String(filtered), { exact: true }).waitFor()
         await alert.getByText("需要处理", { exact: true }).waitFor({ state: warning ? "visible" : "hidden" })
     }
-    async function submit(path, method, action) {
+    async function submit(path, method, action, match = () => true) {
         const [response] = await Promise.all([
-            view.waitForResponse((r) => r.url() === origin + path && r.request().method() === method),
+            view.waitForResponse((r) => r.url() === origin + path && r.request().method() === method && match(r.request())),
             action(),
         ])
         assert(response.ok(), method + " " + path + " returned " + response.status())
@@ -110,7 +110,8 @@ export default async function runScenario(page, origin) {
         await firstRow.dispose()
         view.off("request", trackPreview)
         const workspacePath = "/api/workspaces/" + workspace.id
-        const refreshed = await submit(workspacePath + "/query", "POST", () => alert.getByRole("button", { name: "重新查询" }).click())
+        const refreshed = await submit(workspacePath + "/query", "POST",
+            () => alert.getByRole("button", { name: "重新查询" }).click(), (request) => request.postDataJSON().componentId === "alert")
         const read = refreshed.request().postDataJSON()
         assert(read.componentId === "alert" && read.revision === workspace.revision, "Refresh must read the latest saved card")
         const refreshedCard = workspace.document.components.find((component) => component.id === "alert")

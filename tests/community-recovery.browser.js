@@ -30,6 +30,7 @@ export default async function communityRecovery(page, origin) {
     const legacyId = (await legacy.json()).id
     const runtimeInputs = new Map()
     const captureLegacy = (request) => {
+        if (request.headers()["x-shuriva-page-info"] === "total") return
         if (request.url().endsWith("/api/workspaces/" + legacyId + "/query")) {
             const { componentId, params } = request.postDataJSON()
             runtimeInputs.set(componentId, params)
@@ -41,6 +42,7 @@ export default async function communityRecovery(page, origin) {
         const block = page.locator("section").filter({ has: page.getByRole("heading", { name: component.title, exact: true }) })
         await block.getByText("Alpha", { exact: true }).waitFor()
     }
+    await page.getByText("共 3 条", { exact: true }).waitFor()
     assert.equal(runtimeInputs.get("table").offset, 0)
     assert.equal(runtimeInputs.get("table").orderBy, undefined, "Stored sort by a hidden field must remain a document binding")
     assert.deepEqual(runtimeInputs.get("metric"), {})
@@ -186,6 +188,7 @@ export default async function communityRecovery(page, origin) {
     let changed = document
     const secondTableReads = []
     page.on("request", (request) => {
+        if (request.headers()["x-shuriva-page-info"] === "total") return
         if (request.method() === "POST" && /\/api\/workspaces\/.*(query|preview)$/.test(request.url()) && request.postDataJSON().componentId === "t1") {
             secondTableReads.push(request)
         }
@@ -222,7 +225,10 @@ export default async function communityRecovery(page, origin) {
         // The committed revision must revalidate B once, retaining its page and applied filters.
         const [saved, refreshed] = await Promise.all([
             page.waitForResponse((r) => r.url() === workspaceUrl && r.request().method() === "PUT"),
-            page.waitForResponse((r) => r.url() === workspaceUrl + "/query" && r.request().postDataJSON().componentId === "t1"),
+            // The previous revision's asynchronous total may arrive after editing starts.
+            page.waitForResponse((r) => r.url() === workspaceUrl + "/query"
+                && r.request().headers()["x-shuriva-page-info"] !== "total"
+                && r.request().postDataJSON().componentId === "t1"),
             verifyPendingDraft(),
         ])
         assert.equal(saved.status(), 200)
@@ -248,7 +254,7 @@ export default async function communityRecovery(page, origin) {
         const updated = await editAndSave("只调整第一张表")
         assert.equal(updated.queries[0].limit, limit)
         await table(0).getByRole("cell", { name: lastName, exact: true }).waitFor()
-        assert.equal(await table(1).getByRole("cell").first().innerText(), "B-Beta")
+        assert.equal(await table(1).getByRole("cell").filter({ hasNot: page.getByRole("checkbox") }).first().innerText(), "B-Beta")
     }
     await table(1).getByLabel("状态条件").fill("未提交")
     changed = structuredClone(changed)
@@ -257,13 +263,14 @@ export default async function communityRecovery(page, origin) {
     await table(1).getByLabel("订单状态").waitFor()
     assert.equal(await table(1).getByLabel("订单状态").inputValue(), "未提交")
     await table(0).getByRole("cell", { name: "Gamma", exact: true }).waitFor()
-    assert.equal(await table(0).getByRole("button", { name: "下一页" }).isDisabled(), true)
+    await table(0).getByText("共 3 条", { exact: true }).waitFor()
+    assert.equal(await table(0).getByRole("button", { name: "下一页" }).count(), 0)
     // A filter change and an additional unlinked detail are ordinary edits.
     const filters = [{ field: "name", operator: "eq", value: "Beta" }]
     changed = { ...changed, queries: [{ ...changed.queries[0], filters }, queries[1]] }
     const previews = []
     page.on("request", (request) => {
-        if (request.url().endsWith("/api/workspaces/preview")) previews.push(request.postDataJSON())
+        if (request.url().endsWith("/api/workspaces/preview") && request.headers()["x-shuriva-page-info"] !== "total") previews.push(request.postDataJSON())
     })
     const filterBaseline = { id, revision: currentRevision }
     const filtered = await editAndSave("只看 Beta")

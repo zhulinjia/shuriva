@@ -1,11 +1,11 @@
 import type { WorkspaceDocument, WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
 import { ReadActionCatalog } from "../actions/read-catalog.js"
 import { assertReadEnabled } from "./bindings.js"
+import { assertTransformProtocol } from "./transform-policy.js"
 import { SharedReads } from "./shared-reads.js"
-import type { ActionTarget, WorkspaceSources } from "./runtime.js"
+import type { ActionTarget, ComponentReadOptions, WorkspaceSources } from "./runtime.js"
 import { ServiceError } from "../errors.js"
 import { readComponentResult } from "./query-result.js"
-import type { QueryExecutionOptions } from "../datasources/contracts.js"
 import type { WorkspaceStore } from "./store.js"
 
 export async function executeLegacyWorkspaceQuery(
@@ -32,7 +32,7 @@ export function assertWorkspaceRevision(actual: number | undefined, expected: nu
     }
 }
 
-export type SavedReadOptions = QueryExecutionOptions & { sessionScope?: string; target?: ActionTarget }
+export type SavedReadOptions = ComponentReadOptions & { sessionScope?: string; target?: ActionTarget; transformProtocol?: boolean }
 type Batch = { document: WorkspaceDocument; sources: WorkspaceSources; readers: number }
 type SavedStore = Pick<WorkspaceStore, "requireWorkspace" | "revision">
 
@@ -49,7 +49,7 @@ export class SavedQueries {
     }
 
     async run(id: string, revision: number, componentId: string, params?: WorkspaceRuntimeParams, options: SavedReadOptions = {}) {
-        const { sessionScope, target, ...execution } = options
+        const { sessionScope, target, transformProtocol, ...execution } = options
         execution.signal?.throwIfAborted()
         const key = sessionScope ? JSON.stringify([sessionScope, id, revision]) : undefined
         let batch = key ? this.#batches.get(key) : undefined
@@ -63,6 +63,9 @@ export class SavedQueries {
         }
         batch.readers++
         try {
+            // Internal workflow reads consume the original rows. Check each HTTP
+            // subscriber independently, even when another request opened the batch.
+            if (transformProtocol !== undefined) assertTransformProtocol(batch.document, transformProtocol)
             const result = await readComponentResult(batch.sources, batch.document, componentId, params, execution, {
                 kind: "saved", target, catalog: this.#catalog,
             })

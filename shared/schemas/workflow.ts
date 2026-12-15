@@ -9,7 +9,7 @@ const preview = {
     confirmation: token, expiresAt: z.int().positive(),
 }
 const pageRequest = z.strictObject({
-    revision: z.int().positive(), params: workspaceRuntimeParamsSchema.omit({ parent: true, rowKey: true, table: true }).optional(),
+    revision: z.int().positive(), params: workspaceRuntimeParamsSchema.omit({ parent: true, rowKey: true, table: true, chart: true, link: true }).optional(),
     idempotencyKey: uuidSchema,
 })
 const selection = z.strictObject({

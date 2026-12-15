@@ -1,14 +1,16 @@
 import { autoFoldAt, textPreview } from "../cells/text-preview.js"
 import type { WorkspaceQuery, WorkspaceTableColumn } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
-import { indexLookupFields, isUnmatched } from "../../shared/lookup-fields.js"
+import { indexLookupFields } from "../../shared/lookup-fields.js"
+import { cellContent, displayPage, type CellDecision, type DisplayPage } from "../cells/display-page.js"
 import { dictionaryEntry, formatCellText, safeCellHref, tagValues } from "../cells/format-value.js"
 
 export type CopyOptions = {
     fields: readonly string[]
     columns: readonly WorkspaceTableColumn[]
     lookup?: WorkspaceQuery["lookup"]
-    displayedRows: readonly WorkspaceQueryRow[]
+    rows: readonly WorkspaceQueryRow[]
+    decisions?: DisplayPage
 }
 type Lookup = ReturnType<typeof indexLookupFields>
 export type CopyResult = { text: string } | { error: string }
@@ -24,9 +26,8 @@ function protect(text: string) {
     return /^[\s\p{Cf}]*["=+@＝＋－＠-]/u.test(cleaned) ? "'" + cleaned : cleaned
 }
 
-function cellText(row: WorkspaceQueryRow, column: WorkspaceTableColumn, lookup: Lookup) {
+function inheritedText(row: WorkspaceQueryRow, column: WorkspaceTableColumn) {
     const { field, format } = column
-    if (isUnmatched(row, field, lookup)) return "未匹配"
     const value = row[field]
     const text = formatCellText(value, column, row)
     if (value == null || dictionaryEntry(value, column)) return text
@@ -46,29 +47,33 @@ function cellText(row: WorkspaceQueryRow, column: WorkspaceTableColumn, lookup: 
     return text
 }
 
-export function copyCellText(row: WorkspaceQueryRow, column: WorkspaceTableColumn, lookup: Lookup): CopyResult {
+export function copyCellText(row: WorkspaceQueryRow, column: WorkspaceTableColumn, lookup: Lookup, decision?: CellDecision): CopyResult {
     if (column.hidden || !Object.hasOwn(row, column.field)) return unavailable
-    const text = protect(cellText(row, column, lookup))
+    const content = cellContent(row, column, lookup, decision)
+    if (content.kind === "error") return { error: "选中内容处理失败，无法复制。" }
+    const text = protect(content.kind === "text" ? content.value : inheritedText(row, column))
     return text.length > maxCell ? tooLong : { text }
 }
 
 export function copySelectedText(options: CopyOptions, indexes: readonly number[]): CopyResult {
-    const { fields, lookup, displayedRows } = options
+    const { fields, lookup, rows } = options
     const visible = options.columns.filter((column) => !column.hidden)
-    if (!visible.length || !indexes.length || indexes.length > displayedRows.length || displayedRows.length > 200
+    if (!visible.length || visible.some(({ field }) => !fields.includes(field))) return unavailable
+    if (!indexes.length || indexes.length > rows.length || rows.length > 200
         || new Set(indexes).size !== indexes.length) return unavailable
     const markers = indexLookupFields(fields, lookup)
+    const decisions = options.decisions ?? displayPage(visible, rows, lookup, undefined, fields)
     const headers = visible.map(({ field, label }) => protect(label ?? field))
     if (headers.some((header) => header.length > maxCell)) return tooLong
     const lines = [headers.join("\t")]
     const encoder = new TextEncoder()
     let bytes = encoder.encode(lines[0]).length
     for (const index of [...indexes].sort((a, b) => a - b)) {
-        const row = displayedRows[index]
+        const row = rows[index]
         if (!Number.isInteger(index) || !row) return unavailable
         const cells: string[] = []
         for (const column of visible) {
-            const result = copyCellText(row, column, markers)
+            const result = copyCellText(row, column, markers, decisions.get(column.field)?.[index])
             if ("error" in result) return result
             bytes += 1 + encoder.encode(result.text).length
             if (bytes > maxBytes) return tooLong

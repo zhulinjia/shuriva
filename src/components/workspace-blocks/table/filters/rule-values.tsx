@@ -36,7 +36,7 @@ export function RuleValues({ rule, column, onChange }: RuleValuesProps) {
     const operator = selectOperator(rule)
     if (operator === "isNull" || operator === "notNull" || operator === "emptyString" || operator === "notEmptyString") return null
     const values = rule.values ?? []
-    if (rule.exact) return <Input aria-label="分组原值" value={String(values[0] ?? "")} readOnly title="按原始分组值精确匹配，可移除此条件后重新筛选" />
+    if (rule.exact) return <Input aria-label="精确筛选值" value={String(values[0] ?? "")} readOnly title="按原值精确匹配，可移除此条件后重新筛选" />
     const dictionary = column?.dictionary ?? []
     const isDate = ["date", "datetime", "relativeTime"].includes(column?.format ?? "")
     const multiple = operator === "in" || operator === "notIn"

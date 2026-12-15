@@ -215,9 +215,10 @@ test("assistant choices bind the session, original order, labels, objects and cu
     const scope = await prepareSources(sources, selected, signal)
     const rows = evidence.block(session, scope, "list_datasets", {}, "r1")!.rows
     const choices = rows.map(({ objectRef }, index) => ({ label: String(index + 1), ref: objectRef }))
-    const signed = evidence.bindChoices(session, choices, scope)
+    const signed = evidence.bindChoices(session, choices, scope, "请选择数据源")
     const unpack = (options = choices, selection = selected) => evidence.resolveChoices(session, signed, options, selection, scope)
-    assert.deepEqual(unpack(), [
+    assert.equal(unpack().question, "请选择数据源")
+    assert.deepEqual(unpack().options, [
         { label: "1", target: { sourceId: id, tableName: "same" } },
         { label: "2", target: { sourceId: other, tableName: "same" } },
     ])

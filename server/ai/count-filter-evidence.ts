@@ -25,28 +25,37 @@ function mentionsLiteral(text: string, literal: string): boolean {
     return tokens.some((token) => token === literal || token === literal + ".")
 }
 
+/** Undefined allows checking older evidence. An explicit refusal stops that search. */
+export function nullFilterDecision(text: string, { field, operator }: Filter, fieldDescription = false) {
+    // Exclude quoted sentinel strings and distinguish an explicit non-null condition.
+    const clauses = text.replace(/(["'`])null\1/gi, "").replace(/非?空(?:字符串|文本)/g, "")
+        .split(/[,，;；。]|并且|同时|且|\band\b/i).map((clause) => clause.trim()).filter(Boolean)
+    const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    const named = new RegExp("(?<![a-zA-Z0-9_])" + escaped + "(?![a-zA-Z0-9_])\\s*(?:的值)?\\s*", "i")
+    const generic = /^(?:只统计|仅统计)?\s*(?:该|本)?字段\s*(?:的值)?\s*/
+    // A bare predicate in this column's own note can describe the column.
+    // If a clause names a field, require the predicate immediately after that subject.
+    const nonNull = /^(?:is\s+)?not\s+null\b|^(?:非空|不为空值?|不是空值|排除\s*(?:null\b|空值))/i
+    const isNull = /^(?:(?:is|为|等于|是)\s*)?(?:(?:SQL\s+)?null\b|空值|空(?!白)|缺失值)/i
+    if (!fieldDescription && /(?:不要|不需要|不加|取消|去掉|移除|无需|不用)(?:再|设置|添加|任何|所有|全部|额外|固定|这个|该|的|\s)*(?:筛选|过滤|限制)/.test(text)) return false
+    const matches = new Set<string>()
+    for (const clause of clauses) {
+        const subject = named.exec(clause) ?? generic.exec(clause)
+        if (!subject && (!fieldDescription || clauses.length !== 1)) continue
+        if (subject && /(?:不|取消|去掉|移除|无需|别按|勿按|并非|忽略)/.test(clause.slice(0, subject.index))) return false
+        const predicate = subject ? clause.slice(subject.index + subject[0].length) : clause
+        if (/^(?:!=|<>|≠)\s*null\b/i.test(predicate)) matches.add("ne")
+        else if (nonNull.test(predicate.replace(/^=\s*/, ""))) matches.add("ne")
+        else if (isNull.test(predicate.replace(/^=\s*/, ""))) matches.add("eq")
+    }
+    if (!matches.size) return undefined
+    return matches.size === 1 && matches.has(operator)
+}
+
 /** Check literals in the instruction or this field's authorized description, never in row samples. */
 export function mentionsCountFilterValue(text: string, { value, operator, field }: Filter, fieldDescription = false): boolean {
     if (value === null) {
-        // Exclude quoted sentinel strings and distinguish an explicit non-null condition.
-        const clauses = text.replace(/(["'`])null\1/gi, "").replace(/非?空(?:字符串|文本)/g, "")
-            .split(/[,，;；。]|并且|同时|且|\band\b/i).map((clause) => clause.trim()).filter(Boolean)
-        const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-        const named = new RegExp("(?<![a-zA-Z0-9_])" + escaped + "(?![a-zA-Z0-9_])\\s*(?:的值)?\\s*", "i")
-        const generic = /^(?:只统计|仅统计)?\s*(?:该|本)?字段\s*(?:的值)?\s*/
-        // A bare predicate in this column's own note can describe the column.
-        // If a clause names a field, require the predicate immediately after that subject.
-        const nonNull = /^(?:is\s+)?not\s+null\b|^(?:非空|不为空值?|不是空值|排除\s*(?:null\b|空值))/i
-        const isNull = /^(?:(?:is|为|等于|是)\s*)?(?:(?:SQL\s+)?null\b|空值|空(?!白)|缺失值)/i
-        const matches = new Set<string>()
-        for (const clause of clauses) {
-            const subject = named.exec(clause) ?? generic.exec(clause)
-            if (!subject && (!fieldDescription || clauses.length !== 1)) continue
-            const predicate = subject ? clause.slice(subject.index + subject[0].length) : clause
-            if (nonNull.test(predicate)) matches.add("ne")
-            else if (isNull.test(predicate)) matches.add("eq")
-        }
-        return matches.size === 1 && matches.has(operator)
+        return nullFilterDecision(text, { value, operator, field }, fieldDescription) === true
     }
     if (typeof value === "boolean") {
         return mentionsLiteral(text.toLowerCase(), String(value)) || (value ? /为真|真值/ : /为假|假值/).test(text)

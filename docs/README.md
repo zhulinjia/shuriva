@@ -5,6 +5,9 @@
 | 要查的内容 | 入口 |
 | --- | --- |
 | 工作台架构、查询协议与组件扩展 | [工作台生成架构](architecture/workspace-generation-architecture.md) |
+| 数据处理层 | [条件显示、高级公式与五阶段验收](acceptance/2026-12-15-display-rules.md) · [技术选型与初始设计](architecture/data-processing-plan.md) · [表达式候选库对照实验](references/expression-engine-comparison.md) |
+| 组件私有脚本 | [浏览器执行与引擎选型](architecture/browser-script-transforms.md) · [分阶段实施与验收记录](acceptance/2026-12-15-browser-transforms.md) |
+| 现有工作台追加统计与调整布局 | [工具调度、增量编辑、动态布局验收及独立复审](acceptance/2026-12-15-workspace-evolution.md) |
 | 业务表格 | [交互规则、数据边界与分阶段验收](acceptance/2026-12-14-table.md) |
 | 统一操作引擎 | [Knex 与 Directus 选型、操作协议和六阶段计划](architecture/action-engine-plan.md) · [独立方案评审](reviews/2026-12-14-action-engine-plan.md) · [阶段 2、3 验收与复审](acceptance/2026-12-14-action-engine.md) · [阶段 4 单条备注试点](acceptance/2026-12-14-note-pilot.md) · [阶段 5、6 文件、沙箱与组合验收](acceptance/2026-12-14-workflows.md) |
 | 工作台助手重构 | [系统规划与分阶段验收](architecture/workspace-assistant-refactor-plan.md) · [独立方案评审](reviews/2026-12-13-workspace-assistant-plan.md) · [阶段验收](acceptance/2026-12-13-assistant-turns.md) · [独立架构审查](reviews/2026-12-13-assistant-architecture.md) |

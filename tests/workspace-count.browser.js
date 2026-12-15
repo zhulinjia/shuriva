@@ -56,6 +56,8 @@ export default async function runScenario(page, origin) {
         try {
             await button(orders, "下一页").click()
             await orders.getByRole("alert").getByText("无法连接 Shuriva 服务，请检查网络后重试。").waitFor()
+            await orders.getByText(/仍显示上次结果/).waitFor()
+            assert(await orders.locator("tbody[inert]").getByText("SO-01").isVisible(), "Keep the first page read-only on network failure")
         } finally {
             await context.setOffline(false)
         }

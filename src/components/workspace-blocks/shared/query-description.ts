@@ -1,7 +1,14 @@
+import { chartTypeNames } from "../../../../shared/schemas/workspace-blocks/chart-types.js"
 import type { WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspace"
 
+import type { StatisticLabels } from "@shared/schemas/workspace-blocks/statistic-labels"
+
+export function displayField(field: string, labels?: StatisticLabels) {
+    return labels?.find((item) => item.field === field)?.label ?? field
+}
+
 const operators = { eq: "=", ne: "≠", gt: ">", gte: "≥", lt: "<", lte: "≤", contains: "包含" }
-const aggregates = { sum: "求和", avg: "求平均值", min: "取最小值", max: "取最大值", count: "计数" }
+const aggregates = { sum: "求和", avg: "求平均值", min: "取最小值", max: "取最大值", count: "计数", countDistinct: "去重计数" }
 
 export function describeValue(value: unknown): string {
     if (value === undefined) return "未设置"
@@ -9,25 +16,32 @@ export function describeValue(value: unknown): string {
     return typeof value === "string" ? `“${value}”` : JSON.stringify(value)
 }
 
-export function describeFilters(filters: WorkspaceQuery["filters"] = []) {
-    return filters.map(({ field, operator, value }) => `${field} ${operators[operator]} ${describeValue(value)}`).join(" 且 ") || "无"
+export function describeFilters(filters: WorkspaceQuery["filters"] = [], labels?: StatisticLabels) {
+    return filters.map(({ field, operator, value }) => `${displayField(field, labels)} ${operators[operator]} ${describeValue(value)}`).join(" 且 ") || "无"
 }
 
-export function describeGrouping(query?: WorkspaceQuery) {
+export function describeGrouping(query?: WorkspaceQuery, labels?: StatisticLabels, unit = "日") {
     if (!query) return ""
     const { distinct, fields, groupBy, timeBucket, having } = query
-    const groups = groupBy?.map((field) => timeBucket?.as === field ? `${timeBucket.field}（按日）→ ${field}` : field)
+    const name = (field: string) => displayField(field, labels)
+    const groups = groupBy?.map((field) => timeBucket?.as === field ? `${name(timeBucket.field)}（按${unit}）→ ${name(field)}` : name(field))
     return [
-        distinct && `按 ${fields.join("、")} 去重`,
+        distinct && `按 ${fields.map(name).join("、")} 去重`,
         groups?.length && `按 ${groups.join("、")} 分组`,
-        ...(query.aggregates ?? []).map(({ field, fn, as }) => `${field} ${aggregates[fn]} → ${as}`),
-        having?.length && `汇总后筛选 ${describeFilters(having)}`,
+        ...(query.aggregates ?? []).map(({ field, fn, as }) => `${name(field)} ${aggregates[fn]} → ${name(as)}`),
+        having?.length && `汇总后筛选 ${describeFilters(having, labels)}`,
     ].filter(Boolean).join(" · ")
 }
 
 export function describeChart(component: Extract<WorkspaceDocument["components"][number], { type: "chart" }>) {
     const { chartType, xField, yField } = component
-    return `${chartType === "line" ? "折线图" : "柱状图"} · 横轴 ${xField} · 纵轴 ${yField}`
+    const x = component.appearance?.xTitle ?? displayField(xField, component.fieldLabels)
+    const y = component.appearance?.yTitle ?? displayField(yField, component.fieldLabels)
+    const kind = chartTypeNames[chartType]
+    if (chartType === "horizontalBar") return `条形图 · 分类 ${x} · 数值 ${y}`
+    if (["pie", "donut", "funnel"].includes(chartType)) return `${kind} · 分类 ${x} · 数值 ${y}`
+    if (component.splitBy) return `${kind} · 按 ${displayField(component.splitBy, component.fieldLabels)} 分组 · ${x} / ${y}`
+    return `${kind} · 横轴 ${x} · 纵轴 ${y}${component.series ? " 等 " + (component.series.length + 1) + " 项" : ""}`
 }
 
 export function describeRowsFrom(document: WorkspaceDocument, component: WorkspaceDocument["components"][number]) {

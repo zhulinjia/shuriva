@@ -1,4 +1,6 @@
-import { useState } from "react"
+import { useCallback, useState } from "react"
+import type { TransformRestore } from "./use-workspace-draft"
+import { PreviewLeases } from "./runtime/transforms/host"
 import { useQuery } from "@tanstack/react-query"
 import { WORKSPACE_HISTORY_LIMIT, type WorkspaceVersion } from "@shared/schemas/workspace-versions"
 import { Button } from "@/components/ui/button"
@@ -19,7 +21,7 @@ type Props = {
     revision: number
     onClose: () => void
     onRefresh: () => void
-    onRestore: (revision: number) => void
+    onRestore: (revision: number, options?: TransformRestore) => void
 }
 
 const dateFormat = new Intl.DateTimeFormat("zh-CN", {
@@ -93,7 +95,12 @@ function PreviewBody({ preview, sourceNames }: {
     if (!layout.data) return <p role="status" className="pt-4 text-label text-muted-foreground">正在读取工作台布局…</p>
     return (
         <>
-            <p className="pt-3 text-caption text-muted-foreground">历史预览省略命名视图、列说明、字典、状态计算、自定义分隔符和条件规则。恢复时会保留这些配置。</p>
+            <p className="pt-3 text-caption text-muted-foreground">历史预览省略命名视图、列说明、字典和条件规则。图表按历史范围查询，预览省略自定义日期边界。恢复时会保留这些配置。</p>
+            {!!layout.data.displayColumns?.length && (
+                <p className="pt-1 text-caption text-muted-foreground">
+                    仅预览当前有权读取的数据。自定义替换文字已省略，统一显示为“已替换”。无权查看或无法计算的效果显示为“不可预览”。
+                </p>
+            )}
             {layout.data.hasDefaults && (
                 <p className="pt-3 text-caption text-muted-foreground">已应用此版本的默认筛选。可临时输入新值，清空后恢复默认。</p>
             )}
@@ -114,7 +121,16 @@ function VersionPicker({ id, revision, versions, sourceNames, onRestore, onClose
     const index = Math.max(0, versions.findIndex((version) => version.revision === selection))
     const selected = versions[index]
     const preview = useVersionPreview({ id, revision, targetRevision: selected.revision }, selected.available)
-    const canRestore = index !== 0 && selected.available && !selected.identical && preview.ready
+    const [leases, setLeases] = useState<string[]>([])
+    const register = useCallback((keys: string[]) => {
+        setLeases((list) => [...list, ...keys])
+        return () => setLeases((list) => list.filter((key) => !keys.includes(key)))
+    }, [])
+    const document = preview.layout.data?.document
+    const expected = document?.version === 2 ? document.components.reduce((n, c) =>
+        n + ("transforms" in c ? c.transforms?.length ?? 0 : 0), 0) : 0
+    const canChoose = index !== 0 && selected.available && !selected.identical && !preview.stale && !!document
+    const canRestore = canChoose && preview.ready && leases.length === expected
     return (
         <>
             <div className="workspace-versions-panes border-y">
@@ -165,7 +181,9 @@ function VersionPicker({ id, revision, versions, sourceNames, onRestore, onClose
                             <TabsContent value="preview" keepMounted className="min-h-0 min-w-0 overflow-auto overscroll-contain px-3 pb-3 sm:px-4">
                                 <BlockStatusContext value={preview.register}>
                                     <VersionPreviewBoundary>
-                                        <PreviewBody preview={preview} sourceNames={sourceNames} />
+                                        <PreviewLeases value={register}>
+                                            <PreviewBody preview={preview} sourceNames={sourceNames} />
+                                        </PreviewLeases>
                                     </VersionPreviewBoundary>
                                 </BlockStatusContext>
                             </TabsContent>
@@ -181,16 +199,21 @@ function VersionPicker({ id, revision, versions, sourceNames, onRestore, onClose
                     {preview.stale ? "工作台已更新，请先读取当前版本。" :
                         !selected.available ? "此版本不可恢复。" :
                         index > 0 && selected.identical ? "与当前版本内容相同，无需恢复。" :
+                        expected && !canRestore ? "脚本默认暂停。请在各组件预览脚本，也可仅恢复配置。" :
                         preview.failed ? "预览未完整加载，请检查出错的模块。" :
+                        preview.layout.data?.displayColumns?.length ? "恢复时会完整还原显示规则和省略的文字，自动保存为新版本，可撤销。" :
                         "恢复后自动保存为新版本，可撤销。业务数据不变。"}
                 </p>
-                <div className="flex shrink-0 gap-2">
+                <div className="flex flex-wrap justify-end gap-2">
                     <Button type="button" variant="outline" size="sm" onClick={onClose}>关闭</Button>
+                    {expected > 0 && canChoose && <Button type="button" variant="outline" size="sm"
+                        onClick={() => onRestore(selected.revision, { transformMode: "pause" })}>恢复配置并暂停脚本</Button>}
                     {preview.stale ? (
                         <Button type="button" size="sm" onClick={onRefresh}>读取当前版本</Button>
                     ) : (
-                        <Button type="button" size="sm" disabled={!canRestore} onClick={() => onRestore(selected.revision)}>
-                            恢复此版本
+                        <Button type="button" size="sm" disabled={!canRestore} onClick={() => onRestore(selected.revision,
+                            expected ? { transformMode: "enable", transformLeases: leases } : undefined)}>
+                            {expected ? "恢复并启用脚本" : "恢复此版本"}
                         </Button>
                     )}
                 </div>

@@ -100,6 +100,78 @@ test("a continuation goal cannot authorize removal of a protected filter or supp
     assert.deepEqual(card.filters, [])
 })
 
+test("a confirmed table limits evidence without replacing the workspace across clarification turns", async () => {
+    const original = workspaceDocumentSchema.parse({ ...current, queries: [{ ...query, datasourceId: other, filters: [filter] }],
+        components: [{ ...table, title: "private-title", columns: [{ field: "id", hint: "private-hint" }] }] })
+    const input = assistantInput({ current: original, instruction: "查看来源结构", datasourceIds: [id, other] })
+    const goal = "在原表上方增加两块统计"
+    const description = toolCall("describe_dataset", { sourceId: id, tableName: "items" })
+    const queryOp = { type: "query.add", query }
+    const tableOp = { type: "component.add", component: { ...table,
+        controls: [{ id: "byId", field: "id", label: "标识", operator: "eq", valueType: "text" }] } }
+    const cardOp = { type: "component.add", component: { ...count, filtersFrom: { tableId: "main", controlIds: ["byId"] } } }
+    let operations: object[] = [queryOp, tableOp, cardOp]
+    let observed = true
+    const assistant = new WorkspaceAssistant(sources, () => ({
+        async request(raw) {
+            const ctx = raw as MockContext & { instruction: string; current: boolean; goal?: string; clarification?: string }
+            const last = ctx.results.at(-1)
+            if (ctx.instruction === input.instruction) {
+                return last ? { kind: "finish", blocks: [{ kind: "evidence", ref: last.ref }] } : description
+            }
+            assert.ok(ctx.current)
+            assert.ok(!JSON.stringify(raw).includes(other))
+            assert.doesNotMatch(JSON.stringify(raw), /private-title|private-hint|"open"/)
+            if (ctx.instruction === "选表后确认单位") {
+                if (!last) return description
+                if (!("missingStep" in ctx)) return { kind: "finish", blocks: [{ kind: "question", text: "ignored", options: ["分"] }] }
+                assert.ok(!JSON.stringify(ctx).includes("ignored"))
+                return { kind: "finish", blocks: [{ kind: "question", text: "金额是否按分显示？" }] }
+            }
+            if (!last) return toolCall("describe_workspace", {})
+            if (last.tool === "describe_workspace" && observed) return description
+            if (ctx.instruction === goal || !ctx.clarification) {
+                return { kind: "finish", blocks: [{ kind: "question", text: "请补充统计口径" }] }
+            }
+            assert.equal(ctx.goal, goal)
+            assert.equal(ctx.clarification, "全部记录")
+            return toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: { placement: "start", operations } })
+        },
+    }))
+    const [schema] = await assistant.turn(input, turnOptions)
+    assert.ok(schema?.kind === "evidence" && schema.objectRef)
+    const objectRef = schema.objectRef
+    const run = (instruction: string, clarification?: string) => assistant.turn({
+        ...input, requestId: randomUUID(), instruction, continuation: { objectRef, goal: instruction === goal ? undefined : goal, clarification },
+    }, turnOptions)
+    assert.equal((await run("选表后确认单位"))[0]?.kind, "question")
+    assert.equal((await run(goal))[0]?.kind, "question")
+    assert.equal((await run("全部记录"))[0]?.kind, "question")
+    const complete = () => run("按原值展示", "全部记录")
+    const [draft] = await complete()
+    assert.ok(draft?.kind === "draft" && draft.mode === "edit" && draft.document.version === 2)
+    const [list, card, untouched] = draft.document.components
+    assert.deepEqual(untouched, original.components[0])
+    assert.deepEqual(draft.document.queries[0], original.queries[0])
+    assert.ok(list?.type === "table" && card?.type === "count")
+    assert.notEqual(list.id, table.id)
+    assert.notEqual(card.queryId, query.id)
+    assert.equal(card.filtersFrom?.tableId, list.id)
+    assert.equal(list.queryId, card.queryId)
+    assert.equal(draft.document.queries.find((q) => q.id === card.queryId)?.datasourceId, id)
+    observed = false
+    await assert.rejects(complete(), { reason: "ai_invalid_workspace" })
+    observed = true
+    for (const attempt of [
+        [tableOp], [{ ...queryOp, query: { ...query, datasourceId: other } }, tableOp],
+        [queryOp, { ...tableOp, beforeId: "main" }], [queryOp, tableOp, { type: "component.remove", componentId: "main" }],
+        [queryOp, tableOp, { type: "layout.update", componentId: "hidden", width: "half" }],
+    ]) {
+        operations = attempt
+        await assert.rejects(complete(), { reason: "ai_invalid_workspace" })
+    }
+})
+
 test("explicit earlier literals can ground a new count filter, without accepting invented storage values", async () => {
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(context) {
@@ -116,4 +188,27 @@ test("explicit earlier literals can ground a new count filter, without accepting
     assert.equal((await run("只统计 unused = PAID"))[0]?.kind, "draft")
     assert.equal((await run("做一张计数卡", "只统计 unused = PAID"))[0]?.kind, "draft")
     await assert.rejects(run("做一张计数卡", "只统计已支付"), { reason: "ai_unconfirmed_filter_value" })
+})
+
+test("incremental queries require evidence, preserve private settings and retire only deleted owners", async () => {
+    const original = workspaceDocumentSchema.parse({
+        ...current, queries: [{ ...query, filters: [filter] }],
+        components: [{ ...table, columns: [{ field: "id", hint: "private" }] }, { ...count, filters: [filter] }],
+    })
+    const run = (operations: object[]) => scriptedDraft(sources, { ...task, current: original }, "operations", (input) => {
+        assert.doesNotMatch(JSON.stringify(input), /private|"open"/)
+        return { operations }
+    })
+    const add = { type: "component.add", component: { ...table, id: "extra", queryId: "other" }, beforeId: "main" }
+    const addQuery = { type: "query.add", query: { ...query, id: "other" } }
+    const invalid = { reason: "ai_invalid_workspace" }
+    for (const changes of [{ fields: ["unknown"] }, { datasourceId: other }, { table: "another" }]) {
+        await assert.rejects(run([{ ...addQuery, query: { ...addQuery.query, ...changes } }, add]), invalid)
+    }
+    const expanded = await run([addQuery, add])
+    assert.deepEqual(expanded.components.slice(1), original.components)
+    assert.deepEqual(expanded.queries[0], original.queries[0])
+    const remove = { type: "component.remove", componentId: "num" }
+    assert.deepEqual(await run([remove]), { ...original, components: [original.components[0]] })
+    await assert.rejects(run([remove, addQuery, add]), invalid)
 })

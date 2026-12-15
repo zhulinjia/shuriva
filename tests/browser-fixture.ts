@@ -16,6 +16,13 @@ import { chatToolReply } from "./fixtures/chat-tool-reply.js"
 import { seedStoreOrders, storeOrderWorkspace } from "./fixtures/store-orders.js"
 
 if (!process.send || !process.env.SHURIVA_BROWSER_FIXTURE_DIR) throw new Error("Run browser fixtures with pnpm test:browser")
+// Explicitly isolate the opt-in, including when the developer's shell already enables it.
+const transformAI = process.env.SHURIVA_BROWSER_SCENARIO === "transform-ai.browser.js"
+if (transformAI || ["transform-components.browser.js", "chart-types.browser.js"].includes(process.env.SHURIVA_BROWSER_SCENARIO ?? "")) {
+    process.env.SHURIVA_BROWSER_TRANSFORMS = "1"
+} else delete process.env.SHURIVA_BROWSER_TRANSFORMS
+if (transformAI) process.env.SHURIVA_BROWSER_TRANSFORMS_AI = "1"
+else delete process.env.SHURIVA_BROWSER_TRANSFORMS_AI
 const dir = resolve(process.env.SHURIVA_BROWSER_FIXTURE_DIR)
 const path = join(dir, "records.sqlite")
 if (!existsSync(path)) {
@@ -23,6 +30,26 @@ if (!existsSync(path)) {
     db.exec(
         "CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT, status TEXT); INSERT INTO records(name,status) VALUES ('Alpha','new'),('Beta','done'),('Gamma','new')",
     )
+    if (process.env.SHURIVA_BROWSER_SCENARIO === "transform-components.browser.js") {
+        db.exec(`CREATE TABLE named_rows (
+            id INTEGER PRIMARY KEY, name TEXT, "状态 标签" TEXT, "index" INTEGER,
+            a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER, f INTEGER
+        );
+        INSERT INTO named_rows SELECT id, name, status, id + 100, 1, 2, 3, 4, 5, 6 FROM records`)
+    }
+    if (process.env.SHURIVA_BROWSER_SCENARIO === "chart-workflow.browser.js") {
+        db.exec(`
+            CREATE TABLE visits (id INTEGER PRIMARY KEY, member TEXT NOT NULL, visited_at DATETIME NOT NULL, visible INTEGER NOT NULL);
+            INSERT INTO visits (member, visited_at, visible) VALUES
+                ('member-before', '2024-12-31 23:59:59', 1),
+                ('member-repeat', '2025-01-01 00:00:00', 1),
+                ('member-repeat', '2025-01-01 00:15:00', 1),
+                ('member-repeat', '2025-01-03 12:00:00', 1),
+                ('member-hidden', '2025-01-05 09:30:00', 0),
+                ('member-repeat', '2025-01-07 23:59:59', 1),
+                ('member-after',  '2025-01-08 00:00:00', 1);
+        `)
+    }
     if (process.env.SHURIVA_BROWSER_SCENARIO === "table-scale.browser.js") {
         const projection = Array.from({ length: 98 }, (_, index) => "id + " + index + " AS field_" + index)
         db.exec(`CREATE TABLE wide (id INTEGER PRIMARY KEY, stamp DATETIME, ${projection.map((_, i) => "field_" + i + " INTEGER").join(", ")});
@@ -60,7 +87,7 @@ if (!existsSync(metadataPath)) {
     `)
     db.close()
 }
-// Only assistant-records registers this database as a source.
+// Payment analytics and cross-table follow-up tests.
 const paymentPath = join(dir, "payments.sqlite")
 if (!existsSync(paymentPath)) {
     const db = new Database(paymentPath)
@@ -71,6 +98,9 @@ if (!existsSync(paymentPath)) {
             ('member-only-102', 'FAILED', 9000, '2026-05-01'), ('member-only-103', 'PAID', 500, '2026-05-01'),
             ('member-only-104', 'PAID', 1000, '2026-05-02');
     `)
+    if (process.env.SHURIVA_BROWSER_SCENARIO === "workspace-increment.browser.js") {
+        db.exec("CREATE VIEW members AS SELECT DISTINCT user_id FROM payments")
+    }
     db.close()
 }
 // Isolate the relationship toggle from existing fixture databases and user-provided paths.
@@ -102,6 +132,8 @@ const storage = createStorage(join(dir, "app"))
 if (!storage.db.prepare("SELECT id FROM admin WHERE id = 1").get())
     storage.db.prepare("INSERT INTO admin VALUES (1, ?, ?)").run("admin", await hash("shuriva"))
 let generationRequests = 0
+let transformCase: "syntax" | "trend" | "entry" | "runtime" | "valid" | "repeat" | "failedRepair" | undefined
+const transformSteps: string[] = []
 let providerOffline = false
 const provider = createServer((request, response) => {
     let body = ""
@@ -122,6 +154,11 @@ const provider = createServer((request, response) => {
         }
         const context = JSON.parse(input.messages[1]!.content) as {
             purpose?: string
+            transformTargets?: { title: string; fields: { name: string; ref: string }[] }[]
+            inputs?: { name: string }[]
+            diagnostic?: string
+            recentEdits?: { id: string; change: string }[][]
+            groups?: { fields: { field: string; ref: string }[] }[]
             instruction: string
             goal?: string
             sources: { id: string; name: string }[]
@@ -154,6 +191,115 @@ const provider = createServer((request, response) => {
             response.end(JSON.stringify(chatToolReply(action, "assistant_step")))
         }
         const call = (tool: string, args: unknown) => step({ kind: "call", tool, args })
+        if (transformAI) {
+            // Keep only operation names. Never copy actual model inputs into test logs.
+            if (/Alpha|Beta|Gamma|guest-only-|private-diagnostic|bindingFingerprint/.test(input.messages[1]!.content)) {
+                transformSteps.push("unexpected_private_input")
+                response.writeHead(400).end()
+                return
+            }
+            if (context.purpose === "edit_plan" && context.instruction.includes("显示脚本")) {
+                if (context.instruction.includes("订单趋势")) {
+                    const count = context.transformTargets?.find((t) => t.title === "订单趋势")?.fields.find((field) => field.name === "total")
+                    if (!count) return call("plan_workspace", { actions: [{ kind: "other" }] })
+                    transformSteps.push("plan")
+                    transformCase = "trend"
+                    return call("plan_transform", { targetRef: count.ref, scope: "value", output: "number" })
+                }
+                const fields = context.transformTargets?.find((t) => t.title === "验收列表")?.fields
+                const target = fields?.find((field) => field.name === "name")
+                if (!target) return call("plan_workspace", { actions: [{ kind: "other" }] })
+                transformSteps.push("plan")
+                transformCase = context.instruction.includes("修复失败") ? "failedRepair"
+                    : context.instruction.includes("多个函数") ? "entry"
+                    : context.instruction.includes("星号") ? "syntax" : context.instruction.includes("首字") ? "runtime"
+                    : context.instruction.includes("末尾") ? "repeat" : "valid"
+                return call("plan_transform", { targetRef: target.ref, scope: transformCase === "valid" ? "row" : "value", output: "text" })
+            }
+            if (context.purpose === "write_transform") {
+                const expected = transformCase === "trend" ? ["total"] : transformCase === "valid" ? ["name", "id", "status"] : ["name"]
+                if (context.inputs?.length !== expected.length || context.inputs.some((input, i) => "slot" in input || input.name !== expected[i])) {
+                    transformSteps.push("unexpected_projection")
+                    response.writeHead(400).end()
+                    return
+                }
+                transformSteps.push(context.diagnostic ?? "write")
+                if (transformCase === "trend") {
+                    return call("write_transform", { source: "function 增加(input){return input + 1}" })
+                }
+                if (transformCase === "valid") {
+                    return call("write_transform", { source: "function(row) { return 'guest-only-' + row.name.length + '-' + row.id + '-' + row.status }" })
+                }
+                if (transformCase === "failedRepair" && context.diagnostic) {
+                    response.writeHead(503).end()
+                    return
+                }
+                if (transformCase === "repeat" || transformCase === "failedRepair" || (transformCase === "syntax" && !context.diagnostic)) {
+                    return call("write_transform", { source: "function transform(v) { /* guest-only-broken */" })
+                }
+                if (transformCase === "entry" && !context.diagnostic) {
+                    return call("write_transform", { source: "const a = v => v, b = v => v" })
+                }
+                if (transformCase === "runtime") {
+                    return call("write_transform", { source: "function transform(v) { throw Error('private-diagnostic') }" })
+                }
+                return call("write_transform", {
+                    source: transformCase === "syntax" ? "v => '*'.repeat(v.length)"
+                        : "function(v) { return 'guest-only-' + v.length }",
+                })
+            }
+            if (context.purpose === "edit_plan" && context.instruction === "把验收列表改名为调整后列表") {
+                transformSteps.push("rename")
+                return call("plan_workspace", { actions: [{ kind: "rename", targetId: "list", title: "调整后列表" }] })
+            }
+        }
+        if (context.purpose === "statistic_labels") {
+            const names: Record<string, string> = {
+                paid_at: "支付时间", paid_day: "支付日期", amount: "金额", daily_total: "每日金额",
+                user_id: "用户编号", times: "笔数", total: "总金额", state: "状态",
+            }
+            return call("name_fields", { labels: context.groups?.flatMap(({ fields }) =>
+                fields.map(({ field, ref }) => ({ ref, label: names[field] }))) })
+        }
+        if (context.purpose === "edit_plan") {
+            const plan = (...actions: object[]) => call("plan_workspace", { actions })
+            switch (context.instruction) {
+                case "只把折线图的标题换成「每日变化」，保留柱状图":
+                    return plan({ kind: "rename", targetId: "trend", title: "每日变化" })
+                case "刚才那张图太宽了，给它半行就可以了":
+                    return plan({ kind: "resize", targetId: context.recentEdits?.[0]?.[0]?.id, width: "half" })
+                case "累计充值金额这张指标卡按原值显示成数字，保留两位小数，不做单位换算":
+                    return plan({ kind: "formatField", targetId: "amount", role: "value", display: { format: "number", precision: 2 } })
+                case "把每日变化放在最上面，再把它改为整行宽":
+                    return plan({ kind: "place", targetId: "trend", position: "start" },
+                        { kind: "resize", targetId: "trend", width: "full" })
+                case "每日变化保持在最前面，还是整行宽":
+                    return plan({ kind: "place", targetId: "trend", position: "start" },
+                        { kind: "resize", targetId: "trend", width: "full" })
+                case "把每日变化换成饼图":
+                    return plan({ kind: "unsupported", reason: "暂不支持饼图。" })
+            }
+            if (context.instruction === "统计里面的字段使用中文") {
+                return call("plan_workspace", { actions: [{ kind: "labelFields", scope: "statistics", language: "zh" }] })
+            }
+            if (context.instruction === "同一个趋势再放个柱状图") {
+                return call("plan_workspace", { actions: [{ kind: "addView", targetId: "trend", chartType: "bar" }] })
+            }
+            if (context.instruction === "把每日充值金额改为柱状图") {
+                return call("plan_workspace", { actions: [{ kind: "changeView", targetId: "trend", chartType: "bar" }] })
+            }
+            switch (context.instruction) {
+                case "再加一个每日充值金额趋势图": return plan({ kind: "add", outputs: ["line"] })
+                case "用中文标题、状态标签和日期":
+                case "单号改名": return plan({ kind: "update", targetId: "list", aspect: "columns" })
+                case "按最新关系重新绑定到推荐人": return plan({ kind: "update", targetId: "payments", aspect: "binding" })
+                case "只看累计充值超过 1000 元的人": return plan({ kind: "update", targetId: "people", aspect: "query" })
+                case "修改工作台标题":
+                case "修改标题": return plan({ kind: "workspace", aspect: "title" })
+                case "增加图表": return plan({ kind: "add", outputs: ["bar"] })
+                default: return plan({ kind: "other" })
+            }
+        }
         const propose = (candidate: unknown, mode = context.current ? "replace" : "create") =>
             call("propose_workspace", { mode, candidate })
         const latest = context.results.at(-1)
@@ -324,6 +470,20 @@ const provider = createServer((request, response) => {
             call("describe_dataset", { sourceId: datasourceId, tableName: tables[described.length] })
             return
         }
+        if (context.current && context.instruction === "增加图表") {
+            propose({ operations: [
+                { type: "query.add", query: {
+                    id: "status_totals", datasourceId, table: "records", fields: ["status", "total"], limit: 20,
+                    groupBy: ["status"], aggregates: [{ fn: "count", field: "id", as: "total" }],
+                    orderBy: { field: "status", direction: "asc" },
+                } },
+                { type: "component.add", component: {
+                    id: "chart", type: "chart", chartType: "bar", title: "各状态记录数",
+                    queryId: "status_totals", xField: "status", yField: "total",
+                } },
+            ] }, "operations")
+            return
+        }
         if (context.instruction.includes("文件订单")) {
             const relation = described[0]?.data.relations?.find((item) => item.fromTable === "订单" && item.toTable === "客户")
             const document = {
@@ -418,8 +578,6 @@ const provider = createServer((request, response) => {
             id: "table", type: "table", title: "记录列表", queryId: "records",
             controls: [{ id: "id", label: "搜索内容", field: "id", operator: "eq", valueType: "integer" }],
         }]
-        if (context.instruction.includes("图表"))
-            components.push({ id: "chart", type: "placeholder", title: "趋势图", description: "图表功能待接入" })
         const document = {
             version: 2,
             title: context.instruction.includes("修改") ? "已修改的记录" : "记录工作台",
@@ -494,7 +652,8 @@ for (const operation of ["revoke", "restore"]) {
         }
     })
 }
-app.get("/test-info", async () => ({ path, metadataPath, catalogPath, paymentPath, relatedPath, unexpectedRequests, provider: `http://127.0.0.1:${address.port}/v1`, generationRequests }))
+app.get("/test-info", async () => ({ path, metadataPath, catalogPath, paymentPath, relatedPath, unexpectedRequests,
+    provider: `http://127.0.0.1:${address.port}/v1`, generationRequests, ...(transformAI && { transformSteps }) }))
 const url = await app.listen({ host: "127.0.0.1", port: 0 })
 process.send({ origin: url })
 const close = async () => {

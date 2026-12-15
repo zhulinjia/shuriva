@@ -65,6 +65,20 @@ export class WorkspaceHistory {
         return this.recent(id).map((row) => this.decode(id, row) ?? { revision: row.revision })
     }
 
+    // Active undo/redo entries may outlive the visible timeline. Never collect
+    // their private sources or assume a damaged snapshot has no references.
+    visitRetained(id: string, visit: (document: WorkspaceDocument) => void) {
+        const rows = this.storage.db.prepare<[string], HistoryRow>(
+            "SELECT direction, revision, payload FROM workspace_history WHERE workspace_id = ?",
+        ).iterate(id)
+        for (const row of rows) {
+            const entry = this.decode(id, row)
+            if (!entry) return false
+            visit(entry.document)
+        }
+        return true
+    }
+
     select(id: string, revision: number): HistoryStep {
         // Component reads need only one encrypted payload, even for a workspace with many versions.
         const row = this.storage.db.prepare<[string, number, number], HistoryRow>(`

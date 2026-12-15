@@ -1,16 +1,15 @@
 import type { SessionService } from "../../auth/session.js"
-import { assertSessionCurrent } from "../../http/request-access.js"
-import { withRequestSignal } from "../../http/request-signal.js"
+import { readWorkspacePage } from "./read-page.js"
 import type { FastifyReply, FastifyRequest } from "fastify"
-import type { WorkspaceService } from "../../workspaces/service.js"
+import type { TransformAccess, WorkspaceService } from "../../workspaces/service.js"
 import { previewWorkspaceSchema } from "../../../shared/schemas/workspace-requests.js"
+import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "../../../shared/schemas/browser-transform.js"
 import { parseInput } from "../../http/validation.js"
 
-export async function previewWorkspace(request: FastifyRequest, reply: FastifyReply, workspaces: WorkspaceService, sessions: SessionService) {
+export async function previewWorkspace(request: FastifyRequest, reply: FastifyReply, workspaces: WorkspaceService, sessions: SessionService,
+    transforms: TransformAccess) {
     const input = parseInput(previewWorkspaceSchema, request.body, "Invalid query")
-    const result = await withRequestSignal(reply, (signal) => workspaces.previewResult(input, {
-        signal, pageInfo: request.headers["x-shuriva-page-info"] === "1",
-    }))
-    assertSessionCurrent(request, sessions)
-    return result
+    return readWorkspacePage(request, reply, sessions, (options) =>
+        workspaces.previewResult(input, options, request.headers[TRANSFORM_HEADER] === TRANSFORM_PROTOCOL),
+    transforms, "document" in input ? { kind: "draft", baseline: input.baseline } : undefined)
 }

@@ -87,6 +87,7 @@ test("v2 table reads apply server filters, sort priority and page size without b
     assert.deepEqual(result(await read({ where: filter("name", "notContains", "!"), pageSize: 5 })), [[4, "9007199254740993"], false])
     assert.deepEqual(result(await read({ where: filter("id", "eq", "9007199254740993") })), [["9007199254740993"], false])
     assert.deepEqual(result(await read({ where: filter("placed", "between", "2026-06-01", "2026-06-01") })), [[1], false])
+    assert.deepEqual(result(await read({ pageSize: 5, where: filter("placed", "eq", "2026-06-02") })), [[2, 4], false])
     assert.deepEqual(result(await read({ where: filter("status", "notIn", "x", "z") })), [[3], false])
     assert.deepEqual(result(await post(url, { revision, componentId })), [[1], true])
     assert.equal((await post(url, { revision, componentId: "total", params: { table: params } })).statusCode, 400)
@@ -94,6 +95,19 @@ test("v2 table reads apply server filters, sort priority and page size without b
         document: documentFor(datasourceId), componentId, params: { table: { pageSize: 10 } },
     })).statusCode, 400)
     assert.equal((await read(params, { orderBy: { field: "name", direction: "desc" } })).statusCode, 400)
+    // The retired table operations must be rejected, never silently converted to a regular read.
+    for (const obsolete of [
+        { pageSize: 5, summary: { fn: "count" } },
+        { pageSize: 5, summary: { fn: "sum", field: "amount", groupBy: "status" } },
+    ]) {
+        const params = { table: obsolete }
+        assert.equal((await read(obsolete)).statusCode, 400)
+        assert.equal((await post(endpoint + "/preview", { document, componentId, params })).statusCode, 400)
+        assert.equal((await post(`${endpoint}/${id}/versions/query`, {
+            revision, targetRevision: revision, componentId, params,
+        })).statusCode, 400)
+    }
+    assert.deepEqual((await post(url, { revision, componentId: "total" })).json().rows, [{ count: 5 }])
     for (const wrong of [
         { search: { fields: ["id", "scope"], value: "visible" } },
         { sorts: [{ field: "id", direction: "asc" }, { field: "scope", direction: "desc" }] },
@@ -145,6 +159,11 @@ test("SQL dialects bind values in order and sort by output names before the uniq
         const { sql, parameters } = compileQuery({ id, name: "db", engine, config }, query, tables, "rows", [], { table })
         assert.deepEqual(parameters, [0, "%!%!_!!%", "%!%!_!!%", 21, 22])
         assert.match(sql.replaceAll("`", '"'), /ORDER BY "score" DESC, "label" ASC, "id" LIMIT 7 OFFSET 0$/)
+        const total = compileQuery({ id, name: "db", engine, config }, query, tables, "tableTotal", [], { table })
+        assert.deepEqual(total.parameters, parameters)
+        assert.match(total.sql, /COUNT\(\*\)/)
+        assert.doesNotMatch(total.sql, /LIMIT|OFFSET|ORDER BY/)
+        assert.throws(() => compileQuery({ id, name: "db", engine, config }, query, tables, "count", [], { table }))
         if (engine === "postgresql") assert.match(sql, /IN \(\$4, \$5\)/)
         else assert.equal(sql.match(/\?/g)?.length, 5)
     }

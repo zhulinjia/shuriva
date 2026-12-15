@@ -208,24 +208,22 @@ async function verifyTableRuntime(workspaces, source, admin, signal) {
     const search = { fields: ["label"], value: "%" }
     const read = (table) => workspaces.queryResult(saved.id, saved.revision, "t", { table: { search, ...table } },
         { sessionScope: "live", pageInfo: true, signal })
+    const total = await workspaces.queryResult(saved.id, saved.revision, "t", { table: { search } },
+        { sessionScope: "live", tableTotal: true, signal })
+    assert.equal(Number(total.rows[0].count), 3)
     const page = await read({ pageSize: 2, sorts: [{ field: "label", direction: "asc" }, { field: "id", direction: "desc" }] })
     assert.deepEqual(page.rows.map((row) => row.id), [3, 2])
     assert.equal(page.hasMore, true)
-    for (const field of ["stamp", "amount", "code"]) {
-        const totals = await read({ summary: { fn: "count", groupBy: field } })
-        assert.equal(totals.rows.length, 3, engine + " " + field)
-        const ids = []
-        for (const { group, value } of totals.rows) {
-            assert.equal(Number(value), 1)
-            const rule = group === null ? { field, operator: "isNull" } : { field, operator: "eq", values: [group], exact: true }
+    for (const [field, value] of [
+        ["stamp", "2026-01-01 08:00:00.123451"], ["amount", "9007199254740993.123451"], ["code", "9007199254740994"],
+    ]) {
+        for (const rule of [{ field, operator: "eq", exact: true, values: [value] }, { field, operator: "isNull" }]) {
             const result = await read({ where: { join: "and", groups: [{ join: "and", rules: [rule] }] } })
-            assert.equal(result.rows.length, 1)
+            assert.deepEqual(result.rows.map((row) => row.id), [rule.operator === "eq" ? 2 : 3])
             assert.equal(result.hasMore, false)
-            ids.push(result.rows[0].id)
         }
-        assert.deepEqual(ids.sort(), [1, 2, 3])
     }
-    console.log(engine, "Table search, multi-sort, pagination, full grouping and exact timestamp, decimal, bigint and null drills verified")
+    console.log(engine, "Table search, filtered total, multi-sort, pagination and precise timestamp, decimal, bigint and null filters verified")
 }
 
 async function check() {

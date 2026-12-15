@@ -1,101 +1,80 @@
-import { Bar, CartesianGrid, ComposedChart, Line, XAxis, YAxis } from "recharts"
-import { ChartContainer, ChartTooltip } from "@/components/ui/chart"
-import type { WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspace"
-import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
-import { displayValue } from "../shared/display-value"
+import { lazy, Suspense, useState, type CSSProperties } from "react"
 import { describeChart } from "../shared/query-description"
 import { BlockIssue } from "../shared/block-status"
-import { WorkspaceTable } from "../table/table-view"
+import type { ChartProps } from "./chart-block"
+import { type Chart } from "./series"
+import { type AnalysisPlot } from "./analysis"
+import { SeriesPlot } from "./series-plot"
 
-type ChartComponent = Extract<WorkspaceDocument["components"][number], { type: "chart" }>
-const axisNumber = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumSignificantDigits: 4 })
+const SpecialPlot = lazy(() => import("./special-plot"))
 
-// Some drivers return decimals as strings. Keep the original for the tooltip and table.
-function numericValue(value: unknown) {
-    if (value === null) return null
-    if (typeof value === "number" && Number.isFinite(value)) return value
-    if (typeof value === "string" && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) {
-        const parsed = Number(value)
-        if (Number.isFinite(parsed)) return parsed
-    }
-    return undefined
+const palettes = {
+    ocean: ["#0369a1", "#0f766e", "#6366f1", "#0891b2", "#334155"],
+    warm: ["#b45309", "#be123c", "#7c2d12", "#a21caf", "#e8790c"],
+}
+function plotStyle(component: Chart, expanded: boolean) {
+    const palette = component.appearance?.palette
+    const colors = palette && palette !== "default" ? palettes[palette] : []
+    const height = component.appearance?.height
+    return {
+        ...Object.fromEntries(colors.map((c, i) => ["--chart-" + (i + 1), c])),
+        "--plot-height": expanded ? "max(260px,calc(100dvh - 13rem))" : height ? height + "px" : undefined,
+    } as CSSProperties
 }
 
-function shortLabel(label: string) {
-    return label.length > 12 ? `${label.slice(0, 11)}…` : label
+function Visual({ component, plot, partial, select }: { component: Chart; plot: AnalysisPlot; partial: boolean; select?: (index: number) => void }) {
+    const [hidden, setHidden] = useState<number[]>([])
+    const { slots, metrics } = plot
+    const visible = metrics.filter((m) => !hidden.includes(m.index))
+    const invalid = metrics.find((m) => slots.some((p) => p.values[m.index] === undefined))
+    if (plot.message) return <p role="status" className="text-label text-muted-foreground">{plot.message}</p>
+    if (invalid) return <p role="alert" className="text-label text-destructive wrap-anywhere">
+        <BlockIssue status="failed" />「{invalid.name}」包含无法绘制的值，请改用数值字段。
+    </p>
+    return <>
+        {metrics.length > 1 && component.appearance?.legend !== false && <div role="group" aria-label="图例" className="flex flex-wrap gap-x-3 gap-y-1">
+            {metrics.map(({ name, index, color, axis }) => {
+                const active = !hidden.includes(index)
+                const last = active && visible.length === 1
+                return <button type="button" key={index} aria-label={name} aria-pressed={active} disabled={last}
+                    className="flex min-h-7 min-w-0 items-center gap-1.5 rounded-sm px-1 text-caption hover:bg-muted aria-[pressed=false]:text-muted-foreground aria-[pressed=false]:line-through"
+                    onClick={() => setHidden(active ? [...hidden, index] : hidden.filter((i) => i !== index))}>
+                    <span className="size-2 shrink-0 rounded-full" style={{background: active ? color : "var(--muted-foreground)"}} />
+                    <span className="wrap-anywhere">{name}{axis === "right" && "（右轴）"}</span>
+                </button>
+            })}
+        </div>}
+        {slots.every((p) => visible.every((m) => p.values[m.index] == null)) ?
+            <p role="status" className="text-label text-muted-foreground">纵轴数据均为空，暂无可绘制的数值。</p> :
+            ["pie", "donut", "scatter", "heatmap", "funnel"].includes(component.chartType) ?
+            <Suspense fallback={<p role="status">加载图形…</p>}>
+                <SpecialPlot selectPoint={select} component={component} slots={slots} metrics={visible} partial={partial} />
+            </Suspense> :
+            <SeriesPlot selectPoint={select} lines={plot.lines} component={component} slots={slots} metrics={visible} />}
+    </>
 }
 
-export default function WorkspaceChart({ component, rows, query }: {
-    component: ChartComponent
-    rows: WorkspaceQueryRow[]
-    query: WorkspaceQuery
+export default function WorkspaceChart({ component, time, window, today, partial, expanded, plot, select, count }: Pick<ChartProps, "time" | "window" | "today"> & {
+    partial: boolean
+    expanded: boolean
+    component: Chart
+    plot: AnalysisPlot
+    count: number
+    select?: (index: number) => void
 }) {
-    const { title, chartType, xField, yField } = component
-    const series = rows.map((row) => ({
-        label: displayValue(row[xField]),
-        value: numericValue(row[yField]),
-        original: displayValue(row[yField]),
-    }))
-    const invalid = series.some((point) => point.value === undefined)
-    const empty = series.every((point) => point.value === null)
-
     return (
-        <figure className="min-w-0 space-y-3 p-4 max-[880px]:p-3">
-            <figcaption className="text-caption text-muted-foreground wrap-anywhere">{describeChart(component)}</figcaption>
-            {invalid ? (
-                <p role="alert" className="text-label text-destructive wrap-anywhere">
-                    <BlockIssue status="failed" />
-                    「{yField}」包含无法绘制的值，请改用数值字段。
-                </p>
-            ) : empty ? (
-                <p role="status" className="text-label text-muted-foreground">纵轴数据均为空，暂无可绘制的数值。</p>
-            ) : (
-                <ChartContainer
-                    config={{}}
-                    className="aspect-auto h-60 w-full min-w-0 focus-within:ring-2 focus-within:ring-ring max-[880px]:h-48"
-                >
-                    <ComposedChart data={series} accessibilityLayer title={title} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-                        <CartesianGrid vertical={false} />
-                        <XAxis
-                            dataKey="label"
-                            interval="preserveStartEnd"
-                            tickFormatter={shortLabel}
-                            minTickGap={16}
-                            tickMargin={8}
-                            axisLine={false}
-                            tickLine={false}
-                        />
-                        <YAxis tickFormatter={axisNumber.format} width={64} axisLine={false} tickLine={false} />
-                        <ChartTooltip
-                            isAnimationActive={false}
-                            content={({ active, activeIndex }) => {
-                                const point = active && series[Number(activeIndex)]
-                                if (!point) return null
-                                return (
-                                    <div className="max-w-48 rounded-md border bg-popover px-3 py-2 text-caption shadow-raised wrap-anywhere">
-                                        <p className="text-muted-foreground">{point.label}</p>
-                                        <p className="font-medium tabular-nums">{yField} · {point.original}</p>
-                                    </div>
-                                )
-                            }}
-                        />
-                        {chartType === "line" ? (
-                            <Line dataKey="value" stroke="var(--chart-1)" strokeWidth={2} dot={{ r: 3 }} isAnimationActive={false} />
-                        ) : (
-                            <Bar dataKey="value" fill="var(--chart-1)" maxBarSize={56} radius={[3, 3, 0, 0]} isAnimationActive={false} />
-                        )}
-                    </ComposedChart>
-                </ChartContainer>
-            )}
-            <details className="text-label">
-                <summary className="cursor-pointer text-muted-foreground">查看图表数据（{rows.length} 条）</summary>
-                <div className="mt-2 max-h-60 overflow-auto rounded-md border">
-                    <WorkspaceTable fields={[xField, yField]} rows={rows} orderBy={query.orderBy} />
-                </div>
-            </details>
-            {rows.length === query.limit && (
-                <p role="status" className="text-caption text-muted-foreground">已达到图表的查询上限，可能还有更多数据。</p>
-            )}
+        <figure style={plotStyle(component, expanded)} className="min-w-0 space-y-3 p-4 max-[880px]:p-3">
+            <figcaption className="text-caption text-muted-foreground wrap-anywhere">{describeChart(component)}
+                {component.appearance?.unit && " · 单位 " + component.appearance.unit}</figcaption>
+            <Visual select={select} partial={partial} key={JSON.stringify([plot.metrics, component.appearance?.legend])} plot={plot} component={component} />
+            {plot.summary && <p data-analysis-summary="" className="text-label tabular-nums wrap-anywhere">{plot.summary}</p>}
+            {plot.note && <p role="status" className="text-caption text-muted-foreground">{plot.note}</p>}
+            {component.appearance?.labels && plot.slots.length > 50 &&
+                <p className="text-caption text-muted-foreground">数据点较多，已省略常驻标签。悬停或使用方向键查看数值。</p>}
+            {plot.warning && <p role="status" className="text-caption text-warning">{plot.warning}</p>}
+            {plot.missing > 0 && <p className="text-caption text-muted-foreground">缺少 {plot.missing} 个时段，{partial ? "结果不完整，未返回时段保留为空" : time?.fill === "zero" ? "按设置补零" : "按空值显示"}。</p>}
+            {window?.to && window.to === today && <p className="text-caption text-muted-foreground">包含今天，数据仍在更新。</p>}
+            {partial && <p role="status" className="text-caption text-muted-foreground">仅显示查询返回的 {count} 条，范围不完整。请缩小区间或调整统计粒度。</p>}
         </figure>
     )
 }

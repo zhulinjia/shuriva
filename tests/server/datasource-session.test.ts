@@ -1,0 +1,143 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { readdirSync } from "node:fs"
+import test, { type TestContext } from "node:test"
+import { SessionService } from "../../server/auth/session.js"
+import { AuthStore } from "../../server/auth/store.js"
+import { CreateOperations } from "../../server/create-operation.js"
+import { DatasourceCatalog } from "../../server/datasources/catalog.js"
+import { storagePaths } from "../../server/storage-paths.js"
+import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { createFixture, WRITE_HEADERS } from "./fixture.js"
+
+const fileInput = {
+    name: "Sales",
+    files: [
+        { name: "orders.csv", content: Buffer.from("customer\n1\n2\n").toString("base64") },
+        { name: "customers.csv", content: Buffer.from("id\n1\n").toString("base64") },
+    ],
+    tables: ["orders", "customers"].map((table, fileIndex) => ({ fileIndex, sheet: table, table, mode: "add" })),
+}
+
+async function setup(t: TestContext) {
+    const fixture = await createFixture(t)
+    const { app, login, storage } = fixture
+    const sessions = new SessionService(new AuthStore(storage.db))
+    const catalog = new DatasourceCatalog(storage)
+    // The second import worker builds the staged snapshot after the parser has finished.
+    async function revoke(method: "GET" | "PUT" | "POST", url: string, payload?: object, worker = 1) {
+        const cookie = await login()
+        const key = randomUUID()
+        let started = 0
+        function onWorker() {
+            if (++started === worker) sessions.logout(cookie.split("=")[1])
+        }
+        process.on("worker", onWorker)
+        try {
+            const headers = { ...WRITE_HEADERS, cookie, "idempotency-key": key }
+            const response = await app.inject({ method, url, headers, payload })
+            assert.ok(started >= worker, response.body)
+            assert.equal(response.statusCode, 401, response.body)
+            assert.doesNotMatch(response.body, /"rows"|"tables"|"preferences"|"matchedRows"|"duplicateExamples"/)
+            assert.equal(storage.db.prepare("SELECT 1 FROM create_receipts WHERE operation_key = ?").get(key), undefined)
+        } finally {
+            process.off("worker", onWorker)
+        }
+    }
+    return { ...fixture, catalog, revoke }
+}
+
+test("revoked data source requests withhold schema and cannot register, rebind or change AI visibility", async (t) => {
+    const { createSqliteFile, createSource, login, catalog, revoke } = await setup(t)
+    const path = createSqliteFile("source", ["private"])
+    await revoke("POST", "/api/datasources", { name: "source", engine: "sqlite", config: { path } })
+    assert.deepEqual(catalog.list(), [])
+    const id = await createSource(await login(), "source", path)
+    const base = "/api/datasources/" + id
+    await revoke("GET", base + "/schema")
+    await revoke("PUT", base + "/metadata", { ...emptyDatasourcePreferences(), aiScope: { mode: "selected", tables: [] } })
+    assert.equal(catalog.getScope(id)?.revision, 0)
+    const legacy = { path: "legacy.sqlite" }
+    catalog.setConfig(id, legacy)
+    await revoke("PUT", base + "/sqlite-path", { path })
+    assert.deepEqual(catalog.requireSource(id).config, legacy)
+})
+
+test("logout withholds file previews and discards unpublished new and replacement snapshots", async (t) => {
+    const { app, login, storage, catalog, revoke } = await setup(t)
+    const { snapshotsDir } = storagePaths(storage.dataDir)
+    await revoke("POST", "/api/file-import/preview", { files: fileInput.files })
+    await revoke("POST", "/api/file-import", fileInput, 2)
+    assert.deepEqual(catalog.list(), [])
+    assert.deepEqual(readdirSync(snapshotsDir), [])
+    const headers = { ...WRITE_HEADERS, cookie: await login() }
+    const created = await app.inject({ method: "POST", url: "/api/file-import", headers, payload: fileInput })
+    assert.equal(created.statusCode, 201, created.body)
+    const { id } = created.json<{ id: string }>()
+    const base = "/api/datasources/" + id
+    for (const to of ["id", "missing"]) {
+        await revoke("POST", base + "/file-relations/preview", {
+            fromTable: "orders", toTable: "customers", mappings: [{ from: "customer", to }],
+        })
+    }
+    const update = {
+        revision: 1, files: [{ name: "orders.csv", content: Buffer.from("customer\n9\n").toString("base64") }],
+        tables: [{ ...fileInput.tables[0], mode: "replace" }],
+    }
+    await revoke("POST", base + "/file-import", update, 2)
+    assert.deepEqual(readdirSync(snapshotsDir), [id + ".sqlite"])
+    const valid = await app.inject({ method: "POST", url: base + "/file-import", headers, payload: update })
+    assert.equal(valid.statusCode, 200, valid.body)
+    assert.equal(valid.json().fileRevision, 2)
+})
+
+function revokeAfterIntake(t: TestContext) {
+    const check = SessionService.prototype.isAuthenticated
+    return t.mock.method(SessionService.prototype, "isAuthenticated", function (this: SessionService, token: string | undefined) {
+        const authorized = check.call(this, token)
+        if (authorized) this.logout(token)
+        return authorized
+    })
+}
+
+test("a session revoked after initial authentication cannot replay a data source receipt", async (t) => {
+    const { app, login, createSqliteFile } = await createFixture(t)
+    const cookie = await login()
+    const payload = { name: "source", engine: "sqlite", config: { path: createSqliteFile("source", []) } }
+    const headers = { ...WRITE_HEADERS, cookie, "idempotency-key": randomUUID() }
+    const request = () => app.inject({ method: "POST", url: "/api/datasources", headers, payload })
+    const first = await request()
+    assert.equal(first.statusCode, 201, first.body)
+    assert.deepEqual((await request()).json(), first.json())
+    const begin = t.mock.method(CreateOperations.prototype, "begin")
+    revokeAfterIntake(t)
+    const response = await request()
+    assert.equal(response.statusCode, 401, response.body)
+    assert.equal(begin.mock.callCount(), 0)
+})
+
+test("deletion rechecks the session after request intake and under the catalog write lock", async (t) => {
+    const { app, login, storage, catalog, createSource, createSqliteFile } = await setup(t)
+    const cookie = await login()
+    const id = await createSource(cookie, "source", createSqliteFile("source", []))
+    const remove = (cookie: string) => app.inject({
+        method: "DELETE", url: "/api/datasources/" + id, headers: { ...WRITE_HEADERS, cookie },
+    })
+    const sessions = new SessionService(new AuthStore(storage.db))
+    const intake = revokeAfterIntake(t)
+    const write = DatasourceCatalog.prototype.write.bind(catalog)
+    const transaction = t.mock.method(DatasourceCatalog.prototype, "write")
+    assert.equal((await remove(cookie)).statusCode, 401)
+    assert.equal(transaction.mock.callCount(), 0)
+    intake.mock.restore()
+    const second = await login()
+    transaction.mock.mockImplementationOnce(<T>(work: () => T) => {
+        sessions.logout(second.split("=")[1])
+        return write(work)
+    })
+    assert.equal((await remove(second)).statusCode, 401)
+    assert.equal(transaction.mock.callCount(), 1)
+    assert.ok(catalog.getPublic(id))
+    assert.equal((await remove(await login())).statusCode, 200)
+    assert.equal(catalog.getPublic(id), null)
+})

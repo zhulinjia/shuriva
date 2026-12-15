@@ -6,8 +6,9 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { useReportPending } from "../use-report-dirty"
 import { useWorkspaceDraft } from "./use-workspace-draft"
+import { workspaceCells } from "./workspace-grid"
 import { LiveWorkspaceComponents } from "./runtime/workspace-components"
-import { describeChart, describeGrouping, describeRowsFrom } from "@/components/workspace-blocks/shared/query-description"
+import { describeChart, describeGrouping, describeRowsFrom, displayField } from "@/components/workspace-blocks/shared/query-description"
 
 const types = { table: "表格", count: "计数", detail: "详情", metric: "指标" }
 
@@ -22,14 +23,18 @@ function describeAction(action: ActionBinding) {
 function LayoutPreview({ document, sourceNames }: { document: WorkspaceDocument; sourceNames: ReadonlyMap<string, string> }) {
     const queries = new Map(document.queries.map((query) => [query.id, query]))
     return (
-        <section aria-label="布局预览" className="grid gap-3">
-            {document.components.map((component) => {
+        <section aria-label="布局预览" className="@container/blocks grid min-w-0 grid-cols-12 gap-4">
+            {workspaceCells(document).map(({ component, span }) => {
                 const query = component.type === "placeholder" ? null : queries.get(component.queryId)
-                const grouping = describeGrouping(query ?? undefined)
+                const labels = "fieldLabels" in component ? component.fieldLabels : undefined
+                const grouping = describeGrouping(query ?? undefined, labels)
                 const rowsFrom = describeRowsFrom(document, component)
+                const detail = document.version === 2 && document.components.find(
+                    (item) => item.type === "detail" && item.rowFrom?.componentId === component.id,
+                )
                 const actions = document.version === 2 ? document.actions?.filter((action) => action.trigger.componentId === component.id) : []
                 return (
-                    <div className="min-w-0 space-y-1 rounded-lg border bg-card p-4 wrap-anywhere" key={component.id}>
+                    <div className={`min-w-0 space-y-1 rounded-lg border bg-card p-4 wrap-anywhere ${span}`} key={component.id}>
                         <h2 className="text-label font-medium group-data-[same-title=true]/preview:hidden">{component.title}</h2>
                         {component.type === "placeholder" ? (
                             <p className="text-label text-muted-foreground">{component.description}</p>
@@ -41,6 +46,11 @@ function LayoutPreview({ document, sourceNames }: { document: WorkspaceDocument;
                                 </p>
                                 {grouping && <p className="text-caption text-muted-foreground">{grouping}</p>}
                                 {rowsFrom && <p className="text-caption text-muted-foreground">{rowsFrom}</p>}
+                                {detail && detail.type === "detail" && (
+                                    <p className="text-caption text-muted-foreground">
+                                        行详情 · {detail.title} · {queries.get(detail.queryId)?.fields.join("、")}
+                                    </p>
+                                )}
                                 {actions?.map((action) => (
                                     <p key={action.id} className="text-caption text-muted-foreground">{describeAction(action)}预览期间不可执行。</p>
                                 ))}
@@ -48,7 +58,7 @@ function LayoutPreview({ document, sourceNames }: { document: WorkspaceDocument;
                                     {query.fields.map((field) => {
                                         const column = component.type === "table" && "columns" in component
                                             ? component.columns?.find((item) => item.field === field) : undefined
-                                        return <span key={field} title={field} className="rounded bg-muted px-2 py-1 text-caption">{column?.label ?? field}</span>
+                                        return <span key={field} title={field} className="rounded bg-muted px-2 py-1 text-caption">{column?.label ?? displayField(field, labels)}</span>
                                     })}
                                 </div>
                             </>

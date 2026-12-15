@@ -1,6 +1,8 @@
+import { describeWidthChange } from "../../shared/workspace-layout.js"
 import { columnChanges, tableFormatLabels as formats } from "../../shared/table-presentation.js"
 import { isDeepStrictEqual as same } from "node:util"
 import type { WorkspaceDocument, WorkspaceQuery, WorkspaceTableColumn } from "../../shared/schemas/workspace.js"
+import { chartTypeNames, type ChartAnalysis, type ChartAppearance, type ChartSeries, type ChartTime } from "../../shared/schemas/workspace-blocks/chart.js"
 import { changedActionBindings } from "../actions/bindings.js"
 
 type Component = WorkspaceDocument["components"][number]
@@ -90,7 +92,6 @@ function tableChanges(before: Table, after: Table, oldFields: string[], newField
         if (oldFormat !== newFormat) report(`「${to}」从${oldFormat}改为${newFormat}`)
         for (const change of columnChanges(prior, next)) report(`「${to}」${change}`)
     }
-    if (!same("computed" in before && before.computed, "computed" in after && after.computed)) report("修改了计算列")
     if (!same("views" in before && before.views, "views" in after && after.views)) report("修改了表格视图")
     const oldControls = "controls" in before ? before.controls ?? [] : []
     const newControls = "controls" in after ? after.controls ?? [] : []
@@ -107,13 +108,88 @@ function tableChanges(before: Table, after: Table, oldFields: string[], newField
     if (!same("rowsFrom" in before && before.rowsFrom, "rowsFrom" in after && after.rowsFrom)) report("更改了表格关联")
 }
 
+function chartTimeChanges(before: ChartTime | undefined, after: ChartTime | undefined, report: Report) {
+    if (same(before, after)) return
+    const ranges = {
+        all: "全部时间", today: "今天", yesterday: "昨天", last7: "最近 7 天", last30: "最近 30 天", last90: "最近 90 天",
+        thisWeek: "本周", thisMonth: "本月", thisQuarter: "本季度", thisYear: "今年", custom: "自定义区间",
+    }
+    const units = { hour: "小时", day: "日", week: "周", month: "月", quarter: "季度", year: "年" }
+    if (before?.range !== after?.range) report(after ? "时间范围改为" + ranges[after.range] : "恢复默认时间范围")
+    else if (before?.from !== after?.from || before?.to !== after?.to) report("调整了自定义时间范围")
+    if (before?.unit !== after?.unit) report("时间粒度改为按" + units[after?.unit ?? "day"] + "统计")
+    if (before?.fill !== after?.fill) report(after?.fill === "zero" ? "缺失时段改为补零" : "缺失时段改为留空")
+}
+
+function seriesChanges(before: ChartSeries[] = [], after: ChartSeries[] = [], report: Report) {
+    if (same(before, after)) return
+    const previous = new Map(before.map((entry) => [entry.field, entry]))
+    const current = new Map(after.map((entry) => [entry.field, entry]))
+    const removed = [...previous.keys()].filter((key) => !current.has(key))
+    const added = [...current.keys()].filter((key) => !previous.has(key))
+    if (removed.length) report("移除指标系列 " + list(removed))
+    if (added.length) report("新增指标系列 " + list(added))
+    if (!removed.length && !added.length && !same([...previous.keys()], [...current.keys()])) report("调整了指标系列顺序")
+    for (const [field, next] of current) {
+        const prior = previous.get(field)
+        if (!prior || same(prior, next)) continue
+        const label = versionLabel(field)
+        if (prior.label !== next.label) report(`调整了系列「${label}」的名称`)
+        if (!same(prior.format, next.format)) report(`调整了系列「${label}」的数值格式`)
+        if (prior.axis !== next.axis) report(`系列「${label}」改用${next.axis === "right" ? "右轴" : "左轴"}`)
+        if (prior.mark !== next.mark) report(`调整了系列「${label}」的图形`)
+    }
+}
+
+function appearanceChanges(before: ChartAppearance = {}, after: ChartAppearance = {}, report: Report) {
+    const names = {
+        legend: "图例", grid: "网格线", labels: "数据标签", smooth: "曲线平滑",
+        height: "图表高度", palette: "配色", unit: "单位文字", xTitle: "横轴标题", yTitle: "纵轴标题",
+    } satisfies Record<keyof ChartAppearance, string>
+    const keys = Object.keys(names) as (keyof ChartAppearance)[]
+    const changed = keys.filter((key) => before[key] !== after[key])
+    if (changed.length) report("调整了" + changed.map((key) => names[key]).join("、"))
+}
+
+function analysisChanges(before: ChartAnalysis = {}, after: ChartAnalysis = {}, report: Report) {
+    if (before.comparison !== after.comparison) {
+        report(after.comparison === "year" ? "对比上年同期" : after.comparison === "previous" ? "对比上一周期" : "取消时间对比")
+    }
+    const names = {
+        cumulative: "累计", movingAverage: "移动平均", summary: "汇总", top: "排名", share: "占比",
+        target: "目标线", warning: "预警线", anomaly: "异常标记",
+    } satisfies Record<Exclude<keyof ChartAnalysis, "comparison">, string>
+    const keys = Object.keys(names) as (keyof typeof names)[]
+    const changed = keys.filter((key) => before[key] !== after[key])
+    if (changed.length) report("调整了" + changed.map((key) => names[key]).join("、"))
+}
+
 function componentChanges(before: Component, after: Component, report: Report) {
+    const widthChange = describeWidthChange(before, after)
+    if (widthChange) report(widthChange)
     if (before.type !== after.type) report(`从${components[before.type]}改为${components[after.type]}`)
     if (before.title !== after.title) report(`改名为「${versionLabel(after.title)}」`)
+    const oldScripts = "transforms" in before ? before.transforms ?? [] : []
+    const scripts = "transforms" in after ? after.transforms ?? [] : []
+    for (const item of scripts) {
+        const prior = oldScripts.find((other) => other.target === item.target)
+        if (!same(item, prior)) report(`${prior ? "修改" : "新增"}了「${versionLabel(item.target)}」的组件脚本`)
+    }
+    for (const item of oldScripts) {
+        if (!scripts.some((other) => other.target === item.target)) report(`移除了「${versionLabel(item.target)}」的组件脚本`)
+    }
     if (before.type === "placeholder" || after.type === "placeholder") {
         if (before.type === "placeholder" && after.type === "placeholder" &&
             before.description !== after.description) report("更新了组件说明")
         return
+    }
+    if (("valueFormat" in before || "valueFormat" in after) &&
+        !same("valueFormat" in before && before.valueFormat, "valueFormat" in after && after.valueFormat)) report("调整了数值或日期格式")
+    if (before.type === "chart" && after.type === "chart" && !same(before.xFormat, after.xFormat)) report("调整了横轴格式")
+    if ("fieldLabels" in before || "fieldLabels" in after) {
+        const previous = "fieldLabels" in before ? before.fieldLabels : undefined
+        const current = "fieldLabels" in after ? after.fieldLabels : undefined
+        if (!same(previous, current)) report(current?.length ? "更新了字段显示名" : "恢复原字段显示名")
     }
     if (before.queryId !== after.queryId) report("更换了绑定查询")
     if (before.type === "metric" && after.type === "metric" && before.field !== after.field) {
@@ -122,7 +198,13 @@ function componentChanges(before: Component, after: Component, report: Report) {
     if (before.type === "detail" && after.type === "detail" &&
         !same("rowFrom" in before && before.rowFrom, "rowFrom" in after && after.rowFrom)) report("调整了详情关联")
     if (before.type === "chart" && after.type === "chart") {
-        if (before.chartType !== after.chartType) report(after.chartType === "line" ? "改为折线图" : "改为柱状图")
+        chartTimeChanges(before.time, after.time, report)
+        appearanceChanges(before.appearance, after.appearance, report)
+        analysisChanges(before.analysis, after.analysis, report)
+        if (!same(before.links, after.links)) report(after.links ? `调整了图表联动，现有 ${after.links.length} 个目标` : "取消图表联动")
+        seriesChanges(before.series, after.series, report)
+        if (before.splitBy !== after.splitBy) report(after.splitBy ? "按 " + versionLabel(after.splitBy) + " 拆分系列" : "取消按维度拆分系列")
+        if (before.chartType !== after.chartType) report("改为" + chartTypeNames[after.chartType])
         if (before.xField !== after.xField) report(`横轴改为 ${versionLabel(after.xField)}`)
         if (before.yField !== after.yField) report(`纵轴改为 ${versionLabel(after.yField)}`)
     }
