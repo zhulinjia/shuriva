@@ -3,14 +3,24 @@ import { useQuery } from "@tanstack/react-query"
 import { Button } from "@/components/ui/button"
 import { apiErrorMessage } from "@/services/api/http"
 import { AiProviderSettings } from "./ai-provider-settings"
+import { MobileNavigation } from "../../layout/community-sidebar"
 
-export function AiSettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boolean) => void }) {
+export function AiSettingsPage({
+    onDirtyChange,
+    onPendingChange,
+}: {
+    onDirtyChange: (dirty: boolean) => void
+    onPendingChange: (pending: boolean) => void
+}) {
     const settings = useQuery(providerListQuery)
     return (
         <div className="mx-auto w-full max-w-5xl p-6 md:p-10">
-            <h1 className="text-2xl font-semibold">AI 设置</h1>
+            <div className="flex items-center gap-2">
+                <MobileNavigation />
+                <h1 className="text-2xl font-semibold">AI 设置</h1>
+            </div>
             <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
-                分别管理各家模型服务，选择一个用于创建和修改工作台。密钥加密保存在服务端，不会回显。
+                同一类型可以添加多个服务，分别设置地址、密钥和模型。创建或修改工作台时可临时选择其他模型。
             </p>
             {settings.isError && (
                 <div className="mt-5 flex flex-wrap items-center gap-3">
@@ -31,7 +41,7 @@ export function AiSettingsPage({ onDirtyChange }: { onDirtyChange: (dirty: boole
                 </div>
             )}
             {settings.data ? (
-                <AiProviderSettings state={settings.data} onDirtyChange={onDirtyChange} />
+                <AiProviderSettings state={settings.data} onDirtyChange={onDirtyChange} onPendingChange={onPendingChange} />
             ) : settings.isPending ? (
                 <p className="mt-7 text-sm text-muted-foreground" role="status">
                     {settings.fetchStatus === "paused" ? "当前离线，恢复网络后可重新读取配置。" : "正在读取配置…"}

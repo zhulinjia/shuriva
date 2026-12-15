@@ -1,95 +1,24 @@
 "use client";
 
-import {
-  memo,
-  useCallback,
-  useRef,
-  useState,
-  type FC,
-  type PropsWithChildren,
-} from "react";
+import { memo, type FC, type PropsWithChildren } from "react"
 import { ChevronDownIcon, LoaderIcon } from "lucide-react";
-import { cva, type VariantProps } from "class-variance-authority";
-import { useScrollLock } from "@assistant-ui/react";
+import type { VariantProps } from "class-variance-authority"
+import { toolGroupVariants } from "./element-variants"
 import { cn } from "@/lib/utils";
-import {
-  CollapsibleRoot as Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from "./collapsible-root";
+import { CollapsibleContent, CollapsibleTrigger } from "./collapsible-root"
+import { ToolCollapsibleRoot, type ToolCollapsibleRootProps } from "./tool-collapsible-root"
 
-const ANIMATION_DURATION = 200;
+export type ToolGroupRootProps = ToolCollapsibleRootProps & VariantProps<typeof toolGroupVariants>
 
-const toolGroupVariants = cva("aui-tool-group-root group/tool-group w-full", {
-  variants: {
-    variant: {
-      outline: "rounded-lg border py-3",
-      ghost: "",
-      muted: "border-muted-foreground/30 bg-muted/30 rounded-lg border py-3",
-    },
-  },
-  defaultVariants: { variant: "outline" },
-});
-
-export type ToolGroupRootProps = Omit<
-  React.ComponentProps<typeof Collapsible>,
-  "open" | "onOpenChange"
-> &
-  VariantProps<typeof toolGroupVariants> & {
-    open?: boolean;
-    onOpenChange?: (open: boolean) => void;
-    defaultOpen?: boolean;
-  };
-
-function ToolGroupRoot({
-  className,
-  variant,
-  open: controlledOpen,
-  onOpenChange: controlledOnOpenChange,
-  defaultOpen = false,
-  children,
-  ...props
-}: ToolGroupRootProps) {
-  const collapsibleRef = useRef<HTMLDivElement>(null);
-  const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
-  const lockScroll = useScrollLock(collapsibleRef, ANIMATION_DURATION);
-
-  const isControlled = controlledOpen !== undefined;
-  const isOpen = isControlled ? controlledOpen : uncontrolledOpen;
-
-  const handleOpenChange = useCallback(
-    (open: boolean) => {
-      lockScroll();
-      if (!isControlled) {
-        setUncontrolledOpen(open);
-      }
-      controlledOnOpenChange?.(open);
-    },
-    [lockScroll, isControlled, controlledOnOpenChange],
-  );
-
-  return (
-    <Collapsible
-      ref={collapsibleRef}
-      data-slot="tool-group-root"
-      data-variant={variant ?? "outline"}
-      open={isOpen}
-      onOpenChange={handleOpenChange}
-      className={cn(
-        toolGroupVariants({ variant }),
-        "group/tool-group-root",
-        className,
-      )}
-      style={
-        {
-          "--animation-duration": `${ANIMATION_DURATION}ms`,
-        } as React.CSSProperties
-      }
-      {...props}
-    >
-      {children}
-    </Collapsible>
-  );
+function ToolGroupRoot({ className, variant, ...props }: ToolGroupRootProps) {
+    return (
+        <ToolCollapsibleRoot
+            data-slot="tool-group-root"
+            data-variant={variant ?? "outline"}
+            className={cn(toolGroupVariants({ variant }), "group/tool-group-root", className)}
+            {...props}
+        />
+    )
 }
 
 function ToolGroupTrigger({
@@ -226,5 +155,4 @@ export {
   ToolGroupRoot,
   ToolGroupTrigger,
   ToolGroupContent,
-  toolGroupVariants,
 };

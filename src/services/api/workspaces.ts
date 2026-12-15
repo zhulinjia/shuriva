@@ -1,5 +1,9 @@
-import type { PreviewWorkspaceRequest, QueryWorkspaceRequest, UpdateWorkspaceRequest } from "@shared/schemas/workspace-requests"
-import type { WorkspaceDocument, WorkspaceQuery, WorkspaceRuntimeParams } from "@shared/schemas/workspace"
+import type {
+    CreateWorkspaceRequest, PreviewWorkspaceRequest, QueryWorkspaceRequest,
+    UpdateWorkspaceRequest, VersionPreviewRequest, VersionQueryRequest, WorkspaceHistoryRequest,
+} from "@shared/schemas/workspace-requests"
+import type { WorkspaceDocument, WorkspaceRuntimeParams } from "@shared/schemas/workspace"
+import { versionPreviewSchema, workspaceVersionsSchema } from "@shared/schemas/workspace-versions"
 import { workspaceSummaryListSchema } from "@shared/schemas/workspace-summary"
 import { workspaceQueryPageSchema, workspaceQueryResultSchema } from "@shared/schemas/workspace-results"
 import { workspaceResponseSchema, type StoredWorkspace } from "@shared/schemas/workspace-response"
@@ -10,8 +14,25 @@ const summaryListResponse = { schema: workspaceSummaryListSchema, message: "无�
 
 export const getWorkspaces = () => api("/workspaces?view=summary", { response: summaryListResponse })
 export const getWorkspace = (id: string) => api(`/workspaces/${encodeURIComponent(id)}`, { response: workspaceResponse })
-export const createWorkspace = (document: WorkspaceDocument, key: string) =>
-    api("/workspaces", { method: "POST", body: document, headers: { "Idempotency-Key": key }, response: workspaceResponse })
+export const getWorkspaceVersions = (id: string, signal: AbortSignal) =>
+    api(`/workspaces/${encodeURIComponent(id)}/versions`, {
+        signal, response: { schema: workspaceVersionsSchema, message: "无法读取版本历史，请刷新后重试。" },
+    })
+export type VersionPreviewTarget = { id: string } & VersionPreviewRequest
+
+export function getVersionPreview({ id, revision, targetRevision }: VersionPreviewTarget, signal: AbortSignal) {
+    return api(`/workspaces/${encodeURIComponent(id)}/versions/preview`, {
+        method: "POST", body: { revision, targetRevision }, signal,
+        response: { schema: versionPreviewSchema, message: "无法读取此版本的工作台布局。" },
+    })
+}
+
+export const createWorkspace = (body: CreateWorkspaceRequest, key: string) =>
+    api("/workspaces", { method: "POST", body, headers: { "Idempotency-Key": key }, response: workspaceResponse })
+
+export const restoreWorkspace = (id: string, body: WorkspaceHistoryRequest) =>
+    api(`/workspaces/${encodeURIComponent(id)}`, { method: "PUT", body, response: workspaceResponse })
+
 export const updateWorkspace = ({ id, revision }: Pick<StoredWorkspace, "id" | "revision">, document: WorkspaceDocument) =>
     api(`/workspaces/${encodeURIComponent(id)}`, {
         method: "PUT",
@@ -19,7 +40,9 @@ export const updateWorkspace = ({ id, revision }: Pick<StoredWorkspace, "id" | "
         response: workspaceResponse,
     })
 
-async function readWorkspaceRows(path: string, body: QueryWorkspaceRequest | PreviewWorkspaceRequest, signal?: AbortSignal, pageInfo = false) {
+async function readWorkspaceRows(
+    path: string, body: QueryWorkspaceRequest | PreviewWorkspaceRequest | VersionQueryRequest, signal?: AbortSignal, pageInfo = false,
+) {
     const result = await api(path, { method: "POST", body, signal, headers: pageInfo ? { "x-shuriva-page-info": "1" } : undefined })
     const schema = pageInfo ? workspaceQueryPageSchema : workspaceQueryResultSchema
     const parsed = schema.safeParse(result)
@@ -30,16 +53,15 @@ async function readWorkspaceRows(path: string, body: QueryWorkspaceRequest | Pre
     return parsed.data
 }
 
-export const previewQuery = (query: WorkspaceQuery, signal?: AbortSignal, pageInfo = false) => readWorkspaceRows("/workspaces/preview", query, signal, pageInfo)
-
 export function previewWorkspaceComponent(
     document: WorkspaceDocument,
     componentId: string,
     params: WorkspaceRuntimeParams,
     signal: AbortSignal,
     pageInfo = false,
+    baseline?: Pick<StoredWorkspace, "id" | "revision">,
 ) {
-    return readWorkspaceRows("/workspaces/preview", { document, componentId, params } satisfies PreviewWorkspaceRequest, signal, pageInfo)
+    return readWorkspaceRows("/workspaces/preview", { document, componentId, params, baseline } satisfies PreviewWorkspaceRequest, signal, pageInfo)
 }
 
 export function queryWorkspaceComponent(
@@ -50,4 +72,16 @@ export function queryWorkspaceComponent(
     pageInfo = false,
 ) {
     return readWorkspaceRows(`/workspaces/${encodeURIComponent(id)}/query`, { revision, componentId, params } satisfies QueryWorkspaceRequest, signal, pageInfo)
+}
+
+export function queryVersionComponent(
+    { id, revision, targetRevision }: VersionPreviewTarget,
+    componentId: string,
+    params: WorkspaceRuntimeParams,
+    signal: AbortSignal,
+    pageInfo = false,
+) {
+    return readWorkspaceRows(`/workspaces/${encodeURIComponent(id)}/versions/query`, {
+        revision, targetRevision, componentId, params,
+    } satisfies VersionQueryRequest, signal, pageInfo)
 }

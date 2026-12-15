@@ -8,6 +8,7 @@ async function secret(prompt: string): Promise<string> {
   if (!stdin.isTTY) throw new Error("Run this command from an interactive terminal")
   stdout.write(prompt)
   stdin.setRawMode(true)
+  stdin.setEncoding("utf8")
   stdin.resume()
   let value = ""
   try {
@@ -17,8 +18,8 @@ async function secret(prompt: string): Promise<string> {
         stdin.off("end", onEnd)
         stdin.off("error", onError)
       }
-      const receive = (chunk: Buffer) => {
-        for (const char of chunk.toString("utf8")) {
+      const receive = (chunk: string) => {
+        for (const char of chunk) {
           if (char === "\u0003") {
             cleanup()
             reject(new Error("Cancelled"))
@@ -29,13 +30,8 @@ async function secret(prompt: string): Promise<string> {
             resolve(value)
             return
           }
-          if (char === "\u007f" || char === "\b") value = value.slice(0, -1)
+          if (char === "\u007f" || char === "\b") value = value.replace(/.$/u, "")
           else if (char >= " ") value += char
-          if (value.length > 1024) {
-            cleanup()
-            reject(new Error("Password is too long"))
-            return
-          }
         }
       }
       const onEnd = () => { cleanup(); reject(new Error("Input closed")) }
@@ -67,7 +63,7 @@ async function main() {
         input.close()
       }
     }
-    const password = await secret("Password (at least 12 characters): ")
+    const password = await secret("Password (at least 2 characters): ")
     const confirmation = await secret("Confirm password: ")
     if (password !== confirmation) throw new Error("Passwords do not match")
     await change.save(username, password)

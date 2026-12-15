@@ -6,7 +6,7 @@ import { browserSession } from "../../../services/api/session-lifecycle.js"
 const sessionKey = ["live-session"] as const
 
 function clearSessionData(client: QueryClient) {
-    client.removeQueries({ predicate: ({ queryKey }) => queryKey[0] !== sessionKey[0] && queryKey[0] !== "mock" })
+    client.removeQueries({ predicate: ({ queryKey }) => queryKey[0] !== sessionKey[0] })
     client.getMutationCache().clear()
 }
 
@@ -29,4 +29,14 @@ export function replaceCachedSession(client: QueryClient, session: PublicSession
     void client.cancelQueries({ queryKey: sessionQuery.queryKey, exact: true })
     client.setQueryData(sessionQuery.queryKey, session)
     if (session === null) clearSessionData(client)
+}
+
+export function watchSessionChanges(client: QueryClient) {
+    // Revalidate after a cookie change in another tab, even for the same username.
+    return browserSession.watchOtherTabs(() => {
+        if (!client.getQueryState(sessionKey)) return
+        browserSession.markChanged()
+        replaceCachedSession(client, null)
+        void client.resetQueries({ queryKey: sessionKey, exact: true })
+    })
 }

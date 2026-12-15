@@ -1,8 +1,9 @@
-import { useId } from "react"
+import { useId, useLayoutEffect, useRef, useState } from "react"
 import { Check, Loader2, Plus, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Field, FieldError, FieldLabel } from "@/components/ui/field"
 import { Input } from "@/components/ui/input"
+import { NativeSelect } from "@/components/ui/native-select"
 import { Switch } from "@/components/ui/switch"
 import type { AiModel } from "@shared/schemas/ai-settings"
 import type { AiModelDraft, AiModelTestResult } from "./ai-provider-draft"
@@ -24,26 +25,84 @@ type Props = {
     onTest: (modelId: string) => void
 }
 
-export function AiModelsEditor(props: Props) {
+export function AiModelsEditor({ compact = false, ...props }: Props & { compact?: boolean }) {
+    const [expanded, setExpanded] = useState(!props.defaultModel)
+    const enabled = props.models
+        .filter((model) => model.enabled && model.id.trim())
+        .map((model) => ({ ...model, label: model.label.trim() || model.id.trim() }))
+    const selected = enabled.find((model) => model.id === props.defaultModel)
+    const hasErrors = Object.keys(props.errors).some((field) => field === "defaultModel" || field.startsWith("models"))
+    if (compact && hasErrors && !expanded) setExpanded(true)
+    if (!compact) return <ModelList {...props} />
+    if (expanded || !selected) {
+        return <ModelList {...props} onCollapse={selected && props.defaultModel && !hasErrors ? () => setExpanded(false) : undefined} />
+    }
+    return (
+        <div data-model-list tabIndex={-1} className="flex min-w-0 items-end gap-2">
+            <label className="grid min-w-0 flex-1 gap-1.5 text-sm font-medium">
+                默认模型
+                <NativeSelect
+                    value={selected.rowKey}
+                    title={selected.id}
+                    disabled={props.pending}
+                    className="w-full min-w-0 [&>select]:truncate"
+                    onChange={(event) => props.onDefault(event.target.value)}
+                >
+                    {enabled.map((model) => {
+                        const duplicate = enabled.some((other) => model.rowKey !== other.rowKey && model.label === other.label)
+                        return (
+                            <option key={model.rowKey} value={model.rowKey}>
+                                {duplicate ? `${model.label} · ${model.id}` : model.label}
+                            </option>
+                        )
+                    })}
+                </NativeSelect>
+            </label>
+            <Button type="button" variant="outline" disabled={props.pending} onClick={() => setExpanded(true)}>
+                管理模型
+            </Button>
+        </div>
+    )
+}
+
+function ModelList({ onCollapse, ...props }: Props & { onCollapse?: () => void }) {
     const id = useId()
+    const list = useRef<HTMLElement>(null)
+    const addedAfter = useRef<number | null>(null)
+    useLayoutEffect(() => {
+        if (addedAfter.current === null || props.models.length <= addedAfter.current) return
+        addedAfter.current = null
+        const input = list.current?.querySelector<HTMLInputElement>(`input[name="models.${props.models.length - 1}.label"]`)
+        input?.focus({ preventScroll: true })
+        input?.closest('[role="group"]')?.scrollIntoView({ behavior: "instant", block: "center" })
+    }, [props.models.length])
     return (
         <section
+            ref={list}
             data-model-list
             tabIndex={-1}
             aria-labelledby={`${id}-title`}
             className="min-w-0 rounded-md focus-visible:outline-2 focus-visible:outline-ring"
         >
             <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 id={`${id}-title`} className="text-sm font-medium">
+                <h3 id={`${id}-title`} className="mr-auto text-sm font-medium">
                     模型列表
                 </h3>
-                <Button type="button" size="sm" variant="outline" disabled={props.pending} onClick={props.onAdd}>
+                {onCollapse && (
+                    <Button type="button" size="sm" variant="ghost" disabled={props.pending} onClick={onCollapse}>
+                        收起
+                    </Button>
+                )}
+                <Button type="button" size="sm" variant="outline" disabled={props.pending} onClick={() => {
+                    addedAfter.current = props.models.length
+                    props.onAdd()
+                }}>
                     <Plus aria-hidden="true" />
                     添加模型
                 </Button>
             </div>
             <p className="mt-2 text-xs leading-5 text-muted-foreground">
-                默认模型须启用。测试只验证当前模型，配置保存后才会出现在工作台的模型选择中。
+                保存后，已启用的模型会出现在工作台中。
             </p>
             <FieldError className="mt-2">{props.errors.models ?? props.errors.defaultModel}</FieldError>
             {!props.models.length && (
@@ -68,7 +127,7 @@ function ModelRow({ model, index, ...props }: Props & { model: AiModelDraft; ind
     const rowResult = tested?.source === "row" ? tested : undefined
     const error = props.testFailure?.model === modelId ? props.testFailure.message : undefined
     return (
-        <div role="group" aria-label={`模型 ${label}`} className="grid min-w-0 gap-3 py-4">
+        <div role="group" aria-label={`模型 ${label}`} className="grid min-w-0 scroll-mb-28 gap-2 py-3">
             <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
                 <Field data-invalid={Boolean(props.errors[`models.${index}.label`])}>
                     <FieldLabel htmlFor={`${id}-label`} className="text-xs">
@@ -131,7 +190,7 @@ function ModelRow({ model, index, ...props }: Props & { model: AiModelDraft; ind
                     </Button>
                 )}
                 <div className="ml-auto flex items-center gap-2">
-                    <Button
+                    {!isDefault && <Button
                         id={`${id}-test-button`}
                         type="button"
                         size="xs"
@@ -149,7 +208,7 @@ function ModelRow({ model, index, ...props }: Props & { model: AiModelDraft; ind
                         {testing && <Loader2 className="animate-spin" aria-hidden="true" />}
                         {!testing && tested && <Check aria-hidden="true" />}
                         {testing ? "测试中…" : tested || error ? "重新测试" : "测试"}
-                    </Button>
+                    </Button>}
                     <Button
                         type="button"
                         size="icon-xs"

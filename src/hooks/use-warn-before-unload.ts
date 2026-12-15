@@ -1,10 +1,11 @@
 import { useEffect } from "react"
 
-export function useWarnBeforeUnload(enabled: boolean) {
+export function useWarnBeforeUnload(enabled: boolean | (() => boolean)) {
     useEffect(() => {
         if (!enabled) return
 
         function warn(event: BeforeUnloadEvent) {
+            if (typeof enabled === "function" && !enabled()) return
             event.preventDefault()
             event.returnValue = ""
         }

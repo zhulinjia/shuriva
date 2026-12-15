@@ -1,18 +1,11 @@
 import type { ToolSet } from "ai"
 import type { z } from "zod"
 import { describeDataset } from "./tools/describe-dataset.js"
-import { validateCountEdit } from "./tools/count-edit.js"
 import { listDatasets } from "./tools/list-datasets.js"
 import { listWorkspaceCapabilities } from "./tools/list-workspace-capabilities.js"
-import type {
-    WorkspaceToolContext,
-    WorkspaceToolDefinition,
-    WorkspaceToolEvent,
-    WorkspaceToolName,
-    WorkspaceToolResult,
-    WorkspaceToolRuntime,
-} from "./tools/types.js"
-import { validateWorkspaceDraft } from "./tools/validate-workspace-draft.js"
+import { queryDataset } from "./tools/query-dataset.js"
+import { describeWorkspace, proposeWorkspace } from "./tools/workspace.js"
+import type { WorkspaceToolContext, WorkspaceToolDefinition, WorkspaceToolEvent, WorkspaceToolResult } from "./tools/types.js"
 
 export const MAX_WORKSPACE_TOOL_CALLS = 8
 const MAX_TOOL_INPUT_BYTES = 100_000
@@ -23,103 +16,76 @@ function jsonSize(value: unknown): number {
     return Buffer.byteLength(JSON.stringify(value) ?? "")
 }
 
+export function withinToolInputLimit(value: unknown) {
+    return jsonSize(value) <= MAX_TOOL_INPUT_BYTES
+}
+
 type WorkspaceToolOptions = WorkspaceToolContext & {
-    countEdit?: boolean
     signal: AbortSignal
     onEvent?(event: WorkspaceToolEvent): void
 }
 
-/** One budget is shared by every tool call in a single workspace generation. */
-export class WorkspaceTools implements WorkspaceToolRuntime {
-    readonly tools: ToolSet
+export type RegisteredTool = WorkspaceToolDefinition<string, z.ZodType, unknown>
+
+/** Only declarations leave this process. All calls run through one turn's budget. */
+export class WorkspaceTools {
+    readonly tools: ToolSet = {}
+    readonly #definitions = new Map<string, RegisteredTool>()
     readonly #options: WorkspaceToolOptions
     #calls = 0
     #resultBytes = 0
-    #exceeded = false
 
-    constructor(options: WorkspaceToolOptions) {
+    constructor(options: WorkspaceToolOptions, extensions: readonly RegisteredTool[] = []) {
         this.#options = options
-        this.tools = options.countEdit
-            ? { [validateCountEdit.name]: this.bind(validateCountEdit) }
-            : {
-                  [listDatasets.name]: this.bind(listDatasets),
-                  [describeDataset.name]: this.bind(describeDataset),
-                  [listWorkspaceCapabilities.name]: this.bind(listWorkspaceCapabilities),
-                  [validateWorkspaceDraft.name]: this.bind(validateWorkspaceDraft),
-              }
-    }
-
-    exhausted() {
-        return this.#calls >= MAX_WORKSPACE_TOOL_CALLS
-    }
-
-    wasExceeded() {
-        return this.#exceeded
-    }
-
-    reportMalformed(name: string) {
-        this.report(this.toolName(name), "invalid_input")
-    }
-
-    reportBudgetExceeded(name?: string) {
-        this.markExceeded(this.toolName(name))
-    }
-
-    private toolName(name?: string): WorkspaceToolEvent["tool"] {
-        return name && Object.hasOwn(this.tools, name) ? (name as WorkspaceToolName) : "unknown_tool"
-    }
-
-    private report(tool: WorkspaceToolEvent["tool"], code: WorkspaceToolEvent["code"], started = performance.now()) {
-        try {
-            this.#options.onEvent?.({ tool, code, elapsedMs: Math.round(performance.now() - started) })
-        } catch {
-            // Observability must not change model behavior or expose callback errors.
+        const definitions = [
+            listWorkspaceCapabilities,
+            ...(options.sources.length ? [listDatasets, describeDataset] : []),
+            ...(options.describeWorkspace ? [describeWorkspace] : []),
+            ...(options.propose && options.observedColumns ? [queryDataset] : []),
+            ...(options.propose ? [proposeWorkspace] : []),
+            ...extensions,
+        ]
+        for (const definition of definitions) {
+            const { name, description, inputSchema } = definition
+            if (name === "finish_turn" || name in this.tools) throw new Error("Invalid or duplicate tool registration")
+            this.#definitions.set(name, definition)
+            this.tools[name] = { description, inputSchema, strict: false }
         }
     }
 
-    private markExceeded(tool: WorkspaceToolEvent["tool"], started?: number) {
-        if (this.#exceeded) return
-        this.#exceeded = true
-        this.report(tool, "budget_exhausted", started)
+    get remainingCalls() {
+        return Math.max(0, MAX_WORKSPACE_TOOL_CALLS - this.#calls)
     }
 
-    private bind<Name extends WorkspaceToolName, Schema extends z.ZodType, Output>(definition: WorkspaceToolDefinition<Name, Schema, Output>) {
-        return {
-            description: definition.description,
-            inputSchema: definition.inputSchema,
-            strict: false,
-            execute: (input: unknown) => this.execute(definition, input),
-        }
-    }
-
-    private execute<Name extends WorkspaceToolName, Schema extends z.ZodType, Output>(
-        definition: WorkspaceToolDefinition<Name, Schema, Output>,
-        input: unknown,
-    ): WorkspaceToolResult<Output> {
+    run(name: string, input: unknown): WorkspaceToolResult<unknown> {
         this.#options.signal.throwIfAborted()
         const started = performance.now()
-        this.#calls++
-        if (this.#calls > MAX_WORKSPACE_TOOL_CALLS) {
-            this.markExceeded(definition.name, started)
-            return { ok: false, code: "budget_exhausted", message: "本次生成已达到工具调用上限。" }
-        }
-        let result: WorkspaceToolResult<Output>
-        try {
-            const parsed = jsonSize(input) <= MAX_TOOL_INPUT_BYTES ? definition.inputSchema.safeParse(input) : undefined
-            result = parsed?.success
-                ? definition.execute(parsed.data, this.#options)
-                : { ok: false, code: "invalid_input", message: "工具参数无效或体积过大。" }
-            const size = jsonSize(result)
-            if (size > MAX_TOOL_RESULT_BYTES || this.#resultBytes + size > MAX_TOTAL_TOOL_RESULT_BYTES) {
-                result = { ok: false, code: "output_limit", message: "可返回的信息超出上限，请缩小范围。" }
-            } else {
-                this.#resultBytes += size
-            }
-        } catch {
-            result = { ok: false, code: "unavailable", message: "无法完成本次工具调用。" }
-        }
+        const definition = this.#definitions.get(name)
+        const result = this.execute(definition, input)
         this.#options.signal.throwIfAborted()
-        this.report(definition.name, result.ok ? "ok" : result.code, started)
+        try {
+            this.#options.onEvent?.({
+                tool: definition?.name ?? "unknown_tool",
+                code: result.ok ? "ok" : result.code,
+                elapsedMs: Math.round(performance.now() - started),
+            })
+        } catch {
+            // Diagnostics cannot affect the task.
+        }
+        return result
+    }
+
+    private execute(definition: RegisteredTool | undefined, input: unknown): WorkspaceToolResult<unknown> {
+        if (++this.#calls > MAX_WORKSPACE_TOOL_CALLS) return { ok: false, code: "budget_exhausted", message: "本次工具调用已达上限。" }
+        if (!definition) return { ok: false, code: "scope_restricted", message: "工具不可用。" }
+        const parsed = withinToolInputLimit(input) && definition.inputSchema.safeParse(input)
+        if (!parsed || !parsed.success) return { ok: false, code: "invalid_input", message: "工具参数无效或体积过大。" }
+        const result = definition.execute(parsed.data, this.#options)
+        const size = jsonSize(result)
+        if (size > MAX_TOOL_RESULT_BYTES || this.#resultBytes + size > MAX_TOTAL_TOOL_RESULT_BYTES) {
+            return { ok: false, code: "output_limit", message: "可返回的信息超出上限，请缩小范围。" }
+        }
+        this.#resultBytes += size
         return result
     }
 }

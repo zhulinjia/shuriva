@@ -4,6 +4,8 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { tmpdir } from "node:os"
 import test from "node:test"
+import { createApp } from "../../server/app.js"
+import { DEFAULT_REQUEST_BODY_BYTES } from "../../server/request-limits.js"
 import { createStorage, openStorageReadOnly } from "../../server/storage.js"
 import { CreateOperations } from "../../server/create-operation.js"
 import { AdminAccountChange } from "../../server/auth/admin-account.js"
@@ -37,6 +39,48 @@ test("a restored instance verifies the key before accepting writes, including pr
         assert.equal(restored.db.open, true)
         restored.close()
     }
+})
+
+test("administrator creation, reset and login require two characters without truncating long passwords", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "shuriva-admin-password-"))
+    const storage = createStorage(dir)
+    const app = await createApp(storage)
+    t.after(async () => {
+        await app.close()
+        storage.close()
+        rmSync(dir, { recursive: true, force: true })
+    })
+    const store = new AuthStore(storage.db)
+    const login = (password: string) => app.inject({
+        method: "POST", url: "/api/auth/login", headers: WRITE_HEADERS, payload: { username: "admin", password },
+    })
+    const create = new AdminAccountChange(store, false)
+    for (const tooShort of ["", "x", "密", "😀"]) {
+        await assert.rejects(create.save("admin", tooShort), { code: "invalid_input" })
+        assert.equal((await login(tooShort)).statusCode, 400)
+    }
+    await create.save("admin", "ab")
+    const first = await login("ab")
+    assert.equal(first.statusCode, 200)
+    const cookie = first.cookies[0]!
+    const session = () => app.inject({ method: "GET", url: "/api/auth/session", cookies: { [cookie.name]: cookie.value } })
+    assert.equal((await session()).statusCode, 200)
+
+    const reset = new AdminAccountChange(store, true)
+    await assert.rejects(reset.save("admin", "x"), { code: "invalid_input" })
+    const oversized = "密".repeat(Math.ceil(DEFAULT_REQUEST_BODY_BYTES / 3))
+    await assert.rejects(reset.save("admin", oversized), { code: "invalid_input" })
+    assert.equal((await login(oversized)).statusCode, 413)
+    assert.equal((await session()).statusCode, 200)
+    await reset.save("admin", "密😀")
+    assert.equal((await session()).statusCode, 401)
+    assert.equal((await login("ab")).statusCode, 401)
+    assert.equal((await login("密😀")).statusCode, 200)
+
+    const prefix = "a".repeat(1024)
+    await new AdminAccountChange(store, true).save("admin", prefix + "b")
+    assert.equal((await login(prefix + "c")).statusCode, 401)
+    assert.equal((await login(prefix + "b")).statusCode, 200)
 })
 
 test("administrator recovery compares the credentials read before prompting", async (t) => {
@@ -105,6 +149,9 @@ test("catalog isolates restored documents and stale deletion leaves the newer wo
     assert.equal(res.statusCode, 201)
     const url = base + "/" + res.json().id
     assert.equal((await app.inject({ method: "PUT", url, headers, payload: { revision: 1, document: { ...document, title: "new" } } })).statusCode, 200)
+    const staleUpdate = await app.inject({ method: "PUT", url, headers, payload: { revision: 1, document } })
+    assert.equal(staleUpdate.statusCode, 409)
+    assert.equal(staleUpdate.json().code, "workspace_revision_conflict")
     assert.equal((await app.inject({ method: "DELETE", url, headers, payload: { revision: 1 } })).statusCode, 409)
     storage.db.prepare("INSERT INTO workspaces(id,document,revision,updated_at) VALUES(?,?,1,?)").run(randomUUID(), '{"version":99}', new Date().toISOString())
     const rows = (await app.inject({ url: base + "?view=summary", headers })).json()
@@ -124,4 +171,7 @@ test("catalog isolates restored documents and stale deletion leaves the newer wo
     assert.equal(exactPage.json().rows.length, 2)
     assert.equal(exactPage.json().hasMore, false)
     assert.equal((await app.inject({ method: "DELETE", url, headers, payload: { revision: 2 } })).statusCode, 200)
+    const removed = await app.inject({ method: "PUT", url, headers, payload: { revision: 2, document } })
+    assert.equal(removed.statusCode, 404)
+    assert.equal(removed.json().code, "workspace_deleted")
 })

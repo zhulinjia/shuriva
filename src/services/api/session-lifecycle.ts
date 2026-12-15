@@ -1,5 +1,6 @@
 class SessionLifecycle {
     #generation = 0
+    #channel?: BroadcastChannel
     readonly #listeners = new Set<() => void>()
 
     get generation() {
@@ -8,6 +9,23 @@ class SessionLifecycle {
 
     markChanged() {
         this.#generation++
+    }
+
+    watchOtherTabs(onChange: () => void) {
+        if (typeof BroadcastChannel === "undefined") return
+        const channel = new BroadcastChannel("shuriva-community-session")
+        this.#channel = channel
+        channel.onmessage = ({ data }) => {
+            if (data === "changed") onChange()
+        }
+        return () => {
+            this.#channel = undefined
+            channel.close()
+        }
+    }
+
+    notifyOtherTabs() {
+        this.#channel?.postMessage("changed")
     }
 
     onExpired(listener: () => void) {

@@ -1,3 +1,4 @@
+import { draftReply } from "./fixtures/browser-assistant-reply.js"
 import assert from "node:assert/strict"
 import { copyFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
@@ -17,7 +18,7 @@ export default async function communityRecovery(page, origin) {
     // All three interactive v1 read paths use the saved document. Only the table accepts paging/sorting.
     const legacyDocument = {
         version: 1, title: "已保存的旧版组件", description: "",
-        queries: [{ id: "records", datasourceId: sourceA.id, table: "records", fields: ["name"], orderBy: { field: "name", direction: "asc" }, limit: 1 }],
+        queries: [{ id: "records", datasourceId: sourceA.id, table: "records", fields: ["name"], orderBy: { field: "id", direction: "asc" }, limit: 1 }],
         components: [
             { id: "table", type: "table", title: "旧版表格", queryId: "records" },
             { id: "metric", type: "metric", title: "旧版指标", queryId: "records", field: "name" },
@@ -41,6 +42,7 @@ export default async function communityRecovery(page, origin) {
         await block.getByText("Alpha", { exact: true }).waitFor()
     }
     assert.equal(runtimeInputs.get("table").offset, 0)
+    assert.equal(runtimeInputs.get("table").orderBy, undefined, "Stored sort by a hidden field must remain a document binding")
     assert.deepEqual(runtimeInputs.get("metric"), {})
     assert.deepEqual(runtimeInputs.get("detail"), {})
     page.off("request", captureLegacy)
@@ -50,14 +52,53 @@ export default async function communityRecovery(page, origin) {
     const db = new Database(secondFile)
     try { db.prepare("UPDATE records SET name = 'B-' || name").run() } finally { db.close() }
 
+    await button("数据源").click()
+    await button("添加数据源").click()
+    const form = page.getByRole("form", { name: "添加数据源" })
+    const type = form.getByLabel("类型")
+    const dialog = page.getByRole("dialog")
+    const openSettings = async () => {
+        await button("模型服务").click()
+        await page.getByRole("heading", { name: "AI 设置" }).waitFor()
+        assert.equal(await dialog.count(), 0)
+    }
+    await type.selectOption("postgresql")
+    await type.selectOption("mysql")
+    await openSettings()
+    await button("数据源").click()
+    await button("添加数据源").click()
+    await type.selectOption("postgresql")
+    await form.getByLabel("端口").fill("5444")
+    await type.selectOption("mysql")
+    assert.equal(await form.getByLabel("端口").inputValue(), "3306")
+    await type.selectOption("postgresql")
+    assert.equal(await form.getByLabel("端口").inputValue(), "5444")
+    await form.getByLabel("端口").fill("5432")
+    await form.getByLabel("使用 TLS 并校验证书").check()
+    await form.getByLabel("使用 TLS 并校验证书").uncheck()
+    const password = form.getByLabel("密码", { exact: true })
+    await password.fill("fixture-only")
+    await type.selectOption("mysql")
+    assert.equal(await password.inputValue(), "")
+    await type.selectOption("postgresql")
+    await button("查看结构").click()
+    await button("返回数据源").click()
+    assert.equal(await password.inputValue(), "fixture-only")
+    await button("模型服务").click()
+    await dialog.getByRole("button", { name: "继续编辑" }).click()
+    await password.clear()
+    await type.selectOption("sqlite")
+    await form.getByLabel("名称", { exact: true }).fill("临时名称")
+    await form.getByLabel("名称", { exact: true }).clear()
+    await openSettings()
+
     // The source has committed before the response is lost. Retry the same form submission.
     await button("数据源").click()
-    const form = page.locator("form").filter({ has: page.getByRole("heading", { name: "连接数据库" }) })
+    await button("添加数据源").click()
     await form.getByLabel("名称", { exact: true }).fill("独立来源 B")
     await form.getByLabel("服务器上的数据库文件路径").fill(secondFile)
-    const decline = page.waitForEvent("dialog").then((dialog) => dialog.dismiss())
-    await button("设置").click()
-    await decline
+    await button("模型服务").click()
+    await dialog.getByRole("button", { name: "继续编辑" }).click()
     assert.equal(await form.getByLabel("名称", { exact: true }).inputValue(), "独立来源 B")
     const keys = []
     let checkLocked
@@ -72,12 +113,19 @@ export default async function communityRecovery(page, origin) {
         return route.fulfill({ response })
     })
     await form.getByRole("button", { name: "测试并添加" }).click()
-    await form.locator("fieldset:disabled").waitFor()
-    assert.equal(await form.getByLabel("名称", { exact: true }).isDisabled(), true)
-    checkLocked()
+    try {
+        await form.locator("fieldset:disabled").waitFor()
+        assert.equal(await form.getByLabel("名称", { exact: true }).isDisabled(), true)
+        await button("模型服务").click()
+        assert.ok(await form.isVisible())
+        assert.equal(await dialog.count(), 0)
+    } finally {
+        checkLocked()
+    }
     await form.getByRole("alert").waitFor()
     await form.getByRole("button", { name: "测试并添加" }).click()
-    await form.getByRole("status").waitFor()
+    await page.getByText("连接已添加。", { exact: true }).waitFor()
+    await button("添加数据源").click()
     assert.ok(keys[0])
     assert.equal(keys[0], keys[1])
     const sources = await (await page.request.get(origin + "/api/datasources")).json()
@@ -85,14 +133,13 @@ export default async function communityRecovery(page, origin) {
     assert.equal(matching.length, 1)
 
     // Automatic names follow the current file. A manually edited name survives reselection.
-    await button("导入本地文件").click()
-    const dialog = page.getByRole("dialog")
-    const nameInput = dialog.getByLabel("数据源名称")
+    await form.getByLabel("类型").selectOption("file")
+    const nameInput = form.getByLabel("数据源名称")
     const chooseCsv = async (name) => {
         const preview = page.waitForResponse((response) => response.url().endsWith("/api/file-import/preview"))
-        await dialog.locator('input[type="file"]').setInputFiles({ name, mimeType: "text/csv", buffer: Buffer.from("id,name\n1,示例\n") })
+        await form.getByLabel("选择文件").setInputFiles({ name, mimeType: "text/csv", buffer: Buffer.from("id,name\n1,示例\n") })
         await preview
-        await dialog.getByText("id", { exact: true }).first().waitFor()
+        await form.getByText("id", { exact: true }).first().waitFor()
     }
     await chooseCsv("orders.csv")
     assert.equal(await nameInput.inputValue(), "orders")
@@ -100,8 +147,18 @@ export default async function communityRecovery(page, origin) {
     assert.equal(await nameInput.inputValue(), "customers")
     await nameInput.fill("手动来源")
     await chooseCsv("sales.csv")
+    await button("查看结构").click()
+    await button("返回数据源").click()
     assert.equal(await nameInput.inputValue(), "手动来源")
-    await dialog.getByRole("button", { name: "取消" }).click()
+    assert.ok(await form.getByLabel("导入 sales.csv").isChecked())
+    assert.ok(await form.getByRole("table", { name: "sales 数据预览" }).isVisible())
+    await openSettings()
+    await button("数据源").click()
+    await button("添加数据源").click()
+    await form.getByLabel("服务器上的数据库文件路径").fill(secondFile)
+    await button("模型服务").click()
+    await dialog.getByRole("button", { name: "放弃并离开" }).click()
+    await page.getByRole("heading", { name: "AI 设置" }).waitFor()
 
     const queries = [sourceA.id, matching[0].id].map((datasourceId, index) => ({
         id: "q" + index, datasourceId, table: "records", fields: ["name", "status"],
@@ -111,9 +168,11 @@ export default async function communityRecovery(page, origin) {
         version: 2, title: "独立表回归", description: "", queries,
         components: queries.map((query, i) => ({ id: "t" + i, type: "table", queryId: query.id, title: "业务表 " + i })),
     }
+    const control = { id: "status", label: "状态条件", field: "status", operator: "eq", valueType: "text" }
+    document.components[1].controls = [control]
     const response = await page.request.post(origin + "/api/workspaces", { headers, data: document })
     assert.equal(response.status(), 201, await response.text())
-    const { id } = await response.json()
+    const { id, revision } = await response.json()
     await page.goto(origin + "/community?workspace=" + id)
     const table = (index) => page.locator("section").filter({ has: page.getByRole("heading", { name: "业务表 " + index, exact: true }) })
     await table(1).getByRole("cell", { name: "B-Alpha" }).waitFor()
@@ -121,39 +180,111 @@ export default async function communityRecovery(page, origin) {
     await table(1).getByRole("button", { name: "下一页" }).click()
     await table(1).getByRole("cell", { name: "B-Beta" }).waitFor()
 
-    const originalCell = await table(1).getByRole("cell", { name: "B-Beta" }).elementHandle()
-    const unchangedRows = await originalCell.evaluateHandle((cell) => {
-        const state = { writes: 0, observer: new MutationObserver((mutations) => { state.writes += mutations.length }) }
-        state.observer.observe(cell.closest("tbody"), { subtree: true, childList: true, characterData: true })
-        return state
-    })
-
+    const workspaceUrl = origin + "/api/workspaces/" + id
+    const instruction = page.getByLabel("描述工作台需求")
+    let currentRevision = revision
     let changed = document
-    const unrelated = []
+    const secondTableReads = []
     page.on("request", (request) => {
         if (request.method() === "POST" && /\/api\/workspaces\/.*(query|preview)$/.test(request.url()) && request.postDataJSON().componentId === "t1") {
-            unrelated.push(request.url())
+            secondTableReads.push(request)
         }
     })
-    await page.route("**/api/ai/generate", (route) => route.fulfill({ json: { document: changed } }))
+    await page.route("**/api/assistant/turns", (route) => route.fulfill({ json: draftReply(route, changed) }))
     await button("展开 AI").click()
+    async function editAndSave(text) {
+        const originalCell = await table(1).getByRole("cell", { name: "B-Beta" }).elementHandle()
+        const unchangedRows = await originalCell.evaluateHandle((cell) => {
+            const state = { writes: 0, observer: new MutationObserver((mutations) => { state.writes += mutations.length }) }
+            state.observer.observe(cell.closest("tbody"), { subtree: true, childList: true, characterData: true })
+            return state
+        })
+        const hold = Promise.withResolvers()
+        await page.route(workspaceUrl, async (route) => {
+            await hold.promise
+            await route.continue()
+        }, { times: 1 })
+        async function verifyPendingDraft() {
+            try {
+                await instruction.fill(text)
+                await button("发送").click()
+                await page.getByRole("status").filter({ hasText: "保存中…" }).waitFor()
+                assert.equal(secondTableReads.length, 0)
+                assert.equal(await originalCell.evaluate((cell) => cell.isConnected), true, "B must retain its rendered row")
+                assert.equal(await unchangedRows.evaluate((state) => state.writes), 0, "Editing A must not rewrite B's row contents")
+            } finally {
+                hold.resolve()
+                await unchangedRows.evaluate((state) => state.observer.disconnect())
+                await unchangedRows.dispose()
+                await originalCell.dispose()
+            }
+        }
+        // The committed revision must revalidate B once, retaining its page and applied filters.
+        const [saved, refreshed] = await Promise.all([
+            page.waitForResponse((r) => r.url() === workspaceUrl && r.request().method() === "PUT"),
+            page.waitForResponse((r) => r.url() === workspaceUrl + "/query" && r.request().postDataJSON().componentId === "t1"),
+            verifyPendingDraft(),
+        ])
+        assert.equal(saved.status(), 200)
+        assert.equal(saved.request().postDataJSON().revision, currentRevision)
+        const workspace = await saved.json()
+        assert.equal(workspace.id, id)
+        assert.equal(workspace.revision, currentRevision + 1)
+        currentRevision = workspace.revision
+        await page.getByText("已自动保存", { exact: true }).waitFor()
+        assert.equal(refreshed.status(), 200)
+        const { revision: readRevision, params } = refreshed.request().postDataJSON()
+        assert.equal(readRevision, currentRevision)
+        assert.equal(params.offset, 1)
+        assert.deepEqual(params.controls ?? {}, {})
+        await table(1).getByRole("cell", { name: "B-Beta" }).waitFor()
+        assert.equal(secondTableReads.length, 1)
+        assert.equal(secondTableReads.pop().url(), workspaceUrl + "/query")
+        assert.equal(await instruction.inputValue(), "")
+        return workspace.document
+    }
     for (const [limit, lastName] of [[2, "Beta"], [3, "Gamma"]]) {
         changed = { ...document, queries: [{ ...queries[0], limit }, queries[1]] }
-        await page.getByLabel("描述工作台需求").fill("只调整第一张表")
-        await button("生成修改").click()
+        const updated = await editAndSave("只调整第一张表")
+        assert.equal(updated.queries[0].limit, limit)
         await table(0).getByRole("cell", { name: lastName, exact: true }).waitFor()
         assert.equal(await table(1).getByRole("cell").first().innerText(), "B-Beta")
-        assert.deepEqual(unrelated, [])
-        assert.equal(await originalCell.evaluate((cell) => cell.isConnected), true, "B must retain its rendered row")
-        assert.equal(await unchangedRows.evaluate((state) => state.writes), 0, "Editing A must not rewrite B's row contents")
     }
-    await unchangedRows.evaluate((state) => state.observer.disconnect())
-    await unchangedRows.dispose()
-    await originalCell.dispose()
+    await table(1).getByLabel("状态条件").fill("未提交")
+    changed = structuredClone(changed)
+    changed.components[1].controls[0].label = "订单状态"
+    await editAndSave("把状态条件改名为订单状态")
+    await table(1).getByLabel("订单状态").waitFor()
+    assert.equal(await table(1).getByLabel("订单状态").inputValue(), "未提交")
+    await table(0).getByRole("cell", { name: "Gamma", exact: true }).waitFor()
     assert.equal(await table(0).getByRole("button", { name: "下一页" }).isDisabled(), true)
+    // A filter change and an additional unlinked detail are ordinary edits.
+    const filters = [{ field: "name", operator: "eq", value: "Beta" }]
+    changed = { ...changed, queries: [{ ...changed.queries[0], filters }, queries[1]] }
+    const previews = []
+    page.on("request", (request) => {
+        if (request.url().endsWith("/api/workspaces/preview")) previews.push(request.postDataJSON())
+    })
+    const filterBaseline = { id, revision: currentRevision }
+    const filtered = await editAndSave("只看 Beta")
+    assert.deepEqual(filtered.queries[0].filters, filters)
+    await table(0).getByRole("cell", { name: "Alpha", exact: true }).waitFor({ state: "hidden" })
+    await table(0).getByRole("cell", { name: "Beta", exact: true }).waitFor()
+    assert.equal(previews.length, 1)
+    assert.deepEqual(previews[0].baseline, filterBaseline)
+    const additional = { id: "more", type: "detail", queryId: "q0", title: "第二份详情" }
+    changed = { ...changed, components: [...changed.components, additional] }
+    const detailBaseline = { id, revision: currentRevision }
+    const detailed = await editAndSave("增加详情")
+    assert.deepEqual(detailed.components.find((item) => item.id === additional.id), additional)
+    await page.getByRole("heading", { name: additional.title }).waitFor()
+    assert.equal(previews.length, 2)
+    assert.equal(previews[1].componentId, additional.id)
+    assert.deepEqual(previews[1].baseline, detailBaseline)
+    assert.equal(secondTableReads.length, 0)
     await page.context().clearCookies()
     await table(0).getByRole("button", { name: "重新查询" }).click()
     await page.getByLabel("管理员账号").waitFor()
     assert.equal(await page.getByRole("heading", { name: document.title }).count(), 0)
-    return { retry: true, restored: true, unrelatedRequests: unrelated.length, expired: true }
+    return { retry: true, restored: true, unrelatedRequests: secondTableReads.length, expired: true }
 }

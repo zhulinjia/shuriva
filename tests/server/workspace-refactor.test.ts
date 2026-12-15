@@ -1,0 +1,210 @@
+import { strict as assert } from "node:assert"
+import { randomUUID } from "node:crypto"
+import { renameSync } from "node:fs"
+import { test } from "node:test"
+import { scriptedDraft } from "../fixtures/assistant-input.js"
+import { WorkspaceStore } from "../../server/workspaces/store.js"
+import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import {
+    componentReadKey,
+    sharedFilterGroups,
+    tableInteractionKey,
+} from "../../src/app/community/workspaces/runtime/workspace-filter-state.js"
+import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
+
+test("raw and component previews reject the same invalid integer filter as a new save", async (t) => {
+    const { app, createSqliteFile, createSource, login } = await createFixture(t)
+    const cookie = await login()
+    const id = await createSource(cookie, "Orders", createSqliteFile("open", ["one"]))
+    const document = { ...documentFor(id), version: 2 }
+    const query = document.queries[0]!
+    query.filters.push({ field: "id", operator: "eq", value: "abc" })
+    const post = (url: string, payload: object) => app.inject({ method: "POST", url, headers: { ...WRITE_HEADERS, cookie }, payload })
+    const results = [
+        await post("/api/workspaces/preview", query),
+        await post("/api/workspaces/preview", { document, componentId: "table" }),
+        await post("/api/workspaces", document),
+    ]
+    assert.deepEqual(results.map((result) => result.statusCode), [400, 400, 400])
+    for (const result of results) assert.equal(result.json().code, "workspace_invalid_filter_operand")
+})
+
+test("draft previews preserve legacy filters only against the server's current revision and original binding", async (t) => {
+    const { app, storage, createSqliteFile, createSource, login } = await createFixture(t)
+    const cookie = await login()
+    const headers = { ...WRITE_HEADERS, cookie }
+    const source = await createSource(cookie, "Orders", createSqliteFile("open", ["one", "two"]))
+    const other = await createSource(cookie, "Other", createSqliteFile("open", ["another"]))
+    const legacy = workspaceDocumentSchema.parse(documentFor(source))
+    const query = legacy.queries[0]!
+    query.fields = ["name"]
+    query.orderBy = { field: "id", direction: "asc" }
+    query.filters = [{ field: "id", operator: "contains", value: "1" }]
+    const { id, revision } = new WorkspaceStore(storage).create(legacy)
+    const draft = structuredClone(legacy)
+    draft.queries[0]!.limit = 3
+    const preview = (document: typeof draft, baseline?: object) => app.inject({
+        method: "POST", url: "/api/workspaces/preview", headers, payload: { document, componentId: "table", baseline },
+    })
+    const baseline = { id, revision }
+    const accepted = await preview(draft, baseline)
+    assert.equal(accepted.statusCode, 200, accepted.body)
+    assert.deepEqual(accepted.json().rows, [{ name: "one" }])
+    assert.equal((await preview(draft)).json().code, "workspace_invalid_filter_operand")
+    assert.equal((await preview(draft, { ...baseline, document: draft })).statusCode, 400)
+    for (const change of ["value", "duplicate", "source"]) {
+        const changed = structuredClone(draft)
+        const current = changed.queries[0]!
+        if (change === "source") current.datasourceId = other
+        if (change === "value") current.filters[0]!.value = "2"
+        if (change === "duplicate") current.filters.push(current.filters[0]!)
+        assert.equal((await preview(changed, baseline)).json().code, "workspace_invalid_filter_operand")
+    }
+    const updated = await app.inject({ method: "PUT", url: "/api/workspaces/" + id, headers, payload: { revision, document: draft } })
+    assert.equal(updated.statusCode, 200, updated.body)
+    assert.equal((await preview(draft, baseline)).json().code, "workspace_revision_conflict")
+    const saved = await app.inject({ method: "POST", url: "/api/workspaces/" + id + "/query", headers,
+        payload: { componentId: "table", revision: revision + 1 } })
+    assert.deepEqual(saved.json().rows, accepted.json().rows)
+})
+
+test("a caption edit survives an unrelated outage but a changed offline binding cannot be saved", async (t) => {
+    const { app, createSqliteFile, createSource, login } = await createFixture(t)
+    const cookie = await login()
+    const headers = { ...WRITE_HEADERS, cookie }
+    const secondPath = createSqliteFile("closed", ["two"])
+    const first = await createSource(cookie, "A", createSqliteFile("open", ["one"]))
+    const second = await createSource(cookie, "B", secondPath)
+    const original = workspaceDocumentSchema.parse({
+        version: 2,
+        title: "Counts",
+        queries: [first, second].map((datasourceId, index) => ({ id: String(index), datasourceId, table: "records", fields: ["id"] })),
+        components: [
+            { type: "count", queryId: "0", id: "a", title: "A" },
+            { type: "count", queryId: "1", id: "b", title: "B" },
+        ],
+    })
+    const created = await app.inject({ method: "POST", url: "/api/workspaces", headers, payload: original })
+    assert.equal(created.statusCode, 201, created.body)
+    const { id, revision } = created.json<{ id: string; revision: number }>()
+    const url = `/api/workspaces/${id}`
+    renameSync(secondPath, `${secondPath}.offline`)
+    const renamed = structuredClone(original)
+    renamed.components[0]!.title = "Open"
+    const updated = await app.inject({ method: "PUT", url, headers, payload: { revision, document: renamed } })
+    assert.equal(updated.statusCode, 200, updated.body)
+    assert.equal(updated.json().revision, revision + 1)
+    const changed = structuredClone(renamed)
+    changed.queries[1]!.fields = ["status"]
+    const denied = await app.inject({ method: "PUT", url, headers, payload: { revision: revision + 1, document: changed } })
+    assert.equal(denied.statusCode, 503, denied.body)
+    const stored = await app.inject({ url, headers })
+    assert.equal(stored.json().revision, revision + 1)
+    assert.deepEqual(stored.json().document, renamed)
+
+    const filtered = structuredClone(renamed)
+    const card = filtered.components[0]!
+    assert.ok(card.type === "count")
+    const edit = (document: typeof filtered) => app.inject({ method: "PUT", url, headers, payload: { revision: revision + 1, document } })
+    card.filters = [{ field: "id", operator: "eq", value: "abc" }]
+    const invalid = await edit(filtered)
+    assert.equal(invalid.statusCode, 400, invalid.body)
+    assert.equal(invalid.json().code, "workspace_invalid_count_filter")
+    card.filters = [{ field: "status", operator: "eq", value: "closed" }]
+    const saved = await edit(filtered)
+    assert.equal(saved.statusCode, 200, saved.body)
+    assert.equal(saved.json().revision, revision + 2)
+    assert.deepEqual(saved.json().document.components[1], original.components[1])
+    const payload = { componentId: "a", revision: revision + 2 }
+    const count = await app.inject({ method: "POST", url: `${url}/query`, headers, payload })
+    assert.equal(count.statusCode, 200, count.body)
+    assert.deepEqual(count.json().rows, [{ count: 0 }])
+
+    const rebound = structuredClone(filtered)
+    rebound.queries[0]!.datasourceId = second
+    const rejected = await app.inject({ method: "PUT", url, headers, payload: { revision: revision + 2, document: rebound } })
+    assert.equal(rejected.statusCode, 503, rejected.body)
+    const latest = await app.inject({ url, headers })
+    assert.equal(latest.json().revision, revision + 2)
+    assert.deepEqual(latest.json().document, filtered)
+})
+
+test("a title-only model edit cannot silently change query semantics", async () => {
+    const id = randomUUID()
+    const current = workspaceDocumentSchema.parse({ ...documentFor(id), version: 2 })
+    const result = { ...structuredClone(current), title: "订单概览" }
+    const sources = {
+        getPublic: () => ({ id, name: "Orders", engine: "sqlite" as const }),
+        describe: async () => ({
+            tables: [{
+                name: "records",
+                kind: "table" as const,
+                columns: [{ name: "id", type: "INTEGER" }, { name: "name", type: "TEXT" }, { name: "status", type: "TEXT" }],
+            }],
+            warnings: [],
+            preferences: emptyDatasourcePreferences(),
+        }),
+        isScopeCurrent: () => true,
+    } as const
+    const edit = (instruction: string) => scriptedDraft(sources, { instruction, current, datasourceIds: [id] }, "operations", () => ({
+        operations: [{ type: "workspace.rename", title: result.title }],
+        ...(JSON.stringify(result.queries) === JSON.stringify(current.queries) ? {} : { queries: result.queries }),
+    }))
+    const title = "只把工作台标题改为订单概览"
+    const invalid = { reason: "ai_invalid_workspace" }
+    assert.deepEqual(await edit(title), { ...current, title: result.title })
+    const query = result.queries[0]!
+    query.filters.push({ field: "status", operator: "eq", value: "open" })
+    await assert.rejects(edit(title), invalid)
+    query.filters = []
+    query.limit = 1
+    await assert.rejects(edit(title), invalid)
+    await assert.rejects(edit(`${title}，筛选保持不变`), invalid)
+})
+
+test("control labels preserve table and linked count reads and table interaction state", () => {
+    const base = documentFor(randomUUID())
+    const build = ({ label = "Status", field = "status", localValue = "A", sharedValue = "open", shareLocal = false } = {}) =>
+        workspaceDocumentSchema.parse({
+            ...base,
+            version: 2,
+            components: [
+                {
+                    ...base.components[0],
+                    controls: [
+                        { id: "filter", label, field, operator: "eq", valueType: "text", defaultValue: sharedValue },
+                        { id: "local", label: "Name", field: "name", operator: "eq", valueType: "text", defaultValue: localValue },
+                    ],
+                },
+                {
+                    id: "count", type: "count", title: "Total", queryId: "records",
+                    filtersFrom: { tableId: "table", controlIds: shareLocal ? ["filter", "local"] : ["filter"] },
+                },
+            ],
+        })
+    const keys = (document: ReturnType<typeof build>) => {
+        const shared = sharedFilterGroups(document).get("table")!.controls
+        return {
+            table: componentReadKey(document, "table"),
+            count: componentReadKey(document, "count"),
+            interaction: tableInteractionKey(document, "table", shared),
+        }
+    }
+    const before = keys(build())
+    assert.deepEqual(keys(build({ label: "Payment state" })), before)
+    for (const updated of [build({ field: "name" }), build({ sharedValue: "closed" })]) {
+        const changed = keys(updated)
+        assert.notEqual(changed.table, before.table)
+        assert.notEqual(changed.count, before.count)
+        assert.notEqual(changed.interaction, before.interaction)
+    }
+    const local = keys(build({ localValue: "B" }))
+    assert.notEqual(local.table, before.table)
+    assert.equal(local.count, before.count)
+    assert.notEqual(local.interaction, before.interaction)
+    const promoted = keys(build({ shareLocal: true }))
+    assert.equal(promoted.table, before.table)
+    assert.notEqual(promoted.count, before.count)
+    assert.notEqual(promoted.interaction, before.interaction)
+})

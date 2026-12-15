@@ -1,10 +1,48 @@
 import { providerListQuery } from "../queries"
 import { useState } from "react"
 import { useQuery } from "@tanstack/react-query"
-import type { AiModelSelection } from "@shared/schemas/ai-settings"
+import type { AssistantTurn } from "@shared/schemas/assistant-turn"
 
-export function useAiModelSelection(initial?: AiModelSelection, enabled = true) {
+type Model = AssistantTurn["aiModel"]
+export type ModelChoice = { model: Model; fromDefault: boolean } | "reselect"
+
+function matches(model: Model, pinned: Model) {
+    return model.serviceId === pinned.serviceId
+        && model.provider === pinned.provider
+        && model.modelId === pinned.modelId
+        && model.serviceRevision === pinned.serviceRevision
+}
+
+export function useAiModelSelection(initial?: Model, enabled = true, remembered?: ModelChoice) {
     const providers = useQuery({ ...providerListQuery, enabled })
-    const [selection, setSelection] = useState<AiModelSelection | undefined>(initial)
-    return { providers, selection, setSelection }
+    const [choice, setChoice] = useState<ModelChoice | undefined>(() => initial ? { model: initial, fromDefault: false } : remembered)
+    const profiles = providers.data?.providers.filter((profile) => profile.configured) ?? []
+    const options = profiles.flatMap((profile) =>
+        profile.models
+            .filter((model) => model.enabled)
+            .map((model) => ({
+                value: { provider: profile.provider, serviceId: profile.serviceId, modelId: model.id, serviceRevision: profile.revision },
+                label: `${profile.serviceName} · ${model.label}`,
+                shortLabel: profiles.length > 1 ? `${model.label} · ${profile.serviceName}` : model.label,
+                idSuffix: model.label === model.id ? "" : ` (${model.id})`,
+                isDefault: profile.serviceId === providers.data?.activeServiceId && profile.defaultModel === model.id,
+            })),
+    )
+    const defaultOption = options.find((option) => option.isDefault)
+    const pinned = choice === "reselect" ? undefined : choice
+    const current = pinned && options.find((option) =>
+        matches(option.value, pinned.model) && (!pinned.fromDefault || option.isDefault),
+    )
+    // The default is a snapshot of what was displayed. Refreshing the directory cannot select a new endpoint.
+    if (providers.isSuccess) {
+        if (!choice && enabled && defaultOption) setChoice({ model: defaultOption.value, fromDefault: true })
+        else if (pinned && !current) setChoice("reselect")
+    }
+
+    function setSelection(model?: Model) {
+        if (model) setChoice({ model, fromDefault: false })
+        else if (defaultOption) setChoice({ model: defaultOption.value, fromDefault: true })
+    }
+    const selection = pinned?.fromDefault ? undefined : pinned?.model
+    return { providers, choice, selection, setSelection, options, defaultOption, current, reselect: choice === "reselect" }
 }

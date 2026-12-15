@@ -1,7 +1,8 @@
 {
   "extends": "../server/tsconfig.json",
   "compilerOptions": {
-    "noEmit": true
+    "noEmit": true,
+    "paths": { "@shared/*": ["../shared/*.ts"] }
   },
-  "include": ["../types/server/**/*.d.ts", "server/**/*.ts", "browser-fixture.ts", "workspace-prompt-eval.ts"]
+  "include": ["../types/server/**/*.d.ts", "server/**/*.ts", "browser-fixture.ts", "*.live.ts", "fixtures/note-crash.ts", "workspace-prompt-eval.ts"]
 }

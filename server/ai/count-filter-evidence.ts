@@ -9,7 +9,7 @@ function mentionsLiteral(text: string, literal: string): boolean {
         while (index !== -1) {
             const before = text.slice(0, index)
             const after = text.slice(index + literal.length)
-            const startsValue = !/[\p{L}\p{N}_]$/u.test(before) || /(?:为|等于|是|只统计|仅统计|值为)$/.test(before)
+            const startsValue = !/[\p{L}\p{N}_]$/u.test(before) || /(?:为|等于|是|只统计|仅统计|值为|哪些|谁是)$/.test(before)
             // In “只统计待付款订单”, the entity noun follows the complete requested value.
             // Require a complete noun as well, so a name fragment such as “阳光” in “阳光店” cannot match.
             const endsValue = !/^[\p{L}\p{N}_]/u.test(after) || /^的/.test(after) ||
@@ -56,4 +56,23 @@ export function mentionsCountFilterValue(text: string, { value, operator, field 
         return ["'", '"', "`"].some((quote) => text.includes(quote + value + quote))
     }
     return mentionsLiteral(text, String(value))
+}
+
+/** Defaults are applied automatically, so a negated instruction cannot establish their value. */
+export function confirmsControlDefault(statements: readonly string[], field: string, label: string, value: string) {
+    const filter = { field, value, operator: "eq" as const }
+    for (const text of statements) {
+        const clauses = text.split(/[，,。；;！？!?\n]/u)
+        const specified = clauses.filter((clause) => /默认|初始|预填|\b(?:default|initial)\b/i.test(clause))
+        const supported = (clause: string) => {
+            // A named default can directly precede its value in Chinese. Require the complete literal.
+            return mentionsCountFilterValue(clause, filter) || clause.split("默认" + label).slice(1)
+                .some((tail) => tail.startsWith(value) && mentionsCountFilterValue(tail, filter))
+        }
+        const denied = (clause: string) => /不要|不必|不需|不设|不应|不能|不想|不使用|取消|清空|移除|禁止|勿|\b(?:no|not|never|without|don't|remove|clear)\b/i.test(clause)
+        if (specified.some((clause) => denied(clause) && (supported(clause) || clause.includes(field) || clause.includes(label)))) return false
+        if (clauses.some((clause) => !denied(clause) && supported(clause))) return true
+        if (specified.some(denied)) return false
+    }
+    return false
 }

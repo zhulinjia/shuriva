@@ -8,13 +8,14 @@ import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import type { DatasourcePreferences } from "../../shared/schemas/datasource-metadata.js"
 import { getLookupMatchField } from "../../shared/file-lookup.js"
 import { querySchema, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { WorkspaceGenerator } from "../../server/ai/service.js"
+import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { createApplication } from "../../server/application.js"
 import { ServiceError } from "../../server/errors.js"
 import { buildAiMetadata } from "../../server/datasources/ai-metadata.js"
 import { assertFileRelations, previewFileRelation } from "../../server/datasources/files/relations.js"
 import { fileDatasourcePath } from "../../server/datasources/files/snapshot.js"
 import { validateWorkspaceBindings } from "../../server/workspaces/runtime-validation.js"
+import { assistantInput, turnOptions } from "../fixtures/assistant-input.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
 const relation = {
@@ -115,7 +116,7 @@ test("only confirmed same-source file relationships execute and remain valid acr
         const prefs = { ...saved.json(), aiScope: { mode: "selected", tables: [
             { name: "orders", columns: keys }, { name: "customers", columns: target },
         ] } }
-        const visible = buildAiMetadata(schema, prefs, true)
+        const visible = buildAiMetadata(schema, prefs, "file", id)
         return new Map([[id, { engine: "file" as const, ...visible, primaryKeyTables: [] }]])
     }
     validateWorkspaceBindings(document, columns(["id", "code", "amount"], ["n", "name"]))
@@ -123,23 +124,59 @@ test("only confirmed same-source file relationships execute and remain valid acr
     assert.throws(() => validateWorkspaceBindings(document, columns(["id", "code", "amount"], ["name"])))
     assert.throws(() => validateWorkspaceBindings(document, columns(["id", "code", "amount"], ["n"])))
     const { sources } = createApplication(storage)
-    const generate = (changeSnapshot: boolean) => {
-        const generator = new WorkspaceGenerator(sources, () => ({
-            supportsTools: false,
+    // Simulate a restricted AI projection of the real snapshot. A hidden base
+    // column still prevents an alias collision, without becoming tool output.
+    const restricted = new WorkspaceAssistant({
+        getPublic: (key) => sources.getPublic(key),
+        isScopeCurrent: (...args) => sources.isScopeCurrent(...args),
+        async describe(key, signal) {
+            const snapshot = await sources.describe(key, signal)
+            snapshot.preferences.aiScope = { mode: "selected", tables: [
+                { name: "orders", columns: ["code"] }, { name: "customers", columns: ["n", "name"] },
+            ] }
+            return snapshot
+        },
+    }, () => ({
+        async request(context) {
+            const { results } = context as { results: unknown[] }
+            assert.ok(!JSON.stringify(context).includes("amount"))
+            if (results.length < 2) return { kind: "call", tool: "describe_dataset",
+                args: { sourceId: id, tableName: results.length ? "customers" : "orders" } }
+            assert.equal(results.length, 2)
+            return { kind: "call", tool: "propose_workspace", args: { mode: "create",
+                candidate: { ...document, queries: [{ ...collision, orderBy: undefined }] } } }
+        },
+    }))
+    await assert.rejects(restricted.turn(assistantInput({ datasourceIds: [id], instruction: "展示客户名称" }), turnOptions),
+        { reason: "ai_invalid_workspace" })
+    const generate = async (changeSnapshot: boolean) => {
+        const steps = [
+            { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "orders" } },
+            { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "customers" } },
+            { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate: document } },
+            { kind: "finish", blocks: [{ kind: "draft", ref: "r3" }] },
+        ]
+        let calls = 0
+        const assistant = new WorkspaceAssistant(sources, () => ({
             request: async (context) => {
-                assert.ok(JSON.stringify(context).includes(relation.id))
-                assert.ok(!JSON.stringify(context).includes("Ada"))
-                if (changeSnapshot) {
+                const serialized = JSON.stringify(context)
+                assert.equal(serialized.includes(relation.id), calls > 0)
+                assert.ok(!serialized.includes("Ada"))
+                if (changeSnapshot && calls === 1) {
                     const db = new Database(fileDatasourcePath(storage, id))
                     db.pragma("user_version = 2")
                     db.close()
                 }
-                return document
+                return steps[calls++]
             },
         }))
-        return generator.generate({ datasourceIds: [id], instruction: "订单表显示客户名称" })
+        try {
+            return await assistant.turn(assistantInput({ datasourceIds: [id], instruction: "订单表显示客户名称" }), turnOptions)
+        } finally {
+            assert.equal(calls, changeSnapshot ? 2 : 4)
+        }
     }
-    assert.deepEqual(await generate(false), document)
+    assert.deepEqual(await generate(false), [{ kind: "draft", mode: "create", document }])
     await assert.rejects(generate(true), (error) => error instanceof ServiceError && error.reason === "ai_source_scope_changed")
     assert.equal((await saveRelations({ ...saved.json(), relations: [] })).statusCode, 200)
     const invalidRelation = await run(query)

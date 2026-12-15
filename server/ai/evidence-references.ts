@@ -1,0 +1,55 @@
+import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto"
+import { aiFailure } from "./failure.js"
+import type { GenerationTarget } from "./generation-sources.js"
+
+export type EvidenceSelection = {
+    type: "object" | "page"
+    sourceIds: string[]
+    fingerprint: string
+    target?: GenerationTarget
+    page?: { tool: "list_datasets" | "describe_dataset"; args: unknown }
+    ref?: string
+}
+
+type Reference = EvidenceSelection | { type: "choices"; digest: string; scope?: string }
+
+const LIFETIME_MS = 15 * 60_000
+const NONCE_BYTES = 12
+const TAG_BYTES = 16
+
+/** A reference is local to one application and one session. Resolving it never grants access. */
+export class EvidenceReferences {
+    readonly #key = randomBytes(32)
+
+    issue(session: string, selection: Reference): string {
+        if (!session) throw aiFailure("ai_source_scope_changed")
+        const nonce = randomBytes(NONCE_BYTES)
+        const cipher = createCipheriv("aes-256-gcm", this.#key, nonce)
+        cipher.setAAD(Buffer.from(session))
+        const data = cipher.update(JSON.stringify({ selection, expires: Date.now() + LIFETIME_MS }))
+        return Buffer.concat([nonce, data, cipher.final(), cipher.getAuthTag()]).toString("base64url")
+    }
+
+    read(session: string, ref: string, type: "choices"): Extract<Reference, { type: "choices" }>
+    read(session: string, ref: string, type: EvidenceSelection["type"]): EvidenceSelection
+    read(session: string, ref: string, type: Reference["type"]): Reference {
+        try {
+            if (!session || ref.length > 16_384) throw aiFailure("ai_source_scope_changed")
+            const buffer = Buffer.from(ref, "base64url")
+            if (buffer.toString("base64url") !== ref || buffer.length <= NONCE_BYTES + TAG_BYTES) throw aiFailure("ai_source_scope_changed")
+            const decipher = createDecipheriv("aes-256-gcm", this.#key, buffer.subarray(0, NONCE_BYTES))
+            decipher.setAAD(Buffer.from(session))
+            decipher.setAuthTag(buffer.subarray(-TAG_BYTES))
+            const data = decipher.update(buffer.subarray(NONCE_BYTES, -TAG_BYTES))
+            // Only this instance can produce authenticated content, and parsing follows the authentication check.
+            const { selection, expires } = JSON.parse(Buffer.concat([data, decipher.final()]).toString("utf8")) as {
+                selection: Reference
+                expires: number
+            }
+            if (selection.type === type && Date.now() < expires) return selection
+        } catch {
+            // Treat invalid, expired and revoked references identically.
+        }
+        throw aiFailure("ai_source_scope_changed")
+    }
+}

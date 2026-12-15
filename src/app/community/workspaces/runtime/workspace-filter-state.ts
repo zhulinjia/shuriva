@@ -1,19 +1,5 @@
-import type { WorkspaceControl, WorkspaceDocument, WorkspaceRuntimeParams } from "@shared/schemas/workspace"
-
-export function defaultControlValues(controls: readonly WorkspaceControl[]): NonNullable<WorkspaceRuntimeParams["controls"]> {
-    const defaults: [string, string][] = []
-    for (const control of controls) {
-        if (control.defaultValue !== undefined) defaults.push([control.id, control.defaultValue])
-    }
-    return Object.fromEntries(defaults)
-}
-
-type Controls = NonNullable<WorkspaceRuntimeParams["controls"]>
-
-// The form emits controls in declaration order, including the bounds of each range.
-export function retainControlValues(current: Controls, next: Controls) {
-    return current === next || JSON.stringify(current) === JSON.stringify(next) ? current : next
-}
+import { controlBinding } from "@shared/control-binding"
+import type { WorkspaceControl, WorkspaceDocument } from "@shared/schemas/workspace"
 
 type SharedFilterGroup = { title: string; controls: WorkspaceControl[] }
 
@@ -21,8 +7,7 @@ type SharedFilterGroup = { title: string; controls: WorkspaceControl[] }
 export function tableInteractionKey(document: WorkspaceDocument, tableId: string, shared: readonly WorkspaceControl[]) {
     const component = document.components.find((item) => item.id === tableId)
     if (component?.type !== "table") return tableId
-    const query = document.queries.find((item) => item.id === component.queryId)
-    return JSON.stringify([document.version, tableId, query, "controls" in component ? component.controls : null, shared.map((item) => item.id)])
+    return JSON.stringify([tableId, componentReadKey(document, tableId), shared.map((item) => item.id)])
 }
 
 // Only bindings that can change this component's rows belong to its query identity.
@@ -30,18 +15,20 @@ export function componentReadKey(document: WorkspaceDocument, id: string) {
     const component = document.components.find((item) => item.id === id)
     if (!component || component.type === "placeholder") return ""
     const query = document.queries.find((item) => item.id === component.queryId)
+    const rowsFrom = "rowsFrom" in component ? component.rowsFrom : undefined
     const linked = component.type === "count" ? component.filtersFrom?.tableId
-        : component.type === "detail" && "rowFrom" in component ? component.rowFrom?.componentId : undefined
+        : component.type === "detail" && "rowFrom" in component ? component.rowFrom?.componentId : rowsFrom?.componentId
     const table = linked && document.version === 2 ? document.components.find((item) => item.id === linked && item.type === "table") : undefined
-    const tableQuery = component.type === "detail" && table?.type === "table" ? document.queries.find((item) => item.id === table.queryId) : undefined
+    const tableQuery = component.type !== "count" && table?.type === "table" ? document.queries.find((item) => item.id === table.queryId) : undefined
     const controls = component.type === "count" && table?.type === "table"
-        ? table.controls?.filter((control) => component.filtersFrom?.controlIds.includes(control.id)) : undefined
+        ? table.controls?.filter((control) => component.filtersFrom?.controlIds.includes(control.id))
+        : rowsFrom && table?.type === "table" ? table.controls : undefined
     return JSON.stringify([
         document.version, component.type, query,
-        "controls" in component ? component.controls : undefined,
+        "controls" in component ? component.controls?.map(controlBinding) : undefined,
         component.type === "count" ? [component.filters, component.filtersFrom, component.display?.type] : undefined,
-        "rowFrom" in component ? component.rowFrom : undefined,
-        tableQuery, controls,
+        "rowFrom" in component ? component.rowFrom : rowsFrom,
+        tableQuery, controls?.map(controlBinding),
     ])
 }
 

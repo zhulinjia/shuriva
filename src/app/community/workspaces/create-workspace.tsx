@@ -1,93 +1,221 @@
-import { useReportDirty } from "../use-report-dirty"
-import { datasourceListQuery } from "../queries"
-import { useState } from "react"
+import { labelSources } from "@shared/datasource-labels"
+import { useLayoutEffect, useRef, useState } from "react"
+import { Button } from "@/components/ui/button"
+import { useLocation } from "react-router"
 import { useQuery } from "@tanstack/react-query"
-import { CreateEntry } from "@/components/create/create-entry"
-import type { CreateFeedback } from "@/components/create/create-entry"
-import { useWorkspaceGeneration } from "./use-workspace-generation"
-import { apiErrorMessage } from "@/services/api/http"
-import type { WorkspaceDocument } from "@shared/schemas/workspace"
-import type { AiModelSelection } from "@shared/schemas/ai-settings"
+import { CreateEntry, type CreateFeedback } from "@/components/create/create-entry"
+import { useAssistantContext } from "./use-assistant-context"
+import { MobileNavigation } from "../layout/community-sidebar"
+import { AssistantDiagnostic } from "./assistant-diagnostic"
+import { AssistantResults, AssistantSelection } from "./assistant-results"
+import type { AssistantBlock, AssistantTurn } from "@shared/schemas/assistant-turn"
 import { AiModelSelect } from "../ai/ai-model-select"
 import { useAiModelSelection } from "../ai/use-ai-model-selection"
-import { engineName } from "../datasources/source-display"
-import { LiveSourcePicker } from "../datasources/source-picker"
+import { datasourceListQuery } from "../queries"
+import type { WorkspaceInputs } from "./workspace-inputs"
+import { useAssistantTurn, type AssistantReply } from "./use-assistant-turn"
+import { CreateSetupDialog, type SetupAction } from "./create-setup-dialog"
 
-export function CreateWorkspace({
-    onCreated,
-    onAddSource,
-    onDirtyChange,
-    onAiSettings,
-}: {
-    onCreated: (document: WorkspaceDocument, datasourceIds: string[], aiModel?: AiModelSelection) => void
-    onAddSource: () => void
+type Props = {
+    inputs: WorkspaceInputs
+    onPendingChange: (pending: boolean) => void
+    onCreated: (draft: Extract<AssistantBlock, { kind: "draft" }>, answer: AssistantReply, ids: string[], model: AssistantTurn["aiModel"]) => void
     onDirtyChange: (dirty: boolean) => void
-    onAiSettings: () => void
-}) {
-    const aiModel = useAiModelSelection()
-    const sources = useQuery(datasourceListQuery)
-    const [dirty, setDirty] = useState(false)
-    const [selectedIds, setSelectedIds] = useState<string[]>([])
-    const [pickerOpen, setPickerOpen] = useState(false)
-    const [feedback, setFeedback] = useState<CreateFeedback | null>(null)
-    const entries = (sources.data ?? []).map((source) => ({ id: source.id, engine: engineName[source.engine] }))
-    const selected = entries.filter((source) => selectedIds.includes(source.id))
+}
 
-    useReportDirty(dirty, onDirtyChange)
-    const generate = useWorkspaceGeneration()
-    const submit = (prompt: string) => {
-        const instruction = prompt.trim()
-        if (!instruction) {
-            setFeedback({ action: "prompt", message: "先描述你想完成的业务任务，再开始构建。" })
-            return
-        }
-        if (sources.isError) {
-            setFeedback({ action: null, message: "数据源读取失败，请刷新页面或检查服务连接。" })
-            return
-        }
-        if (!selected.length) {
-            setFeedback({
-                action: entries.length ? "sources" : "add",
-                message: entries.length ? "请选择生成工作台要使用的数据源。" : "请先添加数据源，再开始构建。",
-            })
-            return
-        }
+function useSourceSelection(initial: string[]) {
+    const sources = useQuery(datasourceListQuery)
+    const [selectedIds, setSelectedIds] = useState(initial)
+    const entries = labelSources(sources.data ?? [])
+    const selected = entries.filter((source) => selectedIds.includes(source.id))
+    let status: string | undefined
+    if (sources.fetchStatus === "paused") status = "当前离线"
+    else if (sources.isError) status = "重试读取数据源"
+    else if (sources.isPending) status = "正在读取数据源…"
+    else if (selected.length !== selectedIds.length) status = "重新选择数据源"
+    return { entries, selected, selectedIds, setSelectedIds, status, ready: !selectedIds.length || !status }
+}
+
+function modelIssue({ providers, options, current }: ReturnType<typeof useAiModelSelection>): CreateFeedback | null {
+    if (providers.fetchStatus === "paused") return { action: null, message: "当前离线，请在网络恢复后重试。" }
+    if (providers.isError) return { action: null, message: "模型列表读取失败，请重试读取模型。" }
+    if (providers.isPending) return { action: null, message: "正在读取模型，请稍后重试。" }
+    if (options.length && !current) return { action: null, message: "请选择一个已启用的生成模型。" }
+    return null
+}
+
+export function CreateWorkspace({ inputs, onCreated, onDirtyChange, onPendingChange }: Props) {
+    const location = useLocation()
+    const [start] = useState(() => inputs.readCreation(location.state?.request))
+    const aiModel = useAiModelSelection(undefined, true, start.choice)
+    const modelRef = useRef<HTMLSelectElement>(null)
+    const sources = useSourceSelection(start.sourceIds)
+    const turn = useAssistantTurn(JSON.stringify([sources.selectedIds, aiModel.current?.value]))
+    // The saved selection remains valid while the model directory is loading. Submission still requires a current match.
+    const chosenModel = aiModel.choice && aiModel.choice !== "reselect" ? aiModel.choice.model : null
+    const context = useAssistantContext(JSON.stringify(sources.selectedIds), JSON.stringify(chosenModel), start.context)
+    const [prompt, setPrompt] = useState(start.prompt)
+    const [subject, setSubject] = useState(start.subject)
+    useLayoutEffect(() => {
+        inputs.rememberCreation({ prompt, sourceIds: sources.selectedIds, choice: aiModel.choice, context: context.resume, subject })
+    }, [inputs, prompt, sources.selectedIds, aiModel.choice, context.resume, subject])
+    const inputRef = useRef<HTMLTextAreaElement>(null)
+    useLayoutEffect(() => {
+        if (start.subject) inputRef.current?.focus()
+    }, [start.subject])
+    const resultsRef = useRef<HTMLDivElement>(null)
+    useLayoutEffect(() => {
+        const results = resultsRef.current
+        if (!results) return
+        // Reveal only the newly delivered reply, without moving keyboard focus or following subsequent edits.
+        const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        results.scrollIntoView({ block: "start", inline: "nearest", behavior: reduced ? "instant" : "smooth" })
+    }, [context.reply?.requestId])
+    function updatePrompt(value: string) {
+        setPrompt(value)
+        turn.reset()
         setFeedback(null)
-        generate.mutate({ instruction, datasourceIds: selectedIds, aiModel: aiModel.selection }, {
-            onSuccess: ({ document }, input) => onCreated(document, input.datasourceIds, input.aiModel),
-            onError: (error) => setFeedback({ action: null, message: `${apiErrorMessage(error, "生成失败，请稍后重试。")} 当前输入已保留。` }),
-        })
+    }
+    const [setup, setSetup] = useState<SetupAction | null>(null)
+    function openSources() {
+        setSetup(sources.status || sources.entries.length ? "picker" : "source")
+    }
+    const [feedback, setFeedback] = useState<CreateFeedback | "model" | null>(null)
+    const issue = modelIssue(aiModel)
+    const turnError: CreateFeedback | null = turn.error ? {
+        action: null,
+        message: `${turn.error} 当前输入已保留。`,
+        details: <AssistantDiagnostic diagnostic={turn.diagnostic} />,
+    } : null
+
+    function submit(prompt: string) {
+        const instruction = prompt.trim()
+        setFeedback(null)
+        if (!instruction) {
+            setFeedback({ action: "prompt", message: "先描述你想完成的业务任务，再发送。" })
+        } else if (!sources.ready) {
+            openSources()
+        } else if (issue) {
+            setFeedback("model")
+            modelRef.current?.focus()
+        } else if (!aiModel.current) {
+            setSetup("model")
+        } else {
+            const model = aiModel.current.value
+            const input = {
+                instruction,
+                // Signed page references already bind the source and table selected in the structure browser.
+                tableTarget: subject && !context.next?.pageRef && !context.next?.objectRef && sources.selectedIds[0] ? { sourceId: sources.selectedIds[0], tableName: subject } : undefined,
+                datasourceIds: sources.selectedIds, aiModel: model, continuation: context.next,
+            }
+            void turn.submit({ surface: "create", ...input }, (response) => {
+                const draft = response.blocks.find((block) => block.kind === "draft")
+                if (draft) {
+                    inputs.rememberCreation({ prompt: "", sourceIds: [] })
+                    onCreated(draft, response, sources.selectedIds, model)
+                } else {
+                    context.remember(response)
+                    if (response.blocks.some((block) => block.kind === "evidence") || sources.selectedIds.length) {
+                        updatePrompt("")
+                    }
+                }
+            }, context.invalidate)
+        }
     }
     return (
         <>
             <CreateEntry
-                onPromptChange={(value) => {
-                    const hasPrompt = value.trim().length > 0
-                    if (dirty !== hasPrompt) setDirty(hasPrompt)
-                    if (feedback) setFeedback(null)
+                navigation={<MobileNavigation />}
+                promptValue={prompt}
+                inputRef={inputRef}
+                selection={<>
+                    {subject && !context.selected && (
+                        <div className="flex items-center gap-2 py-1 text-label">
+                            <span className="truncate">目标表 · {subject}</span>
+                            <Button type="button" variant="ghost" size="xs" disabled={turn.processing} onClick={() => {
+                                setSubject(undefined)
+                                context.clear()
+                                turn.reset()
+                                inputRef.current?.focus()
+                            }}>移除目标表</Button>
+                        </div>
+                    )}
+                    <AssistantSelection context={context} disabled={turn.processing} />
+                </>}
+                onPromptChange={(value, origin) => {
+                    if (origin === "input") context.edited()
+                    updatePrompt(value)
                 }}
-                selectedSources={selected}
-                allSources={entries}
-                feedback={feedback}
-                generating={generate.isPending}
-                modelControl={<AiModelSelect {...aiModel} disabled={generate.isPending} onOpenSettings={onAiSettings} />}
-                onOpenSources={() => {
-                    if (!sources.isPending) setPickerOpen(true)
-                }}
-                onAddSource={onAddSource}
+                selectedSources={sources.selected}
+                allSources={sources.entries}
+                sourceStatus={sources.status}
+                feedback={feedback === "model" ? issue : feedback ?? (turnError || null)}
+                generating={turn.processing}
+                modelControl={
+                    <AiModelSelect
+                        {...aiModel}
+                        ref={modelRef}
+                        variant="compact"
+                        disabled={turn.processing}
+                        recovery={turn.action}
+                        setSelection={(value) => {
+                            aiModel.setSelection(value)
+                            setFeedback(null)
+                        }}
+                        onOpenSettings={() => {
+                            setFeedback(null)
+                            setSetup("model")
+                        }}
+                    />
+                }
+                onOpenSources={openSources}
+                onAddSource={() => setSetup("source")}
                 onSubmit={submit}
-                contextNote="生成时会向 AI 服务发送你的需求及所选数据源的表、字段结构；当前不发送记录样本。"
+                submitLabel="发送"
+                retry={!!turn.diagnostic?.retryable}
+                submitDisabled={!!context.warning?.expiredLabel || (!!subject && sources.selectedIds.length !== 1)}
+                onCancel={turn.cancel}
+                reply={context.reply && (
+                    <div className="rounded-lg border border-border bg-card p-4" key={context.reply.requestId}>
+                        <div className="mb-2 flex items-center gap-2">
+                            <MobileNavigation />
+                            <p className="min-w-0 text-caption text-muted-foreground wrap-anywhere">
+                                {turn.error || turn.processing ? "上一轮回复" : "回复"} · {context.reply.instruction}
+                            </p>
+                        </div>
+                        <div ref={resultsRef} className="scroll-mt-10 scroll-mb-6">
+                            <AssistantResults
+                                blocks={context.reply.blocks}
+                                controls={{
+                                    context, disabled: turn.processing, hasTableTarget: !!subject, inputEmpty: !prompt,
+                                    onSelect() { inputRef.current?.focus() },
+                                    onFill(label) {
+                                        // A suggested answer is provisional. Editing it must restore the original table scope.
+                                        updatePrompt(label)
+                                        inputRef.current?.focus()
+                                    },
+                                }}
+                            />
+                        </div>
+                    </div>
+                )}
+                contextNote="AI 会收到你的需求和按需提供的已授权表结构。查询记录仅向你展示，不发送给 AI。"
             />
-            {pickerOpen && (
-                <LiveSourcePicker
-                    sources={sources.data ?? []}
-                    selectedIds={selectedIds}
-                    onClose={() => setPickerOpen(false)}
+            {setup && (
+                <CreateSetupDialog
+                    initial={setup}
+                    selectedIds={sources.selectedIds}
+                    providers={aiModel.providers.data}
+                    onDirtyChange={onDirtyChange}
+                    onPendingChange={onPendingChange}
+                    onClose={() => setSetup(null)}
                     onConfirm={(ids) => {
-                        setSelectedIds(ids)
-                        setFeedback(null)
+                        if (JSON.stringify(ids) === JSON.stringify(sources.selectedIds)) return
+                        setSubject(undefined)
+                        sources.setSelectedIds(ids)
+                        context.clear()
+                        turn.reset()
                     }}
-                    onAdd={onAddSource}
                 />
             )}
         </>

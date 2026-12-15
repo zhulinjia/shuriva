@@ -1,0 +1,126 @@
+import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
+import type { DatasourceColumn, DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
+import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import { ServiceError } from "../errors.js"
+import { datasourceFieldType } from "./field-capabilities.js"
+import { invalidParams } from "./filter-values.js"
+import { supportsLookup, type QueryRelation } from "./query-relations.js"
+
+function unavailable(): never {
+    throw new ServiceError("invalid_input", "查询引用的表或字段不可用，或重复选择了字段。", "workspace_field_unavailable")
+}
+
+function unavailableLookup(engine: DatasourceEngine): never {
+    if (engine === "file") {
+        throw new ServiceError("invalid_input", "查询引用的文件表关系已失效，请检查数据源关系和工作台绑定。", "file_relation_unavailable")
+    }
+    throw new ServiceError("invalid_input", "关联不可用，请检查同源关系、目标主键和字段。", "workspace_relation_unavailable")
+}
+
+export function isDateTime(type: string) {
+    return /^(?:date|datetime|timestamp(?: with(?:out)? time zone)?|timestamptz)(?:\(\d+\))?$/i.test(type.trim())
+}
+
+export function aggregateType(fn: NonNullable<WorkspaceQuery["aggregates"]>[number]["fn"], column: DatasourceColumn, engine: DatasourceEngine) {
+    const type = datasourceFieldType(column.type, engine)
+    if (fn === "count") return "integer"
+    const numeric = type === "integer" || type === "number"
+    if (fn === "sum" || fn === "avg") {
+        if (!numeric) invalidParams("求和与平均值需要数值字段。")
+        return "numeric"
+    }
+    if (numeric || type === "text" || isDateTime(column.type)) return column.type
+    invalidParams("最小值与最大值需要可比较的数值、文本或日期字段。")
+}
+
+function referencedInputs(query: WorkspaceQuery) {
+    return new Set([
+        ...query.fields, ...query.filters.map(({ field }) => field),
+        ...(query.aggregates ?? []).map(({ field }) => field), query.timeBucket?.field, query.orderBy?.field,
+    ])
+}
+
+/** After validating the full binding, a user sort can remove the only reference to a lookup alias. */
+export function applyTableOrder(query: WorkspaceQuery, orderBy: WorkspaceQuery["orderBy"]): WorkspaceQuery {
+    if (!orderBy) return query
+    const sorted = { ...query, orderBy }
+    if (!query.lookup) return sorted
+    const used = referencedInputs(sorted)
+    const fields = query.lookup.fields.filter(({ as }) => used.has(as))
+    return { ...sorted, lookup: fields.length ? { ...query.lookup, fields } : undefined }
+}
+
+/** Resolve the exact schema at each stage. WHERE sees input columns only, and
+ * projected results never expose source fields that SQL has grouped away. */
+export function resolveQueryTable(
+    query: WorkspaceQuery,
+    tables: readonly DatasourceTable[],
+    engine: DatasourceEngine,
+    relations: readonly QueryRelation[] = [],
+    reservedNames?: ReadonlySet<string>,
+) {
+    const base = tables.find((item) => item.name === query.table)
+    if (!base || new Set(query.fields).size !== query.fields.length) unavailable()
+    const names = new Set(base.columns.map((column) => column.name.toLowerCase()))
+    const reserve = (alias: string) => {
+        const name = alias.toLowerCase()
+        if (!name.trim() || name.includes("\0") || ["__proto__", "prototype", "constructor"].includes(name) ||
+            names.has(name) || reservedNames?.has(name) || (engine === "postgresql" && Buffer.byteLength(alias) > 63)) {
+            invalidParams("字段别名无效、重复或与已有字段冲突。")
+        }
+        names.add(name)
+    }
+
+    const inputs = new Map(base.columns.map((column) => [column.name, column]))
+    let relation: QueryRelation | undefined
+    const { lookup, timeBucket, groupBy = [], aggregates = [], having = [] } = query
+    const grouped = Boolean(groupBy.length || aggregates.length)
+    if (grouped && query.distinct) invalidParams("去重不能与分组或聚合一起使用。")
+    if (lookup) {
+        const candidates = relations.filter(({ id }) => id === lookup.relationId)
+        relation = candidates[0]
+        const target = tables.find(({ name }) => name === relation?.toTable)
+        if (candidates.length !== 1 || !relation || relation.fromTable !== query.table || !target ||
+            !supportsLookup(base, target, relation, engine)) unavailableLookup(engine)
+        const used = referencedInputs(query)
+        for (const { field, as } of lookup.fields) {
+            const column = target.columns.find((item) => item.name === field)
+            if (!column || !used.has(as)) unavailableLookup(engine)
+            reserve(as)
+            inputs.set(as, { name: as, type: column.type, description: column.description, nullable: true })
+        }
+    }
+    if (query.filters.some(({ field }) => !inputs.has(field))) unavailable()
+    const inputTable = { ...base, columns: [...inputs.values()] }
+    const columns = new Map(inputs)
+    if (timeBucket) {
+        const column = inputs.get(timeBucket.field)
+        if (!column) unavailable()
+        if (!groupBy.includes(timeBucket.as) || !isDateTime(column.type)) invalidParams("按日汇总需要日期或时间字段并按日期别名分组。")
+        reserve(timeBucket.as)
+        columns.set(timeBucket.as, { name: timeBucket.as, type: "date", nullable: column.nullable })
+    }
+    if (new Set(groupBy).size !== groupBy.length || groupBy.some((name) => !columns.has(name))) unavailable()
+
+    const measures = new Set<string>()
+    for (const { fn, field, as } of aggregates) {
+        const column = inputs.get(field)
+        if (!column) unavailable()
+        reserve(as)
+        measures.add(as)
+        columns.set(as, { name: as, type: aggregateType(fn, column, engine), nullable: fn !== "count" })
+    }
+    if (having.some(({ field }) => !measures.has(field))) invalidParams("聚合筛选需要引用聚合字段别名。")
+    if (grouped && (groupBy.length + measures.size !== query.fields.length ||
+        query.fields.some((name) => !groupBy.includes(name) && !measures.has(name)))) {
+        invalidParams("分组查询必须且只能输出全部分组维度与聚合字段。")
+    }
+    if (query.orderBy) {
+        if ((grouped || query.distinct) && !query.fields.includes(query.orderBy.field)) invalidParams("去重或分组只能按结果字段排序。")
+        if (!columns.has(query.orderBy.field)) unavailable()
+    }
+    const output = query.fields.map((name) => columns.get(name) ?? unavailable())
+    const table = { ...base, columns: [...columns.values()] }
+    const outputTable = { name: base.name, columns: output }
+    return { table, inputTable, outputTable, relation, grouped }
+}

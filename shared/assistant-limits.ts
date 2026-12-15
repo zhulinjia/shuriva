@@ -1,0 +1,1 @@
+export const MAX_ASSISTANT_DATASOURCES = 10

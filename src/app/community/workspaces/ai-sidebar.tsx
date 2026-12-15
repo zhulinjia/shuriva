@@ -1,21 +1,30 @@
-import { useReportDirty } from "../use-report-dirty"
-import { Database, Loader2, Send, Sparkles } from "lucide-react"
-import { useState } from "react"
-import type { ReactNode, Ref } from "react"
+import { CircleHelp, Database, Loader2, MessagesSquare, Send, Sparkles } from "lucide-react"
+import { useLayoutEffect, useRef, type ComponentProps, type RefObject } from "react"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
+import { Popover, PopoverContent, PopoverDescription, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
+import { AiModelSelect } from "../ai/ai-model-select"
+import { AssistantDiagnostic } from "./assistant-diagnostic"
+import type { AssistantError } from "@shared/schemas/assistant-error"
+import type { AssistantContext } from "./use-assistant-context"
+import type { AssistantReply } from "./use-assistant-turn"
+import { AssistantResults, AssistantSelection } from "./assistant-results"
 
-export type AiMessage = { role: "user" | "assistant"; text: string }
+export type AiMessage = { role: "user" | "assistant"; text: string } | { role: "assistant"; reply: AssistantReply }
 
 type InstructionFormProps = {
-    onDirtyChange: (dirty: boolean) => void
-    sourceCount: number
+    instruction: string
+    updateInstruction: (value: string) => void
     pending: boolean
     disabled: boolean
-    modelControl?: ReactNode
-    targetId: string | null
+    model: ComponentProps<typeof AiModelSelect>
     targetTitle?: string
-    instructionRef: Ref<HTMLTextAreaElement>
+    instructionRef: RefObject<HTMLTextAreaElement | null>
+    context: AssistantContext
+    promptOnly: boolean
+    onExpand: () => void
+    onCollapse: () => void
+    onCancel: () => void
     onClearTarget: () => void
     onEditAfterError?: () => void
     onSubmit: (instruction: string, clearSubmitted: () => void) => void
@@ -23,127 +32,211 @@ type InstructionFormProps = {
 
 export function LiveAiSidebar({
     messages,
-    instructionResetKey,
+    sourceCount,
     error,
+    diagnostic,
     onChooseSources,
     ...formProps
 }: InstructionFormProps & {
     messages: readonly AiMessage[]
-    instructionResetKey: number
+    sourceCount: number
     error: string | null
+    diagnostic?: AssistantError
     onChooseSources: () => void
 }) {
-    const { sourceCount, pending, disabled } = formProps
+    const { pending, disabled, context, promptOnly } = formProps
+    const scrollRef = useRef<HTMLDivElement>(null)
+    useLayoutEffect(() => {
+        const scroll = scrollRef.current
+        if (scroll) scroll.scrollTop = scroll.scrollHeight
+    }, [messages, pending, error, promptOnly])
     return (
-        <div className="flex h-full min-h-0 flex-col bg-background">
-            <header className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5">
+        <div className="workspace-assistant flex h-full min-h-0 flex-col bg-background" data-prompt-only={promptOnly}>
+            <header className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-2">
                 <div className="flex min-w-0 items-center gap-2">
                     <span className="grid size-6 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
                         <Sparkles className="size-3.5" aria-hidden="true" />
                     </span>
                     <strong className="truncate text-label font-medium">AI 工作台助手</strong>
                 </div>
-                <Button type="button" variant="ghost" size="xs" onClick={onChooseSources} disabled={pending || disabled}>
+                <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    onClick={onChooseSources}
+                    disabled={pending || disabled}
+                    aria-description="选择本次 AI 可用的数据源，不会直接更改工作台绑定"
+                    title="选择本次 AI 可用的数据源，不会直接更改工作台绑定"
+                >
                     <Database aria-hidden="true" />
-                    数据源{sourceCount ? ` · ${sourceCount}` : ""}
+                    AI 数据源 · {sourceCount}
                 </Button>
             </header>
-            <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3" aria-live="polite">
+            <div ref={scrollRef} className="workspace-conversation min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3" aria-live="polite">
                 <div className="flex flex-col gap-3">
                     {messages.map((message, index) => (
                         <div
                             key={index}
                             className={
                                 message.role === "user"
-                                    ? "ml-8 rounded-lg bg-primary/10 px-3 py-2.5 text-label leading-relaxed"
+                                    ? "ml-8 wrap-anywhere rounded-lg bg-primary/10 px-3 py-2.5 text-label leading-relaxed"
                                     : "mr-5 whitespace-pre-line wrap-break-word rounded-lg bg-muted/50 px-3 py-2.5 text-label leading-relaxed"
                             }
                         >
-                            {message.text}
+                            {"reply" in message ? (
+                                <AssistantResults
+                                    blocks={context.reply?.requestId === message.reply.requestId ? context.reply.blocks : message.reply.blocks}
+                                    controls={context.reply?.requestId === message.reply.requestId ? {
+                                        context, disabled: disabled || pending, inputEmpty: !formProps.instruction,
+                                        onSelect() { formProps.instructionRef.current?.focus() },
+                                        onFill(label) {
+                                            formProps.updateInstruction(label)
+                                            formProps.instructionRef.current?.focus()
+                                            formProps.onEditAfterError?.()
+                                        },
+                                    } : undefined}
+                                />
+                            ) : message.text}
                         </div>
                     ))}
                     {pending && (
                         <p className="flex items-center gap-2 text-caption text-muted-foreground">
                             <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
-                            正在生成修改…
+                            正在处理…
                         </p>
                     )}
                     {error && (
-                        <p
+                        <div
                             role="alert"
-                            className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-label text-destructive"
+                            className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-label text-destructive wrap-anywhere"
                         >
                             {error}
-                        </p>
+                            <AssistantDiagnostic diagnostic={diagnostic} />
+                        </div>
                     )}
                 </div>
             </div>
-            <InstructionForm key={instructionResetKey} {...formProps} />
+            <InstructionForm {...formProps} />
         </div>
     )
 }
 
+function InstructionHelp({ targetTitle }: { targetTitle?: string }) {
+    return (
+        <Popover>
+            <PopoverTrigger
+                render={<Button type="button" variant="ghost" size="icon-sm" className="text-muted-foreground" />}
+                aria-label="AI 可用范围与操作说明"
+                title="AI 可用范围与操作说明"
+            >
+                <CircleHelp aria-hidden="true" />
+            </PopoverTrigger>
+            <PopoverContent side="top" align="end" className="max-w-[calc(100vw-2rem)] gap-1.5 p-3 text-label">
+                <PopoverTitle>AI 可用范围 · 不发送查询记录</PopoverTitle>
+                <PopoverDescription>
+                    {targetTitle
+                        ? "模型会收到你的要求、这张卡的配置、绑定查询和目标表结构。"
+                        : "按需发送需求、获准的结构和工作台配置。"}
+                    已有筛选值会先遮蔽。选择 AI 数据源不会直接更改查询绑定。
+                </PopoverDescription>
+                <p>修改会自动保存，可在标题栏撤销或重做最近 20 步。独立查询不会覆盖当前工作台。</p>
+                <p className="text-caption text-muted-foreground">Ctrl / ⌘ + Enter 发送，Esc 收起对话。</p>
+            </PopoverContent>
+        </Popover>
+    )
+}
+
 function InstructionForm({
-    onDirtyChange,
-    sourceCount,
+    instruction,
+    context,
+    updateInstruction,
     pending,
     disabled,
-    modelControl,
-    targetId,
+    model,
     targetTitle,
     instructionRef,
+    promptOnly,
+    onExpand,
+    onCollapse,
     onClearTarget,
+    onCancel,
     onEditAfterError,
     onSubmit,
 }: InstructionFormProps) {
-    const [instructions, setInstructions] = useState(() => new Map<string | null, string>())
-    const dirty = [...instructions.values()].some((value) => value.trim().length > 0)
-    useReportDirty(dirty, onDirtyChange)
-    const instruction = instructions.get(targetId) ?? ""
-    const updateInstruction = (value: string) => setInstructions((current) => new Map(current).set(targetId, value))
-
     return (
         <form
-            className="grid gap-2 border-t border-border px-3 pt-2.5 pb-3"
+            className="grid max-h-[calc(100%-6rem)] shrink-0 grid-cols-1 gap-2 overflow-y-auto px-3 py-2"
             onSubmit={(event) => {
                 event.preventDefault()
                 onSubmit(instruction, () => updateInstruction(""))
             }}
         >
-            {modelControl}
-            {targetTitle && (
-                <div className="flex items-center justify-between gap-2 rounded-md bg-muted/50 px-2 py-1 text-label">
-                    <span id="workspace-edit-target" className="min-w-0 wrap-break-word">正在修改「{targetTitle}」</span>
-                    <Button type="button" size="xs" variant="ghost" disabled={disabled || pending} onClick={onClearTarget}>
-                        取消选中
-                    </Button>
-                </div>
-            )}
-            <Textarea
-                ref={instructionRef}
-                aria-label="描述工作台需求"
-                aria-describedby={targetTitle ? "workspace-edit-target" : undefined}
-                value={instruction}
-                onChange={(event) => {
-                    updateInstruction(event.target.value)
-                    onEditAfterError?.()
-                }}
-                placeholder={targetTitle ? "描述这张指标卡的修改…" : "描述要修改的工作台结构…"}
-                rows={3}
-                disabled={disabled || pending}
-            />
-            <div className="flex items-center justify-between gap-2">
-                <p className="text-caption text-muted-foreground">修改先预览，保存后生效。</p>
-                <Button type="submit" size="sm" disabled={!instruction.trim() || !sourceCount || pending || disabled}>
-                    <Send aria-hidden="true" />
-                    生成修改
-                </Button>
+            <div className="workspace-instruction-options grid min-w-0 grid-cols-1 gap-1.5 empty:hidden">
+                {targetTitle && (
+                    <div className="flex items-center justify-between gap-2 rounded-md bg-muted/50 px-2 py-1 text-label">
+                        <span id="workspace-edit-target" className="min-w-0 wrap-anywhere">正在修改「{targetTitle}」</span>
+                        <Button type="button" size="xs" variant="ghost" disabled={disabled || pending} onClick={onClearTarget}>
+                            取消选中
+                        </Button>
+                    </div>
+                )}
+                <AssistantSelection context={context} disabled={disabled || pending} />
             </div>
-            <p className="text-caption leading-relaxed text-muted-foreground">
-                {targetTitle
-                    ? "模型会收到你的要求、这张卡的配置、绑定查询和目标表结构。已有筛选值会先遮蔽。"
-                    : "会发送你的需求、数据源结构和当前工作台配置；已有筛选值会先遮蔽，当前不发送记录样本。"}
-            </p>
+            <div className="workspace-instruction flex min-w-0 flex-col gap-1 rounded-xl border border-input bg-card p-1.5 transition-shadow has-[textarea:focus-visible]:border-ring has-[textarea:focus-visible]:ring-2 has-[textarea:focus-visible]:ring-ring/30">
+                <Button
+                    className="workspace-open-chat hidden"
+                    type="button"
+                    size="icon"
+                    variant="ghost"
+                    aria-label="查看 AI 对话与模型"
+                    onClick={onExpand}
+                >
+                    <MessagesSquare aria-hidden="true" />
+                </Button>
+                <Textarea
+                    ref={instructionRef}
+                    className="min-h-12 min-w-0 max-h-36 resize-none rounded-none border-0 bg-transparent px-1.5 py-1 shadow-none focus-visible:ring-0 dark:bg-transparent"
+                    aria-label="描述工作台需求"
+                    aria-describedby={targetTitle ? "workspace-edit-target" : undefined}
+                    value={instruction}
+                    onFocus={promptOnly ? onExpand : undefined}
+                    onKeyDown={(event) => {
+                        if (event.nativeEvent.isComposing) return
+                        if (event.key === "Escape") {
+                            event.preventDefault()
+                            onCollapse()
+                        }
+                        if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+                            event.preventDefault()
+                            event.currentTarget.form?.requestSubmit()
+                        }
+                    }}
+                    onChange={(event) => {
+                        context.edited()
+                        updateInstruction(event.target.value)
+                        onEditAfterError?.()
+                    }}
+                    placeholder={targetTitle ? "描述这张指标卡的修改…" : "继续查询或调整工作台…"}
+                    rows={2}
+                    disabled={disabled || pending}
+                />
+                <div className="flex min-w-0 shrink-0 items-center gap-1">
+                    <div className="workspace-instruction-options flex min-w-0 flex-1 items-center gap-1">
+                        <AiModelSelect {...model} variant="toolbar" />
+                        <InstructionHelp targetTitle={targetTitle} />
+                    </div>
+                    {pending ? (
+                        <Button key="cancel" type="button" size="sm" variant="outline" className="w-16 px-1" onClick={onCancel}>
+                            取消请求
+                        </Button>
+                    ) : (
+                        <Button key="send" type="submit" size="sm" className="w-16 px-1" disabled={!instruction.trim() || disabled || !!context.warning?.expiredLabel}>
+                            <Send aria-hidden="true" />
+                            发送
+                        </Button>
+                    )}
+                </div>
+            </div>
         </form>
     )
 }

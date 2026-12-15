@@ -1,0 +1,145 @@
+import assert from "node:assert/strict"
+
+// Scripted model, real SQLite reads. Keep presentation edits independent of query and record values.
+export default async function assistantColumns(page, origin) {
+    const headers = { origin, "x-shuriva-request": "1" }
+    const login = await page.request.post(origin + "/api/auth/login", { headers, data: { username: "admin", password: "shuriva" } })
+    assert.ok(login.ok())
+    const button = (name) => page.getByRole("button", { name, exact: true }).first()
+    const turns = []
+    const writes = []
+    const endpoint = origin + "/api/workspaces"
+    page.on("request", (request) => {
+        if (request.url() === origin + "/api/assistant/turns") turns.push(request.postDataJSON())
+        if (request.url() === endpoint && request.method() === "POST") writes.push("POST")
+        if (request.url().startsWith(endpoint + "/") && request.method() === "PUT") writes.push("PUT")
+    })
+    async function send(text, name = "描述工作台需求") {
+        await page.getByRole("textbox", { name, exact: true }).fill(text)
+        const pending = page.waitForResponse(origin + "/api/assistant/turns")
+        await button("发送").click()
+        const response = await pending
+        const body = await response.json()
+        assert.ok(response.ok(), body.code)
+        return body.blocks.find((item) => item.kind === "draft")
+    }
+    await page.goto(origin + "/community?workspace=new")
+    await button("选择数据源").click()
+    await page.getByLabel("选择 验收测试库").check()
+    await button("确认选择").click()
+    const first = await send("打开订单流水明细", "描述你想完成的业务任务")
+    await button("reference").waitFor()
+    assert.deepEqual(writes, [])
+    const creating = page.waitForResponse((r) => r.url() === endpoint && r.request().method() === "POST")
+    const draft = await send("用中文标题、状态标签和日期")
+    assert.equal(draft.mode, "edit")
+    assert.equal(draft.presentation, "live")
+    assert.deepEqual(draft.document.queries, first.document.queries)
+    const saved = await (await creating).json()
+    assert.deepEqual(saved.document, draft.document)
+    await page.getByText("已自动保存", { exact: true }).waitFor()
+    await page.waitForURL(origin + "/community?workspace=" + saved.id)
+    const url = endpoint + "/" + saved.id
+    const table = page.getByRole("table")
+    async function verify(label) {
+        await button(label).waitFor()
+        await button("订单状态").waitFor()
+        await button("下单日期").waitFor()
+        await table.locator("time").first().waitFor()
+        const badges = table.locator('tbody [data-slot="badge"]')
+        assert.equal(await badges.count(), 13)
+        assert.deepEqual(new Set(await badges.allTextContents()), new Set(["open", "paid"]))
+        assert.equal(await table.locator("time").count(), 13)
+    }
+    await verify("单号")
+    const sorted = page.waitForRequest((request) => request.url() === url + "/query" &&
+        request.postDataJSON().revision === saved.revision && request.postDataJSON().params?.orderBy?.field === "placed_day")
+    await button("下单日期").click()
+    await sorted
+    const saving = page.waitForResponse((r) => r.url() === url && r.request().method() === "PUT")
+    const renamed = await send("单号改名")
+    const updated = await (await saving).json()
+    assert.equal(turns[2].editor.kind, "saved")
+    assert.equal(turns[2].editor.workspaceId, saved.id)
+    assert.equal(turns[2].editor.revision, saved.revision)
+    assert.deepEqual(turns[2].editor.document, saved.document)
+    assert.equal(updated.id, saved.id)
+    assert.equal(updated.revision, saved.revision + 1)
+    assert.deepEqual(updated.document, renamed.document)
+    assert.deepEqual(updated.document.queries, first.document.queries)
+    await verify("订单编号")
+    assert.equal(await page.getByRole("dialog", { name: "确认工作台变更" }).count(), 0)
+    assert.deepEqual(writes, ["POST", "PUT"])
+    const changeHistory = async (name, direction, previous, expected) => {
+        const pending = page.waitForResponse((r) => r.url() === url && r.request().method() === "PUT")
+        await button(name).click()
+        const response = await pending
+        assert.deepEqual(response.request().postDataJSON(), { revision: previous.revision, history: direction })
+        assert.ok(response.ok())
+        const current = await response.json()
+        assert.equal(current.id, saved.id)
+        assert.equal(current.revision, previous.revision + 1)
+        assert.deepEqual(current.document, expected)
+        return current
+    }
+    const back = await changeHistory("撤销", "undo", updated, draft.document)
+    await verify("单号")
+    await page.reload()
+    await verify("单号")
+    const initial = await changeHistory("撤销", "undo", back, first.document)
+    await button("reference").waitFor()
+    assert.equal(await button("撤销").isDisabled(), true)
+    const forward = await changeHistory("重做", "redo", initial, draft.document)
+    await verify("单号")
+    const latest = await changeHistory("重做", "redo", forward, renamed.document)
+    await verify("订单编号")
+    assert.equal(await button("重做").isDisabled(), true)
+    const beforeRestore = writes.length
+    await button("版本历史").click()
+    const history = page.getByRole("dialog", { name: "版本历史" })
+    await history.getByRole("button", { name: `查看版本 ${latest.revision}（当前）` }).waitFor()
+    assert.equal(await button("恢复此版本").isDisabled(), true)
+    const previewColumn = (name) => history.getByRole("columnheader", { name, exact: true })
+    await previewColumn("订单编号").waitFor()
+    const reading = page.waitForRequest((request) => request.url() === url + "/versions/query" &&
+        request.postDataJSON().targetRevision === 0)
+    await button("查看初始预览").click()
+    const read = await reading
+    assert.equal(read.postDataJSON().revision, latest.revision)
+    assert.ok(!("document" in read.postDataJSON()))
+    await previewColumn("reference").waitFor()
+    assert.equal(await previewColumn("订单编号").count(), 0)
+    const sort = page.waitForRequest((request) => request.url() === url + "/versions/query" &&
+        request.postDataJSON().targetRevision === 0 && request.postDataJSON().params?.orderBy?.field === "reference")
+    await previewColumn("reference").getByRole("button").click()
+    await sort
+    await history.getByRole("tab", { name: "修改详情" }).click()
+    await history.getByText("恢复后将改变", { exact: true }).waitFor()
+    assert.match(await history.getByRole("list").innerText(), /订单编号.*reference/)
+    await history.getByRole("tab", { name: "工作台预览" }).click()
+    await previewColumn("reference").waitFor()
+    await history.getByRole("button", { name: "关闭", exact: true }).click()
+    await verify("订单编号")
+    assert.equal(writes.length, beforeRestore)
+    await button("版本历史").click()
+    await history.getByRole("button", { name: `查看版本 ${latest.revision}（当前）` }).waitFor()
+    await button("查看初始预览").click()
+    await previewColumn("reference").waitFor()
+    const restoring = page.waitForResponse((r) => r.url() === url && r.request().method() === "PUT")
+    await button("恢复此版本").click()
+    const restored = await restoring
+    assert.deepEqual(restored.request().postDataJSON(), { revision: latest.revision, history: "restore", targetRevision: 0 })
+    assert.ok(restored.ok())
+    const current = await restored.json()
+    assert.equal(current.revision, latest.revision + 1)
+    assert.deepEqual(current.document, first.document)
+    await button("reference").waitFor()
+    assert.equal(writes.length, beforeRestore + 1)
+    await changeHistory("撤销", "undo", current, renamed.document)
+    await verify("订单编号")
+    assert.equal(turns.length, 3)
+    await button("返回工作台列表").click()
+    await page.getByRole("main").getByRole("button", { name: "流水明细", exact: true }).click()
+    await verify("订单编号")
+    assert.doesNotMatch(JSON.stringify(turns), /SO-0|2026-06-0/)
+}

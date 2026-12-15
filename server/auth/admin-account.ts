@@ -1,5 +1,7 @@
 import { hash } from "argon2"
+import { hasValidAdminPasswordLength } from "../../shared/admin-password.js"
 import { ServiceError } from "../errors.js"
+import { DEFAULT_REQUEST_BODY_BYTES } from "../request-limits.js"
 import type { AuthStore } from "./store.js"
 
 type AdminStore = Pick<AuthStore, "readCredentials" | "saveAdmin">
@@ -22,7 +24,11 @@ export class AdminAccountChange {
     async save(username: string, password: string) {
         const name = username.trim()
         if (!name || name.length > 120) throw new ServiceError("invalid_input", "Invalid username")
-        if (password.length < 12 || password.length > 1024) throw new ServiceError("invalid_input", "Password must be 12 to 1024 characters")
+        if (!hasValidAdminPasswordLength(password)) throw new ServiceError("invalid_input", "Password must be at least 2 characters")
+        // The web client must be able to submit the new credentials before we revoke existing sessions.
+        if (Buffer.byteLength(JSON.stringify({ username: name, password })) > DEFAULT_REQUEST_BODY_BYTES) {
+            throw new ServiceError("invalid_input", "Login request exceeds the server's request body limit")
+        }
         this.#store.saveAdmin(name, await hash(password), this.#expectedHash)
     }
 }

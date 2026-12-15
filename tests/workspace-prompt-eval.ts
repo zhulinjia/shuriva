@@ -5,174 +5,157 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
-import { readAiConfig } from "../server/ai/config-store.js"
+import { readConfiguration } from "../server/ai/config-store.js"
+import { ConfiguredWorkspaceModel } from "../server/ai/provider.js"
 import type { AiConfig } from "../server/ai/schemas/configuration.js"
-import { WORKSPACE_SYSTEM_PROMPT } from "../server/ai/prompt.js"
-import { ConfiguredWorkspaceModel, requestWorkspace } from "../server/ai/provider.js"
-import { WorkspaceGenerator } from "../server/ai/service.js"
-import { createApplication } from "../server/application.js"
-import type { DatasourceService } from "../server/datasources/service.js"
+import { WorkspaceAssistant } from "../server/ai/service.js"
+import { selectConfig } from "../server/ai/settings-policy.js"
+import { createApplication, type Application } from "../server/application.js"
 import { ServiceError } from "../server/errors.js"
 import { createStorage, openStorageReadOnly } from "../server/storage.js"
-import type { WorkspaceService } from "../server/workspaces/service.js"
 import { AI_PROVIDER_PRESETS } from "../shared/ai-settings.js"
-import type { WorkspaceDocument } from "../shared/schemas/workspace.js"
-import { createWorkspacePromptCases } from "./workspace-prompt-eval-cases.js"
+import { assistantTurnSchema, type AssistantTurn } from "../shared/schemas/assistant-turn.js"
+import { assistantInput, turnOptions } from "./fixtures/assistant-input.js"
+import { createWorkspacePromptCases, type WorkspacePromptEvalCase } from "./workspace-prompt-eval-cases.js"
 import { createWorkspaceToolboxCases } from "./workspace-toolbox-eval-cases.js"
 
 class EvaluationInputError extends Error {}
 
-function readSavedOpenAi(directory: string): AiConfig | null {
+type Target = {
+    config: AiConfig
+    selection: AssistantTurn["aiModel"]
+    assertCurrent(): void
+}
+
+function savedSettings(directory: string) {
     try {
         const storage = openStorageReadOnly(directory)
         try {
-            return readAiConfig(storage, "openai")
+            return readConfiguration(storage)
         } finally {
             storage.close()
         }
     } catch {
-        throw new EvaluationInputError("无法读取 Shuriva 数据目录。请用 --config-dir 指定保存了 OpenAI 配置的目录，或设置 OPENAI_API_KEY。")
+        throw new EvaluationInputError("无法只读打开指定的 Shuriva 验收配置目录。")
     }
 }
 
-function resolveEvaluationConfig(configDirectory: string | undefined, model: string | undefined): AiConfig {
-    const openai = AI_PROVIDER_PRESETS.openai
-    const apiKey = process.env.OPENAI_API_KEY?.trim()
-    if (configDirectory === undefined && apiKey) {
-        return { provider: "openai", baseUrl: openai.baseUrl, model: model ?? openai.defaultModel, apiKey }
+function evaluationTarget(directory?: string, serviceId?: string, model?: string): Target {
+    if (!directory) {
+        const preset = AI_PROVIDER_PRESETS.openai
+        const apiKey = process.env.OPENAI_API_KEY?.trim()
+        if (!apiKey || serviceId) throw new EvaluationInputError("请指定 --config-dir 选择验收实例，或配置 OPENAI_API_KEY。")
+        const modelId = model ?? preset.defaultModel
+        return {
+            config: { provider: "openai", baseUrl: preset.baseUrl, model: modelId, apiKey },
+            selection: { provider: "openai", serviceId: "openai", modelId, serviceRevision: 0 },
+            assertCurrent() {},
+        }
     }
 
-    const saved = readSavedOpenAi(configDirectory ?? (process.env.SHURIVA_DATA_DIR || ".shuriva"))
-    if (!saved) throw new EvaluationInputError("此 Shuriva 数据目录未保存 OpenAI 配置。请在应用中配置 OpenAI 或指定已有配置的目录。")
-    if (saved.baseUrl !== openai.baseUrl) {
-        throw new EvaluationInputError("此评测使用 OpenAI 官方地址。请指定保存了官方连接的目录，或设置官方 OPENAI_API_KEY。")
+    const state = savedSettings(directory)
+    const id = serviceId ?? state.activeServiceId
+    const profile = id && Object.hasOwn(state.profiles, id) && state.profiles[id]
+    if (!id || !profile) throw new EvaluationInputError("验收实例没有指定的服务，请核对 --service-id。")
+    const selection = {
+        provider: profile.provider, serviceId: id, modelId: model ?? profile.defaultModel, serviceRevision: profile.revision ?? 0,
     }
-    return { ...saved, model: model ?? saved.model }
+    const config = selectConfig(state, selection)
+    return {
+        config,
+        selection,
+        assertCurrent() {
+            const live = selectConfig(savedSettings(directory), selection)
+            if (live.baseUrl !== config.baseUrl || live.apiKey !== config.apiKey) {
+                throw new EvaluationInputError("验收实例配置变化，请核对后重新执行。")
+            }
+        },
+    }
 }
 
-function loadPrompt(path: string) {
+function loadPrompt(variant: string, path: string) {
     let content: string
     try {
-        content = readFileSync(path, "utf8")
+        content = readFileSync(path, "utf8").trim()
     } catch {
         throw new EvaluationInputError("无法读取评测提示词，请检查 Markdown 文件路径。")
     }
-    if (!content.trim()) throw new EvaluationInputError("评测提示词文件为空。")
-    return { text: content.trim(), sha256: createHash("sha256").update(content).digest("hex") }
+    if (!content) throw new EvaluationInputError("评测提示词文件为空。")
+    return { variant, content, sha256: createHash("sha256").update(content).digest("hex"), passed: 0, failed: 0 }
 }
 
 function writeResult(result: object) {
     process.stdout.write(JSON.stringify(result) + "\n")
 }
 
-function summarizeDocument(document: WorkspaceDocument | undefined) {
-    if (!document) return undefined
-    return {
-        version: document.version,
-        queries: document.queries.map(({ id, table, fields, filters, orderBy, limit, offset }) => ({
-            id,
-            table,
-            fields,
-            filters: filters.map(({ field, operator }) => ({ field, operator })),
-            orderBy,
-            limit,
-            offset,
-        })),
-        components: document.components.map((component) =>
-            component.type === "placeholder"
-                ? { type: component.type }
-                : {
-                    type: component.type,
-                    queryId: component.queryId,
-                    controls: "controls" in component
-                        ? component.controls?.map(({ field, operator, valueType }) => ({ field, operator, valueType }))
-                        : undefined,
-                    rowFrom: "rowFrom" in component ? component.rowFrom : undefined,
-                },
-        ),
-    }
-}
-
-async function evaluateToolbox(
-    workspaces: WorkspaceService,
-    sources: DatasourceService,
-    directory: string,
-    model: string,
-    runs: number,
-    config?: AiConfig,
-    caseId?: string,
+async function evaluateCase(
+    { sources, workspaces }: Application,
+    target: Target,
+    prompt: ReturnType<typeof loadPrompt>,
+    sample: WorkspacePromptEvalCase,
+    run: number,
 ) {
-    const suite = "toolbox"
-    const available = await createWorkspaceToolboxCases(directory, sources)
-    const cases = caseId ? available.filter(({ id }) => id === caseId) : available
-    if (!cases.length) throw new EvaluationInputError("找不到指定的工具箱用例。")
-    const promptSha256 = createHash("sha256").update(WORKSPACE_SYSTEM_PROMPT).digest("hex")
-    writeResult({ suite, model, runs, promptSha256, cases: cases.map(({ id }) => id) })
-    if (!config) return
-
-    const generator = new WorkspaceGenerator(sources, () => new ConfiguredWorkspaceModel(config))
-    let passed = 0
-    let failed = 0
-    for (let run = 1; run <= runs; run++) {
-        for (const testCase of cases) {
-            const started = performance.now()
-            const result = { run, case: testCase.id }
-            const tools: { tool: string; code: string; elapsedMs: number }[] = []
-            let document: WorkspaceDocument | undefined
-            try {
-                document = await generator.generate(testCase.input, {
-                    onToolEvent: ({ tool, code, elapsedMs }) => tools.push({ tool, code, elapsedMs }),
-                })
-                const expectedTool = testCase.input.targetComponentId ? "validate_count_edit" : "describe_dataset"
-                assert.ok(tools.some(({ tool, code }) => tool === expectedTool && code === "ok"), `缺少成功的 ${expectedTool} 工具调用。`)
-                const saved = await workspaces.create(document)
-                const reopened = workspaces.requireWorkspace(saved.id)
-                assert.deepEqual(reopened.document, document)
-                await testCase.verify(reopened.document)
-                passed++
-                writeResult({
-                    ...result,
-                    passed: true,
-                    elapsedMs: Math.round(performance.now() - started),
-                    tools,
-                    bindings: summarizeDocument(document),
-                })
-            } catch (error) {
-                const reason = error instanceof ServiceError ? error.reason : undefined
-                if (
-                    !(error instanceof AssertionError) &&
-                    document === undefined &&
-                    !tools.length &&
-                    reason !== "ai_invalid_workspace" &&
-                    reason !== "ai_invalid_response"
-                ) {
-                    throw error
-                }
-                failed++
-                writeResult({
-                    ...result,
-                    passed: false,
-                    reason: reason ?? "unexpected_result",
-                    elapsedMs: Math.round(performance.now() - started),
-                    tools,
-                    bindings: summarizeDocument(document),
-                })
-            }
+    const started = performance.now()
+    const result = { run, case: sample.id, variant: prompt.variant, expected: "verifyAnswer" in sample ? "answer" : "preview" }
+    const tools: { tool: string; code: string; elapsedMs: number }[] = []
+    const tokens = { input: 0, output: 0, measured: 0 }
+    const model = new ConfiguredWorkspaceModel(target.config, prompt.content, (usage) => {
+        if (usage.inputTokens !== undefined && usage.outputTokens !== undefined) {
+            tokens.input += usage.inputTokens
+            tokens.output += usage.outputTokens
+            tokens.measured++
         }
+    })
+    const assistant = new WorkspaceAssistant(sources, () => model)
+    let usage: import("../server/ai/turn-loop.js").TurnUsage | undefined
+    let kinds: string[] = []
+    let rejections = 0
+    let failure: string | undefined
+    try {
+        const blocks = await assistant.turn(assistantInput(sample.input, target.selection), {
+            ...turnOptions,
+            assertCurrent: target.assertCurrent,
+            onUsage(stats) { usage = stats },
+            onToolEvent({ tool, code, elapsedMs }) { tools.push({ tool, code, elapsedMs }) },
+            onDraftRejected() { rejections++ },
+        })
+        kinds = blocks.map(({ kind }) => kind)
+        const draft = blocks.find((block) => block.kind === "draft")
+        if ("verifyAnswer" in sample) {
+            assert.ok(!draft && !kinds.includes("question") && !tools.some(({ tool }) => tool === "propose_workspace"))
+            sample.verifyAnswer(blocks)
+        } else {
+            assert.ok(draft)
+            assert.equal(draft.mode, sample.input.current ? "edit" : "create")
+            const saved = await workspaces.create(draft.document)
+            const reopened = workspaces.requireWorkspace(saved.id)
+            assert.deepEqual(reopened.document, draft.document)
+            await sample.verify(reopened.document, blocks)
+        }
+        prompt.passed++
+    } catch (error) {
+        // Only continue after an evaluable reply. Stop immediately on connection,
+        // authentication or service changes instead of multiplying failed requests.
+        if (error instanceof AssertionError) failure = "unexpected_result"
+        else if (error instanceof ServiceError && error.reason && /^ai_(invalid_|unconfirmed_|tool_budget|no_progress)/.test(error.reason)) {
+            failure = error.reason
+        } else throw error
+        prompt.failed++
     }
-    writeResult({ suite, passed, failed })
-    if (failed) process.exitCode = 1
+    writeResult({
+        ...result, kinds, tools, usage, tokens, rejections, failure, passed: !failure,
+        elapsedMs: Math.round(performance.now() - started),
+    })
 }
 
 async function main() {
-    const openai = AI_PROVIDER_PRESETS.openai
-    const fixturePath = (filename: string) => fileURLToPath(new URL(`./fixtures/${filename}`, import.meta.url))
     const { values } = parseArgs({
         options: {
-            baseline: { type: "string", default: fixturePath("workspace-prompt-baseline.md") },
+            baseline: { type: "string" },
             candidate: { type: "string", default: fileURLToPath(new URL("../server/ai/prompts/workspace-prompt.md", import.meta.url)) },
             model: { type: "string" },
             "config-dir": { type: "string" },
+            "service-id": { type: "string" },
             runs: { type: "string", default: "1" },
             "check-fixtures": { type: "boolean", default: false },
             toolbox: { type: "boolean", default: false },
@@ -180,82 +163,50 @@ async function main() {
         },
     })
     const runs = Number(values.runs)
-    if (values.case && !values.toolbox) throw new EvaluationInputError("--case 仅用于工具箱用例。")
     if (!Number.isSafeInteger(runs) || runs < 1) throw new EvaluationInputError("--runs 必须为正整数。")
-    const requestedModel = values.model?.trim()
-    if (values.model !== undefined && !requestedModel) throw new EvaluationInputError("--model 必须指定有效模型 ID。")
-    if (values["config-dir"] !== undefined && !values["config-dir"].trim()) {
-        throw new EvaluationInputError("--config-dir 必须指定 Shuriva 数据目录。")
+    for (const key of ["model", "service-id", "config-dir", "case"] as const) {
+        if (values[key] !== undefined && !values[key].trim()) throw new EvaluationInputError(`--${key} 不能为空。`)
     }
-    const config = values["check-fixtures"] ? undefined : resolveEvaluationConfig(values["config-dir"], requestedModel)
-    const model = config?.model ?? requestedModel ?? openai.defaultModel
 
-    if (values.toolbox && !(openai.models as readonly string[]).includes(model)) {
-        throw new EvaluationInputError("工具箱评测需要使用当前启用工具调用的 OpenAI 预置模型。")
-    }
+    const prompts = [
+        ...(values.baseline ? [loadPrompt("baseline", values.baseline)] : []),
+        loadPrompt("candidate", values.candidate),
+    ]
     const directory = mkdtempSync(join(tmpdir(), "shuriva-prompt-eval-"))
     try {
         const storage = createStorage(join(directory, "app"))
         try {
-            const { sources, workspaces } = createApplication(storage)
-            if (values.toolbox) {
-                await evaluateToolbox(workspaces, sources, directory, model, runs, config, values.case)
-                return
-            }
-            const prompts = [
-                { variant: "baseline", ...loadPrompt(values.baseline), passed: 0, failed: 0 },
-                { variant: "candidate", ...loadPrompt(values.candidate), passed: 0, failed: 0 },
-            ]
-            const cases = await createWorkspacePromptCases(directory, sources)
-            if (!cases.length) throw new EvaluationInputError("评测缺少用例。")
-            writeResult({ model, runs, cases: cases.map(({ id }) => id), prompts: prompts.map(({ variant, sha256 }) => ({ variant, sha256 })) })
-            if (!config) return
-
-            for (let run = 1; run <= runs; run++) {
-                for (const testCase of cases) {
-                    for (const prompt of prompts) {
-                        const started = performance.now()
-                        const result = { run, case: testCase.id, variant: prompt.variant }
-                        let document: WorkspaceDocument | undefined
-                        try {
-                            const generator = new WorkspaceGenerator(sources, () => ({
-                                supportsTools: false,
-                                request: (context, { signal, beforeSend }) => requestWorkspace(config, context, prompt.text, { signal, beforeSend }),
-                            }))
-                            document = await generator.generate(testCase.input)
-                            await testCase.verify(document)
-                            prompt.passed++
-                            writeResult({
-                                ...result,
-                                passed: true,
-                                elapsedMs: Math.round(performance.now() - started),
-                                bindings: summarizeDocument(document),
-                            })
-                        } catch (error) {
-                            const reason = error instanceof ServiceError ? error.reason : undefined
-                            const queryFailed = document !== undefined && error instanceof ServiceError && error.code === "unavailable"
-                            if (
-                                !(error instanceof AssertionError) &&
-                                !queryFailed &&
-                                reason !== "ai_invalid_workspace" &&
-                                reason !== "ai_invalid_response"
-                            ) {
-                                throw error
-                            }
-                            prompt.failed++
-                            writeResult({
-                                ...result,
-                                passed: false,
-                                elapsedMs: Math.round(performance.now() - started),
-                                reason: reason ?? (queryFailed ? "query_execution_failed" : "unexpected_result"),
-                                bindings: summarizeDocument(document),
-                            })
-                        }
+            const app = createApplication(storage)
+            try {
+                const suite = values.toolbox ? "toolbox" : "workflow"
+                const prepare = values.toolbox ? createWorkspaceToolboxCases : createWorkspacePromptCases
+                const available = await prepare(directory, app.sources)
+                const cases = available.filter(({ id }) => !values.case || id === values.case)
+                if (!cases.length) throw new EvaluationInputError("找不到指定的评测用例。")
+                for (const sample of cases) assistantTurnSchema.parse(assistantInput(sample.input))
+                const codeSha256 = createHash("sha256")
+                    .update(readFileSync(new URL("../server/ai/service.ts", import.meta.url)))
+                    .update(readFileSync(new URL("../server/ai/turn-loop.ts", import.meta.url)))
+                    .update(readFileSync(new URL("../server/ai/candidates.ts", import.meta.url)))
+                    .update(readFileSync(new URL("../server/ai/provider.ts", import.meta.url)))
+                    .digest("hex")
+                writeResult({
+                    suite, runs, cases: cases.map(({ id }) => id), codeSha256,
+                    prompts: prompts.map(({ variant, sha256 }) => ({ variant, sha256 })),
+                })
+                if (values["check-fixtures"]) return
+                const target = evaluationTarget(values["config-dir"]?.trim(), values["service-id"]?.trim(), values.model?.trim())
+                writeResult({ target: target.selection })
+                for (let run = 1; run <= runs; run++) {
+                    for (const sample of cases) {
+                        for (const prompt of prompts) await evaluateCase(app, target, prompt, sample, run)
                     }
                 }
+                writeResult({ totals: prompts.map(({ variant, passed, failed }) => ({ variant, passed, failed })) })
+                if (prompts.some(({ variant, failed }) => variant === "candidate" && failed > 0)) process.exitCode = 1
+            } finally {
+                await app.sources.close()
             }
-            writeResult({ totals: prompts.map(({ variant, passed, failed }) => ({ variant, passed, failed })) })
-            if (prompts.some(({ variant, failed }) => variant === "candidate" && failed > 0)) process.exitCode = 1
         } finally {
             storage.close()
         }

@@ -5,5 +5,5 @@ import type { AiSettingsService } from "../../ai/settings-service.js"
 
 export async function activateAiProvider(request: FastifyRequest, settings: AiSettingsService) {
     const input = parseInput(activateAiProviderSchema, request.body, "请选择已配置的 AI 提供商。")
-    return settings.activate(input.provider)
+    return settings.activate(input.provider, input.serviceId)
 }

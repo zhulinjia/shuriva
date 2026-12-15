@@ -1,4 +1,10 @@
-import { buildAiMetadata } from "../datasources/ai-metadata.js"
+import type { ActionReference } from "../../shared/schemas/action-binding.js"
+import { ReadActionCatalog, type ReadAction } from "../actions/read-catalog.js"
+import { labelSources } from "../../shared/datasource-labels.js"
+import { createHash } from "node:crypto"
+import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
+import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import { buildAiMetadata, completeKeyTables } from "../datasources/ai-metadata.js"
 import type { DatasourceService } from "../datasources/service.js"
 import { ServiceError } from "../errors.js"
 import { datasourceFieldType } from "../datasources/field-capabilities.js"
@@ -7,6 +13,8 @@ import { aiFailure, waitForGeneration } from "./failure.js"
 import type { WorkspaceToolDataset } from "./tools/types.js"
 
 export type GenerationSources = Pick<DatasourceService, "getPublic" | "describe" | "isScopeCurrent">
+export type GenerationTarget = { sourceId: string; tableName: string; lookup?: WorkspaceQuery["lookup"] }
+type SourceWarning = { name: string; message: string }
 
 type GenerationSource = Omit<WorkspaceBindingSource, "relations"> & {
     id: string
@@ -14,79 +22,207 @@ type GenerationSource = Omit<WorkspaceBindingSource, "relations"> & {
     metadataRevision: number
     fileRevision?: number
     relations: ReturnType<typeof buildAiMetadata>["relations"]
+    relationHash: string
     warnings: readonly string[]
 }
 
-export async function prepareSources(sources: GenerationSources, selectedIds: ReadonlySet<string>, signal: AbortSignal) {
+function restrictTables(metadata: ReturnType<typeof buildAiMetadata>, target: GenerationTarget) {
+    const base = metadata.tables.find(({ name }) => name === target.tableName)
+    if (!base) throw aiFailure("ai_source_scope_changed")
+    const lookup = target.lookup
+    if (!lookup) return { tables: [base], relations: [] }
+    const relation = metadata.relations.find(({ id, fromTable }) => id === lookup.relationId && fromTable === target.tableName)
+    const other = metadata.tables.find(({ name }) => name === relation?.toTable)
+    if (!relation || !other) throw aiFailure("ai_source_scope_changed")
+
+    // Keep the mapped key for binding validation, without granting access to the lookup table in the tool directory.
+    const fields = new Set(lookup.fields.map(({ field }) => field))
+    for (const mapping of relation.mappings) if (mapping.to) fields.add(mapping.to)
+    const columns = other.columns.filter(({ name }) => fields.has(name))
+    const tables = base === other ? [base] : [base, { name: other.name, kind: other.kind, columns }]
+    return { tables, relations: [relation] }
+}
+
+function isTruncated(warnings: readonly string[]) {
+    return warnings.includes("tables_truncated") || warnings.includes("columns_truncated")
+}
+
+function digest(value: unknown) {
+    return createHash("sha256").update(JSON.stringify(value)).digest("base64url")
+}
+
+export async function prepareSources(
+    sources: GenerationSources,
+    selectedIds: ReadonlySet<string>,
+    signal: AbortSignal,
+    target?: GenerationTarget,
+    catalog = new ReadActionCatalog(),
+) {
+    if (target && !selectedIds.has(target.sourceId)) throw aiFailure("ai_source_scope_changed")
     const metadata = new Map<string, GenerationSource>()
-    for (const id of selectedIds) {
+    const warnings: SourceWarning[] = []
+    const requested = Array.from(target ? [target.sourceId] : selectedIds, (id) => {
         signal.throwIfAborted()
         const source = sources.getPublic(id)
-        if (!source) throw new ServiceError("invalid_input", "所选数据源不存在，请重新选择。")
-        let schema
+        if (!source) throw new ServiceError("invalid_input", "所选数据源不存在，请重新选择。", "ai_source_scope_changed")
+        return { id, name: source.name, engine: source.engine }
+    })
+    for (const source of labelSources(requested)) {
+        signal.throwIfAborted()
+        const { id } = source
+        let schema: DatasourceSchema
         try {
             schema = await waitForGeneration(() => sources.describe(id, signal), signal)
         } catch (error) {
-            if (signal.aborted || error instanceof ServiceError) throw error
-            throw new ServiceError("unavailable", "无法读取所选数据源的结构，请检查连接后重试。")
+            if (signal.aborted || (error instanceof ServiceError && error.code !== "unavailable")) throw error
+            warnings.push({ name: source.name, message: "暂时无法读取结构，请检查连接。" })
+            continue
         }
-        if (schema.warnings.some((warning) => warning.code === "tables_truncated" || warning.code === "columns_truncated")) {
-            throw new ServiceError("invalid_input", "数据源结构过多，读取不完整，暂时无法安全生成工作台。")
+        const allowed = buildAiMetadata(schema, schema.preferences, source.engine, source.id)
+        const { tables, relations } = target ? restrictTables(allowed, target) : allowed
+        const codes = schema.warnings.map(({ code }) => code).filter((code) =>
+            ["details_unavailable", "keys_unavailable", "keys_incomplete", "keys_truncated", "tables_truncated", "columns_truncated"].includes(code),
+        )
+        if (isTruncated(codes)) warnings.push({ name: source.name, message: "结构读取不完整，可浏览已读取部分，暂不能用于生成。" })
+        if (codes.includes("details_unavailable")) {
+            warnings.push({ name: source.name, message: "主键、关系或数据库注释未能完整读取，空白处不代表不存在。" })
+        } else if (codes.some((code) => code.startsWith("keys_"))) {
+            warnings.push({ name: source.name, message: "主键或关联信息不完整，空白处不代表不存在。" })
         }
-        const context = buildAiMetadata(schema, schema.preferences, source.engine === "file")
-        if (!context.tables.length) throw new ServiceError("invalid_input", "数据源没有可供 AI 使用的表和字段，请在数据源结构中调整范围。")
-        const { tables } = context
+        if (!tables.length) warnings.push({ name: source.name, message: "没有可供 AI 使用的表和字段，请检查所选范围。" })
+        // Output aliases share a namespace with every physical base column.
+        // Keep those names server-side even when the AI can only see a projection.
+        const visibleTables = new Set(tables.map(({ name }) => name))
+        const reservedLookupNames = new Map(schema.tables.filter((table) => visibleTables.has(table.name))
+            .map((table) => [table.name, new Set(table.columns.map(({ name }) => name.toLowerCase()))]))
         metadata.set(id, {
+            reservedLookupNames,
             id,
             name: source.name,
             engine: source.engine,
             metadataRevision: schema.preferences.revision,
             fileRevision: schema.fileRevision,
             tables,
-            relations: context.relations,
-            // The authorized projection retains complete keys only.
-            primaryKeyTables: tables,
-            warnings: schema.warnings
-                .map(({ code }) => code)
-                .filter((code) => code === "details_unavailable" || code === "keys_unavailable" || code === "keys_truncated"),
+            relations,
+            relationHash: digest(allowed.relations),
+            primaryKeyTables: completeKeyTables(schema.tables, tables),
+            warnings: codes.length || !schema.warnings.length ? codes : ["incomplete_metadata"],
         })
     }
-    return new GenerationScope(metadata, sources)
+    if (selectedIds.size && !metadata.size) {
+        throw new ServiceError("unavailable", "无法读取所选数据源的结构，请检查连接后重试。")
+    }
+    const scope = new GenerationScope(metadata, sources, warnings, catalog, target)
+    scope.assertScopeCurrent()
+    return scope
 }
 
-class GenerationScope {
+export class GenerationScope {
     readonly bindings: ReadonlyMap<string, GenerationSource>
+    readonly warnings: readonly string[]
+    readonly modelWarnings: readonly string[]
+    readonly target?: GenerationTarget
+    readonly #metadata: ReadonlyMap<string, GenerationSource>
     readonly #sources: GenerationSources
+    readonly #catalog: ReadActionCatalog
+    readonly #actionGrants: { sourceId: string; operation: ActionReference["operation"]; stamp: string }[] = []
+    readonly #actions: ReadonlyMap<string, ReturnType<ReadActionCatalog["describe"]>>
 
-    constructor(bindings: ReadonlyMap<string, GenerationSource>, sources: GenerationSources) {
-        this.bindings = bindings
+    constructor(
+        metadata: ReadonlyMap<string, GenerationSource>,
+        sources: GenerationSources,
+        warnings: readonly SourceWarning[],
+        catalog: ReadActionCatalog,
+        target?: GenerationTarget,
+    ) {
+        this.#metadata = metadata
+        this.#catalog = catalog
+        this.#actions = new Map([...metadata].map(([id, source]) => [id, catalog.describe(source)
+            .filter((action) => !target || action.id === "schema.describe" || action.id === "data.query")]))
+        for (const [sourceId, actions] of this.#actions) {
+            for (const { id: operation } of actions) {
+                if (operation === "schema.describe" || operation === "data.query" || operation === "data.relatedRows") continue
+                const stamp = catalog.stamp(sourceId, operation)
+                if (!stamp) throw aiFailure("ai_source_scope_changed")
+                this.#actionGrants.push({ sourceId, operation, stamp })
+            }
+        }
+        this.bindings = new Map([...metadata].filter(([id]) => this.supports(id, "data.query")))
+        this.warnings = warnings.map(({ name, message }) => `「${name}」${message}`)
+        this.modelWarnings = [...new Set(warnings.map(({ message }) => `部分数据源${message}`))]
         this.#sources = sources
+        this.target = target
+    }
+
+    supports(sourceId: string, operation: ReadAction["id"]) {
+        return this.#actions.get(sourceId)?.some(({ id }) => id === operation) ?? false
+    }
+
+    actionBinding(reference: ActionReference, query: WorkspaceQuery) {
+        const source = this.bindings.get(query.datasourceId)
+        if (!source || !this.#actions.get(source.id)?.some(({ id, version }) => id === reference.operation && version === reference.version)) return
+        return this.#catalog.bind(reference, query, source.tables)
     }
 
     assertScopeCurrent(): void {
-        for (const { id, metadataRevision, fileRevision } of this.bindings.values()) {
+        for (const { sourceId, operation, stamp } of this.#actionGrants) {
+            if (this.#catalog.stamp(sourceId, operation) !== stamp) throw aiFailure("ai_source_scope_changed")
+        }
+        for (const { id, metadataRevision, fileRevision } of this.#metadata.values()) {
             if (!this.#sources.isScopeCurrent(id, metadataRevision, fileRevision)) throw aiFailure("ai_source_scope_changed")
         }
     }
 
+    sourceIds() {
+        return [...this.#metadata.keys()]
+    }
+
+    objectFingerprint(target: GenerationTarget) {
+        const source = this.#metadata.get(target.sourceId)
+        const table = source?.tables.find(({ name }) => name === target.tableName)
+        if (!source || !table || (this.target && this.target.tableName !== target.tableName)) throw aiFailure("ai_source_scope_changed")
+        const { id, engine, metadataRevision, fileRevision, relationHash, warnings } = source
+        return digest({ id, engine, metadataRevision, fileRevision, relationHash, table, warnings })
+    }
+
+    fingerprint() {
+        const hash = createHash("sha256")
+        for (const source of this.#metadata.values()) {
+            const { id, engine, metadataRevision, fileRevision, tables, relationHash, warnings } = source
+            hash.update(JSON.stringify({ id, engine, metadataRevision, fileRevision, tables, relationHash, warnings }))
+        }
+        hash.update(JSON.stringify(this.#actionGrants))
+        return hash.digest("base64url")
+    }
+
+    async assertStructureCurrent(signal: AbortSignal) {
+        this.assertScopeCurrent()
+        const latest = await prepareSources(this.#sources, new Set(this.#metadata.keys()), signal, this.target, this.#catalog)
+        if (latest.fingerprint() !== this.fingerprint()) throw aiFailure("ai_source_scope_changed")
+    }
+
     getDataset(id: string, table: string) {
-        return makeDataset(this.bindings.get(id), table)
+        if (this.target && this.target.tableName !== table) return undefined
+        return makeDataset(this.#metadata.get(id), table)
     }
 
     toolSources() {
-        return Array.from(this.bindings.values(), ({ id, tables }) => ({
-            id,
-            tables: tables.map(({ name, kind, description }) => ({ name, kind, description })),
+        return Array.from(this.#metadata.values()).filter(({ tables }) => tables.length).map((source) => ({
+            id: source.id,
+            actions: this.#actions.get(source.id),
+            tables: source.tables.filter(({ name }) => !this.target || name === this.target.tableName)
+                .map(({ name, kind, description }) => ({ name, kind, description })),
         }))
     }
 
-    promptSources(summaryOnly: boolean) {
-        return Array.from(this.bindings.values(), ({ id, name, engine, tables, relations }) =>
-            summaryOnly ? { id, name, engine } : { id, name, engine, tables, relations })
+    scopeSummary() {
+        const visible = Array.from(this.#metadata.values()).filter(({ tables }) => tables.length)
+        return visible.map(({ id, name, engine }) => ({ id, name, engine }))
     }
 
-    targetSource(id: string, table: string, lookup?: { relationId: string; fields: readonly { field: string; as: string }[] }) {
-        const source = this.bindings.get(id)!
+    targetSource(id: string, table: string, lookup?: WorkspaceQuery["lookup"]) {
+        const source = this.#metadata.get(id)
+        if (!source || !this.getDataset(id, table)) throw aiFailure("ai_source_scope_changed")
         const relation = lookup && source.relations.find((item) => item.id === lookup.relationId && item.fromTable === table)
         const target = relation && source.tables.find((item) => item.name === relation.toTable)
         const fields = new Set(lookup?.fields.map((item) => item.field))

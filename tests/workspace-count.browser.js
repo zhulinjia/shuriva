@@ -1,3 +1,6 @@
+import { draftReply } from "./fixtures/browser-assistant-reply.js"
+import { deepStrictEqual } from "node:assert/strict"
+
 export default async function runScenario(page, origin) {
     const context = await page.context().browser().newContext({ viewport: { width: 1440, height: 900 } })
     context.setDefaultTimeout(12_000)
@@ -33,21 +36,41 @@ export default async function runScenario(page, origin) {
         await view.getByLabel("密码", { exact: true }).fill("shuriva")
         await button(view, "登录").click()
         await button(main, "创建工作台").first().click()
-        await main.getByRole("textbox", { name: "描述你想完成的业务任务" }).fill("生成订单统计，按状态、下单日期筛选；超过 10 笔告警。")
+        await main.getByRole("textbox", { name: "描述你想完成的业务任务" }).fill("生成订单统计，只统计 visible=1 的订单，按状态、下单日期筛选，默认状态为 open，超过 10 笔告警。")
         await button(main, "选择数据源").click()
         await view.getByLabel("选择 验收测试库").check()
         await button(view, "确认选择").click()
         const [generated] = await Promise.all([
-            view.waitForResponse((response) => response.url() === origin + "/api/ai/generate"),
-            button(main, "开始构建工作台").click(),
+            view.waitForResponse((response) => response.url() === origin + "/api/assistant/turns"),
+            button(main, "发送").click(),
         ])
         assert(generated.ok(), "Fixture generation failed: HTTP " + generated.status())
+        await button(main, "打开实时预览").click()
         await expectCount(10)
         assert(await status.inputValue() === "open", "Generated default filter must be visible")
         await button(main, "清空共享筛选").click()
         await expectCount(12)
         await cell("SO-01").waitFor()
-        await button(orders, "下一页").click()
+        // Community uses networkMode "always". Offline reads fail, then retry the same page.
+        await context.setOffline(true)
+        try {
+            await button(orders, "下一页").click()
+            await orders.getByRole("alert").getByText("无法连接 Shuriva 服务，请检查网络后重试。").waitFor()
+        } finally {
+            await context.setOffline(false)
+        }
+        const resume = Promise.withResolvers()
+        await view.route(origin + "/api/workspaces/preview", async (route) => {
+            await resume.promise
+            await route.continue()
+        }, { times: 1 })
+        try {
+            await button(orders, "重试").click()
+            await orders.getByText("正在读取第 2 页…", { exact: true }).waitFor()
+            assert(await button(orders, "上一页").isDisabled(), "Pagination must stay disabled until the retry finishes")
+        } finally {
+            resume.resolve()
+        }
         await cell("SO-06").waitFor()
         await expectCount(12)
 
@@ -62,7 +85,7 @@ export default async function runScenario(page, origin) {
         await expectCount(9)
         await reference.fill("SO-03")
         await button(orders, "应用筛选").click()
-        await orders.getByText("当前显示 1 条", { exact: true }).waitFor()
+        await orders.getByText("第 1 页 · 第 1 条", { exact: true }).waitFor()
         await cell("SO-03").waitFor()
         assert(await orders.getByRole("row").count() === 2, "Local search must restrict table rows")
         await expectCount(9)
@@ -83,7 +106,7 @@ export default async function runScenario(page, origin) {
         const workspace = await saved.json()
         const persisted = workspace.document.components.find((component) => component.id === "alert")
         assert(persisted.display.props.threshold === 10 && persisted.filtersFrom.tableId === "orders-list", "Save lost the alert configuration")
-        await button(main, "保存工作台").waitFor({ state: "hidden" })
+        await view.waitForURL(origin + "/community?workspace=" + workspace.id)
         await view.reload()
         await main.getByRole("heading", { name: "订单统计工作台", exact: true }).waitFor()
         await expectCount(10)
@@ -104,8 +127,40 @@ export default async function runScenario(page, origin) {
         await view.unroute(queryUrl)
         await button(total, "重试").click()
         await expectCount(10)
+
+        // SO-10 falls outside the range. SO-11 is paid and only appears with the default status cleared.
+        const from = "2026-05-31"
+        const to = "2026-06-01"
+        await status.fill("")
+        await dayFrom.fill(from)
+        await dayTo.fill(to)
+        await button(main, "应用共享筛选").click()
+        await expectCount(11)
+        await button(orders, "下一页").click()
+        await cell("SO-11").waitFor()
+
+        const draft = structuredClone(workspace.document)
+        draft.queries.find((query) => query.id === "orders").limit = 3
+        await view.route(origin + "/api/assistant/turns", (route) => route.fulfill({ json: draftReply(route, draft) }), { times: 1 })
+        await button(main, "展开 AI").click()
+        await view.getByLabel("描述工作台需求").fill("订单列表每页显示 3 条")
+        // A failed autosave leaves the proposed page size available for inspection and discard.
+        await view.route(origin + "/api/workspaces/" + workspace.id, (route) => route.abort("failed"), { times: 1 })
+        await button(main, "发送").click()
+        await main.getByRole("alert").filter({ hasText: "保存失败" }).waitFor()
+        await orders.getByText("第 1 页 · 第 1–3 条", { exact: true }).waitFor()
+        await button(main, "放弃修改").click()
+        await expectCount(11)
+        await cell("SO-11").waitFor()
+        assert(await cell("SO-10").count() === 0, "Discard must restore the applied date range")
+        deepStrictEqual(
+            [await status.inputValue(), await dayFrom.inputValue(), await dayTo.inputValue()],
+            ["", from, to],
+            "After discard, shared filters must match the restored order rows and counts",
+        )
+
         const finalInfo = await (await view.request.get(origin + "/test-info")).json()
-        assert(finalInfo.generationRequests === 1, "Filtering, pagination, retry and reopening must not call the model")
+        assert(finalInfo.generationRequests === 3, "Filtering, pagination, retry and reopening must not call the model")
         assert(errors.length === 0, errors.join("\n"))
         return { counts: [12, 10, 9, 0], threshold: 10, modelRequests: finalInfo.generationRequests, savedAndReopened: true, recoveredQuery: true }
     } finally {

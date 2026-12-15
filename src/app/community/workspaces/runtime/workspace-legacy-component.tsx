@@ -1,88 +1,44 @@
-import { WorkspaceMetricValue } from "../displays/workspace-metric-value"
-import { workspaceResultsKey } from "../../queries"
+import { useWorkspaceComponent, type QueryContext } from "./use-workspace-component"
+import { WorkspaceMetricValue } from "@/components/workspace-blocks/shared/metric-value"
 import { useState } from "react"
-import { useQuery } from "@tanstack/react-query"
-import { Button } from "@/components/ui/button"
-import { Input } from "@/components/ui/input"
-import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
-import { previewQuery, queryWorkspaceComponent } from "@/services/api/workspaces"
-import type { StoredWorkspace } from "@shared/schemas/workspace-response"
+import { LegacySearch } from "@/components/workspace-blocks/table/legacy-search"
 import type { WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspace"
-import {
-    WorkspaceComponentTitle,
-    WorkspaceDetailValues,
-    WorkspacePagination,
-    WorkspaceQueryContent,
-    WorkspaceTable,
-} from "./workspace-query-content"
+import { WorkspaceComponentTitle, WorkspaceQueryContent } from "@/components/workspace-blocks/shared/query-content"
+import { WorkspaceDetailValues } from "@/components/workspace-blocks/detail/detail-block"
+import { WorkspacePagination, WorkspaceTable } from "@/components/workspace-blocks/table"
 
 type LegacyDocument = Extract<WorkspaceDocument, { version: 1 }>
-type SavedVersion = Pick<StoredWorkspace, "id" | "revision">
 
 export function LegacyWorkspaceComponent({
+    context,
     component,
     query,
     source,
-    savedVersion,
 }: {
+    context: QueryContext
     component: Exclude<LegacyDocument["components"][number], { type: "placeholder" }>
     query: WorkspaceQuery
     source?: string
-    savedVersion?: SavedVersion
 }) {
     const [applied, setApplied] = useState<{ field: string; value: string }>()
     const [offset, setOffset] = useState(query.offset)
-    const [orderBy, setOrderBy] = useState(query.orderBy)
+    // The stored sort may use a non-displayed field. Only user overrides are runtime parameters.
+    const [orderBy, setOrderBy] = useState<WorkspaceQuery["orderBy"]>()
     const params = component.type === "table" ? { offset, orderBy, search: applied } : {}
-    const result = useQuery({
-        queryKey: [...workspaceResultsKey(query.datasourceId), savedVersion ?? query, component.id, params],
-        queryFn: ({ signal }) => {
-            if (savedVersion) return queryWorkspaceComponent(savedVersion, component.id, params, signal, component.type === "table")
-            return previewQuery({
-                ...query, offset, orderBy,
-                filters: applied ? [...query.filters, { ...applied, operator: "contains" }] : query.filters,
-            }, signal, component.type === "table")
-        },
-        retry: false,
-    })
+    const result = useWorkspaceComponent(context, component.id, params, { pageInfo: component.type === "table" })
 
     return (
-        <section className="min-w-0 rounded-lg border bg-card">
+        <section aria-label={component.title} className="min-w-0 rounded-lg border bg-card">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b p-4">
                 <WorkspaceComponentTitle title={component.title} source={source} />
                 {component.type === "table" && (
-                    <form
-                        className="flex max-w-full flex-wrap gap-2"
-                        onSubmit={(event) => {
-                            event.preventDefault()
-                            const form = new FormData(event.currentTarget)
-                            const field = form.get("field")
-                            const value = form.get("search")
+                    <LegacySearch
+                        fields={query.fields}
+                        onSearch={(filter) => {
                             setOffset(0)
-                            const filter = typeof field === "string" && typeof value === "string" && value ? { field, value } : undefined
                             setApplied((current) => current?.field === filter?.field && current?.value === filter?.value ? current : filter)
                         }}
-                    >
-                        <NativeSelect
-                            aria-label="搜索字段"
-                            className="max-w-36"
-                            name="field"
-                            defaultValue={query.fields[0]}
-                        >
-                            {query.fields.map((field) => (
-                                <NativeSelectOption key={field} value={field}>
-                                    {field}
-                                </NativeSelectOption>
-                            ))}
-                        </NativeSelect>
-                        <Input
-                            className="h-8 w-36"
-                            aria-label="搜索内容"
-                            placeholder="输入搜索关键词"
-                            name="search"
-                        />
-                        <Button type="submit" variant="outline">搜索</Button>
-                    </form>
+                    />
                 )}
             </div>
             <WorkspaceQueryContent result={result}>
@@ -94,7 +50,7 @@ export function LegacyWorkspaceComponent({
                             lookup={query.lookup}
                             fields={query.fields}
                             rows={rows}
-                            orderBy={orderBy}
+                            orderBy={orderBy ?? query.orderBy}
                             onSort={(order) => {
                                 setOffset(0)
                                 setOrderBy(order)
@@ -107,9 +63,9 @@ export function LegacyWorkspaceComponent({
                 <WorkspacePagination
                     offset={offset}
                     limit={query.limit}
-                    count={result.data?.rows.length ?? 0}
-                    hasMore={result.data?.hasMore === true}
-                    pending={result.isPending || result.isFetching}
+                    count={result.rows.length}
+                    hasMore={result.hasMore}
+                    pending={result.pending}
                     onPage={setOffset}
                 />
             )}

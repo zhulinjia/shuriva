@@ -2,8 +2,9 @@ import type { WorkspaceSummary } from "@shared/schemas/workspace-summary"
 import { datasourceListQuery, workspaceListQuery } from "../queries"
 import { memo, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
-import { Copy, Info, LayoutGrid, Pencil, Plus, Search, Trash2 } from "lucide-react"
+import { LayoutGrid, Plus, Search } from "lucide-react"
 import { PageContainer } from "@/components/layout/page-container"
+import { MobileNavigation } from "../layout/community-sidebar"
 import { EngineMark } from "@/components/datasources/engine-mark"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -28,6 +29,7 @@ export function WorkspaceCatalog({ onCreate, onOpen }: { onCreate: () => void; o
     const page = Math.min(pageIndex, Math.max(0, pages - 1))
     const createButton = <Button type="button" onClick={onCreate}><Plus aria-hidden="true" />创建工作台</Button>
 
+    const empty = workspaces.isSuccess && !workspaces.data.length
     function content() {
         if (workspaces.isPending) return <p role="status" className="px-4 py-10 text-center text-label">正在读取工作台…</p>
         if (workspaces.isError) return (
@@ -40,8 +42,8 @@ export function WorkspaceCatalog({ onCreate, onOpen }: { onCreate: () => void; o
             <div className="px-4 py-12 text-center">
                 <LayoutGrid className="mx-auto size-7 text-muted-foreground" aria-hidden="true" />
                 <p className="mt-2 text-label font-medium">{workspaces.data.length ? "没有找到工作台" : "还没有工作台"}</p>
-                <p className="mt-1 text-caption text-muted-foreground">{workspaces.data.length ? "换个名称或数据源试试。" : "从创建入口描述需求，创建第一个工作台。"}</p>
-                {!workspaces.data.length && createButton}
+                <p className="mt-1 text-caption text-muted-foreground">{workspaces.data.length ? "换个名称或数据源试试。" : "从一个业务问题开始，随时将查询结果保存为工作台。"}</p>
+                {empty && <div className="mt-5">{createButton}</div>}
             </div>
         )
         return (
@@ -55,7 +57,8 @@ export function WorkspaceCatalog({ onCreate, onOpen }: { onCreate: () => void; o
     }
 
     return (
-        <PageContainer eyebrow="WORKSPACES" title="我的工作台" description="把重复的业务查询，变成随时可以打开的工具。" actions={createButton}>
+        <PageContainer leading={<MobileNavigation />} title="我的工作台" actions={empty ? null : createButton}>
+            {empty ? content() : <>
             <div className="flex flex-wrap items-center gap-2">
                 <div className="relative min-w-0 flex-1 sm:max-w-sm">
                     <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
@@ -73,8 +76,8 @@ export function WorkspaceCatalog({ onCreate, onOpen }: { onCreate: () => void; o
                 <span className="ml-auto text-caption text-muted-foreground tabular-nums">{rows.length} 个工作台</span>
             </div>
             <div className="mt-3 overflow-hidden rounded-lg border border-border bg-card">
-                <div className="hidden grid-cols-[minmax(0,1fr)_minmax(0,320px)_120px_104px] gap-4 border-b border-border bg-muted/50 px-4 py-2 text-caption font-medium min-[981px]:grid">
-                    <span>工作台</span><span>使用的数据源</span><span>修改时间</span><span className="sr-only">操作</span>
+                <div className="hidden grid-cols-[minmax(0,1fr)_minmax(0,320px)_120px] gap-4 border-b border-border bg-muted/50 px-4 py-2 text-caption font-medium min-[981px]:grid">
+                    <span>工作台</span><span>使用的数据源</span><span>修改时间</span>
                 </div>
                 {content()}
                 {pages > 1 && <div className="flex items-center justify-end gap-3 border-t p-2">
@@ -83,9 +86,7 @@ export function WorkspaceCatalog({ onCreate, onOpen }: { onCreate: () => void; o
                     <Button variant="outline" size="sm" disabled={page + 1 >= pages} onClick={() => setPageIndex(page + 1)}>下一页</Button>
                 </div>}
             </div>
-            <p className="mt-3 flex items-start gap-1.5 text-caption text-muted-foreground">
-                <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />工作台的重命名、复制和删除入口暂未接入，保留用于后续开发。
-            </p>
+            </>}
         </PageContainer>
     )
 }
@@ -105,7 +106,7 @@ const WorkspaceCatalogRow = memo(function WorkspaceCatalogRow({
     const bound = sources?.filter((source) => ids.has(source.id)) ?? []
     const { title, description } = workspace
     return (
-        <li className="grid items-center gap-3 px-3 py-3 transition-colors hover:bg-accent min-[981px]:grid-cols-[minmax(0,1fr)_minmax(0,320px)_120px_104px] min-[981px]:gap-4 min-[981px]:px-4">
+        <li className="grid items-center gap-3 px-3 py-3 transition-colors hover:bg-accent min-[981px]:grid-cols-[minmax(0,1fr)_minmax(0,320px)_120px] min-[981px]:gap-4 min-[981px]:px-4">
             <div className="flex min-w-0 items-center gap-3">
                 <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-primary/10 text-primary">
                     <LayoutGrid className="size-4" aria-hidden="true" />
@@ -134,17 +135,6 @@ const WorkspaceCatalogRow = memo(function WorkspaceCatalogRow({
             <span className="text-caption text-muted-foreground tabular-nums">
                 <span className="min-[981px]:hidden">修改于 </span>{formatDateTime(workspace.updatedAt)}
             </span>
-            <div className="flex items-center gap-0.5 min-[981px]:justify-end">
-                <Button type="button" variant="ghost" size="icon-sm" aria-label={`重命名 ${title}（待接入）`} title="待接入" disabled>
-                    <Pencil aria-hidden="true" />
-                </Button>
-                <Button type="button" variant="ghost" size="icon-sm" aria-label={`复制 ${title}（待接入）`} title="待接入" disabled>
-                    <Copy aria-hidden="true" />
-                </Button>
-                <Button type="button" variant="ghost" size="icon-sm" aria-label={`删除 ${title}（待接入）`} title="待接入" disabled>
-                    <Trash2 aria-hidden="true" />
-                </Button>
-            </div>
         </li>
     )
 })

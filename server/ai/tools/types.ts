@@ -1,4 +1,5 @@
-import type { Tool, ToolSet } from "ai"
+import type { ReadAction } from "../../actions/read-catalog.js"
+import type { Tool } from "ai"
 import type { z } from "zod"
 import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
 import type { DatasourceColumn, DatasourceTable } from "../../../shared/schemas/datasource-metadata.js"
@@ -30,6 +31,7 @@ export type WorkspaceToolDefinition<Name extends string, Schema extends z.ZodTyp
 
 export type WorkspaceToolSource = {
     id: string
+    actions?: readonly ReadAction[]
     tables: readonly Pick<DatasourceTable, "name" | "kind" | "description">[]
 }
 
@@ -46,7 +48,8 @@ export type WorkspaceToolDataset = {
 }
 
 export type WorkspaceDraftIssue = {
-    code: "invalid_document" | "invalid_filter" | "invalid_binding" | "unconfirmed_filter_value"
+    repairable?: true
+    code: "invalid_document" | "invalid_filter" | "invalid_binding" | "unconfirmed_filter_value" | "unconfirmed_query_value"
     path: readonly (string | number)[]
     message: string
 }
@@ -54,21 +57,15 @@ export type WorkspaceDraftIssue = {
 export type WorkspaceToolContext = {
     sources: readonly WorkspaceToolSource[]
     getDataset(sourceId: string, tableName: string): WorkspaceToolDataset | undefined
-    validate(document: unknown): readonly WorkspaceDraftIssue[]
+    recordAction?(action: ReadAction): void
+    recordPage?(id: string, table: string, columns: string[], relations: WorkspaceToolDataset["relations"]): void
+    observedColumns?(id: string, table: string): ReadonlySet<string> | undefined
+    describeWorkspace?(): unknown
+    propose?(input: import("../schemas/workspace-tool-input.js").Proposal): readonly WorkspaceDraftIssue[]
 }
-
-export type WorkspaceToolName = "list_datasets" | "describe_dataset" | "list_workspace_capabilities" | "validate_workspace_draft" | "validate_count_edit"
 
 export type WorkspaceToolEvent = {
-    tool: WorkspaceToolName | "unknown_tool"
+    tool: string
     code: "ok" | WorkspaceToolError
     elapsedMs: number
-}
-
-export type WorkspaceToolRuntime = {
-    tools: ToolSet
-    exhausted(): boolean
-    wasExceeded(): boolean
-    reportMalformed(name: string): void
-    reportBudgetExceeded(name?: string): void
 }

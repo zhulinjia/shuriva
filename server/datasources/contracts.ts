@@ -1,4 +1,5 @@
 import type { WorkspaceQueryRow as QueryRow } from "../../shared/schemas/workspace-results.js"
+import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { DatasourceInput } from "../../shared/schemas/datasource.js"
 import type { DatasourceTable, SchemaRead } from "../../shared/schemas/datasource-metadata.js"
 
@@ -9,6 +10,13 @@ export type QueryParameter = string | number | boolean | null
 export type CompiledQuery = { sql: string; parameters: QueryParameter[] }
 export type QueryResultMode = "rows" | "count"
 export type RowIdentity = { field: string; value: string | number }
+/** Built by the workspace runtime, never part of an incoming query document. */
+export type ParentConstraint = {
+    query: WorkspaceQuery
+    key: string | number
+    relationId: string
+    mappingFingerprint: string
+}
 export type { QueryRow }
 
 export type QueryExecutionOptions = { signal?: AbortSignal; pageInfo?: boolean }

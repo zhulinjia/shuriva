@@ -1,3 +1,4 @@
+import { assistantInput } from "../fixtures/assistant-input.js"
 import { strict as assert } from "node:assert"
 import { readFile } from "node:fs/promises"
 import { createServer } from "node:http"
@@ -252,9 +253,10 @@ test("a generation failure preserves the saved workspace and returns the same sa
     })
     const failed = await app.inject({
         method: "POST",
-        url: "/api/ai/generate",
+        url: "/api/assistant/turns",
         headers: { ...WRITE_HEADERS, cookie },
-        payload: { instruction: "Change the title", datasourceIds: [sourceId], current },
+        payload: assistantInput({ instruction: "Change the title", datasourceIds: [sourceId], current: saved.json().document },
+            { provider: "custom", serviceId: "custom", modelId: "model", serviceRevision: 1 }),
     })
     assert.equal(failed.statusCode, 502)
     assert.equal(failed.json().code, "ai_authentication_failed")

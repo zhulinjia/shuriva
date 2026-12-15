@@ -19,43 +19,9 @@ type Props = {
 const selectClass = "h-9 min-w-0 w-full rounded-md border bg-background px-2 text-sm"
 
 export const SourceRelations = memo(function SourceRelations({ table, tables, relations, onChange, fileSourceId }: Props) {
-    const [targetName, setTargetName] = useState("")
-    const [mappings, setMappings] = useState([{ from: "", to: "" }])
-    const [description, setDescription] = useState("")
     const [showForm, setShowForm] = useState(false)
-    const [error, setError] = useState("")
-    const target = tables.find((item) => item.name === targetName)
     const confirmed = relations.filter((relation) => relation.fromTable === table.name)
     const databaseRelations = table.relations ?? []
-    const preview = useMutation({
-        mutationFn: ({ id, relation }: { id: string; relation: FileRelationMapping }) => previewFileRelation(id, relation),
-    })
-    const currentPreview = preview.variables?.relation.toTable === targetName && preview.variables.relation.mappings === mappings
-    const stats = currentPreview ? preview.data : undefined
-    const invalidTarget = stats && (stats.duplicateKeys > 0 || stats.emptyTargetKeys > 0)
-    const addRelation = () => {
-        if (
-            !target ||
-            mappings.some((mapping) => !mapping.from || !mapping.to) ||
-            new Set(mappings.map((mapping) => mapping.from)).size !== mappings.length ||
-            new Set(mappings.map((mapping) => mapping.to)).size !== mappings.length
-        ) {
-            setError("请选择目标表及每组不同的关联字段。")
-            return
-        }
-        if (fileSourceId && !stats) {
-            setError("")
-            preview.mutate({ id: fileSourceId, relation: { fromTable: table.name, toTable: target.name, mappings } })
-            return
-        }
-        if (invalidTarget) return
-        onChange([...relations, { id: createClientId(), fromTable: table.name, toTable: target.name, mappings, description }])
-        setMappings([{ from: "", to: "" }])
-        setDescription("")
-        setTargetName("")
-        setError("")
-        setShowForm(false)
-    }
     return (
         <section className="rounded-lg border bg-card p-4 md:p-5">
             <div className="flex flex-wrap items-start justify-between gap-3">
@@ -64,7 +30,7 @@ export const SourceRelations = memo(function SourceRelations({ table, tables, re
                     <p className="mt-1 text-xs text-muted-foreground">
                         {fileSourceId
                             ? "按字段匹配同一数据源中的两张表。保存关系后，工作台可以从每一行查找对应的目标记录。"
-                            : "数据库定义和用户确认的关系用于帮助 AI 理解；当前尚不支持多表查询。"}
+                            : "每次查询可使用同一数据源内的一条数据库外键或已确认的关系。关联字段类型须相容，并匹配目标表的完整主键。"}
                     </p>
                 </div>
                 <Button variant="outline" size="sm" onClick={() => setShowForm((value) => !value)}>
@@ -130,130 +96,198 @@ export const SourceRelations = memo(function SourceRelations({ table, tables, re
                     </div>
                 )
             })}
-            {showForm && (
-                <fieldset disabled={preview.isPending} className="mt-4 min-w-0 space-y-3 rounded-md border bg-muted/20 p-3">
-                    <label className="grid gap-1.5 text-sm">
-                        目标表
+            <AddRelationForm
+                open={showForm}
+                table={table}
+                tables={tables}
+                fileSourceId={fileSourceId}
+                onAdd={(relation) => {
+                    onChange([...relations, relation])
+                    setShowForm(false)
+                }}
+            />
+        </section>
+    )
+})
+
+function AddRelationForm({
+    open,
+    table,
+    tables,
+    fileSourceId,
+    onAdd,
+}: Pick<Props, "table" | "tables" | "fileSourceId"> & {
+    open: boolean
+    onAdd: (relation: Props["relations"][number]) => void
+}) {
+    const [targetName, setTargetName] = useState("")
+    const [mappings, setMappings] = useState([{ from: "", to: "" }])
+    const [description, setDescription] = useState("")
+    const [error, setError] = useState("")
+    const target = tables.find((item) => item.name === targetName)
+    const preview = useMutation({
+        mutationFn: ({ id, relation }: { id: string; relation: FileRelationMapping }) => previewFileRelation(id, relation),
+    })
+    const currentPreview = preview.variables?.relation.toTable === targetName && preview.variables.relation.mappings === mappings
+    const stats = currentPreview ? preview.data : undefined
+    const invalidTarget = stats && (stats.duplicateKeys > 0 || stats.emptyTargetKeys > 0)
+    // Keep the draft and its preview when the user closes and reopens the form.
+    if (!open) return null
+
+    function selectTarget(next: string) {
+        setTargetName(next)
+        const targetColumns = new Set(tables.find((item) => item.name === next)?.columns.map((column) => column.name))
+        const matches = fileSourceId ? table.columns.filter((column) => targetColumns.has(column.name)) : []
+        const suggested = matches.length === 1 ? matches[0].name : ""
+        setMappings([{ from: suggested, to: suggested }])
+        setError("")
+    }
+
+    const addRelation = () => {
+        if (
+            !target ||
+            mappings.some((mapping) => !mapping.from || !mapping.to) ||
+            new Set(mappings.map((mapping) => mapping.from)).size !== mappings.length ||
+            new Set(mappings.map((mapping) => mapping.to)).size !== mappings.length
+        ) {
+            setError("请选择目标表及每组不同的关联字段。")
+            return
+        }
+        if (fileSourceId && !stats) {
+            setError("")
+            preview.mutate({ id: fileSourceId, relation: { fromTable: table.name, toTable: target.name, mappings } })
+            return
+        }
+        if (invalidTarget) return
+        onAdd({ id: createClientId(), fromTable: table.name, toTable: target.name, mappings, description })
+        setMappings([{ from: "", to: "" }])
+        setDescription("")
+        setTargetName("")
+        setError("")
+    }
+    return (
+        <fieldset disabled={preview.isPending} className="mt-4 min-w-0 space-y-3 rounded-md border bg-muted/20 p-3">
+            <label className="grid gap-1.5 text-sm">
+                目标表
+                <select
+                    aria-label="目标表"
+                    className={selectClass}
+                    value={targetName}
+                    onChange={(event) => selectTarget(event.target.value)}
+                >
+                    <option value="">选择目标表</option>
+                    {tables.filter((item) => !fileSourceId || item.name !== table.name).map((item) => (
+                        <option key={item.name} value={item.name}>
+                            {item.name}
+                        </option>
+                    ))}
+                </select>
+            </label>
+            <RelationMappings table={table} target={target} mappings={mappings} onChange={setMappings} />
+            <label className="grid gap-1.5 text-sm">
+                关系说明（选填）
+                <Input
+                    maxLength={1500}
+                    placeholder="例如：订单属于对应的客户"
+                    value={description}
+                    onChange={(event) => setDescription(event.target.value)}
+                />
+            </label>
+            {error && (
+                <p role="alert" className="text-sm text-destructive">
+                    {error}
+                </p>
+            )}
+            {stats && (
+                <div role="status" className="space-y-1 rounded-md border bg-background p-3 text-sm">
+                    <p>来源共 {stats.sourceRows} 行，已匹配 {stats.matchedRows} 行，未匹配 {stats.unmatchedRows} 行，关联字段为空 {stats.emptyRows} 行。</p>
+                    {invalidTarget ? (
+                        <p className="break-words text-destructive">
+                            目标字段有 {stats.duplicateKeys} 组重复值、{stats.emptyTargetKeys} 行空值。请修正目标表，或调整关联字段后重新预览。
+                            {stats.duplicateExamples?.length ? `重复值示例：${stats.duplicateExamples.map((values) => values.join(" / ")).join("、")}。` : ""}
+                        </p>
+                    ) : <p className="text-muted-foreground">目标键唯一。未匹配的来源行会保留。</p>}
+                </div>
+            )}
+            {currentPreview && preview.isError && (
+                <p role="alert" className="text-sm text-destructive">{apiErrorMessage(preview.error, "关系预览失败，请重试。")}</p>
+            )}
+            <Button onClick={addRelation} disabled={!!invalidTarget || preview.isPending}>
+                {preview.isPending ? "正在检查匹配…" : fileSourceId && !stats ? "预览匹配" : "确认添加关系"}
+            </Button>
+        </fieldset>
+    )
+}
+
+function RelationMappings({
+    table,
+    target,
+    mappings,
+    onChange,
+}: {
+    table: DatasourceTable
+    target?: DatasourceTable
+    mappings: FileRelationMapping["mappings"]
+    onChange: (mappings: FileRelationMapping["mappings"]) => void
+}) {
+    function update(index: number, field: "from" | "to", value: string) {
+        onChange(mappings.map((item, position) => (position === index ? { ...item, [field]: value } : item)))
+    }
+    return (
+        <>
+            {mappings.map((mapping, index) => (
+                <div key={index} className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+                    <label className="grid gap-1 text-xs text-muted-foreground">
+                        本表字段
                         <select
-                            aria-label="目标表"
                             className={selectClass}
-                            value={targetName}
-                            onChange={(event) => {
-                                const next = event.target.value
-                                setTargetName(next)
-                                const targetColumns = new Set(tables.find((item) => item.name === next)?.columns.map((column) => column.name))
-                                const matches = fileSourceId ? table.columns.filter((column) => targetColumns.has(column.name)) : []
-                                const suggested = matches.length === 1 ? matches[0].name : ""
-                                setMappings([{ from: suggested, to: suggested }])
-                                setError("")
-                            }}
+                            aria-label={`第 ${index + 1} 组本表字段`}
+                            value={mapping.from}
+                            onChange={(event) => update(index, "from", event.target.value)}
                         >
-                            <option value="">选择目标表</option>
-                            {tables.filter((item) => !fileSourceId || item.name !== table.name).map((item) => (
-                                <option key={item.name} value={item.name}>
-                                    {item.name}
+                            <option value="">选择字段</option>
+                            {table.columns.map((column) => (
+                                <option key={column.name} value={column.name}>
+                                    {column.name}
                                 </option>
                             ))}
                         </select>
                     </label>
-                    {mappings.map((mapping, index) => (
-                        <div key={index} className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
-                            <label className="grid gap-1 text-xs text-muted-foreground">
-                                本表字段
-                                <select
-                                    className={selectClass}
-                                    aria-label={`第 ${index + 1} 组本表字段`}
-                                    value={mapping.from}
-                                    onChange={(event) =>
-                                        setMappings(
-                                            mappings.map((item, position) =>
-                                                position === index ? { ...item, from: event.target.value } : item,
-                                            ),
-                                        )
-                                    }
-                                >
-                                    <option value="">选择字段</option>
-                                    {table.columns.map((column) => (
-                                        <option key={column.name} value={column.name}>
-                                            {column.name}
-                                        </option>
-                                    ))}
-                                </select>
-                            </label>
-                            <label className="grid gap-1 text-xs text-muted-foreground">
-                                目标表字段
-                                <select
-                                    className={selectClass}
-                                    aria-label={`第 ${index + 1} 组目标表字段`}
-                                    value={mapping.to}
-                                    onChange={(event) =>
-                                        setMappings(
-                                            mappings.map((item, position) =>
-                                                position === index ? { ...item, to: event.target.value } : item,
-                                            ),
-                                        )
-                                    }
-                                >
-                                    <option value="">选择字段</option>
-                                    {target?.columns.map((column) => (
-                                        <option key={column.name} value={column.name}>
-                                            {column.name}
-                                        </option>
-                                    ))}
-                                </select>
-                            </label>
-                            {mappings.length > 1 && (
-                                <Button
-                                    variant="ghost"
-                                    className="self-end"
-                                    onClick={() => setMappings(mappings.filter((_, position) => position !== index))}
-                                >
-                                    移除
-                                </Button>
-                            )}
-                        </div>
-                    ))}
-                    <Button
-                        variant="ghost"
-                        size="sm"
-                        disabled={mappings.length >= 20}
-                        onClick={() => setMappings([...mappings, { from: "", to: "" }])}
-                    >
-                        添加一组字段
-                    </Button>
-                    <label className="grid gap-1.5 text-sm">
-                        关系说明（选填）
-                        <Input
-                            maxLength={1500}
-                            placeholder="例如：订单属于对应的客户"
-                            value={description}
-                            onChange={(event) => setDescription(event.target.value)}
-                        />
+                    <label className="grid gap-1 text-xs text-muted-foreground">
+                        目标表字段
+                        <select
+                            className={selectClass}
+                            aria-label={`第 ${index + 1} 组目标表字段`}
+                            value={mapping.to}
+                            onChange={(event) => update(index, "to", event.target.value)}
+                        >
+                            <option value="">选择字段</option>
+                            {target?.columns.map((column) => (
+                                <option key={column.name} value={column.name}>
+                                    {column.name}
+                                </option>
+                            ))}
+                        </select>
                     </label>
-                    {error && (
-                        <p role="alert" className="text-sm text-destructive">
-                            {error}
-                        </p>
+                    {mappings.length > 1 && (
+                        <Button
+                            variant="ghost"
+                            className="self-end"
+                            onClick={() => onChange(mappings.filter((_, position) => position !== index))}
+                        >
+                            移除
+                        </Button>
                     )}
-                    {stats && (
-                        <div role="status" className="space-y-1 rounded-md border bg-background p-3 text-sm">
-                            <p>来源共 {stats.sourceRows} 行，已匹配 {stats.matchedRows} 行，未匹配 {stats.unmatchedRows} 行，关联字段为空 {stats.emptyRows} 行。</p>
-                            {invalidTarget ? (
-                                <p className="break-words text-destructive">
-                                    目标字段有 {stats.duplicateKeys} 组重复值、{stats.emptyTargetKeys} 行空值。请修正目标表，或调整关联字段后重新预览。
-                                    {stats.duplicateExamples?.length ? `重复值示例：${stats.duplicateExamples.map((values) => values.join(" / ")).join("、")}。` : ""}
-                                </p>
-                            ) : <p className="text-muted-foreground">目标键唯一。未匹配的来源行会保留。</p>}
-                        </div>
-                    )}
-                    {currentPreview && preview.isError && (
-                        <p role="alert" className="text-sm text-destructive">{apiErrorMessage(preview.error, "关系预览失败，请重试。")}</p>
-                    )}
-                    <Button onClick={addRelation} disabled={!!invalidTarget || preview.isPending}>
-                        {preview.isPending ? "正在检查匹配…" : fileSourceId && !stats ? "预览匹配" : "确认添加关系"}
-                    </Button>
-                </fieldset>
-            )}
-        </section>
+                </div>
+            ))}
+            <Button
+                variant="ghost"
+                size="sm"
+                disabled={mappings.length >= 20}
+                onClick={() => onChange([...mappings, { from: "", to: "" }])}
+            >
+                添加一组字段
+            </Button>
+        </>
     )
-})
+}

@@ -1,15 +1,18 @@
 import { strict as assert } from "node:assert"
 import { join } from "node:path"
 import Database from "better-sqlite3"
-import type { GenerationInput } from "../shared/schemas/generation.js"
+import type { AssistantBlock } from "../shared/schemas/assistant-turn.js"
+import type { assistantInput } from "./fixtures/assistant-input.js"
 import type { DatasourceService } from "../server/datasources/service.js"
 import { workspaceDocumentSchema, type WorkspaceDocument, type WorkspaceQuery } from "../shared/schemas/workspace.js"
 
 export type WorkspacePromptEvalCase = {
     id: string
-    input: GenerationInput
-    verify(document: WorkspaceDocument): void | Promise<void>
-}
+    input: Parameters<typeof assistantInput>[0]
+} & (
+    | { verify(document: WorkspaceDocument, blocks: AssistantBlock[]): void | Promise<void> }
+    | { verifyAnswer(blocks: AssistantBlock[]): void }
+)
 
 async function registerSqlite(sources: DatasourceService, path: string, name: string, setup: string): Promise<string> {
     const db = new Database(path)
@@ -87,6 +90,20 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
             ('SKU-004', '样例丁', 20);
     `)
 
+    const ledger = await registerSqlite(sources, join(directory, "prompt-ledger.sqlite"), "虚构账户", `
+        CREATE TABLE wallet_events (seq INTEGER PRIMARY KEY, owner_key TEXT NOT NULL, outcome TEXT NOT NULL);
+        INSERT INTO wallet_events VALUES (1,'A17','C'), (2,'A17','C'), (3,'B13','R'), (4,'C21','C');
+    `)
+    await sources.updateMetadata(ledger, {
+        revision: 0,
+        tables: [{ name: "wallet_events", description: "账户充值流水，充值的人仅计成功入账者。", columns: [
+            { name: "owner_key", description: "充值用户唯一标识" },
+            { name: "outcome", description: "C 表示成功入账，R 表示已退回。" },
+        ] }],
+        relations: [],
+        aiScope: { mode: "all", tables: [] },
+    })
+
     const current = workspaceDocumentSchema.parse({
         version: 1,
         title: "现有订单表",
@@ -106,6 +123,42 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
     })
 
     return [
+        {
+            id: "distinct-people",
+            input: { datasourceIds: [ledger], instruction: "我想查查有哪些充值的人" },
+            async verify(document, blocks) {
+                const result = blocks.find((block) => block.kind === "draft")
+                assert.ok(result?.presentation === "live")
+                const query = verifyTable(document, ledger, "wallet_events", ["owner_key"])
+                assert.ok(query.distinct || query.groupBy?.includes("owner_key"))
+                await verifyRows(sources, query, "owner_key", ["A17", "C21"])
+            },
+        },
+        {
+            id: "unseen-data-dictionary",
+            input: {
+                datasourceIds: [members],
+                instruction: "帮新同事写一段资料字典，列出会员资料能用于核对身份的列及其数据类型。只给出依据和解释，先别建工作台。",
+            },
+            verifyAnswer(blocks) {
+                const evidence = blocks.filter((block) => block.kind === "evidence")
+                assert.ok(JSON.stringify(evidence).includes("card_number"))
+                assert.ok(!JSON.stringify(blocks).includes("internal_note"))
+                assert.ok(blocks.some((block) => block.kind === "text" && block.refs.some((id) => evidence.some((e) => e.ref === id))))
+            },
+        },
+        {
+            id: "unseen-mixed-goal",
+            input: {
+                datasourceIds: [inventory],
+                instruction: "告诉我存货数量列的实际类型，顺便做一张显示商品名称、库存数量和 SKU 的清单供我以后使用。",
+            },
+            async verify(document, blocks) {
+                const query = verifyTable(document, inventory, "inventory_items", ["sku", "item_name", "on_hand"])
+                await verifyRows(sources, query, "sku", ["SKU-001", "SKU-002", "SKU-003", "SKU-004"])
+                assert.ok(blocks.some((b) => b.kind === "text" && b.refs.length > 0 && /int|整数/i.test(b.text)))
+            },
+        },
         {
             id: "order-lookup",
             input: {
@@ -148,21 +201,23 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
             },
         },
         {
-            id: "unsupported-chart",
+            id: "order-trend",
             input: {
                 datasourceIds: [orders],
-                instruction: "列一张订单明细表，显示订单号和金额，再加一张按下单日期看的趋势图。",
+                instruction: "列一张订单明细表，显示订单号和金额，再加一张按下单日期汇总金额的折线图。",
             },
             async verify(document) {
-                const query = verifyTable(document, orders, "sales_orders", ["order_number", "total_amount"])
-                assert.ok(
-                    document.components.some(
-                        (component) =>
-                            component.type === "placeholder" && /趋势|图表|折线/.test(`${component.title} ${component.description}`),
-                    ),
-                    "趋势图应标记为暂未支持",
-                )
-                await verifyRows(sources, query, "order_number", ["ORD-001", "ORD-002", "ORD-0020"])
+                const table = document.components.find(({ type }) => type === "table")
+                const chart = document.components.find(({ type }) => type === "chart")
+                assert.ok(table?.type === "table" && chart?.type === "chart" && chart.chartType === "line")
+                const rows = document.queries.find(({ id }) => id === table.queryId)
+                const trend = document.queries.find(({ id }) => id === chart.queryId)
+                assert.ok(rows && trend && rows.id !== trend.id)
+                await verifyRows(sources, rows, "order_number", ["ORD-001", "ORD-002", "ORD-0020"])
+                const data = await sources.execute(trend)
+                assert.deepEqual(data.map((row) => [row[chart.xField], Number(row[chart.yField])]).sort(), [
+                    ["2026-05-01", 122.5], ["2026-05-03", 25],
+                ])
             },
         },
         {

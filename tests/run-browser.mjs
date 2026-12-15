@@ -18,7 +18,7 @@ for (const file of cases) {
         const data = await mkdtemp(join(tmpdir(), "shuriva-browser-"))
         const fixture = fork(join(dir, "browser-fixture.ts"), [], {
             execArgv: ["--import", "tsx"],
-            env: { ...process.env, SHURIVA_BROWSER_FIXTURE_DIR: data, SHURIVA_BROWSER_FIXTURE_PORT: "0" },
+            env: { ...process.env, SHURIVA_BROWSER_FIXTURE_DIR: data, SHURIVA_BROWSER_SCENARIO: file },
             stdio: ["ignore", "ignore", "inherit", "ipc"],
         })
         const exited = once(fixture, "exit")

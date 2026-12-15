@@ -27,7 +27,7 @@
 
 | 位置及本职 | 实际代做的决定 | 建议归属与验收 |
 | --- | --- | --- |
-| <a id="b10"></a>**B10　数据源说明编辑页**。负责编辑说明、发起保存并显示反馈。 | 页面在保存后自行比较文件关联，决定何时重置工作台查询缓存；导入回调再次直接重置。它需要了解另一个功能的缓存键和失效条件。[元数据保存](../../../src/app/community/datasources/source-metadata.tsx#L52) · [导入回调](../../../src/app/community/datasources/source-metadata.tsx#L110) · [工作台查询](../../../src/app/community/workspaces/runtime/workspace-runtime-components.tsx#L274) | 将“文件内容替换或关联变更后怎样刷新结果”放入现有 Community 查询协调模块旁的函数，页面报告变更事实。验收改说明、改文件关联和替换文件三种情况，以及其他来源缓存保持有效。[现有查询模块](../../../src/app/community/queries.ts#L11) |
+| <a id="b10"></a>**B10　数据源说明编辑页**。负责编辑说明、发起保存并显示反馈。 | 页面在保存后自行比较文件关联，决定何时重置工作台查询缓存；导入回调再次直接重置。它需要了解另一个功能的缓存键和失效条件。[元数据保存](../../../src/app/community/datasources/source-metadata.tsx#L52) · [导入回调](../../../src/app/community/datasources/source-metadata.tsx#L110) · [工作台查询](../../../src/app/community/workspaces/runtime/use-workspace-component.ts) | 将“文件内容替换或关联变更后怎样刷新结果”放入现有 Community 查询协调模块旁的函数，页面报告变更事实。验收改说明、改文件关联和替换文件三种情况，以及其他来源缓存保持有效。[现有查询模块](../../../src/app/community/queries.ts#L11) |
 | <a id="b11"></a>**B11　基础侧栏控件**。负责开合状态、布局及通知调用者。 | 桌面侧栏的 `setOpen` 在受控和非受控分支之后都写入固定名称、根路径、七天有效期的 Cookie。两个应用壳层均按默认值挂载。对 src、server、shared、tests 的检索仅发现这处 Cookie 定义与写入，未找到读取方。[控件](../../../src/components/ui/sidebar.tsx#L76) · [Community 壳层](../../../src/app/community/community-app.tsx#L76) · [演示壳层](../../../src/app/layout/app-shell.tsx#L14) | 基础控件提供现有 `open/onOpenChange` 接口。删除没有消费者的持久化写入；若产品需要记住布局，由使用它的壳层定义保存和恢复。验收点击侧栏只触发预期开合与回调，持久化行为可单独验证。 |
 | <a id="b12"></a>**B12　设计演示编辑页**。负责发送用户指令、展示处理状态和渲染草稿。 | 发送回调自己匹配中文指令并修改草稿。创建页已经委派给 Mock 助手。编辑页只匹配“隐藏、移除、去掉”，助手也识别“不要”。在两份相同起始夹具上输入“不要显示手机号”，Chrome 实测编辑页仍勾选显示，使用共享助手的工作台页保存后 showPhone 为 false。[编辑页](../../../src/app/pages/editor-page.tsx#L310) · [Mock 助手](../../../src/services/mock/assistant.ts#L29) · [创建页调用](../../../src/components/create/draft-chat.tsx#L107) | 演示指令解释统一归 Mock 助手，页面负责发起、取消与展示。用相同草稿验证两个入口中的手机号开关、事件来源选择及反馈。这个问题仅属于设计演示。 |
 
@@ -35,7 +35,7 @@
 
 - **路由与登录。** `POST /auth/login` 的方法和路径由路由表定义。登录处理函数解析 HTTP 输入、委派认证、把会话转换成 Cookie；口令校验和会话签发由认证用例处理。处理函数调用认证服务符合它的本职。路径变化应改路由定义，认证规则变化应改认证用例。[路由表](../../../server/routes/index.ts#L45) · [登录处理函数](../../../server/routes/auth/login.ts#L8) · [认证用例](../../../server/auth/session.ts#L55)
 - **工作台与数据源。** 保存工作台时，用例在事务里协调工作台版本和来源绑定。把实际的数据源检查委派给来源模块，正是保存用例应做的协调。[保存用例](../../../server/workspaces/service.ts#L11)
-- **协议的生产者与消费者。** SQLite 文件关联查询写入“是否匹配”的返回字段，前端读取同一字段以区分未匹配和已匹配的空值。字段命名属于双方共同使用的查询结果契约，可以放在共享层。[契约](../../../shared/file-lookup.ts) · [生产者](../../../server/datasources/query.ts#L84) · [消费者](../../../src/app/community/workspaces/runtime/workspace-query-content.tsx#L203)
+- **协议的生产者与消费者。** SQLite 文件关联查询写入“是否匹配”的返回字段，前端读取同一字段以区分未匹配和已匹配的空值。字段命名属于双方共同使用的查询结果契约，可以放在共享层。[契约](../../../shared/file-lookup.ts) · [生产者](../../../server/datasources/query.ts#L84) · [消费者](../../../src/components/workspace-blocks/shared/lookup-fields.ts)
 
 ## 证据与边界
 

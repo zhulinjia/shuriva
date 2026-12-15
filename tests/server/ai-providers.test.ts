@@ -1,10 +1,14 @@
 import { strict as assert } from "node:assert"
+import { randomUUID } from "node:crypto"
 import { createServer } from "node:http"
 import type { ServerResponse } from "node:http"
 import { test } from "node:test"
 import type { TestContext } from "node:test"
 import { AI_PROVIDER_PRESETS, initialAiModels } from "../../shared/ai-settings.js"
+import { aiProvidersStateSchema } from "../../shared/schemas/ai-settings.js"
+import { readAiConfig } from "../../server/ai/config-store.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { assistantInput } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
@@ -27,7 +31,36 @@ function textContent(content: MessageContent | undefined): string {
     return typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join("")
 }
 
+const assistantUrl = "/api/assistant/turns"
+function turnPayload(sourceId: string, settings: unknown, overrides: Record<string, unknown> = {}) {
+    const state = aiProvidersStateSchema.parse(settings)
+    const active = state.providers.find((item) => item.configured && item.serviceId === state.activeServiceId)
+    assert.ok(active?.configured)
+    const selected = state.providers.find((item) => item.configured && item.serviceId === (overrides.serviceId ?? overrides.provider))
+    const profile = selected?.configured ? selected : active
+    return assistantInput({ instruction: "Show records", datasourceIds: [sourceId] }, {
+        provider: profile.provider,
+        serviceId: profile.serviceId,
+        serviceRevision: profile.revision,
+        modelId: profile.defaultModel,
+        ...overrides,
+    })
+}
+
 function reply(response: ServerResponse, call: ModelCall, output: unknown): void {
+    if (output && typeof output === "object" && "kind" in output) {
+        if (!call.path?.endsWith("/messages") && call.body.tools?.some(({ function: fn }) => fn.name === "finish_turn")) {
+            const native = "tool" in output && "args" in output
+                ? chatToolReply(output.args, String(output.tool))
+                : chatToolReply({ blocks: "blocks" in output ? output.blocks : [] }, "finish_turn")
+            response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(native))
+            return
+        }
+        if (call.path?.endsWith("/messages") && "args" in output) {
+            const { args, ...rest } = output
+            output = { ...rest, argsJson: JSON.stringify(args) }
+        }
+    }
     response.writeHead(200, { "content-type": "application/json" })
     response.end(
         JSON.stringify(
@@ -96,7 +129,7 @@ test("each preset uses its own protocol for connection tests and controlled work
             const cookie = await login()
             const rowName = `private-${provider}-record`
             const sourceId = await createSource(cookie, "private-source", createSqliteFile(provider, [rowName]))
-            const document = documentFor(sourceId)
+            const document = { ...documentFor(sourceId), version: 2 }
             let mode: "normal" | "invalid-workspace" | "unauthorized" | "redirect" = "normal"
             const model = await providerFixture(t, (call, response) => {
                 if (mode === "unauthorized") {
@@ -113,16 +146,19 @@ test("each preset uses its own protocol for connection tests and controlled work
                     return
                 }
                 const user = call.body.messages.find((message) => message.role === "user")
-                const context = JSON.parse(textContent(user?.content)) as { purpose?: string }
-                reply(
-                    response,
-                    call,
-                    context.purpose === "connection_test"
-                        ? { ok: true }
-                        : mode === "invalid-workspace"
-                          ? { ...document, components: [{ id: "bad", type: "html", html: "injected-script" }] }
-                          : document,
-                )
+                const context = JSON.parse(textContent(user?.content)) as { purpose?: string; results?: { ref: string; tool: string }[] }
+                if (context.purpose === "connection_test") return reply(response, call, { ok: true })
+                const evidence = context.results?.find(({ tool }) => tool === "describe_dataset")
+                if (!evidence) return reply(response, call, { kind: "call", tool: "describe_dataset", args: { sourceId, tableName: "records" } })
+                const draft = context.results?.find(({ tool }) => tool === "propose_workspace")
+                if (draft) return reply(response, call, { kind: "finish", blocks: [
+                    { kind: "text", text: "已根据可用字段生成预览。", refs: [evidence.ref] },
+                    { kind: "draft", ref: draft.ref },
+                ] })
+                const candidate = mode === "invalid-workspace"
+                    ? { ...document, components: [{ id: "bad", type: "html", html: "injected-script" }] }
+                    : document
+                reply(response, call, { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate } })
             })
             const settings = {
                 provider,
@@ -174,34 +210,39 @@ test("each preset uses its own protocol for connection tests and controlled work
             const generate = () =>
                 app.inject({
                     method: "POST",
-                    url: "/api/ai/generate",
+                    url: assistantUrl,
                     headers: { ...WRITE_HEADERS, cookie },
-                    payload: { instruction: "Show records", datasourceIds: [sourceId] },
+                    payload: assistantInput({ instruction: "Show records", datasourceIds: [sourceId] }, {
+                        provider, serviceId: provider, modelId: settings.model, serviceRevision: saved.json().revision,
+                    }),
                 })
             const generated = await generate()
             assert.equal(generated.statusCode, 200, generated.body)
-            assert.deepEqual(generated.json().document, workspaceDocumentSchema.parse(document))
+            const draft = generated.json().blocks.find((block: { kind: string }) => block.kind === "draft")
+            assert.deepEqual(draft.document, workspaceDocumentSchema.parse(document))
+            assert.deepEqual(generated.json().blocks.map((block: { kind: string }) => block.kind), ["evidence", "text", "draft"])
+            assert.equal(model.calls.length, 4)
             const generation = model.calls[1]!.body
             assert.ok(!JSON.stringify(generation).includes(rowName))
             if (provider === "openai") {
-                assert.equal(generation.response_format?.type, "json_schema")
-                assert.equal(generation.response_format.json_schema?.strict, false)
-                assert.ok(generation.response_format.json_schema?.schema.properties)
+                assert.ok(generation.tools?.some((tool) => tool.function.name === "describe_dataset"))
+                assert.ok(generation.tools?.some((tool) => tool.function.name === "finish_turn"))
+                assert.equal(generation.tool_choice, "required")
             } else if (provider === "anthropic") {
                 assert.equal(generation.output_config?.format?.type, "json_schema")
             } else {
                 assert.equal(generation.response_format, undefined)
                 assert.equal(generation.tools?.length, 1)
-                assert.equal(generation.tools[0]?.function.name, "submit_workspace_draft")
+                assert.equal(generation.tools[0]?.function.name, "assistant_step")
                 assert.ok(generation.tools[0]?.function.parameters.properties)
-                assert.equal(generation.tool_choice?.function.name, "submit_workspace_draft")
+                assert.equal(generation.tool_choice?.function.name, "assistant_step")
                 if (provider === "deepseek") assert.equal(generation.thinking?.type, "disabled")
             }
             const preview = await app.inject({
                 method: "POST",
                 url: "/api/workspaces/preview",
                 headers: { ...WRITE_HEADERS, cookie },
-                payload: generated.json().document.queries[0],
+                payload: draft.document.queries[0],
             })
             assert.equal(preview.statusCode, 200)
             assert.equal(preview.json().rows[0].name, rowName)
@@ -310,11 +351,10 @@ test("provider profiles persist independently and generation changes only after 
     const { app, storage, login, createSource, createSqliteFile } = await createFixture(t)
     const cookie = await login()
     const sourceId = await createSource(cookie, "records", createSqliteFile("records", ["row"]))
-    const document = documentFor(sourceId)
     const model = await providerFixture(t, (call, response) => {
         const user = call.body.messages.find((message) => message.role === "user")
         const context = JSON.parse(textContent(user?.content)) as { purpose?: string }
-        reply(response, call, context.purpose === "connection_test" ? { ok: true } : document)
+        reply(response, call, context.purpose === "connection_test" ? { ok: true } : { kind: "finish", blocks: [{ kind: "text", text: "请补充说明", refs: [] }] })
     })
     const read = (url = "/api/settings/ai/providers") => app.inject({ method: "GET", url, headers: { cookie } })
     const write = (url: string, payload: object, method: "POST" | "PUT" = "POST") =>
@@ -351,7 +391,7 @@ test("provider profiles persist independently and generation changes only after 
     assert.ok(!profiles.body.includes("apiKey"))
     const stored = storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get() as { value: string }
     assert.ok(!stored.value.includes("secret"))
-    assert.equal((storage.open(stored.value) as { version: number }).version, 3)
+    assert.equal((storage.open(stored.value) as { version: number }).version, 4)
 
     const tested = await write("/api/settings/ai/test", { provider: "anthropic", baseUrl: model.baseUrl, model: "draft-model" })
     assert.equal(tested.statusCode, 200, tested.body)
@@ -361,7 +401,7 @@ test("provider profiles persist independently and generation changes only after 
         (await read()).json().providers.find((profile: { provider: string }) => profile.provider === "anthropic").model,
         "anthropic-model",
     )
-    const generate = () => write("/api/ai/generate", { instruction: "Show records", datasourceIds: [sourceId] })
+    const generate = async () => write(assistantUrl, turnPayload(sourceId, (await read()).json()))
     assert.equal((await generate()).statusCode, 200)
     assert.equal(model.calls.at(-1)?.bearer, "Bearer ds-secret")
     for (const provider of ["openai", "anthropic", "deepseek"] as const) {
@@ -406,11 +446,10 @@ test("all registered model IDs reach their native SDK unchanged and per-request 
     const { app, login, createSource, createSqliteFile } = await createFixture(t)
     const cookie = await login()
     const sourceId = await createSource(cookie, "records", createSqliteFile("records", ["row"]))
-    const document = documentFor(sourceId)
     const model = await providerFixture(t, (call, response) => {
         const user = call.body.messages.find((message) => message.role === "user")
         const context = JSON.parse(textContent(user?.content)) as { purpose?: string }
-        reply(response, call, context.purpose === "connection_test" ? { ok: true } : document)
+        reply(response, call, context.purpose === "connection_test" ? { ok: true } : { kind: "finish", blocks: [{ kind: "text", text: "请补充说明", refs: [] }] })
     })
     const write = (url: string, payload: object, method: "POST" | "PUT" = "POST") =>
         app.inject({ method, url, headers: { ...WRITE_HEADERS, cookie }, payload })
@@ -435,11 +474,7 @@ test("all registered model IDs reach their native SDK unchanged and per-request 
     const beforeSelections = (await read()).json()
     for (const provider of ["deepseek", "openai", "anthropic"] as const) {
         for (const modelId of AI_PROVIDER_PRESETS[provider].models) {
-            const generated = await write("/api/ai/generate", {
-                instruction: "Show records",
-                datasourceIds: [sourceId],
-                aiModel: { provider, modelId },
-            })
+            const generated = await write(assistantUrl, turnPayload(sourceId, beforeSelections, { provider, modelId }))
             assert.equal(generated.statusCode, 200, generated.body)
             assert.equal(model.calls.at(-1)?.body.model, modelId)
             assert.equal(model.calls.at(-1)?.path, provider === "anthropic" ? "/v1/messages" : "/v1/chat/completions")
@@ -453,7 +488,7 @@ test("all registered model IDs reach their native SDK unchanged and per-request 
         }
     }
     assert.deepEqual((await read()).json(), beforeSelections)
-    const generateDefault = () => write("/api/ai/generate", { instruction: "Show records", datasourceIds: [sourceId] })
+    const generateDefault = async () => write(assistantUrl, turnPayload(sourceId, (await read()).json()))
     assert.equal((await generateDefault()).statusCode, 200)
     assert.equal(model.calls.at(-1)?.body.model, "gpt-5.4-mini")
     const profile = { provider: "openai", baseUrl: model.baseUrl, defaultModel: "gpt-5.4", models: initialAiModels("openai"),
@@ -471,7 +506,7 @@ test("all registered model IDs reach their native SDK unchanged and per-request 
         { provider: "custom", modelId: "test-model" },
         { provider: "openai", modelId: "gpt-5.4", baseUrl: "http://do-not-contact.invalid" },
     ]) {
-        const rejected = await write("/api/ai/generate", { instruction: "Show records", datasourceIds: [sourceId], aiModel })
+        const rejected = await write(assistantUrl, turnPayload(sourceId, (await read()).json(), aiModel))
         assert.equal(rejected.statusCode, 400)
     }
     assert.equal(model.calls.length, count, "Rejected selections must not contact any model service")
@@ -512,6 +547,248 @@ test("model lists enforce unique IDs, enabled defaults, endpoint key boundaries 
     assert.deepEqual(storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get(), before)
 })
 
+test("two services with the same endpoint and model ID select independent credentials and defaults", async (t) => {
+    const { app, storage, login, createSource, createSqliteFile } = await createFixture(t)
+    const cookie = await login()
+    const headers = { ...WRITE_HEADERS, cookie }
+    const sourceId = await createSource(cookie, "orders", createSqliteFile("orders", ["sample"]))
+    const model = await providerFixture(t, (call, response) => {
+        const user = call.body.messages.find((message) => message.role === "user")
+        const context = JSON.parse(textContent(user?.content)) as { purpose?: string }
+        reply(response, call, context.purpose === "connection_test" ? { ok: true } : { kind: "finish", blocks: [{ kind: "text", text: "请补充说明", refs: [] }] })
+    })
+    const [first, second] = [randomUUID(), randomUUID()] as const
+    const profile = {
+        provider: "custom",
+        baseUrl: model.baseUrl,
+        defaultModel: "common",
+        models: [{ id: "common", label: "Common", enabled: true }],
+        revision: 0,
+    }
+    const save = (fields: object) =>
+        app.inject({ method: "PUT", url: "/api/settings/ai/providers", headers, payload: { ...profile, ...fields } })
+    const post = (url: string, payload: object) => app.inject({ method: "POST", url, headers, payload })
+    const generate = async (aiModel?: Record<string, unknown>) => {
+        const settings = await app.inject({ method: "GET", url: "/api/settings/ai/providers", headers })
+        return post(assistantUrl, turnPayload(sourceId, settings.json(), aiModel))
+    }
+    const connection = { provider: "custom", baseUrl: model.baseUrl, model: "common" }
+    const testUrl = "/api/settings/ai/test"
+    const activateUrl = "/api/settings/ai/active"
+    const created = await save({ serviceId: first, serviceName: "  Alpha  ", apiKey: "alpha-secret" })
+    assert.equal(created.statusCode, 200)
+    assert.equal(created.json().activeServiceId, first)
+    const beta = { serviceId: second, serviceName: "Beta" }
+    assert.equal((await save(beta)).json().code, "ai_key_required")
+    assert.equal((await post(testUrl, { ...connection, serviceId: second })).json().code, "ai_key_required")
+    assert.equal(model.calls.length, 0)
+    const added = await save({ ...beta, apiKey: "beta-secret" })
+    assert.equal(added.statusCode, 200)
+    assert.doesNotMatch(added.body, /secret|apiKey/)
+    const state = aiProvidersStateSchema.parse(added.json())
+    assert.equal(state.activeServiceId, first)
+    assert.deepEqual(
+        state.providers.filter((item) => item.configured).map((item) => [item.serviceId, item.serviceName, item.revision]),
+        [
+            [first, "Alpha", 1],
+            [second, "Beta", 1],
+        ],
+    )
+    for (const [serviceId, key] of [
+        [first, "alpha-secret"],
+        [second, "beta-secret"],
+    ] as const) {
+        const tested = await post(testUrl, { ...connection, serviceId })
+        assert.equal(tested.statusCode, 200, tested.body)
+        assert.equal(model.calls.at(-1)?.bearer, `Bearer ${key}`)
+        assert.equal((await generate({ provider: "custom", serviceId, modelId: "common" })).statusCode, 200)
+        assert.equal(model.calls.at(-1)?.bearer, `Bearer ${key}`)
+    }
+    assert.equal((await generate()).statusCode, 200)
+    assert.equal(model.calls.at(-1)?.bearer, "Bearer alpha-secret")
+    const switched = await post(activateUrl, { provider: "custom", serviceId: second })
+    assert.equal(switched.json().activeServiceId, second)
+    assert.equal((await generate()).statusCode, 200)
+    assert.equal(model.calls.at(-1)?.bearer, "Bearer beta-secret")
+    assert.equal(readAiConfig(storage)?.apiKey, "beta-secret")
+    const edited = await save({ serviceId: first, serviceName: "Alpha 2", revision: 1, apiKey: "new-alpha-secret" })
+    assert.equal(edited.statusCode, 200)
+    assert.equal(edited.json().activeServiceId, second)
+    assert.equal((await save({ serviceId: first, serviceName: "Alpha", revision: 1 })).statusCode, 409)
+    const unchanged = await save({ ...beta, revision: 1 })
+    assert.equal(unchanged.statusCode, 200)
+    assert.equal((await post(testUrl, { ...connection, serviceId: first })).statusCode, 200)
+    assert.equal(model.calls.at(-1)?.bearer, "Bearer new-alpha-secret")
+    assert.equal((await post(testUrl, { ...connection, serviceId: second })).statusCode, 200)
+    assert.equal(model.calls.at(-1)?.bearer, "Bearer beta-secret")
+})
+
+test("service identity, name and protocol are checked before contacting a model or changing a saved profile", async (t) => {
+    const { app, storage, login, createSource, createSqliteFile } = await createFixture(t)
+    const cookie = await login()
+    const headers = { ...WRITE_HEADERS, cookie }
+    const sourceId = await createSource(cookie, "records", createSqliteFile("records", ["sample"]))
+    const model = await providerFixture(t, (call, response) => reply(response, call, { ok: true }))
+    const serviceId = randomUUID()
+    const payload = {
+        serviceId,
+        serviceName: "Orders",
+        provider: "openai",
+        baseUrl: model.baseUrl,
+        defaultModel: "common",
+        models: [{ id: "common", label: "Common", enabled: true }],
+        apiKey: "orders-secret",
+    }
+    const save = (fields: object) =>
+        app.inject({ method: "PUT", url: "/api/settings/ai/providers", headers, payload: { ...payload, ...fields } })
+    const post = (url: string, body: object) => app.inject({ method: "POST", url, headers, payload: body })
+    assert.equal((await save({})).statusCode, 200)
+    assert.equal(readAiConfig(storage, "openai")?.apiKey, "orders-secret")
+    const stored = () => storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get()
+    const before = stored()
+    for (const serviceName of [" ", "x".repeat(81), undefined]) {
+        assert.equal((await save({ serviceName, serviceId: randomUUID() })).statusCode, 400)
+    }
+    const duplicate = await save({ serviceName: " orders ", serviceId: randomUUID() })
+    assert.equal(duplicate.statusCode, 409)
+    assert.equal(duplicate.json().code, "ai_service_name_conflict")
+    assert.equal((await save({ serviceId: "openai", provider: "custom" })).statusCode, 400)
+    assert.equal((await save({ provider: "custom", revision: 1 })).statusCode, 400)
+    const changedUrl = { baseUrl: model.baseUrl + "/other", apiKey: undefined }
+    assert.equal((await save({ ...changedUrl, revision: 1 })).json().code, "ai_key_endpoint_changed")
+    const testConnection = (fields: object) =>
+        post("/api/settings/ai/test", { provider: "openai", serviceId, baseUrl: model.baseUrl, model: "common", ...fields })
+    assert.equal((await testConnection(changedUrl)).json().code, "ai_key_endpoint_changed")
+    assert.equal((await testConnection({ provider: "custom", apiKey: "fresh-secret" })).statusCode, 400)
+    assert.equal((await testConnection({ serviceId: undefined })).json().code, "ai_service_id_required")
+    for (const selection of [
+        { provider: "custom", serviceId },
+        { provider: "openai", serviceId: randomUUID() },
+        { provider: "openai", serviceId: "not-an-id" },
+    ]) {
+        assert.equal((await post("/api/settings/ai/active", selection)).statusCode, 400)
+        const rejected = await post(assistantUrl, {
+            ...assistantInput({ instruction: "Show records", datasourceIds: [sourceId] }),
+            aiModel: { ...selection, serviceRevision: 1, modelId: "common" },
+        })
+        assert.equal(rejected.statusCode, 400)
+    }
+    assert.equal(model.calls.length, 0)
+    assert.deepEqual(stored(), before)
+})
+
+test("v3 profiles keep their IDs, keys, model lists and revisions alongside a new same-protocol service", async (t) => {
+    const { app, storage, login, createSource, createSqliteFile } = await createFixture(t)
+    const cookie = await login()
+    const headers = { ...WRITE_HEADERS, cookie }
+    const sourceId = await createSource(cookie, "records", createSqliteFile("records", ["sample"]))
+    const model = await providerFixture(t, (call, response) => reply(response, call, { ok: true }))
+    const original = {
+        provider: "custom",
+        baseUrl: model.baseUrl,
+        defaultModel: "a",
+        models: [
+            { id: "a", label: "Primary", enabled: true },
+            { id: "b", label: "Secondary", enabled: false },
+        ],
+        revision: 1,
+    }
+    const previous = storage.seal({
+        version: 3,
+        activeProvider: "custom",
+        profiles: { custom: { ...original, apiKey: "original-secret" } },
+    })
+    storage.db.prepare("INSERT INTO settings(key, value) VALUES ('ai', ?)").run(previous)
+    const read = (url = "/api/settings/ai") => app.inject({ method: "GET", url, headers: { cookie } })
+    const stored = () => storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get() as { value: string }
+    const legacy = aiProvidersStateSchema.parse((await read("/api/settings/ai/providers")).json())
+    assert.equal(legacy.activeServiceId, "custom")
+    const profile = legacy.providers.find((entry) => entry.configured)
+    assert.ok(profile?.configured)
+    assert.equal(profile.serviceId, "custom")
+    assert.equal(profile.serviceName, AI_PROVIDER_PRESETS.custom.label)
+    assert.deepEqual(profile.models, original.models)
+    assert.equal(profile.revision, 1)
+    assert.equal(stored().value, previous)
+    const serviceId = randomUUID()
+    const saved = await app.inject({
+        method: "PUT",
+        url: "/api/settings/ai/providers",
+        headers,
+        payload: { ...original, serviceId, serviceName: "Another", revision: 0, apiKey: "another-secret" },
+    })
+    assert.equal(saved.statusCode, 200)
+    assert.equal(saved.json().activeServiceId, "custom")
+    assert.doesNotMatch(stored().value, /secret/)
+    const activated = await app.inject({
+        method: "POST",
+        url: "/api/settings/ai/active",
+        headers,
+        payload: { provider: "custom", serviceId },
+    })
+    assert.equal(activated.statusCode, 200)
+    const current = await read()
+    assert.equal(current.json().serviceId, serviceId)
+    assert.doesNotMatch(current.body, /secret|apiKey/)
+    const putLegacy = (id?: string) =>
+        app.inject({
+            method: "PUT",
+            url: "/api/settings/ai",
+            headers,
+            payload: { serviceId: id, provider: "custom", baseUrl: original.baseUrl, model: "b", revision: 1 },
+        })
+    assert.equal((await putLegacy()).json().code, "ai_service_id_required")
+    const otherSession = await login()
+    const switchedBack = await app.inject({
+        method: "POST",
+        url: "/api/settings/ai/active",
+        headers: { ...WRITE_HEADERS, cookie: otherSession },
+        payload: { provider: "custom", serviceId: "custom" },
+    })
+    assert.equal(switchedBack.json().activeServiceId, "custom")
+    assert.equal((await read()).json().serviceId, "custom")
+    const beforeStaleWrite = stored().value
+    // An old client drops the UUID it read earlier. Both profiles still have revision 1.
+    const staleWrite = await putLegacy()
+    assert.equal(staleWrite.statusCode, 409)
+    assert.equal(staleWrite.json().code, "ai_service_id_required")
+    const ambiguous = [
+        { method: "PUT", url: "/api/settings/ai/providers", payload: original },
+        { method: "POST", url: "/api/settings/ai/active", payload: { provider: "custom" } },
+        { method: "POST", url: "/api/settings/ai/test", payload: { provider: "custom", baseUrl: model.baseUrl, model: "a" } },
+
+    ] as const
+    for (const request of ambiguous) {
+        const rejected = await app.inject({ ...request, headers })
+        assert.equal(rejected.statusCode, 409, request.url)
+        assert.equal(rejected.json().code, "ai_service_id_required")
+    }
+    assert.equal(model.calls.length, 0)
+    const partialSelection = await app.inject({
+        method: "POST",
+        url: assistantUrl,
+        headers,
+        payload: {
+            ...assistantInput({ instruction: "Show records", datasourceIds: [sourceId] }),
+            aiModel: { provider: "custom", modelId: "a", serviceRevision: 1 },
+        },
+    })
+    assert.equal(partialSelection.statusCode, 400)
+    assert.equal(model.calls.length, 0)
+    assert.equal(stored().value, beforeStaleWrite)
+    const update = await putLegacy(serviceId)
+    assert.equal(update.statusCode, 200)
+    assert.equal(update.json().revision, 2)
+    const upgraded = storage.open(stored().value) as { version: number; profiles: Record<string, typeof original & { apiKey: string }> }
+    assert.equal(upgraded.version, 4)
+    assert.equal(upgraded.profiles.custom?.apiKey, "original-secret")
+    assert.equal(upgraded.profiles.custom?.revision, 1)
+    assert.deepEqual(upgraded.profiles.custom?.models, original.models)
+    assert.equal(upgraded.profiles[serviceId]?.apiKey, "another-secret")
+    assert.equal(upgraded.profiles[serviceId]?.defaultModel, "b")
+    assert.equal((await putLegacy("custom")).statusCode, 200)
+})
+
 test("v2 provider configurations upgrade on write without losing keys, defaults or existing models", async (t) => {
     const { app, storage, login } = await createFixture(t)
     const cookie = await login()
@@ -547,7 +824,7 @@ test("v2 provider configurations upgrade on write without losing keys, defaults 
     assert.equal(saved.statusCode, 200)
     const row = storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get() as { value: string }
     const upgraded = storage.open(row.value) as { version: number; profiles: Record<string, { apiKey: string; defaultModel: string }> }
-    assert.equal(upgraded.version, 3)
+    assert.equal(upgraded.version, 4)
     assert.equal(upgraded.profiles.openai?.apiKey, "openai-secret")
     assert.equal(upgraded.profiles.deepseek?.apiKey, "deepseek-secret")
     assert.equal(upgraded.profiles.openai?.defaultModel, "account-model")

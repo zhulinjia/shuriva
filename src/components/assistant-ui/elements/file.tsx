@@ -1,160 +1,15 @@
 "use client";
 
-import { memo, type FC } from "react";
-import { cva, type VariantProps } from "class-variance-authority";
-import {
-  FileIcon,
-  FileTextIcon,
-  ImageIcon,
-  MusicIcon,
-  VideoIcon,
-  BracesIcon,
-  DownloadIcon,
-} from "lucide-react";
+import { memo } from "react"
+import type { VariantProps } from "class-variance-authority"
+import { fileVariants } from "./element-variants"
+import { DownloadIcon, FileIcon } from "lucide-react"
+import { formatFileSize, getBase64Size, getDataUrlSize, getFileDataKind, getFileHref, getFileLabel, getMimeTypeIcon } from "./file-data"
 import type { FileMessagePartComponent } from "@assistant-ui/react";
 import { cn } from "@/lib/utils";
 import { AudioPlayer, VideoPlayer } from "./media-player";
 
-const fileVariants = cva(
-  "aui-file-root inline-flex items-center gap-3 rounded-lg transition-colors",
-  {
-    variants: {
-      variant: {
-        outline: "border-border hover:bg-muted/50 border",
-        ghost: "hover:bg-muted/50",
-        muted: "bg-muted/50 hover:bg-muted/70",
-      },
-      size: {
-        sm: "px-2.5 py-1.5 text-xs",
-        default: "px-3 py-2 text-sm",
-        lg: "px-4 py-3 text-base",
-      },
-    },
-    defaultVariants: {
-      variant: "outline",
-      size: "default",
-    },
-  },
-);
-
-function getMimeTypeIcon(mimeType: string): FC<{ className?: string }> {
-  const type = mimeType.toLowerCase();
-  if (type.startsWith("image/")) {
-    return ImageIcon;
-  }
-  if (type === "application/pdf") {
-    return FileTextIcon;
-  }
-  if (type === "application/json") {
-    return BracesIcon;
-  }
-  if (type.startsWith("text/")) {
-    return FileTextIcon;
-  }
-  if (type.startsWith("audio/")) {
-    return MusicIcon;
-  }
-  if (type.startsWith("video/")) {
-    return VideoIcon;
-  }
-  return FileIcon;
-}
-
-export type FileDataKind = "data-uri" | "url" | "base64" | "id";
-
-function getFileDataKind(
-  data: string,
-  sourceType?: "url" | "id",
-): FileDataKind {
-  if (sourceType === "url" && /^data:/i.test(data)) return "data-uri";
-  if (sourceType) return sourceType;
-  if (/^data:/i.test(data)) return "data-uri";
-  if (/^(https?:\/\/|blob:)/i.test(data)) return "url";
-  return "base64";
-}
-
-function isUnsafeScheme(data: string): boolean {
-  return (
-    /^[a-z][a-z\d+.-]*:/i.test(data) &&
-    !/^(data:|https?:\/\/|blob:)/i.test(data)
-  );
-}
-
-function getFileHref(
-  data: string,
-  mimeType: string,
-  sourceType?: "url" | "id",
-): string | null {
-  if (isUnsafeScheme(data)) return null;
-  const kind = getFileDataKind(data, sourceType);
-  if (kind === "id") return null;
-  if (kind === "data-uri") return /^data:[^,]*,/i.test(data) ? data : null;
-  if (kind === "url") return /^(https?:\/\/|blob:)/i.test(data) ? data : null;
-  return `data:${mimeType};base64,${data}`;
-}
-
-function getBase64PayloadSize(payload: string): number {
-  const padding = payload.endsWith("==") ? 2 : payload.endsWith("=") ? 1 : 0;
-  const firstNonBase64 = payload.search(/[^A-Za-z\d+/]/);
-  if (
-    (firstNonBase64 !== -1 && firstNonBase64 !== payload.length - padding) ||
-    payload.length % 4 === 1 ||
-    (padding > 0 && payload.length % 4 !== 0)
-  ) {
-    return 0;
-  }
-  return Math.floor((payload.length * 3) / 4) - padding;
-}
-
-function getBase64Size(base64: string): number {
-  const payload = /[\t\n\f\r ]/.test(base64)
-    ? base64.replace(/[\t\n\f\r ]/g, "")
-    : base64;
-  return getBase64PayloadSize(payload);
-}
-
-function getDataUrlSize(data: string): number {
-  const fragment = data.indexOf("#");
-  const end = fragment < 0 ? data.length : fragment;
-  const comma = data.indexOf(",");
-  if (comma < 0 || comma >= end) {
-    return 0;
-  }
-  let payload = data.slice(comma + 1, end);
-  if (/;base64$/i.test(data.slice(0, comma))) {
-    if (/[%\t\n\f\r ]/.test(payload)) {
-      payload = payload
-        .replace(/%([\da-f]{2})/gi, (_match, hex: string) =>
-          String.fromCharCode(Number.parseInt(hex, 16)),
-        )
-        .replace(/[\t\n\f\r ]/g, "");
-    }
-    return getBase64PayloadSize(payload);
-  }
-
-  // Each percent escape is one byte, including octets that are not valid UTF-8.
-  return new TextEncoder().encode(payload.replace(/%[\da-f]{2}/gi, "_"))
-    .byteLength;
-}
-
-function getFileLabel(mimeType: string): string {
-  const subtype = /^[^/;]+\/(?:x-)?(?:[^;+]*\.)?([^;+.\s]+)/.exec(
-    mimeType.toLowerCase(),
-  )?.[1];
-  if (!subtype || subtype === "octet-stream") return "File";
-  if (subtype === "plain") return "Text file";
-  return `${subtype.toUpperCase()} file`;
-}
-
-function formatFileSize(bytes: number): string {
-  if (bytes < 1024) {
-    return `${bytes} B`;
-  }
-  if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`;
-  }
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
+export type { FileDataKind } from "./file-data"
 
 export type FileRootProps = React.ComponentProps<"div"> &
   VariantProps<typeof fileVariants>;
@@ -406,10 +261,4 @@ export {
   FileSize,
   FileDownload,
   FilePlayer,
-  fileVariants,
-  getMimeTypeIcon,
-  getFileDataKind,
-  getFileHref,
-  getBase64Size,
-  formatFileSize,
 };

@@ -10,7 +10,8 @@ import {
   useIsMarkdownCodeBlock,
 } from "@assistant-ui/react-markdown";
 import remarkGfm from "remark-gfm";
-import { type FC, memo, useMemo, useRef } from "react";
+import { type FC, memo, useMemo } from "react"
+import { shallow } from "zustand/shallow"
 import type { TextMessagePartProps } from "@assistant-ui/react";
 import { CheckIcon, CopyIcon } from "lucide-react";
 
@@ -23,48 +24,28 @@ type MarkdownTextProps = Partial<TextMessagePartProps> & {
   componentsByLanguage?: MarkdownTextPrimitiveProps["componentsByLanguage"];
 };
 
-const useShallowStable = <T extends Record<string, unknown> | undefined>(
-  value: T,
-): T => {
-  const ref = useRef(value);
-  if (value !== ref.current) {
-    const prev = ref.current;
-    const stable =
-      value !== undefined &&
-      prev !== undefined &&
-      Object.keys(prev).length === Object.keys(value).length &&
-      Object.keys(value).every((key) => prev[key] === value[key]);
-    if (!stable) ref.current = value;
-  }
-  return ref.current;
-};
+const MarkdownTextImpl: FC<MarkdownTextProps> = ({ components, componentsByLanguage }) => {
+    const markdownComponents = useMemo(() => {
+        if (!components) return defaultComponents
+        return { ...defaultComponents, ...memoizeMarkdownComponents(components) }
+    }, [components])
 
-const MarkdownTextImpl: FC<MarkdownTextProps> = ({
-  components,
-  componentsByLanguage,
-}) => {
-  const stableComponents = useShallowStable(components);
-  const stableComponentsByLanguage = useShallowStable(componentsByLanguage);
-  const markdownComponents = useMemo(() => {
-    if (!stableComponents) return defaultComponents;
-    return {
-      ...defaultComponents,
-      ...memoizeMarkdownComponents(stableComponents),
-    };
-  }, [stableComponents]);
+    return (
+        <MarkdownTextPrimitive
+            remarkPlugins={[remarkGfm]}
+            className="aui-md"
+            components={markdownComponents}
+            componentsByLanguage={componentsByLanguage}
+            defer
+        />
+    )
+}
 
-  return (
-    <MarkdownTextPrimitive
-      remarkPlugins={[remarkGfm]}
-      className="aui-md"
-      components={markdownComponents}
-      componentsByLanguage={stableComponentsByLanguage}
-      defer
-    />
-  );
-};
-
-export const MarkdownText = memo(MarkdownTextImpl);
+// The primitive subscribes to the message text. Only changes to its renderer maps require new wrappers.
+export const MarkdownText = memo(
+    MarkdownTextImpl,
+    (previous, next) => shallow(previous.components, next.components) && shallow(previous.componentsByLanguage, next.componentsByLanguage),
+)
 
 const CodeHeader: FC<CodeHeaderProps> = ({ language, code }) => {
   const { isCopied, copyToClipboard } = useCopyToClipboard();

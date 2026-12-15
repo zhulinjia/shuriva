@@ -5,7 +5,6 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "demo": "pnpm build && node --import tsx tests/browser-fixture.ts",
     "build": "tsc -b && vite build",
     "build:app": "pnpm build && pnpm server:build",
     "server:dev": "tsx watch server/main.ts",
@@ -16,7 +15,13 @@
     "test": "node --import tsx --test tests/server/*.test.ts",
     "test:browser": "node tests/run-browser.mjs",
     "eval:workspace-prompt": "node --import tsx tests/workspace-prompt-eval.ts",
-    "lint": "oxlint && node scripts/check-architecture.mjs",
+    "lint": "oxlint --deny-warnings && node scripts/check-architecture.mjs",
+    "check": "pnpm lint && pnpm typecheck && pnpm test",
+    "check:build": "node scripts/check-client-build.mjs && node scripts/check-server-build.mjs",
+    "check:load": "node --expose-gc scripts/check-workspace-load.mjs",
+    "check:recovery": "node scripts/check-recovery.mjs",
+    "check:databases": "node scripts/check-live-databases.mjs",
+    "check:app": "pnpm check && pnpm build:app && pnpm check:build && pnpm test:browser",
     "preview": "vite preview"
   },
   "dependencies": {

@@ -1,26 +1,35 @@
 // Disposable, loopback-only fixture for browser integration tests; never use in deployment.
-import { existsSync, mkdtempSync } from "node:fs"
-import { tmpdir } from "node:os"
+import { channel } from "node:diagnostics_channel"
+import { existsSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { createServer } from "node:http"
 import { randomUUID } from "node:crypto"
+import { isDeepStrictEqual } from "node:util"
 import Database from "better-sqlite3"
 import { hash } from "argon2"
 import { createApp } from "../server/app.js"
 import { createStorage } from "../server/storage.js"
 import { AiSettingsStore, saveAiConfig } from "../server/ai/config-store.js"
+import { relatedStep } from "./fixtures/related-assistant.js"
+import { analyticsStep } from "./fixtures/analytics-assistant.js"
 import { chatToolReply } from "./fixtures/chat-tool-reply.js"
 import { seedStoreOrders, storeOrderWorkspace } from "./fixtures/store-orders.js"
 
-const dir = process.env.SHURIVA_BROWSER_FIXTURE_DIR
-    ? resolve(process.env.SHURIVA_BROWSER_FIXTURE_DIR)
-    : mkdtempSync(join(tmpdir(), "shuriva-browser-test-"))
+if (!process.send || !process.env.SHURIVA_BROWSER_FIXTURE_DIR) throw new Error("Run browser fixtures with pnpm test:browser")
+const dir = resolve(process.env.SHURIVA_BROWSER_FIXTURE_DIR)
 const path = join(dir, "records.sqlite")
 if (!existsSync(path)) {
     const db = new Database(path)
     db.exec(
         "CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT, status TEXT); INSERT INTO records(name,status) VALUES ('Alpha','new'),('Beta','done'),('Gamma','new')",
     )
+    if (process.env.SHURIVA_BROWSER_SCENARIO === "table-scale.browser.js") {
+        const projection = Array.from({ length: 98 }, (_, index) => "id + " + index + " AS field_" + index)
+        db.exec(`CREATE TABLE wide (id INTEGER PRIMARY KEY, stamp DATETIME, ${projection.map((_, i) => "field_" + i + " INTEGER").join(", ")});
+            INSERT INTO wide
+            WITH RECURSIVE seq(id) AS (VALUES(1) UNION ALL SELECT id + 1 FROM seq WHERE id < 201)
+            SELECT id, printf('2026-01-01 01:02:03.%06d', id) AS stamp, ${projection.join(", ")} FROM seq`)
+    }
     db.close()
 }
 // Older reusable fixtures may already have a records database without the order example.
@@ -45,15 +54,55 @@ if (!existsSync(metadataPath)) {
         CREATE TABLE orders (id INTEGER PRIMARY KEY, tenant_id INTEGER NOT NULL, customer_id INTEGER NOT NULL, amount REAL NOT NULL,
             FOREIGN KEY (tenant_id, customer_id) REFERENCES customers (tenant_id, customer_id));
         CREATE VIEW order_summary AS SELECT id, amount FROM orders;
+        CREATE VIEW wide_fields AS SELECT ${Array.from({ length: 41 }, (_, i) => "id AS field_" + i).join(", ")} FROM orders;
         INSERT INTO customers VALUES (1, 101, '示例客户');
         INSERT INTO orders VALUES (1, 1, 101, 88.5);
     `)
     db.close()
 }
+// Only assistant-records registers this database as a source.
+const paymentPath = join(dir, "payments.sqlite")
+if (!existsSync(paymentPath)) {
+    const db = new Database(paymentPath)
+    db.exec(`
+        CREATE TABLE payments (payment_id INTEGER PRIMARY KEY, user_id TEXT NOT NULL, state TEXT NOT NULL, amount INTEGER, paid_at DATE);
+        INSERT INTO payments (user_id, state, amount, paid_at) VALUES
+            ('member-only-101', 'PAID', 600, '2026-05-01'), ('member-only-101', 'PAID', 900, '2026-05-02'),
+            ('member-only-102', 'FAILED', 9000, '2026-05-01'), ('member-only-103', 'PAID', 500, '2026-05-01'),
+            ('member-only-104', 'PAID', 1000, '2026-05-02');
+    `)
+    db.close()
+}
+// Isolate the relationship toggle from existing fixture databases and user-provided paths.
+const relatedPath = join(dir, `related-${randomUUID()}.sqlite`)
+const relatedDb = new Database(relatedPath)
+relatedDb.exec(`
+    CREATE TABLE members (id INTEGER PRIMARY KEY, nickname TEXT NOT NULL);
+    CREATE TABLE payments (id INTEGER PRIMARY KEY, member_id INTEGER NOT NULL REFERENCES members(id),
+        amount INTEGER NOT NULL, state TEXT NOT NULL, paid_at DATE NOT NULL);
+    INSERT INTO members VALUES (1, '小林'), (2, '小林'), (3, '小周');
+    INSERT INTO payments VALUES
+        (11, 1, 110, 'PAID', '2026-06-01'), (12, 1, 120, 'PAID', '2026-06-02'),
+        (13, 1, 130, 'PAID', '2026-06-03'), (14, 1, 999, 'FAILED', '2026-06-04'),
+        (21, 2, 210, 'PAID', '2026-06-05');
+    ALTER TABLE payments ADD COLUMN referrer_id INTEGER;
+    UPDATE payments SET referrer_id = 3 - member_id;
+`)
+relatedDb.close()
+const catalogPath = join(dir, "catalog.sqlite")
+if (!existsSync(catalogPath)) {
+    const catalog = new Database(catalogPath)
+    catalog.transaction(() => {
+        for (let i = 0; i < 22; i++) catalog.exec(`CREATE TABLE dataset_${i} (key_col INTEGER PRIMARY KEY)`)
+        catalog.exec("CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT, status TEXT)")
+    })()
+    catalog.close()
+}
 const storage = createStorage(join(dir, "app"))
 if (!storage.db.prepare("SELECT id FROM admin WHERE id = 1").get())
     storage.db.prepare("INSERT INTO admin VALUES (1, ?, ?)").run("admin", await hash("shuriva"))
 let generationRequests = 0
+let providerOffline = false
 const provider = createServer((request, response) => {
     let body = ""
     request.on("data", (chunk: Buffer) => {
@@ -74,8 +123,21 @@ const provider = createServer((request, response) => {
         const context = JSON.parse(input.messages[1]!.content) as {
             purpose?: string
             instruction: string
-            sources: { id: string; relations?: { id?: string; fromTable: string; toTable: string }[] }[]
+            goal?: string
+            sources: { id: string; name: string }[]
+            clarification?: string
             targetComponentId?: string
+            current?: boolean
+            page?: { tool: string; args: unknown }
+            selection?: { tableName: string }
+            choices?: { label: string }[]
+            reuse?: { tool: string; ref: string }
+            repair?: unknown
+            results: {
+                ref: string
+                tool: string
+                data: { relations?: { id?: string; fromTable: string; toTable: string }[] }
+            }[]
         }
         if (context.purpose === "connection_test") {
             response.writeHead(200, { "content-type": "application/json" })
@@ -83,18 +145,187 @@ const provider = createServer((request, response) => {
             return
         }
         generationRequests++
+        if (providerOffline) {
+            response.writeHead(503).end()
+            return
+        }
+        const step = (action: unknown) => {
+            response.writeHead(200, { "content-type": "application/json" })
+            response.end(JSON.stringify(chatToolReply(action, "assistant_step")))
+        }
+        const call = (tool: string, args: unknown) => step({ kind: "call", tool, args })
+        const propose = (candidate: unknown, mode = context.current ? "replace" : "create") =>
+            call("propose_workspace", { mode, candidate })
+        const latest = context.results.at(-1)
+        // Scripted turns for the isolated browser scenarios only.
+        const related = relatedStep(context)
+        if (related) return step(related)
+        const analytics = analyticsStep(context)
+        if (analytics) return step(analytics)
+        if (context.instruction === "做一张订单表") {
+            return step({ kind: "finish", blocks: [{
+                kind: "question", text: "按哪一天筛选？", options: [{ label: "付款日" }, { label: "下单日" }],
+            }] })
+        }
+        if (context.instruction === "付款日") {
+            return step({ kind: "finish", blocks: [{ kind: "question", text: "需要多长时间范围？", options: [] }] })
+        }
+        if (context.instruction === "最近一周" && context.clarification === "付款日") {
+            return step({ kind: "finish", blocks: [{ kind: "text", text: "已收到日期范围。", refs: [] }] })
+        }
+        if (context.instruction === "打开订单流水明细") {
+            const target = { sourceId: context.sources[0]?.id, tableName: "orders" }
+            if (!latest) return call("describe_dataset", target)
+            return call("query_dataset", { ...target, mode: "rows", fields: ["reference", "status", "placed_day"], title: "流水明细" })
+        }
+        if (context.instruction === "用中文标题、状态标签和日期" || context.instruction === "单号改名") {
+            if (latest?.tool === "propose_workspace") throw new Error("Live edit should be delivered directly")
+            if (!latest || !context.reuse) return call("describe_workspace", {})
+            const columns = context.instruction === "单号改名" ? [{ field: "reference", label: "订单编号" }] : [
+                { field: "reference", label: "单号" },
+                { field: "status", label: "订单状态", format: "badge" },
+                { field: "placed_day", label: "下单日期", format: "date" },
+            ]
+            return call("propose_workspace", {
+                mode: "operations", presentation: "live",
+                candidate: { operations: [{ type: "table.columns", componentId: "list", columns }] },
+            })
+        }
+        if (context.instruction === "查找未命中的记录列表") {
+            if (!context.selection) return call("list_datasets", { search: "未命中的业务术语" })
+            if (!latest) return call("describe_dataset", context.selection)
+            return call("query_dataset", { ...context.selection, mode: "rows", fields: ["id"], title: "已确认的记录列表" })
+        }
+        if (context.instruction === "重复读取记录结构") {
+            return call("describe_dataset", { sourceId: context.sources[0]?.id, tableName: "records" })
+        }
+        if (context.instruction === "尝试补齐记录标题" || context.instruction === "连续两次缺少记录标题") {
+            const datasourceId = context.sources[0]?.id
+            const marker = "fixture-rejected-candidate-never-replay"
+            const mismatch = () => step({ kind: "finish", blocks: [{ kind: "text", text: "修正协议不符合预期。", refs: [] }] })
+            if (body.includes(marker)) return mismatch()
+            if (latest?.tool === "propose_workspace") {
+                if (latest.ref !== "r3") return mismatch()
+                return step({ kind: "finish", blocks: [{ kind: "draft", ref: latest.ref }] })
+            }
+            if (!latest && !context.repair) return call("describe_dataset", { sourceId: datasourceId, tableName: "records" })
+            const candidate = {
+                version: 2,
+                queries: [{ id: "records", datasourceId, table: "records", fields: ["id", "name"], limit: 3 }],
+                components: [{ id: "list", title: "记录明细", type: "table", queryId: "records" }],
+            }
+            if (!context.repair) return propose({ ...candidate, description: marker })
+            const expected = { mode: "create", issues: [{ code: "invalid_document", path: ["title"] }] }
+            if (!isDeepStrictEqual(context.repair, expected)) return mismatch()
+            return propose(context.instruction === "尝试补齐记录标题"
+                ? { ...candidate, title: "已修正的记录工作台" }
+                : { ...candidate, description: marker + "-second" })
+        }
+        if (context.instruction === "请我选择" || context.instruction === "按付款日选表") {
+            if (!latest) return call("list_datasets", {})
+            return step({ kind: "finish", blocks: [{
+                kind: "question", text: "哪份资料？",
+                options: [{ label: "第一份", ref: latest.ref + ":0" }, { label: "第二份", ref: latest.ref + ":1" }],
+            }] })
+        }
+        if (context.instruction === "第二个") {
+            return step({ kind: "finish", blocks: [{ kind: "text", text: "已收到待核对的顺序。", refs: [] }] })
+        }
+        if (context.instruction.startsWith("验收目录 · ") && context.selection) {
+            return step({ kind: "finish", blocks: [{ kind: "question", text: "要怎么整理？", options: [] }] })
+        }
+        if (context.instruction === "列出可选条件" && context.selection) {
+            return step({ kind: "finish", blocks: [{
+                kind: "question", text: "要按什么排序？", options: [{ label: "按编号" }, { label: "按名称" }],
+            }] })
+        }
+        if (context.instruction === "按字段编号" && context.selection && context.choices?.length === 2) {
+            return step({ kind: "finish", blocks: [{ kind: "text", text: "已收到选定对象。", refs: [] }] })
+        }
+        if (context.instruction === "确认当前表" && context.selection) {
+            if (!latest) return call("list_datasets", {})
+            return step({ kind: "finish", blocks: [{
+                kind: "question", text: "是否继续？", options: [{ label: "当前表", ref: latest.ref + ":0" }],
+            }] })
+        }
+        if (context.instruction === "查看选定表的字段" && context.selection) {
+            if (!latest) return call("describe_dataset", context.selection)
+            return step({ kind: "finish", blocks: [{ kind: "evidence", ref: latest.ref }] })
+        }
+        if (context.instruction === "再看下一页" && context.page) {
+            if (!latest) return call(context.page.tool, context.page.args)
+            return step({ kind: "finish", blocks: [{ kind: "evidence", ref: latest.ref }] })
+        }
+        if (context.instruction === "列出这些表" && context.sources.length) {
+            if (!latest) return call("list_datasets", {})
+            return step({ kind: "finish", blocks: [{ kind: "evidence", ref: latest.ref }] })
+        }
+        if (context.instruction === "介绍当前工作台") {
+            if (!latest) return call("describe_workspace", {})
+            return step({ kind: "finish", blocks: [{ kind: "text", text: "这是记录查询工作台。", refs: [latest.ref] }] })
+        }
+        if (context.instruction === "说明两库字段并分别展示记录和客户" || context.instruction === "另外创建客户目录") {
+            const separate = context.instruction === "另外创建客户目录"
+            const requests = [
+                { source: "验收测试库", id: "records", title: "记录", fields: ["id", "name"] },
+                { source: "客户资料库", id: "customers", title: "客户", fields: ["customer_id", "name"] },
+            ].slice(separate ? 1 : 0)
+            const described = context.results.filter((result) => result.tool === "describe_dataset")
+            if (latest?.tool === "propose_workspace") {
+                return step({ kind: "finish", blocks: [
+                    { kind: "text", text: separate ? "单独展示客户。" : "两张表都有 name 字段，分别展示。", refs: described.map((item) => item.ref) },
+                    { kind: "draft", ref: latest.ref },
+                ] })
+            }
+            const queries = requests.map(({ id, source, fields }) => ({
+                id, fields, table: id, datasourceId: context.sources.find(({ name }) => name === source)?.id, limit: 3,
+            }))
+            const next = queries[described.length]
+            if (next) return call("describe_dataset", { sourceId: next.datasourceId, tableName: next.table })
+            return propose({
+                version: 2, title: separate ? "客户目录" : "记录和客户", queries,
+                components: requests.map(({ id, title }) => ({ id, title, type: "table", queryId: id })),
+            }, "create")
+        }
+        if (latest?.tool === "propose_workspace") {
+            step({ kind: "finish", blocks: [{ kind: "draft", ref: latest.ref }] })
+            return
+        }
+        if (context.current && !latest) {
+            call("describe_workspace", {})
+            return
+        }
+        if (context.current && context.instruction.includes("标题") && !context.targetComponentId) {
+            const operations = [{ type: "workspace.rename", title: "已修改的记录" }]
+            propose({ operations }, "operations")
+            return
+        }
         if (context.targetComponentId) {
             const threshold = /超过\s*(\d+)/u.exec(context.instruction)?.[1]
             const edit = {
                 ...(threshold && { display: { type: "threshold-alert", props: { threshold: Number(threshold) } } }),
                 ...(context.instruction.includes("待付款") && { filters: [{ field: "status", operator: "eq", value: "待付款" }] }),
             }
-            response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(chatToolReply(edit, "submit_count_edit")))
+            propose(edit, "count")
             return
         }
-        const datasourceId = context.sources[0]!.id
+        const datasourceId = context.sources[0]?.id
+        if (!datasourceId) {
+            step({ kind: "finish", blocks: [{ kind: "question", text: "请选择要分析的数据源。", options: [] }] })
+            return
+        }
+        const fileOrder = context.instruction.includes("文件订单")
+        const tables = fileOrder ? ["订单", "客户"]
+            : context.instruction.includes("门店订单") ? ["store_orders"]
+            : context.instruction.includes("订单") && /告警|阈值/.test(context.instruction) ? ["orders"]
+            : ["records"]
+        const described = context.results.filter((result) => result.tool === "describe_dataset")
+        if (described.length < tables.length) {
+            call("describe_dataset", { sourceId: datasourceId, tableName: tables[described.length] })
+            return
+        }
         if (context.instruction.includes("文件订单")) {
-            const relation = context.sources[0]?.relations?.find((item) => item.fromTable === "订单" && item.toTable === "客户")
+            const relation = described[0]?.data.relations?.find((item) => item.fromTable === "订单" && item.toTable === "客户")
             const document = {
                 version: 2,
                 title: "文件订单工作台",
@@ -108,15 +339,11 @@ const provider = createServer((request, response) => {
                     { id: "count", type: "count", title: "订单总数", queryId: "orders" },
                 ],
             }
-            response.writeHead(200, { "content-type": "application/json" }).end(
-                JSON.stringify(chatToolReply(document, "submit_workspace_draft")),
-            )
+            propose(document)
             return
         }
         if (context.instruction.includes("门店订单")) {
-            response.writeHead(200, { "content-type": "application/json" }).end(
-                JSON.stringify(chatToolReply(storeOrderWorkspace(datasourceId), "submit_workspace_draft")),
-            )
+            propose(storeOrderWorkspace(datasourceId))
             return
         }
         if (context.instruction.includes("订单") && /告警|阈值/.test(context.instruction)) {
@@ -149,9 +376,7 @@ const provider = createServer((request, response) => {
                     },
                 ],
             }
-            response.writeHead(200, { "content-type": "application/json" }).end(
-                JSON.stringify(chatToolReply(document, "submit_workspace_draft")),
-            )
+            propose(document)
             return
         }
         if (context.instruction.includes("筛选") && context.instruction.includes("详情")) {
@@ -186,19 +411,17 @@ const provider = createServer((request, response) => {
                     },
                 ],
             }
-            response.writeHead(200, { "content-type": "application/json" }).end(
-                JSON.stringify(chatToolReply(document, "submit_workspace_draft")),
-            )
+            propose(document)
             return
         }
-        const components: (
-            | { id: string; type: "table"; title: string; queryId: string }
-            | { id: string; type: "placeholder"; title: string; description: string }
-        )[] = [{ id: "table", type: "table", title: "记录列表", queryId: "records" }]
+        const components: unknown[] = [{
+            id: "table", type: "table", title: "记录列表", queryId: "records",
+            controls: [{ id: "id", label: "搜索内容", field: "id", operator: "eq", valueType: "integer" }],
+        }]
         if (context.instruction.includes("图表"))
             components.push({ id: "chart", type: "placeholder", title: "趋势图", description: "图表功能待接入" })
         const document = {
-            version: 1,
+            version: 2,
             title: context.instruction.includes("修改") ? "已修改的记录" : "记录工作台",
             description: "测试数据",
             queries: [
@@ -213,8 +436,7 @@ const provider = createServer((request, response) => {
             ],
             components,
         }
-        response.writeHead(200, { "content-type": "application/json" })
-        response.end(JSON.stringify(chatToolReply(document, "submit_workspace_draft")))
+        propose(document)
     })
 })
 await new Promise<void>((resolveListen) => provider.listen(0, "127.0.0.1", resolveListen))
@@ -231,18 +453,50 @@ if (
 ) {
     saveAiConfig(storage, {
         provider: "custom",
+        serviceId: "custom",
         revision: configuredAi?.revision ?? 0,
         baseUrl: `http://127.0.0.1:${address.port}/v1`,
         model: "test-model",
         apiKey: "test-only-key",
     })
 }
+// Observe outbound requests without recording their URLs, payloads or credentials.
+let unexpectedRequests = 0
+const expectedOrigin = `http://127.0.0.1:${address.port}`
+channel("undici:request:create").subscribe((message) => {
+    const { request } = message as { request: { origin: string; path: string } }
+    if (request.origin !== expectedOrigin || request.path !== "/v1/chat/completions") unexpectedRequests++
+})
+channel("http.client.request.start").subscribe((message) => {
+    const { request } = message as { request: { host: string; path: string } }
+    if (request.host !== "127.0.0.1" || request.path !== "/v1/chat/completions") unexpectedRequests++
+})
 const app = await createApp(storage, { serveStatic: true })
-app.get("/test-info", async () => ({ path, metadataPath, provider: `http://127.0.0.1:${address.port}/v1`, generationRequests }))
-const port = Number(process.env.SHURIVA_BROWSER_FIXTURE_PORT || 4318)
-const url = await app.listen({ host: "127.0.0.1", port })
-console.log(`Shuriva 本地试用：${url}`)
-process.send?.({ origin: url })
+app.post("/test-related/model-off", async () => {
+    providerOffline = true
+    return { ok: true }
+})
+// Only this disposable database can be changed. Endpoints are absent from the production app.
+for (const operation of ["revoke", "restore"]) {
+    app.post("/test-related/" + operation, async () => {
+        const db = new Database(relatedPath)
+        try {
+            db.transaction(() => {
+                if (operation === "revoke") {
+                    db.exec("ALTER TABLE payments RENAME TO paused; CREATE TABLE payments AS SELECT * FROM paused")
+                } else {
+                    db.exec("DROP TABLE payments; ALTER TABLE paused RENAME TO payments")
+                }
+            })()
+            return { ok: true }
+        } finally {
+            db.close()
+        }
+    })
+}
+app.get("/test-info", async () => ({ path, metadataPath, catalogPath, paymentPath, relatedPath, unexpectedRequests, provider: `http://127.0.0.1:${address.port}/v1`, generationRequests }))
+const url = await app.listen({ host: "127.0.0.1", port: 0 })
+process.send({ origin: url })
 const close = async () => {
     await app.close()
     storage.close()

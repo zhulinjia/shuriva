@@ -1,8 +1,6 @@
 import { z } from "zod"
 import { installedCountDisplaySchema } from "../../../shared/schemas/count-display.js"
-import {
-    countSchema, documentQueries, interactiveDocument, querySchema, workspaceDocumentSchema, workspaceV2DocumentSchema,
-} from "../../../shared/schemas/workspace.js"
+import { countSchema } from "../../../shared/schemas/workspace.js"
 
 export const connectionReplySchema = z.object({ ok: z.literal(true) }).strict()
 
@@ -10,18 +8,44 @@ export const countEditSchema = countSchema.pick({ title: true, filters: true }).
     display: installedCountDisplaySchema.nullable().optional().describe("指定展示类型和属性，传 null 恢复普通计数展示。"),
 }).refine((edit) => Object.keys(edit).length > 0, { message: "请提供需要变更的属性。" })
 
-// Structured-output providers need an object at the wire schema root.
-export const workspaceDraftOutputSchema = interactiveDocument
-    .extend({
-        version: z.union([z.literal(1), z.literal(2)]).describe("使用运行时绑定时为 2。局部修改保留原版本，直至需要新能力。"),
-        // Request explicit pagination on the wire to keep the provider grammar within its optional-property budget.
-        queries: documentQueries(querySchema.meta({ required: ["id", "datasourceId", "table", "fields", "limit", "offset"] })),
-    })
-    .transform((document, context) => {
-        const parsed = workspaceDocumentSchema.safeParse(document)
-        if (parsed.success) return parsed.data
-        for (const { path, message } of parsed.error.issues) context.addIssue({ code: "custom", path, message })
-        return z.NEVER
-    })
-    // Require all top-level fields on the wire to fit the provider optional-property budget.
-    .meta({ required: Object.keys(workspaceV2DocumentSchema.shape) })
+const reference = z.string().min(1).max(64)
+const text = z.string().trim().min(1).max(8_000)
+const modelBlockSchema = z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("text"), text, refs: z.array(reference).max(8).default([]) }),
+    z.strictObject({ kind: z.literal("evidence"), ref: reference }),
+    z.strictObject({ kind: z.literal("draft"), ref: reference }),
+    z.strictObject({
+        kind: z.literal("question"),
+        text,
+        options: z.array(z.strictObject({
+            label: z.string().trim().min(1).max(255),
+            ref: reference.optional(),
+        })).max(20).default([]),
+    }),
+])
+
+const blocks = z.array(modelBlockSchema).min(1).max(16)
+const tool = z.string().min(1).max(64)
+const args = z.looseObject({})
+export const finishTurnSchema = z.strictObject({ blocks })
+
+export const modelStepSchema = z.discriminatedUnion("kind", [
+    z.strictObject({ kind: z.literal("call"), tool, args }),
+    finishTurnSchema.extend({ kind: z.literal("finish") }),
+])
+export type ModelStep = z.output<typeof modelStepSchema>
+
+// A single object at the wire root avoids provider restrictions on unions.
+// The strict discriminated union above checks the conditional fields after decoding.
+export const stepEnvelopeSchema = z.strictObject({
+    kind: z.enum(["call", "finish"]),
+    tool: tool.optional(),
+    args: args.optional(),
+    blocks: blocks.optional(),
+})
+
+// Claude's structured output grammar closes open objects. Encode just the
+// selected tool's arguments as JSON, then validate them using the same registry.
+export const structuredStepSchema = stepEnvelopeSchema.omit({ args: true }).extend({
+    argsJson: z.string().max(100_000).optional().describe("仅调用工具时填写，对象参数序列化后的 JSON 字符串。"),
+})

@@ -1,15 +1,24 @@
 # Shuriva 文档目录
 
+当前应用统一从 `/community` 进入。早期设计基线、验收记录和审查报告保留当时的页面与文件路径。运行和测试方式以[项目说明](../README.md)为准。
+
 | 要查的内容 | 入口 |
 | --- | --- |
 | 工作台架构、查询协议与组件扩展 | [工作台生成架构](architecture/workspace-generation-architecture.md) |
+| 业务表格 | [交互规则、数据边界与分阶段验收](acceptance/2026-12-14-table.md) |
+| 统一操作引擎 | [Knex 与 Directus 选型、操作协议和六阶段计划](architecture/action-engine-plan.md) · [独立方案评审](reviews/2026-12-14-action-engine-plan.md) · [阶段 2、3 验收与复审](acceptance/2026-12-14-action-engine.md) · [阶段 4 单条备注试点](acceptance/2026-12-14-note-pilot.md) · [阶段 5、6 文件、沙箱与组合验收](acceptance/2026-12-14-workflows.md) |
+| 工作台助手重构 | [系统规划与分阶段验收](architecture/workspace-assistant-refactor-plan.md) · [独立方案评审](reviews/2026-12-13-workspace-assistant-plan.md) · [阶段验收](acceptance/2026-12-13-assistant-turns.md) · [独立架构审查](reviews/2026-12-13-assistant-architecture.md) |
 | 功能验收与操作步骤 | [第一阶段验收](acceptance/phase-1-acceptance.md) · [AI 配置与连接](acceptance/phase-2-ai-connection-acceptance.md) · [数据源结构](acceptance/phase-2-datasource-metadata-acceptance.md) |
 | 产品信息架构与视觉设计 | [页面与入口](design/APP-IA.md) · [设计规范与实施状态](design/DESIGN-SYSTEM.md) · [v1.0 设计方向](design/DESIGN-SYSTEM-v1.0.md) |
 | 外部技术参考 | [Retool 技术参考](references/retool-technical-reference.md) |
 | 工程审查与修复记录 | [2026-12-12 架构审查](reviews/2026-12-12-architecture/README.md) |
+| 前六阶段重构的验证与升级注意事项 | [2026-12-13 重构验收](acceptance/2026-12-13-workspace-refactor.md) |
+| 第七至第九阶段 | [代码质量、性能与上线演练](acceptance/2026-12-13-quality-and-production.md) · [全项目独立架构审查](reviews/2026-12-13-architecture.md) |
+| 独立架构审查后续 | [四项修复、验收与复审](acceptance/2026-12-13-architecture-followup.md) |
 
 ## 开发文件放在哪里
 
+- 通用控件在 [基础 UI](../src/components/ui/)。[页面分栏](../src/components/layout/workspace-split-view.tsx)负责工作台与助手面板的布局。工作台业务组件按类型放在 [workspace-blocks](../src/components/workspace-blocks/)，由[视图注册表](../src/components/workspace-blocks/registry.ts)映射。组件配置和 AI 能力说明在[共享组件协议](../shared/schemas/workspace-blocks/)。查询调度、历史预览与跨组件联动归 [Community 运行时](../src/app/community/workspaces/runtime/)。
 - 跨端 Zod 声明按业务契约放在 `shared/schemas/`。HTTP 路径参数、模型工具协议和历史存储解码各由所属服务端模块的 `schemas/` 维护。调用方导入命名 Schema，在接收输入或读取数据时执行校验。计数展示扩展在自己的独立定义文件里声明属性，供注册表和文档校验复用。[共享协议](../shared/schemas/) · [HTTP 参数](../server/http/schemas/request.ts) · [AI 协议](../server/ai/schemas/) · [历史工作台](../server/workspaces/schemas/stored-document.ts) · [扩展示例](../shared/count-displays/threshold-alert.ts)
 - 项目自行维护的第三方类型声明集中在 `types/`，按编译目标分目录。服务端依赖声明放在 `types/server/`，由服务端和相关测试的 TypeScript 配置加载。[现有声明](../types/server/saxen.d.ts)
 - 生产 AI 提示词集中在 `server/ai/prompts/`，构建时随服务端发布。评测基线保存在 `tests/fixtures/`，用于与候选提示词对照。[运行时提示词](../server/ai/prompts/) · [评测基线](../tests/fixtures/workspace-prompt-baseline.md)

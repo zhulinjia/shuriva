@@ -48,4 +48,4 @@ React Router 静态导入 Community 入口，入口静态导入数据源、工�
 
 - 服务端在一处注册 **27 个端点**，对应 **27 个处理文件**；登录处理函数接收请求、响应、会话服务和 Cookie 配置。业务处理文件不再持有 Fastify 实例自行注册 URL。组合根集中组装运行实例。[服务端路由表](../../../server/routes/index.ts#L37) · [组合根](../../../server/application.ts#L13)
 - 对源码进行 AST 依赖扫描后，Community 根组件可达的 **82 个本地运行时模块**中未发现设计演示的 mock 服务。已解析的本地静态运行时导入图没有多文件强连通分量；把纯类型依赖计入后仍无多文件环。扫描没有推断反射、运行时字符串、Worker 入口或外部包，因而不能证明不存在任何运行时耦合。[逐文件清单](files.csv)
-- 共享计数展示协议与 React 组件分属两层。前端映射使用 `satisfies` 对共享已安装类型做穷尽性约束。增加新展示类型时，漏配前端视图会在类型检查阶段暴露。[共享注册表](../../../shared/count-displays/registry.ts#L11) · [React 视图注册](../../../src/app/community/workspaces/displays/count-display-registry.tsx#L6)
+- 共享计数展示协议与 React 组件分属两层。前端映射使用 `satisfies` 对共享已安装类型做穷尽性约束。增加新展示类型时，漏配前端视图会在类型检查阶段暴露。[共享注册表](../../../shared/count-displays/registry.ts#L11) · [React 视图注册](../../../src/components/workspace-blocks/count/count-display-registry.tsx#L6)

@@ -9,7 +9,8 @@ import {
   type PropsWithChildren,
 } from "react";
 import { createPortal } from "react-dom";
-import { cva, type VariantProps } from "class-variance-authority";
+import type { VariantProps } from "class-variance-authority"
+import { imageVariants } from "./element-variants"
 import {
   CopyIcon,
   DownloadIcon,
@@ -154,29 +155,6 @@ const copyImagePart = async (
   const mime = mimeFromImage(part.image) ?? blob.type ?? "image/png";
   await navigator.clipboard.write([new ClipboardItem({ [mime]: blob })]);
 };
-
-const imageVariants = cva(
-  "aui-image-root relative overflow-hidden rounded-lg",
-  {
-    variants: {
-      variant: {
-        outline: "border-border border",
-        ghost: "",
-        muted: "bg-muted/50",
-      },
-      size: {
-        sm: "max-w-64",
-        default: "max-w-96",
-        lg: "max-w-[512px]",
-        full: "w-full",
-      },
-    },
-    defaultVariants: {
-      variant: "outline",
-      size: "default",
-    },
-  },
-);
 
 export type ImageRootProps = React.ComponentProps<"div"> &
   VariantProps<typeof imageVariants>;
@@ -677,5 +655,4 @@ export {
   ImageActions,
   ImageGenerating,
   ImageContentFilterError,
-  imageVariants,
 };

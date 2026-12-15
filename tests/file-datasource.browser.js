@@ -51,25 +51,29 @@ export default async function runScenario(page, origin) {
         await signIn(view)
         await button("数据源").first().click()
         stage = "pick sheets and preview"
-        await button("导入本地文件").click()
-        await dialog.getByLabel("选择文件").setInputFiles([
+        assert(await button("导入本地文件").count() === 0, "File import must be available through the type selector")
+        await button("添加数据源").click()
+        const form = view.getByRole("form", { name: "添加数据源" })
+        await form.getByLabel("类型").selectOption("file")
+        assert(await form.getByLabel("混合导入 CSV 和 Excel").count() === 0, "Both formats should work without a checkbox")
+        await form.getByLabel("选择文件").setInputFiles([
             "tests/fixtures/file-datasource/订单.csv",
             "tests/fixtures/file-datasource/客户资料.xlsx",
         ])
-        const sheet = dialog.getByRole("checkbox", { name: "导入 客户资料.xlsx · 客户", exact: true })
+        const sheet = form.getByRole("checkbox", { name: "导入 客户资料.xlsx · 客户", exact: true })
         await sheet.check()
-        assert(!await dialog.getByRole("checkbox", { name: "导入 客户资料.xlsx · 导入说明" }).isChecked(), "Unselected sheets must be optional")
-        await dialog.locator("section").filter({ hasText: "客户资料.xlsx · 客户" }).getByRole("button", { name: "预览数据" }).click()
-        await dialog.getByRole("table", { name: "客户 数据预览" }).getByRole("cell", { name: "001", exact: true }).waitFor()
+        assert(!await form.getByRole("checkbox", { name: "导入 客户资料.xlsx · 导入说明" }).isChecked(), "Unselected sheets must be optional")
+        await form.locator("section").filter({ hasText: "客户资料.xlsx · 客户" }).getByRole("button", { name: "预览数据" }).click()
+        await form.getByRole("table", { name: "客户 数据预览" }).getByRole("cell", { name: "001", exact: true }).waitFor()
         await view.setViewportSize({ width: 390, height: 844 })
-        const width = await dialog.evaluate((element) => {
+        const width = await form.evaluate((element) => {
             const rect = element.getBoundingClientRect()
             return { left: rect.left, right: rect.right, viewport: window.innerWidth }
         })
-        assert(width.left >= -1 && width.right <= width.viewport + 1, "Preview dialog must fit the mobile viewport")
+        assert(width.left >= -1 && width.right <= width.viewport + 1, "Preview form must fit the mobile viewport")
         await view.setViewportSize({ width: 1440, height: 900 })
-        await dialog.getByLabel("数据源名称").fill(sourceName)
-        await dialog.getByRole("button", { name: "确认导入" }).click()
+        await form.getByLabel("数据源名称").fill(sourceName)
+        await form.getByRole("button", { name: "确认导入" }).click()
         await view.getByRole("heading", { name: sourceName }).waitFor()
         const navigation = view.locator("main aside")
         await navigation.getByRole("button", { name: /^订单/ }).click()
@@ -91,8 +95,9 @@ export default async function runScenario(page, origin) {
         await view.getByLabel(`选择 ${sourceName}`).check()
         await button("确认选择").click()
         await view.getByRole("textbox", { name: "描述你想完成的业务任务" }).fill("生成文件订单工作台，显示每笔订单的金额和客户名称，并统计订单总数")
-        await button("开始构建工作台").click()
+        await button("发送").click()
         await view.getByRole("heading", { name: "文件订单工作台" }).waitFor()
+        await button("打开实时预览").click()
         await checkRows("青禾")
         const workspaceUrl = new URL("/api/workspaces", view.url()).href
         const [created] = await Promise.all([

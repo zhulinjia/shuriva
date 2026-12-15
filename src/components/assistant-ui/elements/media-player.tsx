@@ -74,149 +74,121 @@ function useMediaDuration(
   };
 }
 
-export function AudioPlayer({
-  src,
-  title,
-  artwork,
-  durationMs,
-  className,
-  ...props
-}: AudioPlayerProps) {
-  const audioRef = useRef<HTMLAudioElement>(null);
-  const [playback, setPlayback] = useState({
-    src,
-    currentTime: 0,
-    playing: false,
-    hasError: false,
-  });
-  const { duration, setDurationFromMetadata } = useMediaDuration(
-    audioRef,
-    src,
-    durationMs,
-  );
-  const playbackState =
-    playback.src === src
-      ? playback
-      : { src, currentTime: 0, playing: false, hasError: false };
-  const { currentTime, playing, hasError } = playbackState;
-  const update = (patch: Partial<Omit<typeof playback, "src">>) =>
-    setPlayback((current) => ({
-      ...(current.src === src
-        ? current
-        : { src, currentTime: 0, playing: false, hasError: false }),
-      ...patch,
-    }));
-  const displayTitle = title ?? "Audio";
-  const playbackLabel = title ? ` ${title}` : " audio";
-  const durationLabel =
-    duration === undefined ? "--:--" : formatDuration(duration);
+function useAudioPlayback(src: string, durationMs?: number) {
+    const audioRef = useRef<HTMLAudioElement>(null)
+    const [playback, setPlayback] = useState({
+        src,
+        currentTime: 0,
+        playing: false,
+        hasError: false,
+    })
+    const { duration, setDurationFromMetadata } = useMediaDuration(audioRef, src, durationMs)
+    const playbackState = playback.src === src ? playback : { src, currentTime: 0, playing: false, hasError: false }
+    const { currentTime, playing, hasError } = playbackState
+    const update = (patch: Partial<Omit<typeof playback, "src">>) =>
+        setPlayback((current) => ({
+            ...(current.src === src ? current : { src, currentTime: 0, playing: false, hasError: false }),
+            ...patch,
+        }))
 
-  useEffect(() => {
-    if (audioRef.current?.error) {
-      setPlayback({ src, currentTime: 0, playing: false, hasError: true });
-    }
-  }, [src]);
-
-  const togglePlayback = () => {
-    const audio = audioRef.current;
-    if (!audio || hasError) return;
-
-    if (playing) {
-      audio.pause();
-      update({ playing: false });
-      return;
-    }
-
-    void audio.play().then(
-      () => update({ playing: true }),
-      () =>
-        update(
-          audio.error ? { hasError: true, playing: false } : { playing: false },
-        ),
-    );
-  };
-
-  return (
-    <div
-      data-slot="audio-player"
-      className={cn(
-        paper,
-        "flex w-full max-w-md items-center gap-3 rounded-2xl p-3",
-        className,
-      )}
-      {...props}
-    >
-      {artwork ? (
-        <img
-          src={artwork}
-          alt=""
-          className="size-10 shrink-0 rounded-lg object-cover"
-        />
-      ) : null}
-      <button
-        type="button"
-        aria-label={`${playing ? "Pause" : "Play"}${playbackLabel}`}
-        disabled={hasError}
-        onClick={togglePlayback}
-        className={cn(
-          inkButton,
-          "flex size-9 shrink-0 items-center justify-center rounded-full disabled:cursor-default disabled:opacity-40",
-        )}
-      >
-        {playing ? (
-          <PauseIcon aria-hidden className="size-4" />
-        ) : (
-          <PlayIcon aria-hidden className="ml-0.5 size-4" />
-        )}
-      </button>
-      <div className="flex min-w-0 grow basis-16 flex-col gap-1.5">
-        <span className="truncate text-[13.5px] font-medium">
-          {displayTitle}
-        </span>
-        <input
-          type="range"
-          min={0}
-          max={duration ?? 0}
-          step={0.1}
-          value={Math.min(currentTime, duration ?? 0)}
-          aria-label="Seek"
-          aria-valuetext={`${formatDuration(currentTime)} of ${durationLabel}`}
-          disabled={hasError}
-          onChange={(event) => {
-            const nextTime = Number(event.currentTarget.value);
-            if (!Number.isFinite(nextTime)) return;
-            const resolvedTime = Math.min(nextTime, duration ?? nextTime);
-            if (audioRef.current) audioRef.current.currentTime = resolvedTime;
-            update({ currentTime: resolvedTime });
-          }}
-          className="accent-foreground w-full"
-        />
-      </div>
-      <span className={cn(mono, "text-muted-foreground tabular-nums")}>
-        {formatDuration(currentTime)}&nbsp;/ {durationLabel}
-      </span>
-      <audio
-        ref={audioRef}
-        src={src}
-        preload="metadata"
-        className="hidden"
-        onLoadedMetadata={(event) => {
-          setDurationFromMetadata(event.currentTarget.duration);
-        }}
-        onTimeUpdate={(event) =>
-          update({ currentTime: event.currentTarget.currentTime })
+    useEffect(() => {
+        if (audioRef.current?.error) {
+            setPlayback({ src, currentTime: 0, playing: false, hasError: true })
         }
-        onPlay={() => update({ playing: true })}
-        onPause={() => update({ playing: false })}
-        onError={() => update({ hasError: true, playing: false })}
-      />
-      {hasError ? (
-        <span role="alert" className="text-muted-foreground text-xs">
-          Can't play this audio
-        </span>
-      ) : null}
-    </div>
-  );
+    }, [src])
+
+    const togglePlayback = () => {
+        const audio = audioRef.current
+        if (!audio || hasError) return
+
+        if (playing) {
+            audio.pause()
+            update({ playing: false })
+            return
+        }
+
+        void audio.play().then(
+            () => update({ playing: true }),
+            () => update(audio.error ? { hasError: true, playing: false } : { playing: false }),
+        )
+    }
+
+    function seek(nextTime: number) {
+        if (!Number.isFinite(nextTime)) return
+        const resolvedTime = Math.min(nextTime, duration ?? nextTime)
+        if (audioRef.current) audioRef.current.currentTime = resolvedTime
+        update({ currentTime: resolvedTime })
+    }
+
+    return { audioRef, duration, setDurationFromMetadata, currentTime, playing, hasError, update, togglePlayback, seek }
+}
+
+export function AudioPlayer({ src, title, artwork, durationMs, className, ...props }: AudioPlayerProps) {
+    const { audioRef, duration, setDurationFromMetadata, currentTime, playing, hasError, update, togglePlayback, seek } = useAudioPlayback(
+        src,
+        durationMs,
+    )
+    const displayTitle = title ?? "Audio"
+    const playbackLabel = title ? ` ${title}` : " audio"
+    const durationLabel = duration === undefined ? "--:--" : formatDuration(duration)
+
+    return (
+        <div
+            data-slot="audio-player"
+            className={cn(paper, "flex w-full max-w-md items-center gap-3 rounded-2xl p-3", className)}
+            {...props}
+        >
+            {artwork ? <img src={artwork} alt="" className="size-10 shrink-0 rounded-lg object-cover" /> : null}
+            <button
+                type="button"
+                aria-label={`${playing ? "Pause" : "Play"}${playbackLabel}`}
+                disabled={hasError}
+                onClick={togglePlayback}
+                className={cn(
+                    inkButton,
+                    "flex size-9 shrink-0 items-center justify-center rounded-full disabled:cursor-default disabled:opacity-40",
+                )}
+            >
+                {playing ? <PauseIcon aria-hidden className="size-4" /> : <PlayIcon aria-hidden className="ml-0.5 size-4" />}
+            </button>
+            <div className="flex min-w-0 grow basis-16 flex-col gap-1.5">
+                <span className="truncate text-[13.5px] font-medium">{displayTitle}</span>
+                <input
+                    type="range"
+                    min={0}
+                    max={duration ?? 0}
+                    step={0.1}
+                    value={Math.min(currentTime, duration ?? 0)}
+                    aria-label="Seek"
+                    aria-valuetext={`${formatDuration(currentTime)} of ${durationLabel}`}
+                    disabled={hasError}
+                    onChange={(event) => seek(Number(event.currentTarget.value))}
+                    className="accent-foreground w-full"
+                />
+            </div>
+            <span className={cn(mono, "text-muted-foreground tabular-nums")}>
+                {formatDuration(currentTime)}&nbsp;/ {durationLabel}
+            </span>
+            <audio
+                ref={audioRef}
+                src={src}
+                preload="metadata"
+                className="hidden"
+                onLoadedMetadata={(event) => {
+                    setDurationFromMetadata(event.currentTarget.duration)
+                }}
+                onTimeUpdate={(event) => update({ currentTime: event.currentTarget.currentTime })}
+                onPlay={() => update({ playing: true })}
+                onPause={() => update({ playing: false })}
+                onError={() => update({ hasError: true, playing: false })}
+            />
+            {hasError ? (
+                <span role="alert" className="text-muted-foreground text-xs">
+                    Can't play this audio
+                </span>
+            ) : null}
+        </div>
+    )
 }
 
 export function VideoPlayer({

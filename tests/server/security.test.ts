@@ -1,3 +1,5 @@
+import { assistantInput, finishDraft, toolCall } from "../fixtures/assistant-input.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { strict as assert } from "node:assert"
 import { createServer } from "node:http"
 import { linkSync, renameSync } from "node:fs"
@@ -258,15 +260,21 @@ test("AI requests protect filter values and reject invalid or unselected data so
       authorizations.push(request.headers.authorization)
       const payload = JSON.parse(body) as { messages: { role: string; content: string }[] }
       const userMessage = payload.messages.find((message) => message.role === "user")
-      const context = JSON.parse(userMessage!.content) as { current: ReturnType<typeof documentFor> }
+      const { results } = JSON.parse(userMessage!.content)
+      const send = (step: unknown) => {
+        response.writeHead(200, { "content-type": "application/json" })
+        response.end(JSON.stringify(chatToolReply(step, "assistant_step")))
+      }
+      if (!results.length) return send(toolCall("describe_workspace", {}))
+      if (results.length === 2) return send(finishDraft("r2"))
+      const context = { current: results[0].data }
       if (mode === "move-token") context.current.queries[0]!.filters[0]!.field = "status"
       if (mode === "move-source") context.current.queries[0]!.datasourceId = secondId
       if (mode === "move-table") context.current.queries[0]!.table = "other_records"
       const result = mode === "html"
         ? { ...context.current, components: [{ id: "bad", type: "html", title: "Bad", html: "<script>" }] }
         : context.current
-      response.writeHead(200, { "content-type": "application/json" })
-      response.end(JSON.stringify(chatToolReply(result, "submit_workspace_draft")))
+      send(toolCall("propose_workspace", { mode: "replace", candidate: result }))
     })
   })
   await new Promise<void>((resolveListen) => provider.listen(0, "127.0.0.1", resolveListen))
@@ -295,26 +303,27 @@ test("AI requests protect filter values and reject invalid or unselected data so
 
   const current = documentFor(firstId)
   current.queries[0]!.filters.push({ field: "name", operator: "eq", value: "sensitive-filter-value" })
-  const generate = (body: object) => app.inject({
+  const generate = (body: { instruction: string; datasourceIds: string[]; current: typeof current }) => app.inject({
     method: "POST",
-    url: "/api/ai/generate",
+    url: "/api/assistant/turns",
     headers: { ...WRITE_HEADERS, cookie },
-    payload: body,
+    payload: assistantInput({ ...body, current: workspaceDocumentSchema.parse(body.current) },
+      { provider: "custom", serviceId: "custom", modelId: "test", serviceRevision: 1 }),
   })
   const valid = await generate({ instruction: "Adjust the view", datasourceIds: [firstId], current })
   assert.equal(valid.statusCode, 200, valid.body)
-  assert.equal(valid.json().document.queries[0].filters[0].value, "sensitive-filter-value")
-  assert.equal(received.length, 1)
+  assert.equal(valid.json().blocks[0].document.queries[0].filters[0].value, "sensitive-filter-value")
+  assert.equal(received.length, 3)
   assert.equal(paths[0], "/v1/chat/completions")
   assert.equal(authorizations[0], "Bearer private-key")
-  assert.equal(JSON.parse(received[0]!).tool_choice.function.name, "submit_workspace_draft")
-  assert.ok(!received[0]!.includes("sensitive-filter-value"))
-  assert.ok(!received[0]!.includes("record-not-for-model"))
-  assert.ok(!received[0]!.includes("private-key"))
+  assert.equal(JSON.parse(received[0]!).tool_choice.function.name, "assistant_step")
+  assert.ok(!received.join("").includes("sensitive-filter-value"))
+  assert.ok(!received.join("").includes("record-not-for-model"))
+  assert.ok(!received.join("").includes("private-key"))
 
   const unselected = await generate({ instruction: "Adjust", datasourceIds: [secondId], current })
   assert.equal(unselected.statusCode, 400)
-  assert.equal(received.length, 1)
+  assert.equal(received.length, 3)
 
   mode = "move-token"
   const moved = await generate({ instruction: "Adjust", datasourceIds: [firstId], current })
@@ -378,9 +387,10 @@ test("AI provider failures are bounded, never retried, and never expose provider
     const previousCalls = calls
     const result = await app.inject({
       method: "POST",
-      url: "/api/ai/generate",
+      url: "/api/assistant/turns",
       headers: { ...WRITE_HEADERS, cookie },
-      payload: { instruction: "Show records", datasourceIds: [sourceId] },
+      payload: assistantInput({ instruction: "Show records", datasourceIds: [sourceId] },
+        { provider: "custom", serviceId: "custom", modelId: "test", serviceRevision: 1 }),
     })
     assert.equal(result.statusCode, 502, nextMode)
     assert.equal(calls, previousCalls + 1, `${nextMode} must not be retried`)

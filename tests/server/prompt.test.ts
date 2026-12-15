@@ -1,22 +1,33 @@
 import { strict as assert } from "node:assert"
-import { randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
 import { test } from "node:test"
-import { requestWorkspace } from "../../server/ai/provider.js"
+import { z } from "zod"
+import { ConfiguredWorkspaceModel } from "../../server/ai/provider.js"
+import { aiFailure } from "../../server/ai/failure.js"
+import { WorkspaceAssistant } from "../../server/ai/service.js"
+import { createApplication } from "../../server/application.js"
 import { ServiceError } from "../../server/errors.js"
-import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { createWorkspacePromptCases } from "../workspace-prompt-eval-cases.js"
+import { assistantInput, turnOptions } from "../fixtures/assistant-input.js"
+import { createFixture } from "./fixture.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
-import { documentFor } from "./fixture.js"
 
-test("the AI provider sends the workflow prompt and receives a single validated draft", async (t) => {
-    type Request = { messages: { role: string; content: string }[] }
-    const requests: Request[] = []
-    const document = documentFor(randomUUID())
-    const valid = chatToolReply(document, "submit_workspace_draft")
+const config = { provider: "custom" as const, model: "test-model", apiKey: "test-key", baseUrl: "https://model.test/v1" }
+const context = { instruction: "查看记录", sources: [], results: [] }
+const tool = { description: "本次注册的测试工具", inputSchema: z.strictObject({ id: z.string() }) }
+const modelOptions = {
+    signal: new AbortController().signal,
+    tools: { fixture_info: tool },
+    beforeSend() {},
+}
+
+test("the workflow prompt advertises just the registered tools and reserves actual UTF-8 request bytes", async (t) => {
+    const action = { kind: "call", tool: "fixture_info", args: { id: "example" } }
+    const valid = chatToolReply(action, "assistant_step")
     const replies = [
         valid,
-        { choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify(document) }, finish_reason: "stop" }] },
-        chatToolReply(document, "unknown_tool"),
+        { choices: [{ index: 0, message: { role: "assistant", content: JSON.stringify(action) }, finish_reason: "stop" }] },
+        chatToolReply(action, "unknown_tool"),
         {
             choices: valid.choices.map((choice) => ({
                 ...choice,
@@ -26,32 +37,117 @@ test("the AI provider sends the workflow prompt and receives a single validated 
                 },
             })),
         },
+        chatToolReply({ ...action, tool: "constructor" }, "assistant_step"),
+        chatToolReply({ ...action, blocks: [{ kind: "text", text: "unverified" }] }, "assistant_step"),
     ]
+    const sizes: number[] = []
+    const requests: string[] = []
     t.mock.method(globalThis, "fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
         assert.equal(typeof init?.body, "string")
         const reply = replies[requests.length]
-        requests.push(JSON.parse(String(init?.body)) as Request)
+        requests.push(String(init?.body))
         return Response.json(reply)
     })
-
-    const context = { instruction: "查看记录", sources: [], current: null }
-    const generate = () =>
-        requestWorkspace({ provider: "custom", baseUrl: "https://model.test/v1", model: "test-model", apiKey: "test-key" }, context)
-
-    assert.deepEqual(await generate(), workspaceDocumentSchema.parse(document))
+    const model = new ConfiguredWorkspaceModel(config)
+    const request = () => model.request(context, { ...modelOptions, beforeSend(bytes) { sizes.push(bytes) } })
+    assert.deepEqual(await request(), action)
     assert.equal(requests.length, 1)
-    const system = requests[0]?.messages.find((message) => message.role === "system")
-    const user = requests[0]?.messages.find((message) => message.role === "user")
+    const messages: { role: string; content: string }[] = JSON.parse(requests[0]!).messages
     const markdown = await readFile(new URL("../../server/ai/prompts/workspace-prompt.md", import.meta.url), "utf8")
-    assert.ok(system)
-    assert.equal(system.content, markdown.trim())
-    assert.match(system.content, /工作流程/)
-    assert.doesNotMatch(system.content, /JSON|queryId|datasourceId/)
-    assert.deepEqual(JSON.parse(user?.content ?? "null"), context)
-
-    const invalidWorkspace = (error: unknown) => error instanceof ServiceError && error.reason === "ai_invalid_workspace"
-    await assert.rejects(generate(), invalidWorkspace)
-    await assert.rejects(generate(), invalidWorkspace)
-    await assert.rejects(generate(), invalidWorkspace)
+    const system = messages.find(({ role }) => role === "system")!.content
+    assert.ok(system.startsWith(markdown.trim()))
+    assert.match(system, /工作流程/)
+    assert.match(system, /fixture_info/)
+    assert.doesNotMatch(system, /candidateSchemas":|test-key/)
+    assert.deepEqual(JSON.parse(messages.find(({ role }) => role === "user")!.content), context)
+    for (let index = 1; index < replies.length; index++) {
+        await assert.rejects(request(), (e: unknown) => e instanceof ServiceError &&
+            (e.reason === "ai_invalid_response" || e.reason === "ai_invalid_tool_call"))
+    }
     assert.equal(requests.length, replies.length)
+    assert.deepEqual(sizes, requests.map((body) => Buffer.byteLength(body)))
+})
+
+test("a missing structured step gets one bounded reminder without replaying the provider's text", async (t) => {
+    const marker = "ignored-model-text"
+    const omitted = { choices: [{ index: 0, message: { role: "assistant", content: marker }, finish_reason: "stop" }] }
+    const answer = chatToolReply({ kind: "finish", blocks: [{ kind: "text", text: "收到" }] }, "assistant_step")
+    const replies = [omitted, answer, omitted, omitted]
+    const requests: string[] = []
+    t.mock.method(globalThis, "fetch", async (_input: unknown, init: RequestInit) => {
+        requests.push(String(init.body))
+        return Response.json(replies.shift())
+    })
+    const assistant = new WorkspaceAssistant({
+        getPublic: () => null, describe: async () => { throw Error() }, isScopeCurrent: () => true,
+    }, () => new ConfiguredWorkspaceModel({ ...config, provider: "deepseek" }))
+    const input = assistantInput({ instruction: "介绍功能", datasourceIds: [] })
+    const [block] = await assistant.turn(input, turnOptions)
+    assert.equal(block?.kind, "text")
+    assert.equal(requests.length, 2)
+    assert.equal(JSON.parse(JSON.parse(requests[1]!).messages[1].content).missingStep, true)
+    await assert.rejects(assistant.turn(input, turnOptions), { reason: "ai_invalid_tool_call" })
+    assert.equal(requests.length, 4)
+    assert.ok(!requests.join("").includes(marker))
+})
+
+test("an SDK step cannot execute a registered operation, auto-continue, or retry a rejected send", async (t) => {
+    const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(chatToolReply({ id: "example" }, "fixture_info")))
+    let executions = 0
+    const model = new ConfiguredWorkspaceModel({ ...config, provider: "openai" })
+    const action = await model.request(context, {
+        ...modelOptions,
+        tools: { fixture_info: { ...tool, execute: async () => { executions++; return {} } } },
+    })
+    assert.deepEqual(action, { kind: "call", tool: "fixture_info", args: { id: "example" } })
+    assert.equal(executions, 0)
+    assert.equal(fetch.mock.callCount(), 1)
+    const failure = aiFailure("ai_source_scope_changed")
+    for (const provider of ["openai", "anthropic", "deepseek", "custom"] as const) {
+        let attempts = 0
+        await assert.rejects(new ConfiguredWorkspaceModel({ ...config, provider }).request(context, {
+            ...modelOptions,
+            beforeSend() { attempts++; throw failure },
+        }), (error) => error === failure)
+        assert.equal(attempts, 1)
+    }
+    assert.equal(fetch.mock.callCount(), 1)
+})
+
+test("prompt comparison uses one decision protocol for both variants and never exposes saved filter values", async (t) => {
+    const { directory, storage } = await createFixture(t)
+    const { sources } = createApplication(storage)
+    t.after(() => sources.close())
+    const sample = (await createWorkspacePromptCases(directory, sources)).find(({ id }) => id === "title-only-edit")
+    assert.ok(sample && "verify" in sample)
+    const requests: string[] = []
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+        const body = String(init.body)
+        requests.push(body)
+        const messages: { role: string; content: string }[] = JSON.parse(body).messages
+        const input = JSON.parse(messages.find(({ role }) => role === "user")!.content)
+        const results: { ref: string; tool: string }[] = input.results
+        const proposed = results.find(({ tool }) => tool === "propose_workspace")
+        if (proposed) {
+            return Response.json(chatToolReply({ kind: "finish", blocks: [{ kind: "draft", ref: proposed.ref }] }, "assistant_step"))
+        }
+        if (!results.length) {
+            return Response.json(chatToolReply({ kind: "call", tool: "describe_workspace", args: {} }, "assistant_step"))
+        }
+        const candidate = { operations: [{ type: "workspace.rename", title: "订单待核查" }] }
+        return Response.json(chatToolReply({ kind: "call", tool: "propose_workspace", args: { mode: "operations", candidate } }, "assistant_step"))
+    })
+    for (const path of ["../fixtures/workspace-prompt-baseline.md", "../../server/ai/prompts/workspace-prompt.md"]) {
+        const prompt = await readFile(new URL(path, import.meta.url), "utf8")
+        const assistant = new WorkspaceAssistant(sources, () => new ConfiguredWorkspaceModel(config, prompt))
+        const blocks = await assistant.turn(assistantInput(sample.input), turnOptions)
+        const draft = blocks.find((block) => block.kind === "draft")
+        assert.ok(draft)
+        await sample.verify(draft.document, blocks)
+    }
+    assert.equal(requests.length, 6)
+    for (const serialized of requests) {
+        assert.ok(serialized.includes(sample.input.instruction))
+        assert.ok(!serialized.includes("ORD-001"))
+    }
 })

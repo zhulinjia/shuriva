@@ -1,9 +1,18 @@
 import type { FastifyRequest } from "fastify"
+import { DEFAULT_REQUEST_BODY_BYTES } from "../request-limits.js"
+import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { uuidSchema } from "../../shared/schemas/identifiers.js"
 import type { CreateOperation, CreateOperations } from "../create-operation.js"
 import { parseInput } from "./validation.js"
 
 export type { CreateOperations } from "../create-operation.js"
+
+// Allow the two documents in a first edit, keeping the normal limit on each.
+export const workspaceCreateBodyLimit = 2 * DEFAULT_REQUEST_BODY_BYTES + 64
+
+export function exceedsWorkspaceLimit(document: WorkspaceDocument) {
+    return Buffer.byteLength(JSON.stringify(document)) > DEFAULT_REQUEST_BODY_BYTES
+}
 
 export async function runCreate<T>(
     request: FastifyRequest,

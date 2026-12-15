@@ -8,14 +8,18 @@ import type { SqliteJob } from "./sqlite.js"
 
 const job = workerData as SqliteJob
 const quoteIdentifier = (value: string) => `"${value.replaceAll('"', '""')}"`
-type SqliteTable = { name: string; type: "table" | "view"; has_rowid: number }
+type SqliteTable = { name: string; type: "table" | "view" | "unknown"; has_rowid: number }
 type SqliteColumn = { name: string; type: string; hidden: number; notnull: number; pk: number }
 type SqliteForeignKey = { id: number; seq: number; table: string; from: string; to: string | null }
+
+// SQLite folds ASCII letters only. Non-ASCII case variants can be distinct tables or columns.
+const identifierKey = (name: string) => name.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
 
 function readSchema(db: Database.Database, detailed: boolean): SchemaRead {
     const entries = db
         .prepare(
-            `SELECT s.name, s.type, (p.type = 'table' AND p.wr = 0) AS has_rowid
+            `SELECT s.name, CASE WHEN p.type IN ('table', 'view') THEN p.type ELSE 'unknown' END AS type,
+                    (p.type = 'table' AND p.wr = 0) AS has_rowid
              FROM sqlite_schema AS s JOIN pragma_table_list AS p ON p.schema = 'main' AND p.name = s.name
              WHERE s.type IN ('table', 'view') AND s.name NOT GLOB 'sqlite_*' ORDER BY s.name LIMIT ${MAX_TABLES + 1}`,
         )
@@ -36,7 +40,7 @@ function readSchema(db: Database.Database, detailed: boolean): SchemaRead {
         columnCount += columns.length
         const visible = columns.slice(0, remaining)
         const completePrimaryKey = primaryKey.every(column => visible.includes(column))
-        const names = new Set(columns.map(column => column.name.toLowerCase()))
+        const names = new Set(columns.map(column => identifierKey(column.name)))
         const rowidAlias = entry.has_rowid ? (["_rowid_", "rowid", "oid"] as const).find(name => !names.has(name)) : undefined
         schema.tables.push({
             name: entry.name,
@@ -57,7 +61,10 @@ function readSchema(db: Database.Database, detailed: boolean): SchemaRead {
         return schema
     }
     let keyCount = 0
-    for (const table of schema.tables) {
+    const byName = new Map(schema.tables.map((table) => [identifierKey(table.name), {
+        table, columns: new Map(table.columns.map(({ name }) => [identifierKey(name), name])),
+    }]))
+    for (const { table, columns } of byName.values()) {
         const rows = db.prepare(`PRAGMA foreign_key_list(${quoteIdentifier(table.name)})`).all() as SqliteForeignKey[]
         keyCount += rows.length
         if (keyCount > MAX_KEYS) {
@@ -75,19 +82,21 @@ function readSchema(db: Database.Database, detailed: boolean): SchemaRead {
         }
         for (const group of groups.values()) {
             group.sort((a, b) => a.seq - b.seq)
-            const target = schema.tables.find((item) => item.name.toLowerCase() === group[0]!.table.toLowerCase())
-            const primaryKey = target?.columns
+            const target = byName.get(identifierKey(group[0]!.table))
+            const primaryKey = target?.table.columns
                 .filter((column) => column.primaryKeyPosition)
                 .sort((a, b) => a.primaryKeyPosition! - b.primaryKeyPosition!)
             const relation: DatasourceRelation = {
                 name: null,
                 fromTable: table.name,
                 toSchema: null,
-                toTable: target?.name ?? group[0]!.table,
+                toTable: target?.table.name ?? group[0]!.table,
                 sameDatasource: true,
                 mappings: group.map((row) => ({
-                    from: table.columns.find((column) => column.name.toLowerCase() === row.from.toLowerCase())?.name ?? row.from,
-                    to: (row.to && target?.columns.find((column) => column.name.toLowerCase() === row.to!.toLowerCase())?.name) ?? row.to ?? (primaryKey?.length === group.length ? primaryKey[row.seq]?.name : null) ?? null,
+                    from: columns.get(identifierKey(row.from)) ?? row.from,
+                    to: row.to !== null
+                        ? target?.columns.get(identifierKey(row.to)) ?? row.to
+                        : primaryKey?.length === group.length ? primaryKey[row.seq]?.name ?? null : null,
                 })),
                 source: "database",
             }
@@ -102,15 +111,17 @@ function readSchema(db: Database.Database, detailed: boolean): SchemaRead {
 
 try {
     const db = new Database(job.path, { readonly: true, fileMustExist: true, timeout: 5000 })
+    let result: SchemaRead | ReturnType<typeof readResultRows>
     try {
-        if (job.operation === "schema") parentPort?.postMessage({ result: readSchema(db, job.detailed) })
+        if (job.operation === "schema") result = readSchema(db, job.detailed)
         else {
             const rows = db.prepare(job.sql).safeIntegers().iterate(...job.parameters) as Iterable<Record<string, unknown>>
-            parentPort?.postMessage({ result: readResultRows(rows) })
+            result = readResultRows(rows)
         }
     } finally {
         db.close()
     }
+    parentPort?.postMessage({ result })
 } catch (error) {
     parentPort?.postMessage({ error: true, reason: error instanceof ServiceError ? error.reason : undefined })
 }

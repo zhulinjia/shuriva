@@ -5,20 +5,27 @@ import { randomUUID } from "node:crypto"
 import type { DatasourceInput, PublicDatasource } from "../../shared/schemas/datasource.js"
 import type { DatasourcePreferences, DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import type { TableQueryParams } from "../../shared/schemas/table-query.js"
 import { ServiceError } from "../errors.js"
 import type { DatasourceCatalog } from "./catalog.js"
-import type { Datasource, DatasourceAccess, QueryExecutionOptions, QueryResultMode, QueryRow, RowIdentity, WorkspaceReferences } from "./contracts.js"
+import type {
+    Datasource, DatasourceAccess, ParentConstraint, QueryExecutionOptions, QueryResultMode, QueryRow, RowIdentity, WorkspaceReferences,
+} from "./contracts.js"
 import type { FileRelationMapping } from "../../shared/schemas/file-import.js"
 import type { FileSnapshots } from "./files/snapshot.js"
 import { relationExists } from "./metadata.js"
 import type { MetadataStore } from "./metadata-store.js"
-import { compileQuery } from "./query.js"
+import { compileQuery, getQueryRelations } from "./query.js"
 
-export type FileBindingRevisions = ReadonlyMap<string, { snapshot: number; metadata: number }>
+type PreparedSchema = Pick<DatasourceSchema, "tables" | "fileRevision"> & {
+    preferences: Pick<DatasourcePreferences, "revision" | "relations">
+}
+
+export type BindingRevisions = ReadonlyMap<string, { snapshot?: number; metadata: number }>
 
 type SourceCatalog = Pick<DatasourceCatalog, keyof DatasourceCatalog>
 type SourceMetadata = Pick<MetadataStore, "read" | "save">
-type SourceSnapshots = Pick<FileSnapshots, "revision" | "remove" | "validateRelations" | "previewRelation">
+type SourceSnapshots = Pick<FileSnapshots, "revision" | "remove" | "validateRelations" | "previewRelation" | "close">
 
 export class DatasourceService {
     readonly #catalog: SourceCatalog
@@ -46,7 +53,14 @@ export class DatasourceService {
 
     list() { return this.#catalog.list() }
     getPublic(id: string) { return this.#catalog.getPublic(id) }
-    close() { return this.#access.close() }
+    async close() {
+        const drained = this.#snapshots.close()
+        try {
+            await this.#access.close()
+        } finally {
+            await drained
+        }
+    }
 
     async create(input: DatasourceInput, operation?: CreateOperation): Promise<PublicDatasource> {
         let source: Datasource = { ...input, id: randomUUID() }
@@ -127,7 +141,12 @@ export class DatasourceService {
     }
 
     async execute(query: WorkspaceQuery, resultMode: QueryResultMode = "rows",
-        options: QueryExecutionOptions & { prepared?: { id: string; schema: DatasourceSchema }; rowIdentity?: RowIdentity } = {}): Promise<QueryRow[]> {
+        options: QueryExecutionOptions & {
+            prepared?: { id: string; schema: PreparedSchema }
+            rowIdentity?: RowIdentity
+            parent?: ParentConstraint
+            table?: TableQueryParams
+        } = {}): Promise<QueryRow[]> {
         const source = this.#catalog.requireSource(query.datasourceId)
         try {
             const prepared = options.prepared?.id === source.id ? options.prepared.schema : undefined
@@ -135,13 +154,21 @@ export class DatasourceService {
             const schema = prepared ?? await this.#access.describe(source, true, options.signal)
             // A deletion while reading metadata must not reopen the released connection pool.
             if (!prepared && !this.#catalog.getPublic(source.id)) throw new ServiceError("not_found", "Datasource not found")
-            const preferences = query.lookup && source.engine === "file" ? prepared?.preferences ?? this.#metadata.read(source.id) : undefined
-            const compiled = compileQuery(source, query, schema.tables, resultMode, preferences?.relations, options)
-            const rows = await this.#access.execute(source, compiled, options.signal)
-            if (fileRevision !== undefined && (this.#snapshots.revision(source.id) !== fileRevision ||
-                (preferences && this.#catalog.getScope(source.id)?.revision !== preferences.revision))) {
-                throw new ServiceError("conflict", "文件或表关系已更新，请刷新后重试。", "file_source_changed")
+            const needsRelations = query.lookup || options.parent
+            const preferences = prepared?.preferences ?? (needsRelations ? this.#metadata.read(source.id) : undefined)
+            const checkCurrent = () => {
+                if (preferences) this.assertCurrent(source.id, preferences.revision, fileRevision)
+                else if (fileRevision !== undefined && this.#snapshots.revision(source.id) !== fileRevision) {
+                    throw new ServiceError("conflict", "文件已更新，请刷新后重试。", "file_source_changed")
+                }
             }
+            checkCurrent()
+            const relations = needsRelations && preferences
+                ? getQueryRelations(schema.tables, preferences.relations, source.engine, source.id)
+                : []
+            const compiled = compileQuery(source, query, schema.tables, resultMode, relations, options)
+            const rows = await this.#access.execute(source, compiled, options.signal)
+            checkCurrent()
             return rows
         } catch (error) {
             if (error instanceof ServiceError) throw error
@@ -161,20 +188,33 @@ export class DatasourceService {
         }
     }
 
-    assertBindings(ids: Iterable<string>, checkedFiles?: FileBindingRevisions): void {
+    private assertCurrent(id: string, metadata: number, snapshot?: number): void {
+        if (this.isScopeCurrent(id, metadata, snapshot)) return
+        if (snapshot !== undefined) throw new ServiceError("conflict", "文件或表关系已更新，请刷新后重试。", "file_source_changed")
+        throw new ServiceError("conflict", "数据源范围或表关系已更新，请刷新后重试。", "workspace_source_changed")
+    }
+
+    assertBindings(ids: Iterable<string>, revisions?: BindingRevisions): void {
         for (const id of ids) {
             if (!this.#catalog.getPublic(id)) throw new ServiceError("invalid_input", "A datasource does not exist")
         }
-        for (const [id, checked] of checkedFiles ?? []) {
-            if (!this.isScopeCurrent(id, checked.metadata, checked.snapshot)) {
-                throw new ServiceError("conflict", "文件或表关系已更新，请重新预览工作台后保存。", "file_source_changed")
-            }
-        }
+        for (const [id, checked] of revisions ?? []) this.assertCurrent(id, checked.metadata, checked.snapshot)
     }
 
-    previewRelation(id: string, relation: FileRelationMapping) {
-        if (this.#catalog.getPublic(id)?.engine !== "file") throw new ServiceError("invalid_input", "请选择一个文件数据源。")
-        return this.#snapshots.previewRelation(id, relation)
+    async previewRelation(id: string, relation: FileRelationMapping) {
+        const source = this.#catalog.getScope(id)
+        if (source?.engine !== "file") throw new ServiceError("invalid_input", "请选择一个文件数据源。")
+        let revision: number
+        try {
+            revision = this.#snapshots.revision(id)
+        } catch {
+            throw new ServiceError("unavailable", "文件数据源暂时无法读取。")
+        }
+        const stats = await this.#snapshots.previewRelation(id, relation)
+        if (!this.isScopeCurrent(id, source.revision, revision)) {
+            throw new ServiceError("conflict", "文件或表关系已更新，请刷新后重新预览。", "file_source_changed")
+        }
+        return stats
     }
 
     private finishFileCleanup(id: string) {
@@ -182,7 +222,7 @@ export class DatasourceService {
         this.#catalog.finishCleanup(id)
     }
 
-    remove(id: string): Promise<void> {
+    async remove(id: string): Promise<void> {
         const cleanup = this.#catalog.write(() => {
             const source = this.#catalog.getPublic(id)
             if (!source) {
@@ -194,9 +234,11 @@ export class DatasourceService {
             this.#catalog.remove(id)
             return source.engine === "file"
         })
-        if (cleanup) this.finishFileCleanup(id)
-        return this.#access.release(id).catch(() => {
+        try {
+            await this.#access.release(id)
+        } catch {
             throw new ServiceError("unavailable", "数据源已删除，但关闭连接池失败。", "datasource_pool_close_failed")
-        })
+        }
+        if (cleanup) this.finishFileCleanup(id)
     }
 }

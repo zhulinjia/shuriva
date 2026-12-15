@@ -1,15 +1,9 @@
 import { strict as assert } from "node:assert"
-import type { GenerationInput } from "../shared/schemas/generation.js"
+import type { WorkspacePromptEvalCase } from "./workspace-prompt-eval-cases.js"
 import type { DatasourceService } from "../server/datasources/service.js"
 import { executeWorkspaceComponent } from "../server/workspaces/runtime.js"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceRuntimeParams } from "../shared/schemas/workspace.js"
 import { createWorkspaceScenarioData } from "./fixtures/workspace-scenario-data.js"
-
-type ToolboxEvalCase = {
-    id: string
-    input: GenerationInput
-    verify(document: WorkspaceDocument): Promise<void>
-}
 
 function findTable(document: WorkspaceDocument, sourceId: string, table: string) {
     for (const component of document.components) {
@@ -30,7 +24,7 @@ function findControl(component: ReturnType<typeof findTable>, field: string, ope
     return control.id
 }
 
-export async function createWorkspaceToolboxCases(directory: string, sources: DatasourceService): Promise<ToolboxEvalCase[]> {
+export async function createWorkspaceToolboxCases(directory: string, sources: DatasourceService): Promise<WorkspacePromptEvalCase[]> {
     const { ordersPath, servicesPath } = createWorkspaceScenarioData(directory)
     const sales = await sources.create({ name: "演示销售库", engine: "sqlite", config: { path: ordersPath } })
     const services = await sources.create({ name: "演示客户业务库", engine: "sqlite", config: { path: servicesPath } })

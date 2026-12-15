@@ -1,9 +1,20 @@
 import { useState } from "react"
+import { hasValidAdminPasswordLength } from "@shared/admin-password"
 import { Database, Loader2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { login } from "@/services/api/auth"
+import { ApiError } from "@/services/api/http"
+
+function loginErrorMessage(error: unknown) {
+  if (error instanceof ApiError) {
+    if (error.status === 403) return "登录请求被拒绝。请检查页面访问地址和代理配置是否与服务端允许的来源一致。"
+    if (error.status === 401) return "管理员账号或密码不正确。首次使用请先在服务器上运行 pnpm admin。"
+    if (error.status === 429) return "登录尝试次数过多，请稍后再试。"
+  }
+  return "登录失败，请检查服务状态和网络连接后重试。"
+}
 
 export function LoginPage({ onLogin }: { onLogin: (username: string) => void }) {
   const [username, setUsername] = useState("")
@@ -17,14 +28,27 @@ export function LoginPage({ onLogin }: { onLogin: (username: string) => void }) 
       <h1 className="text-xl font-semibold">登录工作台</h1>
       <p className="mt-2 text-sm text-muted-foreground">使用此实例的管理员账号登录。</p>
       <form className="mt-6 grid gap-4" onSubmit={(event) => {
-        event.preventDefault(); setPending(true); setError("")
+        event.preventDefault()
+        if (!hasValidAdminPasswordLength(password)) {
+          setError("密码至少需要 2 个字符。")
+          return
+        }
+        setPending(true)
+        setError("")
         void login(username, password)
           .then((result) => { setPassword(""); onLogin(result.username) })
-          .catch(() => setError("登录失败，请检查账号、密码及服务状态。首次使用请先在服务器上运行 pnpm admin。"))
+          .catch((error) => setError(loginErrorMessage(error)))
           .finally(() => setPending(false))
       }}>
         <div className="grid gap-2"><Label htmlFor="community-user">管理员账号</Label><Input id="community-user" autoComplete="username" value={username} onChange={(event) => setUsername(event.target.value)} required /></div>
-        <div className="grid gap-2"><Label htmlFor="community-password">密码</Label><Input id="community-password" type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required /></div>
+        <div className="grid gap-2">
+          <Label htmlFor="community-password">密码</Label>
+          <Input id="community-password" type="password" autoComplete="current-password" value={password}
+            onChange={(event) => {
+              setPassword(event.target.value)
+              setError("")
+            }} required />
+        </div>
         {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <Button type="submit" className="w-full" disabled={pending}>{pending && <Loader2 className="animate-spin" />}登录</Button>
       </form>

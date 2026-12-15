@@ -1,0 +1,125 @@
+import { useState } from "react"
+import type { ComponentProps } from "react"
+import type { ActionBinding } from "@shared/schemas/action-binding"
+import type { WorkspaceDocument } from "@shared/schemas/workspace"
+import { Button } from "@/components/ui/button"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { useReportPending } from "../use-report-dirty"
+import { useWorkspaceDraft } from "./use-workspace-draft"
+import { LiveWorkspaceComponents } from "./runtime/workspace-components"
+import { describeChart, describeGrouping, describeRowsFrom } from "@/components/workspace-blocks/shared/query-description"
+
+const types = { table: "表格", count: "计数", detail: "详情", metric: "指标" }
+
+function describeAction(action: ActionBinding) {
+    switch (action.operation) {
+        case "support.note.update": return `按 ${action.keyField} 修改单条客服备注。`
+        case "file.export": return "导出当前页获准字段为 CSV 文件。"
+        case "refund.request": return `按 ${action.keyField} 申请退款（沙箱），不会发生真实退款。`
+    }
+}
+
+function LayoutPreview({ document, sourceNames }: { document: WorkspaceDocument; sourceNames: ReadonlyMap<string, string> }) {
+    const queries = new Map(document.queries.map((query) => [query.id, query]))
+    return (
+        <section aria-label="布局预览" className="grid gap-3">
+            {document.components.map((component) => {
+                const query = component.type === "placeholder" ? null : queries.get(component.queryId)
+                const grouping = describeGrouping(query ?? undefined)
+                const rowsFrom = describeRowsFrom(document, component)
+                const actions = document.version === 2 ? document.actions?.filter((action) => action.trigger.componentId === component.id) : []
+                return (
+                    <div className="min-w-0 space-y-1 rounded-lg border bg-card p-4 wrap-anywhere" key={component.id}>
+                        <h2 className="text-label font-medium group-data-[same-title=true]/preview:hidden">{component.title}</h2>
+                        {component.type === "placeholder" ? (
+                            <p className="text-label text-muted-foreground">{component.description}</p>
+                        ) : query && (
+                            <>
+                                <p className="text-caption text-muted-foreground">
+                                    {component.type === "chart" ? describeChart(component) : types[component.type]} ·{" "}
+                                    {sourceNames.get(query.datasourceId) ?? query.datasourceId} / {query.table}
+                                </p>
+                                {grouping && <p className="text-caption text-muted-foreground">{grouping}</p>}
+                                {rowsFrom && <p className="text-caption text-muted-foreground">{rowsFrom}</p>}
+                                {actions?.map((action) => (
+                                    <p key={action.id} className="text-caption text-muted-foreground">{describeAction(action)}预览期间不可执行。</p>
+                                ))}
+                                <div className="flex flex-wrap gap-1.5 pt-1">
+                                    {query.fields.map((field) => {
+                                        const column = component.type === "table" && "columns" in component
+                                            ? component.columns?.find((item) => item.field === field) : undefined
+                                        return <span key={field} title={field} className="rounded bg-muted px-2 py-1 text-caption">{column?.label ?? field}</span>
+                                    })}
+                                </div>
+                            </>
+                        )}
+                    </div>
+                )
+            })}
+        </section>
+    )
+}
+
+export function WorkspacePreview({ live, displayTitle, ...props }: ComponentProps<typeof LiveWorkspaceComponents> & {
+    live: boolean
+    displayTitle?: string
+}) {
+    const [previewRequested, setPreviewRequested] = useState(false)
+    // A local rename changes the heading, never the document used for reads or pagination.
+    const { components, title } = props.document
+    const sameTitle = components.length === 1 && components[0]?.type === "table" && components[0].title === (displayTitle ?? title)
+    return (
+        <div className="group/preview contents" data-same-title={sameTitle}>
+            {props.saved || live || previewRequested ? <LiveWorkspaceComponents {...props} /> : (
+                <div className="grid gap-4 pt-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-label text-muted-foreground">当前仅展示布局和数据绑定，尚未读取业务记录。</p>
+                        <Button variant="outline" onClick={() => setPreviewRequested(true)}>打开实时预览</Button>
+                    </div>
+                    <LayoutPreview document={props.document} sourceNames={props.sourceNames} />
+                </div>
+            )}
+        </div>
+    )
+}
+
+export function SeparatePreview({ document, live, sourceNames, onClose, onPendingChange }: {
+    document: WorkspaceDocument
+    live: boolean
+    sourceNames: ReadonlyMap<string, string>
+    onClose: () => void
+    onPendingChange: (pending: boolean) => void
+}) {
+    const [saved, setSaved] = useState(false)
+    const session = useWorkspaceDraft(null, document, () => setSaved(true))
+    useReportPending(session.saving, onPendingChange)
+    return (
+        <Dialog open onOpenChange={(open) => { if (!open && !session.saving) onClose() }}>
+            <DialogContent showCloseButton={!session.saving} className="max-h-[90dvh] grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-3xl">
+                <DialogHeader>
+                    <DialogTitle>新工作台 · {document.title}</DialogTitle>
+                    <DialogDescription>这是独立预览，不会更改正在编辑的工作台。</DialogDescription>
+                </DialogHeader>
+                <div className="min-w-0 overflow-auto">
+                    <WorkspacePreview
+                        document={document}
+                        live={live}
+                        saved={null}
+                        sourceNames={sourceNames}
+                        editCount={{ targetId: null, disabled: true, select: () => {} }}
+                    />
+                </div>
+                <DialogFooter className="items-center">
+                    {session.saveError && <span role="alert" className="text-label text-destructive">{session.saveError}</span>}
+                    {saved && <span role="status" className="text-label">已另存为新工作台。</span>}
+                    <Button variant="outline" disabled={session.saving} onClick={onClose}>返回原工作台</Button>
+                    {!saved && (
+                        <Button disabled={session.saving} onClick={session.saveDraft}>
+                            {session.saving ? "正在保存…" : "另存为新工作台"}
+                        </Button>
+                    )}
+                </DialogFooter>
+            </DialogContent>
+        </Dialog>
+    )
+}

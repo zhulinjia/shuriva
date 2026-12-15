@@ -10,12 +10,12 @@ export const SourceMetadataScope = memo(function SourceMetadataScope({
     scope: DatasourcePreferences["aiScope"]
     onChange: (value: DatasourcePreferences["aiScope"]) => void
 }) {
-    const [selectionInitialized, setSelectionInitialized] = useState(false)
+    const [lastSelection, setLastSelection] = useState<typeof scope.tables>()
     return (
         <section className="rounded-lg border bg-card p-4">
             <h2 className="font-medium">提供给 AI 的结构</h2>
             <p className="mt-1 text-sm text-muted-foreground">
-                生成或修改工作台时会发送所选结构及用户输入的内容，不会自动发送业务记录。此设置不等同于用户数据访问权限。
+                助手可使用所选结构回答问题、查询记录或生成工作台。查询结果只展示给你，不发送给模型。此设置不替代用户数据访问权限。
             </p>
             <div className="mt-3 flex flex-wrap gap-x-6 gap-y-2 text-sm">
                 <label className="flex items-center gap-2">
@@ -24,7 +24,7 @@ export const SourceMetadataScope = memo(function SourceMetadataScope({
                         name="ai-scope"
                         checked={scope.mode === "all"}
                         onChange={() => {
-                            setSelectionInitialized(true)
+                            setLastSelection(scope.tables)
                             onChange({ ...scope, mode: "all" })
                         }}
                     />
@@ -38,15 +38,16 @@ export const SourceMetadataScope = memo(function SourceMetadataScope({
                         onChange={() =>
                             onChange({
                                 mode: "selected",
-                                tables:
-                                    selectionInitialized || scope.tables.length
+                                tables: lastSelection ?? (
+                                    scope.tables.length
                                         ? scope.tables
                                         : tables
                                               .map((table) => ({
                                                   name: table.name,
                                                   columns: table.columns.map((column) => column.name),
                                               }))
-                                              .filter((table) => table.columns.length),
+                                              .filter((table) => table.columns.length)
+                                ),
                             })
                         }
                     />

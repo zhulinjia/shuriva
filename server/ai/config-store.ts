@@ -1,13 +1,21 @@
 import type { ReadableStorage, Storage } from "../storage.js"
-import { initialAiModels } from "../../shared/ai-settings.js"
+import { AI_PROVIDER_PRESETS, initialAiModels } from "../../shared/ai-settings.js"
 import type { AiProvider, AiSettingsInput } from "../../shared/schemas/ai-settings.js"
 import {
-    aiConfigSchema, configurationSchema, previousConfigurationSchema, type AiConfig, type AiProviderConfig, type Configuration,
+    aiConfigSchema,
+    configurationSchema,
+    previousConfigurationSchema,
+    type AiConfig,
+    type AiProviderConfig,
+    type Configuration,
 } from "./schemas/configuration.js"
 import { defaultConfig, updateLegacyConfig } from "./settings-policy.js"
 
-function upgradeProfile(config: AiConfig): AiProviderConfig {
+function upgradeProfile(config: AiConfig | Omit<AiProviderConfig, "serviceName">): AiProviderConfig {
+    const serviceName = AI_PROVIDER_PRESETS[config.provider].label
+    if ("models" in config) return { ...config, serviceName }
     return {
+        serviceName,
         provider: config.provider,
         baseUrl: config.baseUrl,
         apiKey: config.apiKey,
@@ -16,23 +24,23 @@ function upgradeProfile(config: AiConfig): AiProviderConfig {
     }
 }
 
-function readConfiguration(storage: ReadableStorage): Configuration {
+export function readConfiguration(storage: ReadableStorage): Configuration {
     const row = storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get() as { value: string } | undefined
-    if (!row) return { version: 3, activeProvider: null, profiles: {} }
+    if (!row) return { version: 4, activeServiceId: null, profiles: {} }
     const value = storage.open(row.value)
     if (typeof value === "object" && value !== null && "version" in value) {
-        if (value.version === 3) return configurationSchema.parse(value)
+        if (value.version === 4) return configurationSchema.parse(value)
         const previous = previousConfigurationSchema.parse(value)
         return configurationSchema.parse({
-            version: 3,
-            activeProvider: previous.activeProvider,
+            version: 4,
+            activeServiceId: previous.activeProvider,
             profiles: Object.fromEntries(
                 Object.entries(previous.profiles).map(([provider, config]) => [provider, upgradeProfile(config!)]),
             ),
         })
     }
     const legacy = aiConfigSchema.parse(value)
-    return { version: 3, activeProvider: legacy.provider, profiles: { [legacy.provider]: upgradeProfile(legacy) } }
+    return { version: 4, activeServiceId: legacy.provider, profiles: { [legacy.provider]: upgradeProfile(legacy) } }
 }
 
 function writeConfiguration(storage: Storage, state: Configuration): void {
@@ -53,12 +61,14 @@ export class AiSettingsStore {
     }
 
     change<T>(apply: (state: Configuration) => T): T {
-        return this.#storage.db.transaction(() => {
-            const state = this.read()
-            const result = apply(state)
-            writeConfiguration(this.#storage, state)
-            return result
-        }).immediate()
+        return this.#storage.db
+            .transaction(() => {
+                const state = this.read()
+                const result = apply(state)
+                writeConfiguration(this.#storage, state)
+                return result
+            })
+            .immediate()
     }
 }
 

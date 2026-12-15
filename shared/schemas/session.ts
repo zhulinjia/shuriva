@@ -1,8 +1,9 @@
 import { z } from "zod"
+import { hasValidAdminPasswordLength } from "../admin-password.js"
 
 export const loginSchema = z.strictObject({
     username: z.string().min(1).max(120),
-    password: z.string().min(1).max(1024),
+    password: z.string().refine(hasValidAdminPasswordLength),
 })
 
 export type LoginInput = z.infer<typeof loginSchema>

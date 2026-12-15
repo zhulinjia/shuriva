@@ -1,8 +1,8 @@
 "use client";
 
-import { forwardRef, memo, useCallback, useRef } from "react";
+import { forwardRef, memo, useCallback } from "react"
+import { useCollapsibleScrollLock } from "../utils/use-collapsible-scroll-lock"
 import {
-  useScrollLock,
   useAuiState,
   type ReasoningMessagePartComponent,
   type ReasoningGroupComponent,
@@ -15,7 +15,6 @@ import {
   ReasoningContent,
   ReasoningText,
   ReasoningFade,
-  reasoningVariants,
   type ReasoningRootProps,
 } from "./reasoning";
 
@@ -26,36 +25,16 @@ const ReasoningRoot = forwardRef<
   HTMLDivElement,
   Omit<ReasoningRootProps, "ref">
 >(function ReasoningRoot({ onAnimationStart, ...props }, ref) {
-  const collapsibleRef = useRef<HTMLDivElement | null>(null);
-  const lockScroll = useScrollLock(collapsibleRef, ANIMATION_DURATION);
+  const { rootRef, lockScroll } = useCollapsibleScrollLock(ref, ANIMATION_DURATION)
 
   const handleAnimationStart = useCallback(() => {
     lockScroll();
     onAnimationStart?.();
   }, [lockScroll, onAnimationStart]);
 
-  const composedRef = useCallback(
-    (node: HTMLDivElement | null) => {
-      collapsibleRef.current = node;
-      if (typeof ref === "function") {
-        const cleanup: unknown = ref(node);
-        if (typeof cleanup === "function") {
-          return () => {
-            collapsibleRef.current = null;
-            (cleanup as () => void)();
-          };
-        }
-      } else if (ref) {
-        (ref as { current: HTMLDivElement | null }).current = node;
-      }
-      return undefined;
-    },
-    [ref],
-  );
-
   return (
     <ReasoningRootBase
-      ref={composedRef}
+      ref={rootRef}
       onAnimationStart={handleAnimationStart}
       {...props}
     />
@@ -122,5 +101,4 @@ export {
   ReasoningContent,
   ReasoningText,
   ReasoningFade,
-  reasoningVariants,
 };

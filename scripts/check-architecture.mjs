@@ -10,7 +10,7 @@ function localPath(file, specifier) {
 }
 
 const serviceFiles = new Set([
-    "auth/session", "ai/service", "ai/settings-service", "datasources/service",
+    "actions/refund-service", "actions/page-export", "actions/note-service", "auth/session", "ai/service", "ai/settings-service", "datasources/service",
     "datasources/files/import-service", "workspaces/service",
 ])
 
@@ -56,37 +56,67 @@ function violation(file, target, node) {
         }
         return "HTTP 端点只能依赖 HTTP、协议和用例入口"
     }
-    if (/^server\/(ai|auth|datasources|workspaces)\//.test(file) &&
+    if (/^server\/(actions|ai|auth|datasources|workspaces)\//.test(file) &&
         /^(fastify$|@fastify\/|server\/(app(?:lication)?\.[jt]s|routes\/|http\/))/.test(target))
         return "业务模块不能反向依赖 HTTP 或应用装配"
-    if (file.startsWith("server/datasources/") && target.startsWith("server/workspaces/"))
-        return "数据源通过注入的引用查询访问工作台"
-    if (/^server\/(ai|workspaces)\//.test(file) && /^server\/datasources\/(catalog|metadata-store|adapters\/|files\/)/.test(target))
+    if (file.startsWith("server/datasources/") && /^server\/(workspaces|actions|ai)\//.test(target))
+        return "数据源适配与编译不能依赖工作台、能力目录或助手"
+    if (file.startsWith("server/actions/") && /^server\/(ai|workspaces)\//.test(target))
+        return "能力目录不能反向依赖助手或工作台"
+    if (/^server\/(actions|ai|workspaces)\//.test(file) && /^server\/datasources\/(catalog|metadata-store|adapters\/|files\/)/.test(target))
         return "跨模块访问数据源必须经过数据源提供的业务接口"
     if (file.startsWith("src/app/community/layout/") && /^src\/app\/community\/(ai|datasources|workspaces)\//.test(target))
         return "布局通过导航类型与页面交互"
-    if (file.startsWith("src/app/community/workspaces/displays/") && target.startsWith("src/app/community/workspaces/runtime/"))
-        return "展示组件由工作台运行时调用"
+    const uiDependency = target.startsWith("src/components/ui/") || /^src\/hooks\/use-(mobile|media-query)(\.ts)?$/.test(target)
+    if (file.startsWith("src/components/ui/") && (target.startsWith("shared/") || (target.startsWith("src/") && !uiDependency)))
+        return "基础 UI 不能依赖业务组件、工作台协议、应用页面或数据服务"
+    if (file.startsWith("src/components/workspace-blocks/") && target.startsWith("src/") &&
+        !uiDependency && !target.startsWith("src/components/workspace-blocks/"))
+        return "工作台业务组件通过属性接收数据与操作，不能依赖页面、运行时或数据服务"
     if (file.startsWith("src/services/api/") && /^src\/(app|components|stores)\//.test(target))
         return "HTTP 客户端不能依赖页面、组件或 UI 状态"
-    if (file.startsWith("src/app/community/") && /^src\/(services\/mock|stores\/demo-store)/.test(target))
-        return "Community 功能应通过真实服务获取数据"
+    if (target.startsWith("tests/")) return "应用模块不能依赖测试环境或测试数据"
 }
 
+// Static runtime imports can form initialization cycles. Lazy imports and type edges
+// still obey the layer rules but do not initialize the target at module load.
+const graph = new Map()
+const moduleId = (path) => path.replace(/\.[cm]?[jt]sx?$/, "")
+// Count callbacks as well as declarations. Size is a review signal, not a layer violation.
+let clientFunctions = 0
+let longFunctions = 0
+const reviewSpan = 120
 let errors = 0
 for (const root of ["src", "server", "shared"]) {
     for (const entry of readdirSync(root, { recursive: true })) {
         if (!/\.[cm]?[jt]sx?$/.test(entry)) continue
         const file = posix.join(root, entry.replaceAll("\\", "/"))
+        const imports = new Set()
+        graph.set(moduleId(file), imports)
         const ast = parseSync(readFileSync(file, "utf8"), {
             configFile: false, babelrc: false, filename: file,
             parserOpts: { plugins: ["typescript", "jsx"], createImportExpressions: true },
         })
         types.traverseFast(ast, (node) => {
+            if (root === "src" && types.isFunction(node)) {
+                clientFunctions++
+                const span = node.loc.end.line - node.loc.start.line
+                if (span > reviewSpan) {
+                    longFunctions++
+                    console.log(`${file}:${node.loc.start.line}  函数跨度 ${span} 行，建议复核职责。`)
+                }
+            }
             const source = node.type === "TSImportType" ? node.argument : node.source
             const target = source?.type === "StringLiteral" ? source.value : undefined
             let message
-            if (target) message = violation(file, localPath(file, target), node)
+            if (target) {
+                const dependency = localPath(file, target)
+                message = violation(file, dependency, node)
+                if ((types.isImportDeclaration(node) || types.isExportNamedDeclaration(node) || types.isExportAllDeclaration(node))
+                    && !isTypeOnly(node) && /^(src|server|shared)\//.test(dependency)) {
+                    imports.add(moduleId(dependency))
+                }
+            }
             else if (!ownsSchemas(file) && derivesSchema(node)) message = "在协议文件中派生 Schema，调用方直接使用命名声明"
             if (message) {
                 console.error(`${file}:${node.loc.start.line}  ${message}${target ? ` (${target})` : ""}`)
@@ -95,4 +125,25 @@ for (const root of ["src", "server", "shared"]) {
         })
     }
 }
+const active = new Set()
+const visited = new Set()
+function checkCycles(id) {
+    if (active.has(id)) {
+        const stack = [...active]
+        console.error("检测到运行时循环依赖", [...stack.slice(stack.indexOf(id)), id].join(" → "))
+        errors++
+        return
+    }
+    if (visited.has(id)) return
+    active.add(id)
+    for (const target of graph.get(id)) {
+        const resolved = graph.has(target) ? target : target + "/index"
+        if (graph.has(resolved)) checkCycles(resolved)
+    }
+    active.delete(id)
+    visited.add(id)
+}
+for (const id of graph.keys()) checkCycles(id)
+console.log(`前端共 ${clientFunctions} 个函数，起止行跨度超过 ${reviewSpan} 行的有 ${longFunctions} 个。`)
 if (errors) process.exitCode = 1
+else console.log(`已检查 ${graph.size} 个源码模块的依赖边界和静态运行时循环依赖。`)

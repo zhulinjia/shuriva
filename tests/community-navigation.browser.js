@@ -1,0 +1,152 @@
+import assert from "node:assert/strict"
+
+export default async function communityNavigation(page, origin) {
+    const button = (name) => page.getByRole("button", { name, exact: true }).first()
+    const prompt = page.getByRole("textbox", { name: "描述你想完成的业务任务" })
+    const instruction = page.getByLabel("描述工作台需求", { exact: true })
+    const dialog = page.getByRole("dialog")
+    const native = []
+    page.on("dialog", async (popup) => {
+        native.push(popup.message())
+        await popup.dismiss()
+    })
+    async function checkUnload(expected) {
+        const blocked = await page.evaluate(async () => {
+            for (let i = 0; i < 3; i++) await new Promise(requestAnimationFrame)
+            return !window.dispatchEvent(new Event("beforeunload", { cancelable: true }))
+        })
+        assert.equal(blocked, expected, "Unexpected refresh protection at " + page.url())
+    }
+    async function login() {
+        await page.getByLabel("管理员账号").fill("admin")
+        await page.getByLabel("密码", { exact: true }).fill("shuriva")
+        await button("登录").click()
+    }
+    async function roundTrip(text) {
+        await checkUnload(false)
+        await button("数据源").click()
+        await page.getByRole("heading", { name: "数据源", exact: true }).waitFor()
+        assert.equal(await dialog.count(), 0)
+        await button("创建工作台").click()
+        assert.equal(await prompt.inputValue(), text)
+    }
+    async function build(resumed = false) {
+        if (resumed) await page.getByRole("button", { name: /已选择 1 个数据源，验收测试库/ }).click()
+        else await button("选择数据源").click()
+        if (resumed) {
+            await page.getByText("已选 1 个", { exact: true }).waitFor()
+            assert.ok(await page.getByLabel("选择 验收测试库").isChecked())
+        }
+        await page.getByLabel("选择 验收测试库").check()
+        await button("确认选择").click()
+        await button("发送").click()
+    }
+
+    await page.goto(origin + "/community?workspace=new")
+    await login()
+    await page.getByRole("button", { name: /订阅分析/ }).click()
+    const example = await prompt.inputValue()
+    assert.match(example, /订阅状态和到期日期区间/)
+    await roundTrip(example)
+    await prompt.fill("尚未生成的普通文字")
+    await page.getByRole("button", { name: /订单管理/ }).click()
+    assert.equal(await prompt.inputValue(), "尚未生成的普通文字")
+    await button("追加到末尾").click()
+    assert.match(await prompt.inputValue(), /^尚未生成的普通文字\n/)
+    await button("撤销示例").click()
+    assert.equal(await prompt.inputValue(), "尚未生成的普通文字")
+    await roundTrip("尚未生成的普通文字")
+    await page.route(
+        "**/api/assistant/turns",
+        (route) =>
+            route.fulfill({
+                status: 502,
+                json: { error: "测试助手故障" },
+            }),
+        { times: 1 },
+    )
+    await build()
+    await page.getByText(/当前输入已保留/).waitFor()
+    await roundTrip("尚未生成的普通文字")
+    await prompt.fill("查看记录")
+    await build(true)
+    await button("保存工作台").waitFor()
+    await checkUnload(true)
+    await button("退出登录").click()
+    await dialog.getByRole("button", { name: "放弃并退出" }).waitFor()
+    await page.keyboard.press("Escape")
+    await dialog.waitFor({ state: "hidden" })
+    await button("返回工作台列表").click()
+    await dialog.getByRole("button", { name: "继续编辑" }).click()
+    await instruction.fill("保留未发送的指令")
+    const hold = Promise.withResolvers()
+    const started = Promise.withResolvers()
+    let saves = 0
+    await page.route("**/api/workspaces", async (route) => {
+        if (route.request().method() !== "POST") return route.continue()
+        saves++
+        started.resolve()
+        await hold.promise
+        await route.continue()
+    })
+    await button("保存工作台").click()
+    try {
+        await started.promise
+        await page.getByRole("status").filter({ hasText: "保存中…" }).waitFor()
+        await checkUnload(true)
+        await button("模型服务").click()
+        await button("退出登录").click()
+        assert.equal(await button("保存工作台").count(), 0)
+        assert.ok(await button("发送").isDisabled())
+        assert.equal(await dialog.count(), 0)
+    } finally {
+        hold.resolve()
+    }
+    await page.getByRole("status").filter({ hasText: "保存中…" }).waitFor({ state: "hidden" })
+    await button("收起 AI").waitFor()
+    assert.equal(await instruction.inputValue(), "保留未发送的指令")
+    await checkUnload(false)
+    assert.equal(saves, 1)
+    await button("创建工作台").click()
+    assert.equal(await prompt.inputValue(), "")
+    await prompt.fill("退出后清空的文字")
+    await button("我的工作台").click()
+    await page.locator("#main-content").getByRole("button", { name: "记录工作台", exact: true }).click()
+    await button("展开 AI").click()
+    assert.equal(await instruction.inputValue(), "保留未发送的指令")
+    await instruction.fill("修改标题")
+    await checkUnload(false)
+    // Failed autosaves leave a local draft subject to the same navigation protections.
+    const workspaceId = new URL(page.url()).searchParams.get("workspace")
+    await page.route(origin + "/api/workspaces/" + workspaceId, (route) => route.abort("failed"), { times: 1 })
+    await button("发送").click()
+    await page.getByRole("alert").filter({ hasText: "保存失败" }).waitFor()
+    await button("保存修改").waitFor()
+    await checkUnload(true)
+    // The first save and reopening from the list have the same URL but different editors.
+    await page.evaluate(() => history.go(-3))
+    await dialog.getByRole("button", { name: "继续编辑" }).click()
+    await button("保存修改").waitFor()
+    await button("创建工作台").click()
+    await dialog.getByRole("button", { name: "放弃并离开" }).click()
+    assert.equal(await prompt.inputValue(), "退出后清空的文字")
+    await checkUnload(false)
+    await button("退出登录").click()
+    await login()
+    assert.equal(await prompt.inputValue(), "")
+    await button("模型服务").click()
+    await button("编辑 自定义（OpenAI 兼容） 配置").click()
+    const name = page.getByLabel("服务名称", { exact: true })
+    const originalName = await name.inputValue()
+    await name.fill("临时模型服务")
+    await checkUnload(true)
+    await name.fill(originalName)
+    await checkUnload(false)
+    await page.getByLabel("API 密钥", { exact: true }).fill("temporary-fixture")
+    await checkUnload(true)
+    await button("退出登录").click()
+    await dialog.getByRole("button", { name: "放弃并退出" }).click()
+    await page.getByLabel("管理员账号").waitFor()
+    await checkUnload(false)
+    assert.deepEqual(native, [])
+}

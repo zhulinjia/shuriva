@@ -65,7 +65,6 @@ __pycache__/
 *.tmp
 *.bak
 /.analysis-shell.txt
-/demo-settings.yml
 /.playwright/
 /.playwright-cli/
 /.impeccable/

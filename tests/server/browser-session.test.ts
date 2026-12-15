@@ -10,7 +10,7 @@ test("session revalidation clears private caches and ignores a delayed success f
     t.after(() => client.clear())
     replaceCachedSession(client, { username: "old" })
     client.setQueryData(["live-ai-providers"], { revision: 1 })
-    client.setQueryData(["mock", "workspaces"], [])
+    client.setQueryData(["live-workspaces"], [{ title: "private" }])
     let complete!: (value: Response) => void
     t.mock.method(globalThis, "fetch", (path: string) => path.endsWith("/auth/session")
         ? Promise.resolve(Response.json({}, { status: 401 }))
@@ -21,7 +21,7 @@ test("session revalidation clears private caches and ignores a delayed success f
     assert.equal(await client.fetchQuery(sessionQuery), null)
     assert.equal(browserSession.generation, generation + 1)
     assert.equal(client.getQueryData(["live-ai-providers"]), undefined)
-    assert.deepEqual(client.getQueryData(["mock", "workspaces"]), [])
+    assert.equal(client.getQueryData(["live-workspaces"]), undefined)
     complete(Response.json({ revision: 2 }))
     await assert.rejects(oldWrite, { name: "AbortError" })
     assert.equal(client.getQueryData(["live-ai-providers"]), undefined)

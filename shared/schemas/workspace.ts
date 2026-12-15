@@ -1,97 +1,39 @@
-import { uuidSchema } from "./identifiers.js"
+import { validateComputedReferences } from "./workspace-blocks/computed.js"
+import { reservedConditions, validateViewReferences } from "./workspace-blocks/table-views.js"
 import { z } from "zod"
+import { compatibleScale, validateFormatReferences } from "./workspace-blocks/table-format.js"
+import { actionBindingSchema, actionReferenceSchema } from "./action-binding.js"
 import { supportsWorkspaceControl } from "../workspace-controls.js"
 import type { CountDisplayConfig } from "../count-displays/definition.js"
 import { installedCountDisplaySchema } from "./count-display.js"
+import { interactiveTable, makeWorkspaceBlockSchema, proposalTable, workspaceComponentSchema } from "./workspace-blocks/index.js"
+import { isPlainRowsQuery, querySchema } from "./workspace-query.js"
 
-// These are descriptions interpreted by the application, never executable code.
-const identifier = z.string().min(1).max(255)
-const scalar = z.union([z.string().max(4000), z.number().finite(), z.boolean(), z.null()])
-const orderBySchema = z.object({ field: identifier, direction: z.enum(["asc", "desc"]) }).strict()
-const offsetSchema = z.number().int().min(0).max(1_000_000)
-export const WORKSPACE_QUERY_FILTER_LIMIT = 20
-
-export const filterSchema = z
-    .object({
-        field: identifier,
-        operator: z.enum(["eq", "ne", "gt", "gte", "lt", "lte", "contains"]),
-        value: scalar,
-    })
-    .strict()
-
-const fixedFiltersSchema = z.array(filterSchema).max(WORKSPACE_QUERY_FILTER_LIMIT)
-
-export const querySchema = z
-    .object({
-        id: identifier,
-        datasourceId: uuidSchema,
-        table: identifier,
-        fields: z.array(identifier).min(1).max(100),
-        lookup: z.strictObject({
-            relationId: uuidSchema,
-            fields: z.array(z.strictObject({ field: identifier, as: identifier })).min(1).max(100),
-        }).optional().describe("文件数据源可沿一个已确认的多对一关系带出目标字段。每个 as 为唯一显示名，必须列入 fields。"),
-        filters: fixedFiltersSchema.default([]),
-        orderBy: orderBySchema.optional(),
-        limit: z.number().int().min(1).max(200).default(50),
-        offset: offsetSchema.default(0),
-    })
-    .strict()
-
-const componentTitle = z.string().min(1).max(120)
-const tableSchema = z
-    .object({ id: identifier, type: z.literal("table"), title: componentTitle, queryId: identifier })
-    .strict()
-    .describe("展示绑定查询的记录列表。")
-const metricSchema = z
-    .object({ id: identifier, type: z.literal("metric"), title: componentTitle, queryId: identifier, field: identifier })
-    .strict()
-    .describe("展示查询首行的指定字段值。")
-const detailSchema = z
-    .object({ id: identifier, type: z.literal("detail"), title: componentTitle, queryId: identifier })
-    .strict()
-    .describe("展示绑定查询的首行记录。")
-const placeholderSchema = z
-    .object({ id: identifier, type: z.literal("placeholder"), title: componentTitle, description: z.string().min(1).max(400) })
-    .strict()
-    .describe("用户要求的功能暂未支持时，在原位置说明缺口，无数据绑定。")
-
-const workspaceControlSchema = z
-    .object({
-        id: identifier,
-        label: componentTitle,
-        field: identifier.describe("表格绑定查询所用表中的字段。"),
-        operator: z.enum(["contains", "eq", "range"]).describe("文本包含、类型化等值，或数值和日期的闭区间。"),
-        valueType: z.enum(["text", "integer", "number", "boolean", "date"]).describe("应与数据源中可确认的字段类型一致。"),
-        defaultValue: z.string().min(1).max(4000).optional().describe("文本等值筛选的初始值。仅在用户明确指定时设置。"),
-    })
-    .strict()
-
-export const workspaceComponentSchema = z.discriminatedUnion("type", [tableSchema, metricSchema, detailSchema, placeholderSchema])
-
-const interactiveTable = tableSchema
-    .extend({ controls: z.array(workspaceControlSchema).max(8).optional() })
-    .describe("展示列表，可按字段添加运行时筛选控件。")
-const interactiveDetail = detailSchema
-    .extend({
-        rowFrom: z
-            .strictObject({ componentId: identifier, keyField: identifier })
-            .describe("从同源同表的表格打开详情。表格查询必须返回已确认的单列主键。")
-            .optional(),
-    })
-    .describe("有表格行绑定时展示所选记录，否则展示绑定查询的首行。")
-
-export const countSchema = z.strictObject({
-    id: identifier,
-    type: z.literal("count"),
-    title: componentTitle,
-    queryId: identifier,
-    filters: fixedFiltersSchema.optional().describe("仅此计数卡使用的固定条件，与查询固定条件及共享控件同时生效。"),
-    filtersFrom: z.strictObject({
-        tableId: identifier,
-        controlIds: z.array(identifier).min(1).max(8),
-    }).optional().describe("引用同一查询的表格 ID 和要共同应用的筛选控件 ID。"),
-})
+export {
+    countSchema,
+    rowsReferenceSchema,
+    tableColumnsSchema,
+    workspaceComponentSchema,
+    type WorkspaceControl,
+    type WorkspaceTableColumn,
+} from "./workspace-blocks/index.js"
+export {
+    WORKSPACE_QUERY_FILTER_LIMIT,
+    WORKSPACE_QUERY_OFFSET_LIMIT,
+    WORKSPACE_QUERY_ROW_LIMIT,
+    WORKSPACE_ROW_KEY_MAX_LENGTH,
+    filterSchema,
+    isPlainRowsQuery,
+    isSelectableParentKey,
+    isSelectableRowKey,
+    queryOperation,
+    querySchema,
+    workspaceFilterOperators,
+    workspaceRowKeySchema,
+    workspaceRuntimeParamsSchema,
+    type WorkspaceQuery,
+    type WorkspaceRuntimeParams,
+} from "./workspace-query.js"
 
 export const documentQueries = (query: typeof querySchema) =>
     z.array(query).min(1).max(20).describe("组件使用的只读查询。每条新增查询应由至少一个数据组件引用。")
@@ -101,22 +43,42 @@ const documentShape = {
     description: z.string().max(1000).default(""),
     queries: documentQueries(querySchema),
 }
-export function makeInteractiveDocument(display: z.ZodType<CountDisplayConfig>) {
-    const count = countSchema.extend({ display: display.optional() })
-        .describe("统计匹配全部条件的记录数，独立于表格分页。省略 display 使用普通计数卡。")
-    const component = z.discriminatedUnion("type", [
-        interactiveTable, metricSchema, interactiveDetail, placeholderSchema, count,
-    ])
+
+function buildDocument<T extends typeof interactiveTable | typeof proposalTable>(display: z.ZodType<CountDisplayConfig>, table: T) {
+    const component = makeWorkspaceBlockSchema(display, table)
     return z.strictObject({ ...documentShape, version: z.literal(2), components: z.array(component).min(1).max(40) })
+}
+
+export const workspaceProposalSchema = buildDocument(installedCountDisplaySchema, proposalTable).extend({
+    actions: z.array(actionReferenceSchema).max(20).optional(),
+})
+
+export function makeInteractiveDocument(display: z.ZodType<CountDisplayConfig>) {
+    return buildDocument(display, interactiveTable).extend({ actions: z.array(actionBindingSchema).max(20).optional() })
 }
 
 export const interactiveDocument = makeInteractiveDocument(installedCountDisplaySchema)
 
-export function validateReferences(document: Pick<z.infer<typeof interactiveDocument>, "queries" | "components">, context: z.RefinementCtx) {
+export function validateReferences(document: Pick<z.infer<typeof interactiveDocument>, "queries" | "components" | "actions">, context: z.RefinementCtx) {
     const queries = new Map(document.queries.map((query) => [query.id, query]))
     const components = new Map(document.components.map((component) => [component.id, component]))
     if (queries.size !== document.queries.length) context.addIssue({ code: "custom", message: "Duplicate query IDs" })
     if (components.size !== document.components.length) context.addIssue({ code: "custom", message: "Duplicate component IDs" })
+
+    const actionIds = new Set<string>()
+    const triggers = new Set<string>()
+    for (const [index, action] of (document.actions ?? []).entries()) {
+        const table = components.get(action.trigger.componentId)
+        const query = table?.type === "table" && !table.rowsFrom ? queries.get(table.queryId) : undefined
+        const target = JSON.stringify([action.trigger.componentId, action.operation])
+        if (actionIds.has(action.id) || triggers.has(target) || !query || !isPlainRowsQuery(query) ||
+            ("keyField" in action && !query.fields.includes(action.keyField)) ||
+            (action.operation === "support.note.update" && query.filters.some((filter) => filter.operator !== "eq" || filter.value === null || filter.value === ""))) {
+            context.addIssue({ code: "custom", path: ["actions", index], message: "操作须绑定独立的普通表格，行操作需要明确主键。每张表只能绑定一次同类操作。" })
+        }
+        actionIds.add(action.id)
+        triggers.add(target)
+    }
 
     const linkedTables = new Set<string>()
     for (const [index, component] of document.components.entries()) {
@@ -130,6 +92,10 @@ export function validateReferences(document: Pick<z.infer<typeof interactiveDocu
         if (component.type === "metric" && !query.fields.includes(component.field)) {
             context.addIssue({ code: "custom", path: [...path, "field"], message: `Metric field is not in its query: ${component.field}` })
         }
+        if (component.type === "chart" && (component.xField === component.yField ||
+            !query.fields.includes(component.xField) || !query.fields.includes(component.yField))) {
+            context.addIssue({ code: "custom", path, message: "图表需要绑定查询输出中的两个不同字段。" })
+        }
         if (component.type === "count" && component.filtersFrom) {
             const { tableId, controlIds } = component.filtersFrom
             const table = components.get(tableId)
@@ -137,6 +103,36 @@ export function validateReferences(document: Pick<z.infer<typeof interactiveDocu
             if (table?.type !== "table" || table.queryId !== query.id ||
                 new Set(controlIds).size !== controlIds.length || controlIds.some((id) => !declared.has(id))) {
                 context.addIssue({ code: "custom", path: [...path, "filtersFrom"], message: "计数卡只能共享同一查询的表格已声明的筛选控件。" })
+            }
+        }
+        if (component.type === "table" && !validateComputedReferences(component.computed, query.fields, Boolean(query.lookup))) {
+            context.addIssue({ code: "custom", path: [...path, "computed"], message: "计算列必须使用不重名的标识和本表的查询字段。" })
+        }
+        if (component.type === "table" && component.columns?.some(({ field }) =>
+            !query.fields.includes(field) && !component.computed?.some((column) => field === column.field))) {
+            context.addIssue({ code: "custom", path: [...path, "columns"], message: "列展示只能绑定该表格已有的查询输出字段。" })
+        }
+        if (component.type === "table" && !validateViewReferences(component.views, query.fields, reservedConditions(query.filters.length, component.controls))) {
+            context.addIssue({ code: "custom", path: [...path, "views"], message: "请检查视图中的列和筛选范围。" })
+        }
+        if (component.type === "table" && component.columns) {
+            if (!component.columns.every(compatibleScale)) context.addIssue({ code: "custom", path, message: "列格式不支持所选单位。" })
+            if (!validateFormatReferences(component.columns, query.fields)) {
+                context.addIssue({ code: "custom", path: [...path, "columns"], message: "条件格式只能使用本表已输出的字段。" })
+            }
+            const hidden = new Set(component.columns.filter((column) => column.hidden).map((column) => column.field))
+            if (query.fields.every((field) => hidden.has(field))) {
+                context.addIssue({ code: "custom", path: [...path, "columns"], message: "请至少保留一个可见的查询列。" })
+            }
+        }
+        if (component.type === "table" && component.rowsFrom) {
+            const { componentId, keyField } = component.rowsFrom
+            const parent = components.get(componentId)
+            const base = parent?.type === "table" && !parent.rowsFrom ? queries.get(parent.queryId) : undefined
+            const shared = document.components.some((other) => other !== component && other.type !== "placeholder" && other.queryId === query.id)
+            if (!base || shared || base.datasourceId !== query.datasourceId || base.table === query.table ||
+                !isPlainRowsQuery(base) || !isPlainRowsQuery(query) || !base.fields.includes(keyField)) {
+                context.addIssue({ code: "custom", path: [...path, "rowsFrom"], message: "关联列表需要同源的两张普通原表、父表主键和独立的子查询。聚合名单不能直接下钻。" })
             }
         }
         if (component.type === "table" && component.controls) {
@@ -162,7 +158,7 @@ export function validateReferences(document: Pick<z.infer<typeof interactiveDocu
             const table = components.get(componentId)
             const tableQuery = table?.type === "table" ? queries.get(table.queryId) : undefined
             if (
-                !tableQuery ||
+                !tableQuery || (table?.type === "table" && table.rowsFrom) ||
                 tableQuery.datasourceId !== query.datasourceId ||
                 tableQuery.table !== query.table ||
                 !tableQuery.fields.includes(keyField) ||
@@ -178,6 +174,16 @@ export function validateReferences(document: Pick<z.infer<typeof interactiveDocu
 export const workspaceV1DocumentSchema = z
     .strictObject({ ...documentShape, version: z.literal(1), components: z.array(workspaceComponentSchema).min(1).max(40) })
     .superRefine(validateReferences)
+    .superRefine(({ queries }, context) => {
+        for (const [index, query] of queries.entries()) {
+            if (query.operation) {
+                context.addIssue({ code: "custom", path: ["queries", index, "operation"], message: "操作引用需要第二版工作台。" })
+            }
+            if (query.aggregates || query.groupBy || query.having || query.timeBucket) {
+                context.addIssue({ code: "custom", path: ["queries", index], message: "分组和聚合查询需要第二版工作台。" })
+            }
+        }
+    })
 export const workspaceV2DocumentSchema = interactiveDocument.superRefine(validateReferences)
 export const workspaceDocumentSchema = z.discriminatedUnion("version", [workspaceV1DocumentSchema, workspaceV2DocumentSchema])
     .superRefine((document, context) => {
@@ -187,26 +193,4 @@ export const workspaceDocumentSchema = z.discriminatedUnion("version", [workspac
         }
     })
 
-export const WORKSPACE_ROW_KEY_MAX_LENGTH = 65_536
-export const workspaceRowKeySchema = z.union([z.string().max(WORKSPACE_ROW_KEY_MAX_LENGTH), z.number().finite()])
-const rangeBoundSchema = z.union([z.string().max(4000), z.number().finite()])
-const runtimeValueSchema = z.union([
-    rangeBoundSchema,
-    z.boolean(),
-    z.object({ from: rangeBoundSchema.optional(), to: rangeBoundSchema.optional() }).strict(),
-])
-
-export const workspaceRuntimeParamsSchema = z
-    .object({
-        controls: z.record(identifier, runtimeValueSchema).optional(),
-        offset: offsetSchema.optional(),
-        orderBy: orderBySchema.optional(),
-        rowKey: workspaceRowKeySchema.optional(),
-        search: z.strictObject({ field: identifier, value: z.string().min(1).max(4000) }).optional(),
-    })
-    .strict()
-
 export type WorkspaceDocument = z.infer<typeof workspaceDocumentSchema>
-export type WorkspaceQuery = z.infer<typeof querySchema>
-export type WorkspaceControl = z.infer<typeof workspaceControlSchema>
-export type WorkspaceRuntimeParams = z.infer<typeof workspaceRuntimeParamsSchema>

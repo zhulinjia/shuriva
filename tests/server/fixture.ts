@@ -29,8 +29,8 @@ export function documentFor(datasourceId: string) {
   }
 }
 
-export async function createFixture(t: TestContext) {
-  const directory = mkdtempSync(join(tmpdir(), "shuriva-security-test-"))
+export async function createFixture(t: TestContext, tempRoot = tmpdir()) {
+  const directory = mkdtempSync(join(tempRoot, "shuriva-security-test-"))
   const storage = createStorage(join(directory, "app"))
   storage.db.prepare("INSERT INTO admin(id, username, password_hash) VALUES (1, ?, ?)")
     .run(TEST_USERNAME, await hash(TEST_PASSWORD))
@@ -41,7 +41,7 @@ export async function createFixture(t: TestContext) {
     await app.close()
     storage.close()
     const target = realpathSync(directory)
-    const parent = realpathSync(tmpdir())
+    const parent = realpathSync(tempRoot)
     if (!target.startsWith(parent + sep) || !resolve(target).includes("shuriva-security-test-")) {
       throw new Error("Refusing to remove unexpected test directory")
     }

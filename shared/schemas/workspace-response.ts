@@ -13,6 +13,9 @@ const readableDocument = z.discriminatedUnion("version", [
 ])
 
 export const workspaceResponseSchema = z.object({
+    // A current server hint for rendering, never part of the stored document or an authorization.
+    history: z.strictObject({ undo: z.boolean(), redo: z.boolean() }).optional(),
+    enabledActionIds: z.array(z.string()).max(20).optional(),
     id: z.string().min(1), revision: z.number().int().positive(), updatedAt: z.string(), document: readableDocument,
 })
 

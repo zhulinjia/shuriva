@@ -1,19 +1,8 @@
-import type { WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspace"
-import { getCountDisplayView } from "./displays/count-display-registry"
+import type { WorkspaceDocument } from "@shared/schemas/workspace"
+import { getCountDisplayView } from "@/components/workspace-blocks/count/count-display-registry"
+import { describeFilters, describeValue } from "@/components/workspace-blocks/shared/query-description"
 
 type CountComponent = Extract<WorkspaceDocument["components"][number], { type: "count" }>
-
-const operators = { eq: "=", ne: "≠", gt: ">", gte: "≥", lt: "<", lte: "≤", contains: "包含" }
-
-function displayValue(value: unknown): string {
-    if (value === undefined) return "未设置"
-    if (value === null) return "空值"
-    return typeof value === "string" ? `“${value}”` : JSON.stringify(value)
-}
-
-function describeFilters(filters: WorkspaceQuery["filters"] = []) {
-    return filters.map(({ field, operator, value }) => `${field} ${operators[operator]} ${displayValue(value)}`).join(" 且 ") || "无"
-}
 
 export function countDraftChanges(before: CountComponent, after: CountComponent) {
     const changes: string[] = []
@@ -26,7 +15,7 @@ export function countDraftChanges(before: CountComponent, after: CountComponent)
     const labels = getCountDisplayView(after.display?.type ?? before.display?.type ?? "")?.propertyLabels
     for (const key of new Set([...Object.keys(previous), ...Object.keys(next)])) {
         if (JSON.stringify(previous[key]) !== JSON.stringify(next[key])) {
-            changes.push(`${labels?.[key] ?? key}从 ${displayValue(previous[key])} 改为 ${displayValue(next[key])}`)
+            changes.push(`${labels?.[key] ?? key}从 ${describeValue(previous[key])} 改为 ${describeValue(next[key])}`)
         }
     }
     const priorFilters = describeFilters(before.filters)

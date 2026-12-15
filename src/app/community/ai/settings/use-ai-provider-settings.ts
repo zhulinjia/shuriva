@@ -20,29 +20,63 @@ import type { AiModelTestResult, AiProviderDraft } from "./ai-provider-draft"
 type Operation =
     | { kind: "test"; input: AiSettingsInput; source: "row" | "default" }
     | { kind: "save"; input: AiProviderSettingsInput }
-    | { kind: "activate"; provider: AiProvider }
+    | { kind: "activate"; provider: AiProvider; serviceId: string }
 type Result =
     | { kind: "test"; result: AiConnectionResult; source: "row" | "default" }
-    | { kind: "save" | "activate"; state: AiProvidersState; provider: AiProvider }
+    | { kind: "save" | "activate"; state: AiProvidersState }
 
-export function useAiProviderSettings(state: AiProvidersState, onDirtyChange: (dirty: boolean) => void) {
+type FieldErrors = Record<string, string>
+
+function validateProviderOperation(
+    kind: "test" | "save",
+    provider: AiProvider,
+    draft: AiProviderDraft,
+    configured: boolean,
+    modelId: string,
+    source: "row" | "default",
+): Operation | { errors: FieldErrors } {
+    const errors: FieldErrors = {}
+    let action: Operation | undefined
+    if (kind === "save") {
+        const input = aiProviderSettingsInputSchema.safeParse(providerDraftInput(provider, draft))
+        if (input.success) action = { kind, input: input.data }
+        else {
+            for (const issue of input.error.issues) errors[issue.path.join(".")] ??= issue.message
+        }
+    } else {
+        const input = aiSettingsInputSchema.safeParse({
+            provider,
+            serviceId: draft.serviceId,
+            baseUrl: draft.baseUrl,
+            apiKey: draft.apiKey.trim() || undefined,
+            model: modelId,
+        })
+        if (input.success) action = { kind, source, input: input.data }
+        else {
+            const index = Math.max(
+                0,
+                draft.models.findIndex((item) => item.id === modelId),
+            )
+            for (const issue of input.error.issues) {
+                const path = issue.path[0] === "model" ? `models.${index}.id` : issue.path.join(".")
+                errors[path] ??= issue.message
+            }
+        }
+    }
+    if (!configured && !draft.apiKey.trim()) {
+        errors.apiKey = "请填写 API 密钥。"
+        return { errors }
+    }
+    return action ?? { errors }
+}
+
+function useProviderOperations(forgetDraft: () => void) {
     const client = useQueryClient()
+    const [reloading, setReloading] = useState(false)
     const formRef = useRef<HTMLFormElement>(null)
-    const [provider, setProvider] = useState<AiProvider>(state.activeProvider ?? "deepseek")
-    const [drafts, setDrafts] = useState<Partial<Record<AiProvider, AiProviderDraft>>>({})
-    const [errors, setErrors] = useState<Record<string, string>>({})
+    const [errors, setErrors] = useState<FieldErrors>({})
     const [notice, setNotice] = useState<string | null>(null)
     const [testedModels, setTestedModels] = useState<Record<string, AiModelTestResult>>({})
-    const saved = state.providers.find((profile) => profile.provider === provider) ?? { provider, configured: false as const }
-    const draft = drafts[provider] ?? initialProviderDraft(provider, saved)
-    const normalizedUrl = aiSettingsInputSchema.shape.baseUrl.safeParse(draft.baseUrl)
-    const canReuseKey = saved.configured && normalizedUrl.success && normalizedUrl.data === saved.baseUrl
-    const dirty =
-        !saved.configured ||
-        !canReuseKey ||
-        Boolean(draft.apiKey.trim()) ||
-        draft.defaultModel !== saved.defaultModel ||
-        JSON.stringify(providerDraftInput(provider, draft).models) !== JSON.stringify(saved.models)
     const focusField = (name: string) => {
         const element = formRef.current?.elements.namedItem(name)
         if (element instanceof HTMLElement) element.focus()
@@ -51,9 +85,8 @@ export function useAiProviderSettings(state: AiProvidersState, onDirtyChange: (d
     const operation = useMutation({
         mutationFn: async (action: Operation): Promise<Result> => {
             if (action.kind === "test") return { kind: "test", result: await testAiSettings(action.input), source: action.source }
-            if (action.kind === "activate")
-                return { kind: "activate", state: await activateAiProvider(action.provider), provider: action.provider }
-            return { kind: "save", state: await saveAiProviderSettings(action.input), provider: action.input.provider }
+            if (action.kind === "activate") return { kind: "activate", state: await activateAiProvider(action.provider, action.serviceId) }
+            return { kind: "save", state: await saveAiProviderSettings(action.input) }
         },
         retry: false,
         onSuccess: async (result) => {
@@ -61,13 +94,10 @@ export function useAiProviderSettings(state: AiProvidersState, onDirtyChange: (d
                 setTestedModels((current) => ({ ...current, [result.result.model]: { ...result.result, source: result.source } }))
                 return
             }
+            // A background read started before this write can still contain the previous default.
+            await client.cancelQueries({ queryKey: providerListQuery.queryKey })
             client.setQueryData(providerListQuery.queryKey, result.state)
-            if (result.kind === "save")
-                setDrafts((current) => {
-                    const next = { ...current }
-                    delete next[result.provider]
-                    return next
-                })
+            if (result.kind === "save") forgetDraft()
             await client.invalidateQueries({ queryKey: ["live-ai-settings"] })
         },
         onError: (error) => {
@@ -80,52 +110,126 @@ export function useAiProviderSettings(state: AiProvidersState, onDirtyChange: (d
             }
         },
     })
-    const hasEdits = state.providers.some((profile) => {
-        const local = drafts[profile.provider]
-        if (!local) return false
-        const baseline = initialProviderDraft(profile.provider, profile)
-        return JSON.stringify(providerDraftInput(profile.provider, { ...local, revision: baseline.revision })) !==
-            JSON.stringify(providerDraftInput(profile.provider, baseline))
-    })
-    const pending = hasEdits || (operation.isPending && operation.variables.kind !== "test")
-    useReportDirty(pending, onDirtyChange)
-    const reloadAfterConflict = operation.error instanceof ApiError && operation.error.code === "ai_provider_revision_conflict"
-        ? async () => {
-            try {
-                await client.fetchQuery({ ...providerListQuery, staleTime: 0 })
-                setDrafts((current) => {
-                    const next = { ...current }
-                    delete next[provider]
-                    return next
-                })
-                resetFeedback()
-            } catch {
-                setNotice("无法读取最新配置，当前草稿已保留，请重试。")
-            }
-        }
-        : undefined
     const resetFeedback = () => {
         setErrors({})
         setNotice(null)
         operation.reset()
     }
-    const setDraft = (next: AiProviderDraft, clearTests = false) => {
-        if (operation.isPending) return
-        setDrafts((current) => ({ ...current, [provider]: next }))
-        if (clearTests) setTestedModels({})
+    const conflict = operation.error instanceof ApiError && operation.error.code === "ai_provider_revision_conflict"
+    async function reloadAfterConflict() {
+        if (reloading || operation.isPending) return
+        setReloading(true)
+        try {
+            // Do not join a background read that predates the conflicting write.
+            await client.cancelQueries({ queryKey: providerListQuery.queryKey })
+            await client.fetchQuery({ ...providerListQuery, staleTime: 0 })
+            forgetDraft()
+            setTestedModels({})
+            resetFeedback()
+        } catch {
+            setNotice("无法读取最新配置，当前草稿已保留，请重试。")
+        } finally {
+            setReloading(false)
+        }
+    }
+
+    function submit(action: Operation | { errors: FieldErrors }) {
+        if ("errors" in action) {
+            setErrors(action.errors)
+            const first = Object.keys(action.errors)[0]
+            // A failed validation can expand the model editor and mount the target field.
+            if (first) requestAnimationFrame(() => focusField(first))
+            return
+        }
+        if (action.kind === "test") {
+            setTestedModels((current) => {
+                const next = { ...current }
+                delete next[action.input.model]
+                return next
+            })
+        }
+        operation.mutate(action)
+    }
+
+    const testFailure =
+        operation.isError && operation.variables.kind === "test" && !errors.apiKey
+            ? {
+                  model: operation.variables.input.model,
+                  source: operation.variables.source,
+                  message: apiErrorMessage(operation.error, "连接测试失败，请稍后重试。"),
+              }
+            : undefined
+    const failure =
+        notice ??
+        (operation.isError && operation.variables.kind !== "test" && !errors.apiKey
+            ? apiErrorMessage(operation.error, "操作失败，请稍后重试。")
+            : null)
+    const success =
+        operation.isSuccess && operation.data.kind !== "test"
+            ? operation.data.kind === "activate"
+                ? "已切换当前使用的服务。"
+                : "配置已保存。"
+            : null
+    return {
+        operation,
+        reloading,
+        formRef,
+        errors,
+        testedModels,
+        reloadAfterConflict: conflict ? reloadAfterConflict : undefined,
+        failure,
+        testFailure,
+        success,
+        resetFeedback,
+        setNotice,
+        clearTests: () => setTestedModels({}),
+        submit,
+    }
+}
+
+export function useAiProviderSettings(
+    state: AiProvidersState,
+    serviceId: string,
+    onDirtyChange: (dirty: boolean) => void,
+    initialDraft?: AiProviderDraft,
+) {
+    const [template, setTemplate] = useState<AiProvider>(initialDraft?.provider ?? "deepseek")
+    const [local, setLocal] = useState(initialDraft)
+    const saved = state.providers.find((profile) => profile.configured && profile.serviceId === serviceId) ?? {
+        configured: false as const,
+        provider: template,
+    }
+    const provider = saved.provider
+    const baseline = initialProviderDraft(serviceId, saved)
+    const draft = local ?? baseline
+    const normalizedUrl = aiSettingsInputSchema.shape.baseUrl.safeParse(draft.baseUrl)
+    const canReuseKey = saved.configured && normalizedUrl.success && normalizedUrl.data === saved.baseUrl
+    const fieldsChanged =
+        !!local &&
+        JSON.stringify(providerDraftInput(provider, { ...local, revision: baseline.revision, apiKey: "" })) !==
+            JSON.stringify(providerDraftInput(provider, baseline))
+    const dirty = fieldsChanged || !!draft.apiKey.trim()
+    const { resetFeedback, clearTests, setNotice, submit, ...feedback } = useProviderOperations(() => setLocal(undefined))
+    const { operation, reloading } = feedback
+    useReportDirty(dirty, onDirtyChange)
+
+    const setDraft = (next: AiProviderDraft, invalidateTests = false) => {
+        if (operation.isPending || reloading) return
+        setLocal(next)
+        if (invalidateTests) clearTests()
         resetFeedback()
     }
     const selectProvider = (next: AiProvider) => {
-        if (operation.isPending || next === provider) return
-        if (draft.apiKey) setDrafts((current) => ({ ...current, [provider]: { ...draft, apiKey: "" } }))
-        setProvider(next)
-        setTestedModels({})
-        resetFeedback()
+        if (saved.configured || operation.isPending || reloading || next === provider) return
+        const initial = initialProviderDraft(serviceId, { provider: next, configured: false })
+        if (draft.serviceName !== baseline.serviceName) initial.serviceName = draft.serviceName
+        setTemplate(next)
+        setDraft(initial, true)
     }
-    const updateField = (field: "baseUrl" | "apiKey", value: string) => setDraft({ ...draft, [field]: value }, true)
+    const updateField = (field: "serviceName" | "baseUrl" | "apiKey", value: string) =>
+        setDraft({ ...draft, [field]: value }, field !== "serviceName")
     const updateModel = (rowKey: string, patch: Partial<AiModel>) => setDraft(changeModel(draft, rowKey, patch), patch.id !== undefined)
-    const addModel = () =>
-        setDraft({ ...draft, models: [...draft.models, { id: "", label: "", enabled: true, rowKey: createClientId() }] })
+    const addModel = () => setDraft({ ...draft, models: [...draft.models, { id: "", label: "", enabled: true, rowKey: createClientId() }] })
     const removeModel = (rowKey: string) => {
         const removed = draft.models.find((model) => model.rowKey === rowKey)
         const models = draft.models.filter((model) => model.rowKey !== rowKey)
@@ -143,96 +247,35 @@ export function useAiProviderSettings(state: AiProvidersState, onDirtyChange: (d
         if (model) setDraft({ ...changeModel(draft, rowKey, { enabled: true }), defaultModel: model.id })
     }
     const run = (kind: Operation["kind"], modelId = draft.defaultModel, source: "row" | "default" = "default") => {
-        if (operation.isPending) return
+        if (operation.isPending || reloading) return
         resetFeedback()
         if (kind === "activate") {
-            if (!saved.configured) setNotice("请先保存该提供商的配置，再设为当前使用。")
+            if (!saved.configured) setNotice("请先保存服务配置。")
             else if (dirty) setNotice("有未保存的修改，请先保存后再设为当前使用。")
-            else operation.mutate({ kind, provider })
+            else submit({ kind, provider, serviceId })
             return
         }
-        const input =
-            kind === "save"
-                ? aiProviderSettingsInputSchema.safeParse(providerDraftInput(provider, draft))
-                : aiSettingsInputSchema.safeParse({
-                      provider,
-                      baseUrl: draft.baseUrl,
-                      apiKey: draft.apiKey.trim() || undefined,
-                      model: modelId,
-                  })
-        const nextErrors: Record<string, string> = {}
-        if (!input.success)
-            for (const issue of input.error.issues) {
-                const path =
-                    issue.path[0] === "model"
-                        ? `models.${Math.max(
-                              0,
-                              draft.models.findIndex((item) => item.id === modelId),
-                          )}.id`
-                        : issue.path.join(".")
-                nextErrors[path] ??= issue.message
-            }
-        if (!saved.configured && !draft.apiKey.trim()) nextErrors.apiKey = "请填写 API 密钥。"
-        setErrors(nextErrors)
-        const first = Object.keys(nextErrors)[0]
-        if (first) {
-            focusField(first)
+        if (
+            kind === "save" &&
+            state.providers.some(
+                (profile) =>
+                    profile.configured &&
+                    profile.serviceId !== serviceId &&
+                    profile.serviceName.toLowerCase() === draft.serviceName.trim().toLowerCase(),
+            )
+        ) {
+            submit({ errors: { serviceName: "服务名称已存在，请换一个名称。" } })
             return
         }
-        if (kind === "test") {
-            setTestedModels((current) => {
-                const next = { ...current }
-                delete next[modelId.trim()]
-                return next
-            })
-        }
-        if (kind === "save") {
-            const validated = aiProviderSettingsInputSchema.parse(providerDraftInput(provider, draft))
-            operation.mutate({ kind, input: validated })
-        } else
-            operation.mutate({
-                kind,
-                source,
-                input: aiSettingsInputSchema.parse({
-                    provider,
-                    baseUrl: draft.baseUrl,
-                    apiKey: draft.apiKey.trim() || undefined,
-                    model: modelId,
-                }),
-            })
+        submit(validateProviderOperation(kind, provider, draft, saved.configured, modelId, source))
     }
-    const testFailure =
-        operation.isError && operation.variables.kind === "test" && !errors.apiKey
-            ? {
-                  model: operation.variables.input.model,
-                  source: operation.variables.source,
-                  message: apiErrorMessage(operation.error, "连接测试失败，请稍后重试。"),
-              }
-            : undefined
-    const failure =
-        notice ??
-        (operation.isError && operation.variables.kind !== "test" && !errors.apiKey
-            ? apiErrorMessage(operation.error, "操作失败，请稍后重试。")
-            : null)
-    const success =
-        operation.isSuccess && operation.data.kind !== "test"
-            ? operation.data.kind === "activate"
-                ? "已切换当前使用的提供商。"
-                : "配置已保存。"
-            : null
     return {
+        ...feedback,
+        pendingDraft: fieldsChanged ? draft : undefined,
         provider,
         saved,
         draft,
-        errors,
-        formRef,
         canReuseKey,
-        operation,
-        reloadAfterConflict,
-        failure,
-        testFailure,
-        success,
-        testedModels,
         selectProvider,
         updateField,
         updateModel,

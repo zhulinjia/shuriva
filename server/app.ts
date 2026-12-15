@@ -4,12 +4,16 @@ import fastifyStatic from "@fastify/static"
 import { existsSync } from "node:fs"
 import { resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { createApplication } from "./application.js"
+import type { WorkflowPilot } from "./actions/workflow-policy.js"
+import { createApplication, type PilotOptions } from "./application.js"
+import { DEFAULT_REQUEST_BODY_BYTES } from "./request-limits.js"
 import { registerErrorHandler } from "./http/error-handler.js"
 import { API_PREFIX, registerApiRoutes } from "./routes/index.js"
 import type { Storage } from "./storage.js"
 
 type AppOptions = {
+  notes?: PilotOptions
+  workflows?: WorkflowPilot
   serveStatic?: boolean
   enableLogging?: boolean
 }
@@ -19,14 +23,15 @@ export async function createApp(storage: Storage, options: AppOptions = {}) {
   const app = Fastify({
     logger: options.enableLogging ?? false,
     logController: new LogController({ disableRequestLogging: true }),
-    bodyLimit: 1_048_576,
+    bodyLimit: DEFAULT_REQUEST_BODY_BYTES,
     requestTimeout: 30_000,
   })
   registerErrorHandler(app)
   await app.register(cookie)
 
-  const application = createApplication(storage)
-  app.addHook("onClose", async () => { await application.sources.close() })
+  const application = createApplication(storage, options.notes, options.workflows)
+  application.recover()
+  app.addHook("onClose", application.close)
   registerApiRoutes(app, application, {
     allowedOrigin: process.env.SHURIVA_ORIGIN,
     secureCookie: process.env.SHURIVA_SECURE_COOKIE === "true",

@@ -1,3 +1,4 @@
+import { draftReply } from "./fixtures/browser-assistant-reply.js"
 import assert from "node:assert/strict"
 
 export default async function communityResponse(page, origin) {
@@ -16,10 +17,11 @@ export default async function communityResponse(page, origin) {
     await page.getByRole("heading", { name: "我的工作台" }).waitFor()
 
     await page.route("**/api/settings/ai/providers", malformed)
-    await button("设置").click()
+    await button("模型服务").click()
     await page.getByText("服务端返回了无效的模型提供商目录。").waitFor()
     await page.unroute("**/api/settings/ai/providers", malformed)
     await button("重新读取").click()
+    await button("编辑 自定义（OpenAI 兼容） 配置").click()
     await page.getByLabel("API 模型 ID", { exact: true }).first().waitFor()
 
     await page.route("**/api/datasources/*/schema", malformed)
@@ -41,8 +43,34 @@ export default async function communityResponse(page, origin) {
     await button("选择数据源").click()
     await page.getByLabel("选择 " + source.name).check()
     await button("确认选择").click()
-    await page.route("**/api/ai/generate", (route) => route.fulfill({ json: { document } }))
-    await button("开始构建工作台").click()
+    const generations = []
+    await page.route("**/api/assistant/turns", (route) => {
+        const input = route.request().postDataJSON()
+        generations.push(input)
+        return route.fulfill({ json: draftReply(route, input.editor ? { ...document, title: "修改后的工作台" } : document) })
+    })
+    await button("发送").click()
+    const checkSaveErrors = async (url, action, codes, firstAction = action) => {
+        for (const [index, code] of codes.entries()) {
+            const error = "保存返回 " + code
+            const status = code === "workspace_deleted" ? 404 : 409
+            await page.route(url, (route) => route.fulfill({ status, json: { code, error } }), { times: 1 })
+            await button(index === 0 ? firstAction : action).click()
+            await page.getByRole("alert").filter({ hasText: error }).waitFor()
+            assert.equal(await button("读取当前版本").count(), 0)
+            assert.equal(await button(action).isEnabled(), true)
+        }
+    }
+    const operationKeys = []
+    page.on("request", (request) => {
+        if (request.url() === origin + "/api/workspaces" && request.method() === "POST") {
+            operationKeys.push(request.headers()["idempotency-key"])
+        }
+    })
+    await checkSaveErrors("**/api/workspaces", "保存工作台", ["idempotency_conflict", "creation_removed", "receipt_expired"])
+    assert.equal(operationKeys.length, 3)
+    assert.ok(operationKeys[1] && operationKeys[2])
+    assert.notEqual(operationKeys[1], operationKeys[2], "Only an explicit submit after a confirmed deletion starts a new creation")
     // The server committed the resource, but the proxy replaced its successful response.
     const loseResult = async (route) => {
         const response = await route.fetch()
@@ -54,14 +82,44 @@ export default async function communityResponse(page, origin) {
     await page.getByText("保存失败，草稿已保留，请重试。").waitFor()
     await page.unroute("**/api/workspaces", loseResult)
     await button("保存工作台").click()
-    await button("展开 AI").waitFor()
+    await page.waitForURL((url) => url.searchParams.has("workspace") && url.searchParams.get("workspace") !== "new")
+    await button("收起 AI").waitFor()
+    assert.deepEqual(operationKeys.slice(3), [operationKeys[2], operationKeys[2]], "Unknown outcomes must retain their operation key")
     const stored = (await (await page.request.get(origin + "/api/workspaces")).json()).filter((item) => item.document.title === document.title)
     assert.equal(stored.length, 1)
+    const { metadataPath } = await (await page.request.get(origin + "/test-info")).json()
+    const additional = await page.request.post(origin + "/api/datasources", {
+        headers: { origin, "x-shuriva-request": "1" },
+        data: { engine: "sqlite", name: "编辑备选库", config: { path: metadataPath } },
+    })
+    assert.equal(additional.status(), 201)
     await page.route("**/api/workspaces/" + stored[0].id, malformed)
     await page.reload()
     await page.getByText("工作台不存在、版本不受支持或读取失败。").waitFor()
     await page.unroute("**/api/workspaces/" + stored[0].id, malformed)
     await button("重试").click()
     await page.getByRole("heading", { name: "记录列表" }).waitFor()
+    await button("展开 AI").click()
+    await button("AI 数据源 · 1").click()
+    await page.getByLabel("选择 编辑备选库").check()
+    await page.getByLabel("选择 " + source.name).uncheck()
+    await button("确认选择").click()
+    await page.getByLabel("描述工作台需求").fill("修改标题")
+    await button("发送").click()
+    await page.getByRole("dialog", { name: "选择工作台数据源" }).waitFor()
+    assert.equal(generations.length, 1, "An unselected binding must not be sent to AI")
+    await page.getByLabel("选择 " + source.name).check()
+    await button("确认选择").click()
+    await button("AI 数据源 · 2").waitFor()
+    await page.getByText("已绑定 1 个数据源", { exact: true }).waitFor()
+    await checkSaveErrors("**/api/workspaces/" + stored[0].id, "保存修改", [
+        "workspace_document_unavailable", "workspace_missing_display", "file_source_changed", "workspace_deleted", "unknown_conflict",
+    ], "发送")
+    await page.getByRole("heading", { name: "修改后的工作台" }).waitFor()
+    assert.equal(generations[1].datasourceIds.length, 2)
+    assert.equal(generations[1].editor.document.queries[0].datasourceId, source.id)
+    await button("放弃修改").click()
+    await button("AI 数据源 · 1").waitFor()
+    await page.getByRole("heading", { name: document.title }).waitFor()
     assert.deepEqual(errors, [])
 }

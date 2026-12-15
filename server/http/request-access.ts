@@ -1,8 +1,15 @@
 import type { FastifyInstance, FastifyRequest } from "fastify"
+import { createHash } from "node:crypto"
 import { ServiceError } from "../errors.js"
 import type { SessionService } from "../auth/session.js"
 
 export const SESSION_COOKIE = "shuriva_session"
+
+/** Called after the API access hook. Never forward the browser token to a query or its logs. */
+export function readSessionScope(request: FastifyRequest) {
+    const token = request.cookies[SESSION_COOKIE]
+    return token ? createHash("sha256").update(token).digest("hex") : undefined
+}
 
 function isAllowedOrigin(request: FastifyRequest, configuredOrigin: string | undefined): boolean {
     const origin = request.headers.origin
@@ -15,24 +22,30 @@ function isAllowedOrigin(request: FastifyRequest, configuredOrigin: string | und
     }
 }
 
+/** A session can be revoked while an asynchronous database read is in flight. */
+export function assertSessionCurrent(request: FastifyRequest, sessions: SessionService) {
+    if (!sessions.isAuthenticated(request.cookies[SESSION_COOKIE])) {
+        throw new ServiceError("unauthorized", "Authentication required")
+    }
+}
+
 export function registerApiAccess(
     app: FastifyInstance,
     sessions: SessionService,
     { prefix, loginPath, allowedOrigin }: { prefix: string; loginPath: string; allowedOrigin?: string },
 ): void {
     const apiRoot = prefix + "/"
-    app.addHook("onRequest", async (request) => {
+    app.addHook("onRequest", async (request, reply) => {
         // Include unknown API paths so the static fallback observes the same access policy.
         const route = request.routeOptions.url ?? request.url.split("?")[0]
         if (!route?.startsWith(apiRoot) && !request.url.startsWith(apiRoot)) return
+        reply.header("Cache-Control", "no-store")
         if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
             if (request.headers["x-shuriva-request"] !== "1" || !isAllowedOrigin(request, allowedOrigin)) {
                 throw new ServiceError("forbidden", "Request origin rejected")
             }
         }
         if (route === loginPath) return
-        if (!sessions.isAuthenticated(request.cookies[SESSION_COOKIE])) {
-            throw new ServiceError("unauthorized", "Authentication required")
-        }
+        assertSessionCurrent(request, sessions)
     })
 }

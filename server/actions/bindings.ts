@@ -1,0 +1,40 @@
+import { isDeepStrictEqual } from "node:util"
+import type { ActionBinding, ActionReference } from "../../shared/schemas/action-binding.js"
+import { isPlainRowsQuery, type WorkspaceDocument, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import { ServiceError } from "../errors.js"
+
+export type ActionCaller = { session: string; assertCurrent(): void }
+type Document = Pick<Extract<WorkspaceDocument, { version: 2 }>, "queries" | "components">
+
+export function unavailable(): never {
+    throw new ServiceError("forbidden", "当前无权执行此操作或核对结果。", "action_unavailable")
+}
+
+export function triggerQuery(document: Document, reference: ActionReference) {
+    const table = document.components.find(({ id }) => id === reference.trigger.componentId)
+    if (table?.type !== "table" || table.rowsFrom) unavailable()
+    const query = document.queries.find(({ id }) => id === table.queryId)
+    if (!query || !isPlainRowsQuery(query)) unavailable()
+    if (reference.operation === "support.note.update" &&
+        query.filters.some(({ operator, value }) => operator !== "eq" || value === null || value === "")) unavailable()
+    return query
+}
+
+function controls(document: Document, action: ActionBinding) {
+    const table = document.components.find(({ id }) => id === action.trigger.componentId)
+    return table?.type === "table" ? table.controls : undefined
+}
+
+function sameTarget(previous: WorkspaceDocument | undefined, document: Document, action: ActionBinding, query: WorkspaceQuery) {
+    if (previous?.version !== 2 || !previous.actions?.some((item) => isDeepStrictEqual(item, action))) return false
+    return isDeepStrictEqual(triggerQuery(previous, action), query) && isDeepStrictEqual(controls(previous, action), controls(document, action))
+}
+
+// Unchanged bindings stay readable when a grant is disabled. Changed triggers need new evidence.
+export function changedActionBindings(document: WorkspaceDocument, previous?: WorkspaceDocument) {
+    if (document.version !== 2) return []
+    return (document.actions ?? []).flatMap((action) => {
+        const query = triggerQuery(document, action)
+        return sameTarget(previous, document, action, query) ? [] : [{ action, query }]
+    })
+}

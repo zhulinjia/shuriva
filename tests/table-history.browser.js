@@ -1,0 +1,29 @@
+import assert from "node:assert/strict"
+import { openTable } from "./fixtures/table-page.js"
+
+export default async function tableHistory(page, origin) {
+    const { id, button, errors } = await openTable(page, origin)
+    const endpoint = origin + "/api/workspaces/" + id
+    const { document, revision } = await (await page.request.get(endpoint)).json()
+    document.queries[0].filters = Array.from({ length: 20 }, (_, i) => ({ field: "id", operator: "gt", value: -i }))
+    const update = await page.request.put(endpoint, {
+        headers: { origin, "x-shuriva-request": "1" }, data: { document, revision },
+    })
+    assert.equal(update.status(), 200, await update.text())
+    await page.reload()
+    await page.getByRole("cell", { name: "Alpha" }).waitFor()
+    await button("版本历史").click()
+    const history = page.getByRole("dialog", { name: "版本历史" })
+    await history.getByRole("cell", { name: "Alpha" }).waitFor()
+    assert.equal(await history.getByRole("button", { name: "自动刷新" }).count(), 0)
+    const reads = []
+    page.on("request", (request) => {
+        if (request.url() === endpoint + "/versions/query") reads.push(request.postDataJSON())
+    })
+    const search = history.getByRole("searchbox", { name: "搜索表格" })
+    await search.fill("Alpha")
+    await search.press("Enter")
+    await history.getByRole("alert").filter({ hasText: "最多 20 项" }).waitFor({ timeout: 5000 })
+    assert.deepEqual(reads, [])
+    assert.deepEqual(errors, [])
+}

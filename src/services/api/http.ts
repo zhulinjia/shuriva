@@ -1,13 +1,16 @@
+import type { assistantErrorSchema, AssistantError } from "@shared/schemas/assistant-error"
 import { browserSession } from "./session-lifecycle.js"
 
 export class ApiError extends Error {
     status: number
     code?: string
-    constructor(status: number, message: string, code?: string) {
+    readonly assistant?: AssistantError
+    constructor(status: number, message: string, code?: string, assistant?: ApiError["assistant"]) {
         super(message)
         this.name = "ApiError"
         this.status = status
         this.code = code
+        this.assistant = assistant
     }
 }
 
@@ -21,10 +24,11 @@ type RequestOptions<T> = {
     body?: unknown
     signal?: AbortSignal
     headers?: Record<string, string>
+    assistant?: typeof assistantErrorSchema
     response?: ResponseContract<T>
 }
 
-export async function api<T>(path: string, options: RequestOptions<T> = {}): Promise<T> {
+async function request<T>(path: string, options: RequestOptions<unknown>, read: (response: Response) => Promise<T>): Promise<T> {
     const generation = browserSession.generation
     const response = await fetch(`/api${path}`, {
         method: options.method ?? "GET",
@@ -36,20 +40,37 @@ export async function api<T>(path: string, options: RequestOptions<T> = {}): Pro
         if (options.signal?.aborted) throw error
         throw new ApiError(0, "无法连接 Shuriva 服务，请检查网络后重试。", "network_error")
     })
+    if (response.ok) {
+        const output = await read(response)
+        // A completed write or download can outlive its browser session.
+        if (generation !== browserSession.generation) throw new DOMException("Session changed", "AbortError")
+        return output
+    }
     const result: unknown = await response.json().catch((error: unknown) => {
         if (options.signal?.aborted) throw error
-        if (response.ok) throw new ApiError(502, "服务端返回了无效的 JSON，请重试。", "invalid_response")
         return null
     })
-    // A completed write can outlive its browser session. Its response belongs to the previous cache.
-    if (response.ok && generation !== browserSession.generation) throw new DOMException("Session changed", "AbortError")
-    if (!response.ok) {
-        if (response.status === 401 && path !== "/auth/login" && path !== "/auth/session") browserSession.expire(generation)
-        const message =
-            typeof result === "object" && result && "error" in result && typeof result.error === "string" ? result.error : "请求失败"
-        const code = typeof result === "object" && result && "code" in result && typeof result.code === "string" ? result.code : undefined
-        throw new ApiError(response.status, message, code)
+    if (response.status === 401 && path !== "/auth/login" && path !== "/auth/session") browserSession.expire(generation)
+    if (options.assistant) {
+        const details = options.assistant.safeParse(result)
+        if (details.success) throw new ApiError(response.status, details.data.error, details.data.code, details.data)
+        throw new ApiError(response.status, response.status === 401 ? "登录已失效，请重新登录。" : "助手暂时无法处理请求，请稍后重试。")
     }
+    const message =
+        typeof result === "object" && result && "error" in result && typeof result.error === "string" ? result.error : "请求失败"
+    const code = typeof result === "object" && result && "code" in result && typeof result.code === "string" ? result.code : undefined
+    throw new ApiError(response.status, message, code)
+}
+
+export function apiBlob(path: string, body: unknown, signal: AbortSignal) {
+    return request(path, { method: "POST", body, signal }, (response) => response.blob())
+}
+
+export async function api<T>(path: string, options: RequestOptions<T> = {}): Promise<T> {
+    const result: unknown = await request(path, options, (response) => response.json().catch((error: unknown) => {
+        if (options.signal?.aborted) throw error
+        throw new ApiError(502, "服务端返回了无效的 JSON，请重试。", "invalid_response")
+    }))
     if (result === null || typeof result !== "object") throw new ApiError(502, "服务端返回了无法读取的数据。", "invalid_response")
     if (options.response) return decodeResponse(result, options.response)
     return result as T

@@ -1,4 +1,5 @@
 import { memo } from "react"
+import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import type { DatasourceColumn, DatasourcePreferences, DatasourceTable } from "@shared/schemas/datasource-metadata"
@@ -33,10 +34,14 @@ function setScopeTable(preferences: DatasourcePreferences, table: DatasourceTabl
 export function SourceMetadataFields({
     table: active,
     preferences,
+    editing,
+    ask,
     onChange: change,
 }: {
     table: DatasourceTable
     preferences: DatasourcePreferences
+    editing: boolean
+    ask?: () => void
     onChange: (update: (previous: DatasourcePreferences) => DatasourcePreferences) => void
 }) {
     const notes = preferences.tables.find((table) => table.name === active.name)
@@ -58,6 +63,56 @@ export function SourceMetadataFields({
         })
     const changeTableNote = (description: string) =>
         change((previous) => replaceTableNote(previous, active.name, (note) => ({ ...note, description })))
+    if (!editing) {
+        const all = preferences.aiScope.mode === "all"
+        const visibleCount = all ? active.columns.length : selectedCount
+        return (
+            <section className="min-w-0 overflow-hidden rounded-lg border bg-card">
+                <div className="flex flex-wrap items-center justify-between gap-3 p-4">
+                    <div className="min-w-0">
+                        <h2 className="break-all text-base font-semibold">{active.name}</h2>
+                        <p className="mt-1 text-xs text-muted-foreground">
+                            {active.columns.length} 个字段 · {visibleCount ? `AI 可用 ${visibleCount} 个` : "未向 AI 开放"}
+                        </p>
+                    </div>
+                    {ask && visibleCount > 0 && (
+                        <Button type="button" size="sm" onClick={ask}>用此表提问</Button>
+                    )}
+                    {(notes?.description || active.comment) && (
+                        <p className="w-full text-sm wrap-anywhere text-muted-foreground">{notes?.description || active.comment}</p>
+                    )}
+                </div>
+                <table className="w-full table-fixed text-left text-label">
+                    <thead className="border-y bg-muted/50 text-xs text-muted-foreground">
+                        <tr>
+                            <th scope="col" className="w-[36%] px-3 py-2 font-medium">字段</th>
+                            <th scope="col" className="w-[27%] px-2 py-2 font-medium">类型</th>
+                            <th scope="col" className="px-3 py-2 font-medium">说明</th>
+                        </tr>
+                    </thead>
+                    <tbody className="divide-y align-top wrap-anywhere">
+                        {active.columns.map((column) => (
+                            <tr key={column.name}>
+                                <th scope="row" className="px-3 py-2 font-medium">
+                                    {column.name}
+                                    {!!column.primaryKeyPosition && <span className="ml-1 text-xs text-muted-foreground">主键</span>}
+                                    {!all && !selectedColumns.has(column.name) && <span className="block text-xs text-muted-foreground">未向 AI 开放</span>}
+                                </th>
+                                <td className="px-2 py-2">
+                                    {column.type || "未声明"}
+                                    {column.nullable !== undefined && (
+                                        <span className="ml-1 text-xs text-muted-foreground">{column.nullable ? "可空" : "非空"}</span>
+                                    )}
+                                </td>
+                                <td className="px-3 py-2 text-muted-foreground">{descriptions.get(column.name) || column.comment || "—"}</td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </section>
+        )
+    }
+
     return (
         <>
             <section className="rounded-lg border bg-card p-4 md:p-5">

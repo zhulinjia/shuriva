@@ -1,9 +1,17 @@
 import { useEffect } from "react"
 
-export function useReportDirty(dirty: boolean, onDirtyChange: (dirty: boolean) => void) {
+function useReportFlag(value: boolean, report?: (value: boolean) => void) {
     useEffect(() => {
-        onDirtyChange(dirty)
-    }, [dirty, onDirtyChange])
+        report?.(value)
+    }, [value, report])
 
-    useEffect(() => () => onDirtyChange(false), [onDirtyChange])
+    useEffect(() => () => report?.(false), [report])
+}
+
+export function useReportDirty(dirty: boolean, onDirtyChange: (dirty: boolean) => void) {
+    useReportFlag(dirty, onDirtyChange)
+}
+
+export function useReportPending(pending: boolean, onPendingChange?: (pending: boolean) => void) {
+    useReportFlag(pending, onPendingChange)
 }

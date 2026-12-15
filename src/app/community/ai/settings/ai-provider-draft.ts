@@ -1,13 +1,32 @@
 import { AI_PROVIDER_PRESETS, initialAiModels } from "@shared/ai-settings"
-import type { AiConnectionResult, AiModel, AiProvider, AiProviderSettingsInput, PublicAiProviderSettings } from "@shared/schemas/ai-settings"
+import type {
+    AiConnectionResult,
+    AiModel,
+    AiProvider,
+    AiProviderSettingsInput,
+    PublicAiProviderSettings,
+} from "@shared/schemas/ai-settings"
 
 export type AiModelDraft = AiModel & { rowKey: string }
 export type AiModelTestResult = AiConnectionResult & { source: "row" | "default" }
-export type AiProviderDraft = { revision: number; baseUrl: string; apiKey: string; models: AiModelDraft[]; defaultModel: string }
+export type AiProviderDraft = {
+    provider: AiProvider
+    serviceId: string
+    serviceName: string
+    revision: number
+    baseUrl: string
+    apiKey: string
+    models: AiModelDraft[]
+    defaultModel: string
+}
 
-export function initialProviderDraft(provider: AiProvider, saved: PublicAiProviderSettings): AiProviderDraft {
+export function initialProviderDraft(serviceId: string, saved: PublicAiProviderSettings): AiProviderDraft {
+    const provider = saved.provider
     const models = saved.configured ? saved.models : initialAiModels(provider)
     return {
+        provider,
+        serviceId,
+        serviceName: saved.configured ? saved.serviceName : provider === "custom" ? "" : AI_PROVIDER_PRESETS[provider].label,
         revision: saved.configured ? saved.revision : 0,
         baseUrl: saved.configured ? saved.baseUrl : AI_PROVIDER_PRESETS[provider].baseUrl,
         apiKey: "",
@@ -22,6 +41,8 @@ export function initialProviderDraft(provider: AiProvider, saved: PublicAiProvid
 export function providerDraftInput(provider: AiProvider, draft: AiProviderDraft): AiProviderSettingsInput {
     return {
         provider,
+        serviceId: draft.serviceId,
+        serviceName: draft.serviceName,
         revision: draft.revision,
         baseUrl: draft.baseUrl,
         apiKey: draft.apiKey.trim() || undefined,

@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert"
 import { createServer } from "node:http"
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
-import { test } from "node:test"
+import { test, type TestContext } from "node:test"
 import Database from "better-sqlite3"
 import { buildAiMetadata } from "../../server/datasources/ai-metadata.js"
 import { applyKeys, groupColumns } from "../../server/datasources/metadata.js"
@@ -10,6 +10,10 @@ import { describeMysql } from "../../server/datasources/adapters/mysql.js"
 import { saveAiConfig } from "../../server/ai/config-store.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import type { DatasourcePreferences, DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
+import type { Storage } from "../../server/storage.js"
+import { assistantResponseSchema, evidenceResponseSchema } from "../../shared/schemas/assistant-turn.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { assistantInput } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
@@ -202,7 +206,34 @@ test("structure limits and incomplete composite relations are reported instead o
     assert.ok(!JSON.stringify(restricted).includes("private_table"))
 })
 
-test("SQLite table limit is visible and prevents AI generation from a partial schema", async (t) => {
+async function serveSteps(t: TestContext, storage: Storage, nextStep: (context: string, results: number) => unknown) {
+    const provider = createServer((request, response) => {
+        let body = ""
+        request.on("data", (chunk: Buffer) => {
+            body += chunk.toString()
+        })
+        request.on("end", () => {
+            const input = JSON.parse(body) as { messages: { role: string; content: string }[] }
+            const context = input.messages.find((message) => message.role === "user")!.content
+            const { results } = JSON.parse(context) as { results: unknown[] }
+            const reply = chatToolReply(nextStep(context, results.length), "assistant_step")
+            response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply))
+        })
+    })
+    await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve))
+    t.after(
+        () =>
+            new Promise<void>((resolve) => {
+                provider.close(() => resolve())
+                provider.closeAllConnections()
+            }),
+    )
+    const address = provider.address()
+    assert.ok(address && typeof address === "object")
+    saveAiConfig(storage, { provider: "custom", baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "test-model", apiKey: "private-key" })
+}
+
+test("SQLite table limit permits partial evidence but never a draft bound to an incomplete source", async (t) => {
     const { app, storage, directory, login, createSource } = await createFixture(t)
     const cookie = await login()
     const path = join(directory, "many-tables.sqlite")
@@ -216,14 +247,37 @@ test("SQLite table limit is visible and prevents AI generation from a partial sc
     assert.equal(schema.statusCode, 200, schema.body)
     assert.equal(schema.json().tables.length, 500)
     assert.ok(schema.json().warnings.some((warning: { code: string }) => warning.code === "tables_truncated"))
-    saveAiConfig(storage, { provider: "custom", baseUrl: "http://127.0.0.1:1/v1", model: "mock", apiKey: "mock" })
-    const generate = await app.inject({
-        method: "POST",
-        url: "/api/ai/generate",
-        headers: { ...WRITE_HEADERS, cookie },
-        payload: { instruction: "查看记录", datasourceIds: [id] },
+    const document = workspaceDocumentSchema.parse({
+        ...documentFor(id), version: 2,
+        queries: [{ ...documentFor(id).queries[0], table: "table_0", fields: ["id"] }],
     })
-    assert.equal(generate.statusCode, 400, generate.body)
+    let attemptDraft = false
+    let calls = 0
+    await serveSteps(t, storage, (_, results) => {
+        calls++
+        if (!results) return { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "table_0" } }
+        return attemptDraft
+            ? { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate: document } }
+            : { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }
+    })
+    const submit = (current?: typeof document) => app.inject({
+        method: "POST", url: "/api/assistant/turns", headers: { ...WRITE_HEADERS, cookie },
+        payload: assistantInput({ instruction: "查看记录", datasourceIds: [id], current }),
+    })
+    const browse = await submit()
+    assert.equal(browse.statusCode, 200, browse.body)
+    const [evidence] = browse.json().blocks
+    assert.equal(evidence.kind, "evidence")
+    assert.match(evidence.warning, /不完整/)
+    assert.equal(evidence.rows[0].cells[0], "id")
+    attemptDraft = true
+    const rejected = await submit()
+    assert.equal(rejected.statusCode, 502, rejected.body)
+    assert.equal(rejected.json().code, "ai_invalid_tool_call")
+    const invalidEditor = await submit(document)
+    assert.equal(invalidEditor.statusCode, 400, invalidEditor.body)
+    assert.equal(invalidEditor.json().code, "ai_binding_unavailable")
+    assert.equal(calls, 4)
 })
 
 test("AI receives selected metadata and descriptions only; current and generated queries obey the same scope", async (t) => {
@@ -254,53 +308,107 @@ test("AI receives selected metadata and descriptions only; current and generated
         ).statusCode,
         200,
     )
-    let calls = 0
-    let captured = ""
+    const captures: string[] = []
     let invalidResponse = false
-    const document = documentFor(id)
+    const document = workspaceDocumentSchema.parse({ ...documentFor(id), version: 2 })
     document.queries[0]!.fields = ["id", "name"]
-    const provider = createServer((request, response) => {
-        let body = ""
-        request.on("data", (chunk: Buffer) => {
-            body += chunk.toString()
-        })
-        request.on("end", () => {
-            calls++
-            const input = JSON.parse(body) as { messages: { role: string; content: string }[] }
-            captured = input.messages.find((message) => message.role === "user")!.content
-            const result = invalidResponse ? { ...document, queries: [{ ...document.queries[0], fields: ["secret_field"] }] } : document
-            response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(chatToolReply(result, "submit_workspace_draft")))
-        })
+    await serveSteps(t, storage, (context, results) => {
+        captures.push(context)
+        if (!results) return { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "records" } }
+        if (results > 1) return { kind: "finish", blocks: [{ kind: "draft", ref: "r2" }] }
+        const candidate = invalidResponse ? { ...document, queries: [{ ...document.queries[0], fields: ["secret_field"] }] } : document
+        return { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate } }
     })
-    await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve))
-    t.after(
-        () =>
-            new Promise<void>((resolve) => {
-                provider.close(() => resolve())
-                provider.closeAllConnections()
-            }),
-    )
-    const address = provider.address()
-    assert.ok(address && typeof address === "object")
-    saveAiConfig(storage, { provider: "custom", baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "mock", apiKey: "private-key" })
     const generate = (current?: typeof document) =>
         app.inject({
             method: "POST",
-            url: "/api/ai/generate",
+            url: "/api/assistant/turns",
             headers: { ...WRITE_HEADERS, cookie },
-            payload: { instruction: "查看记录", datasourceIds: [id], ...(current ? { current } : {}) },
+            payload: assistantInput({ instruction: "查看记录", datasourceIds: [id], current }),
         })
-    assert.equal((await generate()).statusCode, 200)
-    assert.ok(captured.includes("用户提供的表说明"))
-    assert.ok(captured.includes("用户提供的字段说明"))
-    for (const excluded of ["secret_field", "secret_table", "secret_column", "秘密表说明", "private-business-record", "private-key"])
-        assert.ok(!captured.includes(excluded), excluded)
-    const excludedCurrent = documentFor(id)
+    const generated = await generate()
+    assert.equal(generated.statusCode, 200, generated.body)
+    assert.deepEqual(generated.json().blocks, [{ kind: "draft", mode: "create", document }])
+    assert.doesNotMatch(captures[0]!, /用户提供的表说明|用户提供的字段说明/)
+    assert.ok(captures[1]!.includes("用户提供的表说明"))
+    assert.ok(captures[1]!.includes("用户提供的字段说明"))
+    const excludedCurrent = workspaceDocumentSchema.parse({ ...documentFor(id), version: 2 })
     assert.equal((await generate(excludedCurrent)).statusCode, 400)
-    assert.equal(calls, 1)
+    assert.equal(captures.length, 3)
     invalidResponse = true
     assert.equal((await generate()).statusCode, 502)
-    assert.equal(calls, 2)
+    assert.equal(captures.length, 5)
+    for (const excluded of ["secret_field", "secret_table", "secret_column", "秘密表说明", "private-business-record", "private-key"])
+        assert.ok(captures.every((context) => !context.includes(excluded)), excluded)
+})
+
+test("SQLite evidence pages use the signed cursor without model calls and stop after DDL", async (t) => {
+    const { app, storage, login, createSqliteFile, createSource } = await createFixture(t)
+    const cookie = await login()
+    const headers = { ...WRITE_HEADERS, cookie }
+    const path = createSqliteFile("one", ["private-record"])
+    const db = new Database(path)
+    try {
+        for (let index = 0; index < 22; index++) db.exec(`CREATE TABLE demo_${index} (id INTEGER PRIMARY KEY)`)
+    } finally {
+        db.close()
+    }
+    const id = await createSource(cookie, "business", path)
+    const captures: string[] = []
+    await serveSteps(t, storage, (context, results) => {
+        captures.push(context)
+        const { page } = JSON.parse(context) as { page?: { args: object } }
+        return results
+            ? { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }
+            : { kind: "call", tool: "list_datasets", args: page?.args ?? { search: "demo" } }
+    })
+    const submit = (instruction: string, ref?: string) => app.inject({
+        method: "POST", url: "/api/assistant/turns", headers,
+        payload: { ...assistantInput({ instruction, datasourceIds: [id] }), continuation: ref ? { pageRef: ref } : undefined },
+    })
+    const page = (pageRef: string, session = cookie) => app.inject({
+        method: "POST", url: "/api/assistant/evidence-page", headers: { ...WRITE_HEADERS, cookie: session },
+        payload: { requestId: randomUUID(), pageRef },
+    })
+    const first = await submit("列出 demo 表")
+    assert.equal(first.statusCode, 200, first.body)
+    const [list] = assistantResponseSchema.parse(first.json()).blocks
+    assert.ok(list?.kind === "evidence" && list.pageRef)
+    assert.equal(list.rows.length, 20)
+    const next = await page(list.pageRef)
+    assert.equal(next.statusCode, 200, next.body)
+    const nextPage = evidenceResponseSchema.parse(next.json()).block
+    assert.equal(nextPage.rows.length, 2)
+    assert.equal(nextPage.pageRef, undefined)
+    const names = [...list.rows, ...nextPage.rows].map(({ cells }) => cells[1])
+    assert.equal(new Set(names).size, 22)
+    assert.ok(names.every((name) => name?.startsWith("demo_")))
+    const expand = nextPage.rows[0]!.pageRef!
+    const detail = await page(expand)
+    assert.equal(detail.statusCode, 200, detail.body)
+    assert.equal(evidenceResponseSchema.parse(detail.json()).block.rows[0]?.cells[0], "id")
+    assert.equal((await page(list.pageRef + "x")).statusCode, 409)
+    assert.equal((await page(list.pageRef, "")).statusCode, 401)
+    assert.equal(captures.length, 2)
+    const continued = await submit("再看下一页", list.pageRef)
+    assert.equal(continued.statusCode, 200, continued.body)
+    const [more] = assistantResponseSchema.parse(continued.json()).blocks
+    assert.ok(more?.kind === "evidence")
+    assert.deepEqual(more.rows.map(({ cells }) => cells), nextPage.rows.map(({ cells }) => cells))
+    assert.equal(captures.length, 4)
+    assert.ok(captures.every((context) => !context.includes(list.pageRef!) && !context.includes("private-record")))
+    const ddl = new Database(path)
+    try {
+        ddl.exec("ALTER TABLE demo_0 ADD COLUMN new_field TEXT")
+    } finally {
+        ddl.close()
+    }
+    for (const expired of [await page(list.pageRef), await submit("再看下一页", list.pageRef)]) {
+        assert.equal(expired.statusCode, 409, expired.body)
+        assert.equal(expired.json().code, "ai_source_scope_changed")
+        assert.doesNotMatch(expired.body, /new_field|private-record/)
+    }
+    assert.equal(captures.length, 4)
 })
 
 test("user descriptions override database comments in the model context", () => {
@@ -318,7 +426,7 @@ test("user descriptions override database comments in the model context", () => 
         ...emptyDatasourcePreferences(),
         tables: [{ name: "orders", description: "表说明", columns: [{ name: "amount", description: "金额" }] }],
     }
-    const context = JSON.stringify(buildAiMetadata(schema, preferences))
+    const context = JSON.stringify(buildAiMetadata(schema, preferences, "sqlite", randomUUID()))
     assert.ok(context.includes("表说明") && context.includes("金额"))
     assert.ok(!context.includes("database table comment") && !context.includes("database column comment"))
 })
@@ -364,7 +472,7 @@ test("model relations contain only selected endpoints and fields", () => {
             ],
         },
     }
-    const complete = buildAiMetadata(schema, preferences)
+    const complete = buildAiMetadata(schema, preferences, "sqlite", randomUUID())
     assert.deepEqual(
         complete.relations.map((relation) => relation.source),
         ["database", "user"],
@@ -373,7 +481,7 @@ test("model relations contain only selected endpoints and fields", () => {
     const limited = buildAiMetadata(schema, {
         ...preferences,
         aiScope: { mode: "selected", tables: [{ name: "orders", columns: ["customer_id"] }] },
-    })
+    }, "sqlite", randomUUID())
     assert.deepEqual(limited.relations, [])
     assert.ok(!JSON.stringify(limited).includes("customers"))
 })

@@ -87,7 +87,7 @@ export class FileImportService {
                     if (conflict)
                         throw new ServiceError(
                             "conflict",
-                            `「${selection.table}」中的新列与已保存工作台的关联列「${conflict.alias}」重名，请调整表头。`,
+                            `「${selection.table}」中的新列与已保存工作台的输出别名「${conflict.alias}」重名，请调整表头。`,
                         )
                 }
                 staged.publish()

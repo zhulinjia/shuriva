@@ -1,65 +1,114 @@
-import { useId } from "react"
+import { useId, type Ref } from "react"
+import { Cpu, RefreshCw, Settings } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
+import type { AssistantError } from "@shared/schemas/assistant-error"
 import type { AiModelSelection } from "@shared/schemas/ai-settings"
-import { AI_PROVIDER_PRESETS } from "@shared/ai-settings"
 import type { useAiModelSelection } from "./use-ai-model-selection"
 
-type Props = ReturnType<typeof useAiModelSelection> & { disabled?: boolean; onOpenSettings: () => void }
+type Props = ReturnType<typeof useAiModelSelection> & {
+    disabled?: boolean
+    onOpenSettings: () => void
+    variant?: "compact" | "toolbar"
+    recovery?: AssistantError["action"]
+    ref?: Ref<HTMLSelectElement>
+}
 
-export function AiModelSelect({ providers, selection, setSelection, disabled = false, onOpenSettings }: Props) {
+export function AiModelSelect({
+    providers,
+    selection,
+    reselect,
+    setSelection,
+    options,
+    defaultOption,
+    current,
+    disabled = false,
+    onOpenSettings,
+    variant,
+    recovery,
+    ref,
+}: Props) {
     const id = useId()
-    const profiles = providers.data?.providers.filter((profile) => profile.configured) ?? []
-    const active = profiles.find((profile) => profile.provider === providers.data?.activeProvider)
-    const defaultLabel = active?.models.find((model) => model.id === active.defaultModel)?.label
-    const selectedExists =
-        !selection ||
-        profiles.some(
-            (profile) =>
-                profile.provider === selection.provider && profile.models.some((model) => model.id === selection.modelId && model.enabled),
+    const toolbar = variant === "toolbar"
+    const compact = variant !== undefined
+    const defaultLabel = defaultOption?.shortLabel
+    const encode = ({ provider, serviceId, modelId }: AiModelSelection) =>
+        JSON.stringify({ provider, serviceId: serviceId ?? provider, modelId })
+    if (compact && (providers.isError || providers.isPending || !options.length)) {
+        const offline = providers.fetchStatus === "paused"
+        const retry = providers.isError || offline
+        const busy = providers.isFetching
+        return (
+            <Button
+                type="button"
+                variant={toolbar ? "ghost" : "outline"}
+                size={toolbar ? "sm" : "lg"}
+                className={toolbar ? "min-w-0 flex-1 justify-start px-1.5" : "min-w-0 flex-1 bg-card @sm:flex-initial"}
+                disabled={disabled || busy || offline}
+                onClick={retry ? () => void providers.refetch() : onOpenSettings}
+                aria-haspopup={retry ? undefined : "dialog"}
+            >
+                {retry ? <RefreshCw aria-hidden="true" /> : <Cpu aria-hidden="true" />}
+                <span className="truncate">{offline ? "当前离线" : busy ? "正在读取模型…" : retry ? "重试读取模型" : "配置模型"}</span>
+            </Button>
         )
-    const encode = (value: AiModelSelection) => JSON.stringify(value)
-    const options = profiles.flatMap((profile) =>
-        profile.models
-            .filter((model) => model.enabled)
-            .map((model) => ({
-                value: { provider: profile.provider, modelId: model.id },
-                label: `${AI_PROVIDER_PRESETS[profile.provider].label} · ${model.label}${model.label === model.id ? "" : ` (${model.id})`}`,
-            })),
-    )
+    }
     return (
-        <div className="grid min-w-0 gap-1.5">
-            <label htmlFor={id} className="text-xs font-medium">
+        <div className={toolbar ? "flex min-w-0 flex-1 items-center gap-1"
+            : compact ? "relative w-full min-w-0 @sm:w-auto @sm:flex-1 @xl:max-w-72" : "grid min-w-0 gap-1.5"}>
+            <label htmlFor={id} className={compact ? "sr-only" : "text-xs font-medium"}>
                 生成模型
             </label>
+            {variant === "compact" && <Cpu className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2" aria-hidden="true" />}
             <NativeSelect
+                ref={ref}
                 id={id}
-                className="w-full min-w-0"
-                value={selection ? encode(selection) : ""}
+                size={toolbar ? "sm" : "default"}
+                className={
+                    toolbar
+                        ? "min-w-0 max-w-full [&>select]:cursor-pointer [&>select]:truncate [&>select]:border-transparent [&>select]:pr-6 [&>select]:pl-1.5 [&>select]:text-xs [&>select]:hover:bg-muted [&>svg]:right-1"
+                        : compact
+                        ? "w-full min-w-0 [&>select]:h-9 [&>select]:truncate [&>select]:border-border [&>select]:pl-9"
+                        : "w-full min-w-0"
+                }
+                value={reselect ? "reselect" : selection ? encode(selection) : ""}
+                title={compact ? `${current?.label ?? "选择模型"}${current?.idSuffix ?? ""}，仅用于本次生成，不更改默认模型。` : undefined}
                 disabled={disabled || providers.isPending}
-                aria-invalid={providers.data && !selectedExists}
+                aria-invalid={reselect}
                 aria-describedby={`${id}-help`}
-                onChange={(event) => setSelection(options.find((item) => encode(item.value) === event.target.value)?.value)}
+                onChange={(event) => {
+                    const value = event.target.value
+                    if (value === "settings") return onOpenSettings()
+                    if (!value) return setSelection()
+                    const option = options.find((item) => encode(item.value) === value)
+                    if (option) setSelection(option.value)
+                }}
             >
-                <NativeSelectOption value="">
-                    {providers.isPending
-                        ? "正在读取模型…"
-                        : active
-                          ? `默认：${AI_PROVIDER_PRESETS[active.provider].label} · ${defaultLabel ?? active.defaultModel}`
-                          : "使用默认模型"}
+                <NativeSelectOption value="" disabled={!defaultOption}>
+                    {providers.isPending ? "正在读取模型…" : defaultOption ? `默认 · ${defaultLabel}` : "选择生成模型"}
                 </NativeSelectOption>
-                {selection && !selectedExists && (
-                    <NativeSelectOption value={encode(selection)} disabled>
-                        所选模型已停用或移除
-                    </NativeSelectOption>
-                )}
+                {reselect && <NativeSelectOption value="reselect" disabled>配置已变化，请重新选择</NativeSelectOption>}
                 {options.map((option) => (
                     <NativeSelectOption key={encode(option.value)} value={encode(option.value)}>
-                        {option.label}
+                        {option.isDefault ? "固定 · " : ""}{compact ? option.shortLabel : option.label}
+                        {(!toolbar || options.some((item) => item !== option && item.shortLabel === option.shortLabel)) && option.idSuffix}
                     </NativeSelectOption>
                 ))}
+                {providers.data && <NativeSelectOption value="settings">管理模型服务…</NativeSelectOption>}
             </NativeSelect>
-            <div id={`${id}-help`} className="text-xs leading-5 text-muted-foreground">
+            {recovery === "reselect" && (
+                <Button type="button" size={toolbar ? "icon-sm" : "xs"} variant={toolbar ? "ghost" : "link"}
+                    aria-label="重新读取模型" title="重新读取模型" disabled={providers.isFetching || disabled} onClick={() => void providers.refetch()}>
+                    {toolbar ? <RefreshCw aria-hidden="true" /> : "重新读取模型"}
+                </Button>
+            )}
+            {recovery === "configure" && (
+                <Button type="button" size={toolbar ? "icon-sm" : "xs"} variant={toolbar ? "ghost" : "link"}
+                    aria-label="检查模型配置" title="检查模型配置" onClick={onOpenSettings}>
+                    {toolbar ? <Settings aria-hidden="true" /> : "检查模型配置"}
+                </Button>
+            )}
+            <div id={`${id}-help`} className={compact ? "sr-only" : "text-xs leading-5 text-muted-foreground"}>
                 {providers.isError ? (
                     <span role="alert">
                         模型列表读取失败。
@@ -80,9 +129,9 @@ export function AiModelSelect({ providers, selection, setSelection, disabled = f
                             配置模型
                         </Button>
                     </>
-                ) : !selectedExists && providers.data ? (
+                ) : reselect ? (
                     <span role="alert" className="text-destructive">
-                        请重新选择已启用的模型。
+                        服务配置或默认模型已变化，请重新选择模型。
                     </span>
                 ) : (
                     "仅用于本次生成，不更改默认模型。"

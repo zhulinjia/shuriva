@@ -15,13 +15,16 @@ export const schemaQueryKey = (id: string) => ["datasource-schema", id] as const
 export function updateSourcePreferencesCache(client: QueryClient, source: PublicDatasource, preferences: DatasourcePreferences) {
     const queryKey = schemaQueryKey(source.id)
     const previous = client.getQueryData<DatasourceSchema>(queryKey)
-    if (source.engine === "file" && JSON.stringify(previous?.preferences.relations) !== JSON.stringify(preferences.relations)) {
+    const relationsChanged = JSON.stringify(previous?.preferences.relations) !== JSON.stringify(preferences.relations)
+    const scopeChanged = JSON.stringify(previous?.preferences.aiScope) !== JSON.stringify(preferences.aiScope)
+    if (relationsChanged || scopeChanged) {
         void client.resetQueries({ queryKey: workspaceResultsKey(source.id) })
     }
     if (previous) client.setQueryData(queryKey, { ...previous, preferences })
 }
 
 export function refreshSourceContent(client: QueryClient, id: string) {
-    void client.invalidateQueries({ queryKey: schemaQueryKey(id) })
+    // After a replacement or rebind, the previous table list and revision cannot be reused.
+    void client.resetQueries({ queryKey: schemaQueryKey(id) })
     void client.resetQueries({ queryKey: workspaceResultsKey(id) })
 }

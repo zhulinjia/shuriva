@@ -5,7 +5,7 @@ type Value = WorkspaceQuery["filters"][number]["value"]
 type ProtectedValue = { binding: string; value: Value; field: string; kind: string; owner: string }
 const PREFIX = "__SHURIVA_FILTER_"
 
-// Query filters, card-only filters and control defaults have distinct token namespaces.
+// Row filters, aggregate thresholds, card filters and control defaults have distinct token namespaces.
 function mapValues(document: WorkspaceDocument, convert: (value: Value, binding: string, field: string, kind: string, owner: string) => Value): WorkspaceDocument {
     const queryMap = new Map(document.queries.map((query) => [query.id, query]))
     const binding = (query: WorkspaceQuery, field: string, ...parts: string[]) => {
@@ -15,6 +15,21 @@ function mapValues(document: WorkspaceDocument, convert: (value: Value, binding:
     }
     const queries = document.queries.map((query) => ({
         ...query,
+        ...(query.having && {
+            having: query.having.map((filter) => {
+                const aggregate = query.aggregates?.find(({ as }) => as === filter.field)
+                // An identical alias can point at a different input after a relation or projection edit.
+                const dependencies = new Set([aggregate?.field, query.timeBucket?.field, ...(query.groupBy ?? [])])
+                const linked = query.lookup?.fields.filter(({ as }) => dependencies.has(as))
+                    .sort((a, b) => a.as < b.as ? -1 : a.as > b.as ? 1 : 0)
+                const definition = JSON.stringify([aggregate, query.groupBy, query.timeBucket,
+                    linked?.length ? [query.lookup?.relationId, linked] : null])
+                return {
+                    ...filter,
+                    value: convert(filter.value, binding(query, filter.field, "having", definition, filter.operator), filter.field, "having", query.id),
+                }
+            }),
+        }),
         filters: query.filters.map((filter) => ({
             ...filter,
             value: convert(filter.value, binding(query, filter.field, "query", filter.operator), filter.field, "query", query.id),

@@ -135,14 +135,14 @@
 | 创建回执先返回工厂函数，再返回一组读写方法 | 应用持有一份预编译语句，每次 `begin(kind, key, input)` 创建独立回执。写入仍须与创建资源处于同一事务。[创建回执](../../../server/create-operation.ts) · [HTTP 调用方](../../../server/http/create-request.ts) · [事务回归](../../../tests/server/repair-boundaries.test.ts) |
 | 认证、工作台、数据源及快照的工厂通过局部变量向返回方法提供依赖 | 存储、服务和暂存对象分别持有自己使用的依赖。MySQL 直接使用驱动连接池，流式查询结束后回滚并归还租用的连接。[装配入口](../../../server/application.ts) · [文件导入](../../../server/datasources/files/import-service.ts) · [MySQL 适配器](../../../server/datasources/adapters/mysql.ts) |
 | AI 工作台生成器返回执行函数，计数卡修改通过返回对象中的函数保留编辑上下文 | 生成入口改为 `WorkspaceGenerator.generate`。准备计数卡编辑返回数据，执行阶段显式接收准备结果。AI 工具共用静态定义，每次生成各自持有授权范围和调用预算。[生成服务](../../../server/ai/service.ts) · [计数卡编辑](../../../server/ai/workspace-count-edit.ts) · [工具上下文](../../../server/ai/workspace-tools.ts) |
-| 浏览器接口先创建响应解码器，表格及详情先创建字段显示函数 | 13 个 API 响应契约以数据传入统一校验入口，字段渲染直接接收行和关联索引。10 个 mutation 的成功回调直接使用当前请求的 QueryClient。[HTTP 客户端](../../../src/services/api/http.ts) · [查询结果渲染](../../../src/app/community/workspaces/runtime/workspace-query-content.tsx) · [缓存更新](../../../src/hooks/use-workspaces.ts) |
+| 浏览器接口先创建响应解码器，表格及详情先创建字段显示函数 | 13 个 API 响应契约以数据传入统一校验入口，字段渲染直接接收行和关联索引。10 个 mutation 的成功回调直接使用当前请求的 QueryClient。[HTTP 客户端](../../../src/services/api/http.ts) · [查询结果渲染](../../../src/components/workspace-blocks/shared/query-content.tsx) · [缓存更新](../../../src/hooks/use-workspaces.ts) |
 | 多个表单各自实现未保存状态通知和退出提示，轮播和聊天分别遗漏监听清理 | 6 处未保存状态通知和 4 处离开提醒复用对应 Hook。轮播卸载同步移除两个事件监听，模拟聊天在定时器正常结束时移除取消监听。[状态通知](../../../src/app/community/use-report-dirty.ts) · [离开提醒](../../../src/hooks/use-warn-before-unload.ts) · [轮播](../../../src/components/ui/carousel.tsx) · [演示聊天](../../../src/components/create/mock-draft-chat-adapter.ts) |
 
 ### 保留位置与调用方
 
 - 20 处直接返回函数中，18 处是 React Effect 清理，1 处是 React ref 卸载回调，1 处是会话取消订阅。调用方需要在依赖变化、卸载或退订时操作同一项资源。另有一处 Effect 直接转交已有的会话退订函数，七处返回已导入的图标组件引用。[Effect 清理](../../../src/hooks/use-warn-before-unload.ts) · [ref 清理](../../../src/components/assistant-ui/elements/reasoning.aui.tsx) · [会话订阅](../../../src/services/api/session-lifecycle.ts) · [退订转发](../../../src/app/community/community-app.tsx) · [图标选择](../../../src/components/assistant-ui/elements/file.tsx)
 - 9 处对象中有 5 个 React Hook 返回当前状态及事件处理方法，分别服务于复制、文件导入、工作台草稿、AI 设置和媒体时长。[复制](../../../src/hooks/use-copy-to-clipboard.ts) · [文件导入](../../../src/app/community/datasources/use-file-import.ts) · [工作台草稿](../../../src/app/community/workspaces/use-workspace-draft.ts) · [AI 设置](../../../src/app/community/ai/settings/use-ai-provider-settings.ts) · [媒体时长](../../../src/components/assistant-ui/elements/media-player.tsx)
-- 另外 4 处分别用于 Zustand 状态与动作初始化、计数卡视图与其属性校验器的配对、只读 SQLite 句柄的解密和关闭、AI SDK 需要的 `execute` 接口。[演示状态](../../../src/stores/demo-store.ts) · [计数卡视图](../../../src/app/community/workspaces/displays/count-display-view.tsx) · [只读存储](../../../server/storage.ts) · [AI 工具](../../../server/ai/workspace-tools.ts)
+- 另外 4 处分别用于 Zustand 状态与动作初始化、计数卡视图与其属性校验器的配对、只读 SQLite 句柄的解密和关闭、AI SDK 需要的 `execute` 接口。[演示状态](../../../src/stores/demo-store.ts) · [计数卡视图](../../../src/components/workspace-blocks/count/count-display-view.tsx) · [只读存储](../../../server/storage.ts) · [AI 工具](../../../server/ai/workspace-tools.ts)
 
 ### 最终验证
 

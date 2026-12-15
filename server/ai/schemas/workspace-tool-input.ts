@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { uuidSchema } from "../../../shared/schemas/identifiers.js"
+import { querySchema, tableColumnsSchema } from "../../../shared/schemas/workspace.js"
 
 export const listDatasetsInputSchema = z
     .object({
@@ -20,12 +21,38 @@ export const describeDatasetInputSchema = z
 
 export const listCapabilitiesInputSchema = z
     .object({
-        category: z.enum(["query", "component", "interaction"]).optional().describe("可选。只查看查询、组件或交互的一类能力。"),
+        sourceId: uuidSchema.optional().describe("限定当前已选的数据源。"),
+        category: z.enum(["query", "component", "interaction", "action"]).optional().describe("可选。只查看查询、组件、交互或操作的一类能力。"),
     })
     .strict()
 
-export const validateDraftInputSchema = z
-    .object({ document: z.object({}).passthrough().describe("需要预检的完整候选工作台文档。") })
-    .strict()
+export const workspaceDescriptionSchema = z.strictObject({})
+const queryControlSchema = z.strictObject({
+    field: querySchema.shape.fields.element,
+    operator: z.enum(["eq", "contains", "range"]),
+    label: z.string().trim().min(1).max(120).optional(),
+})
 
-export const validateCountEditInputSchema = z.strictObject({ changes: z.looseObject({}) })
+export const queryDatasetInputSchema = describeDatasetInputSchema.pick({ sourceId: true, tableName: true }).extend({
+    mode: z.enum(["rows", "count"]).describe("rows 查询列表，count 统计全部匹配记录或分组笔数。"),
+    title: z.string().trim().min(1).max(120).optional(),
+    fields: querySchema.shape.fields.optional().describe("仅 rows 必填，按顺序列出展示字段。"),
+    columns: tableColumnsSchema.optional().describe("仅 rows，配置输出字段的表头、列布局或格式，不能代替 fields。"),
+    distinct: querySchema.shape.distinct,
+    filters: querySchema.shape.filters,
+    groupBy: querySchema.shape.groupBy.describe("仅 count 按字段分组时填写，省略即统计全部匹配行。"),
+    orderBy: querySchema.shape.orderBy,
+    limit: querySchema.shape.limit,
+    controls: z.array(queryControlSchema).max(8).optional().describe("仅 rows，用户在查看表格时自行填写的筛选条件。"),
+    includeCount: z.boolean().optional().describe("仅 rows，是否同时展示与列表筛选联动的计数卡。"),
+}).refine(({ mode, fields, columns, groupBy, distinct, includeCount, controls, orderBy }) =>
+    mode === "rows"
+        ? !!fields && !groupBy && !(distinct && includeCount)
+        : !fields && !columns && !distinct && !controls?.length && !includeCount && (!!groupBy || !orderBy))
+
+export const proposalSchema = z.strictObject({
+    mode: z.enum(["create", "replace", "operations", "count"]),
+    candidate: z.looseObject({}),
+    presentation: z.literal("live").optional().describe("用户明确要看实际数据或继续修改查询结果时填写 live。普通布局草稿省略。"),
+})
+export type Proposal = z.infer<typeof proposalSchema>

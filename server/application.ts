@@ -1,7 +1,18 @@
+import { RefundLedger } from "./actions/refund-ledger.js"
+import { RefundService } from "./actions/refund-service.js"
+import { PageExport } from "./actions/page-export.js"
+import { WorkflowPolicy, validSandbox, type WorkflowPilot } from "./actions/workflow-policy.js"
+import { WorkflowPages } from "./workspaces/workflow-pages.js"
+import { NoteService } from "./actions/note-service.js"
+import { NoteLedger } from "./actions/note-ledger.js"
+import { NotePolicy, type NotePilot } from "./actions/note-policy.js"
+import { PostgresNoteDriver } from "./datasources/note-postgres.js"
+import type { NoteDriver } from "./datasources/note-contracts.js"
+import { ReadActionCatalog } from "./actions/read-catalog.js"
 import { CreateOperations } from "./create-operation.js"
 import { AiSettingsStore } from "./ai/config-store.js"
 import { ConfiguredWorkspaceModel, testAiConnection } from "./ai/provider.js"
-import { WorkspaceGenerator } from "./ai/service.js"
+import { WorkspaceAssistant } from "./ai/service.js"
 import { AiSettingsService } from "./ai/settings-service.js"
 import { SessionService } from "./auth/session.js"
 import { AuthStore } from "./auth/store.js"
@@ -11,15 +22,54 @@ import { WorkspaceService } from "./workspaces/service.js"
 import { WorkspaceStore } from "./workspaces/store.js"
 
 /** Wire the Community use cases and their persistence adapters once per instance. */
-export function createApplication(storage: Storage) {
+export type PilotOptions = { pilot: NotePilot; driver?: NoteDriver }
+export function createApplication(storage: Storage, options?: PilotOptions, workflows?: WorkflowPilot) {
     const sessions = new SessionService(new AuthStore(storage.db))
-    const workspaceStore = new WorkspaceStore(storage.db)
-    const { sources, fileImports } = createDatasourceModule(storage, workspaceStore)
-    const workspaces = new WorkspaceService(workspaceStore, sources)
+    const workspaceStore = new WorkspaceStore(storage)
+    const ledger = options || NoteLedger.exists(storage) ? new NoteLedger(storage) : undefined
+    const endpoint = workflows?.refunds
+    const sandbox = endpoint && validSandbox(endpoint) && workflows.reviewer === "local-operator"
+    const refundLedger = sandbox || RefundLedger.exists(storage) ? new RefundLedger(storage) : undefined
+    const { sources, fileImports, requireSource } = createDatasourceModule(storage, {
+        usesDatasource: (id) => workspaceStore.usesDatasource(id) || !!ledger?.usesDatasource(id) || !!refundLedger?.usesDatasource(id),
+        lookupAliases: (id) => workspaceStore.lookupAliases(id),
+    })
+    const policy = options && new NotePolicy(options.pilot, requireSource, storage)
+    const driver = options && (options.driver ?? new PostgresNoteDriver())
+    const workflowPolicy = workflows && new WorkflowPolicy(workflows, requireSource, storage)
+    const catalog = new ReadActionCatalog(
+        process.env.SHURIVA_DISABLE_RELATED_ROWS === "1" ? ["schema.describe", "data.query"] : undefined, policy, workflowPolicy,
+    )
+    const workspaces = new WorkspaceService(workspaceStore, sources, catalog, {
+        assertMutable(id) {
+            ledger?.assertMutable(id)
+            refundLedger?.assertMutable(id)
+        },
+    })
+    const pages = workflowPolicy && new WorkflowPages(workspaces, sources, workflowPolicy, storage)
+    const refunds = pages && sandbox && workflows && refundLedger ? new RefundService(refundLedger, pages.refundRow, workflows) : undefined
+    const exports = pages && workflows?.exports ? new PageExport(storage, pages.exportPage) : undefined
+    const notes = new NoteService(policy && driver && ledger ? {
+        policy, driver, ledger, workspace: (id) => workspaceStore.requireWorkspace(id),
+    } : undefined)
+    const recover = () => {
+        ledger?.recoverPending()
+        refundLedger?.recoverPending()
+    }
+    const close = async () => {
+        exports?.close()
+        try { await Promise.all([driver?.close(), refunds?.close()]) } finally { await sources.close() }
+    }
     const config = new AiSettingsStore(storage)
     const settings = new AiSettingsService(config, testAiConnection)
-    const generator = new WorkspaceGenerator(sources, (selection) => new ConfiguredWorkspaceModel(settings.select(selection)))
-    return { operations: new CreateOperations(storage), sessions, sources, fileImports, workspaces, settings, generator }
+    const assistant = new WorkspaceAssistant(sources, (selection) => new ConfiguredWorkspaceModel(settings.select(selection)), {
+        catalog,
+        assertVersions({ aiModel, editor }) {
+            if (editor?.kind === "saved") workspaces.assertRevision(editor.workspaceId, editor.revision)
+            settings.select(aiModel)
+        },
+    })
+    return { catalog, notes, exports, refunds, close, recover, operations: new CreateOperations(storage), sessions, sources, fileImports, workspaces, settings, assistant }
 }
 
 export type Application = ReturnType<typeof createApplication>

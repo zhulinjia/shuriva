@@ -1,10 +1,11 @@
+import { assistantInput, scriptedDraft, turnOptions } from "../fixtures/assistant-input.js"
 import { strict as assert } from "node:assert"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { WorkspaceGenerator } from "../../server/ai/service.js"
+import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { mentionsCountFilterValue } from "../../server/ai/count-filter-evidence.js"
 import { initialAiModels } from "../../shared/ai-settings.js"
 import { publicProviders, updateLegacyConfig, updateProvider } from "../../server/ai/settings-policy.js"
@@ -28,19 +29,19 @@ const source = { getPublic: (id: string) => ({ id, engine: "sqlite" as const, na
 
 test("retained filters survive caption edits, new placeholders and unused queries are rejected", async () => {
     const changed = { ...doc, queries: [{ ...doc.queries[0]!, filters: [] }] }
-    const generator = (result: unknown) => new WorkspaceGenerator(source, () => ({ supportsTools: false, request: async () => result }))
-    await assert.rejects(generator(changed).generate({ current: doc, instruction: "只改标题", datasourceIds: [id] }), /工作台/)
-    await assert.rejects(generator(changed).generate({ current: doc, instruction: "把 store 的标题改为门店状态", datasourceIds: [id] }), /工作台/)
-    await assert.rejects(generator(changed).generate({ current: doc, instruction: "不要清除所有固定条件", datasourceIds: [id] }), /工作台/)
-    assert.deepEqual(await generator(changed).generate({ current: doc, instruction: "移除 store 的固定条件", datasourceIds: [id] }), changed)
+    const submit = (result: unknown, task: Parameters<typeof assistantInput>[0]) => scriptedDraft(source, task, task.current ? "replace" : "create", () => result, "shops")
+    await assert.rejects(submit(changed, { current: doc, instruction: "只改标题", datasourceIds: [id] }), /工作台/)
+    await assert.rejects(submit(changed, { current: doc, instruction: "把 store 的标题改为门店状态", datasourceIds: [id] }), /工作台/)
+    await assert.rejects(submit(changed, { current: doc, instruction: "不要清除所有固定条件", datasourceIds: [id] }), /工作台/)
+    assert.deepEqual(await submit(changed, { current: doc, instruction: "移除 store 的固定条件", datasourceIds: [id] }), changed)
     const named = { ...doc, queries: [{ ...doc.queries[0]!, fields: ["名称"], filters: [{ operator: "eq" as const, field: "名称", value: "A" }] }] }
     const context = { ...source, describe: async () => ({ ...schema, tables: [{ ...schema.tables[0]!, columns: [{ name: "名称", type: "TEXT" }] }] }) }
     const cleared = { ...named, queries: [{ ...named.queries[0]!, filters: [] }] }
-    const namedGenerator = new WorkspaceGenerator(context, () => ({ supportsTools: false, request: async () => cleared }))
-    assert.deepEqual(await namedGenerator.generate({ current: named, instruction: "移除名称的筛选条件，标题保持不变", datasourceIds: [id] }), cleared)
-    await assert.rejects(namedGenerator.generate({ current: named, instruction: "把名称的标题改为客户名称", datasourceIds: [id] }), /工作台/)
+    const namedSubmit = (task: Parameters<typeof assistantInput>[0]) => scriptedDraft(context, task, "replace", () => cleared)
+    assert.deepEqual(await namedSubmit({ current: named, instruction: "移除名称的筛选条件，标题保持不变", datasourceIds: [id] }), cleared)
+    await assert.rejects(namedSubmit({ current: named, instruction: "把名称的标题改为客户名称", datasourceIds: [id] }), /工作台/)
     const template = { ...query, filters: [{ field: "store", operator: "contains", value: "{{store}}" }] }
-    await assert.rejects(generator({ ...doc, queries: [template] }).generate({ instruction: "新增门店搜索", datasourceIds: [id] }), /工作台/)
+    await assert.rejects(submit({ ...doc, queries: [template] }, { instruction: "新增门店搜索", datasourceIds: [id] }), /工作台/)
     const unused = { ...doc, queries: [...doc.queries, { ...query, id: "other" }] }
     assert.equal(workspaceDocumentSchema.safeParse(unused).success, false)
     assert.equal(storedWorkspaceDocumentSchema.safeParse(unused).success, true)
@@ -52,15 +53,14 @@ test("targeted count edits require only the target source and preserve the rest 
         components: [card, { ...card, id: "second", queryId: "q2" }],
     })
     const reads: string[] = []
-    const generator = new WorkspaceGenerator({
+    const edited = await scriptedDraft({
         ...source, describe: async (sourceId) => {
             reads.push(sourceId)
             if (sourceId === other) throw new Error("offline")
             return schema
         },
-    }, () => ({ supportsTools: false, request: async () => ({ title: "新标题" }) }))
-    const edited = await generator.generate({ current, instruction: "重命名", datasourceIds: [id, other], targetComponentId: "first" })
-    assert.deepEqual(reads, [id])
+    }, { current, instruction: "重命名", datasourceIds: [id, other], targetComponentId: "first" }, "count", () => ({ title: "新标题" }))
+    assert.deepEqual(new Set(reads), new Set([id]))
     assert.deepEqual(edited.queries, current.queries)
     assert.deepEqual(edited.components[1], current.components[1])
     assert.equal(edited.components[0]?.title, "新标题")
@@ -68,18 +68,20 @@ test("targeted count edits require only the target source and preserve the rest 
 
 test("generation preserves source conflicts and enforces a byte budget before model invocation", async () => {
     let calls = 0
-    const model = () => ({ supportsTools: false, request: async () => { calls++; return doc } })
+    const model = () => ({ request: async () => { calls++; return { kind: "finish", blocks: [{ kind: "text", text: "ok" }] } } })
     const conflict = new ServiceError("conflict", "版本已更新", "file_revision_conflict")
-    const changed = new WorkspaceGenerator({ ...source, describe: async () => { throw conflict } }, model)
-    await assert.rejects(changed.generate({ instruction: "显示", datasourceIds: [id] }), (e) => e === conflict)
+    const changed = new WorkspaceAssistant({ ...source, describe: async () => { throw conflict } }, model)
+    await assert.rejects(changed.turn(assistantInput({ instruction: "显示", datasourceIds: [id] }), turnOptions), (e) => e === conflict)
     const columns = Array.from({ length: 400 }, (_, index) => ({ name: String(index), type: "TEXT", comment: "字".repeat(300) }))
-    const large = new WorkspaceGenerator({ ...source, describe: async () => ({ ...schema, tables: [{ ...schema.tables[0]!, columns }] }) }, model)
-    await assert.rejects(large.generate({ instruction: "显示", datasourceIds: [id] }), (e) => e instanceof ServiceError && e.reason === "ai_context_too_large")
-    assert.equal(calls, 0)
+    const large = new WorkspaceAssistant({ ...source, describe: async () => ({ ...schema, tables: [{ ...schema.tables[0]!, columns }] }) }, model)
+    await large.turn(assistantInput({ instruction: "显示", datasourceIds: [id] }), turnOptions)
+    assert.equal(calls, 1, "wide tables are not sent in the initial request")
+    await assert.rejects(large.turn(assistantInput({ instruction: "字".repeat(50000), datasourceIds: [id] }), turnOptions), { reason: "ai_context_too_large" })
+    assert.equal(calls, 1)
 })
 
 test("provider updates use the revision that was actually edited and preserve long API model IDs", () => {
-    const state: Configuration = { version: 3, activeProvider: null, profiles: {} }
+    const state: Configuration = { version: 4, activeServiceId: null, profiles: {} }
     const model = "x".repeat(120)
     updateLegacyConfig(state, { provider: "custom", baseUrl: "https://example.test", model, apiKey: "test" })
     const profile = publicProviders(state).providers.find((p) => p.provider === "custom")
@@ -142,14 +144,13 @@ test("targeted lookup edits see only the authorized target columns projected by 
             tables: [{ name: "catalog", description: "", columns: [{ name: "status", description: "待付款的值为 P。" }] }],
         },
     }
-    const generator = new WorkspaceGenerator({
+    const draft = await scriptedDraft({
         ...source, getPublic: () => ({ id, engine: "file", name: "file" }), describe: async () => metadata,
-    }, () => ({ supportsTools: false, request: async (context) => {
+    }, { current, datasourceIds: [id], targetComponentId: "first", instruction: "只统计待付款" }, "count", (context) => {
         const serialized = JSON.stringify(context)
         assert.ok(serialized.includes("待付款的值为 P"))
         assert.ok(!serialized.includes("private_note"))
         return { filters: [{ field: "state", operator: "eq", value: "P" }] }
-    } }))
-    const draft = await generator.generate({ current, datasourceIds: [id], targetComponentId: "first", instruction: "只统计待付款" })
+    })
     assert.equal(draft.components[0]?.type, "count")
 })

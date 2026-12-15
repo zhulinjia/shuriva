@@ -2,6 +2,7 @@ import type { ReactNode } from "react"
 import { cn } from "@/lib/utils"
 
 type PageContainerProps = {
+  leading?: ReactNode
   eyebrow?: string
   title: ReactNode
   description?: ReactNode
@@ -17,6 +18,7 @@ type PageContainerProps = {
 }
 
 export function PageContainer({
+  leading,
   eyebrow,
   title,
   description,
@@ -33,9 +35,10 @@ export function PageContainer({
             {eyebrow}
           </p>
         ) : null}
-        <h1 className="text-page-title font-semibold text-foreground">
-          {title}
-        </h1>
+        <div className="flex items-center gap-2">
+          {leading}
+          <h1 className="min-w-0 text-page-title font-semibold text-foreground">{title}</h1>
+        </div>
         {description ? (
           <p className="mt-1.5 max-w-3xl text-body text-muted-foreground">
             {description}

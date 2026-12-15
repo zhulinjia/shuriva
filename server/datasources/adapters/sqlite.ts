@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, realpathSync, statSync } from "node:fs"
+import { existsSync, readdirSync, realpathSync, statSync, type BigIntStats } from "node:fs"
 import { basename, isAbsolute, resolve, sep } from "node:path"
 import { storagePaths } from "../../storage-paths.js"
 import { ServiceError } from "../../errors.js"
@@ -16,12 +16,19 @@ type WorkerReply<T> = { result: T } | { error: true; reason?: string }
 
 type SqliteSource = Extract<Datasource, { engine: "sqlite" | "file" }>
 
+type FileIdentity = Pick<BigIntStats, "dev" | "ino">
+
+// NTFS file IDs can exceed Number.MAX_SAFE_INTEGER even for two files in the same directory.
+export function sameSqliteFile(left: FileIdentity, right: FileIdentity) {
+    return left.ino !== 0n && left.dev === right.dev && left.ino === right.ino
+}
+
 /** Keep application metadata and imported snapshots outside user-supplied SQLite connections. */
 function resolveDatasourcePath(source: SqliteSource, storage: Pick<Storage, "dataDir">): string {
     const path = source.engine === "file" ? fileDatasourcePath(storage, source.id) : source.config.path
     if (!isAbsolute(path)) throw new ServiceError("conflict", "此历史连接使用相对路径，请重新绑定原数据库的绝对路径。", "sqlite_path_requires_rebind")
     const file = realpathSync(path)
-    const fileStat = statSync(file)
+    const fileStat = statSync(file, { bigint: true })
     const { dbPath, keyPath, snapshotsDir: managedDir } = storagePaths(realpathSync(storage.dataDir))
     const protectedPaths = [dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal", keyPath]
     if (source.engine === "file") {
@@ -29,7 +36,7 @@ function resolveDatasourcePath(source: SqliteSource, storage: Pick<Storage, "dat
         if (file !== expected) throw new Error("Invalid file datasource path")
     } else {
         if (file.toLowerCase().startsWith(managedDir.toLowerCase() + sep)) throw new Error("Managed file datasource")
-        if (fileStat.nlink > 1 && existsSync(managedDir)) {
+        if (fileStat.nlink > 1n && existsSync(managedDir)) {
             for (const entry of readdirSync(managedDir, { recursive: true, encoding: "utf8" })) protectedPaths.push(resolve(managedDir, entry))
         }
     }
@@ -37,10 +44,9 @@ function resolveDatasourcePath(source: SqliteSource, storage: Pick<Storage, "dat
     for (const protectedPath of protectedPaths) {
         try {
             const protectedFile = realpathSync(protectedPath)
-            const protectedStat = statSync(protectedFile)
+            const protectedStat = statSync(protectedFile, { bigint: true })
             const samePath = file.toLowerCase() === protectedFile.toLowerCase()
-            const sameFile = fileStat.ino !== 0 && fileStat.dev === protectedStat.dev && fileStat.ino === protectedStat.ino
-            if (samePath || sameFile) throw new Error("Application metadata cannot be used as a datasource")
+            if (samePath || sameSqliteFile(fileStat, protectedStat)) throw new Error("Application metadata cannot be used as a datasource")
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === "ENOENT") continue
             throw error
@@ -54,26 +60,28 @@ function runWorker<T>(job: SqliteJob, signal?: AbortSignal): Promise<T> {
     const workerFile = import.meta.url.endsWith(".ts") ? "./sqlite-worker.ts" : "./sqlite-worker.js"
     return new Promise((resolveJob, reject) => {
         const worker = new Worker(new URL(workerFile, import.meta.url), { workerData: job })
-        let settled = false
-        const finish = (reply: WorkerReply<T> | null) => {
-            if (settled) return
-            settled = true
-            clearTimeout(timeout)
-            signal?.removeEventListener("abort", stop)
-            if (reply && "result" in reply) resolveJob(reply.result)
-            else if (reply?.reason === "query_result_too_large") reject(new ServiceError("invalid_input", "查询结果过大，请减少行数或字段。", reply.reason))
-            else reject(new Error("SQLite operation failed"))
-        }
+        let reply: WorkerReply<T> | undefined
+        let stopped = false
         const stop = () => {
+            if (stopped) return
+            stopped = true
             void worker.terminate()
-            finish(null)
         }
         const timeout = setTimeout(stop, 7000)
         signal?.addEventListener("abort", stop, { once: true })
 
-        worker.once("message", (reply: WorkerReply<T>) => finish(reply))
-        worker.once("error", () => finish(null))
-        worker.once("exit", () => finish(null))
+        worker.once("message", (message: WorkerReply<T>) => { reply = message })
+        worker.once("error", stop)
+        // Both a reply and a request to terminate can precede actual thread and file cleanup.
+        worker.once("exit", (code) => {
+            clearTimeout(timeout)
+            signal?.removeEventListener("abort", stop)
+            if (stopped || code !== 0 || !reply) reject(new Error("SQLite operation failed"))
+            else if ("result" in reply) resolveJob(reply.result)
+            else if (reply.reason === "query_result_too_large") {
+                reject(new ServiceError("invalid_input", "查询结果过大，请减少行数或字段。", reply.reason))
+            } else reject(new Error("SQLite operation failed"))
+        })
     })
 }
 

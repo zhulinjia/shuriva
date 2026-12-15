@@ -1,0 +1,206 @@
+import { assistantTurnSchema, assistantResponseSchema } from "../../shared/schemas/assistant-turn.js"
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { test } from "node:test"
+import { z } from "zod"
+import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { WorkspaceAssistant } from "../../server/ai/service.js"
+import type { WorkspaceModel } from "../../server/ai/workspace-model.js"
+import type { RegisteredTool } from "../../server/ai/workspace-tools.js"
+import { assistantInput, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+
+const id = randomUUID()
+const second = randomUUID()
+const sources = {
+    getPublic: (sourceId: string) => ({ id: sourceId, engine: "sqlite" as const, name: sourceId === id ? "甲" : "乙" }),
+    describe: async (sourceId: string) => ({
+        tables: [{ name: "shared", columns: [{ name: sourceId === id ? "alpha" : "beta", type: "TEXT" }] }],
+        preferences: emptyDatasourcePreferences(), warnings: [],
+    }),
+    isScopeCurrent: () => true,
+}
+const task = { datasourceIds: [id, second], instruction: "帮我看看项目里可做关联的标识符" }
+const finish = (block: object) => ({ kind: "finish", blocks: [block] })
+
+test("new registered capabilities can be selected and cited without a business intent branch", async () => {
+    const name = "inspect_key_types"
+    let uses = 0
+    const extra: RegisteredTool = {
+        name,
+        description: "Compare projected key types",
+        inputSchema: z.strictObject({}),
+        execute: (_, { getDataset }) => {
+            uses++
+            const type = (sourceId: string) => getDataset(sourceId, "shared")?.columns.at(0)?.type
+            return { ok: true, data: { equal: type(id) === type(second) } }
+        },
+    }
+    const advertised: boolean[] = []
+    const model: WorkspaceModel = {
+        async request(context, options) {
+            const { results } = context as MockContext
+            advertised.push(Object.hasOwn(options.tools, name))
+            if (!results.length) return toolCall(name, {})
+            assert.deepEqual(results[0]?.data, { equal: true })
+            return finish({ kind: "text", text: "类型一致，尚不能据此确认业务关联。", refs: ["r1"] })
+        },
+    }
+    const input = assistantInput(task)
+    const unregistered = new WorkspaceAssistant(sources, () => model)
+    await assert.rejects(unregistered.turn(input, turnOptions), { reason: "ai_invalid_tool_call" })
+    assert.equal(uses, 0)
+    const registered = new WorkspaceAssistant(sources, () => model, { extensions: [extra] })
+    const answer = await registered.turn(input, turnOptions)
+    assert.equal(answer[0]?.kind, "text")
+    assert.equal(uses, 1)
+    assert.deepEqual(advertised, [false, true, true])
+})
+
+test("the same prompt follows the observed candidates, and a chosen table narrows all subsequent calls", async () => {
+    const outbound: string[] = []
+    const assistant = new WorkspaceAssistant(sources, () => ({
+        async request(context) {
+            outbound.push(JSON.stringify(context))
+            const { results, choices } = context as MockContext & { choices?: { target?: { sourceId: string } }[] }
+            if (choices) {
+                assert.equal(choices[1]?.target?.sourceId, second)
+                return finish({ kind: "text", text: "已识别补充说明。" })
+            }
+            if (!results.length) return toolCall("list_datasets", {})
+            const { datasets } = results[0]!.data as { datasets: { sourceId: string; tableName: string }[] }
+            if (datasets.length > 1) return finish({ kind: "question", text: "哪个来源？",
+                options: [{ label: "错误来源乙", ref: "r1:0" }, { label: "错误来源甲", ref: "r1:1" }] })
+            if (results.length === 1) return toolCall("describe_dataset", { sourceId: datasets[0]!.sourceId, tableName: "shared" })
+            return finish({ kind: "evidence", ref: "r2" })
+        },
+    }))
+    const [question] = await assistant.turn(assistantInput(task), turnOptions)
+    assert.ok(question?.kind === "question" && question.choicesRef)
+    assert.deepEqual(question.options.map(({ label }) => label), ["甲 · shared", "乙 · shared"])
+    const continuation = { goal: task.instruction, choicesRef: question.choicesRef, choices: question.options }
+    const reply = { ...assistantInput({ ...task, instruction: "第二个" }), continuation }
+    const calls = outbound.length
+    await assert.rejects(assistant.turn({ ...reply, continuation: { ...continuation, choices: question.options.toReversed() } }, turnOptions))
+    assert.equal(outbound.length, calls)
+    await assistant.turn(reply, turnOptions)
+    outbound.length = 0
+    const next = { ...assistantInput(task), continuation: { goal: task.instruction, objectRef: question.options[1]!.ref } }
+    const [evidence] = await assistant.turn(next, turnOptions)
+    assert.ok(evidence?.kind === "evidence")
+    assert.equal(evidence.rows[0]?.cells[0], "beta")
+    assert.ok(outbound.every((body) => !body.includes(id) && !body.includes("alpha") && !body.includes("甲")))
+    assert.ok(outbound.every((body) => !body.includes(question.options[1]!.ref!)))
+})
+
+test("private source names are not included in model warnings, even in a partial answer", async () => {
+    const assistant = new WorkspaceAssistant({
+        ...sources,
+        describe: async (sourceId) => {
+            if (sourceId === second) throw new Error("sensitive connection detail")
+            return sources.describe(sourceId)
+        },
+    }, () => ({
+        async request(context) {
+            const body = JSON.stringify(context)
+            assert.ok(!body.includes("乙") && !body.includes(second) && !body.includes("sensitive"))
+            return finish({ kind: "text", text: "只能分析部分来源。" })
+        },
+    }))
+    await assistant.turn(assistantInput(task), turnOptions)
+})
+
+test("a second question after an explicit selection stays in the original narrowed scope", async () => {
+    let selected = false
+    const assistant = new WorkspaceAssistant(sources, () => ({
+        async request(context) {
+            const content = JSON.stringify(context)
+            if (selected) assert.ok(!content.includes("甲") && !content.includes(id))
+            const { results, choices } = context as MockContext & { choices?: unknown[] }
+            if (choices) return finish({ kind: "text", text: "ok" })
+            if (!results.length) return toolCall("list_datasets", {})
+            if (selected) return finish({ kind: "question", text: "哪个日期？", options: [{ label: "付款日期" }] })
+            return finish({ kind: "evidence", ref: "r1" })
+        },
+    }))
+    const [tables] = await assistant.turn(assistantInput(task), turnOptions)
+    assert.ok(tables?.kind === "evidence")
+    const objectRef = tables.rows[1]!.objectRef
+    assert.ok(objectRef)
+    selected = true
+    const [question] = await assistant.turn({ ...assistantInput(task), continuation: { objectRef } }, turnOptions)
+    assert.ok(question?.kind === "question")
+    const choices = { choices: question.options, choicesRef: question.choicesRef }
+    const next = assistantTurnSchema.parse({ ...assistantInput(task), instruction: "付款日期", continuation: { ...choices, objectRef } })
+    const [reply] = await assistant.turn(next, turnOptions)
+    assert.equal(reply?.kind, "text")
+    await assert.rejects(assistant.turn({ ...next, continuation: choices }, turnOptions), { reason: "ai_source_scope_changed" })
+})
+
+test("independent encrypted choices for the same task share one in-flight request", async () => {
+    let decisions = 0
+    const assistant = new WorkspaceAssistant(sources, () => ({
+        async request(context) {
+            const { results, selection, page, choices } = context as MockContext & { selection?: object; page?: object; choices?: object }
+            if (selection || page || choices) {
+                decisions++
+                return finish({ kind: "text", text: "已收到。" })
+            }
+            if (!results.length) return toolCall("list_datasets", {})
+            return { kind: "finish", blocks: [
+                { kind: "evidence", ref: "r1" },
+                { kind: "question", text: "请选择", options: [{ label: "表", ref: "r1:0" }] },
+            ] }
+        },
+    }))
+    async function tab() {
+        const [block, question] = await assistant.turn(assistantInput(task), turnOptions)
+        assert.ok(block?.kind === "evidence" && question?.kind === "question")
+        const row = block.rows[0]!
+        assert.ok(row.objectRef && row.pageRef && question.choicesRef)
+        return [
+            { objectRef: row.objectRef },
+            { pageRef: row.pageRef },
+            { choicesRef: question.choicesRef, choices: question.options },
+        ]
+    }
+    const first = await tab()
+    const secondTab = await tab()
+    for (const [index, continuation] of first.entries()) {
+        assert.notDeepEqual(continuation, secondTab[index])
+        const pending = assistant.turn({ ...assistantInput(task), continuation }, turnOptions)
+        await assert.rejects(assistant.turn({ ...assistantInput(task), continuation: secondTab[index] }, turnOptions),
+            { reason: "ai_duplicate_turn" })
+        await pending
+        await assistant.turn({ ...assistantInput(task), continuation: secondTab[index] }, turnOptions)
+    }
+    assert.equal(decisions, 6)
+})
+
+test("same-name sources have distinct choices and whitespace in physical table names survives HTTP validation", async () => {
+    const duplicate = {
+        ...sources, getPublic: (sourceId: string) => ({ ...sources.getPublic(sourceId), name: "同名库" }),
+        describe: async (sourceId: string) => {
+            const schema = await sources.describe(sourceId)
+            schema.tables[0]!.name = "shared "
+            return schema
+        },
+    }
+    const assistant = new WorkspaceAssistant(duplicate, () => ({
+        async request(context) {
+            const { results, choices } = context as MockContext & { choices?: { target: { tableName: string } }[] }
+            if (choices) {
+                assert.equal(choices[0]?.target.tableName, "shared ")
+                return finish({ kind: "text", text: "已收到" })
+            }
+            if (!results.length) return toolCall("list_datasets", {})
+            return finish({ kind: "question", text: "哪个来源？", options: [{ label: "甲", ref: "r1:0" }, { label: "乙", ref: "r1:1" }] })
+        },
+    }))
+    const blocks = await assistant.turn(assistantInput(task), turnOptions)
+    const [q] = assistantResponseSchema.parse({ blocks, traceId: randomUUID(), requestId: randomUUID() }).blocks
+    assert.ok(q?.kind === "question" && q.choicesRef)
+    assert.notEqual(q.options[0]?.label, q.options[1]?.label)
+    assert.ok(q.options[0]?.label.includes(id.slice(0, 8)) && q.options[1]?.label.includes(second.slice(0, 8)))
+    const reply = assistantTurnSchema.parse({ ...assistantInput(task), continuation: { choices: q.options, choicesRef: q.choicesRef } })
+    await assistant.turn(reply, turnOptions)
+})

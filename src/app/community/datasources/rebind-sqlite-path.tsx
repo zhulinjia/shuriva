@@ -4,10 +4,18 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { rebindSqlitePath } from "@/services/api/datasources"
 import { apiErrorMessage } from "@/services/api/http"
+import { useReportPending } from "../use-report-dirty"
 
-export function RebindSqlitePath({ sourceId, onSaved }: { sourceId: string; onSaved: () => void }) {
+type Props = {
+    sourceId: string
+    onSaved: () => void
+    onPendingChange: (pending: boolean) => void
+}
+
+export function RebindSqlitePath({ sourceId, onSaved, onPendingChange }: Props) {
     const [path, setPath] = useState("")
     const save = useMutation({ mutationFn: () => rebindSqlitePath(sourceId, path.trim()), onSuccess: onSaved })
+    useReportPending(save.isPending, onPendingChange)
     return (
         <form className="mt-6 max-w-lg rounded-lg border p-4" onSubmit={(event) => { event.preventDefault(); save.mutate() }}>
             <p role="alert" className="mb-3 text-sm">此连接原先保存了相对路径。请确认原始数据库文件的绝对路径。</p>

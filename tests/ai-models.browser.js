@@ -41,7 +41,7 @@ export default async function aiModelsRegression(page, origin) {
         const snapshot = await (await view.request.get(origin + "/api/settings/ai/providers")).json()
         activeProvider = snapshot.activeProvider
         original = snapshot.providers.find((profile) => profile.provider === "custom")
-        await view.getByRole("button", { name: "设置", exact: true }).first().click()
+        await view.getByRole("button", { name: "模型服务", exact: true }).first().click()
         const custom = () => view.getByRole("button", { name: "编辑 自定义（OpenAI 兼容） 配置", exact: true }).click()
         await custom()
         const ids = view.getByLabel("API 模型 ID", { exact: true })
@@ -58,17 +58,32 @@ export default async function aiModelsRegression(page, origin) {
         await view.getByText("密钥已保存", { exact: true }).waitFor()
         await view.reload()
         await view.getByRole("heading", { name: "AI 设置", exact: true }).waitFor()
+        await view.getByRole("button", { name: "编辑 自定义（OpenAI 兼容） 配置", exact: true }).waitFor()
+        await view.getByRole("button", { name: "我的工作台", exact: true }).first().click()
+        await view.getByRole("heading", { name: "我的工作台", exact: true }).waitFor()
+        await view.clock.setFixedTime(new Date(Date.now() + 90_000))
+        const directory = origin + "/api/settings/ai/providers"
+        const stale = await (await view.request.get(directory)).json()
+        const release = Promise.withResolvers()
+        await view.route(directory, async (route) => {
+            await release.promise
+            await route.fulfill({ json: stale })
+        }, { times: 1 })
+        const started = view.waitForRequest(directory)
+        await view.getByRole("button", { name: "模型服务", exact: true }).first().click()
+        await started
+        await custom()
         await view.getByText("密钥已保存", { exact: true }).waitFor()
         assert((await key.inputValue()) === "", "Refreshing must show saved state without exposing a key")
         const baselineLabel = await labels.first().inputValue()
+        await view.getByRole("button", { name: "测试连接", exact: true }).click()
+        await view.getByText("连接成功", { exact: true }).waitFor()
         await labels.first().fill("本地未保存的名称")
-        const navigationAttempt = view.waitForEvent("dialog").then((dialog) => dialog.dismiss())
         await view.getByRole("button", { name: "我的工作台", exact: true }).first().click()
-        await navigationAttempt
+        await view.getByRole("dialog").getByRole("button", { name: "继续编辑", exact: true }).click()
         assert((await labels.first().inputValue()) === "本地未保存的名称", "Cancelling navigation must preserve the draft")
 
-        const { providers } = await (await view.request.get(origin + "/api/settings/ai/providers")).json()
-        const { baseUrl, defaultModel, models, revision } = providers.find((profile) => profile.provider === "custom")
+        const { baseUrl, defaultModel, models, revision } = stale.providers.find((profile) => profile.provider === "custom")
         const externalSave = await view.request.put(origin + "/api/settings/ai/providers", {
             headers,
             data: { provider: "custom", baseUrl, defaultModel, models, revision },
@@ -78,8 +93,32 @@ export default async function aiModelsRegression(page, origin) {
         await view.getByRole("button", { name: "保存配置", exact: true }).click()
         assert((await conflict).status() === 409, "A stale settings client must receive a version conflict")
         assert((await labels.first().inputValue()) === "本地未保存的名称", "Version conflicts must preserve the local draft")
-        await view.getByRole("button", { name: "放弃当前提供商草稿并读取最新配置", exact: true }).click()
+        await view.evaluate((url) => {
+            const fetch = window.fetch.bind(window)
+            const pause = Promise.withResolvers()
+            window.resumeReload = pause.resolve
+            window.fetch = async (input, options) => {
+                if (new URL(input, location.href).href === url) {
+                    window.fetch = fetch
+                    await pause.promise
+                }
+                return fetch(input, options)
+            }
+        }, directory)
+        try {
+            const refreshed = view.waitForResponse(directory, { timeout: 6000 })
+            await view.getByRole("button", { name: "放弃当前服务草稿并读取最新配置", exact: true }).click()
+            await view.getByText("正在读取最新配置…", { exact: true }).waitFor()
+            assert(await labels.first().isDisabled(), "Do not accept input that an in-flight reload would replace")
+            assert(await view.getByRole("button", { name: "保存配置", exact: true }).isDisabled(), "Do not race a save with a conflict reload")
+            await view.evaluate(() => window.resumeReload())
+            await refreshed
+        } finally {
+            await view.evaluate(() => window.resumeReload())
+            release.resolve()
+        }
         await view.waitForFunction((expected) => document.querySelector('input[name="models.0.label"]')?.value === expected, baselineLabel)
+        assert((await view.getByText("连接成功", { exact: true }).count()) === 0, "Reloading a newer service revision must discard stale test results")
         await view.getByRole("button", { name: "添加模型", exact: true }).click()
         await labels.nth(1).fill("备用本地模型")
         await ids.nth(1).fill(" test-alt-model ")
@@ -137,6 +176,7 @@ export default async function aiModelsRegression(page, origin) {
         assert((await view.getByLabel("API 密钥", { exact: true }).inputValue()) === "", "Saving must not expose the stored key")
         await view.reload()
         await view.getByRole("heading", { name: "AI 设置", exact: true }).waitFor()
+        await custom()
         await ids.nth(1).waitFor()
         assert(
             (await ids.evaluateAll((elements) => elements.map((element) => element.value))).includes("test-alt-model"),
@@ -160,9 +200,14 @@ export default async function aiModelsRegression(page, origin) {
             assert(size.content <= size.width + 1, "Model editor overflows at " + width)
         }
         await view.screenshot({ path: ".playwright-cli/ai-models-mobile.png", fullPage: true })
-        await alternate.getByRole("button", { name: "测试模型 test-alt-model", exact: true }).click()
-        await alternate.getByText("连接成功", { exact: true }).waitFor()
-        await assertFeedbackAtButton(alternate.getByRole("button", { name: "重新测试模型 test-alt-model", exact: true }))
+        const originalRow = view.getByRole("group").filter({ has: view.getByRole("button", { name: "测试模型 test-model", exact: true }) }).last()
+        assert((await alternate.getByRole("button", { name: "测试模型 test-alt-model", exact: true }).count()) === 0,
+            "The footer already tests the default model")
+        await originalRow.getByRole("button", { name: "测试模型 test-model", exact: true }).click()
+        const originalTest = view.getByRole("button", { name: "重新测试模型 test-model", exact: true })
+        await originalTest.waitFor()
+        await view.getByText("连接成功", { exact: true }).waitFor()
+        await assertFeedbackAtButton(originalTest)
         assert(
             (await view.getByRole("group", { name: "配置操作", exact: true }).getByText("连接成功", { exact: true }).count()) === 0,
             "A row test must not also show its result at the footer",
@@ -170,19 +215,19 @@ export default async function aiModelsRegression(page, origin) {
         await view.screenshot({ path: ".playwright-cli/ai-test-feedback-mobile.png", fullPage: true })
         await view.setViewportSize({ width: 1440, height: 1000 })
         const generated = []
-        await view.route("**/api/ai/generate", async (route) => {
+        await view.route("**/api/assistant/turns", async (route) => {
             generated.push(route.request().postDataJSON())
             await route.continue()
         })
         await view.getByRole("button", { name: "创建工作台", exact: true }).first().click()
         await view.getByRole("textbox", { name: "描述你想完成的业务任务", exact: true }).fill("查看记录")
         const chooser = view.getByLabel("生成模型", { exact: true })
-        await chooser.selectOption(JSON.stringify({ provider: "custom", modelId: "test-model" }))
+        await chooser.selectOption(JSON.stringify({ provider: "custom", serviceId: "custom", modelId: "test-model" }))
         await view.getByRole("button", { name: "选择数据源", exact: true }).click()
         await view.getByLabel("选择 验收测试库", { exact: true }).check()
         await view.getByRole("button", { name: "确认选择", exact: true }).click()
         await view.screenshot({ path: ".playwright-cli/ai-models-create.png", fullPage: true })
-        await view.getByRole("button", { name: "开始构建工作台", exact: true }).click()
+        await view.getByRole("button", { name: "发送", exact: true }).click()
         await view.getByRole("heading", { name: "记录工作台", exact: true }).waitFor()
         assert(
             generated[0].aiModel.provider === "custom" && generated[0].aiModel.modelId === "test-model",
@@ -193,20 +238,20 @@ export default async function aiModelsRegression(page, origin) {
             (await (await view.request.get(origin + "/api/settings/ai")).json()).model === "test-alt-model",
             "Per-request selection must not change the global default",
         )
-        await chooser.selectOption(JSON.stringify({ provider: "custom", modelId: "test-alt-model" }))
+        await chooser.selectOption(JSON.stringify({ provider: "custom", serviceId: "custom", modelId: "test-alt-model" }))
         await view.getByLabel("描述工作台需求", { exact: true }).fill("增加图表")
-        await view.getByRole("button", { name: "生成修改", exact: true }).click()
-        await view.getByText("图表功能待接入", { exact: true }).waitFor()
-        assert(
-            generated[1].aiModel.modelId === "test-alt-model" && generated[1].current,
-            "Editing must use the selected model and preserve the current document",
-        )
         const savedResponse = view.waitForResponse(
             (response) => response.url() === origin + "/api/workspaces" && response.request().method() === "POST",
         )
-        await view.getByRole("button", { name: "保存工作台", exact: true }).click()
+        await view.getByRole("button", { name: "发送", exact: true }).click()
+        await view.getByText("已自动保存", { exact: true }).waitFor()
+        await view.getByText("图表功能待接入", { exact: true }).waitFor()
+        assert(
+            generated[1].aiModel.modelId === "test-alt-model" && generated[1].editor.document,
+            "Editing must use the selected model and preserve the current document",
+        )
         workspaceId = (await (await savedResponse).json()).id
-        await view.getByRole("button", { name: "设置", exact: true }).first().click()
+        await view.getByRole("button", { name: "模型服务", exact: true }).first().click()
         await custom()
         await view.getByRole("switch", { name: "启用 备用本地模型", exact: true }).uncheck()
         await view.getByRole("button", { name: "保存配置", exact: true }).click()
@@ -219,7 +264,7 @@ export default async function aiModelsRegression(page, origin) {
             !(await chooser.locator("option").allTextContents()).some((text) => text.includes("test-alt-model")),
             "Disabled models must not appear as choices",
         )
-        await view.getByRole("button", { name: "设置", exact: true }).first().click()
+        await view.getByRole("button", { name: "模型服务", exact: true }).first().click()
         await custom()
         await view.getByRole("button", { name: "添加模型", exact: true }).click()
         await labels.nth(2).fill("重复模型")
@@ -230,7 +275,7 @@ export default async function aiModelsRegression(page, origin) {
         )
         await ids.nth(2).fill("test-model")
         await view.getByRole("button", { name: "保存配置", exact: true }).click()
-        await view.getByText("同一家提供商不能配置重复的模型 ID。", { exact: true }).waitFor()
+        await view.getByText("同一服务不能配置重复的模型 ID。", { exact: true }).waitFor()
         assert((await ids.nth(2).getAttribute("aria-invalid")) === "true", "Duplicate IDs must have a field error")
         await view.getByRole("button", { name: "移除模型 重复模型", exact: true }).click()
         await view.getByRole("button", { name: "移除模型 备用本地模型", exact: true }).click()
@@ -241,7 +286,8 @@ export default async function aiModelsRegression(page, origin) {
         await view.getByRole("switch", { name: "启用 " + firstLabel, exact: true }).check()
         await view.getByRole("button", { name: "保存配置", exact: true }).click()
         await view.getByText("配置已保存。", { exact: true }).waitFor()
-        await view.getByRole("button", { name: "编辑 DeepSeek 配置", exact: true }).click()
+        await view.getByRole("button", { name: "返回服务列表" }).click()
+        await view.getByRole("button", { name: "添加服务" }).click()
         assert(
             (await ids.evaluateAll((elements) => elements.map((element) => element.value))).join(",") === "deepseek-flash",
             "DeepSeek must preset only deepseek-flash",

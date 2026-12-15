@@ -2,18 +2,40 @@ import { strict as assert } from "node:assert"
 import { renameSync } from "node:fs"
 import { test } from "node:test"
 import Database from "better-sqlite3"
-import { WORKSPACE_ROW_KEY_MAX_LENGTH, workspaceDocumentSchema, type WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
+import {
+    isSelectableParentKey, WORKSPACE_ROW_KEY_MAX_LENGTH, workspaceDocumentSchema, workspaceRowKeySchema,
+    type WorkspaceRuntimeParams,
+} from "../../shared/schemas/workspace.js"
+import { recordKey } from "../../src/components/workspace-blocks/table/record-key.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
-import { executeSavedComponent } from "../../server/workspaces/saved-queries.js"
+import { SavedQueries } from "../../server/workspaces/saved-queries.js"
 import { createWorkspaceScenarioData } from "../fixtures/workspace-scenario-data.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
-test("text row identities have their own limit while ordinary filters retain theirs", async (t) => {
+test("row selection rejects ambiguous or lossy keys while only details allow empty text keys", () => {
+    for (const key of ["[二进制 · 2 字节]", "[二进制 · 0 字节]", "a\uFFFDb", "\0", "\uD800", "\uDFFF", 1.5, 2 ** 53]) {
+        assert.equal(recordKey({ key }, "key"), undefined)
+        assert.equal(workspaceRowKeySchema.safeParse(key).success, false)
+        assert.equal(isSelectableParentKey(key), false)
+    }
+    for (const key of ["", "012", "订单📦", "9007199254740993", 0, Number.MAX_SAFE_INTEGER]) {
+        assert.equal(recordKey({ key }, "key"), key)
+        assert.equal(workspaceRowKeySchema.safeParse(key).success, true)
+        assert.equal(isSelectableParentKey(key), key !== "")
+    }
+})
+
+test("text row identities reject SQLite display collisions and have their own limit independent of filters", async (t) => {
     const { app, directory, login, createSource } = await createFixture(t)
     const { servicesPath } = createWorkspaceScenarioData(directory)
     const key = "x".repeat(WORKSPACE_ROW_KEY_MAX_LENGTH)
     const db = new Database(servicesPath)
-    try { db.prepare("INSERT INTO member_cards VALUES (?, 'long key', 'gold')").run(key) } finally { db.close() }
+    try {
+        db.prepare("INSERT INTO member_cards VALUES (?, 'long key', 'gold')").run(key)
+        db.exec(`INSERT INTO member_cards VALUES
+            (X'0102', 'binary', 'gold'), ('[二进制 · 2 字节]', 'literal marker', 'gold'),
+            (CAST(X'61FF62' AS TEXT), 'invalid utf8', 'gold'), ('a\uFFFDb', 'literal replacement', 'gold')`)
+    } finally { db.close() }
     const cookie = await login()
     const datasourceId = await createSource(cookie, "cards", servicesPath)
     const document = {
@@ -29,6 +51,19 @@ test("text row identities have their own limit while ordinary filters retain the
     }
     const preview = (rowKey: string) => app.inject({ method: "POST", url: "/api/workspaces/preview", headers: { ...WRITE_HEADERS, cookie },
         payload: { document, componentId: "detail", params: { rowKey } } })
+    const listed = await app.inject({ method: "POST", url: "/api/workspaces/preview", headers: { ...WRITE_HEADERS, cookie },
+        payload: { document, componentId: "list" } })
+    assert.equal(listed.statusCode, 200)
+    const { rows } = listed.json<{ rows: { card_no: string }[] }>()
+    for (const marker of ["[二进制 · 2 字节]", "a\uFFFDb"]) {
+        const ambiguous = rows.filter((row) => row.card_no === marker)
+        assert.equal(ambiguous.length, 2)
+        assert.ok(ambiguous.every((row) => recordKey(row, "card_no") === undefined))
+        const refused = await preview(marker)
+        assert.equal(refused.statusCode, 400)
+        assert.equal("rows" in refused.json(), false)
+    }
+    assert.deepEqual((await preview("")).json().rows, [{ nickname: "样例丁" }])
     const found = await preview(key)
     assert.equal(found.statusCode, 200, found.body)
     assert.deepEqual(found.json().rows, [{ nickname: "long key" }])
@@ -39,20 +74,20 @@ test("text row identities have their own limit while ordinary filters retain the
 
 test("saved component reads recheck only the revision and reject concurrent update or removal", async (t) => {
     const { storage } = await createFixture(t)
-    const store = new WorkspaceStore(storage.db)
+    const store = new WorkspaceStore(storage)
     const document = workspaceDocumentSchema.parse(documentFor("fdd60853-5bd6-41b4-b186-8be4c1fce41b"))
     const saved = store.create(document)
     const fullReads = t.mock.method(store, "get")
     for (const change of ["read", "update", "remove"]) {
         const revision = store.revision(saved.id)!
-        const result = executeSavedComponent(store, {
+        const result = new SavedQueries(store, {
             getPublic: () => null, describe: async () => { throw new Error("Unexpected schema read") },
             execute: async () => {
                 if (change === "update") store.update(saved.id, revision, document)
                 if (change === "remove") store.remove(saved.id, revision)
                 return []
             },
-        }, saved.id, revision, "table")
+        }).run(saved.id, revision, "table")
         if (change === "read") {
             assert.deepEqual(await result, { rows: [] })
             assert.equal(fullReads.mock.callCount(), 1)

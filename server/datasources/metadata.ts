@@ -46,7 +46,8 @@ export function groupColumns(rows: readonly ColumnRow[]): SchemaRead {
                 addWarning(warnings, "tables_truncated", `表和视图超过 ${MAX_TABLES} 个，只显示部分结构。`)
                 break
             }
-            const kind = row.table_type?.toUpperCase().includes("VIEW") ? "view" : row.table_type ? "table" : "unknown"
+            const type = row.table_type?.toUpperCase()
+            const kind = type?.includes("VIEW") ? "view" : type === "BASE TABLE" ? "table" : "unknown"
             table = { name: row.table_name, kind, comment: safeComment(row.table_comment), columns: [], relations: [] }
             tables.set(row.table_name, table)
         }

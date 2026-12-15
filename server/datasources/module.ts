@@ -13,5 +13,5 @@ export function createDatasourceModule(storage: Storage, references: WorkspaceRe
     const snapshots = new FileSnapshots(storage, catalog)
     const sources = new DatasourceService(catalog, metadata, snapshots, new SourceAccess(storage), references)
     const fileImports = new FileImportService(catalog, metadata, snapshots, references)
-    return { sources, fileImports }
+    return { sources, fileImports, requireSource: catalog.requireSource.bind(catalog) }
 }

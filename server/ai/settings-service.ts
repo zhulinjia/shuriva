@@ -23,8 +23,8 @@ export class AiSettingsService {
         return publicProviders(this.#store.read())
     }
 
-    activate(provider: AiProvider) {
-        return this.#store.change((state) => activateProvider(state, provider))
+    activate(provider: AiProvider, serviceId?: string) {
+        return this.#store.change((state) => activateProvider(state, { provider, serviceId }))
     }
 
     updateProvider(input: AiProviderSettingsInput) {

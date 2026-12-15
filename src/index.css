@@ -274,9 +274,28 @@
 
 @custom-variant data-closed (&:where([data-state="closed"], [data-closed]:not([data-closed="false"])));
 
-/* The split view keeps the footer inside its scrollable canvas. */
-#main-content:has(.workspace-split) + .app-shell-footer {
-  display: none;
+
+/* Keep version actions visible while either pane scrolls independently. */
+.workspace-versions-dialog {
+  display: flex;
+  flex-direction: column;
+  height: min(52rem, 94dvh);
+  max-width: min(80rem, calc(100vw - 2rem));
+}
+
+.workspace-versions-panes {
+  display: grid;
+  flex: 1 1 0;
+  min-height: 0;
+  grid-template-columns: 15rem minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+@media (width < 40rem) {
+  .workspace-versions-panes {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+  }
 }
 
 /* The AI panel is part of the workspace shell, not an inset card. */
@@ -295,6 +314,7 @@
   flex: 1 1 auto;
   overflow: auto;
   overscroll-behavior: contain;
+  scroll-padding-block-start: 5rem;
 }
 
 .workspace-split-sidebar {
@@ -308,8 +328,8 @@
 
 .workspace-split-separator {
   position: relative;
-  width: 7px;
-  flex: 0 0 7px;
+  width: var(--ai-divider-width);
+  flex: 0 0 var(--ai-divider-width);
   cursor: col-resize;
   touch-action: none;
   background: var(--border);
@@ -327,79 +347,51 @@
   background: var(--primary);
 }
 
-.workspace-canvas {
-  container-type: inline-size;
-  min-width: 0;
+
+.workspace-split[data-stacked="true"] {
+  flex-direction: column;
 }
 
-.workspace-linkage,
-.workspace-metrics {
-  margin-bottom: 16px;
+.workspace-split[data-stacked="true"] .workspace-split-canvas {
+  flex: 1 1 0;
 }
 
-.workspace-metrics {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
+.workspace-split[data-stacked="true"] .workspace-split-sidebar {
+  width: 100%;
+  flex: 0 0 42%;
+  border-top: 1px solid var(--border);
 }
 
-.workspace-content,
-.workspace-primary {
-  display: grid;
-  min-width: 0;
-  gap: 16px;
+/* In the Community editor the same input stays mounted as the conversation expands. */
+.workspace-split[data-stacked="true"] .workspace-split-sidebar:has(.workspace-assistant) {
+  flex-basis: min(68%, max(16rem, 42%));
 }
 
-.workspace-content-customer {
-  grid-template-columns: minmax(0, 2fr) minmax(220px, 1fr);
-  align-items: start;
+.workspace-split[data-stacked="true"] .workspace-split-sidebar:has([data-prompt-only="true"]) {
+  flex-basis: auto;
 }
 
-.workspace-filters {
-  display: grid;
-  grid-template-columns: minmax(0, 2fr) repeat(3, minmax(0, 1fr));
-  gap: 8px;
-}
-
-@container (max-width: 820px) {
-  .workspace-content-customer {
-    grid-template-columns: minmax(0, 1fr);
+.workspace-split[data-stacked="true"] .workspace-assistant {
+  & textarea {
+    min-height: 2.5rem;
+    max-height: 5rem;
   }
-  .workspace-filters {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@container (max-width: 580px) {
-  .workspace-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@container (max-width: 360px) {
-  .workspace-metrics,
-  .workspace-filters {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-@media (max-width: 880px) {
-  .workspace-split {
-    flex-direction: column;
-  }
-  .workspace-split-canvas {
-    flex: 1 1 55%;
-  }
-  .workspace-split-sidebar {
-    width: 100%;
-    flex: 0 0 42%;
-    border-top: 1px solid var(--border);
-  }
-  .workspace-split-separator {
-    display: none;
-  }
-  .workspace-ai-prompts,
-  .workspace-ai-note {
-    display: none;
+  &[data-prompt-only="true"] {
+    height: auto;
+    & header, & .workspace-conversation, & .workspace-instruction-options {
+      display: none;
+    }
+    & .workspace-open-chat {
+      display: inline-flex;
+    }
+    & .workspace-instruction {
+      flex-direction: row;
+      align-items: center;
+      padding-block: 0;
+    }
+    & form {
+      border: 0;
+      max-height: none;
+    }
   }
 }

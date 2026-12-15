@@ -1,10 +1,21 @@
 import { strict as assert } from "node:assert"
 import { randomUUID } from "node:crypto"
 import { existsSync, linkSync, symlinkSync, unlinkSync } from "node:fs"
-import { join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { test } from "node:test"
+import { sameSqliteFile } from "../../server/datasources/adapters/sqlite.js"
 import { fileDatasourcePath } from "../../server/datasources/files/snapshot.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
+
+test("file identities distinguish adjacent NTFS records above the safe integer range without allowing hard links", () => {
+    const left = { dev: 1n, ino: 36591746973534593n }
+    const right = { dev: 1n, ino: 36591746973534596n }
+    assert.equal(Number(left.ino), Number(right.ino))
+    assert.equal(sameSqliteFile(left, right), false)
+    assert.equal(sameSqliteFile(left, { ...left }), true)
+    assert.equal(sameSqliteFile(left, { ...left, dev: 2n }), false)
+    assert.equal(sameSqliteFile({ ...left, ino: 0n }, { ...right, ino: 0n }), false)
+})
 
 test("file import uses the authenticated Community boundary and only exposes managed source IDs", async (t) => {
     const { app, directory, storage, login } = await createFixture(t)
@@ -21,11 +32,12 @@ test("file import uses the authenticated Community boundary and only exposes man
     const { id } = imported.json<{ id: string }>()
     assert.deepEqual(imported.json(), { id, name: "Sales", engine: "file", fileRevision: 1 })
     const path = fileDatasourcePath(storage, id)
-    const alias = join(directory, "linked.sqlite")
+    const alias = join(directory, "linked")
     const hardLink = join(directory, "hardlinked.sqlite")
-    symlinkSync(path, alias)
+    // Directory junctions exercise realpath aliases without Windows symlink privileges.
+    symlinkSync(dirname(path), alias, process.platform === "win32" ? "junction" : "dir")
     linkSync(path, hardLink)
-    for (const databasePath of [path, alias, hardLink]) {
+    for (const databasePath of [path, join(alias, basename(path)), hardLink]) {
         const connection = await app.inject({
             method: "POST", url: "/api/datasources", headers,
             payload: { name: "Direct", engine: "sqlite", config: { path: databasePath } },

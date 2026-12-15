@@ -1,4 +1,11 @@
-import { aiConnectionResultSchema, aiProvidersStateSchema, publicAiSettingsSchema, type AiProvider, type AiProviderSettingsInput, type AiSettingsInput } from "@shared/schemas/ai-settings"
+import {
+    aiConnectionResultSchema,
+    aiProvidersStateSchema,
+    publicAiSettingsSchema,
+    type AiProvider,
+    type AiProviderSettingsInput,
+    type AiSettingsInput,
+} from "@shared/schemas/ai-settings"
 import { api } from "./http"
 
 const settingsResponse = { schema: publicAiSettingsSchema, message: "服务端返回了无效的 AI 配置。" }
@@ -7,8 +14,8 @@ const testResultResponse = { schema: aiConnectionResultSchema, message: "服务�
 
 export const getAiSettings = () => api("/settings/ai", { response: settingsResponse })
 export const getAiProviders = () => api("/settings/ai/providers", { response: providersResponse })
-export const activateAiProvider = (provider: AiProvider) =>
-    api("/settings/ai/active", { method: "POST", body: { provider }, response: providersResponse })
+export const activateAiProvider = (provider: AiProvider, serviceId: string) =>
+    api("/settings/ai/active", { method: "POST", body: { provider, serviceId }, response: providersResponse })
 export const saveAiSettings = (body: AiSettingsInput) => api("/settings/ai", { method: "PUT", body, response: settingsResponse })
 export const saveAiProviderSettings = (body: AiProviderSettingsInput) =>
     api("/settings/ai/providers", { method: "PUT", body, response: providersResponse })

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { mkdirSync, renameSync, rmSync, existsSync, realpathSync } from "node:fs"
-import { join, relative } from "node:path"
+import { isAbsolute, join, relative } from "node:path"
 import test from "node:test"
 import { once } from "node:events"
 import Database from "better-sqlite3"
@@ -14,7 +14,6 @@ import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 test("a busy catalog during discard releases the snapshot lease for the next recovery", async (t) => {
     const { storage, directory } = await createFixture(t)
     const blocker = new Database(storage.db.name)
-    t.after(() => blocker.close())
     storage.db.pragma("busy_timeout = 0")
     const staging = new SnapshotStaging(join(directory, "stages"), { write: (work) => storage.db.transaction(work).immediate() })
     const stage = staging.reserve(join(directory, "destination.sqlite"))
@@ -23,6 +22,7 @@ test("a busy catalog during discard releases the snapshot lease for the next rec
         assert.throws(() => stage.discard(), { code: "SQLITE_BUSY" })
     } finally {
         blocker.exec("ROLLBACK")
+        blocker.close()
     }
     assert.equal(existsSync(stage.path), true)
     staging.recover(() => false)
@@ -31,10 +31,12 @@ test("a busy catalog during discard releases the snapshot lease for the next rec
 })
 
 test("registered SQLite locations are absolute and legacy relative paths require explicit rebinding", async (t) => {
-    const { storage, createSqliteFile } = await createFixture(t)
+    // Keep this fixture on the checkout drive so relative() cannot return an absolute path.
+    const { storage, createSqliteFile } = await createFixture(t, process.cwd())
     const { sources } = createApplication(storage)
     const file = createSqliteFile("store", ["C"])
     const path = relative(process.cwd(), file)
+    assert.equal(isAbsolute(path), false)
     const { id } = await sources.create({ name: "store", engine: "sqlite", config: { path } })
     const row = storage.db.prepare<[string], { encrypted_config: string }>("SELECT encrypted_config FROM datasources WHERE id=?").get(id)!
     assert.deepEqual(storage.open(row.encrypted_config), { path: realpathSync(file) })
@@ -48,11 +50,13 @@ test("registered SQLite locations are absolute and legacy relative paths require
 })
 
 test("bounded and stable SQLite queries resolve foreign keys using declared casing and reject nullable detail identities", async (t) => {
+    // Test cleanup hooks run in registration order. Close file handles before fixture removal.
+    let db: Database.Database | undefined
+    t.after(() => db?.close())
     const { storage, createSqliteFile } = await createFixture(t)
     const { sources, workspaces } = createApplication(storage)
     const file = createSqliteFile("shop", [])
-    const db = new Database(file)
-    t.after(() => db.close())
+    db = new Database(file)
     db.exec(`CREATE TABLE Parents(Code INTEGER PRIMARY KEY);
         CREATE TABLE tickets(code TEXT PRIMARY KEY, qty INTEGER, parent INTEGER REFERENCES parents);
         INSERT INTO tickets VALUES(NULL,1,NULL),(NULL,1,NULL);
@@ -112,7 +116,7 @@ test("file cleanup remains retriable after snapshot removal fails", async (t) =>
     const path = fileDatasourcePath(storage, id)
     renameSync(path, path + ".saved")
     mkdirSync(path)
-    assert.throws(() => sources.remove(id))
+    await assert.rejects(sources.remove(id))
     assert.equal(sources.getPublic(id), null)
     assert.ok(storage.db.prepare("SELECT 1 FROM file_source_cleanup WHERE id=?").get(id))
     rmSync(path, { recursive: true })
@@ -201,7 +205,7 @@ test("restart reclaims abandoned uploads and unpublished catalog entries while a
     assert.deepEqual(readdirSync(directory), [])
 
     const published = child("published")
-    assert.deepEqual(await once(published, "exit"), [null, "SIGKILL"])
+    assert.deepEqual(await once(published, "exit"), process.platform === "win32" ? [1, null] : [null, "SIGKILL"])
     assert.ok(readdirSync(directory).some((name) => name.endsWith(".sqlite")))
     assert.equal(storage.db.prepare("SELECT COUNT(*) FROM datasources").pluck().get(), 0)
     createApplication(storage)

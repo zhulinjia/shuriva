@@ -1,8 +1,20 @@
 import type { FastifyInstance } from "fastify"
 import { MAX_IMPORT_REQUEST_BYTES } from "../../shared/file-import-limits.js"
+import { workspaceCreateBodyLimit } from "../http/create-request.js"
 import type { Application } from "../application.js"
 import { registerApiAccess } from "../http/request-access.js"
-import { generateWorkspace } from "./ai/generate.js"
+import { prepareRefund } from "./actions/refund-prepare.js"
+import { executeRefund } from "./actions/refund-execute.js"
+import { statusRefund } from "./actions/refund-status.js"
+import { prepareExport } from "./actions/export-prepare.js"
+import { executeExport } from "./actions/export-execute.js"
+import { downloadPage } from "./actions/download.js"
+import { prepareNote } from "./actions/prepare.js"
+import { executeNote } from "./actions/execute.js"
+import { cancelNote } from "./actions/cancel.js"
+import { statusNote } from "./actions/status.js"
+import { readEvidencePage } from "./ai/evidence-page.js"
+import { submitTurn } from "./ai/turn.js"
 import { login } from "./auth/login.js"
 import { logout } from "./auth/logout.js"
 import { getSession } from "./auth/session.js"
@@ -30,14 +42,18 @@ import { listWorkspaces } from "./workspaces/list.js"
 import { previewWorkspace } from "./workspaces/preview.js"
 import { runWorkspaceQuery } from "./workspaces/query.js"
 import { updateWorkspace } from "./workspaces/update.js"
+import { previewVersion } from "./workspaces/version-preview.js"
+import { queryVersion } from "./workspaces/version-query.js"
+import { getWorkspaceVersions } from "./workspaces/versions.js"
 
 export const API_PREFIX = "/api"
 const loginPath = "/auth/login"
+const createWorkspaceOptions = { bodyLimit: workspaceCreateBodyLimit }
 const uploadOptions = { bodyLimit: MAX_IMPORT_REQUEST_BYTES }
 
 export function registerApiRoutes(
     app: FastifyInstance,
-    { operations, sessions, sources, fileImports, workspaces, settings, generator }: Application,
+    { notes, exports, refunds, operations, sessions, sources, fileImports, workspaces, settings, assistant }: Application,
     access: { allowedOrigin?: string; secureCookie: boolean },
 ): void {
     registerApiAccess(app, sessions, { prefix: API_PREFIX, loginPath: API_PREFIX + loginPath, allowedOrigin: access.allowedOrigin })
@@ -60,12 +76,28 @@ export function registerApiRoutes(
 
             api.get("/workspaces", (request) => listWorkspaces(request, workspaces))
             api.get("/workspaces/:id", (request) => getWorkspace(request, workspaces))
-            api.post("/workspaces", (request, reply) => createWorkspace(request, reply, workspaces, operations))
-            api.post("/workspaces/preview", (request, reply) => previewWorkspace(request, reply, workspaces))
-            api.put("/workspaces/:id", (request) => updateWorkspace(request, workspaces))
+            api.get("/workspaces/:id/versions", (request) => getWorkspaceVersions(request, workspaces))
+            api.post("/workspaces/:id/versions/preview", (request) => previewVersion(request, workspaces))
+            api.post("/workspaces/:id/versions/query", (request, reply) => queryVersion(request, reply, workspaces, sessions))
+            api.post("/workspaces", createWorkspaceOptions, (request, reply) => createWorkspace(request, reply, workspaces, operations, sessions))
+            api.post("/workspaces/preview", (request, reply) => previewWorkspace(request, reply, workspaces, sessions))
+            api.put("/workspaces/:id", (request) => updateWorkspace(request, workspaces, sessions))
             api.delete("/workspaces/:id", (request) => deleteWorkspace(request, workspaces))
-            api.get("/workspaces/:id/queries/:queryId", (request, reply) => runLegacyQuery(request, reply, workspaces))
-            api.post("/workspaces/:id/query", (request, reply) => runWorkspaceQuery(request, reply, workspaces))
+            api.get("/workspaces/:id/queries/:queryId", (request, reply) => runLegacyQuery(request, reply, workspaces, sessions))
+            api.post("/workspaces/:id/query", (request, reply) => runWorkspaceQuery(request, reply, workspaces, sessions))
+
+            api.post("/workspaces/:id/actions/:actionId/prepare", (request) => prepareNote(request, notes, sessions))
+            api.post("/workspaces/:id/actions/:actionId/execute", (request) => executeNote(request, notes, sessions))
+            api.post("/workspaces/:id/actions/:actionId/cancel", (request) => cancelNote(request, notes, sessions))
+            api.get("/action-executions/:executionId", (request) => statusNote(request, notes, sessions))
+
+            api.post("/workspaces/:id/actions/:actionId/export/prepare", (request) => prepareExport(request, exports, sessions))
+            api.post("/workspaces/:id/actions/:actionId/export/execute", (request) => executeExport(request, exports, sessions))
+            api.post("/action-downloads", (request, reply) => downloadPage(request, reply, exports, sessions))
+
+            api.post("/workspaces/:id/actions/:actionId/refund/prepare", (request) => prepareRefund(request, refunds, sessions))
+            api.post("/workspaces/:id/actions/:actionId/refund/execute", (request) => executeRefund(request, refunds, sessions))
+            api.get("/refund-executions/:executionId", (request) => statusRefund(request, refunds, sessions))
 
             api.get("/settings/ai", () => getAiSettings(settings))
             api.get("/settings/ai/providers", () => listAiProviders(settings))
@@ -74,7 +106,8 @@ export function registerApiRoutes(
             api.put("/settings/ai", (request) => updateAiSettings(request, settings))
             api.post("/settings/ai/test", (request, reply) => testAiConnection(request, reply, settings))
 
-            api.post("/ai/generate", (request, reply) => generateWorkspace(request, reply, generator))
+            api.post("/assistant/evidence-page", (request, reply) => readEvidencePage(request, reply, { assistant, sessions }))
+            api.post("/assistant/turns", (request, reply) => submitTurn(request, reply, { assistant, sessions }))
         },
         { prefix: API_PREFIX },
     )

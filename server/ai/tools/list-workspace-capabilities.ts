@@ -1,24 +1,16 @@
 import { workspaceControlTypes } from "../../../shared/workspace-controls.js"
+import { workspaceFilterOperators } from "../../../shared/schemas/workspace-query.js"
 import { listCapabilitiesInputSchema } from "../schemas/workspace-tool-input.js"
-import { countDisplayDefinitions } from "../../../shared/count-displays/registry.js"
+import { workspaceBlockCapabilities } from "../../../shared/schemas/workspace-blocks/capabilities.js"
 import type { WorkspaceToolDefinition } from "./types.js"
 
 const capabilities = {
     query: {
-        modes: ["single_table_rows", "single_table_count", "confirmed_file_lookup"],
-        operators: ["eq", "ne", "gt", "gte", "lt", "lte", "contains"],
-        features: ["field_projection", "fixed_filters", "sorting", "pagination"],
+        modes: ["rows", "distinct", "count", "grouped_aggregates"],
+        operators: workspaceFilterOperators,
+        features: ["field_projection", "fixed_filters", "sorting", "pagination", "groupBy", "sum", "avg", "min", "max", "having", "timeBucket.day"],
     },
-    component: {
-        table: "展示绑定查询的记录。支持排序和分页。",
-        detail: "默认展示绑定查询的首条记录。第二版可通过行绑定打开所选记录。",
-        metric: "展示首条记录的一个字段值。无分组和聚合。",
-        count: {
-            description: "统计全部匹配记录。卡片 filters 仅限定自身统计范围；filtersFrom 可复用同一查询的表格筛选控件，两者同时生效。",
-            displays: countDisplayDefinitions.map(({ type, description }) => ({ type, description })),
-        },
-        placeholder: "说明未支持的能力，无数据绑定。",
-    },
+    component: workspaceBlockCapabilities,
     interaction: {
         minimumDocumentVersion: 2,
         controls: workspaceControlTypes,
@@ -28,12 +20,30 @@ const capabilities = {
 
 export const listWorkspaceCapabilities = {
     name: "list_workspace_capabilities",
-    description: "查看当前可执行的工作台版本、查询、界面组件和用户交互。可按类别缩小结果。",
+    description: "查看所选数据源的可用操作、版本与限制，以及查询、组件和交互。可按 sourceId 和类别筛选。",
     inputSchema: listCapabilitiesInputSchema,
-    execute({ category }) {
+    execute({ category, sourceId }, { sources, recordAction }) {
+        const selected = sourceId ? sources.filter(({ id }) => id === sourceId) : sources
+        if (sourceId && !selected.length) return { ok: false, code: "scope_restricted", message: "该数据源在本次可用范围之外。" }
+        const actions = selected.flatMap((source) => source.actions ?? [])
+        if (!category || category === "action") {
+            for (const action of actions) recordAction?.(action)
+        }
+        const queries = actions.filter(({ id }) => id === "data.query")
+        const lookup = queries.some(({ constraints }) => "lookup" in constraints && constraints.lookup)
+        const modes = lookup ? [...capabilities.query.modes, "confirmed_lookup"] : capabilities.query.modes
+        const available = {
+            action: actions,
+            query: queries.length ? { ...capabilities.query, modes } : undefined,
+            component: capabilities.component,
+            interaction: actions.some(({ id }) => id === "data.relatedRows") ? {
+                ...capabilities.interaction,
+                rowsFrom: "子表用 {componentId,relationId} 绑定同源普通父表。父表输出完整单列主键，子表查询独占。选中父行后才取数。",
+            } : capabilities.interaction,
+        }
         return {
             ok: true,
-            data: { versions: [1, 2], capabilities: category ? { [category]: capabilities[category] } : capabilities },
+            data: { versions: [1, 2], capabilities: category ? { [category]: available[category] } : available },
         }
     },
 } satisfies WorkspaceToolDefinition<"list_workspace_capabilities", typeof listCapabilitiesInputSchema, unknown>

@@ -1,4 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
+import { useEffect } from "react"
+import { watchSessionChanges } from "@/app/community/auth/session-query"
 import { RouterProvider } from "react-router"
 import { router } from "@/app/router"
 import { Toaster } from "@/components/ui/sonner"
@@ -17,6 +19,7 @@ const queryClient = new QueryClient({
 })
 
 export default function App() {
+  useEffect(() => watchSessionChanges(queryClient), [])
   return (
     <QueryClientProvider client={queryClient}>
       <TooltipProvider delay={200}>

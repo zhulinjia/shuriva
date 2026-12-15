@@ -1,10 +1,11 @@
+import { assistantInput, turnOptions } from "../fixtures/assistant-input.js"
 import { strict as assert } from "node:assert"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import { prepareSources, type GenerationSources } from "../../server/ai/generation-sources.js"
-import { WorkspaceGenerator } from "../../server/ai/service.js"
+import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { ServiceError } from "../../server/errors.js"
 
 const id = randomUUID()
@@ -39,7 +40,7 @@ test("generation only retains authorized metadata and never offers a partial com
     assert.deepEqual(dataset.columns, [{ name: "order_id", type: "integer" }])
     assert.equal(dataset.primaryKey, undefined)
     assert.equal(dataset.rowKeyField, undefined)
-    assert.ok(!JSON.stringify([scope.bindings.get(id), scope.targetSource(id, "orders"), scope.promptSources(false)]).includes("tenant_id"))
+    assert.ok(!JSON.stringify([scope.bindings.get(id), scope.targetSource(id, "orders"), scope.scopeSummary()]).includes("tenant_id"))
 })
 
 test("cancelling during datasource discovery promptly rejects generation before invoking the model", async () => {
@@ -47,7 +48,7 @@ test("cancelling during datasource discovery promptly rejects generation before 
     let schemaResolved = false
     let discoveryCancelled = false
     let requests = 0
-    const generator = new WorkspaceGenerator({
+    const generator = new WorkspaceAssistant({
         getPublic: () => source,
         describe: async (_, signal) => {
             signal?.addEventListener("abort", () => { discoveryCancelled = true }, { once: true })
@@ -58,10 +59,9 @@ test("cancelling during datasource discovery promptly rejects generation before 
         },
         isScopeCurrent: () => true,
     }, () => ({
-        supportsTools: false,
         request: async () => { requests++ },
     }))
-    const pending = generator.generate({ datasourceIds: [id], instruction: "查看订单" }, { signal: controller.signal })
+    const pending = generator.turn(assistantInput({ datasourceIds: [id], instruction: "查看订单" }), { ...turnOptions, signal: controller.signal })
     await assert.rejects(pending, (error) => error instanceof ServiceError && error.reason === "ai_cancelled")
     assert.equal(schemaResolved, false)
     assert.equal(discoveryCancelled, true)

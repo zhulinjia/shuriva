@@ -34,11 +34,17 @@ export default async function aiSettingsRegression(page, origin) {
         await testPage.getByRole("heading", { name: "我的工作台", exact: true }).waitFor()
         provider = (await (await testPage.request.get(origin + "/test-info")).json()).provider
         const initial = await (await testPage.request.get(origin + "/api/settings/ai")).json()
-        await testPage.getByRole("button", { name: "设置", exact: true }).first().click()
+        await testPage.getByRole("button", { name: "模型服务", exact: true }).first().click()
         const address = testPage.getByLabel("服务地址", { exact: true })
         const model = testPage.getByLabel("API 模型 ID", { exact: true }).first()
         const key = testPage.getByLabel("API 密钥", { exact: true })
-        const selectProvider = (name) => testPage.getByRole("button", { name: "编辑 " + name + " 配置", exact: true }).click()
+        const back = () => testPage.getByRole("button", { name: "返回服务列表", exact: true }).click()
+        const edit = (name) => testPage.getByRole("button", { name: "编辑 " + name + " 配置", exact: true }).click()
+        const selectProvider = async (name) => {
+            await back()
+            await edit(name)
+        }
+        await edit("自定义（OpenAI 兼容）")
         const providerState = async () => (await testPage.request.get(origin + "/api/settings/ai/providers")).json()
         await address.waitFor()
         assert((await address.inputValue()) === provider, "The saved address must populate the form")
@@ -51,12 +57,15 @@ export default async function aiSettingsRegression(page, origin) {
             ["Claude", "anthropic", "https://api.anthropic.com/v1", "claude-sonnet-5-5"],
         ]) {
             await key.fill("unsaved-provider-key")
-            await selectProvider(name)
+            await back()
+            await testPage.getByRole("button", { name: "添加服务", exact: true }).click()
+            const template = testPage.getByLabel("服务类型", { exact: true })
+            await template.selectOption(id)
+            assert((await testPage.getByLabel("服务名称").inputValue()) === name, "The service name must follow the template")
             assert((await address.inputValue()) === baseUrl, "The provider address must be prefilled: " + id)
             assert((await model.inputValue()) === exampleModel, "The provider model must be prefilled: " + id)
             assert((await key.inputValue()) === "", "Switching providers must clear the unsaved credential")
-            await testPage.getByRole("button", { name: "设为当前使用", exact: true }).click()
-            await testPage.getByText("请先保存该提供商的配置，再设为当前使用。", { exact: true }).waitFor()
+            assert(!(await testPage.getByRole("button", { name: "设为当前使用", exact: true }).count()), "Only saved services may be activated")
             await model.fill("another-account-model")
             assert((await model.inputValue()) === "another-account-model", "Preset models must remain editable")
             await model.fill(exampleModel)
@@ -66,7 +75,7 @@ export default async function aiSettingsRegression(page, origin) {
             assert((await key.inputValue()) === "", "Saving must clear the credential")
             const snapshot = await providerState()
             assert(snapshot.activeProvider === "custom", "Saving an inactive provider must not switch generation")
-            assert(snapshot.providers.find((item) => item.provider === id).model === exampleModel, "The provider must save independently")
+            assert(snapshot.providers.find((item) => item.provider === id && item.configured).model === exampleModel, "The provider must save independently")
         }
         await selectProvider("DeepSeek")
         assert((await model.inputValue()) === "deepseek-flash", "Returning to a provider must restore its own saved model")
@@ -77,12 +86,13 @@ export default async function aiSettingsRegression(page, origin) {
         await testPage.getByText("有未保存的修改，请先保存后再设为当前使用。", { exact: true }).waitFor()
         await model.fill("gpt-5.4-mini")
         await testPage.getByRole("button", { name: "设为当前使用", exact: true }).click()
-        await testPage.getByText("已切换当前使用的提供商。", { exact: true }).waitFor()
+        await testPage.getByText("已切换当前使用的服务。", { exact: true }).waitFor()
         assert((await providerState()).activeProvider === "openai", "Activation must change the selected runtime provider")
         await testPage.screenshot({ path: ".playwright-cli/ai-providers-desktop.png" })
         await testPage.reload()
         await testPage.getByRole("heading", { name: "AI 设置", exact: true }).waitFor()
-        await testPage.getByRole("heading", { name: "OpenAI", exact: true }).waitFor()
+        await testPage.getByRole("listitem").filter({ hasText: "OpenAI" }).filter({ hasText: "当前使用" }).waitFor()
+        await edit("OpenAI")
         assert((await key.inputValue()) === "", "Reloading must never reveal a profile key")
         await selectProvider("自定义（OpenAI 兼容）")
         assert(
@@ -91,7 +101,7 @@ export default async function aiSettingsRegression(page, origin) {
         )
         assert((await providerState()).activeProvider === "openai", "Selecting an editor must not switch the active provider")
         await testPage.getByRole("button", { name: "设为当前使用", exact: true }).click()
-        await testPage.getByText("已切换当前使用的提供商。", { exact: true }).waitFor()
+        await testPage.getByText("已切换当前使用的服务。", { exact: true }).waitFor()
 
         let testCalls = 0
         await testPage.route("**/api/settings/ai/test", async (route) => {
@@ -158,6 +168,7 @@ export default async function aiSettingsRegression(page, origin) {
         assert((await key.inputValue()) === "", "Saving must clear the entered credential")
         await testPage.reload()
         await testPage.getByRole("heading", { name: "AI 设置", exact: true }).waitFor()
+        await edit("自定义（OpenAI 兼容）")
         await address.waitFor()
         assert(
             (await address.inputValue()) === provider && (await model.inputValue()) === "test-model",
@@ -197,8 +208,8 @@ export default async function aiSettingsRegression(page, origin) {
         await testPage.getByRole("button", { name: "展开 AI", exact: true }).click()
         const instruction = testPage.getByLabel("描述工作台需求", { exact: true })
         await instruction.fill("修改标题")
-        await testPage.getByRole("button", { name: "生成修改", exact: true }).click()
-        await testPage.getByText("模型服务拒绝了 API 密钥，请检查密钥是否正确或已过期。", { exact: true }).waitFor()
+        await testPage.getByRole("button", { name: "发送", exact: true }).click()
+        await testPage.getByRole("alert").filter({ hasText: "模型服务拒绝了 API 密钥" }).waitFor()
         assert((await instruction.inputValue()) === "修改标题", "Failed edits must preserve the instruction")
         assert(
             await testPage.getByRole("heading", { name: "连接测试工作台", exact: true }).isVisible(),
@@ -207,20 +218,33 @@ export default async function aiSettingsRegression(page, origin) {
         const reopened = await (await testPage.request.get(origin + "/api/workspaces/" + saved.id)).json()
         assert(JSON.stringify(reopened) === JSON.stringify(saved), "A failed generation must preserve the saved document")
 
-        const leaveInstruction = testPage.waitForEvent("dialog").then((dialog) => dialog.accept())
         await testPage.getByRole("button", { name: "创建工作台", exact: true }).first().click()
-        await leaveInstruction
         const prompt = testPage.getByRole("textbox", { name: "描述你想完成的业务任务", exact: true })
+        await prompt.waitFor()
+        await testPage.getByRole("button", { name: "我的工作台", exact: true }).first().click()
+        await testPage.locator("#main-content").getByRole("button", { name: "连接测试工作台", exact: true }).click()
+        await testPage.getByRole("button", { name: "展开 AI", exact: true }).click()
+        assert((await instruction.inputValue()) === "修改标题", "Leaving after a failed edit must preserve the instruction")
+        await testPage.getByRole("button", { name: "创建工作台", exact: true }).first().click()
         await prompt.fill("查看记录")
         await testPage.getByRole("button", { name: "选择数据源", exact: true }).click()
         await testPage.getByLabel("选择 验收测试库", { exact: true }).check()
         await testPage.getByRole("button", { name: "确认选择", exact: true }).click()
-        await testPage.getByRole("button", { name: "开始构建工作台", exact: true }).click()
+        await testPage.getByRole("button", { name: "发送", exact: true }).click()
         await testPage.getByText("当前输入已保留。", { exact: false }).waitFor()
         assert((await prompt.inputValue()) === "查看记录", "A failed creation must preserve the requirement")
         await restoreSettings()
-        await testPage.getByRole("button", { name: "开始构建工作台", exact: true }).click()
+        await testPage.getByRole("button", { name: "发送", exact: true }).click()
+        const refreshModels = testPage.getByRole("button", { name: "重新读取模型" })
+        await refreshModels.click()
+        await refreshModels.waitFor({ state: "hidden" })
+        assert((await prompt.inputValue()) === "查看记录", "Refreshing the profile must not resubmit or clear the requirement")
+        const chooser = testPage.getByLabel("生成模型", { exact: true })
+        assert((await chooser.inputValue()) === "reselect", "Refreshing a changed profile must require a fresh choice")
+        await chooser.selectOption("")
+        await testPage.getByRole("button", { name: "发送", exact: true }).click()
         await testPage.getByRole("heading", { name: "记录工作台", exact: true }).waitFor()
+        await testPage.getByRole("button", { name: "打开实时预览" }).click()
         await testPage.getByText("Alpha", { exact: true }).waitFor()
         const freshPage = await context.newPage()
         await freshPage.route("**/api/settings/ai/providers", (route) =>
@@ -229,14 +253,15 @@ export default async function aiSettingsRegression(page, origin) {
                 contentType: "application/json",
                 body: JSON.stringify({
                     activeProvider: null,
+                    activeServiceId: null,
                     providers: ["deepseek", "openai", "anthropic", "custom"].map((provider) => ({ provider, configured: false })),
                 }),
             }),
         )
         await freshPage.goto(origin)
         await freshPage.getByRole("heading", { name: "我的工作台", exact: true }).waitFor()
-        await freshPage.getByRole("button", { name: "设置", exact: true }).first().click()
-        await freshPage.getByRole("heading", { name: "DeepSeek", exact: true }).waitFor()
+        await freshPage.getByRole("button", { name: "模型服务", exact: true }).first().click()
+        await freshPage.getByRole("button", { name: "添加服务", exact: true }).click()
         assert(
             (await freshPage.getByLabel("服务地址", { exact: true }).inputValue()) === "https://api.deepseek.com",
             "New forms must prefill the official address",

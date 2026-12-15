@@ -1,10 +1,17 @@
 import type { WorkspaceSummary } from "@shared/schemas/workspace-summary"
 import type { CommunitySection } from "../navigation"
-import { Database, LayoutGrid, LogOut, Plus, Server, Settings, Table2 } from "lucide-react"
-import { Link } from "react-router"
+import { Database, LayoutGrid, LogOut, Plus, Settings, Table2 } from "lucide-react"
 import { BrandGlyph } from "@/components/layout/brand-glyph"
+import { Button } from "@/components/ui/button"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
-import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarMenu, SidebarMenuBadge, SidebarMenuButton, SidebarMenuItem, SidebarRail, SidebarSeparator, useSidebar } from "@/components/ui/sidebar"
+import { Sidebar, SidebarContent, SidebarFooter, SidebarGroup, SidebarGroupContent, SidebarGroupLabel, SidebarHeader, SidebarMenu, SidebarMenuBadge, SidebarMenuButton, SidebarMenuItem, SidebarRail, SidebarSeparator, SidebarTrigger } from "@/components/ui/sidebar"
+import { useSidebar } from "@/components/ui/use-sidebar"
+
+export function MobileNavigation() {
+  const { isMobile, openMobile } = useSidebar()
+  if (!isMobile) return null
+  return <SidebarTrigger type="button" aria-label="打开导航" aria-expanded={openMobile} className="size-8 shrink-0" />
+}
 
 export function CommunitySidebar({ section, selection, workspaces, workspacesLoading, workspacesError, username, onSection, onSelect, onLogout }: {
   section: CommunitySection
@@ -17,36 +24,86 @@ export function CommunitySidebar({ section, selection, workspaces, workspacesLoa
   onSelect: (selection: string | null) => void
   onLogout: () => void
 }) {
-  const { isMobile, setOpenMobile } = useSidebar()
+  const { isMobile, open, setOpenMobile } = useSidebar()
+  const toggleLabel = isMobile ? "关闭导航" : open ? "收起侧栏" : "展开侧栏"
   const closeMobile = () => { if (isMobile) setOpenMobile(false) }
   const sectionClick = (next: CommunitySection) => { onSection(next); closeMobile() }
   const selectClick = (next: string | null) => { onSelect(next); closeMobile() }
-  return <Sidebar collapsible="icon" aria-label="应用侧栏">
-    <SidebarHeader><SidebarMenu className="gap-2">
-      <SidebarMenuItem><SidebarMenuButton size="lg" tooltip="我的工作台" onClick={() => selectClick(null)}>
-        <div className="flex aspect-square size-8 items-center justify-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground"><BrandGlyph /></div>
-        <div className="grid flex-1 text-left leading-tight group-data-[collapsible=icon]:hidden"><span className="truncate font-semibold">Shuriva</span><span className="truncate text-xs text-muted-foreground">AI 业务工作台</span></div>
-      </SidebarMenuButton></SidebarMenuItem>
-      <SidebarMenuItem><SidebarMenuButton size="lg" tooltip="个人工作空间" onClick={() => sectionClick("settings")}>
-        <div className="flex size-8 items-center justify-center rounded-lg border border-sidebar-border bg-sidebar text-sm font-semibold">P</div>
-        <div className="grid flex-1 text-left leading-tight group-data-[collapsible=icon]:hidden"><span className="truncate text-sm font-medium">个人工作空间</span><span className="truncate text-xs text-muted-foreground">Community · 自部署</span></div>
-      </SidebarMenuButton></SidebarMenuItem>
-    </SidebarMenu></SidebarHeader>
-    <SidebarContent>
-      <SidebarGroup><SidebarGroupContent><SidebarMenu><SidebarMenuItem><SidebarMenuButton variant="outline" tooltip="创建工作台" onClick={() => selectClick("new")}><Plus aria-hidden="true" /><span>创建工作台</span></SidebarMenuButton></SidebarMenuItem></SidebarMenu></SidebarGroupContent></SidebarGroup>
-      <SidebarGroup><SidebarGroupLabel>导航</SidebarGroupLabel><SidebarGroupContent><SidebarMenu aria-label="主导航">
-        <SidebarMenuItem><SidebarMenuButton tooltip="我的工作台" isActive={section === "workspaces" && selection === null} onClick={() => selectClick(null)}><LayoutGrid aria-hidden="true" /><span>我的工作台</span></SidebarMenuButton>{!workspacesLoading && !workspacesError && <SidebarMenuBadge>{workspaces.length}</SidebarMenuBadge>}</SidebarMenuItem>
-        <SidebarMenuItem><SidebarMenuButton tooltip="数据源" isActive={section === "sources"} onClick={() => sectionClick("sources")}><Database aria-hidden="true" /><span>数据源</span></SidebarMenuButton></SidebarMenuItem>
-      </SidebarMenu></SidebarGroupContent></SidebarGroup>
-      <SidebarGroup><SidebarGroupLabel>最近修改</SidebarGroupLabel><SidebarGroupContent><SidebarMenu aria-label="最近修改的工作台">
-        {workspacesLoading ? <SidebarMenuItem><p className="px-2 py-1 text-xs text-muted-foreground">正在读取工作台…</p></SidebarMenuItem> : workspacesError ? <SidebarMenuItem><p className="px-2 py-1 text-xs text-destructive">工作台读取失败。</p></SidebarMenuItem> : workspaces.length ? workspaces.filter((workspace) => !workspace.unavailable).slice(0, 4).map((workspace) => <SidebarMenuItem key={workspace.id}><SidebarMenuButton tooltip={workspace.title} isActive={selection === workspace.id && section === "workspaces"} onClick={() => selectClick(workspace.id)}><Table2 aria-hidden="true" /><span>{workspace.title}</span></SidebarMenuButton></SidebarMenuItem>) : <SidebarMenuItem><p className="px-2 py-1 text-xs text-muted-foreground">还没有工作台。</p></SidebarMenuItem>}
-      </SidebarMenu></SidebarGroupContent></SidebarGroup>
-    </SidebarContent>
-    <SidebarFooter><SidebarMenu>
-      <SidebarMenuItem><div className="flex items-start gap-2 rounded-lg border border-sidebar-border bg-sidebar p-2 group-data-[collapsible=icon]:hidden"><Server className="mt-0.5 size-4 shrink-0 text-muted-foreground" aria-hidden="true" /><div className="min-w-0"><strong className="block text-xs font-medium">后端直接连接数据库</strong><span className="block text-xs text-muted-foreground">无需额外部署 Connector</span></div></div></SidebarMenuItem>
-      <SidebarMenuItem><SidebarMenuButton tooltip="设置" isActive={section === "settings"} onClick={() => sectionClick("settings")}><Settings aria-hidden="true" /><span>设置</span></SidebarMenuButton></SidebarMenuItem>
-      <SidebarMenuItem><SidebarMenuButton tooltip="查看设计演示" render={<Link to="/workspaces" onClick={closeMobile} />}><LayoutGrid aria-hidden="true" /><span>设计演示 · 模拟功能</span></SidebarMenuButton></SidebarMenuItem>
-    </SidebarMenu><SidebarSeparator /><SidebarMenu><SidebarMenuItem><SidebarMenuButton size="lg" tooltip="退出登录" aria-label="退出登录" onClick={onLogout}><Avatar size="sm"><AvatarFallback className="bg-primary/10 text-xs font-semibold">{username.slice(0, 1).toUpperCase()}</AvatarFallback></Avatar><div className="grid flex-1 text-left leading-tight group-data-[collapsible=icon]:hidden"><span className="truncate text-sm font-medium">{username}</span><span className="truncate text-xs text-muted-foreground">单用户 · 多数据源</span></div><LogOut className="size-4 text-muted-foreground group-data-[collapsible=icon]:hidden" aria-hidden="true" /></SidebarMenuButton></SidebarMenuItem></SidebarMenu></SidebarFooter>
-    <SidebarRail />
-  </Sidebar>
+  const recent = workspaces.filter((workspace) => !workspace.unavailable).slice(0, 4)
+  return (
+    <Sidebar collapsible="icon" aria-label="应用侧栏">
+      <SidebarHeader>
+        <div className="flex h-12 items-center gap-2 px-1.5 group-data-[collapsible=icon]:px-0">
+          <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground group-data-[collapsible=icon]:hidden">
+            <BrandGlyph />
+          </span>
+          <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
+            <div className="font-semibold">Shuriva</div>
+            <div className="truncate text-caption text-muted-foreground">Community · 自部署</div>
+          </div>
+          <SidebarTrigger type="button" className="size-8 shrink-0" aria-label={toggleLabel} title={toggleLabel} aria-expanded={isMobile || open} />
+        </div>
+      </SidebarHeader>
+      <SidebarContent>
+        <SidebarGroup>
+          <SidebarMenu aria-label="主导航">
+            {(section !== "workspaces" || (selection && selection !== "new")) && (
+              <SidebarMenuItem>
+                <SidebarMenuButton variant="outline" tooltip="创建工作台" aria-label="创建工作台" onClick={() => selectClick("new")}>
+                  <Plus aria-hidden="true" />创建工作台
+                </SidebarMenuButton>
+              </SidebarMenuItem>
+            )}
+            <SidebarMenuItem>
+              <SidebarMenuButton tooltip="我的工作台" aria-label="我的工作台" isActive={section === "workspaces"}
+                onClick={() => selectClick(null)}>
+                <LayoutGrid aria-hidden="true" /><span>我的工作台</span>
+              </SidebarMenuButton>
+              {!!workspaces.length && <SidebarMenuBadge>{workspaces.length}</SidebarMenuBadge>}
+            </SidebarMenuItem>
+            <SidebarMenuItem>
+              <SidebarMenuButton tooltip="数据源" aria-label="数据源" isActive={section === "sources"} onClick={() => sectionClick("sources")}>
+                <Database aria-hidden="true" /><span>数据源</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+            <SidebarMenuItem>
+              <SidebarMenuButton tooltip="模型服务" aria-label="模型服务" isActive={section === "settings"} onClick={() => sectionClick("settings")}>
+                <Settings aria-hidden="true" /><span>模型服务</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          </SidebarMenu>
+        </SidebarGroup>
+        {recent.length > 0 && !workspacesLoading && !workspacesError && (
+          <SidebarGroup>
+            <SidebarGroupLabel>最近修改</SidebarGroupLabel>
+            <SidebarGroupContent>
+              <SidebarMenu aria-label="最近修改的工作台">
+                {recent.map((workspace) => (
+                  <SidebarMenuItem key={workspace.id}>
+                    <SidebarMenuButton tooltip={workspace.title} isActive={selection === workspace.id && section === "workspaces"}
+                      onClick={() => selectClick(workspace.id)}>
+                      <Table2 aria-hidden="true" /><span>{workspace.title}</span>
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
+                ))}
+              </SidebarMenu>
+            </SidebarGroupContent>
+          </SidebarGroup>
+        )}
+      </SidebarContent>
+      <SidebarFooter>
+        <SidebarSeparator />
+        <div className="flex items-center gap-2 py-1">
+          <Avatar size="sm" className="group-data-[collapsible=icon]:hidden">
+            <AvatarFallback>{username.slice(0, 1).toUpperCase()}</AvatarFallback>
+          </Avatar>
+          <span className="min-w-0 flex-1 truncate text-sm group-data-[collapsible=icon]:hidden">{username}</span>
+          <Button variant="ghost" size="icon-sm" aria-label="退出登录" title="退出登录" onClick={onLogout}>
+            <LogOut aria-hidden="true" />
+          </Button>
+        </div>
+      </SidebarFooter>
+      <SidebarRail />
+    </Sidebar>
+  )
 }
