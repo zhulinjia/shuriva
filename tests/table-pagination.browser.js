@@ -1,7 +1,9 @@
 import assert from "node:assert/strict"
+import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 import { openTable } from "./fixtures/table-page.js"
 
 export default async function tablePagination(page, origin) {
+    await page.clock.install()
     await page.setViewportSize({ width: 1440, height: 820 })
     const { button, cell, errors, writes } = await openTable(page, origin)
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
@@ -106,8 +108,10 @@ export default async function tablePagination(page, origin) {
     await button("清空搜索").click()
     await total(12)
     fail = true
-    await button("重新查询").click()
+    await setAutoRefresh(page, page, 30)
+    await page.clock.fastForward(31_000)
     await button("重新统计").waitFor()
+    await setAutoRefresh(page, page, 0)
     await cell("SO-12").waitFor()
     await button("下一页").click()
     await cell("SO-11").waitFor()

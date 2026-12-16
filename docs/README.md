@@ -5,6 +5,10 @@
 | 要查的内容 | 入口 |
 | --- | --- |
 | 工作台架构、查询协议与组件扩展 | [工作台生成架构](architecture/workspace-generation-architecture.md) |
+| 业务块独立操作与明细 | [阶段验收、真实多轮对话和架构复审](acceptance/2026-12-16-owned-subviews.md) |
+| 数据源结构、权限、分析和业务字典 | [使用与实现](architecture/workspace-generation-architecture.md#数据源权限与业务规则) · [独立验收](acceptance/2026-12-16-source-policy.md) |
+| 数据库查询与写入授权 | [操作入口及安全边界](architecture/workspace-generation-architecture.md#数据库查询与逐次写入授权) · [分阶段验收与独立复审](acceptance/2026-12-16-database-engine.md) |
+| REST API 数据源与工作台调用 API（设计中） | [配置、AI 发现与执行设计](architecture/api-datasource-plan.md) · [分阶段实施与验收](architecture/api-datasource-plan.md#分阶段实施与验收) |
 | 数据处理层 | [条件显示、高级公式与五阶段验收](acceptance/2026-12-15-display-rules.md) · [技术选型与初始设计](architecture/data-processing-plan.md) · [表达式候选库对照实验](references/expression-engine-comparison.md) |
 | 组件私有脚本 | [浏览器执行与引擎选型](architecture/browser-script-transforms.md) · [分阶段实施与验收记录](acceptance/2026-12-15-browser-transforms.md) |
 | 现有工作台追加统计与调整布局 | [工具调度、增量编辑、动态布局验收及独立复审](acceptance/2026-12-15-workspace-evolution.md) |
@@ -21,7 +25,7 @@
 
 ## 开发文件放在哪里
 
-- 通用控件在 [基础 UI](../src/components/ui/)。[页面分栏](../src/components/layout/workspace-split-view.tsx)负责工作台与助手面板的布局。工作台业务组件按类型放在 [workspace-blocks](../src/components/workspace-blocks/)，由[视图注册表](../src/components/workspace-blocks/registry.ts)映射。组件配置和 AI 能力说明在[共享组件协议](../shared/schemas/workspace-blocks/)。查询调度、历史预览与跨组件联动归 [Community 运行时](../src/app/community/workspaces/runtime/)。
+- 通用控件在 [基础 UI](../src/components/ui/)。[页面分栏](../src/components/layout/workspace-split-view.tsx)负责工作台与助手面板的布局。工作台业务组件按类型放在 [workspace-blocks](../src/components/workspace-blocks/)，由[视图注册表](../src/components/workspace-blocks/registry.ts)映射。组件配置和 AI 能力说明在[共享组件协议](../shared/schemas/workspace-blocks/)。查询调度、历史预览与组件私有明细归 [Community 运行时](../src/app/community/workspaces/runtime/)。
 - 跨端 Zod 声明按业务契约放在 `shared/schemas/`。HTTP 路径参数、模型工具协议和历史存储解码各由所属服务端模块的 `schemas/` 维护。调用方导入命名 Schema，在接收输入或读取数据时执行校验。计数展示扩展在自己的独立定义文件里声明属性，供注册表和文档校验复用。[共享协议](../shared/schemas/) · [HTTP 参数](../server/http/schemas/request.ts) · [AI 协议](../server/ai/schemas/) · [历史工作台](../server/workspaces/schemas/stored-document.ts) · [扩展示例](../shared/count-displays/threshold-alert.ts)
 - 项目自行维护的第三方类型声明集中在 `types/`，按编译目标分目录。服务端依赖声明放在 `types/server/`，由服务端和相关测试的 TypeScript 配置加载。[现有声明](../types/server/saxen.d.ts)
 - 生产 AI 提示词集中在 `server/ai/prompts/`，构建时随服务端发布。评测基线保存在 `tests/fixtures/`，用于与候选提示词对照。[运行时提示词](../server/ai/prompts/) · [评测基线](../tests/fixtures/workspace-prompt-baseline.md)

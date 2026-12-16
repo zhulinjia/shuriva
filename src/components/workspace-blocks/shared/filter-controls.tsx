@@ -11,17 +11,19 @@ export function WorkspaceFilterControls({
     applied,
     onApply,
     shared = false,
+    page = false,
 }: {
     controls: readonly WorkspaceControl[]
     applied: ControlValues
     shared?: boolean
+    page?: boolean
     onApply: (values: ControlValues) => void
 }) {
     const formId = useId()
 
     return (
         <form
-            className={`flex flex-wrap items-end gap-3 px-4 py-3 ${shared ? "" : "border-b"}`}
+            className={`flex flex-wrap items-end gap-3 px-4 py-3 ${shared || page ? "" : "border-b"}`}
             onReset={(event) => {
                 event.preventDefault()
                 for (const field of Array.from(event.currentTarget.elements)) {
@@ -59,10 +61,10 @@ export function WorkspaceFilterControls({
             ))}
             <div className="flex shrink-0 gap-2">
                 <Button type="submit" size="default" variant="outline">
-                    {shared ? "应用共享筛选" : "应用筛选"}
+                    {page ? "应用页面筛选" : shared ? "应用共享筛选" : "应用筛选"}
                 </Button>
                 <Button type="reset" size="default" variant="ghost">
-                    {shared ? "清空共享筛选" : "清空条件"}
+                    {page ? "清空页面筛选" : shared ? "清空共享筛选" : "清空条件"}
                 </Button>
             </div>
         </form>

@@ -116,6 +116,59 @@ test("none of the advertised operations can be dispatched through the model's to
     }
 })
 
+async function removalFixture() {
+    const { propose, catalog, sources } = fixture()
+    const current = await propose({ ...candidate, actions: [page, refund] })
+    const original = structuredClone(current)
+    const remove = { kind: "removeAction", targetId: refund.trigger.componentId, actionId: refund.id }
+    async function plan(actions: object[]) {
+        let plans = 0
+        const assistant = new WorkspaceAssistant(sources, () => ({
+            async planEdit(context, { tools }) {
+                plans++
+                assert.deepEqual(Object.keys(tools), ["plan_workspace"])
+                assert.ok(context && typeof context === "object" && "actionBindings" in context)
+                assert.deepEqual(context.actionBindings, [page, refund].map(item => ({
+                    targetId: item.trigger.componentId, actionId: item.id, operation: item.operation,
+                })))
+                const serialized = JSON.stringify(context)
+                assert.doesNotMatch(serialized, /bindingFingerprint|fixture-|private-stage|executionId|idempotencyKey/)
+                for (const item of original.actions!) assert.ok(!serialized.includes(item.bindingFingerprint))
+                return toolCall("plan_workspace", { actions })
+            },
+            async request() {
+                assert.fail("Removing a reference requires neither document regeneration nor a business operation")
+            },
+        }), { catalog })
+        const blocks = await assistant.turn(assistantInput({
+            current, datasourceIds: [sourceId], instruction: "仅移除申请退款入口，保留导出和列表。",
+        }), turnOptions)
+        assert.ok(plans > 0)
+        assert.deepEqual(current, original)
+        assert.equal(blocks.length, 1)
+        return blocks[0]!
+    }
+    return { plan, original, remove }
+}
+
+test("a planned refund removal yields only a draft and preserves the export binding and table verbatim", async () => {
+    const { plan, original, remove } = await removalFixture()
+    const result = await plan([remove])
+    assert.ok(result.kind === "draft" && result.mode === "edit")
+    assert.deepEqual(result.document, { ...original, actions: original.actions!.filter(item => item.id === page.id) })
+})
+
+test("a mismatched table, unknown action or mixed plan cannot remove an operation", async () => {
+    const { plan, remove } = await removalFixture()
+    for (const actions of [
+        [{ ...remove, targetId: "other" }],
+        [{ ...remove, actionId: "absent" }],
+        [remove, { ...remove, actionId: page.id }],
+        [{ kind: "rename", targetId: remove.targetId, title: "改名" }, remove],
+        [{ ...remove, operation: page.operation }],
+    ]) assert.equal((await plan(actions)).kind, "question")
+})
+
 test("editing a separate selected source hides the original action bindings and preserves them even after revocation", async () => {
     const { sources, catalog, propose, request } = fixture()
     const current = await propose(candidate)

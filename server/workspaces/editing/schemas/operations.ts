@@ -1,3 +1,4 @@
+import { kpiSchema, sectionsSchema } from "../../../../shared/schemas/workspace-blocks/statistics.js"
 import { valueFormatSchema } from "../../../../shared/schemas/workspace-blocks/value-format.js"
 import { layoutShape, workspaceWidthSchema } from "../../../../shared/schemas/workspace-blocks/layout.js"
 import { z } from "zod"
@@ -5,8 +6,8 @@ import { installedCountDisplaySchema } from "../../../../shared/schemas/count-di
 import {
     chartAnalysisSchema, chartAppearanceSchema, chartSchema, chartSeriesSchema, chartTimeSchema,
 } from "../../../../shared/schemas/workspace-blocks/chart.js"
-import { makeCountBlockSchema } from "../../../../shared/schemas/workspace-blocks/count.js"
-import { detailSchema } from "../../../../shared/schemas/workspace-blocks/detail.js"
+import { countSchema, makeCountBlockSchema } from "../../../../shared/schemas/workspace-blocks/count.js"
+import { interactiveDetail } from "../../../../shared/schemas/workspace-blocks/detail.js"
 import { metricSchema } from "../../../../shared/schemas/workspace-blocks/metric.js"
 import { proposalTable, proposalColumnsSchema } from "../../../../shared/schemas/workspace-blocks/table.js"
 import {
@@ -17,10 +18,11 @@ const title = interactiveDocument.shape.title
 const id = querySchema.shape.id
 const beforeId = id.optional().describe("插入到该组件之前。省略时放在末尾。")
 
-// Linked rows, saved views and action bindings require their own authorization path.
+// Cross-table links, saved views and action bindings require their own authorization path.
 const addedComponent = z.discriminatedUnion("type", [
-    proposalTable.omit({ rowsFrom: true }), metricSchema.extend(layoutShape), chartSchema.extend(layoutShape),
-    makeCountBlockSchema(installedCountDisplaySchema).extend(layoutShape), detailSchema.extend(layoutShape),
+    proposalTable.omit({ rowsFrom: true }), metricSchema.extend({ ...layoutShape, kpi: kpiSchema.optional() }), chartSchema.extend(layoutShape),
+    makeCountBlockSchema(installedCountDisplaySchema).extend({ ...layoutShape, kpi: kpiSchema.optional() }),
+    interactiveDetail.extend({ ...layoutShape, sections: sectionsSchema.optional() }),
 ])
 const seriesPatch = chartSeriesSchema.extend({ mark: chartSeriesSchema.shape.mark.nullable() })
 const analysisOptions = chartAnalysisSchema.shape
@@ -37,6 +39,16 @@ const appearancePatch = z.strictObject({
     unit: appearanceOptions.unit.nullable(), xTitle: appearanceOptions.xTitle.nullable(), yTitle: appearanceOptions.yTitle.nullable(),
 }).refine((patch) => Object.values(patch).some((value) => value !== undefined))
 const changes = z.strictObject({
+    columns: proposalColumnsSchema.optional().describe("按现有查询输出字段合并列展示，未提交的设置保留，不追加字段。"),
+    controls: proposalTable.shape.controls.nullable().describe("表格筛选控件的最终列表，空数组或 null 清除。"),
+    filters: countSchema.shape.filters.nullable(),
+    filtersFrom: countSchema.shape.filtersFrom.nullable(),
+    kpi: kpiSchema.nullish(),
+    sections: sectionsSchema.nullish(),
+    recordView: proposalTable.shape.recordView.nullable(),
+    form: proposalTable.shape.form.nullable(),
+    panel: layoutShape.panel.nullable(),
+    pageFilters: layoutShape.pageFilters.nullable(),
     title: title.optional(),
     valueFormat: chartSchema.shape.valueFormat,
     xFormat: chartSchema.shape.xFormat,
@@ -78,10 +90,13 @@ const operation = z.discriminatedUnion("type", [
 export const workspaceOperationsSchema = z.strictObject({
     placement: z.enum(["start", "end"]).optional().describe("新增组件放在原内容上方或下方。完整编辑可以复用原查询。受限追加时只能引用本批查询。"),
     operations: z.array(operation).min(1).max(WORKSPACE_QUERY_FILTER_LIMIT),
-})
+}).refine(({ operations }) => operations.length === 1 ||
+    !operations.some(item => item.type === "table.columns" && item.appendFields), "追加查询字段必须单独提交并核实元数据。")
 export type WorkspaceOperation = z.infer<typeof operation>
-export type StructureOperation = z.infer<typeof structure>
+type ColumnEdit = Extract<WorkspaceOperation, { type: "table.columns" }>
+export type StructureOperation = z.infer<typeof structure> | (ColumnEdit & { appendFields?: never })
 
 export function isStructureOperation(item: WorkspaceOperation): item is StructureOperation {
+    if (item.type === "table.columns") return item.appendFields === undefined
     return structure.options.some((option) => option.shape.type.value === item.type)
 }

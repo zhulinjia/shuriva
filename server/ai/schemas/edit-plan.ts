@@ -1,3 +1,5 @@
+import { querySchema } from "../../../shared/schemas/workspace-query.js"
+import { actionParamsSchema } from "../../../shared/schemas/action-binding.js"
 import { workspaceWidthSchema } from "../../../shared/schemas/workspace-blocks/layout.js"
 import { valueFormatSchema } from "../../../shared/schemas/workspace-blocks/value-format.js"
 import { z } from "zod"
@@ -54,14 +56,21 @@ const action = z.discriminatedUnion("kind", [
         kind: z.literal("add"), count: z.int().min(1).max(32).optional(),
         outputs: z.array(z.enum(["table", "metric", "count", "detail", "chart", ...chartSchema.shape.chartType.options])).min(1).max(32),
     }),
+    z.strictObject({
+        kind: z.literal("subview"), targetId, mode: z.enum(["drawer", "dialog"]).optional(),
+        fields: z.union([z.literal("all"), querySchema.shape.fields]).optional(),
+        title: chartSchema.shape.title.optional(), remove: z.boolean().optional(),
+    }),
+    z.strictObject({ kind: z.literal("addRowDetail"), targetId, linkFromId: targetId.optional(), title: chartSchema.shape.title.optional() }),
     z.strictObject({ kind: z.literal("copy"), targetId }),
     z.strictObject({ kind: z.literal("workspace"), aspect: z.enum(["title", "description"]) }),
     z.strictObject({
         kind: z.literal("update"), targetId,
         effect: z.enum(["style", "dictionary"]).optional(),
-        aspect: z.enum(["query", "columns", "presentation", "binding", "countFilters", "controls", "appendFields",
+        aspect: z.enum(["query", "recordView", "form", "pageFilters", "columns", "presentation", "binding", "countFilters", "controls", "appendFields",
             ...chartAspects]),
     }),
+    z.strictObject({ kind: z.literal("removeAction"), targetId, actionId: actionParamsSchema.shape.actionId }),
     z.strictObject({ kind: z.literal("remove"), targetId }),
     z.strictObject({ kind: z.literal("move"), targetId }),
     z.strictObject({ kind: z.literal("layout"), targetIds: z.array(targetId).min(1).max(64).optional() }),

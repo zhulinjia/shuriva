@@ -1,12 +1,31 @@
+import { withOwnedViews } from "../../../shared/workspace-subviews.js"
 import { allowsPatch, supportsEdit } from "../../../shared/schemas/workspace-blocks/capabilities.js"
+import { compatibleScale } from "../../../shared/schemas/workspace-blocks/table-format.js"
 import { isDeepStrictEqual } from "node:util"
-import type { WorkspaceDocument } from "../../../shared/schemas/workspace.js"
+import type { WorkspaceDocument, WorkspaceTableColumn } from "../../../shared/schemas/workspace.js"
 import { statisticFields } from "../../../shared/schemas/workspace-blocks/statistic-labels.js"
 import { occupiesCell, orderVisibleComponents } from "../../../shared/workspace-layout.js"
 import type { StructureOperation } from "./schemas/operations.js"
 
 type Document = Extract<WorkspaceDocument, { version: 2 }>
 type Component = Document["components"][number]
+
+// Both operation shapes patch the same projected fields. Keep unmentioned private display plans and column settings.
+export function patchTableColumns(draft: Document, component: Component, patches: WorkspaceTableColumn[]) {
+    if (component.type !== "table" || !supportsEdit(component, "columns", draft)) return false
+    const query = draft.queries.find(item => item.id === component.queryId)
+    if (!query) return false
+    const columns = new Map(component.columns?.map(column => [column.field, column]))
+    for (const patch of patches) {
+        if (!query.fields.includes(patch.field)) return false
+        const merged = { ...columns.get(patch.field), ...patch }
+        if (patch.format && !patch.scale && !compatibleScale(merged)) delete merged.scale
+        if (!compatibleScale(merged)) return false
+        columns.set(patch.field, merged)
+    }
+    component.columns = [...columns.values()]
+    return true
+}
 
 function insert(components: Component[], component: Component, beforeId?: string) {
     const index = beforeId === undefined ? components.length : components.findIndex((item) => item.id === beforeId && occupiesCell(item))
@@ -17,8 +36,22 @@ function insert(components: Component[], component: Component, beforeId?: string
 
 function update(draft: Document, component: Component, changes: Extract<StructureOperation, { type: "component.update" }>["changes"]) {
     if (!allowsPatch(component, changes)) return false
-    const { fieldLabels, time, series, splitBy, appearance, analysis, links, ...attributes } = changes
-    Object.assign(component, attributes)
+    const { fieldLabels, time, series, splitBy, appearance, analysis, links, kpi, columns, controls, ...attributes } = changes
+    if (columns && !patchTableColumns(draft, component, columns)) return false
+    if (controls !== undefined) {
+        if (component.type !== "table" || !supportsEdit(component, "controls", draft)) return false
+        if (controls?.length) component.controls = controls
+        else delete component.controls
+    }
+    if (kpi !== undefined) {
+        if (component.type !== "count" && component.type !== "metric") return false
+        if (kpi) component.kpi = { ...component.kpi, ...kpi }
+        else delete component.kpi
+    }
+    for (const [key, value] of Object.entries(attributes)) {
+        if (value === null) Reflect.deleteProperty(component, key)
+        else Object.assign(component, { [key]: value })
+    }
     if (links !== undefined) {
         if (component.type !== "chart") return false
         if (links?.length) component.links = [...links]
@@ -91,6 +124,14 @@ function update(draft: Document, component: Component, changes: Extract<Structur
     return true
 }
 
+// Recognize a repeated patch separately from an invalid operation. Never persist a no-op as another version.
+export function sameComponentUpdate(current: WorkspaceDocument, patch: Extract<StructureOperation, { type: "component.update" }>) {
+    if (current.version !== 2) return false
+    const draft = structuredClone(current)
+    const component = draft.components.find(item => item.id === patch.componentId)
+    return !!component && update(draft, component, patch.changes) && isDeepStrictEqual(draft, current)
+}
+
 // Removing an independent view retires only its chart links. Dependencies that
 // control which rows can be read must instead be resolved explicitly.
 export function withoutRemovedLinks(component: Component, removed: ReadonlySet<string>): Component {
@@ -124,10 +165,11 @@ export function applyStructure(current: WorkspaceDocument, operations: Structure
     const { components, queries } = draft
     const removed = new Set<string>()
     const released = new Set<string>()
-    for (const operation of operations) {
+    // Nested column rules and controls in the resulting draft must not alias their replay evidence.
+    for (const operation of structuredClone(operations)) {
         if (operation.type === "query.add") {
             if (queries.some((query) => query.id === operation.query.id)) return
-            queries.push(structuredClone(operation.query))
+            queries.push(operation.query)
             continue
         }
         if (operation.type === "component.add") {
@@ -135,13 +177,21 @@ export function applyStructure(current: WorkspaceDocument, operations: Structure
             if (removed.has(component.id) || components.some((item) => item.id === component.id)) return
             if (!queries.some((query) => query.id === component.queryId)) return
             if (requiresSelection(current, component.queryId)) return
-            if (!insert(components, structuredClone(component), operation.beforeId)) return
+            if (component.type === "detail" && component.rowFrom) {
+                const parent = components.find(item => item.id === component.rowFrom!.componentId)
+                if (parent?.type !== "table" || parent.rowsFrom || parent.queryId !== component.queryId ||
+                    component.panel || component.pageFilters || component.layout || operation.beforeId) return
+            }
+            if (!insert(components, component, operation.beforeId)) return
             continue
         }
         const index = components.findIndex((item) => item.id === operation.componentId)
         const component = components[index]
         if (!component) return
         switch (operation.type) {
+            case "table.columns":
+                if (operation.appendFields !== undefined || !patchTableColumns(draft, component, operation.columns)) return
+                break
             case "column.width":
             case "column.format": {
                 if (component.type !== "table" || !queries.find((q) => q.id === component.queryId)?.fields.includes(operation.field)) return
@@ -181,6 +231,15 @@ export function applyStructure(current: WorkspaceDocument, operations: Structure
                 break
             }
         }
+    }
+    for (const id of withOwnedViews(current, removed)) {
+        if (removed.has(id)) continue
+        const index = components.findIndex(c => c.id === id)
+        const item = components[index]
+        if (!item || item.type === "placeholder") return
+        removed.add(id)
+        released.add(item.queryId)
+        components.splice(index, 1)
     }
     if (!components.length || hasDanglingReference(draft, removed)) return
     if (removed.size) draft.components = components.map((item) => withoutRemovedLinks(item, removed))

@@ -49,6 +49,7 @@ export function compileViewPlan(current: Document, { actions }: EditPlan) {
         if (action.kind === "addView" && charts.some((chart) => sameChartData(source, chart) && chart.chartType === chartType)) continue
         const label = action.kind === "copy" ? "副本" : chartTypeNames[chartType]
         const component: Chart = { ...source, id: "view-" + randomUUID(), chartType, title: title ?? viewTitle(source, label) }
+        delete component.links
         const position = action.kind === "copy" ? "after" : action.position
         const beforeId = position === "end" ? undefined : position === "start" ? cells[0]?.id
             : position === "before" ? source.id : cells[cells.indexOf(source) + 1]?.id

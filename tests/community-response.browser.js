@@ -30,6 +30,7 @@ export default async function communityResponse(page, origin) {
     await page.getByText("读取结构失败，请检查数据源连接和读取权限。", { exact: false }).waitFor()
     await page.unroute("**/api/datasources/*/schema", malformed)
     await button("重试").click()
+    await page.getByRole("tab", { name: "表关系" }).click()
     await button("添加关系").waitFor()
 
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()

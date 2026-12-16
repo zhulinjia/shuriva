@@ -1,6 +1,13 @@
-import type { DatasourcePreferences, DatasourceTable, SchemaRead } from "../../shared/schemas/datasource-metadata.js"
+import { snapshot } from "./catalog-diff.js"
+import { datasourceFieldType } from "./field-capabilities.js"
+import { aiFieldSelection } from "../../shared/datasource-metadata.js"
+import type { DatasourcePreferences, DatasourceTable, DatasourceSchema, SchemaRead } from "../../shared/schemas/datasource-metadata.js"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import { getQueryRelations } from "./query-relations.js"
+import type { RuleSummary } from "../../shared/schemas/source-semantics.js"
+import { currentRules } from "./semantics.js"
+import { effectiveAccess } from "./access-policy.js"
+import { canAggregate, canRead, fieldPolicy, hasAccessPolicy } from "../../shared/schemas/source-access.js"
 
 /** Do not retain hidden key names in generation state or mistake a partial key for no key. */
 export function completeKeyTables(physical: readonly DatasourceTable[], visible: readonly DatasourceTable[]) {
@@ -15,31 +22,60 @@ export function buildAiMetadata(
     engine: DatasourceEngine,
     datasourceId: string,
 ) {
-    const selection = new Map(preferences.aiScope.tables.map((table) => [table.name, new Set(table.columns)]))
+    const access = effectiveAccess(preferences.access, schema.tables, engine)
+    const rules = currentRules({ ...schema, preferences })
+    function meaning(table: string, field?: string) {
+        return rules.filter(r => r.table === table && r.field === field)
+            .map(({ label, description, field, unit, dictionary }) => ({ label, description, field, unit, dictionary }))
+    }
+    function describe(items: RuleSummary[], note?: string | null) {
+        if (!items.length) return note || undefined
+        return [...items.map(r => [r.label, r.unit && "单位 " + r.unit, r.description,
+            r.dictionary?.map(entry => entry.value + "=" + entry.label).join("、")].filter(Boolean).join(" ")), note]
+            .filter(Boolean).join("。").slice(0, 1500)
+    }
+    const selected = aiFieldSelection(preferences.aiScope)
     const notes = new Map(preferences.tables.map((table) => [table.name, table]))
     const tables = schema.tables.flatMap((table) => {
-        const allowed = preferences.aiScope.mode === "all" ? null : selection.get(table.name)
-        if (allowed === undefined) return []
+        const policy = access?.tables.find(t => t.name === table.name)
+        if (!canRead(policy) || policy?.ai === false) return []
         const note = notes.get(table.name)
         const columnNotes = new Map(note?.columns.map((column) => [column.name, column.description]) ?? [])
-        const hasCompleteKey = !allowed || table.columns.every((column) => !column.primaryKeyPosition || allowed.has(column.name))
-        const columns = table.columns
-            .filter((column) => allowed === null || allowed.has(column.name))
-            .map((column) => {
-                const description = columnNotes.get(column.name) || column.comment || undefined
+        if (hasAccessPolicy(preferences.access) && table.kind !== "table" && !(table.kind === "view" && policy?.read === true)) return []
+        const visible = table.columns
+            .filter(column => {
+                const field = fieldPolicy(policy, column.name)
+                return selected(table.name, column.name) && field?.ai !== false &&
+                    (canRead(policy, field) || canAggregate(policy, field))
+            })
+        const hasCompleteKey = table.columns.every(c => !c.primaryKeyPosition || visible.includes(c))
+        const columns = visible.map((column) => {
+                const field = fieldPolicy(policy, column.name)
+                const businessRules = field?.mask || !canRead(policy, field) ? [] : meaning(table.name, column.name)
+                const description = field?.mask || !canRead(policy, field) ? undefined : describe(businessRules, columnNotes.get(column.name) || column.comment)
                 return {
                     name: column.name,
                     type: column.type,
+                    ...(businessRules.length ? { businessRules } : {}),
+                    ...(field?.defaultVisible === false ? { defaultVisible: false } : {}),
+                    ...(field && { capabilities: {
+                        read: canRead(policy, field), masked: !!field.mask,
+                        filter: canRead(policy, field) && field.filter !== false && !field.mask,
+                        sort: canRead(policy, field) && field.sort !== false && !field.mask,
+                        aggregate: canAggregate(policy, field),
+                    } }),
                     ...(column.nullable === undefined ? {} : { nullable: column.nullable }),
                     ...(hasCompleteKey && column.primaryKeyPosition ? { primaryKeyPosition: column.primaryKeyPosition } : {}),
                     ...(description ? { description } : {}),
                 }
             })
         if (!columns.length) return []
-        const description = note?.description || table.comment || undefined
-        return [{ name: table.name, kind: table.kind, ...(description ? { description } : {}), columns }]
+        const businessRules = meaning(table.name)
+        const description = describe(businessRules, note?.description || table.comment)
+        return [{ name: table.name, kind: table.kind, ...(businessRules.length ? { businessRules } : {}), ...(description ? { description } : {}), columns }]
     })
-    const allowedTables = new Map(tables.map((table) => [table.name, new Set(table.columns.map((column) => column.name))]))
+    const allowedTables = new Map(tables.map((table) => [table.name,
+        new Set(table.columns.filter(c => c.capabilities?.filter !== false).map(column => column.name))]))
     const relations = getQueryRelations(schema.tables, preferences.relations, engine, datasourceId)
         .filter(({ fromTable, toTable, mappings }) => {
             const from = allowedTables.get(fromTable)
@@ -47,4 +83,34 @@ export function buildAiMetadata(
             return from && to && mappings.every((mapping) => mapping.to !== null && from.has(mapping.from) && to.has(mapping.to))
         })
     return { tables: tables satisfies DatasourceTable[], relations }
+}
+
+export function missingDescriptions(schema: DatasourceSchema, id: string, engine: DatasourceEngine, limit: number, tableName?: string) {
+    const allowed = buildAiMetadata(schema, schema.preferences, engine, id)
+    const targets: { index: number; table: string; field?: string; type?: string }[] = []
+    let eligible = false
+    let total = 0
+    function add(table: string, field?: string, type?: string) {
+        total++
+        if (total <= limit) targets.push({ index: total, table, ...(field !== undefined ? { field, type } : {}) })
+    }
+    const originals = new Map(schema.tables.map(table => [table.name, table]))
+    const notes = new Map(schema.preferences.tables.map(table => [table.name, table]))
+    for (const table of allowed.tables) {
+        if (tableName !== undefined && table.name !== tableName) continue
+        const columns = table.columns.filter(column => column.capabilities?.read !== false && !column.capabilities?.masked)
+        if (!columns.length) continue
+        eligible = true
+        const note = notes.get(table.name)
+        const original = originals.get(table.name)!
+        if (!note?.description.trim() && !original.commentOmitted && !original.comment?.trim()) add(table.name)
+        const documented = new Set(original.columns.filter(item => item.commentOmitted || item.comment?.trim()).map(item => item.name))
+        for (const item of note?.columns ?? []) if (item.description.trim()) documented.add(item.name)
+        for (const column of columns) {
+            if (documented.has(column.name)) continue
+            // Native type strings can contain literal enum values. Only send our normalized type.
+            add(table.name, column.name, datasourceFieldType(column.type, engine) ?? "other")
+        }
+    }
+    return { targets, total, eligible, structure: snapshot(schema).version }
 }

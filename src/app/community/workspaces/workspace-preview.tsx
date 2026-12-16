@@ -1,3 +1,5 @@
+import { WorkspaceSections } from "@/components/workspace-blocks/container/workspace-sections"
+import { viewLabels } from "@shared/schemas/workspace-blocks/record-view"
 import { useState } from "react"
 import type { ComponentProps } from "react"
 import type { ActionBinding } from "@shared/schemas/action-binding"
@@ -24,7 +26,7 @@ function LayoutPreview({ document, sourceNames }: { document: WorkspaceDocument;
     const queries = new Map(document.queries.map((query) => [query.id, query]))
     return (
         <section aria-label="布局预览" className="@container/blocks grid min-w-0 grid-cols-12 gap-4">
-            {workspaceCells(document).map(({ component, span }) => {
+            <WorkspaceSections cells={workspaceCells(document)}>{({ component, span }) => {
                 const query = component.type === "placeholder" ? null : queries.get(component.queryId)
                 const labels = "fieldLabels" in component ? component.fieldLabels : undefined
                 const grouping = describeGrouping(query ?? undefined, labels)
@@ -41,9 +43,14 @@ function LayoutPreview({ document, sourceNames }: { document: WorkspaceDocument;
                         ) : query && (
                             <>
                                 <p className="text-caption text-muted-foreground">
-                                    {component.type === "chart" ? describeChart(component) : types[component.type]} ·{" "}
+                                    {component.type === "chart" ? describeChart(component) :
+                                        "recordView" in component && component.recordView ? viewLabels[component.recordView.kind] : types[component.type]} ·{" "}
                                     {sourceNames.get(query.datasourceId) ?? query.datasourceId} / {query.table}
                                 </p>
+                                {"form" in component && component.form && <p className="text-caption">记录操作需要单独授权</p>}
+                                {"pageFilters" in component && component.pageFilters && <p className="text-caption">
+                                    页面筛选 · {component.pageFilters.map(control => control.label).join("、")}
+                                </p>}
                                 {grouping && <p className="text-caption text-muted-foreground">{grouping}</p>}
                                 {rowsFrom && <p className="text-caption text-muted-foreground">{rowsFrom}</p>}
                                 {detail && detail.type === "detail" && (
@@ -65,7 +72,7 @@ function LayoutPreview({ document, sourceNames }: { document: WorkspaceDocument;
                         )}
                     </div>
                 )
-            })}
+            }}</WorkspaceSections>
         </section>
     )
 }

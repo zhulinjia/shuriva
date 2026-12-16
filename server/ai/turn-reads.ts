@@ -2,11 +2,11 @@ import type { AssistantBlock, EvidenceBlock } from "../../shared/schemas/assista
 import type { ModelStep } from "./schemas/model-output.js"
 import { aiFailure } from "./failure.js"
 import {
-    describeDatasetInputSchema, listCapabilitiesInputSchema, listDatasetsInputSchema, workspaceDescriptionSchema,
+    describeDatasetInputSchema, listCapabilitiesInputSchema, listDatasetsInputSchema, ruleLookupSchema, workspaceDescriptionSchema,
 } from "./schemas/workspace-tool-input.js"
 import { withinToolInputLimit } from "./workspace-tools.js"
 
-type ReadTool = "describe_workspace" | "describe_dataset" | "list_datasets" | "list_workspace_capabilities"
+type ReadTool = "describe_workspace" | "describe_dataset" | "list_datasets" | "list_workspace_capabilities" | "get_business_rules"
 type Read = { tool: ReadTool; key: string; search?: boolean; sourceId?: string }
 type Reference = { tool: ReadTool; ref: string }
 type VerifiedRead = Reference & { evidence?: EvidenceBlock }
@@ -21,6 +21,12 @@ export function metadataRead(tool: string, args: Record<string, unknown>, onlySo
         case "describe_workspace":
             if (workspaceDescriptionSchema.safeParse(args).success) return { tool, key: tool }
             return
+        case "get_business_rules": {
+            const input = ruleLookupSchema.safeParse(args)
+            if (!input.success) return
+            const { sourceId, tableName, field, cursor = 0 } = input.data
+            return { tool, key: JSON.stringify([tool, sourceId, tableName, field, cursor]) }
+        }
         case "describe_dataset": {
             const input = describeDatasetInputSchema.safeParse(args)
             if (!input.success) return

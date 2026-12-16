@@ -88,7 +88,7 @@ export default async function noteAction(page, origin) {
     assert.deepEqual(await (await cancel).json(), { state: "cancelled", executionId: cancelledId })
     await dialog.waitFor({ state: "hidden" })
     const read = page.waitForResponse((response) => response.url().endsWith("/query"))
-    await button("重新查询", table).click()
+    await page.reload()
     assert.ok((await read).ok())
     await assertRow("原备注", 7)
     assert.deepEqual(actions, ["prepare", "prepare", "cancel", "prepare", "cancel"])

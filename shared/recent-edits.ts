@@ -1,3 +1,4 @@
+import { subviewOf } from "./workspace-subviews.js"
 import type { RecentEdits } from "./schemas/assistant-turn.js"
 import type { WorkspaceDocument } from "./schemas/workspace.js"
 import { occupiesCell } from "./workspace-layout.js"
@@ -31,9 +32,15 @@ export function recordEdit(before: WorkspaceDocument, saved: Saved, previous?: R
         }
         else if (moved.has(item.id)) changed.push({ id: item.id, change: "moved" })
     }
+    const targets = new Map<string, Turn[number]>()
+    for (const entry of changed) {
+        const view = subviewOf(current.find(item => item.id === entry.id))
+        if (!view) targets.set(entry.id, entry)
+        else targets.set(view.ownerId, { id: view.ownerId, change: "updated" })
+    }
     const context = previous?.workspaceId === saved.id && previous.revision + 1 === saved.revision
         ? previous.turns.slice(0, 2).map((turn) => turn.filter((entry) => visible.has(entry.id))) : []
-    return { workspaceId: saved.id, revision: saved.revision, turns: [changed, ...context] }
+    return { workspaceId: saved.id, revision: saved.revision, turns: [[...targets.values()], ...context] }
 }
 
 // The client history is an untrusted hint, never a source of types, titles, identifiers or grants.

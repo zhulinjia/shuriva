@@ -54,6 +54,7 @@ export class SharedReads implements WorkspaceSources {
     }
 
     getPublic(id: string) { return this.#sources.getPublic(id) }
+    policy(id: string) { return this.#sources.policy?.(id) }
 
     describe(id: string, signal?: AbortSignal) {
         if (this.getPublic(id)?.engine === "file") return this.#sources.describe(id, signal)

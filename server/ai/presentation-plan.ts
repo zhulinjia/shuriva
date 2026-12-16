@@ -1,8 +1,11 @@
 import { isDeepStrictEqual } from "node:util"
+import { randomUUID } from "node:crypto"
+import { getWorkspacePrimaryKey, type WorkspaceBindingSource } from "../workspaces/runtime-validation.js"
 import { supportsEdit } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { fieldMeaning, supportsValueFormat } from "../../shared/schemas/workspace-blocks/value-format.js"
-import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { occupiesCell } from "../../shared/workspace-layout.js"
+import { chartLinkTargets, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { chartSchema } from "../../shared/schemas/workspace-blocks/chart.js"
+import { panelOrder, occupiesCell } from "../../shared/workspace-layout.js"
 import { applyStructure } from "../workspaces/editing/structure.js"
 import type { StructureOperation } from "../workspaces/editing/schemas/operations.js"
 import type { EditPlan } from "./schemas/edit-plan.js"
@@ -80,7 +83,7 @@ function operation(doc: Document, item: Component, action: Action, actions: Edit
             return { type: "column.width", componentId, field: action.field, width: action.width }
         case "place": {
             if (!supportsEdit(item, "move")) return
-            const visible = doc.components.filter(occupiesCell)
+            const visible = panelOrder(doc.components.filter(occupiesCell))
             const cells = visible.filter((c) => c.id !== item.id)
             const anchor = cells.findIndex((c) => c.id === action.anchorId)
             const relative = action.position === "before" || action.position === "after"
@@ -98,6 +101,48 @@ function operation(doc: Document, item: Component, action: Action, actions: Edit
             return { type: "component.move", componentId, ...(target && { beforeId: target.id }) }
         }
     }
+}
+
+// Reuse the exact projection and constraints. The model never needs to invent a key or re-list columns.
+export function compileRowDetail(document: Document, { actions }: EditPlan, sources: ReadonlyMap<string, WorkspaceBindingSource>) {
+    const action = actions.find(item => item.kind === "addRowDetail")
+    // A planner can express the same edge twice. Only coalesce the explicitly named source.
+    const duplicate = actions.length === 2 && actions.some(item => item.kind === "update" &&
+        item.aspect === "links" && item.targetId === action?.linkFromId)
+    if (!action || (actions.length !== 1 && !duplicate)) return question("请确认要添加行详情的表格和需要联动它的图表。")
+    const parent = document.components.find(c => c.id === action.targetId)
+    if (parent?.type !== "table" || parent.rowsFrom) return question("请选择普通明细表添加行详情。")
+    const query = document.queries.find(q => q.id === parent.queryId)
+    const table = query && sources.get(query.datasourceId)?.primaryKeyTables.find(t => t.name === query.table)
+    const key = table && getWorkspacePrimaryKey(table)
+    if (!query || query.sql || query.groupBy || query.aggregates || query.distinct || !key || !query.fields.includes(key.name)) {
+        return question("行详情需要表格查询返回已授权的单列主键。请先确认表格和主键字段。")
+    }
+    const operations: StructureOperation[] = []
+    if (action.linkFromId) {
+        const chart = document.components.find(item => item.id === action.linkFromId)
+        if (chart?.type !== "chart" || !supportsEdit(chart, "links") ||
+            !chartLinkTargets(document, chart).some(item => item.id === parent.id)) {
+            return question("这张图无法筛选所选表格，请确认图表和表格使用同一数据源的同一张表。")
+        }
+        if (!chart.links?.includes(parent.id)) {
+            const links = chartSchema.shape.links.unwrap().safeParse([...(chart.links ?? []), parent.id])
+            if (!links.success) return question("该图表的联动目标已满，请先移除不需要的联动。")
+            operations.push({ type: "component.update", componentId: chart.id, changes: { links: links.data } })
+        }
+    }
+    if (!document.components.some(c => c.type === "detail" && c.rowFrom?.componentId === parent.id)) {
+        operations.push({ type: "component.add", component: {
+            id: randomUUID(), type: "detail", title: action.title ?? "记录详情", queryId: parent.queryId,
+            rowFrom: { componentId: parent.id, keyField: key.name },
+        } })
+    }
+    if (!operations.length) {
+        return { kind: "text" as const, refs: [], text: "这张表已有行详情，可以点击行内的查看详情。" }
+    }
+    return { kind: "call" as const, tool: "propose_workspace", args: {
+        mode: "operations", presentation: "live", candidate: { operations },
+    } }
 }
 
 export function compilePresentation(document: Document, { actions }: EditPlan) {
@@ -133,17 +178,50 @@ export function compilePresentation(document: Document, { actions }: EditPlan) {
         draft = applyStructure(document, operations) ?? document
     }
     // A later move may invalidate an earlier relative position even with distinct anchors.
-    const order = draft.components.filter(occupiesCell).map((item) => item.id)
+    const order = panelOrder(draft.components.filter(occupiesCell)).map((item) => item.id)
     for (const action of actions) {
         if (action.kind !== "place") continue
         const index = order.indexOf(action.targetId)
         const anchor = action.anchorId ? order.indexOf(action.anchorId) : -1
         const satisfied = action.position === "start" ? index === 0 : action.position === "end" ? index === order.length - 1
             : action.position === "before" ? index < anchor : index > anchor
+        if (!satisfied && draft.components.some(c => "panel" in c && c.panel)) {
+            return question("该位置会拆开分组或标签页。请说明要整体移动哪一组，或先将组件移出分组。")
+        }
         if (!satisfied) return question("这些位置要求无法同时满足，请确认最终的组件顺序。")
     }
     if (isDeepStrictEqual(draft, document)) return { kind: "text" as const, refs: [], text: "当前展示已符合要求，未重复保存。" }
     const args = { mode: "operations", presentation: "live", candidate: { operations } }
     if (!withinToolInputLimit(args)) return question("本轮变更过多，请缩小组件范围。")
     return { kind: "call" as const, tool: "propose_workspace", args }
+}
+
+// Resolve deterministic edits locally. Only the remaining configuration is delegated to the model.
+export function compileComposition(document: Document, plan: EditPlan, sources: ReadonlyMap<string, WorkspaceBindingSource>) {
+    const detail = plan.actions.find(a => a.kind === "addRowDetail")
+    const concrete = plan.actions.filter(a => ["rename", "resize", "formatField", "place", "columnWidth"].includes(a.kind))
+    if (!detail && !concrete.length) return
+    const pending = plan.actions.filter(a => a !== detail && !concrete.includes(a) &&
+        !(a.kind === "update" && a.aspect === "links" && a.targetId === detail?.linkFromId))
+    const tableView = pending.some(a => a.kind === "addView" &&
+        document.components.some(item => item.id === a.targetId && item.type === "table"))
+    if (!tableView && (pending.some(a => a.kind !== "update") || (!detail && !pending.length))) return
+    if (tableView && pending.some(a => a.kind !== "update" && a.kind !== "addView")) {
+        return question("请确认新增图表与其他组件调整的顺序。")
+    }
+    if (pending.some(a => a.kind === "update" && ["appendFields", "query", "binding"].includes(a.aspect))) {
+        return question("需要更改查询，请先确认新的字段和数据范围。")
+    }
+    const operations: StructureOperation[] = []
+    const presentation = compilePresentation(document, { actions: concrete })
+    if (presentation?.kind === "question") return presentation
+    if (presentation?.kind === "call") operations.push(...presentation.args.candidate.operations)
+    const row = detail && compileRowDetail(document, { actions: [detail] }, sources)
+    if (row?.kind === "question") return row
+    if (row?.kind === "call") operations.push(...row.args.candidate.operations)
+    if (!operations.length && !pending.length) return row ?? presentation
+    if (pending.length) return { kind: "partial" as const, operations, pending: { actions: pending }, concrete: { actions: concrete } }
+    return { kind: "call" as const, tool: "propose_workspace", args: {
+        mode: "operations", presentation: "live", candidate: { operations },
+    } }
 }

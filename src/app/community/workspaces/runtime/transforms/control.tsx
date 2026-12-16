@@ -1,9 +1,11 @@
+import { containingSubview } from "@shared/workspace-subviews"
 import { useContext, useRef, useState } from "react"
 import { CodeXml } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import type { WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import type { QueryContext } from "../use-workspace-component"
 import TransformEditor from "./editor"
+import { targetFields } from "./trial"
 import { TransformHost } from "./host"
 import type { useTransformDisplay } from "./use-display"
 
@@ -22,7 +24,7 @@ export function TransformControl({ context, componentId, params, ready, display,
     const { document, scope } = context
     if (document.version !== 2) return
     const component = document.components.find((item) => item.id === componentId)
-    if (!component || component.type === "placeholder" || component.type === "count") return
+    if (!component || component.type === "placeholder" || component.type === "count" || containingSubview(document, component)) return
     if (scope.kind === "version") {
         if (!display || display.verified) return
         return <Button type="button" size="sm" variant="outline" disabled={!ready || display.pending}
@@ -33,7 +35,7 @@ export function TransformControl({ context, componentId, params, ready, display,
                 if (next) display.confirm(next)
             }}>预览脚本</Button>
     }
-    if (!host || (!host.enabled && !display)) return
+    if (!host || (!host.enabled && !display) || !targetFields({ context, component }).length) return
     const proposal = host.candidate?.componentId === componentId
     const name = "显示脚本 · " + component.title
     const blocked = display && !display.pending && !display.verified

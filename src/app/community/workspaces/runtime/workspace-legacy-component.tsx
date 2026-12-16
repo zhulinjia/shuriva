@@ -2,9 +2,10 @@ import { useTablePage } from "./use-table-page"
 import { useWorkspaceComponent, type QueryContext } from "./use-workspace-component"
 import { WorkspaceMetricValue } from "@/components/workspace-blocks/shared/metric-value"
 import { useState } from "react"
+import { Button } from "@/components/ui/button"
 import { LegacySearch } from "@/components/workspace-blocks/table/legacy-search"
 import type { WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspace"
-import { WorkspaceComponentTitle, WorkspaceQueryContent, WorkspaceReadError } from "@/components/workspace-blocks/shared/query-content"
+import { WorkspaceComponentTitle, WorkspaceQueryActions, WorkspaceQueryContent, WorkspaceReadError } from "@/components/workspace-blocks/shared/query-content"
 import { WorkspaceDetailValues } from "@/components/workspace-blocks/detail/detail-block"
 import { TableQueryContent, WorkspacePagination, WorkspaceTable } from "@/components/workspace-blocks/table"
 
@@ -28,8 +29,9 @@ function LegacyValue({ context, component, query, source }: LegacyProps & {
     const result = useWorkspaceComponent(context, component.id, {})
     return (
         <section aria-label={component.title} className="min-w-0 rounded-lg border bg-card">
-            <div className="border-b p-4">
+            <div className="flex items-center gap-2 border-b p-4">
                 <WorkspaceComponentTitle title={component.title} source={source} />
+                <WorkspaceQueryActions title={component.title} result={result} />
             </div>
             <WorkspaceQueryContent result={result}>
                 {(rows) => component.type === "metric" ? <WorkspaceMetricValue value={rows[0]?.[component.field]} />
@@ -45,24 +47,32 @@ function LegacyTable({ context, component, query, source }: LegacyProps) {
     // The stored sort may use a non-displayed field. Only user overrides are runtime parameters.
     const [orderBy, setOrderBy] = useState<WorkspaceQuery["orderBy"]>()
     const { result, pagination, displayed } = useTablePage(context, component.id, { offset, orderBy, search: applied }, setOffset)
+    const [showAll, setShowAll] = useState(false)
+    const visible = showAll ? query.fields : query.fields.filter(field => !result.defaultHidden?.includes(field))
+    const searchable = visible.filter(field => !result.disabledFields?.filter.includes(field))
 
     return (
         <section aria-label={component.title} className="min-w-0 rounded-lg border bg-card">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b p-4">
                 <WorkspaceComponentTitle title={component.title} source={source} />
-                <LegacySearch
-                    fields={query.fields}
+                {!!result.defaultHidden?.length && <Button variant="outline" size="sm" onClick={() => setShowAll(!showAll)}>
+                    {showAll ? "恢复默认列" : "显示全部列"}
+                </Button>}
+                {!!searchable.length && <LegacySearch
+                    fields={searchable}
                     onSearch={(filter) => {
                         setOffset(0)
                         setApplied((current) => current?.field === filter?.field && current?.value === filter?.value ? current : filter)
                     }}
-                />
+                />}
+                <WorkspaceQueryActions title={component.title} result={result} />
             </div>
             <TableQueryContent result={result} offset={offset} limit={query.limit}>
-                {(rows) => (
+                {(rows) => !visible.length ? <p className="p-4 text-sm">暂无显示列，可选择显示全部列。</p> : (
                     <WorkspaceTable
                         lookup={query.lookup}
-                        fields={query.fields}
+                        fields={visible}
+                        disabledSorts={result.disabledFields?.sort}
                         rows={rows}
                         orderBy={displayed.orderBy ?? query.orderBy}
                         busy={result.pending}

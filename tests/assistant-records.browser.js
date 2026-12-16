@@ -1,7 +1,9 @@
 import assert from "node:assert/strict"
+import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 
 // The isolated fixture scripts model actions. All records come from the real SQLite adapter.
 export default async function assistantRecords(page, origin) {
+    await page.clock.install()
     const headers = { origin, "x-shuriva-request": "1" }
     const login = await page.request.post(origin + "/api/auth/login", { headers, data: { username: "admin", password: "shuriva" } })
     assert.ok(login.ok())
@@ -267,18 +269,22 @@ export default async function assistantRecords(page, origin) {
         await gate.promise
         return route.fulfill({ status: 503, json: { error: "测试用暂时离线" } })
     }, { times: 1 })
-    const refresh = chart.getByRole("button", { name: "重新查询", exact: true })
-    assert.match(await refresh.getAttribute("title"), /^重新查询 · 上次更新 /)
+    const refresh = chart.getByRole("button", { name: "自动刷新", exact: true })
+    assert.match(await refresh.getAttribute("title"), /上次更新 /)
     assert.equal(await refresh.innerText(), "")
     try {
-        await refresh.click()
-        await refresh.locator("svg.animate-spin").waitFor()
+        await setAutoRefresh(page, chart, 30)
+        await page.clock.fastForward(31_000)
+        await chart.locator('button[aria-label="自动刷新"][aria-busy="true"]').waitFor()
         assert.equal(await refresh.getAttribute("aria-busy"), "true")
-        assert.ok(await refresh.isDisabled())
+        const started = queries.length
+        await page.clock.fastForward(31_000)
+        assert.equal(queries.length, started, "No overlapping refresh while the previous request is in flight")
     } finally {
         gate.resolve()
     }
     await chart.getByRole("alert").waitFor()
+    await setAutoRefresh(page, chart, 0)
     await expectFiltered()
     await chart.getByRole("button", { name: "重试" }).click()
     await checkLineChart()

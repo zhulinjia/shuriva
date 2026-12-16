@@ -19,11 +19,13 @@ export function applyCountEdit(
 ): { document: WorkspaceDocument } | { issues: WorkspaceDraftIssue[] } {
     const parsed = countEditSchema.safeParse(candidate)
     if (!parsed.success) {
-        return { issues: [{ code: "invalid_document", path: [], message: "仅可更新选中卡片的 title、display 和 filters。请核对属性类型。" }] }
+        return { issues: [{ code: "invalid_document", path: [], message: "仅可更新选中卡片的 title、kpi、display 和 filters。请核对属性类型。" }] }
     }
-    const { display, ...changes } = parsed.data
+    const { display, kpi, ...changes } = parsed.data
     const { current, component } = target
     const updated = { ...component, ...changes }
+    if (kpi === null) delete updated.kpi
+    else if (kpi) updated.kpi = { ...component.kpi, ...kpi }
     if (display === null) delete updated.display
     else if (display !== undefined) updated.display = display
     return { document: { ...current, components: current.components.map((item) => item.id === component.id ? updated : item) } }

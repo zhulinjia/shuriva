@@ -154,6 +154,7 @@ const provider = createServer((request, response) => {
         }
         const context = JSON.parse(input.messages[1]!.content) as {
             purpose?: string
+            targets?: { index: number; table: string; field?: string }[]
             transformTargets?: { title: string; fields: { name: string; ref: string }[] }[]
             inputs?: { name: string }[]
             diagnostic?: string
@@ -175,6 +176,12 @@ const provider = createServer((request, response) => {
                 tool: string
                 data: { relations?: { id?: string; fromTable: string; toTable: string }[] }
             }[]
+        }
+        if (context.purpose === "source_descriptions") {
+            const descriptions = context.targets?.map(({ index, table, field }) => ({ index, text: "验收说明 " + (field ?? table) }))
+            response.writeHead(200, { "content-type": "application/json" })
+            response.end(JSON.stringify(chatToolReply({ descriptions }, "fill_descriptions")))
+            return
         }
         if (context.purpose === "connection_test") {
             response.writeHead(200, { "content-type": "application/json" })

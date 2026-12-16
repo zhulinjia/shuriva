@@ -7,9 +7,9 @@ const maxSuggestionBytes = 12_000
 
 export const listDatasets = {
     name: "list_datasets",
-    description: "列出当前生成允许使用的表和视图及其所属来源。结果分页，只包含名称、类型和简短业务说明。",
+    description: "列出当前生成允许使用的表和视图及其所属来源。结果分页，只包含名称、类型和简短业务说明。search 也检索已确认的字段术语。",
     inputSchema: listDatasetsInputSchema,
-    execute({ sourceId, search, cursor = 0 }, { sources }) {
+    execute({ sourceId, search, cursor = 0 }, { sources, getDataset }) {
         const scoped = sources.filter((source) => !sourceId || source.id === sourceId)
         if (sourceId && !scoped.length) {
             return { ok: false, code: "scope_restricted", message: "该来源在本次可用范围之外。" }
@@ -17,7 +17,9 @@ export const listDatasets = {
         const keyword = search?.toLowerCase() ?? ""
         const matches = scoped.flatMap((source) =>
             source.tables
-                .filter((table) => `${table.name} ${table.description ?? ""}`.toLowerCase().includes(keyword))
+                .filter((table) => `${table.name} ${table.description ?? ""}`.toLowerCase().includes(keyword) ||
+                    !!getDataset(source.id, table.name)?.columns.some(c =>
+                        c.businessRules?.some(rule => rule.label.toLowerCase().includes(keyword))))
                 .map((table) => ({
                     sourceId: source.id,
                     tableName: table.name,

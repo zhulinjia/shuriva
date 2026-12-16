@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 
 export default async function chartAnalysis(page, origin) {
     const headers = { origin, "x-shuriva-request": "1" }
@@ -89,7 +90,7 @@ export default async function chartAnalysis(page, origin) {
     const ranking = region(ranked.title)
     const range = compare.getByLabel("时间范围", { exact: true })
     await page.setViewportSize({ width: 1440, height: 900 })
-    await page.clock.setFixedTime(new Date("2026-05-03T12:00:00"))
+    await page.clock.install({ time: new Date("2026-05-03T12:00:00") })
     const [current, previous, year] = await Promise.all([
         read("comparison", "2026-05-02"), read("comparison", "2026-05-01"), read("year", "2025-05-02"),
         page.goto(origin + "/community?workspace=" + saved.id),
@@ -98,10 +99,42 @@ export default async function chartAnalysis(page, origin) {
     assert.deepEqual((await current.json()).rows, [{ period: "2026-05-02", total: 1900 }])
     assert.deepEqual((await previous.json()).rows, [{ period: "2026-05-01", total: 1100 }])
     assert.deepEqual((await year.json()).rows, [])
+    const details = page.getByRole("dialog", { name: "查询详情" })
+    for (const [control, response] of [
+        [compare.getByRole("button", { name: "SQL 查询详情" }), current],
+        [details.getByRole("tab", { name: "对比时段" }), previous],
+    ]) {
+        const [inspected] = await Promise.all([page.waitForResponse(origin + "/api/workspaces/query-details"), control.click()])
+        assert.equal(inspected.status(), 200)
+        assert.deepEqual(inspected.request().postDataJSON().params, response.request().postDataJSON().params)
+        const template = (await inspected.json()).sql
+        assert.match(template, /GROUP BY/)
+        assert.doesNotMatch(template, /2026-05/)
+        await details.getByText(template, { exact: true }).waitFor()
+    }
+    await page.keyboard.press("Escape")
+    await details.waitFor({ state: "hidden" })
     await surface(compare).focus()
     await tip(compare).getByText(/较上期 \+72\.73%/).waitFor()
     assert.match(await tip(compare).innerText(), /上期 · ¥11\.00/)
     assert.match(await tip(compare).innerText(), /total · ¥19\.00/)
+    await setAutoRefresh(page, compare, 30)
+    const refreshes = []
+    const interruptPrevious = async (route) => {
+        const { componentId, params } = route.request().postDataJSON()
+        refreshes.push([componentId, params.chart?.from])
+        if (params.chart?.from === "2026-05-01") return route.fulfill({ status: 503, json: { error: "暂时无法查询" } })
+        return route.continue()
+    }
+    await page.route(endpoint, interruptPrevious)
+    await Promise.all([read("comparison", "2026-05-02"), read("comparison", "2026-05-01"), page.clock.fastForward(31_000)])
+    await page.unroute(endpoint, interruptPrevious)
+    assert.deepEqual(refreshes.sort(), [["comparison", "2026-05-01"], ["comparison", "2026-05-02"]])
+    const retry = compare.getByRole("button", { name: "重试对比时段" })
+    await retry.waitFor()
+    await Promise.all([read("comparison", "2026-05-01"), retry.click()])
+    await compare.getByRole("button", { name: "上期", exact: true }).waitFor()
+    await setAutoRefresh(page, compare, 0)
     const grain = compare.getByLabel("时间粒度", { exact: true })
     await grain.selectOption("hour")
     await compare.getByText(/对比已暂停/).waitFor()

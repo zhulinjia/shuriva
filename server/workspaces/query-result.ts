@@ -7,19 +7,25 @@ export function pageResult(rows: QueryRow[], limit?: number) {
     return { rows: rows.slice(0, limit), hasMore: rows.length > limit }
 }
 
+export function componentPageLimit(document: WorkspaceDocument, componentId: string, params?: WorkspaceRuntimeParams, pageInfo = false) {
+    const component = document.components.find((item) => item.id === componentId)
+    let limit: number | undefined
+    if (pageInfo && component?.type === "table") {
+        limit = params?.table?.pageSize ?? document.queries.find((query) => query.id === component.queryId)?.limit
+    } else if (pageInfo && component?.type === "chart") {
+        limit = document.queries.find((query) => query.id === component.queryId)?.limit
+    }
+    return limit
+}
+
 export async function readComponentResult(
     sources: WorkspaceSources, document: WorkspaceDocument, componentId: string,
     params: WorkspaceRuntimeParams | undefined, options: ComponentReadOptions,
     origin: ComponentOrigin,
 ) {
-    const component = document.components.find((item) => item.id === componentId)
-    let limit: number | undefined
-    if (options.pageInfo && component?.type === "table") {
-        limit = params?.table?.pageSize ?? document.queries.find((query) => query.id === component.queryId)?.limit
-    } else if (options.pageInfo && component?.type === "chart") {
-        limit = document.queries.find((query) => query.id === component.queryId)?.limit
-    }
-    const execution = { ...options, pageInfo: limit !== undefined }
+    const limit = componentPageLimit(document, componentId, params, options.pageInfo)
+    let defaults: Parameters<NonNullable<ComponentReadOptions["defaults"]>>[0] = {}
+    const execution: ComponentReadOptions = { ...options, pageInfo: limit !== undefined, defaults: fields => { defaults = fields } }
     const rows = await executeWorkspaceComponent(sources, document, componentId, params, execution, origin)
-    return pageResult(rows, limit)
+    return { ...pageResult(rows, limit), ...defaults }
 }

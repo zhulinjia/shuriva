@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import Database from "better-sqlite3"
 import type { Datasource, TableInfo } from "../../server/datasources/contracts.js"
+import { describeCompiledQuery } from "../../server/datasources/query-details.js"
 import { compileQuery } from "../../server/datasources/query.js"
 import { querySchema } from "../../shared/schemas/workspace.js"
 
@@ -80,4 +81,31 @@ test("file lookups qualify columns and rowid, retain unmatched rows and cannot c
     assert.throws(() => compileQuery(file, { ...query, fields: [...query.fields, "missing"] }, tables, "rows", [relation]), {
         reason: "workspace_field_unavailable",
     })
+})
+
+test("inspection preserves driver placeholders without PostgreSQL connection qualifiers or argument values", () => {
+    const query = querySchema.parse({
+        id: "q", datasourceId: id, table: "orders", fields: ["name"],
+        filters: [{ field: "name", operator: "eq", value: "private-value" }],
+    })
+    for (const source of [sqlite, file, postgres, mysql]) {
+        let visible = false
+        const compiled = compileQuery(source, query, [orders], "rows", [], { inspect: allowed => { visible = allowed } })
+        const detail = describeCompiledQuery(source.engine, query, "rows", {}, compiled, visible)
+        assert.equal(detail.sql, compileQuery(source, query, [orders]).sql.replace('"shop""data".', ""))
+        assert.deepEqual(detail.parameters, [{ type: "string" }])
+        assert.doesNotMatch(JSON.stringify(detail), /shop|private-value/)
+    }
+})
+
+test("a scoped table in the second branch of a SQL union prevents disclosure of the enclosing template", () => {
+    const sql = "SELECT name FROM orders UNION ALL SELECT name FROM archive"
+    const query = querySchema.parse({ id: "q", datasourceId: id, table: "orders", fields: ["name"], sql })
+    let visible = true
+    const compiled = compileQuery(sqlite, query, [orders, { ...orders, name: "archive" }], "rows", [], { inspect: allowed => { visible = allowed },
+        access: { tables: [{ name: "archive", row: { field: "name", value: "tenant" } }] },
+    })
+    const detail = describeCompiledQuery("sqlite", query, "rows", {}, compiled, visible)
+    assert.equal(detail.sql, null)
+    assert.deepEqual(detail.parameters, [])
 })

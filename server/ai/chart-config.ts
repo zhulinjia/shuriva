@@ -7,7 +7,7 @@ import type { DraftRequest } from "./draft-validation.js"
 import type { EditPlan } from "./schemas/edit-plan.js"
 import { chartReferenceSchema, type Proposal } from "./schemas/workspace-tool-input.js"
 import { sameSeriesFields } from "./chart-series.js"
-import { confirmedThreshold } from "./chart-thresholds.js"
+import { confirmedThreshold, confirmedWarning } from "./chart-thresholds.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 
 type Document = Extract<WorkspaceDocument, { version: 2 }>
@@ -22,7 +22,7 @@ function sameTime(before?: ChartTime, after?: ChartTime) {
 export function sameChartData(source: Component, item: Component) {
     return source.type === "chart" && item.type === "chart" && source.queryId === item.queryId &&
         source.xField === item.xField && source.yField === item.yField && sameSeriesFields(source, item) && sameTime(source.time, item.time) &&
-        isDeepStrictEqual(source.analysis, item.analysis)
+        isDeepStrictEqual(source.pageFilters, item.pageFilters) && isDeepStrictEqual(source.analysis, item.analysis)
 }
 
 // Keep custom boundaries private even when the model needs to edit other settings.
@@ -60,7 +60,6 @@ export function retainViewConfig(current: Document, operations: WorkspaceOperati
         if (sources.length !== 1 || source?.type !== "chart") continue
         if (source.appearance) item.appearance = { ...source.appearance, ...item.appearance }
         if (source.analysis) item.analysis = { ...source.analysis, ...item.analysis }
-        if (source.links && !item.links) item.links = [...source.links]
         if (source.time && (!item.time || item.time.range === source.time.range)) item.time = { ...source.time, ...item.time }
     }
 }
@@ -78,12 +77,27 @@ function sameMeasure(before: WorkspaceQuery | undefined, after: WorkspaceQuery, 
 // A replacement may echo a projected time setting or omit it. Restore the private
 // bounds before validating the entire document, only on the original time field.
 export function retainChartConfig(current: WorkspaceDocument, candidate: Proposal["candidate"]) {
-    if (current.version !== 2 || !current.components.some((item) => item.type === "chart") ||
+    if (current.version !== 2 || !current.components.some((item) => item.type === "chart" || "kpi" in item && item.kpi || item.type === "table" && item.recordView?.kind === "alert") ||
         !Array.isArray(candidate.components) || !Array.isArray(candidate.queries)) return candidate
     const queries = candidate.queries.map((value: unknown) => querySchema.safeParse(value).data)
     const ids = new Set(candidate.components.flatMap((value: unknown) =>
         value && typeof value === "object" && "id" in value ? [value.id] : []))
     const components = candidate.components.map((value: unknown) => {
+        if (value && typeof value === "object" && "id" in value && "type" in value && "queryId" in value) {
+            const previous = current.components.find(c => c.id === value.id)
+            if (previous?.type === "table" && previous.recordView?.kind === "alert" && value.type === "table" &&
+                previous.queryId === value.queryId && "recordView" in value && typeof value.recordView === "object" &&
+                value.recordView && "kind" in value.recordView && value.recordView.kind === "alert") {
+                return { ...value, recordView: { threshold: previous.recordView.threshold, ...value.recordView } }
+            }
+            if (previous && "kpi" in previous && previous.kpi && previous.type === value.type && previous.queryId === value.queryId &&
+                (previous.type === "count" || "field" in value && value.field === previous.field)) {
+                const patch = "kpi" in value ? value.kpi : undefined
+                if (patch === undefined || patch && typeof patch === "object" && !Array.isArray(patch)) {
+                    return { ...value, kpi: { ...previous.kpi, ...patch } }
+                }
+            }
+        }
         const item = chartReferenceSchema.safeParse(value).data
         if (!item || !value || typeof value !== "object") return value
         const prior = current.components.find((other) => other.id === item.id)
@@ -125,6 +139,32 @@ export function unconfirmedChartValues(document: WorkspaceDocument, current: Wor
     const prior = current?.version === 2 ? current : undefined
     let dates: Set<string> | undefined
     for (const [index, item] of document.components.entries()) {
+        if (item.type === "table" && item.recordView?.kind === "alert") {
+            const source = prior?.components.find(c => c.id === item.id)
+            const retained = source?.type === "table" && source.queryId === item.queryId && isDeepStrictEqual(source.recordView, item.recordView) &&
+                isDeepStrictEqual(document.queries.find(q => q.id === item.queryId), prior?.queries.find(q => q.id === item.queryId))
+            if (!retained && !confirmedWarning(request, item.recordView.operator, item.recordView.threshold, undefined,
+                [item.title, item.recordView.valueField])) {
+                return { code: "unconfirmed_query_value", path: ["components", index, "recordView", "threshold"],
+                    message: "请明确高于还是低于哪个预警值，按字段原始单位填写。" }
+            }
+        }
+        if ((item.type === "metric" || item.type === "count") && item.kpi) {
+            const original = prior?.components.find(c => c.id === item.id)
+            const same = original && original.type === item.type && original.queryId === item.queryId &&
+                (original.type === "metric" && item.type === "metric" ? original.field === item.field :
+                    original.type === "count" && item.type === "count" && isDeepStrictEqual(original.filters, item.filters)) &&
+                isDeepStrictEqual(document.queries.find(q => q.id === item.queryId), prior?.queries.find(q => q.id === item.queryId))
+            for (const key of ["target", "baseline", "warning"] as const) {
+                const value = key === "warning" ? item.kpi.warning?.value : item.kpi[key]
+                if (value === undefined || same && isDeepStrictEqual(original.kpi?.[key], item.kpi[key])) continue
+                const format = item.type === "metric" ? item.valueFormat : undefined
+                if (key === "warning" ? confirmedWarning(request, item.kpi.warning!.operator, value, format, [item.title])
+                    : confirmedThreshold(request, key, value, format, [item.title])) continue
+                return { code: "unconfirmed_query_value", path: ["components", index, "kpi", key],
+                    message: "请提供指标的" + ({ target: "目标值", baseline: "基准值", warning: "预警值与方向（高于或低于）" })[key] + "及单位。" }
+            }
+        }
         if (item.type !== "chart" || (item.time?.range !== "custom" &&
             item.analysis?.target === undefined && item.analysis?.warning === undefined)) continue
         const query = document.queries.find((q) => q.id === item.queryId)
@@ -139,7 +179,7 @@ export function unconfirmedChartValues(document: WorkspaceDocument, current: Wor
             const value = item.analysis?.[key]
             if (value === undefined) continue
             if (retained?.analysis?.[key] === value && retained.yField === item.yField && query && sameMeasure(before, query, item.yField)) continue
-            if (confirmedThreshold(request, key, value, item.valueFormat)) continue
+            if (confirmedThreshold(request, key, value, item.valueFormat, [item.title])) continue
             return {
                 code: "unconfirmed_query_value", path: ["components", index, "analysis", key],
                 message: "请确认图表的" + (key === "target" ? "目标值" : "预警值") + "，注明单位，或在数值前写“原值”。",

@@ -65,7 +65,8 @@ test("a selected schema supports direct count, group count and controlled rows w
         orderBy: { field: "seq", direction: "desc" }, limit: 1,
     })
     const count = rows.components.find((item) => item.type === "count")
-    assert.deepEqual(count?.filtersFrom, { tableId: "list", controlIds: ["filter0"] })
+    assert.equal(count?.filtersFrom, undefined)
+    assert.equal(count?.pageFilters?.[0]?.id, "filter0")
     assert.deepEqual(await preview(rows, "list"), [{ seq: 3 }])
     assert.deepEqual(await preview(rows, "total"), [{ count: 3 }])
     const direct = { ...input, requestId: randomUUID(), instruction: "查看整表笔数", tableTarget: target }

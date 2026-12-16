@@ -2,6 +2,7 @@ import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import type { DatasourceColumn, DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
+import { compileDataset } from "./sql/select.js"
 import { datasourceFieldType } from "./field-capabilities.js"
 import { invalidParams } from "./filter-values.js"
 import { supportsLookup, type QueryRelation } from "./query-relations.js"
@@ -58,7 +59,21 @@ export function resolveQueryTable(
     engine: DatasourceEngine,
     relations: readonly QueryRelation[] = [],
     reservedNames?: ReadonlySet<string>,
+    qualifier = "",
+    access?: import("../../shared/schemas/source-access.js").SourceAccess,
 ) {
+    if (query.sql) {
+        if (query.lookup || query.timeBucket || query.groupBy || query.distinct || query.aggregates || query.having) {
+            invalidParams("高级 SQL 的分组、去重及关联请写在查询中。")
+        }
+        const dataset = compileDataset(query.sql, tables, engine, relations, qualifier, access)
+        const { table } = dataset
+        if (table.name !== query.table || table.columns.length !== query.fields.length ||
+            table.columns.some((column, index) => query.fields[index] !== column.name) ||
+            query.filters.some(({ field }) => !query.fields.includes(field)) ||
+            (query.orderBy && !query.fields.includes(query.orderBy.field))) unavailable()
+        return { table, inputTable: table, outputTable: table, grouped: false, relation: undefined, dataset }
+    }
     const base = tables.find((item) => item.name === query.table)
     if (!base || new Set(query.fields).size !== query.fields.length) unavailable()
     const names = new Set(base.columns.map((column) => column.name.toLowerCase()))

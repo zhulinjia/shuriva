@@ -19,6 +19,7 @@ export function assertVersionDisplay(document: WorkspaceDocument, negotiated: bo
 // Give the renderer only the presentation copy. The server resolves every read against the original snapshot.
 export function versionLayout(source: WorkspaceDocument, negotiated = false) {
     const document = structuredClone(source)
+    if (document.version === 2) delete document.sqlActions
     const columns: VersionDisplayColumn[] = []
     document.title = versionLabel(document.title)
     document.description = ""
@@ -53,6 +54,7 @@ export function versionLayout(source: WorkspaceDocument, negotiated = false) {
     for (const query of document.queries) {
         query.filters = []
         delete query.having
+        delete query.sql
     }
     for (const item of document.components) {
         if ((item.type !== "metric" && item.type !== "chart") || !item.fieldLabels) continue
@@ -65,8 +67,30 @@ export function versionLayout(source: WorkspaceDocument, negotiated = false) {
     if (document.version === 2) {
         delete document.actions
         for (const component of document.components) {
+            if (component.type === "placeholder") continue
+            for (const control of component.pageFilters ?? []) {
+                control.label = versionLabel(control.label)
+                if (control.defaultValue !== undefined) hasDefaults = true
+                delete control.defaultValue
+            }
+            if (component.type === "table" && component.recordView?.kind === "alert") delete component.recordView
+            if ((component.type === "count" || component.type === "metric") && component.kpi) {
+                if (component.kpi.openPanel) component.kpi = { openPanel: component.kpi.openPanel }
+                else delete component.kpi
+            }
+            if (component.type === "detail") for (const section of component.sections ?? []) {
+                section.title = versionLabel(section.title)
+                for (const entry of section.fields) if (entry.label) entry.label = versionLabel(entry.label)
+            }
+            if (component.subview) component.subview.title = versionLabel(component.subview.title)
+            if (component.panel) {
+                component.panel.title = versionLabel(component.panel.title)
+                if (component.panel.tab) component.panel.tab = versionLabel(component.panel.tab)
+                delete component.panel.text
+            }
             if (component.type === "count") delete component.filters
             if (component.type !== "table") continue
+            delete component.form
             delete component.views
             // Keep the document shape without giving the renderer a usable relation fingerprint.
             if (component.rowsFrom) component.rowsFrom.mappingFingerprint = "_".repeat(43)
@@ -144,7 +168,7 @@ export function versionParams(document: WorkspaceDocument, componentId: string, 
     const { component, controls, parent } = getWorkspaceComponentBinding(document, componentId)
     if (component.type === "chart" && component.time?.range === "custom") {
         const { from, to, unit } = component.time
-        return { ...params, chart: { from, to, unit } }
+        return { ...params, controls: applyDefaults(controls, params.controls), chart: { from, to, unit } }
     }
     return {
         ...params,

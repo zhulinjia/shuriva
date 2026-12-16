@@ -10,6 +10,8 @@ import { Input } from "@/components/ui/input"
 import { useQuery } from "@tanstack/react-query"
 import { datasourceListQuery } from "../queries"
 import { MAX_ASSISTANT_DATASOURCES } from "@shared/assistant-limits"
+import { useSourceDescriptions } from "./use-source-descriptions"
+import { DescriptionStatus } from "./source-descriptions"
 import { engineName } from "./source-display"
 
 export function LiveSourcePicker({
@@ -32,7 +34,9 @@ export function LiveSourcePicker({
     const retained = selected.filter((id) => available.has(id))
     const missing = selected.length - retained.length
     const ready = directory.isSuccess && directory.fetchStatus === "idle"
-    const canConfirm = ready && !missing && selected.length > 0 && excess <= 0
+    const { progress } = useSourceDescriptions()
+    const filling = selected.some(id => progress.get(id)?.busy)
+    const canConfirm = !filling && ready && !missing && selected.length > 0 && excess <= 0
     function toggle(id: string, checked: boolean) {
         setSelected((current) => {
             if (!checked) return current.filter((item) => item !== id)
@@ -105,6 +109,7 @@ export function LiveSourcePicker({
                     selected={selected}
                     toggle={toggle}
                 />
+                {filling && <p className="text-xs text-muted-foreground" role="status">所选数据源正在补全说明，完成或停止后即可确认。</p>}
                 <DialogFooter className="flex-row flex-wrap items-center">
                     <span role="status" className="flex-1 text-label text-muted-foreground">
                         已选 {selected.length} 个{excess > 0 ? `，请至少取消 ${excess} 个。` : atLimit && "，已达上限。取消一项后可换选。"}
@@ -161,24 +166,26 @@ function SourceOptions({
                     const checked = selected.includes(source.id)
                     const disabled = atLimit && !checked
                     return (
-                        <label
-                            key={source.id}
-                            className={`flex items-center gap-3 rounded-lg border px-3 py-2.5 transition-colors ${disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer hover:bg-accent"} ${checked ? "border-primary/30 bg-primary/10" : "border-border bg-card"}`}
-                        >
-                            <Checkbox
-                                checked={checked}
-                                disabled={disabled}
-                                onCheckedChange={(value) => toggle(source.id, value)}
-                                aria-label={`选择 ${source.name}`}
-                            />
-                            <EngineMark engine={engineName[source.engine]} />
-                            <span className="min-w-0 flex-1">
-                                <strong className="block truncate text-label font-medium">{source.name}</strong>
-                                <small className="block truncate text-caption text-muted-foreground">
-                                    {engineName[source.engine]} · 只读
-                                </small>
-                            </span>
-                        </label>
+                        <div key={source.id} className="grid gap-1">
+                            <label
+                                className={`flex items-center gap-3 rounded-lg border px-3 py-2.5 transition-colors ${disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer hover:bg-accent"} ${checked ? "border-primary/30 bg-primary/10" : "border-border bg-card"}`}
+                            >
+                                <Checkbox
+                                    checked={checked}
+                                    disabled={disabled}
+                                    onCheckedChange={(value) => toggle(source.id, value)}
+                                    aria-label={`选择 ${source.name}`}
+                                />
+                                <EngineMark engine={engineName[source.engine]} />
+                                <span className="min-w-0 flex-1">
+                                    <strong className="block truncate text-label font-medium">{source.name}</strong>
+                                    <small className="block truncate text-caption text-muted-foreground">
+                                        {engineName[source.engine]} · 只读
+                                    </small>
+                                </span>
+                            </label>
+                            <DescriptionStatus id={source.id} />
+                        </div>
                     )
                 })
             )}

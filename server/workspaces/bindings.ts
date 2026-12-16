@@ -1,7 +1,8 @@
+import { subviewOf } from "../../shared/workspace-subviews.js"
 import { isDeepStrictEqual } from "node:util"
 import { controlBinding } from "../../shared/control-binding.js"
 import { displayChanges } from "../../shared/display-plan/document.js"
-import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { chartLinkOwner, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
 import { ServiceError } from "../errors.js"
 
@@ -15,6 +16,9 @@ export function assertReadEnabled(catalog: ReadActionCatalog, related = false) {
 
 function bindingOf(component: DataComponent) {
     const { title: _title, ...binding } = component
+    if ("sections" in binding) delete binding.sections
+    if ("kpi" in binding) delete binding.kpi
+    if ("panel" in binding) delete binding.panel
     if ("layout" in binding) delete binding.layout
     if (binding.type === "count") {
         const { display: _display, ...data } = binding
@@ -73,10 +77,19 @@ export function changedBindingQueries(document: WorkspaceDocument, previous?: Wo
         // A changed link reads both bindings. Recheck the other endpoint even if its
         // saved query alone would still be available outside the current editing scope.
         const edited = new Set(changed)
+        for (const child of document.components) {
+            const view = subviewOf(child)
+            if (!view || child.type === "placeholder") continue
+            const owner = document.components.find(item => item.id === view.ownerId)
+            if (owner && owner.type !== "placeholder" && (edited.has(child.queryId) || edited.has(owner.queryId))) {
+                changed.add(owner.queryId)
+                changed.add(child.queryId)
+            }
+        }
         for (const source of document.components) {
             if (source.type !== "chart" || !source.links?.length) continue
             for (const target of document.components) {
-                if (target.type === "placeholder" || !source.links.includes(target.id)) continue
+                if (target.type === "placeholder" || !source.links.includes(chartLinkOwner(target))) continue
                 if (edited.has(source.queryId) || edited.has(target.queryId)) {
                     changed.add(source.queryId)
                     changed.add(target.queryId)

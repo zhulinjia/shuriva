@@ -21,11 +21,15 @@ import { logout } from "./auth/logout.js"
 import { getSession } from "./auth/session.js"
 import { createFileSource } from "./datasources/create-file-source.js"
 import { createDatasource } from "./datasources/create.js"
+import { fillDescriptions } from "./datasources/fill-descriptions.js"
 import { deleteDatasource } from "./datasources/delete.js"
 import { listDatasources } from "./datasources/list.js"
 import { previewFileImport } from "./datasources/preview-file-import.js"
 import { previewFileRelation } from "./datasources/preview-file-relation.js"
 import { getDatasourceSchema } from "./datasources/schema.js"
+import { profileField } from "./datasources/profile.js"
+import { validateRelation } from "./datasources/validate-relation.js"
+import { acceptCatalog } from "./datasources/catalog.js"
 import { updateFileSource } from "./datasources/update-file-source.js"
 import { rebindSqlite } from "./datasources/rebind-sqlite.js"
 import { updateDatasourceMetadata } from "./datasources/update-metadata.js"
@@ -41,6 +45,7 @@ import { checkDisplayFormula } from "./workspaces/display-formula.js"
 import { getWorkspace } from "./workspaces/get.js"
 import { runLegacyQuery } from "./workspaces/legacy-query.js"
 import { listWorkspaces } from "./workspaces/list.js"
+import { getQueryDetails } from "./workspaces/query-details.js"
 import { previewWorkspace } from "./workspaces/preview.js"
 import { runWorkspaceQuery } from "./workspaces/query.js"
 import { updateWorkspace } from "./workspaces/update.js"
@@ -53,6 +58,16 @@ import { transformRenew } from "./workspaces/transform-renew.js"
 import { transformPause } from "./workspaces/transform-pause.js"
 import { transformSource } from "./workspaces/transform-source.js"
 
+import { grantDatabase } from "./actions/database-grant.js"
+import { authorizeDatabase } from "./actions/database-authorize.js"
+import { inspectDatabase } from "./actions/database-inspect.js"
+import { reviewInsert } from "./actions/database-insert-review.js"
+import { reconcileInsert } from "./actions/database-reconcile.js"
+import { prepareDatabase } from "./actions/database-prepare.js"
+import { executeDatabase } from "./actions/database-execute.js"
+import { cancelDatabase } from "./actions/database-cancel.js"
+import { statusDatabase } from "./actions/database-status.js"
+
 export const API_PREFIX = "/api"
 const loginPath = "/auth/login"
 const createWorkspaceOptions = { bodyLimit: workspaceCreateBodyLimit }
@@ -60,7 +75,7 @@ const uploadOptions = { bodyLimit: MAX_IMPORT_REQUEST_BYTES }
 
 export function registerApiRoutes(
     app: FastifyInstance,
-    { notes, exports, refunds, operations, sessions, sources, fileImports, workspaces, transforms, transformTickets, settings, assistant }: Application,
+    { database, notes, exports, refunds, operations, sessions, sources, fileImports, workspaces, transforms, transformTickets, settings, assistant, descriptions }: Application,
     access: { allowedOrigin?: string; secureCookie: boolean },
 ): void {
     registerApiAccess(app, sessions, { prefix: API_PREFIX, loginPath: API_PREFIX + loginPath, allowedOrigin: access.allowedOrigin })
@@ -70,11 +85,25 @@ export function registerApiRoutes(
             api.post("/auth/logout", (request, reply) => logout(request, reply, sessions))
             api.get("/auth/session", () => getSession(sessions, transforms.available))
 
+            api.post("/database/grant", (request) => grantDatabase(request, { database, sessions }))
+            api.post("/database/authorize", (request) => authorizeDatabase(request, { database, sessions }))
+            api.post("/database/inspect", (request) => inspectDatabase(request, { database, sessions }))
+            api.post("/database/prepare", (request) => prepareDatabase(request, { database, sessions }))
+            api.post("/database/insert-review", (request) => reviewInsert(request, { database, sessions }))
+            api.post("/database/reconcile", (request) => reconcileInsert(request, { database, sessions }))
+            api.post("/database/execute", (request) => executeDatabase(request, { database, sessions }))
+            api.post("/database/cancel", (request) => cancelDatabase(request, { database, sessions }))
+            api.post("/database/status", (request) => statusDatabase(request, { database, sessions }))
+
             api.get("/datasources", () => listDatasources(sources))
             api.post("/datasources", (request, reply) => createDatasource(request, reply, sources, operations, sessions))
             api.get("/datasources/:id/schema", (request, reply) => getDatasourceSchema(request, reply, sources, sessions))
+            api.post("/datasources/:id/profile", (request, reply) => profileField(request, reply, sources, sessions))
+            api.post("/datasources/:id/validate-relation", (request, reply) => validateRelation(request, reply, sources, sessions))
+            api.post("/datasources/:id/catalog", (request) => acceptCatalog(request, sources, sessions))
             api.put("/datasources/:id/sqlite-path", (request) => rebindSqlite(request, sources, sessions))
             api.put("/datasources/:id/metadata", (request) => updateDatasourceMetadata(request, sources, sessions))
+            api.post("/datasources/:id/descriptions", { bodyLimit: 2048 }, (request, reply) => fillDescriptions(request, reply, descriptions, sessions))
             api.delete("/datasources/:id", (request) => deleteDatasource(request, sources, sessions))
             api.post("/file-import/preview", uploadOptions, (request) => previewFileImport(request, fileImports, sessions))
             api.post("/file-import", uploadOptions, (request, reply) => createFileSource(request, reply, fileImports, operations, sessions))
@@ -99,6 +128,7 @@ export function registerApiRoutes(
             api.post("/workspaces/:id/versions/preview", (request) => previewVersion(request, workspaces))
             api.post("/workspaces/:id/versions/query", (request, reply) => queryVersion(request, reply, workspaces, sessions, transforms))
             api.post("/workspaces", createWorkspaceOptions, (request, reply) => createWorkspace(request, reply, workspaces, operations, sessions))
+            api.post("/workspaces/query-details", (request, reply) => getQueryDetails(request, reply, workspaces, sessions))
             api.post("/workspaces/preview", (request, reply) => previewWorkspace(request, reply, workspaces, sessions, transforms))
             api.put("/workspaces/:id", (request) => updateWorkspace(request, workspaces, sessions))
             api.delete("/workspaces/:id", (request) => deleteWorkspace(request, workspaces))

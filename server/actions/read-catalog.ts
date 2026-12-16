@@ -9,7 +9,11 @@ import type { DatasourceTable } from "../../shared/schemas/datasource-metadata.j
 import { resolveRowsRelation } from "../datasources/related-rows.js"
 import type { QueryRelation } from "../datasources/query-relations.js"
 
+import { exportColumns } from "../datasources/access-policy.js"
+import { tablePolicy, type SourceAccess } from "../../shared/schemas/source-access.js"
+
 type Scope = {
+    access?: SourceAccess
     id: string
     engine: DatasourceEngine
     tables: readonly DatasourceTable[]
@@ -71,20 +75,25 @@ export class ReadActionCatalog {
         return operation === "support.note.update" ? this.notes?.stamp(id) : this.workflows?.stamp(id, operation)
     }
 
-    bind(reference: ActionReference, query: WorkspaceQuery, tables: readonly DatasourceTable[]): ActionBinding {
+    bind(reference: ActionReference, query: WorkspaceQuery, tables: readonly DatasourceTable[], access?: SourceAccess): ActionBinding {
+        if (reference.operation === "file.export") {
+            const descriptor = this.workflows?.describe(query.datasourceId, reference.operation, tables, access)
+            if (!descriptor || !("columns" in descriptor) || !exportColumns(access, query, descriptor.columns).length) unavailable()
+        } else if (tablePolicy(access, query.table)) unavailable()
         if (!this.has("data.query")) unavailable()
         if (reference.operation === "support.note.update") return this.notes?.bind(reference, query, tables) ?? unavailable()
         return this.workflows?.bind(reference, query, tables) ?? unavailable()
     }
 
-    authorize(query: WorkspaceQuery, action: ActionBinding) {
+    authorize(query: WorkspaceQuery, action: ActionBinding, access?: SourceAccess) {
         if (!this.has("data.query")) unavailable()
+        if (action.operation !== "file.export" && tablePolicy(access, query.table)) unavailable()
         if (action.operation === "support.note.update") {
             if (!this.notes) unavailable()
             this.notes.authorize(query, action)
         } else {
             if (!this.workflows) unavailable()
-            this.workflows.authorize(query, action)
+            this.workflows.authorize(query, action, access)
         }
     }
 
@@ -100,9 +109,10 @@ export class ReadActionCatalog {
         })
         if (!this.has("data.query") || source.warnings.length) return actions
         const common = { version: 1, sourceId: source.id, engine: source.engine, inputs: ["trigger.componentId"] }
-        const note = source.engine === "postgresql" && this.notes?.describe(source.id, source.tables)
-        const page = this.workflows?.describe(source.id, "file.export", source.tables)
-        const refund = this.workflows?.describe(source.id, "refund.request", source.tables)
+        const unrestricted = source.tables.filter(t => !tablePolicy(source.access, t.name))
+        const note = source.engine === "postgresql" && this.notes?.describe(source.id, unrestricted)
+        const page = this.workflows?.describe(source.id, "file.export", source.tables, source.access)
+        const refund = this.workflows?.describe(source.id, "refund.request", unrestricted)
         return [
             ...actions,
             ...(note ? [{ ...common, id: "support.note.update" as const, resultKind: "confirmation",

@@ -1,44 +1,51 @@
 import type { StatisticLabels } from "@shared/schemas/workspace-blocks/statistic-labels"
 import type { ReactNode } from "react"
-import { Database, RefreshCw } from "lucide-react"
+import { Database } from "lucide-react"
+import { QueryInspector } from "./query-inspector"
+import { WorkspaceRefresh } from "./auto-refresh"
 import { Button } from "@/components/ui/button"
 import type { WorkspaceQuery } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import { describeFilters, describeGrouping } from "./query-description"
 import type { BlockResult } from "./types"
 
-export function WorkspaceComponentTitle({ title, source, query, fieldLabels, unit }: {
-    title: string; source?: string; query?: WorkspaceQuery; fieldLabels?: StatisticLabels; unit?: string
-}) {
-    const details = [query?.filters.length && describeFilters(query.filters, fieldLabels), describeGrouping(query, fieldLabels, unit)].filter(Boolean).join(" · ")
+export function WorkspaceSource({ source }: { source?: string }) {
+    if (!source) return null
     return (
-        <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-baseline gap-x-2">
-                <h2 className="font-medium wrap-break-word group-data-[same-title=true]/preview:hidden">{title}</h2>
-                {source && (
-                    <p className="inline-flex min-w-0 items-center gap-1 text-xs text-muted-foreground" title="查询来源">
-                        <Database aria-hidden="true" className="size-3 shrink-0" />
-                        <span className="wrap-anywhere">{source}</span>
-                    </p>
-                )}
-            </div>
-            {details && <p className="mt-1 text-xs text-muted-foreground wrap-anywhere">{details}</p>}
+        <span className="inline-flex min-w-0 max-w-full items-center gap-1 text-xs text-muted-foreground" title={source}>
+            <Database aria-hidden="true" className="size-3 shrink-0" />
+            <span className="truncate">{source}</span>
+        </span>
+    )
+}
+
+export function WorkspaceQueryActions({ title, result, paused, leading, children }: {
+    title: string; result: BlockResult; paused?: boolean; leading?: ReactNode; children?: ReactNode
+}) {
+    return (
+        <div className="ml-auto flex max-w-full flex-wrap items-center justify-end empty:hidden">
+            {leading}
+            <QueryInspector title={title} result={result} />
+            <WorkspaceRefresh result={result} paused={paused} />
+            {children}
         </div>
     )
 }
 
-export function WorkspaceRefreshButton({ result, onRefresh = result.refresh }: {
-    result: BlockResult & { retained?: boolean }
-    onRefresh?: () => void
-}) {
-    if (result.status !== "ready" && !result.retained) return null
-    const last = result.updatedAt ? new Date(result.updatedAt).toLocaleTimeString() : undefined
+export function WorkspaceComponentTitle({ title, source }: { title: string; source?: string }) {
     return (
-        <Button type="button" size="icon-sm" variant="ghost" aria-label="重新查询" aria-busy={result.refreshing}
-            title={last ? "重新查询 · 上次更新 " + last : "重新查询"} disabled={result.pending} onClick={onRefresh}>
-            <RefreshCw aria-hidden="true" className={result.refreshing ? "animate-spin" : undefined} />
-        </Button>
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2">
+            <h2 className="min-w-0 font-medium wrap-anywhere group-data-[same-title=true]/preview:hidden">{title}</h2>
+            <WorkspaceSource source={source} />
+        </div>
     )
+}
+
+export function WorkspaceQueryDescription({ query, fieldLabels, unit }: {
+    query: WorkspaceQuery; fieldLabels?: StatisticLabels; unit?: string
+}) {
+    const details = [query.filters.length && describeFilters(query.filters, fieldLabels), describeGrouping(query, fieldLabels, unit)].filter(Boolean).join(" · ")
+    return details ? <p className="min-w-0 basis-full text-xs text-muted-foreground wrap-anywhere">{details}</p> : null
 }
 
 export function WorkspaceReadError({ result, retained }: { result: BlockResult; retained?: boolean }) {
@@ -90,10 +97,10 @@ export function QueryBlock({ title, source, query, result, children, fieldLabels
 }) {
     return (
         <section aria-label={title} className="min-w-0 rounded-lg border bg-card">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b p-4 max-[880px]:px-3 max-[880px]:py-2">
-                <WorkspaceComponentTitle title={title} source={source} query={query} fieldLabels={fieldLabels} />
-                {result.transformControl}
-                <WorkspaceRefreshButton result={result} />
+            <div className="flex flex-wrap items-center gap-x-2 border-b px-4 py-2 max-[880px]:px-3">
+                <WorkspaceComponentTitle title={title} source={source} />
+                <WorkspaceQueryActions title={title} result={result} leading={result.transformControl} />
+                <WorkspaceQueryDescription query={query} fieldLabels={fieldLabels} />
             </div>
             <WorkspaceQueryContent result={result}>{children}</WorkspaceQueryContent>
         </section>

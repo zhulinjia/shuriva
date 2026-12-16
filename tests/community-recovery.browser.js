@@ -1,10 +1,12 @@
 import { draftReply } from "./fixtures/browser-assistant-reply.js"
+import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 import assert from "node:assert/strict"
 import { copyFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
 import Database from "better-sqlite3"
 
 export default async function communityRecovery(page, origin) {
+    await page.clock.install()
     const button = (name) => page.getByRole("button", { name, exact: true }).first()
     const headers = { origin, "x-shuriva-request": "1" }
     await page.goto(origin)
@@ -59,7 +61,12 @@ export default async function communityRecovery(page, origin) {
     const form = page.getByRole("form", { name: "添加数据源" })
     const type = form.getByLabel("类型")
     const dialog = page.getByRole("dialog")
+    const closeDrawer = async () => {
+        await page.keyboard.press("Escape")
+        await form.waitFor({ state: "hidden" })
+    }
     const openSettings = async () => {
+        await closeDrawer()
         await button("模型服务").click()
         await page.getByRole("heading", { name: "AI 设置" }).waitFor()
         assert.equal(await dialog.count(), 0)
@@ -83,11 +90,15 @@ export default async function communityRecovery(page, origin) {
     await type.selectOption("mysql")
     assert.equal(await password.inputValue(), "")
     await type.selectOption("postgresql")
+    await closeDrawer()
     await button("查看结构").click()
     await button("返回数据源").click()
+    await button("添加数据源").click()
     assert.equal(await password.inputValue(), "fixture-only")
+    await closeDrawer()
     await button("模型服务").click()
     await dialog.getByRole("button", { name: "继续编辑" }).click()
+    await button("添加数据源").click()
     await password.clear()
     await type.selectOption("sqlite")
     await form.getByLabel("名称", { exact: true }).fill("临时名称")
@@ -99,8 +110,10 @@ export default async function communityRecovery(page, origin) {
     await button("添加数据源").click()
     await form.getByLabel("名称", { exact: true }).fill("独立来源 B")
     await form.getByLabel("服务器上的数据库文件路径").fill(secondFile)
+    await closeDrawer()
     await button("模型服务").click()
     await dialog.getByRole("button", { name: "继续编辑" }).click()
+    await button("添加数据源").click()
     assert.equal(await form.getByLabel("名称", { exact: true }).inputValue(), "独立来源 B")
     const keys = []
     let checkLocked
@@ -118,9 +131,9 @@ export default async function communityRecovery(page, origin) {
     try {
         await form.locator("fieldset:disabled").waitFor()
         assert.equal(await form.getByLabel("名称", { exact: true }).isDisabled(), true)
-        await button("模型服务").click()
+        await page.keyboard.press("Escape")
         assert.ok(await form.isVisible())
-        assert.equal(await dialog.count(), 0)
+        assert.equal(await dialog.count(), 1, "Saving locks the connection drawer")
     } finally {
         checkLocked()
     }
@@ -149,15 +162,24 @@ export default async function communityRecovery(page, origin) {
     assert.equal(await nameInput.inputValue(), "customers")
     await nameInput.fill("手动来源")
     await chooseCsv("sales.csv")
+    await closeDrawer()
     await button("查看结构").click()
     await button("返回数据源").click()
+    await button("添加数据源").click()
     assert.equal(await nameInput.inputValue(), "手动来源")
     assert.ok(await form.getByLabel("导入 sales.csv").isChecked())
     assert.ok(await form.getByRole("table", { name: "sales 数据预览" }).isVisible())
+    await closeDrawer()
+    await button("模型服务").click()
+    await dialog.getByRole("button", { name: "继续编辑" }).click()
+    await button("添加数据源").click()
+    assert.equal(await nameInput.inputValue(), "手动来源")
+    await form.getByRole("button", { name: "取消" }).click()
     await openSettings()
     await button("数据源").click()
     await button("添加数据源").click()
     await form.getByLabel("服务器上的数据库文件路径").fill(secondFile)
+    await closeDrawer()
     await button("模型服务").click()
     await dialog.getByRole("button", { name: "放弃并离开" }).click()
     await page.getByRole("heading", { name: "AI 设置" }).waitFor()
@@ -269,28 +291,51 @@ export default async function communityRecovery(page, origin) {
     const filters = [{ field: "name", operator: "eq", value: "Beta" }]
     changed = { ...changed, queries: [{ ...changed.queries[0], filters }, queries[1]] }
     const previews = []
+    const reads = []
     page.on("request", (request) => {
-        if (request.url().endsWith("/api/workspaces/preview") && request.headers()["x-shuriva-page-info"] !== "total") previews.push(request.postDataJSON())
+        if (request.headers()["x-shuriva-page-info"] === "total") return
+        if (request.url().endsWith("/api/workspaces/preview")) previews.push(request.postDataJSON())
+        if (request.url() === workspaceUrl + "/query") reads.push(request.postDataJSON())
     })
-    const filterBaseline = { id, revision: currentRevision }
+    function verifyCommittedReads(expectedIds) {
+        assert.equal(previews.length, 0, "An automatic save must not race a preview against the previous revision")
+        assert.deepEqual(reads.map((read) => read.componentId).sort(), expectedIds)
+        assert.ok(reads.every((read) => read.revision === currentRevision))
+        reads.length = 0
+    }
     const filtered = await editAndSave("只看 Beta")
     assert.deepEqual(filtered.queries[0].filters, filters)
     await table(0).getByRole("cell", { name: "Alpha", exact: true }).waitFor({ state: "hidden" })
     await table(0).getByRole("cell", { name: "Beta", exact: true }).waitFor()
-    assert.equal(previews.length, 1)
-    assert.deepEqual(previews[0].baseline, filterBaseline)
+    verifyCommittedReads(["t0", "t1"])
     const additional = { id: "more", type: "detail", queryId: "q0", title: "第二份详情" }
     changed = { ...changed, components: [...changed.components, additional] }
-    const detailBaseline = { id, revision: currentRevision }
     const detailed = await editAndSave("增加详情")
     assert.deepEqual(detailed.components.find((item) => item.id === additional.id), additional)
     await page.getByRole("heading", { name: additional.title }).waitFor()
-    assert.equal(previews.length, 2)
-    assert.equal(previews[1].componentId, additional.id)
-    assert.deepEqual(previews[1].baseline, detailBaseline)
+    verifyCommittedReads(["more", "t0", "t1"])
     assert.equal(secondTableReads.length, 0)
+
+    // If the automatic save fails, both changed bindings need the last committed baseline.
+    changed = structuredClone(changed)
+    changed.queries[0].filters[0].value = "Gamma"
+    await page.route(workspaceUrl, (route) => route.fulfill({ status: 503, json: { message: "保存失败" } }), { times: 1 })
+    await instruction.fill("只看 Gamma")
+    await button("发送").click()
+    await page.getByText("未保存草稿", { exact: true }).waitFor()
+    await table(0).getByRole("cell", { name: "Gamma", exact: true }).waitFor()
+    const detailValue = page.locator("dd").filter({ hasText: /^Gamma$/ })
+    await detailValue.waitFor()
+    assert.deepEqual(previews.map((read) => read.componentId).sort(), ["more", "t0"])
+    for (const preview of previews) assert.deepEqual(preview.baseline, { id, revision: currentRevision })
+    assert.equal(secondTableReads.length, 0)
+    await button("放弃修改").click()
+    await table(0).getByRole("cell", { name: "Beta", exact: true }).waitFor()
+    await detailValue.waitFor({ state: "detached" })
+    assert.equal(await button("保存修改").count(), 0)
+    await setAutoRefresh(page, table(0), 30)
     await page.context().clearCookies()
-    await table(0).getByRole("button", { name: "重新查询" }).click()
+    await page.clock.fastForward(31_000)
     await page.getByLabel("管理员账号").waitFor()
     assert.equal(await page.getByRole("heading", { name: document.title }).count(), 0)
     return { retry: true, restored: true, unrelatedRequests: secondTableReads.length, expired: true }

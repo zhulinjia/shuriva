@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react"
+import { SqlButton } from "./database/button"
 import type { AssistantBlock, EvidenceBlock } from "@shared/schemas/assistant-turn"
 import { Button } from "@/components/ui/button"
 import { fetchEvidencePage } from "@/services/api/ai"
@@ -145,6 +146,11 @@ export function AssistantResults({ blocks, controls }: { blocks: AssistantBlock[
         <section aria-label="助手回复" className="grid min-w-0 gap-3 text-body leading-relaxed wrap-anywhere" aria-live="polite">
             {visible.map((block, index) => {
                 if (block.kind === "evidence") return <EvidenceTable key={index} initial={block} controls={controls} />
+                if (block.kind === "sql") return <div key={index} className="grid justify-items-start gap-2">
+                    <p>{block.text}</p>
+                    <strong className="text-label">{block.operation.toUpperCase()} · {block.table}</strong>
+                    <SqlButton proposal={block} />
+                </div>
                 if (block.kind === "question" && controls) {
                     return (
                         <div key={index} className="space-y-2">

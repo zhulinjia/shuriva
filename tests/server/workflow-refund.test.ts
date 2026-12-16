@@ -29,6 +29,28 @@ async function setup(t: TestContext) {
     return { ...fixture, sandbox, app, login, post, base, path, request, prepare, execute, status }
 }
 
+test("refund authorizes only rows in the displayed page and binds its size to the confirmed action", async t => {
+    const f = await setup(t)
+    const params = { offset: 1, table: { pageSize: 1 } }
+    for (const key of [1, 3]) {
+        const denied = await f.post(f.path + "prepare", { ...f.request(), key, params })
+        assert.equal(denied.statusCode, 403, denied.body)
+    }
+    const input = { ...f.request(), key: 2, params }
+    const preview = await f.post(f.path + "prepare", input)
+    assert.equal(preview.statusCode, 200, preview.body)
+    const { confirmation, executionId } = preview.json()
+    const body = { ...input, confirmation }
+    for (const edit of [{ offset: 1 }, { offset: 1, table: { pageSize: 2 } }]) {
+        // Key 2 is still on the page, but the original authorization no longer matches.
+        assert.equal((await f.execute({ ...body, params: edit })).statusCode, 409)
+    }
+    assert.equal(f.sandbox.calls.posts, 0)
+    assert.equal((await f.execute(body)).json().state, "accepted")
+    assert.equal((await f.status(executionId)).json().state, "accepted")
+    assert.equal(f.sandbox.calls.posts, 1)
+})
+
 test("refund requires a saved authorized row, a matching session, intent, snapshot and unexpired confirmation", async (t) => {
     const f = await setup(t)
     const { post, path, request, execute } = f

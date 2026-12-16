@@ -1,0 +1,82 @@
+import assert from "node:assert/strict"
+
+export default async function panels(page, origin) {
+    const headers = { origin, "x-shuriva-request": "1" }
+    const post = async (path, data) => {
+        const response = await page.request.post(origin + path, { headers, data })
+        assert.ok(response.ok(), await response.text())
+        return response.json()
+    }
+    await post("/api/auth/login", { username: "admin", password: "shuriva" })
+    const { paymentPath } = await (await page.request.get(origin + "/test-info")).json()
+    const source = await post("/api/datasources", { name: "容器验收", engine: "sqlite", config: { path: paymentPath } })
+    const query = { id: "q", datasourceId: source.id, table: "payments", fields: ["state", "amount"], limit: 10 }
+    const item = (id, mode, title, tab) => ({
+        id, type: "count", queryId: "q", title: "记录数" + id,
+        panel: { id: mode, mode, title, tab, text: "<b>仅统计当前来源</b>" },
+    })
+    const components = [item("first", "group", "支付", "汇总"), item("second", "group", "支付", "另一组"),
+        item("side", "drawer", "打开侧栏"), item("popup", "dialog", "打开弹窗"), item("fold", "collapse", "其他统计")]
+    const document = { version: 2, title: "页面布局", queries: [query], components }
+    const rejected = await page.request.post(origin + "/api/workspaces", { headers, data: {
+        ...document, components: [...components, item("bad", "group", "不一致")],
+    } })
+    assert.equal(rejected.status(), 400)
+    const saved = await post("/api/workspaces", document)
+    const reads = new Set()
+    page.on("request", request => {
+        if (request.url().endsWith("/" + saved.id + "/query")) reads.add(request.postDataJSON().componentId)
+    })
+    await page.goto(origin + "/community?workspace=" + saved.id)
+    const check = async (id) => {
+        await page.getByText("记录数" + id, { exact: true }).first().waitFor()
+        assert.ok(reads.has(id), id)
+    }
+    await page.getByText("<b>仅统计当前来源</b>", { exact: true }).waitFor()
+    await check("first")
+    assert.deepEqual([...reads], ["first"])
+    await page.getByRole("tab", { name: "另一组" }).click()
+    await check("second")
+    for (const item of components.slice(2)) {
+        assert.ok(!reads.has(item.id))
+        await page.getByRole("button", { name: item.panel.title, exact: true }).click()
+        await check(item.id)
+        if (item.panel.mode !== "collapse") await page.keyboard.press("Escape")
+    }
+    // A closed drawer or inactive tab unmounts its table. On return, page two must
+    // still belong to the filtered result, not to the original five records.
+    const panel = { id: "drawer", mode: "drawer", title: "查看流水" }
+    const grouped = await post("/api/workspaces", {
+        version: 2, title: "分组查询保留",
+        queries: [{ ...query, fields: ["payment_id", "user_id", "state"], limit: 2,
+            orderBy: { field: "payment_id", direction: "asc" } }],
+        components: [
+            { type: "table", id: "records", title: "流水明细", queryId: "q", panel: { ...panel, tab: "明细" } },
+            { type: "count", id: "count", title: "支付记录数", queryId: "q", panel: { ...panel, tab: "数量" } },
+        ],
+    })
+    await page.goto(origin + "/community?workspace=" + grouped.id)
+    const trigger = page.getByRole("button", { name: "查看流水", exact: true })
+    const drawer = page.getByRole("dialog", { name: "查看流水" })
+    const search = drawer.getByLabel("搜索表格")
+    const last = drawer.getByRole("cell", { name: "member-only-104" })
+    const verify = async () => {
+        await last.waitFor()
+        assert.equal(await search.inputValue(), "PAID")
+        assert.equal(await drawer.getByRole("cell", { name: "FAILED" }).count(), 0)
+    }
+    await trigger.click()
+    await search.fill("PAID")
+    await search.press("Enter")
+    await drawer.getByText(/共 4 条/).waitFor()
+    await drawer.getByRole("button", { name: "下一页" }).click()
+    await verify()
+    await drawer.getByRole("tab", { name: "数量" }).click()
+    await drawer.getByText("支付记录数", { exact: true }).waitFor()
+    await drawer.getByRole("tab", { name: "明细" }).click()
+    await verify()
+    await page.keyboard.press("Escape")
+    await drawer.waitFor({ state: "hidden" })
+    await trigger.click()
+    await verify()
+}

@@ -1,8 +1,9 @@
+import { SourceDescriptionJobs } from "./datasources/source-descriptions"
 import { ConfirmDialog } from "@/components/common/confirm-dialog"
 import { useMediaQuery } from "@/hooks/use-media-query"
 import { useCommunityLeave } from "./use-community-leave"
 import { WorkspaceInputs } from "./workspaces/workspace-inputs"
-import { lazy, Suspense, useRef, useState } from "react"
+import { lazy, Suspense, useEffect, useRef, useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { useLocation, useNavigate, useSearchParams } from "react-router"
 import { Button } from "@/components/ui/button"
@@ -10,7 +11,7 @@ import { SidebarProvider } from "@/components/ui/sidebar"
 import { getWorkspace } from "@/services/api/workspaces"
 import type { StoredWorkspace } from "@shared/schemas/workspace-response"
 import { workspaceEditorKey, type CommunitySection } from "./navigation"
-import { workspaceListQuery } from "./queries"
+import { subscribeToSourceChanges, workspaceListQuery } from "./queries"
 import { CommunitySidebar, MobileNavigation } from "./layout/community-sidebar"
 
 const SourcePage = lazy(async () => ({ default: (await import("./datasources/source-page")).SourcePage }))
@@ -23,6 +24,7 @@ function workspaceLocation(id: string | null) {
 
 export function CommunityShell({ username, onLogout }: { username: string; onLogout: () => Promise<void> }) {
     const client = useQueryClient()
+    useEffect(() => subscribeToSourceChanges(client), [client])
     const navigate = useNavigate()
     const location = useLocation()
     const [params] = useSearchParams()
@@ -68,23 +70,25 @@ export function CommunityShell({ username, onLogout }: { username: string; onLog
             <div className="flex min-h-svh min-w-0 flex-1 flex-col">
                 {logoutError && <p role="alert" className="px-4 pt-3 text-sm text-destructive">退出登录失败，请检查服务连接后重试。</p>}
                 <main id="main-content" className="min-w-0 flex-1 [--spacing-topbar:0px]">
-                    <Suspense fallback={<div className="flex items-center gap-2 p-6"><MobileNavigation /><p role="status">正在加载页面…</p></div>}>
-                        {section === "settings" ? <AiSettingsPage onDirtyChange={setDirty} onPendingChange={setSaving} />
-                            : section === "sources" ? <SourcePage onDirtyChange={setDirty} onPendingChange={setSaving}
-                            onAskTable={(sourceId, table) => {
-                                const request = inputs.prepareTable(sourceId, table)
-                                void navigate(workspaceLocation("new"), { state: { request } })
-                            }} />
-                            : selectedId && !detail.data ? (
-                                detail.isError ? <div className="p-6" role="alert">
-                                    <div className="flex items-center gap-2"><MobileNavigation /><p>工作台不存在、版本不受支持或读取失败。</p></div>
-                                    <Button variant="outline" onClick={() => void detail.refetch()}>重试</Button>
-                                    <Button variant="ghost" onClick={() => changeSelection(null)}>返回工作台列表</Button>
-                                </div> : <div className="flex items-center gap-2 p-6"><MobileNavigation /><p role="status">正在读取工作台…</p></div>
-                            ) : <LiveWorkspacesPage key={editorKey} inputs={inputs} selected={selection === "new" ? "new" : detail.data ?? null}
-                                onSelect={changeSelection} onSaved={saved}
-                                onDirtyChange={setDirty} onPendingChange={setSaving} />}
-                    </Suspense>
+                    <SourceDescriptionJobs>
+                        <Suspense fallback={<div className="flex items-center gap-2 p-6"><MobileNavigation /><p role="status">正在加载页面…</p></div>}>
+                            {section === "settings" ? <AiSettingsPage onDirtyChange={setDirty} onPendingChange={setSaving} />
+                                : section === "sources" ? <SourcePage onDirtyChange={setDirty} onPendingChange={setSaving}
+                                onAskTable={(sourceId, table) => {
+                                    const request = inputs.prepareTable(sourceId, table)
+                                    void navigate(workspaceLocation("new"), { state: { request } })
+                                }} />
+                                : selectedId && !detail.data ? (
+                                    detail.isError ? <div className="p-6" role="alert">
+                                        <div className="flex items-center gap-2"><MobileNavigation /><p>工作台不存在、版本不受支持或读取失败。</p></div>
+                                        <Button variant="outline" onClick={() => void detail.refetch()}>重试</Button>
+                                        <Button variant="ghost" onClick={() => changeSelection(null)}>返回工作台列表</Button>
+                                    </div> : <div className="flex items-center gap-2 p-6"><MobileNavigation /><p role="status">正在读取工作台…</p></div>
+                                ) : <LiveWorkspacesPage key={editorKey} inputs={inputs} selected={selection === "new" ? "new" : detail.data ?? null}
+                                    onSelect={changeSelection} onSaved={saved}
+                                    onDirtyChange={setDirty} onPendingChange={setSaving} />}
+                        </Suspense>
+                    </SourceDescriptionJobs>
                 </main>
             </div>
             <ConfirmDialog {...dialog} />

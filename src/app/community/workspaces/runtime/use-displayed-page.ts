@@ -7,7 +7,7 @@ import { onWorkspaceResultsReset } from "../../queries"
 import type { QueryContext } from "./use-workspace-component"
 
 type PageInfo = { total?: number; totalFailed: boolean }
-type DisplayedPage = PageInfo & Pick<BlockResult, "rows" | "hasMore" | "updatedAt" | "versionDisplay" | "transforms"> & {
+type DisplayedPage = PageInfo & Pick<BlockResult, "rows" | "defaultHidden" | "disabledFields" | "hasMore" | "updatedAt" | "versionDisplay" | "transforms"> & {
     scope: string
     params: WorkspaceRuntimeParams
 }
@@ -41,11 +41,11 @@ export function useDisplayedPage(
             if (page) setPage(undefined)
             return
         }
-        const { rows, hasMore, updatedAt, versionDisplay, transforms } = result
+        const { rows, hasMore, updatedAt, versionDisplay, transforms, defaultHidden, disabledFields } = result
         if (page?.scope !== identity || page.rows !== rows || page.versionDisplay !== versionDisplay
             || page.transforms !== transforms || page.updatedAt !== updatedAt || page.hasMore !== hasMore
             || page.total !== total || page.totalFailed !== totalFailed || hashKey([page.params]) !== hashKey([params])) {
-            setPage({ scope: identity, params, rows, hasMore, updatedAt, versionDisplay, transforms, total, totalFailed })
+            setPage({ scope: identity, params, rows, hasMore, updatedAt, versionDisplay, transforms, defaultHidden, disabledFields, total, totalFailed })
         }
         return
     }

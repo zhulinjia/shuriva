@@ -5,7 +5,7 @@ import { matchesEdit, type EditTarget } from "../workspaces/editing/operations.j
 import { getWorkspaceComponentBinding, validateWorkspaceComponentBinding, validateWorkspaceBindings, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
 import { confirmsControlDefault, mentionsCountFilterValue, nullFilterDecision } from "./count-filter-evidence.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
-import { restoreFilters, type redactFilters } from "./workspace-filter-values.js"
+import { replayPageDefaults, restoreFilters, type redactFilters } from "./workspace-filter-values.js"
 
 const TEMPLATE_VARIABLE = /^\{\{\s*[\p{L}_][\p{L}\p{N}_.-]*\s*\}\}$/u
 const DRAFT_SCHEMA_PROPERTIES = new Set([
@@ -52,6 +52,7 @@ export function checkDraft(
     targetComponentId?: string,
     previousQueries?: ReadonlyMap<string, WorkspaceQuery>,
     target?: EditTarget,
+    plannedCountId?: string,
 ): { document: WorkspaceDocument; proposed: WorkspaceDocument } | { issues: WorkspaceDraftIssue[] } {
     const parsed = workspaceDocumentSchema.safeParse(candidate)
     if (!parsed.success) {
@@ -81,10 +82,15 @@ export function checkDraft(
         // A batch that also adds a replacement must still preserve every token.
         const removing = target?.type === "structure" && target.operations.some((op) => op.type === "component.remove")
             && !target.operations.some((op) => op.type === "component.add" || op.type === "query.add")
-        const values = removing ? new Map([...redacted.values].filter(([, { kind, owner }]) =>
-            (kind === "query" || kind === "having" ? parsed.data.queries : parsed.data.components).some(({ id }) => id === owner),
-        )) : redacted.values
-        document = restoreFilters(parsed.data, values, { instruction, targetComponentId })
+        const bound = target?.type === "structure" ? replayPageDefaults(redacted, parsed.data) : redacted.values
+        const values = removing ? new Map([...bound].filter(([, { kind, owner }]) =>
+            (kind === "query" || kind === "having" || kind === "sql" ? parsed.data.queries : parsed.data.components).some(({ id }) => id === owner),
+        )) : bound
+        // A uniquely planned count may replace its own filters. This never narrows
+        // validation to a single component or skips the rest of the document.
+        document = workspaceDocumentSchema.parse(restoreFilters(parsed.data, values, {
+            instruction, targetComponentId: targetComponentId ?? plannedCountId,
+        }))
     } catch {
         return { issues: [{ code: "invalid_filter", path: ["queries"], message: "请保留原筛选占位符与其查询、字段和运算的绑定。" }] }
     }
@@ -132,13 +138,17 @@ export function unconfirmedQueryValue(
     sources: WorkspaceBindingSources, request: DraftRequest, targetComponentId?: string,
 ): WorkspaceDraftIssue | undefined {
     const statements = [request.instruction, ...(request.clarification?.split("\n").reverse() ?? []), request.goal].filter((item): item is string => !!item)
+    const originalSql = (query: WorkspaceQuery) => {
+        const token = query.sql && protectedValues.get(query.sql)
+        return token && token.kind === "sql" ? { ...query, sql: String(token.value) } : query
+    }
     if (proposed.version === 2) {
         for (const [index, component] of proposed.components.entries()) {
             if (targetComponentId && component.id !== targetComponentId) continue
             if (component.type === "count" && component.filters?.length) {
                 const query = proposed.queries.find((item) => item.id === component.queryId)!
                 const source = sources.get(query.datasourceId)!
-                const { table } = resolveQueryTable(query, source.tables, source.engine, source.relations)
+                const { table } = resolveQueryTable(originalSql(query), source.tables, source.engine, source.relations)
                 for (const [position, filter] of component.filters.entries()) {
                     if (typeof filter.value === "string" && protectedValues.has(filter.value)) continue
                     const path = ["components", index, "filters", position, "value"]
@@ -151,13 +161,14 @@ export function unconfirmedQueryValue(
                     return { code: "unconfirmed_filter_value", path, message: "请根据用户原文或该字段的授权说明确认实际存储值。" }
                 }
             }
-            if (component.type !== "table") continue
-            for (const [position, control] of (component.controls ?? []).entries()) {
+            if (component.type === "placeholder") continue
+            const local = component.type === "table" ? component.controls ?? [] : []
+            for (const [position, control] of [...local, ...(component.pageFilters ?? [])].entries()) {
                 const { defaultValue: value, field } = control
                 if (value === undefined || protectedValues.has(value)) continue
                 if (confirmsControlDefault(statements, field, control.label, value)) continue
                 return {
-                    code: "unconfirmed_query_value", path: ["components", index, "controls", position, "defaultValue"],
+                    code: "unconfirmed_query_value", path: ["components", index, position < local.length ? "controls" : "pageFilters", position < local.length ? position : position - local.length, "defaultValue"],
                     message: `请确认字段「${field}」的初始筛选值，或指定不设置初始筛选。`,
                 }
             }
@@ -166,7 +177,11 @@ export function unconfirmedQueryValue(
     if (targetComponentId) return
     for (const [index, query] of proposed.queries.entries()) {
         const source = sources.get(query.datasourceId)!
-        const { table } = resolveQueryTable(query, source.tables, source.engine, source.relations)
+        const { table, dataset } = resolveQueryTable(originalSql(query), source.tables, source.engine, source.relations)
+        if (query.sql && !protectedValues.has(query.sql) && dataset && (dataset.parameters.length || /\bnull\b/i.test(query.sql)) &&
+            !statements.some(s => s.trim() === query.sql)) {
+            return { code: "unconfirmed_query_value", path: ["queries", index, "sql"], message: "请先确认 SQL 中使用的常量和筛选值。" }
+        }
         for (const clause of ["filters", "having"] as const) {
             for (const [position, filter] of (query[clause] ?? []).entries()) {
                 if (typeof filter.value === "string" && protectedValues.has(filter.value)) continue

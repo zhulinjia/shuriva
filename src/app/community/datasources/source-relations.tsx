@@ -8,7 +8,18 @@ import type { DatasourcePreferences, DatasourceTable } from "@shared/schemas/dat
 import { apiErrorMessage } from "@/services/api/http"
 import { previewFileRelation } from "@/services/api/file-datasources"
 
+export type RelationForm = {
+    open: boolean
+    targetName: string
+    mappings: FileRelationMapping["mappings"]
+    description: string
+}
+
+const empty: RelationForm = { open: false, targetName: "", mappings: [{ from: "", to: "" }], description: "" }
+
 type Props = {
+    draft?: RelationForm
+    onDraft: (value?: RelationForm) => void
     table: DatasourceTable
     fileSourceId?: string
     tables: DatasourceTable[]
@@ -18,22 +29,26 @@ type Props = {
 
 const selectClass = "h-9 min-w-0 w-full rounded-md border bg-background px-2 text-sm"
 
-export const SourceRelations = memo(function SourceRelations({ table, tables, relations, onChange, fileSourceId }: Props) {
-    const [showForm, setShowForm] = useState(false)
+export const SourceRelations = memo(function SourceRelations({ table, tables, relations, onChange, fileSourceId, draft = empty, onDraft }: Props) {
+    const showForm = draft.open
+    function toggleForm() {
+        const started = draft.targetName || draft.description || draft.mappings.some(pair => pair.from || pair.to)
+        onDraft(showForm && !started ? undefined : { ...draft, open: !showForm })
+    }
     const confirmed = relations.filter((relation) => relation.fromTable === table.name)
     const databaseRelations = table.relations ?? []
     return (
-        <section className="rounded-lg border bg-card p-4 md:p-5">
+        <section className="p-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
-                <div>
-                    <h2 className="font-medium">表关系</h2>
+                <div className="min-w-0 flex-1 basis-48">
+                    <h2 className="font-medium">已定义的关系</h2>
                     <p className="mt-1 text-xs text-muted-foreground">
                         {fileSourceId
                             ? "按字段匹配同一数据源中的两张表。保存关系后，工作台可以从每一行查找对应的目标记录。"
                             : "每次查询可使用同一数据源内的一条数据库外键或已确认的关系。关联字段类型须相容，并匹配目标表的完整主键。"}
                     </p>
                 </div>
-                <Button variant="outline" size="sm" onClick={() => setShowForm((value) => !value)}>
+                <Button variant="outline" size="sm" onClick={toggleForm}>
                     {showForm ? "取消添加" : "添加关系"}
                 </Button>
             </div>
@@ -97,13 +112,14 @@ export const SourceRelations = memo(function SourceRelations({ table, tables, re
                 )
             })}
             <AddRelationForm
-                open={showForm}
+                draft={draft}
+                onDraft={onDraft}
                 table={table}
                 tables={tables}
                 fileSourceId={fileSourceId}
                 onAdd={(relation) => {
                     onChange([...relations, relation])
-                    setShowForm(false)
+                    onDraft()
                 }}
             />
         </section>
@@ -111,18 +127,17 @@ export const SourceRelations = memo(function SourceRelations({ table, tables, re
 })
 
 function AddRelationForm({
-    open,
+    draft,
+    onDraft,
     table,
     tables,
     fileSourceId,
     onAdd,
-}: Pick<Props, "table" | "tables" | "fileSourceId"> & {
-    open: boolean
+}: Pick<Props, "table" | "tables" | "fileSourceId" | "onDraft"> & {
+    draft: RelationForm
     onAdd: (relation: Props["relations"][number]) => void
 }) {
-    const [targetName, setTargetName] = useState("")
-    const [mappings, setMappings] = useState([{ from: "", to: "" }])
-    const [description, setDescription] = useState("")
+    const { targetName, mappings, description } = draft
     const [error, setError] = useState("")
     const target = tables.find((item) => item.name === targetName)
     const preview = useMutation({
@@ -131,15 +146,15 @@ function AddRelationForm({
     const currentPreview = preview.variables?.relation.toTable === targetName && preview.variables.relation.mappings === mappings
     const stats = currentPreview ? preview.data : undefined
     const invalidTarget = stats && (stats.duplicateKeys > 0 || stats.emptyTargetKeys > 0)
+
     // Keep the draft and its preview when the user closes and reopens the form.
-    if (!open) return null
+    if (!draft.open) return null
 
     function selectTarget(next: string) {
-        setTargetName(next)
         const targetColumns = new Set(tables.find((item) => item.name === next)?.columns.map((column) => column.name))
         const matches = fileSourceId ? table.columns.filter((column) => targetColumns.has(column.name)) : []
         const suggested = matches.length === 1 ? matches[0].name : ""
-        setMappings([{ from: suggested, to: suggested }])
+        onDraft({ ...draft, targetName: next, mappings: [{ from: suggested, to: suggested }] })
         setError("")
     }
 
@@ -160,9 +175,6 @@ function AddRelationForm({
         }
         if (invalidTarget) return
         onAdd({ id: createClientId(), fromTable: table.name, toTable: target.name, mappings, description })
-        setMappings([{ from: "", to: "" }])
-        setDescription("")
-        setTargetName("")
         setError("")
     }
     return (
@@ -183,14 +195,14 @@ function AddRelationForm({
                     ))}
                 </select>
             </label>
-            <RelationMappings table={table} target={target} mappings={mappings} onChange={setMappings} />
+            <RelationMappings table={table} target={target} mappings={mappings} onChange={next => onDraft({ ...draft, mappings: next })} />
             <label className="grid gap-1.5 text-sm">
                 关系说明（选填）
                 <Input
                     maxLength={1500}
-                    placeholder="例如：订单属于对应的客户"
+                    placeholder="例如，订单属于对应的客户"
                     value={description}
-                    onChange={(event) => setDescription(event.target.value)}
+                    onChange={(event) => onDraft({ ...draft, description: event.target.value })}
                 />
             </label>
             {error && (

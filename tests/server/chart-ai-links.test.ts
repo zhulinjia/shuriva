@@ -8,7 +8,7 @@ import { mergeInsertion } from "../../server/workspaces/editing/insertion.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assistantInput, scriptedDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const source = {
@@ -38,37 +38,51 @@ const patch = (links: unknown, componentId = "sales") => ({
 })
 const action = { kind: "update", targetId: "sales", aspect: "links" } as const
 
-test("link creation and incremental edits bind explicit IDs without changing queries or other settings", async () => {
-    const created = await scriptedDraft(source, { datasourceIds: [id], instruction: "按地区显示销售额，点击联动明细和走势" },
-        "create", () => original, "data")
-    assert.deepEqual(created, original)
+test("the model cannot add chart targets through creation or an incremental plan", async () => {
+    await assert.rejects(scriptedDraft(source, { datasourceIds: [id], instruction: "按地区显示销售额，点击联动明细和走势" },
+        "create", () => original, "data"))
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), /private-caption/)
-            const { components } = input as { components: { links?: string[]; linkTargets?: string[] }[] }
-            assert.deepEqual(components[0]?.links, links)
-            assert.deepEqual(components[0]?.linkTargets, links)
-            assert.deepEqual(components[2]?.linkTargets, [])
+            assert.doesNotMatch(JSON.stringify(input), /private-caption|linkTargets/)
             return toolCall("plan_workspace", { actions: [action] })
         },
-        async request(input) {
-            assert.doesNotMatch(JSON.stringify(input), /private-caption/)
-            const { results } = input as MockContext
-            if (!results.length) return toolCall("describe_workspace", {})
-            assert.match(JSON.stringify(results), /"links":\["list","peer"\]/)
-            return toolCall("propose_workspace", { mode: "operations", candidate: patch(["list"]) })
-        },
+        async request() { throw Error("No generic fallback") },
     }))
     const [block] = await assistant.turn(assistantInput(task), turnOptions)
-    assert.ok(block?.kind === "draft")
-    assert.deepEqual(block.document, { ...original, components: [{ ...chart, links: ["list"] }, table, peer] })
-    assert.deepEqual(describeVersionChanges(original, block.document), ["「地区销售」调整了图表联动，现有 1 个目标"])
-    assert.ok(!matchesPlan(original, block.document, { actions: [{ ...action, aspect: "presentation" }] }))
+    assert.equal(block?.kind, "question")
     for (const empty of [null, []]) {
         const cleared = prepareWorkspaceEdit(original, patch(empty))
         assert.ok(cleared && matchesPlan(original, cleared.document, { actions: [action] }))
         assert.deepEqual(cleared.document, { ...original, components: [chart, table, peer] })
         assert.deepEqual(describeVersionChanges(original, cleared.document), ["「地区销售」取消图表联动"])
+    }
+})
+
+test("row details keep legacy documents readable and cannot redirect another block", async () => {
+    const keyed = { ...source, describe: async () => ({
+        ...await source.describe(),
+        tables: [{ name: "data", columns: [{ name: "city", type: "TEXT", primaryKeyPosition: 1 }, { name: "amount", type: "INTEGER" }] }],
+    }) }
+    for (const linkFromId of [undefined, chart.id, peer.id]) {
+        const before = linkFromId ? [peer.id] : links
+        const current = workspaceV2DocumentSchema.parse({ ...original, components: [{ ...chart, links: before }, table, peer] })
+        const assistant = new WorkspaceAssistant(keyed, () => ({
+            async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "addRowDetail", targetId: table.id, linkFromId }] }) },
+            async request() { throw Error("No independent query or second model decision is needed") },
+        }))
+        const [block] = await assistant.turn(assistantInput({ ...task, current, instruction: "联动地区明细并能查看所选行" }), turnOptions)
+        if (linkFromId) {
+            assert.equal(block?.kind, "question")
+            continue
+        }
+        assert.ok(block?.kind === "draft" && block.document.version === 2)
+        assert.deepEqual(block.document.queries, original.queries)
+        assert.deepEqual(block.document.components.slice(0, 3), [
+            { ...chart, links: linkFromId ? [peer.id, table.id] : links }, table, peer,
+        ])
+        const detail = block.document.components.at(-1)
+        assert.ok(detail?.type === "detail" && detail.queryId === table.queryId)
+        assert.deepEqual(detail.rowFrom, { componentId: table.id, keyField: "city" })
     }
 })
 
@@ -97,7 +111,7 @@ test("removing a target retires only its own links and never rewrites surviving 
     assert.deepEqual(original.components[0], { ...chart, links })
 })
 
-test("copies retain outgoing links, replacements preserve omitted links, insertion remaps local collisions", async () => {
+test("copies drop outgoing links, replacements preserve omitted links, insertion remaps local collisions", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "copy", targetId: "sales" }] }) },
         async request() { throw Error("Copy is compiled locally") },
@@ -106,7 +120,7 @@ test("copies retain outgoing links, replacements preserve omitted links, inserti
     assert.ok(copy?.kind === "draft")
     const copied = copy.document.components[1]
     assert.ok(copied?.type === "chart")
-    assert.deepEqual(copied, { ...chart, links, title: copied.title, id: copied.id })
+    assert.deepEqual(copied, { ...chart, title: copied.title, id: copied.id })
     const renamed = await scriptedDraft(source, task, "replace", (visible) => {
         const document = visible as typeof original
         const item = document.components[0]!
@@ -137,7 +151,7 @@ test("link updates reject non-chart origins, duplicate, hidden, self and chained
     }))
     const [block] = await assistant.turn(assistantInput({ ...task, instruction: "走势再联动明细" }), turnOptions)
     assert.ok(block?.kind === "question")
-    assert.match(block.text, /串联/)
+    assert.match(block.text, /单独/)
     for (const changes of [{ datasourceId: randomUUID() }, { table: "elsewhere" }]) {
         const initial = workspaceV2DocumentSchema.parse({ ...original, queries: [grouped, { ...rows, ...changes }],
             components: [chart, table, peer] })

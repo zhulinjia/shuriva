@@ -34,7 +34,7 @@ function withConnection<T>(pool: Pool, signal: AbortSignal | undefined, operatio
     if (pool.waitingCount >= 16) throw new ServiceError("rate_limited", "数据源连接繁忙，请稍后重试。")
     return withReadTransaction(
         () => pool.connect(),
-        (c) => c.query("BEGIN READ ONLY"),
+        (c) => c.query("BEGIN READ ONLY; SET LOCAL search_path = pg_catalog"),
         (c) => c.query("ROLLBACK"),
         (c, broken) => c.release(broken),
         operation,
@@ -48,8 +48,12 @@ export function describePostgres(source: PostgresDatasource, pool: Pool, detaile
             groupColumns(
                 (
                     await client.query<ColumnRow>(
-                        `SELECT table_name, column_name, data_type FROM information_schema.columns
-       WHERE table_schema = $1 ORDER BY table_name, ordinal_position LIMIT ${MAX_COLUMNS + 1}`,
+                        `SELECT c.table_name, c.column_name, c.data_type, t.table_type,
+       (c.is_generated = 'ALWAYS') AS is_generated, EXISTS (SELECT 1 FROM pg_catalog.pg_class pc
+           JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace WHERE pn.nspname = c.table_schema
+           AND pc.relname = c.table_name AND pc.relkind = 'p') AS partitioned FROM information_schema.columns c
+       LEFT JOIN information_schema.tables t ON t.table_schema=c.table_schema AND t.table_name=c.table_name
+       WHERE c.table_schema = $1 ORDER BY c.table_name, c.ordinal_position LIMIT ${MAX_COLUMNS + 1}`,
                         [source.config.schema],
                     )
                 ).rows,
@@ -59,6 +63,12 @@ export function describePostgres(source: PostgresDatasource, pool: Pool, detaile
         try {
             const columns = await client.query<ColumnRow>(
                 `SELECT c.table_name, c.column_name, c.data_type, c.is_nullable, t.table_type,
+          (c.column_default IS NOT NULL) AS has_default, (c.is_generated = 'ALWAYS') AS is_generated,
+          (pc.relkind = 'p') AS partitioned,
+          EXISTS(SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid=pc.oid AND i.indisvalid
+              AND pa.attnum=ANY(i.indkey)) AS is_indexed,
+          EXISTS(SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid=pc.oid AND i.indisvalid
+              AND i.indisunique AND i.indpred IS NULL AND i.indnkeyatts=1 AND i.indkey[0]=pa.attnum) AS is_unique,
           LEFT(pg_catalog.obj_description(pc.oid, 'pg_class'), 1501) AS table_comment,
           LEFT(pg_catalog.col_description(pc.oid, pa.attnum), 1501) AS column_comment
          FROM information_schema.columns c

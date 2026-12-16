@@ -10,10 +10,9 @@ export type ChartProps = QueryBlockProps<"chart"> & {
     commitChart?: (chart: Chart) => void
     readOnly?: boolean
     pendingScript?: boolean
-    comparison?: ComparisonResult
+    comparison?: ComparisonResult & { unavailable: boolean; retry?: () => void }
     document?: Extract<WorkspaceDocument,{version:2}>
-    linked?: string
-    onLink?: (params?: WorkspaceRuntimeParams["link"], label?: string) => void
+    onPoint?: (params: NonNullable<WorkspaceRuntimeParams["link"]>, label: string) => void
     time?: ChartTime
     window?: CalendarWindow
     today: string

@@ -24,7 +24,7 @@ export function sameSqliteFile(left: FileIdentity, right: FileIdentity) {
 }
 
 /** Keep application metadata and imported snapshots outside user-supplied SQLite connections. */
-function resolveDatasourcePath(source: SqliteSource, storage: Pick<Storage, "dataDir">): string {
+export function resolveDatasourcePath(source: SqliteSource, storage: Pick<Storage, "dataDir">): string {
     const path = source.engine === "file" ? fileDatasourcePath(storage, source.id) : source.config.path
     if (!isAbsolute(path)) throw new ServiceError("conflict", "此历史连接使用相对路径，请重新绑定原数据库的绝对路径。", "sqlite_path_requires_rebind")
     const file = realpathSync(path)

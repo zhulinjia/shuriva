@@ -1,3 +1,5 @@
+import { tablePolicy } from "../shared/schemas/source-access.js"
+import { DatabaseService } from "./actions/database-service.js"
 import { RefundLedger } from "./actions/refund-ledger.js"
 import { RefundService } from "./actions/refund-service.js"
 import { PageExport } from "./actions/page-export.js"
@@ -11,7 +13,8 @@ import type { NoteDriver } from "./datasources/note-contracts.js"
 import { ReadActionCatalog } from "./actions/read-catalog.js"
 import { CreateOperations } from "./create-operation.js"
 import { AiSettingsStore } from "./ai/config-store.js"
-import { ConfiguredWorkspaceModel, testAiConnection } from "./ai/provider.js"
+import { SourceDescriptions } from "./ai/source-descriptions.js"
+import { ConfiguredWorkspaceModel, descriptionGenerator, testAiConnection } from "./ai/provider.js"
 import { WorkspaceAssistant } from "./ai/service.js"
 import { TransformTickets } from "./ai/transform-tickets.js"
 import { AiSettingsService } from "./ai/settings-service.js"
@@ -35,9 +38,13 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
     const sandbox = endpoint && validSandbox(endpoint) && workflows.reviewer === "local-operator"
     const refundLedger = sandbox || RefundLedger.exists(storage) ? new RefundLedger(storage) : undefined
     const { sources, fileImports, requireSource } = createDatasourceModule(storage, {
-        usesDatasource: (id) => workspaceStore.usesDatasource(id) || !!ledger?.usesDatasource(id) || !!refundLedger?.usesDatasource(id),
+        usesDatasource: (id): boolean => {
+            database.assertRemovable(id)
+            return workspaceStore.usesDatasource(id) || !!ledger?.usesDatasource(id) || !!refundLedger?.usesDatasource(id)
+        },
         lookupAliases: (id) => workspaceStore.lookupAliases(id),
     })
+    const database = new DatabaseService(storage, sources, requireSource, id => workspaceStore.revision(id), id => workspaceStore.requireWorkspace(id))
     const policy = options && new NotePolicy(options.pilot, requireSource, storage)
     const driver = options && (options.driver ?? new PostgresNoteDriver())
     const workflowPolicy = workflows && new WorkflowPolicy(workflows, requireSource, storage)
@@ -58,8 +65,10 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
     const exports = pages && workflows?.exports ? new PageExport(storage, pages.exportPage) : undefined
     const notes = new NoteService(policy && driver && ledger ? {
         policy, driver, ledger, workspace: (id) => workspaceStore.requireWorkspace(id),
+        restricted: (id, table) => !!tablePolicy(sources.policy(id), table),
     } : undefined)
     const recover = () => {
+        database.recover()
         ledger?.recoverPending()
         refundLedger?.recoverPending()
     }
@@ -70,6 +79,10 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
     }
     const config = new AiSettingsStore(storage)
     const settings = new AiSettingsService(config, testAiConnection)
+    const descriptions = new SourceDescriptions(sources, () => ({
+        version: JSON.stringify(settings.get()),
+        generate: descriptionGenerator(settings.select()),
+    }))
     const assistant = new WorkspaceAssistant(sources, (selection) => new ConfiguredWorkspaceModel(settings.select(selection)), {
         catalog, transformTickets,
         assertTransformRevision(workspace) {
@@ -85,8 +98,8 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
             settings.select(aiModel)
         },
     })
-    return { catalog, notes, exports, refunds, close, recover, operations: new CreateOperations(storage), sessions, sources,
-        fileImports, workspaces, transforms, transformTickets, settings, assistant }
+    return { catalog, database, notes, exports, refunds, close, recover, operations: new CreateOperations(storage), sessions, sources,
+        fileImports, workspaces, transforms, transformTickets, settings, assistant, descriptions }
 }
 
 export type Application = ReturnType<typeof createApplication>

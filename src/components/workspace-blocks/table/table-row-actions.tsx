@@ -1,4 +1,4 @@
-import { recordKey } from "./record-key"
+import { hasDisplayOverride, recordKey } from "./record-key"
 import type { ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { isSelectableParentKey, type WorkspaceRuntimeParams } from "@shared/schemas/workspace"
@@ -13,9 +13,10 @@ export type RelatedRows = {
     select: (parent?: WorkspaceRuntimeParams["parent"]) => void
 }
 
-export function RowActions({ row, relatedRows, controls, detailField, onDetail, children, transforms }: {
+export function RowActions({ row, relatedRows, controls, detailField, onDetail, children, component, history }: {
     row: WorkspaceQueryRow
-    transforms?: BlockConfig<"table">["transforms"]
+    history: boolean
+    component: BlockConfig<"table">
     relatedRows?: RelatedRows
     controls: Controls
     detailField?: string
@@ -34,7 +35,7 @@ export function RowActions({ row, relatedRows, controls, detailField, onDetail, 
                     type="button"
                     size="sm"
                     variant={active ? "secondary" : "outline"}
-                    aria-label={transforms?.some(({ target }) => target === relatedRows.keyField) ? "查看关联记录" : `查看关联记录：${parentKey}`}
+                    aria-label={history || hasDisplayOverride(component, relatedRows.keyField) ? "查看关联记录" : `查看关联记录：${parentKey}`}
                     aria-pressed={active}
                     onClick={() => relatedRows.select(active ? undefined : { key: parentKey, controls })}
                 >
@@ -47,7 +48,7 @@ export function RowActions({ row, relatedRows, controls, detailField, onDetail, 
                     size="sm"
                     variant="ghost"
                     aria-haspopup="dialog"
-                    aria-label={transforms?.some(({ target }) => target === detailField) ? "查看详情" : `查看详情：${detailKey}`}
+                    aria-label={history || hasDisplayOverride(component, detailField) ? "查看详情" : `查看详情：${detailKey}`}
                     onClick={(event) => onDetail(detailKey, event.currentTarget)}
                 >
                     查看详情

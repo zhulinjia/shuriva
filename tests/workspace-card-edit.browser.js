@@ -1,7 +1,10 @@
+import { setAutoRefresh } from "./fixtures/auto-refresh.js"
+
 export default async function runScenario(page, origin) {
     const context = await page.context().browser().newContext({ viewport: { width: 1440, height: 900 } })
     context.setDefaultTimeout(12_000)
     const view = await context.newPage()
+    await view.clock.install()
     view.setDefaultTimeout(10_000)
     const main = view.locator("#main-content")
     const button = (name) => main.getByRole("button", { name, exact: true })
@@ -110,8 +113,10 @@ export default async function runScenario(page, origin) {
         await firstRow.dispose()
         view.off("request", trackPreview)
         const workspacePath = "/api/workspaces/" + workspace.id
+        await setAutoRefresh(view, alert, 30)
         const refreshed = await submit(workspacePath + "/query", "POST",
-            () => alert.getByRole("button", { name: "重新查询" }).click(), (request) => request.postDataJSON().componentId === "alert")
+            () => view.clock.fastForward(31_000), (request) => request.postDataJSON().componentId === "alert")
+        await setAutoRefresh(view, alert, 0)
         const read = refreshed.request().postDataJSON()
         assert(read.componentId === "alert" && read.revision === workspace.revision, "Refresh must read the latest saved card")
         const refreshedCard = workspace.document.components.find((component) => component.id === "alert")

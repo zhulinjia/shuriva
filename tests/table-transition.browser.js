@@ -1,7 +1,9 @@
 import assert from "node:assert/strict"
+import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 import { openTable } from "./fixtures/table-page.js"
 
 export default async function tableTransition(page, origin) {
+    await page.clock.install()
     page.setDefaultTimeout(12_000)
     await page.setViewportSize({ width: 1440, height: 820 })
     const { button, cell, errors, writes } = await openTable(page, origin)
@@ -79,7 +81,7 @@ export default async function tableTransition(page, origin) {
             assert.deepEqual(await measure(), before)
             assert.ok(await original.evaluate((el) => el.isConnected))
             assert.ok(await button("下一页").isDisabled())
-            assert.ok(await button("重新查询").isDisabled())
+            assert.equal(await button("重新查询").count(), 0)
             assert.equal(await table.locator("[data-copy-column]").count(), 0)
         } finally {
             gate.release.resolve()
@@ -96,12 +98,22 @@ export default async function tableTransition(page, origin) {
     await table.getByLabel("搜索范围").selectOption("status")
     await transition(() => filter("open"), "SO-10")
     await total(10)
-    await transition(() => button("重新查询").click(), "SO-10")
+    await transition(() => button("下一页").click(), "SO-06")
+    await transition(async () => {
+        await button("立即刷新").click()
+        assert.ok(await button("立即刷新").isDisabled())
+    }, "SO-06")
+    await total(10)
+    assert.equal(await search.inputValue(), "open")
+    await transition(() => button("上一页").click(), "SO-10")
+    await setAutoRefresh(page, table, 30)
+    const tick = () => page.clock.fastForward(31_000)
+    await transition(tick, "SO-10")
     await total(10)
 
     // A retry of the same key may have both cached data and a previous error.
     const timeout = { status: 503, json: { code: "query_interrupted", error: "timeout" } }
-    await transition(() => button("重新查询").click(), null, timeout)
+    await transition(tick, null, timeout)
     await table.getByRole("alert").getByText(/仍显示上次结果/).waitFor()
     await transition(() => button("重试").click(), "SO-10")
     await total(10)
@@ -127,7 +139,7 @@ export default async function tableTransition(page, origin) {
         await startedCount.promise
         await total(10)
         denyCount = true
-        await button("重新查询").click()
+        await tick()
         await table.getByRole("alert").getByText(/没有权限/).waitFor()
     } finally {
         slowCount.resolve()

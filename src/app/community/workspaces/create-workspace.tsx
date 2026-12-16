@@ -1,4 +1,7 @@
 import { labelSources } from "@shared/datasource-labels"
+import type { WorkspaceDocument } from "@shared/schemas/workspace"
+import { SqlButton } from "./database/button"
+import { SqlHost } from "./database/host"
 import { useLayoutEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { useLocation } from "react-router"
@@ -21,6 +24,7 @@ type Props = {
     onPendingChange: (pending: boolean) => void
     onCreated: (draft: Extract<AssistantBlock, { kind: "draft" }>, answer: AssistantReply, ids: string[], model: AssistantTurn["aiModel"]) => void
     onDirtyChange: (dirty: boolean) => void
+    onSqlCreated: (document: WorkspaceDocument) => void
 }
 
 function useSourceSelection(initial: string[]) {
@@ -44,7 +48,7 @@ function modelIssue({ providers, options, current }: ReturnType<typeof useAiMode
     return null
 }
 
-export function CreateWorkspace({ inputs, onCreated, onDirtyChange, onPendingChange }: Props) {
+export function CreateWorkspace({ inputs, onCreated, onSqlCreated, onDirtyChange, onPendingChange }: Props) {
     const location = useLocation()
     const [start] = useState(() => inputs.readCreation(location.state?.request))
     const aiModel = useAiModelSelection(undefined, true, start.choice)
@@ -123,9 +127,11 @@ export function CreateWorkspace({ inputs, onCreated, onDirtyChange, onPendingCha
         }
     }
     return (
-        <>
+        <SqlHost value={{ sources: new Map(sources.entries.map(item => [item.id, item.name])), selected: sources.selectedIds[0],
+            disabled: turn.processing, apply: onSqlCreated }}>
             <CreateEntry
                 navigation={<MobileNavigation />}
+                databaseControl={<SqlButton />}
                 promptValue={prompt}
                 inputRef={inputRef}
                 selection={<>
@@ -218,6 +224,6 @@ export function CreateWorkspace({ inputs, onCreated, onDirtyChange, onPendingCha
                     }}
                 />
             )}
-        </>
+        </SqlHost>
     )
 }

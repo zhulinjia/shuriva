@@ -31,6 +31,7 @@ import { MobileNavigation } from "../layout/community-sidebar"
 import { WorkspaceLayoutEditor } from "./workspace-layout-editor"
 import { WorkspaceHistoryControls } from "./workspace-history-controls"
 import { WorkspaceTitle, type TitleEdit } from "./workspace-title"
+import { SqlHost } from "./database/host"
 import { EditReviewDialog } from "./edit-review"
 
 type CommitComponents = (components: Extract<WorkspaceDocument, { version: 2 }>["components"]) => void
@@ -51,7 +52,7 @@ export function LiveWorkspacesPage({
     onPendingChange: (pending: boolean) => void
     onDirtyChange: (dirty: boolean) => void
 }) {
-    const [generated, setGenerated] = useState<{ document: WorkspaceDocument; sourceIds: string[]; aiModel?: AiModelSelection; answer: AssistantReply } | null>(
+    const [generated, setGenerated] = useState<{ document: WorkspaceDocument; sourceIds: string[]; aiModel?: AiModelSelection; answer?: AssistantReply } | null>(
         null,
     )
     if (!selected) return <WorkspaceCatalog onCreate={() => onSelect("new")} onOpen={onSelect} />
@@ -61,6 +62,7 @@ export function LiveWorkspacesPage({
                 inputs={inputs}
                 onPendingChange={onPendingChange}
                 onCreated={({ document }, answer, sourceIds, aiModel) => setGenerated({ document, sourceIds, aiModel, answer })}
+                onSqlCreated={document => setGenerated({ document, sourceIds: document.queries.map(q => q.datasourceId) })}
                 onDirtyChange={onDirtyChange}
             />
         )
@@ -179,7 +181,11 @@ function WorkspaceEditor(props: WorkspaceEditorProps) {
     )
 
     return (
-        <>
+        <SqlHost value={draft?.version === 2 ? {
+            sources: sourceNames, document: draft, workspace: saved ? { id: saved.id, revision: saved.revision } : undefined,
+            disabled: !commitComponents || !!titleInput || session.saving,
+            apply(document) { if (session.applyGenerated(document)) assistant.tableEdited() },
+        } : null}>
             <WorkspaceSplitView sidebar={sidebar} sidebarCollapsed={sidebarCollapsed} minCanvasWidth={650}>
                 <div className="@container mx-auto w-full max-w-(--spacing-page) px-4 pb-3 max-[880px]:px-3">
                     <WorkspaceEditorToolbar
@@ -255,7 +261,7 @@ function WorkspaceEditor(props: WorkspaceEditorProps) {
                 onDiscardNew={onDiscardNew}
                 saveDraft={saveDraft}
             />
-        </>
+        </SqlHost>
     )
 }
 
@@ -337,7 +343,7 @@ function WorkspaceEditorToolbar({
         <>
             <div className="sticky top-0 z-10 -mx-2 flex flex-wrap items-center gap-x-2 gap-y-1 border-b bg-background px-2 py-2">
                 <div
-                    className="flex min-w-0 flex-1 items-center gap-2 @max-xl:data-[wide=true]:basis-full"
+                    className="flex min-w-[min(100%,18rem)] flex-1 items-center gap-2 @max-xl:data-[wide=true]:basis-full"
                     data-wide={dirty || editingTitle}
                 >
                     <MobileNavigation />

@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { uuidSchema } from "./identifiers.js"
+import { tableQueryParamsSchema, type TableQueryParams } from "./table-query.js"
 import { workspaceRuntimeParamsSchema } from "./workspace.js"
 
 const token = z.string().regex(/^[a-f0-9]{64}$/)
@@ -8,8 +9,18 @@ const preview = {
     sourceId: uuidSchema, sourceName: name, table: name,
     confirmation: token, expiresAt: z.int().positive(),
 }
+const pageSizeOnly = z.strictObject({ pageSize: tableQueryParamsSchema.shape.pageSize.unwrap() })
+
+export function workflowPageSupported(table: TableQueryParams | undefined): table is z.infer<typeof pageSizeOnly> | undefined {
+    if (table === undefined) return true
+    // Cleared table options may still be present as undefined before JSON serialization.
+    return !!table && pageSizeOnly.safeParse(Object.fromEntries(Object.entries(table).filter(([, value]) => value !== undefined))).success
+}
+
+export const workflowPageParamsSchema = workspaceRuntimeParamsSchema.pick({ controls: true, offset: true, orderBy: true })
+    .extend({ table: pageSizeOnly.optional() })
 const pageRequest = z.strictObject({
-    revision: z.int().positive(), params: workspaceRuntimeParamsSchema.omit({ parent: true, rowKey: true, table: true, chart: true, link: true }).optional(),
+    revision: z.int().positive(), params: workflowPageParamsSchema.optional(),
     idempotencyKey: uuidSchema,
 })
 const selection = z.strictObject({

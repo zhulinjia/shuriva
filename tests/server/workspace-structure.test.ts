@@ -91,6 +91,18 @@ test("removal retains shared queries until the last consumer is removed, includi
     assert.equal(edit([remove("list")], current), undefined, "cannot remove the trigger of an existing action")
 })
 
+test("an incremental row detail shares its parent query and cannot become a separate panel or a new read", () => {
+    const detail = { id: "detail", queryId: "users", title: "用户", type: "detail", rowFrom: { componentId: "list", keyField: "id" } }
+    const withDrawer = edit([add(detail)])
+    assert.ok(withDrawer)
+    assert.deepEqual(withDrawer.document.components, [...original.components, detail])
+    assert.deepEqual(withDrawer.document.queries, original.queries)
+    assert.equal(edit([add({ ...detail, panel: { id: "panel", title: "用户", mode: "dialog" } })]), undefined)
+    assert.equal(edit([add({ ...detail, layout: { width: "full" } })]), undefined)
+    assert.equal(edit([addQuery({ ...original.queries[0], id: "other" }), add({ ...detail, queryId: "other" })]), undefined)
+    assert.equal(edit([add({ ...detail, rowFrom: { componentId: "missing", keyField: "id" } })]), undefined)
+})
+
 test("a batch cannot detach linked components, leak their queries or silently remove dependent controls", () => {
     const details = { id: "details", table: "users", datasourceId, fields: ["id"] }
     const detail = { id: "detail", queryId: "details", title: "用户", type: "detail", rowFrom: { componentId: "list", keyField: "id" } }

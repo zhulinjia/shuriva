@@ -4,7 +4,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
-import { chartLinkTargets, workspaceV2DocumentSchema } from "@shared/schemas/workspace"
+import { workspaceV2DocumentSchema } from "@shared/schemas/workspace"
 import { chartTypeIssue, chartTypeNames, type ChartAppearance, type ChartTime, type ChartType } from "@shared/schemas/workspace-blocks/chart"
 import { ranges, units } from "./calendar"
 import type { ChartProps } from "./chart-block"
@@ -117,7 +117,6 @@ function DefaultTime({ time = { range: "all" }, fixed, change }: {
 
 export default function ChartSettings({ component, query, commitChart, document, close }: ChartProps & { close: () => void }) {
     const [draft, setDraft] = useState(component)
-    const targets = document ? chartLinkTargets(document, draft) : []
     const [error, setError] = useState("")
     function update(next: Chart) {
         setDraft(next)
@@ -162,21 +161,6 @@ export default function ChartSettings({ component, query, commitChart, document,
                         change={(time) => update({ ...draft, time })} />}
                     <SettingsFields chart={draft} query={query} update={update} />
                     <AnalysisSettings chart={draft} update={update} query={query} />
-                    {!!targets.length && <details open={!!draft.links?.length}>
-                        <summary className="cursor-pointer font-medium">点击图表联动</summary>
-                        <p className="my-2 text-caption text-muted-foreground">按横轴值筛选以下组件，保留各自原有条件。最多选择 6 项。</p>
-                        {targets.map((c) => {
-                            const links = draft.links ?? []
-                            const checked = links.includes(c.id)
-                            return <label key={c.id} className="flex min-h-8 items-center gap-2 wrap-anywhere">
-                                <Checkbox checked={checked} disabled={!checked && links.length >= 6} onCheckedChange={(value) => {
-                                    const next = value ? [...links, c.id] : links.filter((id) => id !== c.id)
-                                    update({ ...draft, links: next.length ? next : undefined })
-                                }} />
-                                {c.title}
-                            </label>
-                        })}
-                    </details>}
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t px-4 py-3">
                     {error && <p role="alert" className="mr-auto min-w-0 text-label text-destructive wrap-anywhere">{error}</p>}

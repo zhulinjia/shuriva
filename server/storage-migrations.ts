@@ -73,7 +73,7 @@ function verifyInstanceKey(db: Database.Database, codec: SecretCodec) {
     }
 }
 
-const currentVersion = 6
+const currentVersion = 7
 
 export function migrateStorage(db: Database.Database, codec: SecretCodec) {
     db.transaction(() => {
@@ -89,6 +89,17 @@ export function migrateStorage(db: Database.Database, codec: SecretCodec) {
             CREATE UNIQUE INDEX workspace_history_revision ON workspace_history(workspace_id, revision);
         `)
         if (version < 6) installTransformStorage(db)
+        if (version < 7) db.exec(`
+            CREATE TABLE IF NOT EXISTS datasource_baselines (
+                datasource_id TEXT PRIMARY KEY REFERENCES datasources(id) ON DELETE CASCADE,
+                encrypted_payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS datasource_rule_history (
+                datasource_id TEXT NOT NULL REFERENCES datasources(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL, encrypted_payload TEXT NOT NULL,
+                PRIMARY KEY (datasource_id, revision)
+            );
+        `)
         if (version < currentVersion) db.pragma(`user_version = ${currentVersion}`)
         expireReceipts(db)
     }).immediate()

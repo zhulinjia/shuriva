@@ -4,10 +4,14 @@ import { describeDataset } from "./tools/describe-dataset.js"
 import { listDatasets } from "./tools/list-datasets.js"
 import { listWorkspaceCapabilities } from "./tools/list-workspace-capabilities.js"
 import { queryDataset } from "./tools/query-dataset.js"
+import { proposeSql, validateQuery } from "./tools/propose-sql.js"
 import { describeWorkspace, proposeWorkspace } from "./tools/workspace.js"
 import type { WorkspaceToolContext, WorkspaceToolDefinition, WorkspaceToolEvent, WorkspaceToolResult } from "./tools/types.js"
 
+import { getBusinessRules, proposeBusinessRule } from "./tools/business-rules.js"
+
 export const MAX_WORKSPACE_TOOL_CALLS = 8
+
 const MAX_TOOL_INPUT_BYTES = 100_000
 const MAX_TOOL_RESULT_BYTES = 64_000
 const MAX_TOTAL_TOOL_RESULT_BYTES = 192_000
@@ -39,10 +43,11 @@ export class WorkspaceTools {
         this.#options = options
         const definitions = [
             listWorkspaceCapabilities,
-            ...(options.sources.length ? [listDatasets, describeDataset] : []),
+            ...(options.sources.length ? [listDatasets, describeDataset, getBusinessRules, proposeBusinessRule] : []),
             ...(options.describeWorkspace ? [describeWorkspace] : []),
             ...(options.propose && options.observedColumns ? [queryDataset] : []),
             ...(options.propose ? [proposeWorkspace] : []),
+            ...(options.describeSql ? [validateQuery, proposeSql] : []),
             ...extensions,
         ]
         for (const definition of definitions) {

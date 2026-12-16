@@ -74,6 +74,10 @@ const dialects = {
     },
 } satisfies Record<DatasourceEngine, SqlDialect>
 
+export function queryDialect(engine: DatasourceEngine) {
+    return dialects[engine]
+}
+
 export function quoteIdentifier(name: string, engine: DatasourceEngine) {
     return dialects[engine].quote(name)
 }

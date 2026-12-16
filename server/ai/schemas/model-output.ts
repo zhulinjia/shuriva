@@ -1,3 +1,4 @@
+import { kpiSchema } from "../../../shared/schemas/workspace-blocks/statistics.js"
 import { z } from "zod"
 import { installedCountDisplaySchema } from "../../../shared/schemas/count-display.js"
 import { countSchema } from "../../../shared/schemas/workspace.js"
@@ -5,6 +6,7 @@ import { countSchema } from "../../../shared/schemas/workspace.js"
 export const connectionReplySchema = z.object({ ok: z.literal(true) }).strict()
 
 export const countEditSchema = countSchema.pick({ title: true, filters: true }).partial().extend({
+    kpi: kpiSchema.nullish(),
     display: installedCountDisplaySchema.nullable().optional().describe("指定展示类型和属性，传 null 恢复普通计数展示。"),
 }).refine((edit) => Object.keys(edit).length > 0, { message: "请提供需要变更的属性。" })
 

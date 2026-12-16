@@ -19,8 +19,10 @@ export const describeDataset = {
             return {
                 name: column.name,
                 type: column.type,
+                ...(column.defaultVisible === false && { defaultVisible: false }),
+                ...(column.capabilities && { capabilities: column.capabilities }),
                 valueType,
-                controlOperators: valueType ? operators.filter((operator) => supportsWorkspaceControl(operator, valueType)) : [],
+                controlOperators: valueType && column.capabilities?.filter !== false ? operators.filter((operator) => supportsWorkspaceControl(operator, valueType)) : [],
                 nullable: column.nullable,
                 description: column.description?.slice(0, 350),
             }

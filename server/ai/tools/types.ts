@@ -36,6 +36,7 @@ export type WorkspaceToolSource = {
 }
 
 export type WorkspaceToolDataset = {
+    businessRules?: DatasourceTable["businessRules"]
     name: string
     kind?: DatasourceTable["kind"]
     description?: string
@@ -62,6 +63,7 @@ export type WorkspaceToolContext = {
     recordAction?(action: ReadAction): void
     recordPage?(id: string, table: string, columns: string[], relations: WorkspaceToolDataset["relations"]): void
     observedColumns?(id: string, table: string): ReadonlySet<string> | undefined
+    describeSql?(id: string, sql: string): WorkspaceToolResult<import("./propose-sql.js").SqlDescription>
     describeWorkspace?(): unknown
     propose?(input: import("../schemas/workspace-tool-input.js").Proposal): readonly WorkspaceDraftIssue[]
 }

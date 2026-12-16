@@ -9,6 +9,7 @@ export default async function runScenario(page, origin) {
     const dialog = view.getByRole("dialog")
     const assert = (condition, message) => { if (!condition) throw new Error(message) }
     const sourceName = "销售文件验收"
+    const sourceEntry = view.locator("li").filter({ hasText: sourceName }).getByRole("button", { name: "查看结构" })
     let stage = "login"
     async function checkRows(customerName, target = view) {
         const table = target.getByRole("table").filter({ has: target.getByRole("columnheader", { name: "客户名称" }) })
@@ -37,7 +38,7 @@ export default async function runScenario(page, origin) {
     }
     async function openSource() {
         await button("数据源").first().click()
-        await view.locator("li").filter({ hasText: sourceName }).getByRole("button", { name: "查看结构" }).click()
+        await sourceEntry.click()
     }
     async function replaceCustomers(csv) {
         await button("添加或替换文件").click()
@@ -49,11 +50,16 @@ export default async function runScenario(page, origin) {
 
     try {
         await signIn(view)
+        let schemaRequests = 0
+        const countSchemas = request => {
+            if (/\/api\/datasources\/[^/]+\/schema$/.test(new URL(request.url()).pathname)) schemaRequests++
+        }
+        view.on("request", countSchemas)
         await button("数据源").first().click()
         stage = "pick sheets and preview"
         assert(await button("导入本地文件").count() === 0, "File import must be available through the type selector")
         await button("添加数据源").click()
-        const form = view.getByRole("form", { name: "添加数据源" })
+        const form = dialog.getByRole("form", { name: "添加数据源" })
         await form.getByLabel("类型").selectOption("file")
         assert(await form.getByLabel("混合导入 CSV 和 Excel").count() === 0, "Both formats should work without a checkbox")
         await form.getByLabel("选择文件").setInputFiles([
@@ -74,11 +80,17 @@ export default async function runScenario(page, origin) {
         await view.setViewportSize({ width: 1440, height: 900 })
         await form.getByLabel("数据源名称").fill(sourceName)
         await form.getByRole("button", { name: "确认导入" }).click()
+        await dialog.waitFor({ state: "hidden" })
+        await sourceEntry.waitFor()
+        assert(schemaRequests === 0, "Listing and importing sources must not request a schema before opening a source")
+        view.off("request", countSchemas)
+        await sourceEntry.click()
         await view.getByRole("heading", { name: sourceName }).waitFor()
         const navigation = view.locator("main aside")
         await navigation.getByRole("button", { name: /^订单/ }).click()
         assert(await navigation.getByRole("button", { name: /^导入说明/ }).count() === 0, "Unselected sheet must not appear in the source")
         stage = "confirm relation"
+        await view.getByRole("tab", { name: "表关系" }).click()
         await button("添加关系").click()
         await view.getByLabel("目标表", { exact: true }).selectOption("客户")
         await view.getByLabel("第 1 组本表字段").selectOption("客户编号")
@@ -86,7 +98,7 @@ export default async function runScenario(page, origin) {
         await button("预览匹配").click()
         await view.getByText("来源共 5 行，已匹配 3 行，未匹配 1 行，关联字段为空 1 行。").waitFor()
         await button("确认添加关系").click()
-        await button("保存说明与范围").click()
+        await button("保存更改").click()
         await view.getByText("已保存，刷新页面后仍会保留。").waitFor()
         stage = "generate from the file source"
         await button("我的工作台").first().click()
@@ -151,8 +163,9 @@ export default async function runScenario(page, origin) {
         stage = "invalidate a removed relation"
         await openSource()
         await navigation.getByRole("button", { name: /^订单/ }).click()
+        await view.getByRole("tab", { name: "表关系" }).click()
         await button("移除关系").click()
-        await button("保存说明与范围").click()
+        await button("保存更改").click()
         await view.getByText("已保存，刷新页面后仍会保留。").waitFor()
         await openWorkspace()
         await view.getByRole("alert").first().waitFor()

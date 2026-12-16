@@ -6,12 +6,14 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Textarea } from "@/components/ui/textarea"
 import type { NoteTarget } from "@/services/api/note-action"
 import type { QueryContext } from "./use-workspace-component"
+import type { ActionPage } from "./action-page"
 import { useNoteAction } from "./use-note-action"
 
 type RenderRows = (button?: (row: WorkspaceQueryRow) => ReactNode) => ReactNode
 
-export function NoteActionRows({ binding, context, table, keyTransformed, enabledActionIds, onUpdated, children }: {
+export function NoteActionRows({ binding, context, table, page, keyTransformed, enabledActionIds, onUpdated, children }: {
     binding?: NoteBinding
+    page: ActionPage
     context: QueryContext
     table: string
     keyTransformed: boolean
@@ -32,14 +34,14 @@ export function NoteActionRows({ binding, context, table, keyTransformed, enable
     }
     const { id, revision } = context.scope.version
     const target = { workspaceId: id, revision, datasourceId: context.datasourceId, table, actionId: binding.id, keyField: binding.keyField }
-    return <SavedNoteRows key={`${id}:${revision}:${binding.id}`} target={target} keyTransformed={keyTransformed}
+    return <SavedNoteRows key={`${id}:${revision}:${binding.id}`} target={target} page={page} keyTransformed={keyTransformed}
         onUpdated={onUpdated}>{children}</SavedNoteRows>
 }
 
-function SavedNoteRows({ target, keyTransformed, onUpdated, children }: {
-    target: NoteTarget; keyTransformed: boolean; onUpdated(): void; children: RenderRows
+function SavedNoteRows({ target, page, keyTransformed, onUpdated, children }: {
+    target: NoteTarget; page: ActionPage; keyTransformed: boolean; onUpdated(): void; children: RenderRows
 }) {
-    const action = useNoteAction(target, onUpdated)
+    const action = useNoteAction(target, page, onUpdated)
     const { view, setView, busy } = action
     const trigger = useRef<HTMLButtonElement>(null)
     const input = useRef<HTMLTextAreaElement>(null)
@@ -61,10 +63,11 @@ function SavedNoteRows({ target, keyTransformed, onUpdated, children }: {
                 return (
                     <Button type="button" size="sm" variant="outline" aria-haspopup="dialog"
                         aria-label={keyTransformed ? "修改客服备注" : `修改客服备注：${key}`}
-                        disabled={view.step !== "idle" && !active}
+                        disabled={!page?.ready || busy || view.step !== "idle" && !active}
                         onClick={(event) => {
+                            if (!page?.ready) return
                             trigger.current = event.currentTarget
-                            setView({ step: "input", draft: { key, note: "" } })
+                            setView({ step: "input", draft: { key, note: "", row, pageId: page.id } })
                         }}>
                         修改客服备注
                     </Button>
@@ -84,12 +87,12 @@ function SavedNoteRows({ target, keyTransformed, onUpdated, children }: {
                                 新备注
                                 <Textarea ref={input} value={view.draft.note} autoComplete="off" disabled={busy}
                                     className="max-h-48 min-h-28 resize-y"
-                                    onChange={(event) => setView({ step: "input", draft: { key: view.draft.key, note: event.target.value } })} />
+                                    onChange={(event) => setView({ step: "input", draft: { ...view.draft, note: event.target.value } })} />
                             </label>
                             {view.error && <p role="alert" className="text-destructive">{view.error}</p>}
                             <DialogFooter>
                                 <Button variant="outline" disabled={busy} onClick={close}>取消</Button>
-                                <Button disabled={busy} onClick={() => void action.prepare()}>{busy ? "正在预检…" : "核对修改"}</Button>
+                                <Button disabled={busy || !page?.ready} onClick={() => void action.prepare()}>{busy ? "正在预检…" : "核对修改"}</Button>
                             </DialogFooter>
                         </>
                     )}
@@ -99,7 +102,7 @@ function SavedNoteRows({ target, keyTransformed, onUpdated, children }: {
                             <DialogFooter>
                                 <Button variant="outline" disabled={busy} onClick={close}>取消</Button>
                                 <Button variant="outline" disabled={busy} onClick={() => void action.finish("edit")}>返回修改</Button>
-                                <Button disabled={busy} onClick={(event) => {
+                                <Button disabled={busy || !page?.ready} onClick={(event) => {
                                     if (event.detail < 2) void action.finish("execute")
                                 }}>{busy ? "正在处理…" : "确认修改 1 条"}</Button>
                             </DialogFooter>
@@ -145,7 +148,7 @@ function NoteStatus({ action: { view, setView } }: { action: ReturnType<typeof u
             </div>
         )
     }
-    const message = view.step === "idle" ? view.message : view.step === "checking" ? "正在核对执行状态…"
+    const message = view.step === "idle" ? view.message : view.step === "submitting" ? "正在提交备注…" : view.step === "checking" ? "正在核对执行状态…"
         : view.step === "blocked" ? "无法读取执行编号，已暂停备注修改。请检查浏览器会话存储。" : undefined
     return message && <p role="status" className="px-4 py-2 text-label">{message}</p>
 }

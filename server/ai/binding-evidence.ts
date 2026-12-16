@@ -58,6 +58,9 @@ export class BindingEvidence {
 
     private retainQuery(query: WorkspaceQuery, source: WorkspaceBindingSource, fields: string[]) {
         const { datasourceId: id, table, lookup } = query
+        // Protected SQL reveals output names only. It is never evidence for
+        // another query's physical columns or relationships.
+        if (query.sql) return
         const aliases = new Set(lookup?.fields.map(({ as }) => as))
         for (const aggregate of query.aggregates ?? []) {
             aliases.add(aggregate.as)
@@ -97,6 +100,7 @@ export class BindingEvidence {
             if (current.version === 2) {
                 for (const component of current.components) {
                     if (component.type === "placeholder" || component.queryId !== query.id) continue
+                    for (const control of component.pageFilters ?? []) fields.push(control.field)
                     if (component.type === "count") {
                         for (const filter of component.filters ?? []) fields.push(filter.field)
                     }

@@ -1,17 +1,19 @@
 import { assertNoTransformCreate } from "../workspaces/transform-policy.js"
 import { createTransformPlan } from "./transform-plan.js"
+import { describeStatement } from "./tools/propose-sql.js"
 import type { TransformTickets } from "./transform-tickets.js"
 import { displayScope } from "./display-scope.js"
 import { visibleEdits } from "../../shared/recent-edits.js"
 import { formatTargets } from "./presentation-plan.js"
 import { publicAnalysis, publicChartTime } from "./chart-config.js"
 import { availableEdits } from "../../shared/schemas/workspace-blocks/capabilities.js"
-import { chartLinkTargets } from "../../shared/schemas/workspace.js"
+import { containingSubview } from "../../shared/workspace-subviews.js"
+import { describeSubview } from "./subview-plan.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
 import { createHash } from "node:crypto"
 import type { AssistantBlock, AssistantTurn } from "../../shared/schemas/assistant-turn.js"
 import { ServiceError } from "../errors.js"
-import { Candidates, describeForModel, prepareEditor, validateEditor } from "./candidates.js"
+import { Candidates, describeForModel, prepareEditor, publicRecordView, validateEditor } from "./candidates.js"
 import { AssistantEvidence } from "./evidence.js"
 import { aiFailure, cancellationFailure } from "./failure.js"
 import { prepareSources, type GenerationSources } from "./generation-sources.js"
@@ -113,7 +115,12 @@ export class WorkspaceAssistant {
         // A table picked in the structure browser narrows access. Authorize it against
         // the current AI projection in prepareSources before constructing any model context.
         const selectedTable = selection?.target ?? input.tableTarget
-        const editor = prepareEditor(input.editor, selectedTable)
+        // Saved mutation templates are inert admin settings, never assistant input or editable by a model.
+        const current = input.editor?.document
+        const templates = current?.version === 2 ? current.sqlActions : undefined
+        const scopedEditor = input.editor && current?.version === 2 && templates ?
+            { ...input.editor, document: { ...current, sqlActions: undefined } } : input.editor
+        const editor = prepareEditor(scopedEditor, selectedTable)
         const { count, protectedDraft } = editor
         // A table choice limits metadata access, not the destination of an edit.
         const canInsert = editor.remainder?.version === 2
@@ -140,13 +147,15 @@ export class WorkspaceAssistant {
         const candidates = new Candidates(editor, scope, { instruction: input.instruction, goal: history?.goal, clarification: history?.clarification })
         let continuingEdit = input.surface === "edit" && optionsForModel?.editing === true
         const tools = new WorkspaceTools({
+            describeSql: !count && scope.bindings.size ? (id, sql) =>
+                describeStatement(candidates.evidence.project(scope.bindings), id, sql) : undefined,
             sources: scope.toolSources(),
             getDataset: (id, table) => scope.getDataset(id, table),
             recordAction: (action) => candidates.evidence.recordAction(action),
             recordPage: (...page) => candidates.evidence.recordPage(...page),
             observedColumns: count ? undefined : (id, table) => candidates.evidence.observedColumns(id, table),
             describeWorkspace: protectedDraft.current ? () => count
-                ? { component: count.component, query: count.query, lookupTarget: scope.targetSource(count.query.datasourceId, count.query.table, count.query.lookup).lookupTarget }
+                ? { component: describeForModel(count.current).components.find(c => c.id === count.component.id), query: count.query, lookupTarget: scope.targetSource(count.query.datasourceId, count.query.table, count.query.lookup).lookupTarget }
                 : describeForModel(protectedDraft.current)
                 : canInsert ? () => ({ version: 2, queries: [], components: [], insertionOnly: true }) : undefined,
             propose: scope.bindings.size ? (proposal) => {
@@ -173,19 +182,35 @@ export class WorkspaceAssistant {
             selection: selectedTable, page: selection?.page,
         }
         const visible = protectedDraft.current
+        // A nested list is part of its owner, never a second top-level editing target.
+        const roots = visible?.version === 2 ? visible.components.filter(c => !containingSubview(visible, c)) : []
         const planning = model.planEdit && visible?.version === 2 && !count && !editor.remainder ? {
-            capabilities: availableEdits(visible.components), fields: formatTargets(visible),
+            capabilities: Object.fromEntries(Object.entries(availableEdits(roots, visible))
+                .map(([id, operations]) => {
+                    const item = roots.find(c => c.id === id)
+                    const enabled = item?.type === "chart" || item?.type === "metric" || item?.type === "count"
+                    return [id, [...operations.filter(op => op !== "links"), ...enabled ? ["subview"] : []]]
+                })), fields: formatTargets({ ...visible, components: roots }),
+            actionBindings: visible.actions?.map(({ id, operation, trigger }) => ({
+                actionId: id, targetId: trigger.componentId, operation,
+            })),
             recentEdits: !selection && input.editor?.kind === "saved" ? visibleEdits(input.editor, visible) : undefined,
             purpose: "edit_plan", instruction: context.instruction, goal: context.goal, clarification: context.clarification,
             displayRules: display.displayRules,
             pendingDisplay: partial && { targetId: partial.targetId, field: partial.field, missing: partial.conditions ? "result" : "conditions" },
             previousInstruction: context.previousInstruction, question: context.question,
-            components: visible.components.map((item) => ({
+            components: roots.map((item) => ({
                 id: item.id, type: item.type, title: item.title, ...(item.type === "chart" && { chartType: item.chartType }),
+                ...(item.type === "table" && item.recordView && { recordView: publicRecordView(item.recordView) }),
+                ...(item.type === "detail" && item.rowFrom && { rowDetailOf: item.rowFrom.componentId }),
+                ...(item.type !== "placeholder" && item.panel && { panel: {
+                    id: item.panel.id, title: item.panel.title, mode: item.panel.mode, tab: item.panel.tab,
+                } }),
                 ...(item.type === "chart" && item.time && { time: publicChartTime(item.time) }),
                 ...(item.type === "chart" && item.splitBy && { splitBy: item.splitBy }),
                 ...(item.type === "chart" && item.analysis && { analysis: publicAnalysis(item.analysis) }),
-                ...(item.type === "chart" && { links: item.links, linkTargets: chartLinkTargets(visible, item).map((target) => target.id) }),
+                ...((item.type === "chart" || item.type === "count" || item.type === "metric") && !item.subview &&
+                    { subview: describeSubview(visible, item.id) }),
             })),
         } : undefined
         const tickets = this.#dependencies.transformTickets
@@ -202,6 +227,18 @@ export class WorkspaceAssistant {
         // Questions from validators and from the model resume through the same
         // scoped reference. Question text is context only, never filter evidence.
         for (const block of blocks) {
+            if (block.kind === "draft" && block.document.version === 2) {
+                delete block.document.sqlActions
+                if (block.mode === "edit" && templates) {
+                    if (templates.some(item => !block.document.queries.some(query => query.datasourceId === item.datasourceId))) {
+                        return [{ kind: "question" as const, text: "移除该数据源前，请先从 SQL 编辑器中移除对应的操作模板。", options: [] }]
+                    }
+                    block.document.sqlActions = templates
+                }
+            }
+            if (block.kind === "sql" && input.editor?.kind === "saved") {
+                block.workspace = { id: input.editor.workspaceId, revision: input.editor.revision }
+            }
             if (block.kind === "question") {
                 const next = candidates.displayQuestion && { anchor: displayAnchor(), ...candidates.displayQuestion }
                 if (next) block.privateContext = true

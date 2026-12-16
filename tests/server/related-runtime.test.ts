@@ -12,6 +12,7 @@ import { changedBindingQueries } from "../../server/workspaces/bindings.js"
 import { WorkspaceService } from "../../server/workspaces/service.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { VERSION_DISPLAY_HEADER, VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
 import { workspaceDocumentSchema, type WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
@@ -379,4 +380,74 @@ test("logout during binding validation prevents both a create receipt and a work
     const { id, revision } = created.json<{ id: string; revision: number }>()
     await revoke(token, "PUT", "/api/workspaces/" + id, { revision, document: { ...document, title: "不应保存" } })
     assert.deepEqual(store.requireWorkspace(id), created.json())
+})
+
+test("linked parent selection keeps the chart, parent and child conditions in saved reads, totals and previews", async t => {
+    const { devices, jobs, draft, post, preview, save, datasourceId, app, headers, sources, preferences } = await setup(t)
+    const regions = { id: "regions", datasourceId, table: "devices", fields: ["region", "n"], groupBy: ["region"],
+        aggregates: [{ field: "asset", fn: "count", as: "n" }], filters: [{ field: "asset", operator: "lt", value: 3 }] }
+    const chart = { id: "distribution", type: "chart", chartType: "bar", title: "区域设备", queryId: regions.id,
+        xField: "region", yField: "n", links: [devices.id],
+        pageFilters: [{ id: "deviceName", field: "label", label: "名称", operator: "eq", valueType: "text" }] }
+    const document = { ...draft, queries: [...draft.queries, regions], components: [chart, ...draft.components] }
+    const saved = await save({ document, initialDocument: { ...document, title: "旧版" } })
+    assert.equal(saved.statusCode, 201, saved.body)
+    const { id, revision } = saved.json<{ id: string; revision: number }>()
+    const url = "/api/workspaces/" + id + "/query"
+    const read = (params: object) => post(url, { componentId: jobs.id, revision, params })
+    const east = { componentId: chart.id, value: "East", controls: { deviceName: "A" } }
+    const west = { ...east, value: "West" }
+    const historical = await app.inject({
+        method: "POST", url: "/api/workspaces/" + id + "/versions/query",
+        headers: { ...headers, [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: randomUUID() },
+        payload: { revision, targetRevision: 0, componentId: jobs.id, params: { parent: { key: 1, link: east } } },
+    })
+    assert.equal(historical.statusCode, 400)
+    for (const [parent, expected, total] of [
+        [{ key: 1, link: east }, first, 2],
+        [{ key: 1, link: west }, empty, 0],
+        [{ key: 1, link: { ...east, controls: { deviceName: "B" } } }, empty, 0],
+        [{ key: 2, link: west }, other, 1],
+        [{ key: 2, link: west, controls: { area: "East" } }, empty, 0],
+        [{ key: 4, link: { ...east, controls: { deviceName: "C" } } }, empty, 0],
+    ] as const) {
+        const params = { parent }
+        const [rows, count, scratch] = await Promise.all([read(params), app.inject({
+            method: "POST", url, headers: { ...headers, "x-shuriva-page-info": "total" },
+            payload: { componentId: jobs.id, revision, params },
+        }), preview(document, params)])
+        assert.deepEqual(rows.json(), expected)
+        assert.deepEqual(scratch.json(), expected)
+        assert.deepEqual(count.json(), { total })
+    }
+    for (const params of [{ link: east, ...selection },
+        { parent: { key: 1, link: { ...east, controls: { area: "East" } } } },
+        { parent: { key: 1, link: { ...east, componentId: devices.id } } }]) {
+        assert.equal((await read(params)).statusCode, 400)
+    }
+    await sources.updateMetadata(datasourceId, { ...preferences, access: { tables: [
+        { name: "devices", columns: [{ name: "region", filter: false }] },
+    ] } })
+    assert.ok([400, 403].includes((await read({ parent: { key: 1, link: east } })).statusCode))
+})
+
+test("chart selection narrows a pivot before grouping and counts the filtered groups", async t => {
+    const { datasourceId, save, post, headers, app } = await setup(t)
+    const base = { datasourceId, table: "devices", aggregates: [{ field: "asset", fn: "count", as: "n" }] }
+    const chart = { id: "regions", title: "区域", queryId: "areas", type: "chart", chartType: "bar",
+        xField: "region", yField: "n", links: ["pivot"] }
+    const table = { id: "pivot", title: "状态", type: "table", queryId: "groups",
+        recordView: { kind: "pivot", rowField: "region", columnField: "label", valueField: "n" } }
+    const saved = await save({ version: 2, title: "透视", components: [chart, table], queries: [
+        { ...base, id: "areas", groupBy: ["region"], fields: ["region", "n"] },
+        { ...base, id: "groups", groupBy: ["region", "label"], fields: ["region", "label", "n"],
+            filters: [{ field: "enabled", operator: "eq", value: 1 }] },
+    ] })
+    assert.equal(saved.statusCode, 201, saved.body)
+    const { id, revision } = saved.json<{ id: string; revision: number }>()
+    const url = "/api/workspaces/" + id + "/query"
+    const payload = { componentId: table.id, revision, params: { link: { componentId: chart.id, value: "East" } } }
+    assert.deepEqual((await post(url, payload)).json(), { rows: [{ region: "East", label: "A", n: 1 }], hasMore: false })
+    const total = await app.inject({ method: "POST", url, headers: { ...headers, "x-shuriva-page-info": "total" }, payload })
+    assert.deepEqual(total.json(), { total: 1 })
 })

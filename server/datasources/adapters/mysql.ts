@@ -12,7 +12,7 @@ import type { ColumnRow, KeyRow } from "../metadata.js"
 
 type MysqlDatasource = Extract<Datasource, { engine: "mysql" }>
 
-export function createMysqlPool(source: MysqlDatasource) {
+export function createMysqlPool(source: MysqlDatasource, snapshot = false) {
     const { host, port, database, user, password, ssl } = source.config
     // mysql2 does not reliably pass IP literals to its TLS identity check.
     if (ssl && isIP(host)) throw new Error("MySQL TLS requires a DNS hostname")
@@ -21,7 +21,8 @@ export function createMysqlPool(source: MysqlDatasource) {
         maxIdle: 2,
         idleTimeout: 30_000,
         queueLimit: 16,
-        dateStrings: ["DATE"],
+        dateStrings: snapshot ? true : ["DATE"],
+        jsonStrings: snapshot,
         host,
         port,
         database,
@@ -57,8 +58,11 @@ export async function describeMysql(source: MysqlDatasource, pool?: Pool, detail
         const basic = async () => {
             const [rows] = await connection.execute<(ColumnRow & RowDataPacket)[]>(
                 {
-                    sql: `SELECT table_name AS table_name, column_name AS column_name, data_type AS data_type FROM information_schema.columns
-          WHERE table_schema = ? ORDER BY table_name, ordinal_position LIMIT ${MAX_COLUMNS + 1}`,
+                    sql: `SELECT c.table_name AS table_name, c.column_name AS column_name, c.data_type AS data_type,
+          (COALESCE(c.generation_expression, '') <> '') AS is_generated,
+          t.table_type AS table_type FROM information_schema.columns c
+          LEFT JOIN information_schema.tables t ON t.table_schema=c.table_schema AND t.table_name=c.table_name
+          WHERE c.table_schema = ? ORDER BY c.table_name, c.ordinal_position LIMIT ${MAX_COLUMNS + 1}`,
                     timeout: 7000,
                 },
                 [source.config.database],
@@ -72,6 +76,14 @@ export async function describeMysql(source: MysqlDatasource, pool?: Pool, detail
                 {
                     sql: `SELECT c.table_name AS table_name, c.column_name AS column_name, c.data_type AS data_type,
           c.is_nullable AS is_nullable, t.table_type AS table_type,
+          (c.column_default IS NOT NULL) AS has_default, (COALESCE(c.generation_expression, '') <> '') AS is_generated,
+          EXISTS(SELECT 1 FROM information_schema.statistics s WHERE s.table_schema=c.table_schema
+              AND s.table_name=c.table_name AND s.column_name=c.column_name) AS is_indexed,
+          EXISTS(SELECT 1 FROM information_schema.statistics s WHERE s.table_schema=c.table_schema
+              AND s.table_name=c.table_name AND s.column_name=c.column_name AND s.non_unique=0
+              AND s.sub_part IS NULL AND NOT EXISTS(SELECT 1 FROM information_schema.statistics p
+                WHERE p.table_schema=s.table_schema AND p.table_name=s.table_name AND p.index_name=s.index_name
+                AND p.seq_in_index>1)) AS is_unique,
           CASE WHEN t.table_type = 'VIEW' THEN NULL ELSE LEFT(t.table_comment, 1501) END AS table_comment,
           LEFT(c.column_comment, 1501) AS column_comment
           FROM information_schema.columns c

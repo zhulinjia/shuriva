@@ -11,18 +11,11 @@ import type { TransformCandidate } from "@shared/schemas/transform-edit"
 import { useRuntimeGeneration } from "./use-display"
 import { TransformHost } from "./host"
 import { foreground, privateKey, runtimeVersion, transformScheduler, watchRuntime } from "./runtime"
-import { checkSyntax, trialError, tryTransform, type Trial, type TrialTarget } from "./trial"
+import { targetFields, checkSyntax, trialError, tryTransform, type Trial, type TrialTarget } from "./trial"
 
 type EditorProps = TrialTarget & { updatedAt: number; close: (applied?: boolean) => void; refresh: () => void; ready: boolean }
 type FieldProps = EditorProps & { field: string; candidate?: TransformCandidate }
 type Action = "check" | "trial" | "apply" | "remove" | "pause"
-
-function targetFields({ context, component }: TrialTarget) {
-    if (component.type === "metric") return [component.field]
-    if (component.type === "chart") return [component.yField, component.xField].filter((field) => transformOutput(component, field))
-    const fields = context.document.queries.find((q) => q.id === component.queryId)?.fields ?? []
-    return fields.filter((field) => component.type !== "table" || !component.columns?.some((c) => c.field === field && c.hidden))
-}
 
 export default function TransformEditor({ finalFocus, ...props }: EditorProps & { finalFocus?: RefObject<HTMLButtonElement | null> }) {
     const { component, close } = props

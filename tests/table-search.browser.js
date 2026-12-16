@@ -68,8 +68,10 @@ export default async function tableSearch(page, origin) {
     assert.deepEqual(reads.at(-1).table.search, { fields: ["name", "status"], value: "Gamma" })
     assert.ok(await search.evaluate((input) => input === document.activeElement))
     assert.equal(await button("移除 2 列 搜索 Gamma").count(), 0)
-    await button("清空搜索").click()
+    assert.equal(await button("恢复默认查询").count(), 0)
+    await search.fill("")
     await cell("Alpha").waitFor()
+    assert.equal(reads.at(-1).table?.search, undefined)
     await scope.selectOption("name")
     await search.fill("Beta")
     await button("执行搜索").click()
@@ -110,6 +112,14 @@ export default async function tableSearch(page, origin) {
             { join: "and", rules: [{ field: "name", operator: "contains", values: ["Gamma"] }] },
         ],
     })
+    const filters = reads.at(-1).table.where
+    await search.fill("Gamma")
+    await search.press("Enter")
+    await cell("Gamma").waitFor()
+    await button("清空搜索").click()
+    await cell("Beta").waitFor()
+    assert.deepEqual(reads.at(-1).table.where, filters)
+    assert.equal(reads.at(-1).table.search, undefined)
     await button("移除 状态 属于 完成").click()
     await cell("Gamma").waitFor()
     await button("移除 姓名 包含 Gamma").click()

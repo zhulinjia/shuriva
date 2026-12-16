@@ -1,3 +1,4 @@
+import { subviewOf } from "@shared/workspace-subviews"
 import { useTransformProposal } from "./runtime/transforms/use-proposal"
 import { recordEdit } from "@shared/recent-edits"
 import { useQueryClient } from "@tanstack/react-query"
@@ -176,6 +177,15 @@ export function useWorkspaceAssistant(options: AssistantOptions) {
                 if (candidate.presentation === "live") clearSubmitted()
                 return
             }
+            const recentView = document.components.find(item => {
+                const view = subviewOf(item)
+                if (!view || item.type === "placeholder") return false
+                const prior = draft.components.find(c => c.id === item.id)
+                return JSON.stringify(prior) !== JSON.stringify(item) ||
+                    JSON.stringify(draft.queries.find(q => q.id === item.queryId)) !==
+                    JSON.stringify(document.queries.find(q => q.id === item.queryId))
+            })
+            const view = subviewOf(recentView)
             function apply() {
                 context.clear()
                 if (display && display.action !== "mixed") {
@@ -204,6 +214,8 @@ export function useWorkspaceAssistant(options: AssistantOptions) {
                     const task = [context.next?.goal, context.next?.clarification, text].filter(Boolean).join("\n")
                     const changes = saved.document.components.flatMap((item) => {
                         const before = editor.document.components.find(({ id }) => id === item.id)
+                        const view = subviewOf(item)
+                        if (view) return recentView?.id === item.id ? ["调整组件 " + view.ownerId + " 的私有明细 " + view.mode] : []
                         if (!before) return [`新增 ${item.type} ${item.id}`]
                         if (item.type === "chart" && before.type === "chart" && before.chartType !== item.chartType) {
                             return [`图表 ${item.id} 从 ${before.chartType} 改为 ${item.chartType}`]
@@ -218,6 +230,7 @@ export function useWorkspaceAssistant(options: AssistantOptions) {
                 if (changed && presentationEdit) return
                 const feedback = !changed
                     ? "工作台配置没有变化。"
+                    : view ? `已更新「${document.components.find(c => c.id === view.ownerId)?.title}」的明细。点击${view.event === "point" ? "图表数据点" : "查看明细"}即可打开${view.mode === "drawer" ? "侧边栏" : "弹窗"}。`
                     : target ? selectedCountFeedback(editor.document, document, target.id) : "修改已应用。"
                 setMessages((current) => [...current, { role: "assistant", text: feedback }])
             }

@@ -6,7 +6,7 @@ import Database from "better-sqlite3"
 import { compileQuery } from "../../server/datasources/query.js"
 import { SharedReads } from "../../server/workspaces/shared-reads.js"
 import { tableQueryParamsSchema, type TableFilterRule } from "../../shared/schemas/table-query.js"
-import { exportRequestSchema, refundRequestSchema } from "../../shared/schemas/workflow.js"
+import { exportRequestSchema, refundRequestSchema, workflowPageSupported } from "../../shared/schemas/workflow.js"
 import { querySchema, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
@@ -136,9 +136,16 @@ test("table options bound search, sorting, filters and action inputs", () => {
         { where: filter("a", "between", "missing") }, { where: filter("a", "notNull", "") },
         { where: { join: "and", groups: Array(3).fill(filter("id", "in", ...Array(50).fill("a")).groups[0]) } },
     ]) assert.equal(tableQueryParamsSchema.safeParse(table).success, false)
-    const action = { revision: 1, params: { table: { pageSize: 5 } }, idempotencyKey: randomUUID() }
-    assert.equal(exportRequestSchema.safeParse(action).success, false)
-    assert.equal(refundRequestSchema.safeParse({ ...action, key: 1 }).success, false)
+    assert.ok(workflowPageSupported({ pageSize: 5, search: undefined, where: undefined, sorts: undefined }))
+    const invalid = [{}, { pageSize: 0 }, { pageSize: 201 }, { pageSize: 1.5 },
+        { pageSize: 5, search: { fields: ["buyer"], value: "A" } }, { pageSize: 5, sorts: [{ field: "id", direction: "desc" as const }] }]
+    for (const table of [undefined, { pageSize: 1 }, { pageSize: 200 }, ...invalid]) {
+        const action = { revision: 1, params: { table }, idempotencyKey: randomUUID() }
+        const supported = !table || !invalid.includes(table)
+        assert.equal(workflowPageSupported(table), supported)
+        assert.equal(exportRequestSchema.safeParse(action).success, supported)
+        assert.equal(refundRequestSchema.safeParse({ ...action, key: 1 }).success, supported)
+    }
 })
 
 test("SQL dialects bind values in order and sort by output names before the unique key", () => {

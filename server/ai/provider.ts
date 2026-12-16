@@ -13,9 +13,10 @@ import { ServiceError } from "../errors.js"
 import { workspaceOperationsSchema } from "../workspaces/editing/schemas/operations.js"
 import { aiFailure, cancellationFailure, MissingModelStep } from "./failure.js"
 import {
-    CONNECTION_TEST_SYSTEM_PROMPT, EDIT_PLAN_PROMPT, STATISTIC_LABELS_PROMPT, TRANSFORM_PLAN_PROMPT,
+    CONNECTION_TEST_SYSTEM_PROMPT, EDIT_PLAN_PROMPT, SOURCE_DESCRIPTIONS_PROMPT, STATISTIC_LABELS_PROMPT, TRANSFORM_PLAN_PROMPT,
     TRANSFORM_SOURCE_PROMPT, WORKSPACE_SYSTEM_PROMPT,
 } from "./prompt.js"
+import { generatedDescriptionsSchema, type DescriptionGenerator } from "./schemas/source-descriptions.js"
 import type { AiConfig } from "./schemas/configuration.js"
 import {
     connectionReplySchema, countEditSchema, finishTurnSchema, modelStepSchema, stepEnvelopeSchema, structuredStepSchema,
@@ -260,6 +261,32 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
                 }
                 throw aiFailure("ai_invalid_tool_call")
             }
+            throw classifyProviderFailure(error, signal)
+        }
+    }
+}
+
+/** The provider can return indexed text only. No query tools or tool executors are registered. */
+export function descriptionGenerator(config: AiConfig): DescriptionGenerator {
+    return async (targets, signal, beforeSend) => {
+        const name = "fill_descriptions"
+        try {
+            const result = await generateText({
+                model: createLanguageModel(config, beforeSend),
+                system: SOURCE_DESCRIPTIONS_PROMPT,
+                prompt: JSON.stringify({ purpose: "source_descriptions", targets }),
+                maxOutputTokens: 4096,
+                maxRetries: 0,
+                abortSignal: signal,
+                tools: { [name]: { description: "按编号提交中文说明", inputSchema: generatedDescriptionsSchema } },
+                toolChoice: { type: "tool", toolName: name },
+                providerOptions: config.provider === "deepseek" ? { deepseek: { thinking: { type: "disabled" } } }
+                    : config.provider === "openai" ? { openai: { parallelToolCalls: false, strictJsonSchema: false } } : undefined,
+            })
+            const [call] = result.toolCalls
+            if (!call || call.invalid || call.toolName !== name || result.toolCalls.length !== 1) throw aiFailure("ai_invalid_response")
+            return call.input
+        } catch (error) {
             throw classifyProviderFailure(error, signal)
         }
     }

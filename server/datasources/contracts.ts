@@ -8,7 +8,7 @@ import type { DatasourceTable, SchemaRead } from "../../shared/schemas/datasourc
 export type Datasource = (DatasourceInput | { name: string; engine: "file"; config: Record<string, never> }) & { id: string }
 export type TableInfo = DatasourceTable
 export type QueryParameter = string | number | boolean | null
-export type CompiledQuery = { sql: string; parameters: QueryParameter[] }
+export type CompiledQuery = { sql: string; parameters: QueryParameter[]; masks?: ReadonlyMap<string, "partial" | "full"> }
 export type QueryResultMode = "rows" | "count" | "tableTotal"
 export type RowIdentity = { field: string; value: string | number }
 /** Built by the workspace runtime, never part of an incoming query document. */
@@ -17,8 +17,10 @@ export type ParentConstraint = {
     key: string | number
     relationId: string
     mappingFingerprint: string
+    link?: ChartLinkConstraint
 }
-export type ChartLinkConstraint = { query: WorkspaceQuery; params: ChartLinkParams }
+// The workspace layer has already resolved source controls into query predicates.
+export type ChartLinkConstraint = { query: WorkspaceQuery; params: Omit<ChartLinkParams, "controls"> }
 export type { QueryRow }
 
 export type QueryExecutionOptions = { signal?: AbortSignal; pageInfo?: boolean }

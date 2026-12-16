@@ -1,5 +1,7 @@
+import { recordViewSchema } from "./record-view.js"
+import { recordFormSchema } from "../database.js"
 import { displayPlanSchema } from "./display-plan.js"
-import { layoutShape } from "./layout.js"
+import { layoutShape, workspaceControlSchema } from "./layout.js"
 import { tableViewsSchema } from "./table-views.js"
 import { z } from "zod"
 import { compatibleScale, formatOptionsShape } from "./table-format.js"
@@ -11,16 +13,6 @@ export const tableSchema = z
     .strict()
     .describe("展示绑定查询的记录列表。")
 
-const workspaceControlSchema = z
-    .object({
-        id: identifier,
-        label: componentTitle,
-        field: identifier.describe("表格绑定查询所用表中的字段。"),
-        operator: z.enum(["contains", "eq", "range"]).describe("文本包含、类型化等值，或数值和日期的闭区间。"),
-        valueType: z.enum(["text", "integer", "number", "boolean", "date"]).describe("应与数据源中可确认的字段类型一致。"),
-        defaultValue: z.string().min(1).max(4000).optional().describe("文本等值筛选的初始值。仅在用户明确指定时设置。"),
-    })
-    .strict()
 export type WorkspaceControl = z.infer<typeof workspaceControlSchema>
 
 // The model supplies only the component and relation IDs. The server snapshots the authorized mapping.
@@ -57,6 +49,8 @@ export const tableColumnsSchema = z.array(tableColumnSchema).min(1).max(100)
 export const interactiveTable = tableSchema
     .extend({
         ...layoutShape,
+        recordView: recordViewSchema.optional(),
+        form: recordFormSchema.optional(),
         columns: tableColumnsSchema.optional(),
         views: tableViewsSchema.optional(),
         controls: z.array(workspaceControlSchema).max(8).optional(),

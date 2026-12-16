@@ -1,5 +1,5 @@
 export { TableBlock, type TableBlockProps } from "./table-block"
-export { useTableState } from "./use-table-state"
+export { useTableState, type TableQueryState } from "./use-table-state"
 export { WorkspaceTable } from "./table-view"
 export { WorkspacePagination } from "./table-pagination"
 export { TableQueryContent } from "./table-query-content"

@@ -1,10 +1,13 @@
 import { draftReply } from "./fixtures/browser-assistant-reply.js"
 import { deepStrictEqual } from "node:assert/strict"
 
+import { setAutoRefresh } from "./fixtures/auto-refresh.js"
+
 export default async function runScenario(page, origin) {
     const context = await page.context().browser().newContext({ viewport: { width: 1440, height: 900 } })
     context.setDefaultTimeout(12_000)
     const view = await context.newPage()
+    await view.clock.install()
     view.setDefaultTimeout(10_000)
     const main = view.locator("#main-content")
     const button = (scope, name) => scope.getByRole("button", { name, exact: true })
@@ -121,7 +124,8 @@ export default async function runScenario(page, origin) {
             }
             return route.continue()
         })
-        await button(total, "重新查询").click()
+        await setAutoRefresh(view, total, 30)
+        await view.clock.fastForward(31_000)
         await total.getByRole("alert").waitFor()
         assert(!(await total.getByText("0", { exact: true }).count()), "A failed count was shown as zero")
         await alert.getByText("10", { exact: true }).waitFor()
@@ -129,6 +133,7 @@ export default async function runScenario(page, origin) {
         await view.unroute(queryUrl)
         await button(total, "重试").click()
         await expectCount(10)
+        await setAutoRefresh(view, total, 0)
 
         // SO-10 falls outside the range. SO-11 is paid and only appears with the default status cleared.
         const from = "2026-05-31"

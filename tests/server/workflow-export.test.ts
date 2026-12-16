@@ -8,6 +8,30 @@ import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { pageAction, workflowFixture, workflowHttp } from "../fixtures/workflow-pilot.js"
 import { WRITE_HEADERS } from "./fixture.js"
 
+test("export uses the displayed page size and offset and binds both to the confirmation", async t => {
+    const fixture = await workflowFixture(t)
+    const { app, post, base } = await workflowHttp(fixture)
+    fixture.resources.defer(() => app.close())
+    const path = base + "csv/export/"
+    const input = { revision: 1, params: { offset: 1, table: { pageSize: 1 } }, idempotencyKey: randomUUID() }
+    const preview = await post(path + "prepare", input)
+    assert.equal(preview.statusCode, 200, preview.body)
+    assert.equal(preview.json().rowCount, 1)
+    assert.deepEqual(preview.json().columns, ["id", "buyer"])
+    const confirm = { ...input, confirmation: preview.json().confirmation }
+    for (const params of [{ offset: 1 }, { offset: 1, table: { pageSize: 2 } }, { offset: 0, table: { pageSize: 1 } }]) {
+        assert.equal((await post(path + "execute", { ...confirm, params })).statusCode, 409)
+    }
+    const ticket = await post(path + "execute", confirm)
+    assert.equal(ticket.statusCode, 200, ticket.body)
+    const download = await post("/api/action-downloads", { token: ticket.json().token })
+    assert.equal(download.statusCode, 200)
+    assert.deepEqual(parse(download.rawPayload, { bom: true }), [["id", "buyer"], ["2", "'=2+3"]])
+    const larger = await post(path + "prepare", { ...input, idempotencyKey: randomUUID(), params: { table: { pageSize: 3 } } })
+    assert.equal(larger.statusCode, 200, larger.body)
+    assert.equal(larger.json().rowCount, 3)
+})
+
 test("saved export enforces grant, component, revision, current page, session and reauthorization on download", async (t) => {
     const fixture = await workflowFixture(t)
     const { app, login, post, base, session } = await workflowHttp(fixture)

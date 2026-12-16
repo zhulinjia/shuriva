@@ -16,7 +16,7 @@ test("an oversized page offers only authorized columns and issues a grant only f
     const offer = { offerColumns: true }
     assert.equal((await prepare()).statusCode, 400)
     assert.equal((await prepare({ ...offer, columns: ["id"] })).statusCode, 400)
-    assert.equal((await prepare({ ...offer, params: { table: { pageSize: 1 } } })).statusCode, 400)
+    assert.equal((await prepare({ ...offer, params: { table: { pageSize: 1, search: { fields: ["id"], value: "1" } } } })).statusCode, 400)
     assert.equal((await prepare({ ...offer, selection: { indices: [0], snapshot: "0".repeat(64) } })).statusCode, 409)
     const result = await prepare(offer)
     assert.equal(result.statusCode, 200)
@@ -82,7 +82,8 @@ test("page exports allow only authorized columns and selected positions bound to
     assert.equal((await prepare({ selection: { snapshot: "f".repeat(64), indices: [1] } })).statusCode, 409)
     assert.equal((await prepare({ params: { offset: 2 } })).statusCode, 409)
     assert.equal((await prepare({ params: { orderBy: { field: "id", direction: "desc" } } })).statusCode, 409)
-    assert.equal((await prepare({ params: { table: { pageSize: 2 } } })).statusCode, 400)
+    assert.equal((await prepare({ params: { table: { pageSize: 1 } } })).statusCode, 409)
+    assert.equal((await prepare({ params: { table: { pageSize: 2 } } })).statusCode, 200)
     const preview = await prepare()
     assert.equal(preview.statusCode, 200, preview.body)
     assert.equal(preview.json().rowCount, 1)
@@ -120,7 +121,12 @@ test("export scope options cannot be used for refunds or other page operations",
         assert.equal(exportRequestSchema.safeParse({ ...request, ...option }).success, true)
         assert.equal(refundRequestSchema.safeParse({ ...request, ...option, key: 1 }).success, false)
     }
-    for (const params of [{ table: { pageSize: 4 } }, { rowKey: 1 }, { parent: { key: 1 } }]) {
+    for (const params of [
+        { rowKey: 1 }, { parent: { key: 1 } }, { link: { componentId: "chart", value: "A" } }, { chart: { unit: "month" } },
+        { search: { field: "buyer", value: "A" } }, { table: { pageSize: 4, sorts: [{ field: "id", direction: "asc" }] } },
+        { table: { pageSize: 4, where: { join: "and", groups: [{ join: "and", rules: [{ field: "id", operator: "isNull" }] }] } } },
+        { table: { pageSize: 4, search: { fields: ["buyer"], value: "A" } } },
+    ]) {
         assert.equal(exportRequestSchema.safeParse({ ...request, params }).success, false)
         assert.equal(refundRequestSchema.safeParse({ ...request, params, key: 1 }).success, false)
     }

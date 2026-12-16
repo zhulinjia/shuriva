@@ -9,7 +9,7 @@ import type { SqliteJob } from "./sqlite.js"
 const job = workerData as SqliteJob
 const quoteIdentifier = (value: string) => `"${value.replaceAll('"', '""')}"`
 type SqliteTable = { name: string; type: "table" | "view" | "unknown"; has_rowid: number }
-type SqliteColumn = { name: string; type: string; hidden: number; notnull: number; pk: number }
+type SqliteColumn = { name: string; type: string; hidden: number; notnull: number; pk: number; dflt_value: string | null }
 type SqliteForeignKey = { id: number; seq: number; table: string; from: string; to: string | null }
 
 // SQLite folds ASCII letters only. Non-ASCII case variants can be distinct tables or columns.
@@ -27,6 +27,12 @@ function readSchema(db: Database.Database, detailed: boolean): SchemaRead {
     const schema: SchemaRead = { tables: [], warnings: [] }
     if (entries.length > MAX_TABLES) addWarning(schema.warnings, "tables_truncated", `表和视图超过 ${MAX_TABLES} 个，只显示部分结构。`)
     let columnCount = 0
+    let indexBudget = MAX_KEYS
+    const indexInfo = db.prepare<[string, number], { field: string | null; is_unique: number }>(
+        `SELECT x.name AS field, (i."unique" AND NOT i.partial AND
+          COUNT(*) OVER (PARTITION BY i.name) = 1) AS is_unique
+          FROM pragma_index_list(?) i JOIN pragma_index_info(i.name) x LIMIT ?`,
+    )
     for (const entry of entries.slice(0, MAX_TABLES)) {
         const columns = (db.prepare(`PRAGMA table_xinfo(${quoteIdentifier(entry.name)})`).all() as SqliteColumn[]).filter(
             (column) => column.hidden !== 1,
@@ -35,6 +41,12 @@ function readSchema(db: Database.Database, detailed: boolean): SchemaRead {
         // A single INTEGER PRIMARY KEY without a separate PK index aliases the non-null rowid.
         const rowidKey = primaryKey.length === 1 && primaryKey[0]!.type.toUpperCase() === "INTEGER" &&
             !db.prepare("SELECT 1 FROM pragma_index_list(?) WHERE origin = 'pk'").get(entry.name)
+        const indexes = detailed && indexBudget >= 0 ? indexInfo.all(entry.name, indexBudget + 1) : []
+        if (indexes.length > indexBudget && indexBudget >= 0)
+            addWarning(schema.warnings, "keys_truncated", "索引数量超过限制，仅展示部分索引。")
+        indexBudget -= indexes.length
+        const indexed = new Set(indexes.map(i => i.field))
+        const unique = new Set(indexes.filter(i => i.is_unique).map(i => i.field))
         const remaining = Math.max(0, MAX_COLUMNS - columnCount)
         if (columns.length > remaining) addWarning(schema.warnings, "columns_truncated", `字段超过 ${MAX_COLUMNS} 个，只显示部分结构。`)
         columnCount += columns.length
@@ -49,6 +61,11 @@ function readSchema(db: Database.Database, detailed: boolean): SchemaRead {
             columns: visible.map((column) => ({
                 name: column.name,
                 type: column.type,
+                ...(detailed && {
+                    generated: column.hidden > 1, hasDefault: column.dflt_value != null,
+                    indexed: !!column.pk || indexed.has(column.name),
+                    unique: (!!column.pk && primaryKey.length === 1) || unique.has(column.name),
+                }),
                 nullable: !(column.notnull || (column.pk && rowidKey)), primaryKeyPosition: (completePrimaryKey && column.pk) || null,
             })),
             relations: [],

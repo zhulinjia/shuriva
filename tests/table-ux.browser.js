@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 import { openTable } from "./fixtures/table-page.js"
 
 export default async function tableUx(page, origin) {
@@ -37,9 +38,7 @@ export default async function tableUx(page, origin) {
     await region.getByRole("heading", { name: "记录表" }).click()
     await page.keyboard.press("Escape")
     await button("表格全屏").waitFor()
-    await button("自动刷新").click()
-    await page.getByLabel("刷新间隔").selectOption("30")
-    await page.getByLabel("刷新间隔").waitFor({ state: "hidden" })
+    await setAutoRefresh(page, region, 30)
     const before = reads.length
     await page.clock.fastForward(31_000)
     assert.equal(reads.length, before)
@@ -60,8 +59,7 @@ export default async function tableUx(page, origin) {
     await page.clock.fastForward(31_000)
     assert.ok((await next).ok())
     assert.equal(reads.length, before + 1)
-    await button("自动刷新").click()
-    await page.getByLabel("刷新间隔").selectOption("0")
+    await setAutoRefresh(page, region, 0)
     await page.clock.fastForward(61_000)
     assert.equal(reads.length, before + 1)
     await page.setViewportSize({ width: 390, height: 700 })

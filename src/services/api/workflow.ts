@@ -35,7 +35,7 @@ export async function prepareExport(target: WorkflowTarget, input: ExportRequest
     })
     const { query } = target
     if (preview.sourceId !== query.datasourceId || preview.table !== query.table ||
-        preview.columns.some((field) => !query.fields.includes(field)) || preview.rowCount > query.limit ||
+        preview.columns.some((field) => !query.fields.includes(field)) || preview.rowCount > (input.params?.table?.pageSize ?? query.limit) ||
         (input.columns && !("confirmation" in preview))) {
         throw new ApiError(502, "预检结果与当前表格不一致。", "invalid_response")
     }

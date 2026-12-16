@@ -42,7 +42,7 @@ export default async function tableCopy(page, origin) {
     await page.evaluate(() => { window.denyCopy = true })
     await button("复制所选").click()
     await page.getByRole("alert").filter({ hasText: "剪贴板权限" }).waitFor()
-    await button("重新查询").click()
+    await button("清空选择").click()
     await button("清空选择").waitFor({ state: "hidden" })
     assert.equal(await button("复制所选").count(), 0)
     assert.deepEqual(await copies(), [tsv, "Alpha", "Beta"])

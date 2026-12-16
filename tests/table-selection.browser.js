@@ -1,7 +1,9 @@
 import assert from "node:assert/strict"
+import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 import { openTable } from "./fixtures/table-page.js"
 
 export default async function tableSelection(page, origin) {
+    await page.clock.install()
     const { button, checkbox, writes, errors } = await openTable(page, origin)
     assert.equal(await button("选择行").count(), 0)
     assert.equal(await button("结束选择").count(), 0)
@@ -27,7 +29,10 @@ export default async function tableSelection(page, origin) {
     await cleared()
     await checkbox("选择本页全部行").click()
     await page.getByText("本页已选 3 / 3 行").waitFor()
-    await button("重新查询").click()
+    await setAutoRefresh(page, page, 30)
+    await page.clock.fastForward(31_000)
+    assert.ok(await all.isChecked())
+    await button("清空选择").click()
     await cleared()
     await checkbox("选择第 1 行").click()
     await button("name").click()

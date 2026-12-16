@@ -13,6 +13,7 @@ type Dependencies = {
     ledger: NoteLedger
     driver: NoteDriver
     workspace(id: string): StoredWorkspace
+    restricted?(id: string, table: string): boolean
 }
 
 async function inspect(driver: NoteDriver, target: NoteTarget, key: number) {
@@ -38,6 +39,7 @@ export class NoteService {
         const binding = document.actions?.find((item) => item.id === actionId)
         if (binding?.operation !== "support.note.update") denied()
         const { target, policy: stamp } = policy.authorize(triggerQuery(document, binding), binding)
+        if (this.deps.restricted?.(target.source.id, target.table)) denied()
         return { target, stamp, driver, ledger }
     }
 

@@ -1,0 +1,215 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import test, { type TestContext } from "node:test"
+import Database from "better-sqlite3"
+import { prepareSources } from "../../server/ai/generation-sources.js"
+import { describeStatement } from "../../server/ai/tools/propose-sql.js"
+import { WorkspaceTools } from "../../server/ai/workspace-tools.js"
+import { createDatasourceModule } from "../../server/datasources/module.js"
+import { validateWorkspaceBindings } from "../../server/workspaces/runtime-validation.js"
+import { WorkspaceStore } from "../../server/workspaces/store.js"
+import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import type { DatasourcePreferences } from "../../shared/schemas/datasource-metadata.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
+
+const forbidden = /private-|forbidden-|local-only|fingerprint|ruleHistory|sampled|candidates|profile|distinctCount/
+const signal = new AbortController().signal
+
+async function setup(t: TestContext) {
+    const { app, storage, login, createSource, createSqliteFile } = await createFixture(t)
+    const cookie = await login()
+    const headers = { ...WRITE_HEADERS, cookie }
+    const path = createSqliteFile("local-only", ["private-row", "private-second"])
+    function change(sql: string) {
+        const db = new Database(path)
+        try { db.exec(sql) } finally { db.close() }
+    }
+    change(`
+        ALTER TABLE records ADD COLUMN tenant TEXT DEFAULT 'private-tenant';
+        ALTER TABLE records ADD COLUMN amount INTEGER DEFAULT 500;
+        ALTER TABLE records ADD COLUMN blocked TEXT;
+        ALTER TABLE records ADD COLUMN ignored TEXT;
+        CREATE TABLE internal (id INTEGER PRIMARY KEY);
+    `)
+    const sourceId = await createSource(cookie, "source", path)
+    const target = { sourceId, tableName: "records" }
+    const { sources } = createDatasourceModule(storage, new WorkspaceStore(storage))
+    t.after(() => sources.close())
+    const { tables } = await sources.describeCatalog(sourceId)
+    function rule(label: string, field?: string, table = "records") {
+        const fingerprint = tables.find(t => t.name === table)?.fingerprint
+        assert.ok(fingerprint)
+        return { id: randomUUID(), table, field, label, description: label + "说明", status: "confirmed" as const, fingerprint }
+    }
+    const term = { ...rule("处理环节", "status"), unit: "件", dictionary: [{ value: "done", label: "已办结" }] }
+    let revision = 0
+    async function save(settings: Partial<DatasourcePreferences>) {
+        const result = await app.inject({
+            method: "PUT", url: "/api/datasources/" + sourceId + "/metadata", headers,
+            payload: { ...emptyDatasourcePreferences(), revision, ...settings },
+        })
+        assert.equal(result.statusCode, 200, result.body)
+        assert.equal(result.json().revision, ++revision)
+    }
+    const prepare = () => prepareSources(sources, new Set([sourceId]), signal)
+    async function tools() {
+        const scope = await prepare()
+        const sourceList = scope.toolSources()
+        assert.doesNotMatch(JSON.stringify(sourceList), forbidden)
+        return new WorkspaceTools({
+            sources: sourceList, getDataset: (id, table) => scope.getDataset(id, table), signal,
+            describeSql: (id, sql) => describeStatement(scope.bindings, id, sql),
+        })
+    }
+    const post = (url: string, payload: object) => app.inject({ method: "POST", url, payload, headers })
+    return { sourceId, change, target, term, rule, save, tools, post, prepare }
+}
+
+test("tools find current field terms, return compact descriptions and disclose only confirmed business rules", async (t) => {
+    const { sourceId, target, rule, term, save, tools, change, post } = await setup(t)
+    const tableRule = rule("工单队列")
+    const draft = { ...rule("forbidden-draft", "name"), status: "suggestion" as const }
+    await save({
+        access: { tables: [{ name: "records", profile: true, row: { field: "tenant", value: "private-tenant" } }] },
+        semantics: [term, draft, tableRule],
+    })
+    const local = await post("/api/datasources/" + sourceId + "/profile", { table: "records", field: "status" })
+    assert.equal(local.statusCode, 200, local.body)
+    assert.match(local.body, /local-only/)
+    const ai = await tools()
+    const list = ai.run("list_datasets", { sourceId, search: term.label })
+    assert.ok(list.ok)
+    assert.deepEqual((list.data as { datasets: { tableName: string }[] }).datasets.map(t => t.tableName), ["records"])
+    const detail = ai.run("describe_dataset", target)
+    assert.ok(detail.ok)
+    const description = (detail.data as { columns: { name: string; description?: string }[] }).columns.find(c => c.name === "status")?.description
+    for (const note of [term.label, term.unit, "已办结"]) assert.ok(description?.includes(note), description)
+    const field = ai.run("get_business_rules", { ...target, field: "status" })
+    const table = ai.run("get_business_rules", target)
+    assert.ok(field.ok && table.ok)
+    assert.match(JSON.stringify(field.data), /处理环节说明/)
+    assert.match(JSON.stringify(table.data), /工单队列/)
+    const page = ai.run("get_business_rules", { ...target, cursor: 1 })
+    assert.ok(page.ok)
+    assert.match(JSON.stringify(page.data), /处理环节说明/)
+    const proposal = ai.run("propose_business_rule", { ...target, field: "status", label: "另一建议", description: "只供确认" })
+    assert.ok(proposal.ok)
+    assert.deepEqual(proposal.data, { proposed: true, saved: false })
+    const output = JSON.stringify([list, detail, field, table, page])
+    assert.doesNotMatch(output, forbidden)
+    for (const item of [draft, term, tableRule]) assert.ok(!output.includes(item.id) && !output.includes(item.fingerprint))
+    change("ALTER TABLE records ADD COLUMN another TEXT")
+    const next = await tools()
+    assert.doesNotMatch(JSON.stringify([
+        next.run("describe_dataset", target), next.run("get_business_rules", target),
+        next.run("get_business_rules", { ...target, field: "status" }),
+    ]), /处理环节|工单队列|已办结/)
+})
+
+test("the tool directory and direct rule lookups both honor AI, read, masking and selection policies", async (t) => {
+    const { target, rule, term, save, tools } = await setup(t)
+    const excluded = ["name", "blocked", "ignored", "amount", "tenant"]
+    await save({
+        semantics: [term, ...excluded.map(field => rule("forbidden-" + field, field)), rule("forbidden-table", undefined, "internal")],
+        tables: [{ name: "records", description: "", columns: excluded.map(name => ({ name, description: "forbidden-note-" + name })) }],
+        aiScope: { mode: "selected", tables: [
+            { name: "records", columns: ["id", "status", "name", "blocked", "amount", "tenant"] },
+            { name: "internal", columns: ["id"] },
+        ] },
+        access: { tables: [
+            { name: "internal", ai: false },
+            { name: "records", columns: [
+                { name: "name", mask: "partial" }, { name: "blocked", visible: false },
+                { name: "amount", read: false, aggregate: true }, { name: "tenant", ai: false },
+            ] },
+        ] },
+    })
+    const ai = await tools()
+    const all = ai.run("get_business_rules", target)
+    assert.ok(all.ok)
+    assert.match(JSON.stringify(all.data), /处理环节/)
+    assert.doesNotMatch(JSON.stringify([all, ai.run("describe_dataset", target)]), forbidden)
+    const search = ai.run("list_datasets", { sourceId: target.sourceId, search: "forbidden-" })
+    assert.ok(search.ok)
+    assert.deepEqual((search.data as { datasets: unknown[] }).datasets, [])
+    const direct = await tools()
+    for (const field of excluded) {
+        const result = direct.run("get_business_rules", { ...target, field })
+        if (result.ok) assert.deepEqual((result.data as { rules: unknown[] }).rules, [])
+        else assert.equal(result.code, "scope_restricted")
+        assert.doesNotMatch(JSON.stringify(result), forbidden)
+    }
+    assert.equal(direct.run("get_business_rules", { ...target, tableName: "internal" }).ok, false)
+    assert.equal(direct.run("get_business_rules", { ...target, sourceId: randomUUID() }).ok, false)
+})
+
+test("a saved v1 table receives default columns and sort restrictions without changing the document", async (t) => {
+    const { sourceId, post, save } = await setup(t)
+    const doc = workspaceDocumentSchema.parse(documentFor(sourceId))
+    assert.equal(doc.version, 1)
+    const saved = await post("/api/workspaces", doc)
+    assert.equal(saved.statusCode, 201, saved.body)
+    const { id, revision } = saved.json<{ id: string; revision: number }>()
+    await save({ access: { tables: [{ name: "records", columns: [
+        { name: "name", defaultVisible: false, sort: false },
+    ] }] } })
+    const result = await post("/api/workspaces/" + id + "/query", { componentId: "table", revision })
+    assert.equal(result.statusCode, 200, result.body)
+    assert.deepEqual(result.json().defaultHidden, ["name"])
+    assert.deepEqual(result.json().disabledFields, { filter: [], sort: ["name"] })
+})
+
+test("default hidden is a display preference and still returns authorized values to the workspace", async (t) => {
+    const { sourceId, post, save } = await setup(t)
+    await save({ access: { tables: [{ name: "records", columns: [{ name: "name", defaultVisible: false }] }] } })
+    const doc = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
+    const saved = await post("/api/workspaces", doc)
+    assert.equal(saved.statusCode, 201, saved.body)
+    const { id, revision } = saved.json<{ id: string; revision: number }>()
+    const read = () => post("/api/workspaces/" + id + "/query", { componentId: "table", revision })
+    const result = await read()
+    assert.equal(result.statusCode, 200, result.body)
+    assert.deepEqual(result.json().defaultHidden, ["name"])
+    assert.match(result.body, /private-row/)
+    await save({ access: { tables: [{ name: "records", columns: [{ name: "name", read: false }] }] } })
+    const denied = await read()
+    assert.ok([400, 403, 409].includes(denied.statusCode), denied.body)
+    assert.doesNotMatch(denied.body, /private-row/)
+})
+
+test("AI rejects restricted SQL, writes and draft filters before any database operation", async (t) => {
+    const { sourceId, save, prepare, tools } = await setup(t)
+    const writes = [
+        "UPDATE records SET amount=10 WHERE id=1", "UPDATE records SET name='test' WHERE id=1",
+        "UPDATE records SET status='done' WHERE status='old'", "INSERT INTO records(status) VALUES ('new')",
+        "DELETE FROM records WHERE id=1",
+    ]
+    const baseline = await tools()
+    for (const sql of writes) assert.equal(baseline.run("propose_sql", { sourceId, sql }).ok, true, sql)
+    await save({ access: { tables: [{
+        name: "records", insert: false, delete: false, row: { field: "tenant", value: "private-tenant" },
+        columns: [{ name: "status", filter: false }, { name: "amount", write: false }, { name: "name", mask: "full" }],
+    }] } })
+    const ai = await tools()
+    const inspect = (sql: string) => ai.run("validate_query", { sourceId, sql })
+    const propose = (sql: string) => ai.run("propose_sql", { sourceId, sql })
+    assert.equal(inspect("SELECT id FROM records").ok, true)
+    assert.equal(inspect("SELECT name FROM records").ok, false)
+    assert.equal(propose("UPDATE records SET status='done' WHERE id=1").ok, true)
+    for (const sql of writes) {
+        const rejected = propose(sql)
+        assert.ok(!rejected.ok && rejected.code !== "budget_exhausted", sql)
+        assert.doesNotMatch(JSON.stringify(rejected), forbidden)
+    }
+    const { bindings } = await prepare()
+    const validate = (options: object) => {
+        const base = documentFor(sourceId)
+        const document = workspaceDocumentSchema.parse({ ...base, version: 2, queries: [{ ...base.queries[0], fields: ["id"], ...options }] })
+        validateWorkspaceBindings(document, bindings)
+    }
+    validate({})
+    validate({ sql: "SELECT id FROM records" })
+    assert.throws(() => validate({ filters: [{ field: "status", operator: "eq", value: "test" }] }))
+    assert.throws(() => validate({ sql: "SELECT id FROM records WHERE status='test'" }))
+})

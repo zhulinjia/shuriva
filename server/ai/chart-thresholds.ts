@@ -3,6 +3,7 @@ import { decimal } from "../../shared/decimal.js"
 import type { ValueFormat } from "../../shared/schemas/workspace-blocks/value-format.js"
 
 const names = {
+    baseline: /基准(?:值|线)?|对比值|\bbaseline\b/iu,
     target: /目标(?:线|值|金额)?|达标线|\b(?:target|goal)(?:\s+line)?\b/iu,
     warning: /(?:预警|警戒|告警|警示)(?:线|值|阈值)?|\b(?:warning|alert)(?:\s+line)?\b/iu,
 }
@@ -47,24 +48,67 @@ function matchesAmount(text: string, value: number, format?: ValueFormat) {
         : given.units === expected.units * 10n ** BigInt(-shift)
 }
 
-export function confirmedThreshold(request: DraftRequest, key: Threshold, value: number, format?: ValueFormat) {
+function uniqueClause(clauses: string[], targets: string[]) {
+    const relevant = clauses.length > 1
+        ? clauses.filter(part => targets.some(name => name && part.includes(name.normalize("NFKC")))) : clauses
+    return relevant.length === 1 ? relevant[0] : undefined
+}
+
+export function confirmedThreshold(request: DraftRequest, key: Threshold, value: number, format?: ValueFormat, targets: string[] = []): boolean {
     const role = names[key]
-    const other = key === "target" ? names.warning : names.target
+    const others = Object.values(names).filter(name => name !== role)
+    const hasOther = (text: string) => others.some(name => name.test(text))
     const earlier = [...request.clarification?.split("\n").reverse() ?? [], request.goal]
     // A bare numeric answer can resolve one previously requested line, never both.
     for (const statement of [request.instruction, ...earlier]) {
         if (!statement) continue
         const text = statement.normalize("NFKC").replace(/(?<=\d),(?=\d{3}(?:\D|$))/gu, "")
-        if (statement === request.instruction && !role.test(text) && !other.test(text) &&
+        if (statement === request.instruction && !role.test(text) && !hasOther(text) &&
             /^(?:按?原始单位|原始?值|raw|[+\-.\d])/iu.test(text.trim()) &&
             earlier.some((item) => item && role.test(item) && !denied.test(item)) &&
-            !earlier.some((item) => item && other.test(item))) return matchesAmount(text, value, format)
-        for (const clause of text.split(/[,;。!?\n]/u)) {
-            const name = role.exec(clause)
-            if (!name) continue
-            if (denied.test(clause)) return false
-            return matchesAmount(clause.slice(name.index + name[0].length), value, format)
+            !earlier.some((item) => item && hasOther(item))) return matchesAmount(text, value, format)
+        const clauses = text.split(/[,;。!?\n]/u).filter(part => role.test(part))
+        if (!clauses.length) continue
+        const clause = uniqueClause(clauses, targets)
+        if (!clause || denied.test(clause)) return false
+        const name = role.exec(clause)!
+        return matchesAmount(clause.slice(name.index + name[0].length), value, format)
+    }
+    return false
+}
+
+// Require both a direction and a user-provided amount for a new record or KPI alert.
+export function confirmedWarning(request: DraftRequest, operator: "gt" | "lt", value: number, format?: ValueFormat, targets: string[] = []) {
+    const above = /高于|大于|超过|超出|多于|上穿|>(?!=)|\b(?:above|over|greater than)\b/iu
+    const below = /低于|小于|少于|不足|跌破|下穿|<(?!=)|\b(?:below|under|less than)\b/iu
+    const [match, reverse] = operator === "gt" ? [above, below] : [below, above]
+    const history = [request.instruction, ...request.clarification?.split("\n").reverse() ?? [], request.goal]
+    let repliedWithAmount = false
+    for (const raw of history) {
+        if (!raw) continue
+        const statement = raw.normalize("NFKC").replace(/(?<=\d),(?=\d{3}(?:\D|$))/gu, "")
+        const conditions = statement.split(/[,;。!?\n]/u).filter(part =>
+            above.test(part) || below.test(part) || names.warning.test(part) && /\d/u.test(part))
+        // A second threshold must not borrow the first one's direction or amount.
+        const text = conditions.length > 1 ? uniqueClause(conditions, targets) : statement
+        if (!text) return false
+        if (denied.test(text) || reverse.test(text) || /[<>]\s*=|[≤≥]/u.test(text)) return false
+        if (!match.test(text)) {
+            if (!repliedWithAmount && /\d/u.test(text)) {
+                // A follow-up may replace the amount, but it cannot infer a direction.
+                if (!matchesAmount(text, value, format)) return false
+                repliedWithAmount = true
+            }
+            continue
         }
+        const parts = text.split(match)
+        if (parts.length !== 2 || /(?:不|未|并非|非|不能|不可|不得|无须|无需)\s*$/u.test(parts[0]!) ||
+            /^\s*(?:或?等于|=|or equal)/iu.test(parts[1]!)) return false
+        if (repliedWithAmount) return true
+        // The noun after 的 is arbitrary. Validate the full preceding number and unit before accepting it.
+        const literal = parts[1]!.split(/(?:的|时|则|就|触发|提醒|预警|告警|显示|标记|[,;。!])/u, 1)[0]!
+        if (literal.trim()) return matchesAmount(literal, value, format)
+        return confirmedThreshold(request, "warning", value, format, targets)
     }
     return false
 }

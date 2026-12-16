@@ -1,4 +1,5 @@
 import type { ActionReference } from "../../shared/schemas/action-binding.js"
+import { validationAccess } from "../datasources/access-policy.js"
 import { ReadActionCatalog, type ReadAction } from "../actions/read-catalog.js"
 import { labelSources } from "../../shared/datasource-labels.js"
 import { createHash } from "node:crypto"
@@ -89,7 +90,14 @@ export async function prepareSources(
             warnings.push({ name: source.name, message: "暂时无法读取结构，请检查连接。" })
             continue
         }
-        const allowed = buildAiMetadata(schema, schema.preferences, source.engine, source.id)
+        let allowed
+        try {
+            allowed = buildAiMetadata(schema, schema.preferences, source.engine, source.id)
+        } catch (error) {
+            if (!(error instanceof ServiceError) || error.code !== "forbidden" || target || selectedIds.size < 2) throw error
+            warnings.push({ name: source.name, message: "权限与当前结构不匹配，已跳过该来源，请先核对数据源权限。" })
+            continue
+        }
         const { tables, relations } = target ? restrictTables(allowed, target) : allowed
         const codes = schema.warnings.map(({ code }) => code).filter((code) =>
             ["details_unavailable", "keys_unavailable", "keys_incomplete", "keys_truncated", "tables_truncated", "columns_truncated"].includes(code),
@@ -108,6 +116,7 @@ export async function prepareSources(
             .map((table) => [table.name, new Set(table.columns.map(({ name }) => name.toLowerCase()))]))
         metadata.set(id, {
             reservedLookupNames,
+            access: validationAccess(schema.preferences.access, schema.tables, source.engine),
             id,
             name: source.name,
             engine: source.engine,
@@ -172,7 +181,7 @@ export class GenerationScope {
     actionBinding(reference: ActionReference, query: WorkspaceQuery) {
         const source = this.bindings.get(query.datasourceId)
         if (!source || !this.#actions.get(source.id)?.some(({ id, version }) => id === reference.operation && version === reference.version)) return
-        return this.#catalog.bind(reference, query, source.tables)
+        return this.#catalog.bind(reference, query, source.tables, source.access)
     }
 
     assertScopeCurrent(): void {
@@ -279,7 +288,7 @@ function makeDataset(source: GenerationSource | undefined, tableName: string): W
         ...table,
         engine: source.engine,
         primaryKey: primaryKey.length ? primaryKey : undefined,
-        rowKeyField: rowKey && (rowKeyType === "integer" || rowKeyType === "text") ? rowKey.name : undefined,
+        rowKeyField: rowKey && rowKey.capabilities?.filter !== false && (rowKeyType === "integer" || rowKeyType === "text") ? rowKey.name : undefined,
         relations: source.relations.filter((relation) => relation.fromTable === tableName || relation.toTable === tableName),
         warnings: source.warnings,
     }

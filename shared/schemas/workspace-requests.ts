@@ -50,13 +50,19 @@ export const updateWorkspaceSchema = z.union([
     workspaceHistoryRequestSchema,
 ])
 export const queryWorkspaceSchema = componentRequest.extend({ revision })
-export const previewWorkspaceSchema = z.union([
-    querySchema,
-    componentRequest.extend({
-        document: workspaceDocumentSchema,
-        baseline: z.strictObject({ id: uuidSchema, revision }).optional(),
-    }),
+const draftComponentSchema = componentRequest.extend({
+    document: workspaceDocumentSchema,
+    baseline: z.strictObject({ id: uuidSchema, revision }).optional(),
+})
+export const previewWorkspaceSchema = z.union([querySchema, draftComponentSchema])
+
+const mode = z.enum(["rows", "page", "total"])
+// Historical layouts intentionally omit private queries and predicates.
+export const queryDetailsRequestSchema = z.discriminatedUnion("kind", [
+    queryWorkspaceSchema.extend({ kind: z.literal("saved"), id: uuidSchema, mode }),
+    draftComponentSchema.extend({ kind: z.literal("draft"), mode }),
 ])
+export type QueryDetailsRequest = z.infer<typeof queryDetailsRequestSchema>
 
 export type CreateWorkspaceRequest = z.input<typeof createWorkspaceSchema>
 export type WorkspaceHistoryRequest = z.infer<typeof workspaceHistoryRequestSchema>

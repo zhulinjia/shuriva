@@ -117,7 +117,11 @@ export function useWorkspaceDraft(
 
     return {
         draft,
-        previewDocument,
+        // An automatic save advances the baseline. Keep displaying the last
+        // committed bindings until it settles instead of racing a draft read
+        // against that same revision. A failed save still exposes the draft.
+        previewDocument: saved && dirty && save.isPending && "document" in save.variables && save.variables.automatic
+            ? saved.document : previewDocument,
         localRevision,
         dirty,
         requiresOverwrite,

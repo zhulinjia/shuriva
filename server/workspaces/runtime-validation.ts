@@ -1,7 +1,10 @@
+import { subviewIssue, subviewOf } from "../../shared/workspace-subviews.js"
+import { isDeepStrictEqual } from "node:util"
 import type { DatasourceColumn, DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import { datasourceFieldType } from "../datasources/field-capabilities.js"
 import { supportsWorkspaceControl } from "../../shared/workspace-controls.js"
-import { chartLinkTargets, isPlainRowsQuery, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
+import { chartLinkBudget, chartLinkOwner, chartLinkTargets, isPlainRowsQuery, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
+import { reservedConditions } from "../../shared/schemas/workspace-blocks/table-views.js"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import { isRowsMetadataComplete } from "../actions/read-catalog.js"
@@ -14,7 +17,11 @@ import { invalidParams, parseFilterValue } from "../datasources/filter-values.js
 import { validateDisplayBinding, type DisplayBindingMode } from "./display-binding.js"
 import { validateTransformBindings } from "./transform-policy.js"
 
+import { allowField, canUseOutput, guardRead, policyTable, restricted } from "../datasources/access-policy.js"
+import type { SourceAccess } from "../../shared/schemas/source-access.js"
+
 export type WorkspaceBindingSource = {
+    access?: SourceAccess
     engine: DatasourceEngine
     tables: readonly DatasourceTable[]
     primaryKeyTables: readonly DatasourceTable[]
@@ -26,7 +33,7 @@ export type WorkspaceBindingSource = {
 type DataComponent = Exclude<WorkspaceDocument["components"][number], { type: "placeholder" }>
 type InteractiveTable = Extract<Extract<WorkspaceDocument, { version: 2 }>["components"][number], { type: "table" }>
 export type WorkspaceBindingSources = ReadonlyMap<string, WorkspaceBindingSource>
-type RowBinding = { keyField: string; tableQuery: WorkspaceQuery }
+type RowBinding = { keyField: string; tableQuery: WorkspaceQuery; linkFilters: number }
 type ParentBinding = { query: WorkspaceQuery; controls?: WorkspaceControl[]; rowsFrom: NonNullable<InteractiveTable["rowsFrom"]> }
 type ComponentBinding = {
     component: DataComponent
@@ -43,7 +50,7 @@ export function getWorkspacePrimaryKey(table: DatasourceTable): DatasourceColumn
 }
 
 export function getFixedRowFilters(query: WorkspaceQuery, row: RowBinding): WorkspaceQuery["filters"] {
-    if (row.tableQuery.id === query.id) return query.filters
+    if (row.tableQuery.id === query.id || isDeepStrictEqual(row.tableQuery.filters, query.filters)) return query.filters
     return [...row.tableQuery.filters, ...query.filters]
 }
 
@@ -53,12 +60,13 @@ function boundQuery(document: WorkspaceDocument, queryId: string): WorkspaceQuer
     return query
 }
 
-function bindFilteredQuery(component: DataComponent, query: WorkspaceQuery, controls?: WorkspaceControl[]): ComponentBinding {
-    const runtimeConditions = controls?.reduce((count, control) => count + (control.operator === "range" ? 2 : 1), 0) ?? 0
-    if (query.filters.length + runtimeConditions > WORKSPACE_QUERY_FILTER_LIMIT) {
+function bindFilteredQuery(component: DataComponent, query: WorkspaceQuery, reserved: number, controls?: WorkspaceControl[]): ComponentBinding {
+    if ("pageFilters" in component && component.pageFilters) controls = [...(controls ?? []), ...component.pageFilters]
+    const dates = component.type === "chart" && component.time && component.time.range !== "all" ? 2 : 0
+    if (reservedConditions(query.filters.length + reserved + dates, controls) > WORKSPACE_QUERY_FILTER_LIMIT) {
         throw new ServiceError(
             "invalid_input",
-            `固定条件和筛选控件合计最多可用 ${WORKSPACE_QUERY_FILTER_LIMIT} 项条件。请减少固定条件或筛选控件。`,
+            `固定条件、筛选控件和联动条件合计最多可用 ${WORKSPACE_QUERY_FILTER_LIMIT} 项条件。请减少筛选条件。`,
             "workspace_invalid_control_binding",
         )
     }
@@ -75,14 +83,28 @@ export function getWorkspaceComponentBinding(document: WorkspaceDocument, compon
     if (!component || component.type === "placeholder") throw new ServiceError("not_found", "没有可查询的工作台组件。")
     const query = boundQuery(document, component.queryId)
     if (document.version === 2) {
+        const view = subviewOf(component)
+        if (view && subviewIssue(document, componentId)) invalidParams("子视图归属无效。")
+        if (view?.event === "inspect") {
+            const card = document.components.find(c => c.id === view.ownerId)
+            if (card?.type !== "count" && card?.type !== "metric") invalidParams("找不到明细所属卡片。")
+            const base = boundQuery(document, card.queryId)
+            const filters = [...base.filters, ...(card.type === "count" ? card.filters ?? [] : []),
+                ...query.filters, ...(component.type === "count" ? component.filters ?? [] : [])]
+            const local = interactive?.type === "table" ? interactive.controls ?? [] : []
+            const controls = [...(card.pageFilters ?? []), ...local]
+            if (new Set(controls.map(c => c.id)).size !== controls.length) invalidParams("明细控件和卡片筛选不能重名。")
+            return bindFilteredQuery(component, { ...query, filters }, 0, controls)
+        }
         const related = interactive?.type === "table" && interactive.rowsFrom
         const shared = document.components.some((item) => item.type !== "placeholder" && item.id !== componentId &&
             item.queryId === query.id && (related || (item.type === "table" && item.rowsFrom)))
         if (shared) invalidRowsBinding()
     }
+    const linkFilters = chartLinkBudget(document, chartLinkOwner(component))
     if (interactive?.type === "table" && document.version === 2) {
-        const binding = bindFilteredQuery(component, query, interactive.controls)
         const { rowsFrom } = interactive
+        const binding = bindFilteredQuery(component, query, rowsFrom ? 0 : linkFilters, interactive.controls)
         if (!rowsFrom) return binding
         const table = document.components.find((item) => item.id === rowsFrom.componentId)
         if (table?.type !== "table" || table.rowsFrom) invalidRowsBinding()
@@ -91,12 +113,13 @@ export function getWorkspaceComponentBinding(document: WorkspaceDocument, compon
             !isPlainRowsQuery(parent) || !isPlainRowsQuery(query)) {
             invalidRowsBinding()
         }
-        const { controls } = bindFilteredQuery(table, parent, table.controls)
+        // The EXISTS subquery applies the selection and its parent key on the parent table, not the child.
+        const { controls } = bindFilteredQuery(table, parent, linkFilters ? linkFilters + 1 : 0, table.controls)
         return { ...binding, parent: { query: parent, controls, rowsFrom } }
     }
     if (interactive?.type === "count" && document.version === 2) {
         const countQuery = { ...query, filters: [...query.filters, ...(interactive.filters ?? [])] }
-        if (!interactive.filtersFrom) return bindFilteredQuery(component, countQuery)
+        if (!interactive.filtersFrom) return bindFilteredQuery(component, countQuery, linkFilters)
         const { tableId, controlIds } = interactive.filtersFrom
         const table = document.components.find((item) => item.id === tableId)
         const controls = table?.type === "table" && table.queryId === query.id
@@ -105,9 +128,9 @@ export function getWorkspaceComponentBinding(document: WorkspaceDocument, compon
         if (!controls || controls.length !== controlIds.length) {
             throw new ServiceError("invalid_input", "统计指标只能使用同一查询的表格中已绑定的筛选。", "workspace_invalid_control_binding")
         }
-        return bindFilteredQuery(component, countQuery, controls)
+        return bindFilteredQuery(component, countQuery, linkFilters, controls)
     }
-    if (interactive?.type !== "detail" || !interactive.rowFrom) return { component, query }
+    if (interactive?.type !== "detail" || !interactive.rowFrom) return bindFilteredQuery(component, query, linkFilters)
 
     const { componentId: tableId, keyField } = interactive.rowFrom
     const table = document.components.find((item) => item.id === tableId)
@@ -115,13 +138,13 @@ export function getWorkspaceComponentBinding(document: WorkspaceDocument, compon
         throw new ServiceError("invalid_input", "行详情必须绑定到同一工作台中的表格。", "workspace_invalid_row_binding")
     }
     const tableQuery = boundQuery(document, table.queryId)
-    if ([tableQuery, query].some((item) => item.distinct || item.groupBy?.length || item.aggregates?.length || item.timeBucket)) {
+    if ([tableQuery, query].some((item) => item.sql || item.distinct || item.groupBy?.length || item.aggregates?.length || item.timeBucket)) {
         throw new ServiceError("invalid_input", "行详情必须绑定到能按主键定位的原始记录。", "workspace_invalid_row_binding")
     }
     if (tableQuery.datasourceId !== query.datasourceId || tableQuery.table !== query.table || !tableQuery.fields.includes(keyField)) {
         throw new ServiceError("invalid_input", "行详情和表格必须查询同一张表，并由表格返回行主键。", "workspace_invalid_row_binding")
     }
-    return { component, query, row: { keyField, tableQuery } }
+    return { component, query, row: { keyField, tableQuery, linkFilters } }
 }
 
 function validateBoundQuery(query: WorkspaceQuery, sources: WorkspaceBindingSources) {
@@ -133,7 +156,16 @@ function validateBoundQuery(query: WorkspaceQuery, sources: WorkspaceBindingSour
     } catch {
         throw new ServiceError("invalid_input", "包含筛选需要文本，空值仅支持等于和不等于。", "workspace_invalid_filter_operand")
     }
-    const resolved = resolveQueryTable(query, source.tables, source.engine, source.relations, source.reservedLookupNames?.get(query.table))
+    const resolved = resolveQueryTable(query, source.tables, source.engine, source.relations, source.reservedLookupNames?.get(query.table), "", source.access)
+    if (source.access && !query.sql) {
+        guardRead(source.access, query, resolved.relation?.toTable)
+        if (resolved.relation) {
+            for (const mapping of resolved.relation.mappings) {
+                allowField(policyTable(source.access, query.table), mapping.from, "join")
+                allowField(policyTable(source.access, resolved.relation.toTable), mapping.to!, "join")
+            }
+        }
+    }
     if (query.having?.length) validateFixedFilters(query.having, resolved.outputTable, source.engine)
     return { source, ...resolved }
 }
@@ -141,7 +173,12 @@ function validateBoundQuery(query: WorkspaceQuery, sources: WorkspaceBindingSour
 export function getChartLinkBinding(document: WorkspaceDocument, sourceId: string, targetId: string) {
     if (document.version !== 2) invalidParams("当前工作台不支持图表联动。")
     const source = document.components.find((item) => item.id === sourceId)
-    if (source?.type !== "chart" || !source.links?.includes(targetId) ||
+    const target = document.components.find(item => item.id === targetId)
+    const view = subviewOf(target)
+    if (view?.event === "point" && view.ownerId === sourceId && !subviewIssue(document, targetId)) {
+        return getWorkspaceComponentBinding(document, sourceId)
+    }
+    if (source?.type !== "chart" || view || !source.links?.includes(targetId) ||
         !chartLinkTargets(document, source).some((target) => target.id === targetId)) {
         invalidParams("当前组件未绑定该图表联动。")
     }
@@ -199,6 +236,43 @@ export function validateWorkspaceComponentBinding(
     const { component, controls, query, row, parent } = binding
     const projection = validateBoundQuery(query, sources)
     const { source, inputTable, outputTable } = projection
+    if (source.access && !query.sql) {
+        const fields = [
+            ...(controls ?? []), ...(component.type === "count" ? component.filters ?? [] : []),
+        ]
+        for (const { field } of fields) {
+            const lookup = query.lookup?.fields.find(f => f.as === field)
+            const name = lookup ? projection.relation!.toTable : query.table
+            allowField(policyTable(source.access, name), lookup?.field ?? field, "filter")
+        }
+        if (row) allowField(policyTable(source.access, query.table), row.keyField, "filter")
+        if (parent) {
+            const parentPolicy = policyTable(source.access, parent.query.table)
+            allowField(parentPolicy, parent.rowsFrom.keyField, "join")
+            allowField(policyTable(source.access, query.table), parent.rowsFrom.childField, "join")
+            for (const control of parent.controls ?? []) allowField(parentPolicy, control.field, "filter")
+        }
+    }
+    if (component.type === "table" && "recordView" in component && component.recordView) {
+        const view = component.recordView
+        const check = (field: string, use: "aggregate" | "filter") => {
+            if (!canUseOutput(source.access, query, field, use, projection)) restricted()
+        }
+        if (view.kind === "insight" || view.kind === "alert") {
+            check(view.valueField, view.kind === "insight" ? "aggregate" : "filter")
+            const field = outputTable.columns.find(column => column.name === view.valueField)
+            const type = field && datasourceFieldType(field.type, source.engine)
+            if (type !== "number" && type !== "integer") invalidParams("洞察或预警需要可用的数值字段。")
+        }
+        if (view.kind === "tree") { check(view.idField, "filter"); check(view.parentField, "filter") }
+        if (view.kind === "kanban") check(view.groupField, "filter")
+        if (view.kind === "calendar") check(view.dateField, "filter")
+    }
+    if (component.type === "table" && "form" in component && component.form) {
+        const base = source.primaryKeyTables.find(table => table.name === query.table)
+        const key = base && getWorkspacePrimaryKey(base)
+        if (source.engine === "file" || !key || key.name !== component.form.keyField) invalidParams("表单需要真实数据表中的单列主键。")
+    }
     capture?.(projection)
     if ("transforms" in component && component.transforms?.length) {
         validateTransformBindings(component, query, source.engine, projection)
@@ -274,8 +348,8 @@ export function validateWorkspaceComponentBinding(
     if (!key || key.name !== row.keyField || (keyType !== "integer" && keyType !== "text")) {
         throw new ServiceError("invalid_input", "行详情需要一个可验证的文本或整数单列主键。", "workspace_invalid_row_binding")
     }
-    if (getFixedRowFilters(query, row).length + 1 > WORKSPACE_QUERY_FILTER_LIMIT) {
-        throw new ServiceError("invalid_input", "表格与行详情的固定条件过多，无法添加主键条件。", "workspace_invalid_row_binding")
+    if (getFixedRowFilters(query, row).length + row.linkFilters + 1 > WORKSPACE_QUERY_FILTER_LIMIT) {
+        throw new ServiceError("invalid_input", "行详情的查询条件过多，请减少固定筛选条件。", "workspace_invalid_row_binding")
     }
     return keyType
 }
@@ -283,7 +357,7 @@ export function validateWorkspaceComponentBinding(
 /** Restored filters keep their exact values only on the original source, table and projection. */
 function filtersToValidate(query: WorkspaceQuery, original?: WorkspaceQuery) {
     if (!original || original.datasourceId !== query.datasourceId || original.table !== query.table ||
-        JSON.stringify(original.lookup) !== JSON.stringify(query.lookup)) return query.filters
+        query.sql !== original.sql || JSON.stringify(original.lookup) !== JSON.stringify(query.lookup)) return query.filters
     const retained = [...original.filters]
     return query.filters.filter((filter) => {
         const index = retained.findIndex((prior) =>

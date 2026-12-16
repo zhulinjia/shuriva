@@ -54,7 +54,7 @@ export function TableSearch(props: SearchProps) {
     }
 
     return (
-        <div className="flex w-[22rem] max-w-full min-w-0 flex-wrap items-center gap-1">
+        <div className="flex w-[22rem] max-w-full min-w-0 flex-wrap items-center gap-1 @max-[34rem]/table-header:order-first @max-[34rem]/table-header:w-full">
             <SearchInput
                 fields={fields} label={label} scope={selected} term={term} allVisible
                 onScope={(field) => {

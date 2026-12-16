@@ -21,24 +21,76 @@ export function onWorkspaceResultsReset(listener: (client: QueryClient, datasour
 
 export function resetWorkspaceResults(client: QueryClient, id: string) {
     void client.resetQueries({ queryKey: workspaceResultsKey(id) })
+    clearWorkspaceSelections(client, id)
+}
+
+// A rejected read must also clear data-derived UI, without recursively refetching the rejected query.
+export function clearWorkspaceSelections(client: QueryClient, id: string) {
     for (const listener of resetListeners) listener(client, id)
 }
 
 export const schemaQueryKey = (id: string) => ["datasource-schema", id] as const
+export const grantQueryKey = (id: string, table?: string) => table ? ["sql-grant", id, table] : ["sql-grant", id]
+const sender = Math.random().toString(36)
+
+export function subscribeToSourceChanges(client: QueryClient) {
+    if (typeof BroadcastChannel === "undefined") return
+    const channel = new BroadcastChannel("shuriva.source.preferences")
+    channel.onmessage = event => {
+        const message = event.data
+        if (typeof message?.id !== "string" || message.sender === sender) return
+        void client.resetQueries({ queryKey: grantQueryKey(message.id, message.kind === "grant" ? message.table : undefined) })
+        if (message.kind === "grant") return
+        if (message.kind === "removed") {
+            void client.invalidateQueries({ queryKey: datasourceListQuery.queryKey })
+            void client.resetQueries({ queryKey: schemaQueryKey(message.id) })
+            resetWorkspaceResults(client, message.id)
+            return
+        }
+        if (message.kind !== "descriptions") resetWorkspaceResults(client, message.id)
+        void client.invalidateQueries({ queryKey: schemaQueryKey(message.id) })
+    }
+    return () => channel.close()
+}
 
 export function updateSourcePreferencesCache(client: QueryClient, source: PublicDatasource, preferences: DatasourcePreferences) {
     const queryKey = schemaQueryKey(source.id)
     const previous = client.getQueryData<DatasourceSchema>(queryKey)
     const relationsChanged = JSON.stringify(previous?.preferences.relations) !== JSON.stringify(preferences.relations)
     const scopeChanged = JSON.stringify(previous?.preferences.aiScope) !== JSON.stringify(preferences.aiScope)
-    if (relationsChanged || scopeChanged) {
+    const accessChanged = JSON.stringify(previous?.preferences.access) !== JSON.stringify(preferences.access)
+    const rulesChanged = JSON.stringify(previous?.preferences.semantics) !== JSON.stringify(preferences.semantics)
+    if (relationsChanged || scopeChanged || accessChanged || rulesChanged) {
         resetWorkspaceResults(client, source.id)
     }
     if (previous) client.setQueryData(queryKey, { ...previous, preferences })
+    if (accessChanged || rulesChanged || relationsChanged) void client.invalidateQueries({ queryKey })
+    notifySourceChange(client, source.id)
+}
+
+type Change = "preferences" | "removed" | "descriptions" | "grant"
+
+export function notifySourceChange(client: QueryClient, id: string, kind: Change = "preferences") {
+    // Metadata revisions affect write grants even when a description edit leaves query results valid.
+    void client.resetQueries({ queryKey: grantQueryKey(id) })
+    broadcast(id, kind)
+}
+
+export function notifyGrantChange(id: string, table: string) {
+    broadcast(id, "grant", table)
+}
+
+function broadcast(id: string, kind: Change, table?: string) {
+    if (typeof BroadcastChannel !== "undefined") {
+        const channel = new BroadcastChannel("shuriva.source.preferences")
+        channel.postMessage({ id, sender, kind, table })
+        channel.close()
+    }
 }
 
 export function refreshSourceContent(client: QueryClient, id: string) {
     // After a replacement or rebind, the previous table list and revision cannot be reused.
     void client.resetQueries({ queryKey: schemaQueryKey(id) })
     resetWorkspaceResults(client, id)
+    notifySourceChange(client, id)
 }

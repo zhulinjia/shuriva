@@ -1,5 +1,7 @@
+import { tablePolicy } from "../../shared/schemas/source-access.js"
 import { createHash } from "node:crypto"
-import type { ExportRequest } from "../../shared/schemas/workflow.js"
+import { exportColumns } from "../datasources/access-policy.js"
+import { workflowPageParamsSchema, type ExportRequest } from "../../shared/schemas/workflow.js"
 import { exportPageBytes } from "../../shared/table-export-snapshot.js"
 import type { WorkflowBinding } from "../../shared/schemas/action-binding.js"
 import type { WorkspaceQueryRow } from "../../shared/schemas/workspace-results.js"
@@ -30,7 +32,7 @@ export class WorkflowPages {
         caller.assertCurrent()
         const { id, actionId } = location
         const { revision, params } = input
-        if (params && ("table" in params || "rowKey" in params || "parent" in params)) unavailable()
+        if (params !== undefined && !workflowPageParamsSchema.safeParse(params).success) unavailable()
         this.workspaces.assertRevision(id, revision)
         const { document } = this.workspaces.requireWorkspace(id)
         if (document.version !== 2) unavailable()
@@ -39,7 +41,11 @@ export class WorkflowPages {
         const query = triggerQuery(document, binding)
         const { grant, source, stamp } = this.policy.authorize(query, binding)
         const metadata = await this.sources.describe(source.id)
-        if (metadata.warnings.length || !this.policy.describe(source.id, operation, metadata.tables)) unavailable()
+        const access = metadata.preferences.access
+        const allowed = "columns" in grant ? exportColumns(access, query, grant.columns) : []
+        if (operation === "file.export" && !allowed.length) unavailable()
+        if (operation !== "file.export" && tablePolicy(access, query.table)) unavailable()
+        if (metadata.warnings.length || !this.policy.describe(source.id, operation, metadata.tables, access)) unavailable()
         const assertCurrent = () => {
             caller.assertCurrent()
             this.workspaces.assertRevision(id, revision)
@@ -56,7 +62,7 @@ export class WorkflowPages {
         if (scope !== "all" && !rows.every((row) => cell(row, scope.field) === scope.value)) unavailable()
         const signature = this.storage.fingerprint(JSON.stringify([stamp, metadata.preferences.revision, metadata.fileRevision,
             metadata.tables.find(({ name }) => name === query.table), query, binding]))
-        return { rows, query, grant, source, signature, assertCurrent }
+        return { rows, query, grant, source, signature, assertCurrent, allowed }
     }
 
     readonly refundRow: RefundReader = async (location, input, caller, purpose) => {
@@ -72,9 +78,7 @@ export class WorkflowPages {
     }
 
     readonly exportPage: PageReader = async (location, input, caller) => {
-        const { grant, source, query, rows, signature } = await this.read("file.export", location, input, caller)
-        if (!("columns" in grant)) unavailable()
-        const columns = query.fields.filter((name) => grant.columns.includes(name))
+        const { source, query, rows, signature, allowed: columns } = await this.read("file.export", location, input, caller)
         return {
             sourceId: source.id, sourceName: source.name, table: query.table, columns, stamp: signature,
             snapshot: input.selection && createHash("sha256").update(exportPageBytes(query.fields, rows)).digest("hex"),

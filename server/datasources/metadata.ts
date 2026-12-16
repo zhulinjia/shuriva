@@ -5,7 +5,15 @@ export const MAX_COLUMNS = 10_000
 export const MAX_KEYS = 10_000
 const MAX_COMMENT_LENGTH = 1500
 
+type Flag = number | boolean | string
+const flag = (value: Flag) => value === true || value === 1 || value === "1"
+
 export type ColumnRow = {
+    has_default?: Flag
+    is_generated?: Flag
+    partitioned?: Flag
+    is_indexed?: Flag
+    is_unique?: Flag
     table_name: string
     column_name: string
     data_type: string
@@ -34,10 +42,9 @@ export function groupColumns(rows: readonly ColumnRow[]): SchemaRead {
     if (rows.length > MAX_COLUMNS) addWarning(warnings, "columns_truncated", `字段超过 ${MAX_COLUMNS} 个，只显示部分结构。`)
     const tables = new Map<string, DatasourceTable>()
     const safeComment = (value: string | null | undefined) => {
-        if (!value) return null
-        if (value.length <= MAX_COMMENT_LENGTH) return value
+        if (!value || value.length <= MAX_COMMENT_LENGTH) return { comment: value || null }
         addWarning(warnings, "comments_omitted", "部分数据库注释过长，未读取这些注释。")
-        return null
+        return { comment: null, commentOmitted: true as const }
     }
     for (const row of rows.slice(0, MAX_COLUMNS)) {
         let table = tables.get(row.table_name)
@@ -48,14 +55,19 @@ export function groupColumns(rows: readonly ColumnRow[]): SchemaRead {
             }
             const type = row.table_type?.toUpperCase()
             const kind = type?.includes("VIEW") ? "view" : type === "BASE TABLE" ? "table" : "unknown"
-            table = { name: row.table_name, kind, comment: safeComment(row.table_comment), columns: [], relations: [] }
+            table = { name: row.table_name, kind, ...safeComment(row.table_comment), columns: [], relations: [] }
+            if (row.partitioned != null && flag(row.partitioned)) table.partitioned = true
             tables.set(row.table_name, table)
         }
         table.columns.push({
             name: row.column_name,
             type: row.data_type,
             ...(row.is_nullable == null ? {} : { nullable: row.is_nullable === "YES" }),
-            comment: safeComment(row.column_comment),
+            ...(row.has_default != null && { hasDefault: flag(row.has_default) }),
+            ...(row.is_generated != null && { generated: flag(row.is_generated) }),
+            ...(row.is_indexed != null && { indexed: flag(row.is_indexed) }),
+            ...(row.is_unique != null && { unique: flag(row.is_unique) }),
+            ...safeComment(row.column_comment),
         })
     }
     return { tables: [...tables.values()], warnings }

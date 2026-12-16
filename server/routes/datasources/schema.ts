@@ -8,5 +8,5 @@ import { withDatasourceSession } from "./session.js"
 
 export async function getDatasourceSchema(request: FastifyRequest, reply: FastifyReply, sources: DatasourceService, sessions: SessionService) {
     const { id } = parseInput(idParamsSchema, request.params, "Invalid datasource")
-    return withDatasourceSession(request, sessions, () => withRequestSignal(reply, (signal) => sources.describe(id, signal)))
+    return withDatasourceSession(request, sessions, () => withRequestSignal(reply, (signal) => sources.describeCatalog(id, signal)))
 }

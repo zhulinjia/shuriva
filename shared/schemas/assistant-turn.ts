@@ -71,7 +71,13 @@ const evidence = z.strictObject({
 export type EvidenceBlock = z.infer<typeof evidence>
 export const evidencePageSchema = z.strictObject({ requestId: uuidSchema, pageRef: reference })
 export const evidenceResponseSchema = z.strictObject({ ...trace, block: evidence })
+export const sqlProposalBlockSchema = z.strictObject({
+    kind: z.literal("sql"), text: instruction, sourceId: uuidSchema, table: identifier,
+    sql: z.string().min(1).max(8192), operation: z.enum(["select", "insert", "update", "delete"]),
+    workspace: z.strictObject({ id: uuidSchema, revision }).optional(),
+})
 const resultBlock = z.discriminatedUnion("kind", [
+    sqlProposalBlockSchema,
     evidence,
     z.strictObject({ kind: z.literal("text"), text: instruction, refs: z.array(label).max(8), privateContext: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal("question"), text: instruction, options: z.array(choice).max(20),

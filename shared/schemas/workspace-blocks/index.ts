@@ -1,3 +1,4 @@
+import { kpiSchema, sectionsSchema } from "./statistics.js"
 import { layoutShape } from "./layout.js"
 import { z } from "zod"
 import type { CountDisplayConfig } from "../../count-displays/definition.js"
@@ -28,10 +29,10 @@ export function makeWorkspaceBlockSchema<T extends typeof interactiveTable | typ
 ) {
     return z.discriminatedUnion("type", [
         table,
-        metricSchema.extend(layoutShape).extend(extra).describe(metricSchema.description!),
-        interactiveDetail.extend(layoutShape).extend(extra).describe(interactiveDetail.description!),
-        placeholderSchema.extend(layoutShape).describe(placeholderSchema.description!),
-        makeCountBlockSchema(display).extend(layoutShape),
+        metricSchema.extend({ ...layoutShape, kpi: kpiSchema.optional() }).extend(extra).describe(metricSchema.description!),
+        interactiveDetail.extend({ ...layoutShape, sections: sectionsSchema.optional() }).extend(extra).describe(interactiveDetail.description!),
+        placeholderSchema.extend({ layout: layoutShape.layout }).describe(placeholderSchema.description!),
+        makeCountBlockSchema(display).extend({ ...layoutShape, kpi: kpiSchema.optional() }),
         chartSchema.extend(layoutShape).extend(extra).describe(chartSchema.description!),
     ])
 }

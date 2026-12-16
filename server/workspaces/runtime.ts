@@ -1,11 +1,15 @@
-import { isSelectableRowKey, querySchema, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
+import { subviewOf } from "../../shared/workspace-subviews.js"
+import { hasAccessPolicy } from "../../shared/schemas/source-access.js"
+import { workflowPageSupported } from "../../shared/schemas/workflow.js"
+import { chartLinkOwner, linkedTransformLocks, isSelectableRowKey, querySchema, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
+import { canUseOutput, tableCapabilities, validationAccess } from "../datasources/access-policy.js"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery, WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
 import { chartSupportsTransforms } from "../../shared/schemas/browser-transform.js"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import { changedActionBindings, unavailable } from "../actions/bindings.js"
 import { ReadActionCatalog } from "../actions/read-catalog.js"
 import { buildAiMetadata, completeKeyTables } from "../datasources/ai-metadata.js"
-import type { ParentConstraint, QueryExecutionOptions, QueryResultMode, RowIdentity } from "../datasources/contracts.js"
+import type { ChartLinkConstraint, ParentConstraint, QueryExecutionOptions, QueryResultMode, RowIdentity } from "../datasources/contracts.js"
 import { invalidParams, parseFilterValue } from "../datasources/filter-values.js"
 import { getQueryRelations, validateChartQuery } from "../datasources/query.js"
 import { applyTableOrder } from "../datasources/query-binding.js"
@@ -13,6 +17,7 @@ import { validateTableQuery } from "../datasources/table-query.js"
 import { normalizeParentKey } from "../datasources/related-rows.js"
 import type { BindingRevisions, DatasourceService } from "../datasources/service.js"
 import { ServiceError } from "../errors.js"
+import { planMutation } from "../datasources/sql/mutation.js"
 import { assertReadEnabled, changedBindingQueries } from "./bindings.js"
 import { assertStoredDisplayLimits } from "./display-write.js"
 import { transformProjection } from "./transform-policy.js"
@@ -28,9 +33,13 @@ import {
     type WorkspaceBindingSource,
 } from "./runtime-validation.js"
 
-export type WorkspaceSources = Pick<DatasourceService, "getPublic" | "describe" | "execute"> & Partial<Pick<DatasourceService, "isScopeCurrent">>
+export type WorkspaceSources = Pick<DatasourceService, "getPublic" | "describe" | "execute"> & Partial<Pick<DatasourceService, "isScopeCurrent" | "policy">>
 export type ActionTarget = { identity: RowIdentity; purpose: "page" | "status" }
-export type ComponentReadOptions = QueryExecutionOptions & { tableTotal?: boolean; capture?: (value: TransformProjection) => void }
+export type ComponentReadOptions = QueryExecutionOptions & {
+    tableTotal?: boolean
+    defaults?: (fields: ReturnType<typeof tableCapabilities>) => void
+    capture?: (value: TransformProjection) => void
+}
 export type ComponentOrigin = ({ kind: "saved"; target?: ActionTarget }
     | { kind: "preview"; baseline?: WorkspaceDocument; snapshot?: boolean }) & { catalog: ReadActionCatalog }
 
@@ -43,20 +52,25 @@ async function readBindingSource(sources: WorkspaceSources, id: string, signal?:
 
 type ReadSource = Awaited<ReturnType<typeof readBindingSource>>
 
-function hasChartLink(document: WorkspaceDocument, componentId: string) {
-    return document.version === 2 && document.components.some((source) =>
-        source.type === "chart" && source.links?.length && (source.id === componentId || source.links.includes(componentId)))
+function linkedChart(document: WorkspaceDocument, componentId: string) {
+    if (document.version !== 2) return false
+    const component = document.components.find(item => item.id === componentId)
+    if (component?.type !== "chart") return false
+    const owner = component.id
+    return document.components.some(source =>
+        subviewOf(source)?.ownerId === owner || source.type === "chart" && source.links?.length && (source.id === owner || source.links.includes(owner)))
 }
 
-function bindingMetadata(source: ReadSource, scoped: boolean): WorkspaceBindingSource {
+function bindingMetadata(source: ReadSource, scoped: boolean, requireComplete = scoped): WorkspaceBindingSource {
     const { id, schema } = source.prepared
     const partial = schema.warnings.some((warning) => warning.code === "tables_truncated" || warning.code === "columns_truncated")
-    if (scoped && partial) {
+    if (requireComplete && partial) {
         throw new ServiceError("invalid_input", "数据源结构不完整，请在读取完整结构后重试。", "workspace_source_unavailable")
     }
     // A saved binding belongs to the administrator. New draft bindings must still be
     // available to the assistant at preview, on every page, and at save time.
-    const restricted = scoped && schema.preferences.aiScope.mode === "selected"
+    const restricted = scoped && (schema.preferences.aiScope.mode === "selected" ||
+        schema.preferences.aiScope.excludedTables?.length || schema.preferences.aiScope.excluded?.length || hasAccessPolicy(schema.preferences.access))
         ? buildAiMetadata(schema, schema.preferences, source.engine, id)
         : undefined
     const tables = restricted?.tables ?? schema.tables
@@ -66,6 +80,7 @@ function bindingMetadata(source: ReadSource, scoped: boolean): WorkspaceBindingS
     ]))
     return {
         engine: source.engine,
+        access: validationAccess(schema.preferences.access, schema.tables, source.engine),
         tables,
         primaryKeyTables: partial ? [] : restricted ? completeKeyTables(schema.tables, tables) : schema.tables,
         relations,
@@ -75,13 +90,21 @@ function bindingMetadata(source: ReadSource, scoped: boolean): WorkspaceBindingS
 }
 
 // Editing an existing binding may read its sealed configuration, never business rows.
-export async function validateTransformSource(sources: WorkspaceSources, document: WorkspaceDocument, componentId: string) {
-    if (hasChartLink(document, componentId)) invalidParams("图表联动组件不能使用显示脚本。")
+export async function validateTransformSource(sources: WorkspaceSources, document: WorkspaceDocument, componentId: string, target: string) {
+    const item = document.components.find(c => c.id === componentId)
+    if (item && subviewOf(document.components.find(c => c.id === chartLinkOwner(item)))) invalidParams("子视图不支持显示脚本。")
+    if (linkedChart(document, componentId)) invalidParams("参与联动的图表不能使用显示脚本。")
     const binding = getWorkspaceComponentBinding(document, componentId)
     const id = binding.query.datasourceId
     const source = await readBindingSource(sources, id)
-    validateWorkspaceComponentBinding(binding, new Map([[id, bindingMetadata(source, true)]]), "stored")
+    // Saved script access follows the same read and script projection as its saved component.
+    // AI visibility still gates draft queries. Never validate source access against a partial schema.
     const { fileRevision, preferences } = source.prepared.schema
+    validateWorkspaceComponentBinding(binding, new Map([[id, bindingMetadata(source, false, true)]]), "stored", projection => {
+        if (!canUseOutput(preferences.access, binding.query, target, "script", projection)) {
+            throw new ServiceError("forbidden", "当前字段不允许使用脚本。", "workspace_transform_denied")
+        }
+    })
     return { id, related: !!binding.parent, metadata: preferences.revision, snapshot: fileRevision }
 }
 
@@ -93,7 +116,23 @@ export async function validateWorkspaceForSave(
     restoring = false,
     recheck?: ReadonlySet<string>,
 ): Promise<{ datasourceIds: string[]; revisions: BindingRevisions }> {
+    if (document.version === 2) {
+        for (const action of document.sqlActions ?? []) {
+            if (sources.getPublic(action.datasourceId)?.engine === "file") invalidParams("文件快照不能绑定写入。")
+            planMutation(action.sql)
+        }
+    }
     const datasourceIds = [...new Set(document.queries.map((query) => query.datasourceId))]
+    if (!restoring && previous) {
+        for (const item of document.components) {
+            const prior = previous.components.find(c => c.id === item.id)
+            const view = subviewOf(item)
+            if (prior && subviewOf(prior)?.ownerId !== view?.ownerId) invalidParams("不能改变已有业务块的归属。")
+            if (view && !prior && item.type !== "placeholder" && previous.queries.some(q => q.id === item.queryId)) {
+                invalidParams("新增子视图必须使用独立的新查询。")
+            }
+        }
+    }
     const changed = changedBindingQueries(document, previous)
     for (const queryId of recheck ?? []) changed.add(queryId)
     const actions = changedActionBindings(document, previous)
@@ -129,8 +168,8 @@ export async function validateWorkspaceForSave(
         if (scoped) for (const { query, action } of actions) {
             const source = bindings.get(query.datasourceId)
             if (!source || source.warnings?.length) unavailable()
-            catalog.bind(action, query, source.tables)
-            catalog.authorize(query, action)
+            catalog.bind(action, query, source.tables, source.access)
+            catalog.authorize(query, action, source.access)
         }
     }
     assertStoredDisplayLimits(document)
@@ -182,7 +221,7 @@ function controlFilters(
     })
 }
 
-async function prepareComponentQuery(
+export async function prepareComponentQuery(
     sources: WorkspaceSources,
     document: WorkspaceDocument,
     componentId: string,
@@ -199,15 +238,19 @@ async function prepareComponentQuery(
     if (parent && !params.parent) invalidParams("请先选择父表记录。")
     if (!parent && params.parent) invalidParams("该组件未绑定父表。")
     if (!row && params.rowKey !== undefined) invalidParams("该组件未绑定行主键。")
-    if (params.link && (origin.kind === "preview" ? origin.snapshot : origin.target)) {
+    if (parent && params.link) invalidParams("关联列表只能通过父表接收图表联动。")
+    const selection = params.parent?.link ?? params.link
+    const view = subviewOf(document.components.find(item => item.id === chartLinkOwner(component)))
+    if (view?.event === "point" && selection?.componentId !== view.ownerId) invalidParams("请在所属图表中选择数据点。")
+    if (view && origin.kind === "saved" && origin.target) invalidParams("子视图只允许读取数据。")
+    if (selection && (origin.kind === "preview" ? origin.snapshot : origin.target)) {
         invalidParams("历史预览和记录操作不支持图表联动。")
     }
-    const linked = params.link && getChartLinkBinding(document, params.link.componentId, componentId)
-    const link = linked && params.link && { query: linked.query, params: params.link }
-    if (link?.params.chart) validateChartQuery(link.params.chart, link.query)
+    const linked = selection && getChartLinkBinding(document, selection.componentId, chartLinkOwner(component))
+    let link: ChartLinkConstraint | undefined
     const requestedControls = Object.keys(params.controls ?? {}).length
     if (params.table !== undefined) {
-        if (document.version !== 2 || component.type !== "table" || (origin.kind === "saved" && origin.target)) {
+        if (document.version !== 2 || component.type !== "table" || (origin.kind === "saved" && origin.target && !workflowPageSupported(params.table))) {
             invalidParams("该操作不接受表格查询选项。")
         }
         validateTableQuery(params.table, query)
@@ -226,7 +269,8 @@ async function prepareComponentQuery(
     if (regrouped && component.transforms?.length) invalidParams("请先移除图表脚本，再更改时间粒度。")
     if (params.search && (document.version !== 1 || component.type !== "table" || !query.fields.includes(params.search.field)))
         invalidParams("旧版表格只能搜索已显示字段。")
-    const requiresSchema = origin.kind === "preview" || document.version === 2 || requestedControls
+    const requiresSchema = origin.kind === "preview" || document.version === 2 || requestedControls ||
+        (component.type === "table" && hasAccessPolicy(sources.policy?.(query.datasourceId)))
     const source = requiresSchema ? await readBindingSource(sources, query.datasourceId, options.signal) : undefined
     const prepared = source?.prepared
     let keyType
@@ -245,17 +289,35 @@ async function prepareComponentQuery(
             if (parent) validateQueryBinding(parent.query, metadata, previous(parent.query.id))
             if (linked) validateQueryBinding(linked.query, metadata, previous(linked.query.id))
         }
-        if (linked) validateWorkspaceComponentBinding(linked, metadata, origin.kind === "saved" ? "stored" : "draft")
-        const target = options.capture && !regrouped && !hasChartLink(document, componentId) &&
+        if (view?.event === "inspect") {
+            const owner = getWorkspaceComponentBinding(document, view.ownerId)
+            validateWorkspaceComponentBinding(owner, metadata, origin.kind === "saved" ? "stored" : "draft")
+        }
+        if (linked && selection) {
+            validateWorkspaceComponentBinding(linked, metadata, origin.kind === "saved" ? "stored" : "draft")
+            // Resolve controls against the source chart. Target and parent controls have separate namespaces.
+            const { controls, ...params } = selection
+            const filters = [...linked.query.filters, ...controlFilters(linked.controls, controls, source.engine)]
+            link = { query: checkedQuery({ ...linked.query, filters }), params }
+            if (params.chart) validateChartQuery(params.chart, link.query)
+        }
+        const target = options.capture && !view && !regrouped && !linkedChart(document, componentId) &&
             document.version === 2 && document.components.find((item) => item.id === componentId &&
                 (item.type !== "chart" || chartSupportsTransforms(item)))
         keyType = validateWorkspaceComponentBinding(binding, metadata, origin.kind === "saved" || origin.snapshot ? "stored" : "draft",
-            !target || target.type === "count" || target.type === "placeholder" || options.tableTotal ? undefined
-                : (projection) => options.capture?.({
-                    projection: transformProjection(target, query, source.engine, projection),
+            (projection) => {
+                const access = source.prepared.schema.preferences.access
+                if (component.type === "table" && hasAccessPolicy(access))
+                    options.defaults?.(tableCapabilities(access, query, projection))
+                if (!target || target.type === "count" || target.type === "placeholder" || options.tableTotal) return
+                options.capture?.({
+                    projection: transformProjection(target, query, source.engine, projection,
+                        field => canUseOutput(source.prepared.schema.preferences.access, query, field, "script", projection),
+                        document.version === 2 ? linkedTransformLocks(document, target) : undefined),
                     metadata: source.prepared.schema.preferences.revision, snapshot: source.prepared.schema.fileRevision,
                     related: !!parent, document, params,
-                }))
+                })
+            })
     }
     if (row) {
         if (!isSelectableRowKey(params.rowKey) || requestedControls || params.orderBy || params.offset !== undefined) {
@@ -268,22 +330,26 @@ async function prepareComponentQuery(
             filters: getFixedRowFilters(query, row),
             limit: 1,
             offset: 0,
-        }, "rows", { signal: options.signal, prepared: source.prepared, rowIdentity: { field: row.keyField, value: key } })
+        }, "rows", { signal: options.signal, prepared: source.prepared, link, rowIdentity: { field: row.keyField, value: key } })
     }
 
     if (component.type !== "table" && component.type !== "count") {
-        if (requestedControls || params.orderBy || params.offset !== undefined) invalidParams("该组件没有筛选、排序或分页参数。")
+        if (params.orderBy || params.offset !== undefined) invalidParams("该组件没有排序或分页参数。")
+        if (requestedControls && !source) invalidParams("该组件没有筛选参数。")
+        const filtered = requestedControls && source ? {
+            ...query, filters: [...query.filters, ...controlFilters(binding.controls, params.controls, source.engine)],
+        } : query
         if (component.type === "chart") {
-            return queryPlan(query, "rows", { signal: options.signal, pageInfo: options.pageInfo, prepared, chart: params.chart, link })
+            return queryPlan(filtered, "rows", { signal: options.signal, pageInfo: options.pageInfo, prepared, chart: params.chart, link })
         }
-        return queryPlan(query, "rows", { signal: options.signal, prepared })
+        return queryPlan(filtered, "rows", { signal: options.signal, prepared, link })
     }
     if (component.type === "count" && (params.offset !== undefined || params.orderBy)) invalidParams("统计指标只接受绑定的筛选条件。")
     if (params.orderBy && !query.fields.includes(params.orderBy.field)) invalidParams("只能按当前表格的显示字段排序。")
     const filters = [...query.filters]
     if (params.search) filters.push({ ...params.search, operator: "contains" })
     if (requestedControls && source) filters.push(...controlFilters(binding.controls, params.controls, source.engine))
-    if (component.type === "count") return queryPlan({ ...query, filters }, "count", { signal: options.signal, prepared })
+    if (component.type === "count") return queryPlan({ ...query, filters }, "count", { signal: options.signal, prepared, link })
     if (origin.kind === "saved" && origin.target) {
         // Leave space for the primary key check even when controls add runtime predicates.
         if (parent || filters.length >= WORKSPACE_QUERY_FILTER_LIMIT) unavailable()
@@ -305,10 +371,11 @@ async function prepareComponentQuery(
             key: normalizeParentKey(params.parent.key, keyType),
             relationId: parent.rowsFrom.relationId,
             mappingFingerprint: parent.rowsFrom.mappingFingerprint,
+            ...(link && { link }),
         }
     }
     return queryPlan(page, options.tableTotal ? "tableTotal" : "rows", {
-        signal: options.signal, pageInfo: options.pageInfo, prepared, parent: constraint, table: params.table, link,
+        signal: options.signal, pageInfo: options.pageInfo, prepared, parent: constraint, table: params.table, link: parent ? undefined : link,
     })
 }
 
@@ -324,11 +391,16 @@ export async function executeWorkspaceComponent(
     const { parent, prepared } = plan.options
     assertReadEnabled(origin.catalog, Boolean(parent))
     const rows = await sources.execute(plan.query, plan.resultMode, plan.options)
-    // Check each subscriber after any shared execution, including when a relation was revoked mid-read.
-    assertReadEnabled(origin.catalog, Boolean(parent))
+    assertComponentScope(sources, origin.catalog, { parent, prepared })
+    return rows
+}
+
+// Check every subscriber after a shared read or a compile-only inspection.
+export function assertComponentScope(sources: WorkspaceSources, catalog: ReadActionCatalog,
+    { parent, prepared }: Awaited<ReturnType<typeof prepareComponentQuery>>["options"]) {
+    assertReadEnabled(catalog, Boolean(parent))
     if (prepared && (parent || sources.isScopeCurrent) &&
         !sources.isScopeCurrent?.(prepared.id, prepared.schema.preferences.revision, prepared.schema.fileRevision)) {
         throw new ServiceError("conflict", "数据源范围或表关系已更新，请刷新后重试。", "workspace_source_changed")
     }
-    return rows
 }

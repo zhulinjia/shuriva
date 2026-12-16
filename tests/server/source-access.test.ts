@@ -123,7 +123,8 @@ test("deleting a source during schema discovery prevents a query from reopening 
     const resume = latch()
     const connections = t.mock.method(Pool.prototype, "connect", async () => ({
         async query(sql: string) {
-            if (sql.includes("SELECT c.table_name")) {
+            // Connecting now also takes a full baseline. Pause the subsequent read only.
+            if (connections.mock.callCount() > 1 && sql.includes("SELECT c.table_name")) {
                 reading.signal()
                 await resume.wait
             }

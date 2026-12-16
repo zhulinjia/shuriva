@@ -1,26 +1,31 @@
+import { useQueryClient } from "@tanstack/react-query"
+import { onWorkspaceResultsReset } from "../../queries"
+import { WorkspaceSections } from "@/components/workspace-blocks/container/workspace-sections"
 import { lazy, Suspense } from "react"
 import type { VersionReadScope, WorkspaceQueryScope } from "./use-workspace-component"
 import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react"
 import type { StoredWorkspace } from "@shared/schemas/workspace-response"
-import type { WorkspaceDocument, WorkspaceRuntimeParams } from "@shared/schemas/workspace"
+import { ownedBlocks, subviewOf } from "@shared/workspace-subviews"
+import { InspectContext } from "@/components/workspace-blocks/container/panel-context"
+import { type WorkspaceDocument, type WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import { blockRegistry } from "@/components/workspace-blocks/registry"
 import { WorkspaceFilterControls } from "@/components/workspace-blocks/shared/filter-controls"
-import { defaultControlValues, retainControlValues, type Controls } from "@/components/workspace-blocks/shared/control-values"
+import { defaultControlValues, type Controls } from "@/components/workspace-blocks/shared/control-values"
 import { workspaceCells } from "../workspace-grid"
+import { currentTableState, transition, type RowSelection, type TableState as State, type TableStates as States, type WorkspaceState } from "./workspace-events"
 import { BoundTable } from "./bound-table"
-import { componentReadKey, tableInteractionKey, sharedFilterGroups } from "./workspace-filter-state"
+import { componentReadKey, interactionKey, tableInteractionKey, sharedFilterGroups } from "./workspace-filter-state"
 import { LegacyWorkspaceComponent } from "./workspace-legacy-component"
 import { BoundCount, BoundQuery } from "./bound-query"
 
+const OwnedPanel = lazy(() => import("./owned-panel"))
 const BoundChart = lazy(() => import("./bound-chart"))
 
 type InteractiveDocument = Extract<WorkspaceDocument, { version: 2 }>
 type DetailComponent = Extract<InteractiveDocument["components"][number], { type: "detail" }>
-type ChartSelection = { params: NonNullable<WorkspaceRuntimeParams["link"]>; label: string; targets: string[]; document: WorkspaceDocument }
-type ChangeLink = (params?: WorkspaceRuntimeParams["link"], label?: string) => void
-type RowSelection = NonNullable<WorkspaceRuntimeParams["parent"]>
-type TableState = { shared: Controls; offset: number; selection?: { scope: WorkspaceQueryScope; params: RowSelection } }
-type TableStates = Map<string, TableState & { key: string }>
+type Point = NonNullable<WorkspaceRuntimeParams["link"]>
+type TableState = State<WorkspaceQueryScope>
+type TableStates = States<WorkspaceQueryScope>
 const noControls: Controls = {}
 const noActions: string[] = []
 
@@ -64,14 +69,11 @@ function getWorkspaceBindings(
             offset: queries.get(component.queryId)?.offset ?? 0,
         })
     }
-    return { queries, showSource, linkedDetails, linkedTables, groups, tables, reads }
-}
-
-function currentTableState(defaults: TableStates, states: TableStates, id?: string) {
-    if (id === undefined) return
-    const initial = defaults.get(id)
-    const stored = states.get(id)
-    return stored && stored.key === initial?.key ? stored : initial
+    const targets = document.version === 2 ? document.components.flatMap(item => item.type !== "placeholder" && item.pageFilters
+        ? [[item.id, interactionKey(document, item.id), item.pageFilters] as const] : []) : []
+    const filterKey = JSON.stringify(targets)
+    const controls = [...new Map(targets.flatMap(([, , list]) => list.map(c => [c.id, c] as const))).values()]
+    return { filterKey, controls, queries, showSource, linkedDetails, linkedTables, groups, tables, reads }
 }
 
 export function LiveWorkspaceComponents({
@@ -96,44 +98,61 @@ export function LiveWorkspaceComponents({
         () => getWorkspaceBindings(document, saved, instance, versionScope),
         [document, saved, instance, versionScope],
     )
-    const [link, setLink] = useState<ChartSelection>()
-    const active = link?.document === document && !versionScope ? link : undefined
-    const [tableStates, setTableStates] = useState<TableStates>(() => new Map())
+    const [page, setPage] = useState<WorkspaceState<WorkspaceQueryScope>>(() => ({ tables: new Map() }))
+    const client = useQueryClient()
+    useLayoutEffect(() => onWorkspaceResultsReset((owner, datasourceId) => {
+        if (owner === client) setPage(previous => transition(document, bindings, previous, { type: "sourceReset", datasourceId }))
+    }), [client, document, bindings])
+    const applied = page.filters?.key === bindings.filterKey ? page.filters.values : defaultControlValues(bindings.controls)
+    const { tables: tableStates } = page
     // Assistant state changes replace the save handler, but don't change the rendered table.
     // Keep the latest handler for user actions and still propagate editing availability.
     const latestCommit = useRef(commitBlock)
     useLayoutEffect(() => { latestCommit.current = commitBlock }, [commitBlock])
     const saveBlock = useCallback<CommitBlock>((block) => latestCommit.current?.(block), [])
 
-    function updateTableState(tableId: string, update: Partial<TableState>) {
-        setTableStates((states) => {
-            const current = currentTableState(bindings.tables, states, tableId)
-            if (!current) return states
-            const offset = update.offset ?? current.offset
-            const shared = update.shared === undefined ? current.shared : retainControlValues(current.shared, update.shared)
-            // Every change to the parent invalidates the previous selection, even a refresh on the same page.
-            const selection = update.selection
-            if (shared === current.shared && offset === current.offset && selection === current.selection) return states
-            const next = new Map(states).set(tableId, { key: current.key, shared, offset, selection })
-            for (const childId of bindings.linkedTables.get(tableId)?.children ?? []) {
-                const child = currentTableState(bindings.tables, states, childId)
-                if (child) next.set(childId, { ...child, offset: 0 })
-            }
-            return next
-        })
+    function updateTableState(id: string, change: Partial<TableState>) {
+        setPage(previous => transition(document, bindings, previous, { type: "table", id, change }))
     }
 
-    const changeLink: ChangeLink = (params, label) => {
-        const source = document.components.find((c) => c.id === params?.componentId)
-        const targets = source?.type === "chart" ? source.links : undefined
-        for (const id of new Set([...(active?.targets ?? []), ...(targets ?? [])])) {
-            updateTableState(id, { offset: 0 })
-        }
-        setLink(targets && params ? { params, label: label ?? "", targets, document } : undefined)
+    function renderBlock(component: BlockProps["component"]) {
+        const tableId = component.type === "count" ? component.filtersFrom?.tableId : component.id
+        const state = tableId ? currentTableState(bindings.tables, tableStates, tableId) : undefined
+        const parentId = "rowsFrom" in component && component.rowsFrom ? component.rowsFrom.componentId : component.id
+        const selection = currentTableState(bindings.tables, tableStates, parentId)?.selection
+        const selectedRow = selection && selection.scope === bindings.reads.get(parentId) ? selection.params : undefined
+        return (
+            <WorkspaceBlock key={state?.key ?? component.id}
+                document={document}
+                component={component}
+                bindings={bindings}
+                enabledActionIds={!versionScope && actionsEnabled && component.type === "table" && document.version === 2
+                    && (("form" in component && component.form) || document.actions?.some((action) => action.trigger.componentId === component.id))
+                    ? saved?.enabledActionIds ?? noActions : undefined}
+                sourceNames={sourceNames}
+                filters={"pageFilters" in component && component.pageFilters ?
+                    Object.fromEntries(component.pageFilters.flatMap(({ id }) => Object.hasOwn(applied, id) ? [[id, applied[id]]] : [])) : undefined}
+                shared={state?.shared ?? noControls}
+                tableQuery={component.type === "table" ? state?.query : undefined}
+                offset={component.type === "table" ? state?.offset : undefined}
+                rowSelection={selectedRow}
+                selected={component.type === "count" && editCount.targetId === component.id}
+                editDisabled={component.type === "count" && editCount.disabled}
+                onEdit={component.type === "count" ? editCount.select : undefined}
+                onTableChange={updateTableState}
+                commitBlock={!versionScope && (component.type === "table" || component.type === "chart") && commitBlock ? saveBlock : undefined}
+            />
+        )
     }
 
     return (
         <div className="@container/blocks grid min-w-0 grid-cols-12 gap-4 pt-4 max-[880px]:pt-2">
+            {bindings.controls.length > 0 && <section key={bindings.filterKey} aria-label="页面筛选"
+                className="col-span-full min-w-0 rounded-lg border bg-card">
+                <WorkspaceFilterControls controls={bindings.controls} applied={applied} page
+                    onApply={values => setPage(previous => transition(document, bindings, previous,
+                        { type: "filters", key: bindings.filterKey, values, previous: applied }))} />
+            </section>}
             {Array.from(bindings.groups, ([tableId, group]) => (
                 <section key={"filters:" + bindings.tables.get(tableId)?.key} aria-label={`${group.title}共享筛选`}
                     className="col-span-full min-w-0 rounded-lg border bg-card">
@@ -146,85 +165,108 @@ export function LiveWorkspaceComponents({
                     />
                 </section>
             ))}
-            {workspaceCells(document).map(({ component, span }) => {
-                const tableId = component.type === "count" ? component.filtersFrom?.tableId : component.id
-                const state = currentTableState(bindings.tables, tableStates, tableId)
-                const parentId = "rowsFrom" in component && component.rowsFrom ? component.rowsFrom.componentId : component.id
-                const selection = currentTableState(bindings.tables, tableStates, parentId)?.selection
-                return (
-                    <div key={component.type === "table" ? "table:" + state?.key : "block:" + component.id} className={`grid min-w-0 grid-cols-1 ${span}`}>
-                        {active?.targets.includes(component.id) && <p className="px-1 pb-1 text-caption text-muted-foreground wrap-anywhere">
-                            联动筛选 · {active.label}
-                        </p>}
-                        <WorkspaceBlock
-                            link={active?.targets.includes(component.id) ? active.params : undefined}
-                            linked={active?.params.componentId === component.id ? active.label : undefined}
-                            onLink={component.type === "chart" && component.links && !versionScope ? changeLink : undefined}
-                            document={document}
-                            component={component}
-                            bindings={bindings}
-                            enabledActionIds={!versionScope && actionsEnabled && component.type === "table" && document.version === 2
-                                && document.actions?.some((action) => action.trigger.componentId === component.id)
-                                ? saved?.enabledActionIds ?? noActions : undefined}
-                            sourceNames={sourceNames}
-                            shared={state?.shared ?? noControls}
-                            offset={component.type === "table" ? state?.offset : undefined}
-                            rowSelection={selection && selection.scope === bindings.reads.get(parentId) ? selection.params : undefined}
-                            selected={component.type === "count" && editCount.targetId === component.id}
-                            editDisabled={component.type === "count" && editCount.disabled}
-                            onEdit={component.type === "count" ? editCount.select : undefined}
-                            onTableChange={updateTableState}
-                            commitBlock={!versionScope && (component.type === "table" || component.type === "chart") && commitBlock ? saveBlock : undefined}
-                        />
-                    </div>
-                )
-            })}
+            <WorkspaceSections cells={workspaceCells(document)}>{({ component, span }) => {
+                const related = bindings.linkedTables.get(component.id)?.children
+                return <div key={component.id} className={`grid min-w-0 grid-cols-1 gap-3 ${span}`}>
+                    {renderBlock(component)}
+                    {related && document.components.filter(child => related.includes(child.id)).map(renderBlock)}
+                </div>
+            }}</WorkspaceSections>
         </div>
     )
 }
 
 type CommitBlock = (component: Extract<InteractiveDocument["components"][number], { type: "table" | "chart" }>) => void
 
-const WorkspaceBlock = memo(function WorkspaceBlock({
-    document,
-    component,
-    bindings,
-    link, linked, onLink,
-    enabledActionIds,
-    sourceNames,
-    shared,
-    offset,
-    rowSelection,
-    selected,
-    editDisabled,
-    onEdit,
-    onTableChange,
-    commitBlock,
-}: {
+type BlockProps = {
     document: WorkspaceDocument
     component: WorkspaceDocument["components"][number]
     bindings: ReturnType<typeof getWorkspaceBindings>
     link?: WorkspaceRuntimeParams["link"]
-    linked?: string
-    onLink?: ChangeLink
+    onPoint?: (params: Point, label: string) => void
     enabledActionIds?: string[]
     sourceNames: ReadonlyMap<string, string>
     shared: Controls
+    filters?: Controls
     offset?: number
+    tableQuery?: TableState["query"]
     rowSelection?: RowSelection
     selected: boolean
     editDisabled: boolean
     onEdit?: (id: string) => void
     onTableChange: (id: string, update: Partial<TableState>) => void
     commitBlock?: CommitBlock
+}
+
+type OpenView = { document: WorkspaceDocument; filters: string; link?: Point; label?: string }
+
+const WorkspaceBlock = memo(function WorkspaceBlock(props: BlockProps) {
+    const { document, component, bindings, filters } = props
+    const children = ownedBlocks(document, component.id)
+    const view = subviewOf(children[0])
+    const [opened, setOpened] = useState<OpenView>()
+    const client = useQueryClient()
+    const key = JSON.stringify(filters) ?? ""
+    const source = component.type === "placeholder" ? undefined : bindings.queries.get(component.queryId)?.datasourceId
+    useLayoutEffect(() => {
+        if (opened) return onWorkspaceResultsReset((owner, id) => {
+            if (owner === client && (!id || source === id)) setOpened(undefined)
+        })
+    }, [client, opened, source])
+    if (opened && (opened.document !== document || opened.filters !== key)) setOpened(undefined)
+    const active = opened?.document === document && opened.filters === key ? opened : undefined
+    const live = bindings.reads.get(component.id)?.kind !== "version"
+    const inspect = live && view?.event === "inspect" ? () => setOpened({ document, filters: key }) : undefined
+    const point = live && view?.event === "point" ? (params: Point, label: string) =>
+        setOpened({ document, filters: key, label, link: { ...params, controls: filters } }) : undefined
+    return <>
+        <InspectContext value={inspect}>
+            <BlockView {...props} onPoint={point} />
+        </InspectContext>
+
+        {view && active && live && <Suspense fallback={<p role="status">正在打开明细…</p>}>
+            <OwnedPanel view={view} label={active.label} close={() => setOpened(undefined)}>
+                {children.map(child => <PrivateBlock key={child.id} component={child} parent={props}
+                    link={active.link} filters={view.event === "inspect" ? filters : undefined} />)}
+            </OwnedPanel>
+        </Suspense>}
+    </>
+})
+
+// Pagination, search and sorting live only for the lifetime of this child.
+function PrivateBlock({ parent, component, link, filters }: Pick<BlockProps, "component" | "link" | "filters"> & {
+    parent: BlockProps
 }) {
+    const [state, setState] = useState<Partial<TableState>>({})
+    return <BlockView bindings={parent.bindings} document={parent.document} sourceNames={parent.sourceNames}
+        component={component} shared={noControls} selected={false} editDisabled link={link} filters={filters}
+        tableQuery={state.query} offset={state.offset}
+        onTableChange={(_, update) => setState(prev => ({ ...prev, ...update, offset: update.query ? 0 : update.offset }))} />
+}
+
+function BlockView({
+    document,
+    component,
+    bindings,
+    link, onPoint,
+    enabledActionIds,
+    sourceNames,
+    shared, filters,
+    offset, tableQuery,
+    rowSelection,
+    selected,
+    editDisabled,
+    onEdit,
+    onTableChange,
+    commitBlock,
+}: BlockProps) {
     if (component.type === "placeholder") return <blockRegistry.placeholder component={component} />
 
     const query = bindings.queries.get(component.queryId)
     const read = bindings.reads.get(component.id)
     if (!query || !read) return null
-    const context = { document, scope: read, datasourceId: query.datasourceId }
     const sourceName = sourceNames.get(query.datasourceId)
+    const context = { document, scope: read, datasourceId: query.datasourceId, sourceName, filters }
     const source = component.type === "table" || component.type === "chart"
         ? [sourceName, query.table].filter(Boolean).join(" · ")
         : bindings.showSource ? sourceName : undefined
@@ -235,12 +277,13 @@ const WorkspaceBlock = memo(function WorkspaceBlock({
         return (
             <BoundCount
                 context={context}
+                link={link}
                 component={component}
                 controls={controls}
                 source={source}
                 selected={selected}
                 editDisabled={editDisabled}
-                onEdit={() => onEdit?.(component.id)}
+                onEdit={onEdit && (() => onEdit(component.id))}
             />
         )
     }
@@ -250,7 +293,7 @@ const WorkspaceBlock = memo(function WorkspaceBlock({
     }
     if (component.type === "chart") {
         return <Suspense fallback={<p role="status" className="p-4 text-sm">正在加载图表…</p>}>
-            <BoundChart link={link} linked={linked} onLink={onLink} commitChart={commitBlock} key={JSON.stringify(query)} context={context} component={component} query={query} source={source} />
+            <BoundChart link={link} onPoint={onPoint} commitChart={commitBlock} key={JSON.stringify(query)} context={context} component={component} query={query} source={source} />
         </Suspense>
     }
     if (component.type === "table") {
@@ -272,9 +315,11 @@ const WorkspaceBlock = memo(function WorkspaceBlock({
                 enabledActionIds={enabledActionIds}
                 query={query}
                 source={source}
-                sharedValues={shared}
+                sharedValues={filters ? { ...shared, ...filters } : shared}
                 localControls={localControls ?? []}
                 offset={offset ?? query.offset}
+                tableQuery={tableQuery}
+                onQuery={(next) => onTableChange(component.id, { query: next })}
                 onPage={(nextOffset) => onTableChange(component.id, { offset: nextOffset })}
                 parentTitle={parentId && document.components.find((item) => item.id === parentId)?.title}
                 parent={parentId ? rowSelection : undefined}
@@ -284,10 +329,10 @@ const WorkspaceBlock = memo(function WorkspaceBlock({
                     selected: rowSelection?.key,
                     select: (params) => onTableChange(component.id, { selection: params && { scope: read, params } }),
                 }}
-                linkedDetail={detail && detailQuery && detailBinding ? { component: detail, query: detailQuery, context: { document, datasourceId: detailQuery.datasourceId, scope: detailBinding } } : undefined}
+                linkedDetail={detail && detailQuery && detailBinding ? { component: detail, query: detailQuery, context: { document, datasourceId: detailQuery.datasourceId, sourceName: sourceNames.get(detailQuery.datasourceId), scope: detailBinding } } : undefined}
             />
         )
     }
     if (component.type === "detail" && "rowFrom" in component && component.rowFrom) return null
-    return <BoundQuery context={context} component={component} query={query} source={source} />
-})
+    return <BoundQuery context={context} component={component} query={query} source={source} link={link} />
+}

@@ -108,8 +108,8 @@ test("a confirmed table limits evidence without replacing the workspace across c
     const description = toolCall("describe_dataset", { sourceId: id, tableName: "items" })
     const queryOp = { type: "query.add", query }
     const tableOp = { type: "component.add", component: { ...table,
-        controls: [{ id: "byId", field: "id", label: "标识", operator: "eq", valueType: "text" }] } }
-    const cardOp = { type: "component.add", component: { ...count, filtersFrom: { tableId: "main", controlIds: ["byId"] } } }
+        pageFilters: [{ id: "byId", field: "id", label: "标识", operator: "eq", valueType: "text" }] } }
+    const cardOp = { type: "component.add", component: { ...count, pageFilters: tableOp.component.pageFilters } }
     let operations: object[] = [queryOp, tableOp, cardOp]
     let observed = true
     const assistant = new WorkspaceAssistant(sources, () => ({
@@ -156,7 +156,7 @@ test("a confirmed table limits evidence without replacing the workspace across c
     assert.ok(list?.type === "table" && card?.type === "count")
     assert.notEqual(list.id, table.id)
     assert.notEqual(card.queryId, query.id)
-    assert.equal(card.filtersFrom?.tableId, list.id)
+    assert.deepEqual(card.pageFilters, list.pageFilters)
     assert.equal(list.queryId, card.queryId)
     assert.equal(draft.document.queries.find((q) => q.id === card.queryId)?.datasourceId, id)
     observed = false

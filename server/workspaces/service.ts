@@ -9,17 +9,17 @@ import type { TransformAccess, TransformActor } from "./transform-access.js"
 import type { TransformWrite } from "./transform-write.js"
 import type { DisplayChanges } from "../../shared/schemas/workspace-requests.js"
 import { describeVersions } from "./versions.js"
-import { pageResult, readComponentResult } from "./query-result.js"
+import { componentPageLimit, pageResult, readComponentResult } from "./query-result.js"
 import { changedActionBindings, triggerQuery } from "../actions/bindings.js"
 import { ReadActionCatalog } from "../actions/read-catalog.js"
 import type { CreateOperation } from "../create-operation.js"
 import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
-import type { ParsedWorkspacePreview, VersionPreviewRequest, VersionQueryRequest, WorkspaceHistoryRequest } from "../../shared/schemas/workspace-requests.js"
+import type { QueryDetailsRequest, ParsedWorkspacePreview, VersionPreviewRequest, VersionQueryRequest, WorkspaceHistoryRequest } from "../../shared/schemas/workspace-requests.js"
 import { hasCountDisplay } from "../../shared/count-displays/registry.js"
 import { ServiceError } from "../errors.js"
 import type { WorkspaceDocument, WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
 import type { DatasourceService } from "../datasources/service.js"
-import { previewRawQuery, validateWorkspaceForSave, type ComponentReadOptions, type WorkspaceSources } from "./runtime.js"
+import { assertComponentScope, prepareComponentQuery, previewRawQuery, validateWorkspaceForSave, type ComponentReadOptions, type WorkspaceSources } from "./runtime.js"
 import { assertWorkspaceRevision, executeLegacyWorkspaceQuery, SavedQueries, type SavedReadOptions } from "./saved-queries.js"
 import type { HistoryStep } from "./history.js"
 import type { WorkspaceStore } from "./store.js"
@@ -27,7 +27,7 @@ import type { WorkspaceStore } from "./store.js"
 export type { TransformAccess, TransformProjection, TransformReadScope } from "./transform-access.js"
 
 type WorkspacePersistence = Pick<WorkspaceStore, "create" | "update" | "write" | "list" | "summaries" | "requireWorkspace" | "revision" | "remove" | "history">
-type WorkspaceDataAccess = WorkspaceSources & Pick<DatasourceService, "assertBindings" | "isScopeCurrent">
+type WorkspaceDataAccess = WorkspaceSources & Pick<DatasourceService, "assertBindings" | "isScopeCurrent" | "queryDetails">
 
 function reviewHistoryBindings(before: WorkspaceDocument, after: WorkspaceDocument) {
     const actionsChanged = changedActionBindings(after, before).length || changedActionBindings(before, after).length
@@ -59,7 +59,8 @@ export class WorkspaceService {
         if (document.version !== 2 || !document.actions?.length) return saved
         const enabledActionIds = document.actions.flatMap((action) => {
             try {
-                this.#catalog.authorize(triggerQuery(document, action), action)
+                const query = triggerQuery(document, action)
+                this.#catalog.authorize(query, action, this.#sources.policy?.(query.datasourceId))
                 return [action.id]
             } catch {
                 return []
@@ -146,7 +147,7 @@ export class WorkspaceService {
 
     private checkGrants(document: WorkspaceDocument, previous?: WorkspaceDocument) {
         for (const { query, action } of changedActionBindings(document, previous)) {
-            this.#catalog.authorize(query, action)
+            this.#catalog.authorize(query, action, this.#sources.policy?.(query.datasourceId))
         }
     }
 
@@ -253,17 +254,49 @@ export class WorkspaceService {
         return result.saved
     }
 
-    async previewResult(input: ParsedWorkspacePreview, options: ComponentReadOptions = {}, transforms = false) {
-        if (!("document" in input)) {
-            if (options.tableTotal) throw new ServiceError("invalid_input", "只有表格组件可查询分页总数。")
-            return pageResult(await previewRawQuery(this.#sources, input, options, this.#catalog), options.pageInfo ? input.limit : undefined)
-        }
-        const { baseline, document, componentId, params } = input
+    private draftBinding(input: Extract<ParsedWorkspacePreview, { document: WorkspaceDocument }>, transforms: boolean) {
+        const { baseline, document } = input
         const saved = baseline && this.#store.requireWorkspace(baseline.id)
         if (baseline) assertWorkspaceRevision(saved?.revision, baseline.revision)
         if (saved) assertOrdinaryTransformWrite(saved.document, document, transforms)
         else assertNoTransformCreate(document)
         const preview = saved ? prepareDisplayWrite(document, saved.document) : document
+        return { preview, saved }
+    }
+
+    async queryDetails(input: QueryDetailsRequest, signal: AbortSignal, transforms: boolean) {
+        const { componentId, params = {}, mode } = input
+        const version = input.kind === "saved" ? input : input.baseline
+        let document: WorkspaceDocument
+        let baseline: WorkspaceDocument | undefined
+        if (input.kind === "saved") {
+            const current = this.#store.requireWorkspace(input.id)
+            assertWorkspaceRevision(current.revision, input.revision)
+            document = current.document
+            assertTransformProtocol(document, transforms)
+        } else {
+            const draft = this.draftBinding(input, transforms)
+            document = draft.preview
+            baseline = draft.saved?.document
+        }
+        const pageInfo = componentPageLimit(document, componentId, params, mode === "page") !== undefined
+        const plan = await prepareComponentQuery(this.#sources, document, componentId, params,
+            { signal, pageInfo, tableTotal: mode === "total" },
+            input.kind === "draft" ? { kind: "preview", baseline, catalog: this.#catalog }
+                : { kind: "saved", catalog: this.#catalog })
+        const details = await this.#sources.queryDetails(plan.query, plan.resultMode, plan.options)
+        assertComponentScope(this.#sources, this.#catalog, plan.options)
+        if (version) assertWorkspaceRevision(this.#store.revision(version.id), version.revision)
+        return details
+    }
+
+    async previewResult(input: ParsedWorkspacePreview, options: ComponentReadOptions = {}, transforms = false) {
+        if (!("document" in input)) {
+            if (options.tableTotal) throw new ServiceError("invalid_input", "只有表格组件可查询分页总数。")
+            return pageResult(await previewRawQuery(this.#sources, input, options, this.#catalog), options.pageInfo ? input.limit : undefined)
+        }
+        const { baseline, componentId, params } = input
+        const { preview, saved } = this.draftBinding(input, transforms)
         const result = await readComponentResult(this.#sources, preview, componentId, params, options, {
             kind: "preview", baseline: saved?.document, catalog: this.#catalog,
         })

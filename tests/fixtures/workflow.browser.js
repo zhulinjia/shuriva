@@ -22,12 +22,13 @@ export async function testExport(page, origin) {
         if (pathname === "/api/action-downloads") downloads.push(request)
     }
     page.on("request", observe)
-    async function review(offset, count) {
+    async function review(offset, count, pageSize) {
         const pending = page.waitForResponse((res) => res.url().endsWith("/export/prepare"))
         await button("导出当前页").click()
         const response = await pending
         assert.equal(response.status(), 200)
         assert.equal(response.request().postDataJSON().params.offset, offset)
+        assert.deepEqual(response.request().postDataJSON().params.table, pageSize ? { pageSize } : undefined)
         const preview = await response.json()
         await dialog.getByRole("heading", { name: "确认导出当前页" }).waitFor()
         assert.deepEqual((await dialog.locator("dd").allTextContents()).slice(0, 4), [
@@ -78,6 +79,12 @@ export async function testExport(page, origin) {
         assert.deepEqual(Object.keys(request.postDataJSON()), ["token"])
     }
     page.off("request", observe)
+    // A larger page must pass both server validation and the client-side preview check.
+    await table.getByLabel("每页条数").selectOption("10")
+    await table.locator("tbody tr").nth(2).waitFor()
+    assert.equal((await review(0, 3, 10)).rowCount, 3)
+    await button("取消", dialog).click()
+    await dialog.waitFor({ state: "hidden" })
 }
 
 export async function testOversizedExport(page, origin) {
@@ -225,6 +232,14 @@ export async function testPendingRefund(page, origin) {
     await table.getByRole("button", { name: "清空搜索" }).click()
     await first.waitFor()
     assert.ok(await original.evaluate((node) => node.isConnected))
+    await table.getByLabel("每页条数").selectOption("10")
+    await table.getByRole("cell", { name: "小河" }).waitFor()
+    const prepared = page.waitForResponse(response => response.url().endsWith("/refund/prepare"))
+    await table.getByRole("button", { name: "申请退款（沙箱）：3" }).click()
+    const response = await prepared
+    assert.equal(response.status(), 200)
+    assert.deepEqual(response.request().postDataJSON().params.table, { pageSize: 10 })
+    await page.getByRole("dialog").getByRole("button", { name: "取消", exact: true }).click()
 }
 
 export async function testRefund(page, origin) {

@@ -35,10 +35,9 @@ export const queryDataset = {
                 return { id: "filter" + index, field, operator, label: label ?? field, valueType }
             })
             if (includeCount) {
-                const filtersFrom = controls?.length ? { tableId: table.id, controlIds: controls.map(({ id }) => id) } : undefined
-                components.push({ ...count, title: "记录总数", filtersFrom })
+                components.push({ ...count, title: "记录总数", pageFilters: controls?.length ? controls : undefined })
             }
-            components.push({ ...table, controls, ...(input.columns && { columns: input.columns }) })
+            components.push({ ...table, ...(input.includeCount && controls?.length ? { pageFilters: controls } : { controls }), ...(input.columns && { columns: input.columns }) })
             projection = { fields, distinct }
         } else {
             if (groupBy) {

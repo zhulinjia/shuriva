@@ -45,6 +45,7 @@ export type DatasourceInput = z.output<typeof datasourceInputSchema>
 export type DatasourceEngine = DatasourceInput["engine"] | "file"
 export const publicDatasourceSchema = z.object({ id: z.string().min(1), name: z.string(), engine: z.enum(["file", "sqlite", "mysql", "postgresql"]) })
 export const listedDatasourceSchema = publicDatasourceSchema.extend({ createdAt: z.string() })
+export const datasourceDeletionSchema = z.strictObject({ ok: z.literal(true) })
 export const datasourceListSchema = z.array(listedDatasourceSchema)
 export type PublicDatasource = z.infer<typeof publicDatasourceSchema>
 export type ListedDatasource = z.infer<typeof listedDatasourceSchema>

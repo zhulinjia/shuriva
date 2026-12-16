@@ -133,6 +133,8 @@ test("appending a column is explicit, scoped to the observed table and preserves
     assert.deepEqual((await run([inspect], {}, true))[0], draft)
     await assert.rejects(run([], {}, true), { reason: "ai_invalid_workspace" })
     assert.deepEqual(query.fields, ["id"])
+    await assert.rejects(run([inspect], { columns: [...columns, { field: "id", hidden: true }] }, true),
+        { reason: "ai_invalid_workspace" })
     for (const patch of [
         { appendFields: ["id"] }, { appendFields: ["status", "status"] },
         { appendFields: ["absent"], columns: [{ field: "absent", label: "意外" }] },
@@ -142,7 +144,14 @@ test("appending a column is explicit, scoped to the observed table and preserves
     await assert.rejects(run([inspect]), { reason: "ai_invalid_workspace" })
     delete query.distinct
     current.components.push(structuredClone(original.components[1]!))
-    await assert.rejects(run([inspect]), { reason: "ai_invalid_workspace" })
+    const [withCount] = await run([inspect])
+    assert.ok(withCount?.kind === "draft")
+    const list = withCount.document.components.find(c => c.id === "list")
+    assert.ok(list?.type === "table")
+    assert.deepEqual(withCount.document.queries.find(q => q.id === list.queryId), {
+        ...query, id: list.queryId, fields: ["id", "status"],
+    })
+    assert.deepEqual(withCount.document.components[1], current.components[1])
     current.components.pop()
     current.queries.push({ ...query, id: "row" })
     current.components.push({
@@ -151,7 +160,10 @@ test("appending a column is explicit, scoped to the observed table and preserves
     const [appearance] = await run([inspect], { appendFields: undefined, columns: [{ field: "id", label: "编号" }] })
     assert.ok(appearance?.kind === "draft")
     assert.deepEqual(appearance.document.queries, current.queries)
-    await assert.rejects(run([inspect]), { reason: "ai_invalid_workspace" })
+    const [withDetail] = await run([inspect])
+    assert.ok(withDetail?.kind === "draft")
+    assert.deepEqual(withDetail.document.queries, [{ ...query, fields: ["id", "status"] }, current.queries[1]])
+    assert.deepEqual(withDetail.document.components, [{ ...current.components[0], columns }, current.components[1]])
 })
 
 test("directed title edits reject unrelated operations, legacy reply changes and edits to sibling components", async () => {

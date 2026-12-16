@@ -1,19 +1,21 @@
 import { useEffect, useEffectEvent, useRef, useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import { notePrepareSchema, type ActionStatus, type NotePrepare, type NotePreview } from "@shared/schemas/note-action"
+import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
+import { includesRows, type ActionPage } from "./action-page"
 import { createClientId } from "@/lib/client-id"
 import { ApiError } from "@/services/api/http"
 import { prepareNote, readNoteStatus, submitNote, type NoteTarget } from "@/services/api/note-action"
 import { resetWorkspaceResults } from "../../queries"
 import { clearExecution, restoreExecution } from "./pending-execution"
 
-type Draft = Pick<NotePrepare, "key" | "note">
+type Draft = Pick<NotePrepare, "key" | "note"> & { pageId: string; row: WorkspaceQueryRow }
 type View =
     | { step: "idle"; message?: string }
     | { step: "input"; draft: Draft; error?: string }
-    | { step: "review"; input: NotePrepare; preview: NotePreview }
+    | { step: "review"; draft: Draft; input: NotePrepare; preview: NotePreview }
     | { step: "checking" | "unknown"; executionId: string; draft?: Draft; denied?: boolean }
-    | { step: "blocked" }
+    | { step: "submitting" | "blocked" }
 
 function failure(error: unknown) {
     if (error instanceof ApiError) {
@@ -29,7 +31,7 @@ function failure(error: unknown) {
 const expired = "确认已过期，请重新核对。"
 
 // One form per saved table. Only its explicit confirmation event can dispatch a write.
-export function useNoteAction(target: NoteTarget, onUpdated: () => void) {
+export function useNoteAction(target: NoteTarget, page: ActionPage, onUpdated: () => void) {
     const client = useQueryClient()
     const storageKey = `shuriva:note:${target.workspaceId}:${target.revision}:${target.actionId}`
     const [view, setView] = useState<View>(() => restoreExecution(storageKey, "checking"))
@@ -41,11 +43,16 @@ export function useNoteAction(target: NoteTarget, onUpdated: () => void) {
         return () => { mounted.current = false }
     }, [])
 
+    if ("draft" in view && view.draft && !includesRows(page, view.draft.pageId, [view.draft.row], target.keyField)) {
+        if (view.step === "input" || view.step === "review") setView({ step: "idle", message: "记录或查询已变化，请重新选择记录。" })
+        else setView({ ...view, draft: undefined })
+    }
+
     const expiresAt = view.step === "review" && !busy ? view.preview.expiresAt : undefined
     useEffect(() => {
         if (!expiresAt) return
         const timer = window.setTimeout(() => {
-            setView((current) => current.step === "review" ? { step: "input", draft: current.input, error: expired } : current)
+            setView((current) => current.step === "review" ? { step: "input", draft: current.draft, error: expired } : current)
         }, expiresAt - Date.now())
         return () => window.clearTimeout(timer)
     }, [expiresAt])
@@ -83,8 +90,9 @@ export function useNoteAction(target: NoteTarget, onUpdated: () => void) {
     }, [view])
 
     async function prepare() {
-        if (view.step !== "input" || running.current) return
-        const parsed = notePrepareSchema.safeParse({ ...view.draft, revision: target.revision, idempotencyKey: createClientId() })
+        if (!page?.ready || view.step !== "input" || running.current) return
+        const { key, note } = view.draft
+        const parsed = notePrepareSchema.safeParse({ key, note, revision: target.revision, idempotencyKey: createClientId() })
         if (!parsed.success) {
             setView({ ...view, error: "请输入 1 至 500 个有效字符，备注不能全为空白。" })
             return
@@ -93,9 +101,9 @@ export function useNoteAction(target: NoteTarget, onUpdated: () => void) {
         setBusy(true)
         try {
             const preview = await prepareNote(target, parsed.data)
-            setView({ step: "review", input: parsed.data, preview })
+            setView(current => current === view ? { step: "review", input: parsed.data, preview, draft: view.draft } : current)
         } catch (error) {
-            setView({ ...view, error: failure(error) })
+            setView(current => current === view ? { ...view, error: failure(error) } : current)
         } finally {
             running.current = false
             setBusy(false)
@@ -103,14 +111,15 @@ export function useNoteAction(target: NoteTarget, onUpdated: () => void) {
     }
 
     async function finish(intent: "execute" | "cancel" | "edit") {
-        if (view.step !== "review" || running.current) return
+        if (view.step !== "review" || running.current || intent === "execute" && !page?.ready) return
         const { input, preview } = view
         const { executionId } = preview
-        const draft = { key: input.key, note: input.note }
+        const { draft } = view
         if (intent === "execute") {
             if (Date.now() >= preview.expiresAt) return setView({ step: "input", draft, error: expired })
             try {
                 sessionStorage.setItem(storageKey, executionId)
+                setView({ step: "submitting" })
             } catch {
                 return setView({ step: "input", draft, error: "浏览器无法保存执行编号，未提交修改。请允许会话存储后重试。" })
             }
@@ -120,11 +129,11 @@ export function useNoteAction(target: NoteTarget, onUpdated: () => void) {
         try {
             const status = await submitNote(target, input, preview, intent === "execute" ? "execute" : "cancel")
             if (!mounted.current) return
-            if (intent === "edit" && status.state === "cancelled") setView({ step: "input", draft })
+            if (intent === "edit" && status.state === "cancelled") setView(current => current === view ? { step: "input", draft } : current)
             else settle(status, intent === "cancel" ? undefined : draft)
         } catch {
             if (intent !== "execute") {
-                setView(intent === "edit" ? { step: "input", draft } : { step: "idle", message: "已关闭预检，未提交修改。" })
+                setView(current => current !== view ? current : intent === "edit" ? { step: "input", draft } : { step: "idle", message: "已关闭预检，未提交修改。" })
             } else {
                 // Reauthorization can fail after commit. Even a 403 cannot prove that nothing was written.
                 setView({ step: "checking", executionId, draft })

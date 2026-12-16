@@ -65,6 +65,8 @@ const versionRead = z.strictObject({
 export const versionQueryResultSchema = z.strictObject({
     rows: workspaceQueryResultSchema.shape.rows.refine((rows) => rows.length <= WORKSPACE_QUERY_ROW_LIMIT),
     transformRead: workspaceQueryResultSchema.shape.transformRead,
+    defaultHidden: workspaceQueryResultSchema.shape.defaultHidden,
+    disabledFields: workspaceQueryResultSchema.shape.disabledFields,
     versionDisplay: versionRead,
 }).refine(({ rows, versionDisplay }) => versionDisplay.columns.every(({ field, marks }) =>
     marks.length === rows.length && rows.every((row, i) => Object.hasOwn(row, field) || marks[i] === "unavailable")))

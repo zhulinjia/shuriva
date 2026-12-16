@@ -42,7 +42,7 @@ test("unversioned instances compact old responses and preserve legitimate replay
     for (let iteration = 0; iteration < 2; iteration++) {
         const storage = createStorage(dir)
         try {
-            assert.equal(storage.db.pragma("user_version", { simple: true }), 6)
+            assert.equal(storage.db.pragma("user_version", { simple: true }), 7)
             const operations = new CreateOperations(storage)
             assert.deepEqual(operations.begin("workspace", key, document).replay(), saved)
             assert.throws(() => operations.begin("workspace", gone, document).replay(), { reason: "creation_removed" })

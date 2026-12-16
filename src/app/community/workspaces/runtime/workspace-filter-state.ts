@@ -1,5 +1,6 @@
+import { subviewOf } from "@shared/workspace-subviews"
 import { controlBinding } from "@shared/control-binding"
-import type { WorkspaceControl, WorkspaceDocument } from "@shared/schemas/workspace"
+import { chartLinkOwner, type WorkspaceControl, type WorkspaceDocument } from "../../../../../shared/schemas/workspace.js"
 
 type SharedFilterGroup = { title: string; controls: WorkspaceControl[] }
 
@@ -7,11 +8,16 @@ type SharedFilterGroup = { title: string; controls: WorkspaceControl[] }
 export function tableInteractionKey(document: WorkspaceDocument, tableId: string, shared: readonly WorkspaceControl[]) {
     const component = document.components.find((item) => item.id === tableId)
     if (component?.type !== "table") return tableId
-    return JSON.stringify([tableId, componentReadKey(document, tableId), shared.map((item) => item.id)])
+    return JSON.stringify([tableId, interactionKey(document, tableId), shared.map((item) => item.id)])
+}
+
+// Retired chart links are still checked for legacy reads but cannot reset visible UI state.
+export function interactionKey(document: WorkspaceDocument, id: string) {
+    return componentReadKey(document, id, false)
 }
 
 // Only bindings that can change this component's rows belong to its query identity.
-export function componentReadKey(document: WorkspaceDocument, id: string) {
+export function componentReadKey(document: WorkspaceDocument, id: string, legacy = true) {
     const component = document.components.find((item) => item.id === id)
     if (!component || component.type === "placeholder") return ""
     const query = document.queries.find((item) => item.id === component.queryId)
@@ -25,16 +31,21 @@ export function componentReadKey(document: WorkspaceDocument, id: string) {
         : rowsFrom && table?.type === "table" ? table.controls : undefined
     // A linked read also executes its source's fixed filters. A draft must not
     // reuse a saved result after either end of that relationship changes.
-    const incoming = document.components.flatMap((item) => item.type === "chart" && item.links?.includes(id)
-        ? [[item.id, item.xField, document.queries.find((q) => q.id === item.queryId)]] : [])
+    const owner = chartLinkOwner(component)
+    const incoming = legacy && document.components.flatMap((item) => item.type === "chart" && item.links?.includes(owner)
+        ? [[item.id, item.xField, document.queries.find((q) => q.id === item.queryId), item.pageFilters?.map(controlBinding)]] : [])
+    const view = subviewOf(component) ?? subviewOf(table)
+    const source = view ? document.components.find(c => c.id === view.ownerId) : undefined
     return JSON.stringify([
-        document.version, component.type, query, incoming,
-        component.type === "chart" ? [component.links, component.xField, component.yField, component.chartType === "scatter",
+        source && source.type !== "placeholder" ? [view, source, document.queries.find(q => q.id === source.queryId)] : undefined,
+        document.version, component.type, query, incoming, "pageFilters" in component ? component.pageFilters : undefined,
+        component.type === "chart" ? [legacy && component.links, component.xField, component.yField, component.chartType === "scatter",
             component.splitBy, component.series?.map((s) => s.field)] : undefined,
+        "recordView" in component ? component.recordView : undefined,
         "controls" in component ? component.controls?.map(controlBinding) : undefined,
         component.type === "count" ? [component.filters, component.filtersFrom, component.display?.type] : undefined,
         "rowFrom" in component ? component.rowFrom : rowsFrom,
-        tableQuery, controls?.map(controlBinding),
+        tableQuery, controls?.map(controlBinding), table?.type === "table" ? table.pageFilters : undefined,
     ])
 }
 

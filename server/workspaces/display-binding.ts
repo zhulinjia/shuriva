@@ -18,6 +18,7 @@ function needsText(condition: DisplayCondition): boolean {
 // Presentation follows the actual projection. A user relation can retain its public
 // id after its destination or key mapping changes, and an aggregate can reuse an alias.
 export function columnOrigin(query: WorkspaceQuery, field: string, { inputTable, relation }: Projection) {
+    if (query.sql) return [field, "sql", createHash("sha256").update(query.sql).digest("hex")]
     const aggregate = query.aggregates?.find((item) => item.as === field)
     const bucket = query.timeBucket?.as === field ? query.timeBucket : undefined
     const input = aggregate?.field ?? bucket?.field ?? field

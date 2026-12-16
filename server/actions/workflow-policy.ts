@@ -1,4 +1,5 @@
 import { uuidSchema } from "../../shared/schemas/identifiers.js"
+import { canRead, fieldPolicy, tablePolicy, type SourceAccess } from "../../shared/schemas/source-access.js"
 import type { ActionReference, WorkflowBinding } from "../../shared/schemas/action-binding.js"
 import type { DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import type { ExportRequest, RefundRequest } from "../../shared/schemas/workflow.js"
@@ -25,6 +26,20 @@ type Grant = {
 }
 export type ExportGrant = Grant & { columns: readonly string[] }
 export type RefundGrant = Grant & { resourceId: string; keyField: string }
+
+function allowedExportColumns(grant: ExportGrant, access?: SourceAccess) {
+    const rule = tablePolicy(access, grant.table)
+    if (rule?.export === false || !canRead(rule)) return []
+    if (grant.scope !== "all") {
+        const key = fieldPolicy(rule, grant.scope.field)
+        if (!canRead(rule, key) || key?.mask || key?.filter === false) return []
+    }
+    return grant.columns.filter(name => {
+        const col = fieldPolicy(rule, name)
+        return canRead(rule, col) && !col?.mask && col?.export !== false
+    })
+}
+
 export type Sandbox = { protocol: "idempotent-refund-status-v1"; serviceId: string; port: number; secret: string; grants(): readonly RefundGrant[] }
 export type WorkflowPilot = { exports?(): readonly ExportGrant[]; refunds?: Sandbox; reviewer?: "local-operator" }
 type Operation = WorkflowBinding["operation"]
@@ -73,7 +88,7 @@ export class WorkflowPolicy {
         try { return this.resolve(id, operation).stamp } catch { return undefined }
     }
 
-    describe(id: string, operation: Operation, tables: readonly DatasourceTable[]) {
+    describe(id: string, operation: Operation, tables: readonly DatasourceTable[], access?: SourceAccess) {
         try {
             const { grant } = this.resolve(id, operation)
             const table = tables.find((item) => item.name === grant.table && item.kind === "table")
@@ -82,7 +97,7 @@ export class WorkflowPolicy {
             if (grant.scope !== "all" && !visible.has(grant.scope.field)) return
             const scope = grant.scope === "all" ? {} : { scopeField: grant.scope.field }
             if ("columns" in grant) {
-                const columns = grant.columns.filter((name) => visible.has(name))
+                const columns = allowedExportColumns(grant, access).filter(name => visible.has(name))
                 if (columns.length) return { ...scope, table: grant.table, columns, savedOnly: true as const }
                 return
             }
@@ -105,7 +120,7 @@ export class WorkflowPolicy {
         return binding
     }
 
-    authorize(query: WorkspaceQuery, action: WorkflowBinding) {
+    authorize(query: WorkspaceQuery, action: WorkflowBinding, access?: SourceAccess) {
         const target = this.resolve(query.datasourceId, action.operation)
         const { grant } = target
         if (target.stamp !== action.bindingFingerprint || grant.table !== query.table) unavailable()
@@ -115,7 +130,8 @@ export class WorkflowPolicy {
                 !query.filters.some((f) => f.field === scope.field && f.operator === "eq" && f.value === scope.value)) unavailable()
         }
         if ("columns" in grant) {
-            if (action.operation !== "file.export" || !query.fields.some((name) => grant.columns.includes(name))) unavailable()
+            const allowed = allowedExportColumns(grant, access)
+            if (action.operation !== "file.export" || !query.fields.some(name => allowed.includes(name))) unavailable()
         } else if (action.operation !== "refund.request" || action.keyField !== grant.keyField ||
             !query.fields.includes(grant.keyField) || query.filters.length >= WORKSPACE_QUERY_FILTER_LIMIT) unavailable()
         return target

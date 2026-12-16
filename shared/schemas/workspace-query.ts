@@ -33,6 +33,7 @@ export const querySchema = z
         datasourceId: uuidSchema,
         operation: z.strictObject({ id: z.literal(queryOperation.id), version: z.literal(queryOperation.version) }).optional(),
         table: identifier,
+        sql: z.string().trim().min(1).max(8192).optional().describe("高级只读 SQL。table 指首个物理表，fields 与 SELECT 输出别名及顺序一致。"),
         fields: z.array(identifier).min(1).max(WORKSPACE_QUERY_FIELD_LIMIT).describe("最终输出列，聚合查询列出全部分组维度及聚合别名。"),
         distinct: z.boolean().optional().describe("对普通查询的输出列组合去重，再排序和分页。"),
         groupBy: z.array(identifier).min(1).max(16).optional(),
@@ -49,10 +50,13 @@ export const querySchema = z
         offset: offsetSchema.default(0),
     })
     .strict()
+    .refine(q => !q.sql || !(q.lookup || q.timeBucket || q.groupBy || q.distinct || q.aggregates || q.having), {
+        path: ["sql"], message: "高级 SQL 的分组、去重及关联请写在查询中。",
+    })
 export type WorkspaceQuery = z.infer<typeof querySchema>
 
 export function isPlainRowsQuery(query: WorkspaceQuery) {
-    return !(query.distinct || query.lookup || query.aggregates || query.groupBy || query.having || query.timeBucket)
+    return !(query.sql || query.distinct || query.lookup || query.aggregates || query.groupBy || query.having || query.timeBucket)
 }
 
 export const WORKSPACE_ROW_KEY_MAX_LENGTH = 65_536
@@ -91,6 +95,7 @@ export const chartQueryParamsSchema = z.strictObject({
 export type ChartQueryParams = z.infer<typeof chartQueryParamsSchema>
 
 export const chartLinkParamsSchema = z.strictObject({
+    controls: z.record(identifier, runtimeValueSchema).optional(),
     componentId: identifier,
     value: z.union([z.string().max(4000), z.number().finite(), z.boolean()]).refine((value) =>
         typeof value === "boolean" || (typeof value === "number" && !Number.isInteger(value)) || isSelectableRowKey(value),
@@ -109,6 +114,7 @@ export const workspaceRuntimeParamsSchema = z
         orderBy: orderBySchema.optional(),
         rowKey: workspaceRowKeySchema.optional(),
         parent: z.strictObject({
+            link: chartLinkParamsSchema.optional(),
             key: workspaceRowKeySchema,
             controls: z.record(identifier, runtimeValueSchema).optional(),
         }).optional(),

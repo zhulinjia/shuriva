@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { Popover, PopoverContent, PopoverDescription, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
 import { AiModelSelect } from "../ai/ai-model-select"
+import { SqlButton } from "./database/button"
 import { AssistantDiagnostic } from "./assistant-diagnostic"
 import type { AssistantError } from "@shared/schemas/assistant-error"
 import type { AssistantContext } from "./use-assistant-context"
@@ -101,6 +102,7 @@ export function LiveAiSidebar({
                             ) : message.text}
                         </div>
                     ))}
+                    {!promptOnly && <SqlButton />}
                     {pending && (
                         <p className="flex items-center gap-2 text-caption text-muted-foreground">
                             <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />

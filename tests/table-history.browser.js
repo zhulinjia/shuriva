@@ -16,6 +16,7 @@ export default async function tableHistory(page, origin) {
     const history = page.getByRole("dialog", { name: "版本历史" })
     await history.getByRole("cell", { name: "Alpha" }).waitFor()
     assert.equal(await history.getByRole("button", { name: "自动刷新" }).count(), 0)
+    assert.equal(await history.getByRole("button", { name: "立即刷新" }).count(), 0)
     const reads = []
     page.on("request", (request) => {
         if (request.url() === endpoint + "/versions/query") reads.push(request.postDataJSON())

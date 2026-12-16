@@ -14,6 +14,10 @@ export class SchemaFieldIndex {
         return this.#fieldsByTable.has(name)
     }
 
+    hasColumn(table: string, name: string) {
+        return this.#fieldsByTable.get(table)?.has(name) === true
+    }
+
     isStaleNote(note: TableNote) {
         const fields = this.#fieldsByTable.get(note.name)
         if (!fields) return true

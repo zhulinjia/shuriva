@@ -21,6 +21,13 @@ export const describeDatasetInputSchema = z
     })
     .strict()
 
+export const ruleLookupSchema = describeDatasetInputSchema.pick({ sourceId: true, tableName: true, cursor: true }).extend({
+    field: z.string().min(1).max(255).optional(),
+})
+export const ruleProposalSchema = ruleLookupSchema.omit({ cursor: true }).extend({
+    label: z.string().trim().min(1).max(100), description: z.string().trim().min(1).max(600),
+})
+
 export const listCapabilitiesInputSchema = z
     .object({
         sourceId: uuidSchema.optional().describe("限定当前已选的数据源。"),
@@ -37,6 +44,10 @@ const queryControlSchema = z.strictObject({
 
 const independent = z.literal(true).optional().describe("已读取当前工作台后，仅用户要另开独立查询时填 true。增改当前页面用 operations。")
 
+export const proposeSqlSchema = z.strictObject({
+    sourceId: uuidSchema, sql: z.string().trim().min(1).max(8192), title: z.string().trim().min(1).max(120).optional(),
+})
+
 export const queryDatasetInputSchema = describeDatasetInputSchema.pick({ sourceId: true, tableName: true }).extend({
     independent,
     mode: z.enum(["rows", "count"]).describe("rows 查询列表，count 统计全部匹配记录或分组笔数。"),
@@ -49,7 +60,7 @@ export const queryDatasetInputSchema = describeDatasetInputSchema.pick({ sourceI
     orderBy: querySchema.shape.orderBy,
     limit: querySchema.shape.limit,
     controls: z.array(queryControlSchema).max(8).optional().describe("仅 rows，用户在查看表格时自行填写的筛选条件。"),
-    includeCount: z.boolean().optional().describe("仅 rows，是否同时展示与列表筛选联动的计数卡。"),
+    includeCount: z.boolean().optional().describe("仅 rows，是否同时展示记录总数。显式提供的 controls 将用作两个组件的页面筛选。"),
 }).refine(({ mode, fields, columns, groupBy, distinct, includeCount, controls, orderBy }) =>
     mode === "rows"
         ? !!fields && !groupBy && !(distinct && includeCount)

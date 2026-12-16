@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import { Download } from "lucide-react"
 import type { ExportPreparation, ExportRequest } from "@shared/schemas/workflow"
-import type { WorkspaceQuery, WorkspaceRuntimeParams } from "@shared/schemas/workspace"
+import type { WorkspaceQuery } from "@shared/schemas/workspace"
 import { Button } from "@/components/ui/button"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import { exportPageBytes } from "@shared/table-export-snapshot"
@@ -66,7 +66,7 @@ export function ExportPage({ actionId, context, query, params, enabledActionIds,
     actionId: string
     context: QueryContext
     query: WorkspaceQuery
-    params: WorkspaceRuntimeParams
+    params: NonNullable<ExportRequest["params"]>
     enabledActionIds?: string[]
     ready: boolean
     page?: ExportScope
@@ -97,7 +97,7 @@ export function ExportPage({ actionId, context, query, params, enabledActionIds,
 function ExportButton({ target, revision, params, page }: {
     target: WorkflowTarget
     revision: number
-    params: WorkspaceRuntimeParams
+    params: NonNullable<ExportRequest["params"]>
     page?: ExportScope
 }) {
     const [view, setView] = useState<View>({ step: "idle" })

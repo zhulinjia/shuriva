@@ -5,6 +5,7 @@ import type { TransformPlan } from "./transform-plan.js"
 import { MAX_SENDS, reserveModelSend } from "./model-budget.js"
 import { compileStatisticLabels, type LabelTask } from "./statistic-labels.js"
 import { editPlanSchema, type EditPlan } from "./schemas/edit-plan.js"
+import { ruleProposalSchema } from "./schemas/workspace-tool-input.js"
 import { ServiceError } from "../errors.js"
 import { isDeepStrictEqual } from "node:util"
 import type { AssistantBlock, AssistantError } from "../../shared/schemas/assistant-turn.js"
@@ -17,7 +18,8 @@ import type { AssistantEvidence } from "./evidence.js"
 import { aiFailure, MissingModelStep, waitForGeneration } from "./failure.js"
 import type { GenerationScope } from "./generation-sources.js"
 import { metadataBatchSchema, modelStepSchema, type ModelStep } from "./schemas/model-output.js"
-import { queryDatasetInputSchema } from "./schemas/workspace-tool-input.js"
+import { proposeSqlSchema, queryDatasetInputSchema } from "./schemas/workspace-tool-input.js"
+import { describeStatement, type SqlDescription } from "./tools/propose-sql.js"
 import type { WorkspaceToolEvent } from "./tools/types.js"
 import { metadataRead, TurnReads, type ReadDecision } from "./turn-reads.js"
 import { TurnResults } from "./turn-results.js"
@@ -136,12 +138,14 @@ function malformedModelStep(error: unknown) {
 
 async function resolvePlan(turn: Turn, prompt: object): Promise<EditPlan | { transform: unknown }> {
     let slots = false
+    let conflict: ReturnType<Candidates["planConflict"]>
     for (const retry of [false, true]) {
         try {
-            const step = await nextStep(turn, retry ? { ...prompt, invalidPlan: slots ? "display_slots" : true } : prompt, "plan")
+            const step = await nextStep(turn, retry ? { ...prompt, invalidPlan: slots ? "display_slots" : conflict?.reason ?? true } : prompt, "plan")
             await turn.scope.assertStructureCurrent(turn.signal)
             turn.check()
             if (step.kind === "call" && step.tool === "plan_transform") {
+                if (conflict) break
                 if (!turn.transformPlan) throw aiFailure("ai_invalid_tool_call")
                 return { transform: step.args }
             }
@@ -152,6 +156,18 @@ async function resolvePlan(turn: Turn, prompt: object): Promise<EditPlan | { tra
             const plan = editPlanSchema.safeParse(args).data
             if (!plan) continue
             const kind = plan.actions[0]?.kind
+            if (conflict && kind !== "clarify") {
+                const expected = conflict
+                const corrected = plan.actions.some(action => "targetId" in action && action.targetId === expected.targetId && ("linkFromId" in expected
+                    ? action.kind === "addRowDetail" && action.linkFromId === expected.linkFromId
+                    : action.kind === "update" && action.aspect === expected.aspect))
+                if (!corrected) break
+            }
+            conflict = turn.candidates.planConflict(plan)
+            if (conflict) {
+                if (!retry) continue
+                break
+            }
             if (!turn.pendingDisplay && (kind === "clarify" || kind === "other") && turn.candidates.needsDisplaySlots()) {
                 slots = true
                 if (!retry) continue
@@ -244,20 +260,26 @@ export async function runTurn(turn: Turn): Promise<AssistantBlock[]> {
         if (turn.pendingDisplay?.partial && editPlan.actions[0]?.kind === "clarify") {
             candidates.displayQuestion = { partial: turn.pendingDisplay.partial }
         }
-        if (editPlan.actions.some((action) => action.kind === "displayRule")) {
+        const privateView = editPlan.actions.some(a => a.kind === "subview" || a.kind === "addRowDetail" && a.linkFromId ||
+            a.kind === "update" && a.aspect === "links")
+        const removingAction = editPlan.actions.some((action) => action.kind === "removeAction")
+        if (privateView || removingAction || editPlan.actions.some((action) => action.kind === "displayRule")) {
             onStage?.("validation")
-            const result = candidates.displayEdit(editPlan, turn.displayRefs ?? new Map(), turn.pendingDisplay)
+            const result = privateView ? candidates.editSubview(editPlan) : removingAction ? candidates.removeAction(editPlan)
+                : candidates.displayEdit(editPlan, turn.displayRefs ?? new Map(), turn.pendingDisplay)
             onStage?.("delivery")
             await scope.assertStructureCurrent(signal)
             check()
             return [result]
         }
         const prepared = candidates.preparePlan(editPlan)
+        if (candidates.remainingPlan) editPlan = candidates.remainingPlan
         const compiled = prepared?.kind === "labels" ? await resolveLabels(turn, prepared) : prepared
         if (compiled?.kind === "question" || compiled?.kind === "text") return [compiled]
         if (compiled) pending.push(compiled)
     }
     let previous: ModelStep | undefined
+    let sqlReview: AssistantBlock | undefined
     let retryStepAt = 0
     let redirectAt = 0
     let repair: { mode: string; presentation?: "live"; issues: WorkspaceDraftDiagnostic[] } | undefined
@@ -268,7 +290,8 @@ export async function runTurn(turn: Turn): Promise<AssistantBlock[]> {
         let step: ModelStep
         try {
             const decision = pending.shift() ?? await nextStep(turn, {
-                ...context, ...(editPlan && { editPlan }), results: results.observations(), repair, queryCorrection: correction && "invalid_arguments",
+                ...context, ...(editPlan && { editPlan }), ...(candidates.remainingPlan && { remainingOperationsOnly: true }),
+                results: results.observations(), repair, queryCorrection: correction && "invalid_arguments",
                 ...(!repair && !correction && reads.prompt(MAX_SENDS - index + 1, tools.remainingCalls, canEdit, !!candidates.accepted)),
                 ...(retryStepAt === index && { missingStep: true }),
                 ...(redirectAt === index && { checkDestination: true }),
@@ -333,7 +356,8 @@ export async function runTurn(turn: Turn): Promise<AssistantBlock[]> {
         const liveEdit = tool === "propose_workspace" && (args.mode === "operations" || args.mode === "replace") && args.presentation === "live"
         // A complete planned edit has already passed both authorization and goal matching.
         // Do not ask for another tool decision just to cite an accepted document.
-        const plannedDraft = plannedEdit && tool === "propose_workspace" && (args.mode === "operations" || args.mode === "replace")
+        const plannedDraft = plannedEdit && tool === "propose_workspace" &&
+            (args.mode === "operations" || args.mode === "replace" || args.mode === "count")
         const terminalEdit = liveEdit || plannedDraft
         const repeated = isDeepStrictEqual(previous, step)
         if (repeated && tool === "propose_workspace" && candidates.accepted) {
@@ -363,8 +387,60 @@ export async function runTurn(turn: Turn): Promise<AssistantBlock[]> {
             decision.action = "clarify"
             return blocks
         }
+        if (repeated && sqlReview && !candidates.accepted) {
+            // The model may ask to validate the very same SQL again. Retain
+            // the prior result without spending another tool call or treating
+            // validation of a mutation as a request to run it.
+            onStage?.("delivery")
+            await scope.assertStructureCurrent(signal)
+            check()
+            return [sqlReview]
+        }
         if (repeated) throw aiFailure("ai_no_progress")
+        sqlReview = undefined
         let result = tools.run(tool, args)
+        if ((tool === "propose_sql" || tool === "validate_query") && !result.ok && !candidates.accepted &&
+            result.code !== "budget_exhausted" && result.code !== "output_limit") {
+            if (usage.repair !== "none") return [{ kind: "question", text: result.message, options: [] }]
+            usage.repair = "attempted"
+            sqlReview = { kind: "question", text: result.message, options: [] }
+            results.add({ observation: { ref: "r" + index, tool, data: { valid: false, reason: result.message } } })
+            previous = step
+            continue
+        }
+        if (tool === "propose_business_rule" && result.ok) {
+            if (candidates.accepted) throw aiFailure("ai_invalid_reference")
+            const rule = ruleProposalSchema.parse(args)
+            await scope.assertStructureCurrent(signal)
+            check()
+            return [{ kind: "text", refs: [], text: `建议将 ${[rule.tableName, rule.field].filter(Boolean).join(".")} 的「${rule.label}」定义为${rule.description}。尚未保存，请在数据源的业务规则中核对后确认。` }]
+        }
+        if (tool === "validate_query" && result.ok) {
+            const { sourceId, sql } = proposeSqlSchema.parse(args)
+            const { operation, table } = result.data as SqlDescription
+            sqlReview = operation === "select"
+                ? { kind: "sql", sourceId, sql, table, operation, text: "查询已校验。请核对条件后预览。" }
+                : { kind: "text", refs: [], text: "已检查写入语句的结构，尚未预检、授权或执行。" }
+        }
+        if (tool === "propose_sql" && result.ok) {
+            if (candidates.accepted) throw aiFailure("ai_invalid_reference")
+            onStage?.("validation")
+            await scope.assertStructureCurrent(signal)
+            check()
+            const { sourceId, sql, title } = proposeSqlSchema.parse(args)
+            const { table, fields, operation } = result.data as SqlDescription
+            if (operation === "select" && fields && !canEdit && !("insertion" in context)) {
+                const candidate = {
+                    version: 2, title: title ?? table,
+                    queries: [{ id: "sql", datasourceId: sourceId, table, fields, sql }],
+                    components: [{ type: "table", id: "result", queryId: "sql", title: title ?? table }],
+                }
+                const issues = candidates.propose({ mode: "create", presentation: "live", candidate })
+                if (!issues.length && candidates.accepted) return [candidates.accepted]
+            }
+            return [{ kind: "sql", sourceId, sql, table, operation, text: operation === "select"
+                ? "查询已生成，请核对条件后预览。" : "已生成写入提案。请核对影响范围，确认前不会修改数据。" }]
+        }
         if (!result.ok && result.code === "invalid_draft" && tool === "propose_workspace" &&
             args.mode === "operations" && !repair && !correction && usage.repair === "none") {
             const pages = result.issues?.[0]?.missingPages
@@ -396,6 +472,11 @@ export async function runTurn(turn: Turn): Promise<AssistantBlock[]> {
         if (!result.ok) {
             if (result.code === "invalid_draft") {
                 const issues = result.issues ?? []
+                if (issues.some(issue => issue.path[0] === "editPlan" && issue.path[1] === "unchanged")) {
+                    await scope.assertStructureCurrent(signal)
+                    check()
+                    return [{ kind: "text", refs: [], text: "本次设置与当前配置相同，未重复保存。" }]
+                }
                 const diagnostics = draftDiagnostics(issues)
                 options.onDraftRejected?.(diagnostics)
                 if (editPlan?.actions[0]?.kind === "other" && tool === "propose_workspace" && args.mode === "operations") {
@@ -422,6 +503,21 @@ export async function runTurn(turn: Turn): Promise<AssistantBlock[]> {
                     onStage?.("delivery")
                     await scope.assertStructureCurrent(signal)
                     check()
+                    if (clarification.path[2] === "sql" && tool === "propose_workspace" && args.mode === "operations") {
+                        const batch = workspaceOperationsSchema.safeParse(args.candidate)
+                        const additions = batch.data?.operations.flatMap(op => op.type === "query.add" ? [op.query] : [])
+                        const query = additions?.length === 1 ? additions[0] : undefined
+                        // Only the model's fresh SELECT may be offered for manual review.
+                        // Never forward the restored document or any of its private values.
+                        if (query?.sql && !query.filters.length) {
+                            const { sql, datasourceId: sourceId } = query
+                            const statement = describeStatement(candidates.evidence.project(scope.bindings), sourceId, sql)
+                            if (statement.ok && statement.data.operation === "select") {
+                                return [{ kind: "sql", sourceId, sql, table: statement.data.table, operation: "select",
+                                    text: "请核对 SQL 中的条件和取值。预览后可单独添加结果表，当前工作台尚未修改。" }]
+                            }
+                        }
+                    }
                     return [{ kind: "question" as const, text: clarification.message, options: clarification.options ?? [] }]
                 }
                 if (issues.some(({ code }) => code === "unconfirmed_filter_value")) throw aiFailure("ai_unconfirmed_filter_value")

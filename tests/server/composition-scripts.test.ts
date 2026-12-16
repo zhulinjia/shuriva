@@ -1,0 +1,268 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import { join } from "node:path"
+import test, { type TestContext } from "node:test"
+import Database from "better-sqlite3"
+import { getQueryRelations } from "../../server/datasources/query.js"
+import { resolveRowsRelation } from "../../server/datasources/related-rows.js"
+import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL, type TransformSpec } from "../../shared/schemas/browser-transform.js"
+import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
+import { TRANSFORM_READ_HEADER, transformRunResponseSchema, transformTrialResponseSchema } from "../../shared/schemas/transform-access.js"
+import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceQueryResultSchema } from "../../shared/schemas/workspace-results.js"
+import { createFixture, WRITE_HEADERS } from "./fixture.js"
+
+const root = "/api/workspaces"
+const source = "opaque bytes only, deliberately not a program"
+const link = { componentId: "zones", value: "East" }
+const parent = { key: 1, link }
+const spec = (target: string, scope: TransformSpec["scope"] = "row", output: TransformSpec["output"] = "text"): TransformSpec =>
+    ({ version: 1, kind: "browser-js", target, scope, output })
+
+async function setup(t: TestContext) {
+    const previous = process.env.SHURIVA_BROWSER_TRANSFORMS
+    process.env.SHURIVA_BROWSER_TRANSFORMS = "1"
+    t.after(() => {
+        if (previous === undefined) delete process.env.SHURIVA_BROWSER_TRANSFORMS
+        else process.env.SHURIVA_BROWSER_TRANSFORMS = previous
+    })
+    const { app, login, createSource, directory } = await createFixture(t)
+    const headers = { ...WRITE_HEADERS, cookie: await login(), [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL, [TRANSFORM_READ_HEADER]: "1" }
+    const path = join(directory, "links.sqlite")
+    const db = new Database(path)
+    try {
+        db.exec(`
+            CREATE TABLE orders (id INTEGER PRIMARY KEY, zone TEXT, placed DATE, label TEXT, amount INTEGER, notes TEXT, hidden TEXT);
+            CREATE TABLE lines (order_id INTEGER REFERENCES orders(id), zone TEXT, label TEXT);
+            INSERT INTO orders VALUES (1,'East','2026-05-01','first',20,'private note','suppressed'),
+                                      (2,'West','2026-05-02','second',30,'private note','suppressed');
+            INSERT INTO lines VALUES (1,'bin-a','item one'), (2,'bin-b','item two');
+        `)
+    } finally {
+        db.close()
+    }
+    const datasourceId = await createSource(headers.cookie, "订单", path)
+    const url = "/api/datasources/" + datasourceId
+    const metadata = async () => (await app.inject({ url: url + "/schema", headers })).json<DatasourceSchema>()
+    const configure = async (policy: Partial<Pick<DatasourceSchema["preferences"], "access" | "aiScope">>) => {
+        const { preferences } = await metadata()
+        const updated = await app.inject({
+            method: "PUT", headers, url: url + "/metadata",
+            payload: { ...preferences, ...policy },
+        })
+        assert.equal(updated.statusCode, 200, updated.body)
+    }
+    const restrict = (...names: string[]) => configure({
+        access: { tables: [{ name: "orders", columns: names.map(name => ({ name, script: false })) }] },
+    })
+    await restrict("notes")
+    const { tables, preferences } = await metadata()
+    const relations = getQueryRelations(tables, preferences.relations, "sqlite", datasourceId)
+    const relationId = relations.find(r => r.fromTable === "lines")?.id
+    assert.ok(relationId)
+    const mapping = resolveRowsRelation(datasourceId, "sqlite", tables, relations, relationId)
+    assert.ok(mapping)
+    const { keyField, keyType, childField, mappingFingerprint } = mapping
+    const base = { datasourceId, table: "orders" }
+    const rows = { ...base, id: "rows", fields: ["id", "zone", "placed", "label", "amount", "notes", "hidden"] }
+    const sum = { fn: "sum", field: "amount", as: "total" }
+    const groups = { ...base, id: "groups", fields: ["zone", "total"], groupBy: ["zone"], aggregates: [sum] }
+    const dates = {
+        ...groups, id: "dates", fields: ["bucket", "total"], groupBy: ["bucket"],
+        timeBucket: { field: "placed", as: "bucket", unit: "day" },
+    }
+    // Matching the label of the date bucket must not protect this unrelated aggregate.
+    const totals = { ...base, id: "totals", fields: ["bucket"], aggregates: [{ ...sum, as: "bucket" }] }
+    const lines = { datasourceId, table: "lines", id: "items", fields: ["order_id", "zone", "label"] }
+    const chart = {
+        id: "zones", type: "chart", title: "区域", chartType: "bar", queryId: groups.id,
+        xField: "zone", yField: "total", links: ["list", "amount", "trend", "editor"],
+    }
+    const period = { ...chart, id: "calendar", title: "日期", xField: "bucket", queryId: dates.id, links: ["list", "amount"] }
+    const table = { id: "list", type: "table", title: "订单", queryId: rows.id, columns: [{ field: "hidden", hidden: true }] }
+    const document = workspaceV2DocumentSchema.parse({
+        version: 2, title: "联动与显示脚本", queries: [groups, dates, rows, totals, lines],
+        components: [
+            chart, period, { ...period, id: "trend", title: "趋势", links: undefined }, table,
+            { id: "amount", title: "合计", type: "metric", queryId: totals.id, field: "bucket" },
+            { id: "details", title: "详情", type: "detail", queryId: rows.id, rowFrom: { componentId: table.id, keyField } },
+            { id: "lines", title: "明细", type: "table", queryId: lines.id,
+                rowsFrom: { componentId: table.id, relationId, keyField, keyType, childField, mappingFingerprint } },
+            { ...table, id: "editor", form: { keyField, operations: ["update"], fields: [{ field: "label", label: "标签" }] } },
+            { ...table, id: "independent" },
+        ],
+    })
+    const post = (path: string, payload: object) => app.inject({ method: "POST", url: path, headers, payload })
+    const saved = await post(root, document)
+    assert.equal(saved.statusCode, 201, saved.body)
+    const { id, revision } = saved.json<{ id: string; revision: number }>()
+    const workspace = root + "/" + id
+    const read = async (componentId: string, params: object, version = revision, preview = false) => {
+        const response = await post(preview ? root + "/preview" : workspace + "/query", {
+            componentId, params, ...(preview ? { document } : { revision: version }),
+        })
+        assert.equal(response.statusCode, 200, response.body)
+        return workspaceQueryResultSchema.parse(response.json())
+    }
+    const token = async (componentId: string, params: object, version = revision, preview = false) => {
+        const result = await read(componentId, params, version, preview)
+        assert.ok(result.transformRead, "Missing transformRead for " + componentId)
+        return result.transformRead
+    }
+    const access = (operation: string, payload: object) => post(root + "/transforms/" + operation, payload)
+    const trial = (componentId: string, read: string, spec: TransformSpec) =>
+        access("trial", { componentId, read, spec, source, confirmed: true })
+    const put = (payload: object) => app.inject({ method: "PUT", url: workspace, headers, payload })
+    return { document, read, token, trial, access, put, restrict, configure, revision, workspaceId: id }
+}
+
+async function savedSource(t: TestContext) {
+    const { document, token, trial, access, put, configure, revision, workspaceId } = await setup(t)
+    const componentId = "list"
+    const input = spec("label")
+    const result = await trial(componentId, await token(componentId, { link }), input)
+    assert.equal(result.statusCode, 200, result.body)
+    const { trial: ticket, digest } = transformTrialResponseSchema.parse(result.json())
+    const change = { action: "apply", componentId, spec: input, priorDigest: null, confirmed: true, source, trial: ticket }
+    const saved = await put({ revision, document, transformChanges: [change] })
+    assert.equal(saved.statusCode, 200, saved.body)
+    const current = saved.json<{ revision: number }>().revision
+    const key = { componentId, target: input.target, digest }
+    const load = () => access("source", { ...key, workspaceId, revision: current })
+    const read = () => token(componentId, { link }, current)
+    const run = (read: string) => access("run", { ...key, read, confirmed: true })
+    assert.deepEqual((await load()).json(), { source })
+    return { load, read, run, configure }
+}
+
+test("a saved script remains readable when the administrator excludes its table from AI only", async t => {
+    const { load, configure, read, run } = await savedSource(t)
+    const old = await read()
+    await configure({ aiScope: { mode: "all", tables: [], excludedTables: ["orders"] } })
+    assert.equal((await run(old)).statusCode, 409)
+    const fresh = await run(await read())
+    assert.equal(fresh.statusCode, 200, fresh.body)
+    assert.equal(transformRunResponseSchema.parse(fresh.json()).source, source)
+    const loaded = await load()
+    assert.equal(loaded.statusCode, 200, loaded.body)
+    assert.deepEqual(loaded.json(), { source })
+})
+
+test("revoking script or read permission still blocks access to an existing script's source", async t => {
+    const { load, read, run, configure } = await savedSource(t)
+    for (const restriction of [{ read: false }, { script: false }, { mask: "full" as const }]) {
+        await configure({ access: { tables: [{ name: "orders", columns: [{ name: "label", ...restriction }] }] } })
+        const loaded = await load()
+        assert.ok([400, 403, 409].includes(loaded.statusCode), JSON.stringify(restriction))
+        assert.doesNotMatch(loaded.body, /opaque bytes|private note|suppressed/)
+        if (!("read" in restriction)) {
+            const denied = await run(await read())
+            assert.ok([400, 403, 409].includes(denied.statusCode), JSON.stringify(restriction))
+            assert.doesNotMatch(denied.body, /opaque bytes|private note|suppressed/)
+        }
+    }
+})
+
+test("linked reads offer script tickets only on non-empty eligible results, bound to their component", async t => {
+    const { read, token, trial, revision } = await setup(t)
+    for (const preview of [true, false]) {
+        for (const [id, params] of [["zones", {}], ["calendar", {}], ["trend", { link }]] as const) {
+            const result = await read(id, params, revision, preview)
+            assert.ok(result.rows.length)
+            assert.equal(result.transformRead, undefined)
+        }
+        for (const [id, params] of [
+            ["list", { link: { ...link, value: "nowhere" } }], ["details", { link, rowKey: 2 }],
+            ["lines", { parent: { ...parent, key: 2 } }],
+        ] as const) {
+            const result = await read(id, params, revision, preview)
+            assert.deepEqual(result.rows, [])
+            assert.equal(result.transformRead, undefined)
+        }
+        const grant = await token("list", { link }, revision, preview)
+        assert.equal((await trial("details", grant, spec("label"))).statusCode, 409)
+        for (const [scope, expected] of [
+            ["value", ["label"]], ["row", ["label", "id", "zone", "placed", "amount"]],
+            ["page", ["label", "id", "zone", "placed", "amount"]],
+        ] as const) {
+            const result = await trial("list", grant, spec("label", scope))
+            assert.equal(result.statusCode, 200, result.body)
+            assert.deepEqual(transformTrialResponseSchema.parse(result.json()).fields, expected)
+            assert.doesNotMatch(result.body, /private note|suppressed|opaque bytes/)
+        }
+    }
+})
+
+test("protected targets reject trials and forged descriptors, without blocking permitted raw inputs or same-named fields elsewhere", async t => {
+    const { document, token, trial } = await setup(t)
+    for (const [id, params, forbidden, allowed, expected] of [
+        ["list", {}, ["id", "zone", "placed"], spec("label"), ["label", "id", "zone", "placed", "amount"]],
+        ["details", { rowKey: 1, link }, ["id", "zone", "placed"], spec("label"), ["label", "id", "zone", "placed", "amount", "hidden"]],
+        ["lines", { parent }, ["order_id"], spec("zone", "page"), ["zone", "order_id", "label"]],
+        ["editor", { link }, ["id", "zone"], spec("amount", "value"), ["amount"]],
+        ["independent", {}, [], spec("id", "value"), ["id"]],
+        ["amount", { link }, [], spec("bucket", "value", "number"), ["bucket"]],
+    ] as const) {
+        const grant = await token(id, params)
+        for (const field of forbidden) {
+            const denied = await trial(id, grant, spec(field))
+            assert.equal(denied.json().code, "workspace_transform_binding", id + "." + field)
+            assert.ok(!("trial" in denied.json()))
+            const binding = { ...spec(field), id: randomUUID(), digest: "a".repeat(43), bindingFingerprint: "b".repeat(43) }
+            const components = document.components.map(c => c.id === id ? { ...c, transforms: [binding] } : c)
+            assert.equal(workspaceV2DocumentSchema.safeParse({ ...document, components }).success, false, id + "." + field)
+        }
+        const accepted = await trial(id, grant, allowed)
+        assert.equal(accepted.statusCode, 200, accepted.body)
+        assert.deepEqual(transformTrialResponseSchema.parse(accepted.json()).fields, expected)
+    }
+    const grant = await token("list", { link })
+    for (const field of ["notes", "hidden"]) assert.equal((await trial("list", grant, spec(field))).json().code, "workspace_transform_binding")
+})
+
+test("confirmed bindings survive switching groups, with fresh per-read fields and revocable leases for each component", async t => {
+    const { document, token, trial, access, read, put, revision, restrict } = await setup(t)
+    let current = document
+    let version = revision
+    const west = { ...link, value: "West" }
+    for (const [componentId, before, after, input, expected] of [
+        ["list", { link }, { link: west }, spec("label", "page"), ["label", "id", "zone", "placed", "amount"]],
+        ["details", { rowKey: 1, link }, { rowKey: 2, link: west }, spec("amount"), ["amount", "id", "zone", "placed", "label", "hidden"]],
+        ["lines", { parent }, { parent: { key: 2, link: west } }, spec("zone"), ["zone", "order_id", "label"]],
+        ["amount", { link }, { link: west }, spec("bucket", "value", "number"), ["bucket"]],
+    ] as const) {
+        const initial = await token(componentId, before, version)
+        const grant = await trial(componentId, initial, input)
+        assert.equal(grant.statusCode, 200, grant.body)
+        const { trial: ticket, digest } = transformTrialResponseSchema.parse(grant.json())
+        const change = { action: "apply", componentId, spec: input, priorDigest: null, confirmed: true, source, trial: ticket }
+        const saved = await put({ revision: version, document: current, transformChanges: [change] })
+        assert.equal(saved.statusCode, 200, saved.body)
+        assert.doesNotMatch(saved.body, /opaque bytes|private note/)
+        current = workspaceV2DocumentSchema.parse(saved.json().document)
+        version++
+        const key = { componentId, target: input.target, digest }
+        assert.equal((await access("run", { ...key, read: initial, confirmed: true })).statusCode, 409)
+        const result = await read(componentId, after, version)
+        assert.ok(result.transformRead)
+        assert.doesNotMatch(JSON.stringify(result.rows), /first|item one/)
+        const run = await access("run", { ...key, read: result.transformRead })
+        assert.equal(run.statusCode, 200, run.body)
+        const permission = transformRunResponseSchema.parse(run.json())
+        assert.equal(permission.source, source)
+        assert.deepEqual(permission.fields, expected)
+    }
+    const previous = await token("list", { link }, version)
+    const item = current.components.find(c => c.id === "list")
+    assert.ok(item?.type === "table" && item.transforms?.[0])
+    const key = { componentId: item.id, digest: item.transforms[0].digest, target: "label" }
+    const grant = await access("run", { ...key, read: previous })
+    const { lease } = transformRunResponseSchema.parse(grant.json())
+    await restrict("notes", "amount")
+    assert.equal((await access("renew", { leases: [lease] })).statusCode, 409)
+    assert.equal((await access("run", { ...key, read: previous, confirmed: true })).statusCode, 409)
+    const next = await token("list", { link }, version)
+    const fresh = await access("run", { ...key, read: next, confirmed: true })
+    assert.equal(fresh.statusCode, 200, fresh.body)
+    assert.deepEqual(transformRunResponseSchema.parse(fresh.json()).fields, ["label", "id", "zone", "placed"])
+})

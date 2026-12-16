@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 
 // Hold a real SQLite page past cancellation to exercise both the signal and the late-response guard.
 async function holdNextChildPage(page) {
@@ -17,6 +18,7 @@ async function holdNextChildPage(page) {
 }
 
 export default async function relatedRows(page, origin) {
+    await page.clock.install()
     page.setDefaultTimeout(12_000)
     await page.setViewportSize({ width: 1440, height: 900 })
     const info = async () => (await page.request.get(origin + "/test-info")).json()
@@ -92,6 +94,18 @@ export default async function relatedRows(page, origin) {
     assert.ok(await checkedMember.isChecked())
     await payments.getByText("共 3 条", { exact: true }).waitFor()
     assert.deepEqual(childReads().at(-1).params.parent, { key: 1, controls: {} })
+    const [inspected] = await Promise.all([
+        page.waitForResponse(origin + "/api/workspaces/query-details"),
+        button("SQL 查询详情", payments).click(),
+    ])
+    assert.equal(inspected.status(), 200)
+    assert.equal(inspected.request().postDataJSON().kind, "draft")
+    assert.deepEqual(inspected.request().postDataJSON().params.parent, { key: 1, controls: {} })
+    assert.match((await inspected.json()).sql, /EXISTS \(SELECT/)
+    const inspection = page.getByRole("dialog", { name: "查询详情" })
+    await inspection.getByRole("button", { name: "复制 SQL" }).waitFor()
+    await page.keyboard.press("Escape")
+    await inspection.waitFor({ state: "hidden" })
     await button("下一页", payments).click()
     await showRows("11", "110")
     assert.equal(childReads().at(-1).params.offset, 2)
@@ -173,7 +187,15 @@ export default async function relatedRows(page, origin) {
     await showRows("13", "130")
     assert.deepEqual(childReads().at(-1).params.orderBy, { field: "amount", direction: "asc" })
     assert.equal(childReads().at(-1).params.parent.key, 1)
-    await changeParent(() => button("重新查询", members).click())
+    await setAutoRefresh(page, members, 30)
+    const beforeTick = reads.length
+    await page.clock.fastForward(31_000)
+    await showRows("13", "130")
+    assert.equal(reads.length, beforeTick, "Parent refresh must pause while viewing a related row")
+    await select(1)
+    await waiting()
+    await changeParent(() => page.clock.fastForward(31_000))
+    await setAutoRefresh(page, members, 0)
 
     await page.setViewportSize({ width: 375, height: 667 })
     await select(2)
@@ -185,7 +207,8 @@ export default async function relatedRows(page, origin) {
     }
     const url = origin + "/api/workspaces/" + saved.id + "/query"
     await page.route(url, (route) => route.fulfill({ status: 503, json: { error: "临时离线" } }), { times: 1 })
-    await button("重新查询", payments).click()
+    await setAutoRefresh(page, payments, 30)
+    await page.clock.fastForward(31_000)
     await payments.getByRole("alert").waitFor()
     await payments.getByText(/仍显示上次结果/).waitFor()
     assert.equal(await payments.locator("tbody[inert] tr").count(), 1)
@@ -193,11 +216,12 @@ export default async function relatedRows(page, origin) {
     await showRows("21", "210")
     await fixture("revoke")
     const denied = page.waitForResponse(url)
-    await button("重新查询", payments).click()
+    await page.clock.fastForward(31_000)
     const failure = await denied
     assert.ok(!failure.ok())
     assert.equal((await failure.json()).rows, undefined)
     await payments.getByRole("alert").getByText(/重新绑定/).waitFor()
+    assert.equal(await payments.getByText(/已选择「/).count(), 0)
     assert.equal(await payments.getByRole("table").count(), 0)
     assert.equal(await button("下一页", payments).count(), 0)
     await changeParent(() => button("清空条件", members).click())
@@ -212,5 +236,26 @@ export default async function relatedRows(page, origin) {
     assert.ok(reads.slice(beforeReopen).every(({ revision, document }) => revision === saved.revision && !document))
     assert.equal(turns, 1)
     assert.equal((await info()).generationRequests, generationRequests)
+    // A child-specific page control applies to its own pages, without clearing the parent selection.
+    const childOnly = { ...saved.document, components: saved.document.components.map(c => c.id !== "payments" ? c : {
+        ...c, pageFilters: [{ id: "paymentState", label: "关联状态", field: "state", operator: "eq", valueType: "text" }],
+    }) }
+    const another = await page.request.post(origin + "/api/workspaces", {
+        headers: { origin, "x-shuriva-request": "1" }, data: childOnly,
+    })
+    assert.ok(another.ok(), await another.text())
+    await page.goto(origin + "/community?workspace=" + (await another.json()).id)
+    await select(1)
+    await showRows("13", "130", "12", "120")
+    await button("下一页", payments).click()
+    await showRows("11", "110")
+    await page.getByLabel("关联状态", { exact: true }).fill("OTHER")
+    await button("应用页面筛选").click()
+    await showRows()
+    assert.equal(childReads().at(-1).params.controls.paymentState, "OTHER")
+    assert.equal(childReads().at(-1).params.offset ?? 0, 0)
+    assert.equal(childReads().at(-1).params.parent.key, 1)
+    await button("清空页面筛选").click()
+    await showRows("13", "130", "12", "120")
     assert.deepEqual(errors, [])
 }

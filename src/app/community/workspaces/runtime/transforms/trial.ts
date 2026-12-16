@@ -3,13 +3,25 @@ import { readWorkspaceRows } from "@/services/api/workspaces"
 import { authorizeTrial } from "@/services/api/transforms"
 import { transformCandidateSchema, type TransformCandidate } from "@shared/schemas/transform-edit"
 import type { TransformRepairRequest } from "@shared/schemas/transform-access"
-import type { WorkspaceRuntimeParams } from "@shared/schemas/workspace"
+import { transformOutput } from "@shared/schemas/browser-transform"
+import { linkedTransformLocks, type WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import type { QueryContext } from "../use-workspace-component"
 import { projectTransform, type ScriptComponent } from "./project"
 import { foreground, privateKey, runtimeVersion, transformScheduler } from "./runtime"
 
 export type Editable = Exclude<ScriptComponent, { type: "count" | "placeholder" }>
 export type TrialTarget = { context: QueryContext; params: WorkspaceRuntimeParams; component: Editable }
+
+export function targetFields({ context, component }: Pick<TrialTarget, "context" | "component">) {
+    const doc = context.document
+    if (doc.version !== 2) return []
+    const locked = linkedTransformLocks(doc, component)
+    const fields = component.type === "metric" ? [component.field]
+        : component.type === "chart" ? [component.yField, component.xField].filter(field => transformOutput(component, field))
+        : doc.queries.find(q => q.id === component.queryId)?.fields ?? []
+    return fields.filter(field => !locked.has(field) && (component.type !== "table" ||
+        !component.columns?.some(c => c.field === field && c.hidden)))
+}
 
 function releasingRule(component: Editable, field: string): Editable {
     if (component.type !== "table") return component

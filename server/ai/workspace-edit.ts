@@ -12,6 +12,10 @@ function editTarget(operations: WorkspaceOperation[]): EditTarget | undefined {
     if (first.type === "query.addFilter" && operations.every((op) => op.type === first.type && op.queryId === first.queryId)) {
         return { type: first.type, queryId: first.queryId }
     }
+    // A standalone column edit retains its narrow target and, for appends, metadata evidence checks.
+    if (first.type === "table.columns" && operations.length === 1) {
+        return { type: first.type, componentId: first.componentId, appendFields: first.appendFields }
+    }
     if (operations.every(isStructureOperation)) return { type: "structure", operations }
     if (operations.length !== 1) return
     switch (first.type) {
@@ -19,8 +23,6 @@ function editTarget(operations: WorkspaceOperation[]): EditTarget | undefined {
             return { type: first.type }
         case "component.rename":
             return { type: first.type, componentId: first.componentId }
-        case "table.columns":
-            return { type: first.type, componentId: first.componentId, appendFields: first.appendFields }
     }
 }
 

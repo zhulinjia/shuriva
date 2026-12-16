@@ -17,15 +17,9 @@ const table = "settlements_q7"
 const key = "entry_no"
 const name = "recipient_alias"
 
-function step({ results, current }: MockContext & { current?: boolean }, sourceId: string) {
+function step({ results }: MockContext, sourceId: string) {
     const previous = results.at(-1)
     if (previous?.tool === "propose_workspace") return finishDraft(previous.ref)
-    if (current) {
-        if (!previous) return toolCall("describe_workspace", {})
-        return toolCall("propose_workspace", {
-            mode: "replace", presentation: "live", candidate: { ...previous.data as object, actions: [pageAction] },
-        })
-    }
     if (!previous) return toolCall("list_workspace_capabilities", { category: "action", sourceId })
     if (results.length === 1) return toolCall("describe_dataset", { sourceId, tableName: table })
     return toolCall("propose_workspace", {
@@ -52,7 +46,11 @@ async function installModels({ storage, resources, sourceId, workflows }: Workfl
         const serialized = JSON.stringify(context)
         if (/演示甲|演示乙|演示丙|未授权内容|bindingFingerprint|executionId/.test(serialized) ||
             serialized.includes(workflows.refunds!.secret)) leaked = true
-        const reply = chatToolReply(step(context, sourceId), "assistant_step")
+        const binding = context.actionBindings?.find((item: { operation: string }) => item.operation === "refund.request")
+        const action = context.purpose === "edit_plan"
+            ? toolCall("plan_workspace", { actions: [{ kind: "removeAction", actionId: binding?.actionId, targetId: binding?.targetId }] })
+            : step(context, sourceId)
+        const reply = chatToolReply(action, "assistant_step")
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply))
     })
     server.listen(0, "127.0.0.1")
@@ -134,6 +132,7 @@ test("Chrome reviews and saves action changes, switches models and preserves ind
         await button("发送").click()
         const result = await edit
         assert.ok(result.ok(), await result.text())
+        assert.equal((await result.json()).blocks[0]?.kind, "draft")
         await review.getByText(/移除业务操作.*申请退款.*表格「结算清单」.*entry_no.*settlements_q7/).waitFor()
     }
     await remove()

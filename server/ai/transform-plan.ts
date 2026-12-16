@@ -1,3 +1,4 @@
+import { containingSubview, ownedBlocks } from "../../shared/workspace-subviews.js"
 import { randomBytes } from "node:crypto"
 import { TRANSFORM_PROPOSAL_MESSAGE, type AssistantBlock, type AssistantTurn } from "../../shared/schemas/assistant-turn.js"
 import {
@@ -5,8 +6,9 @@ import {
 } from "../../shared/schemas/browser-transform.js"
 import type { TransformRepairRequest } from "../../shared/schemas/transform-access.js"
 import { transformCandidateSchema } from "../../shared/schemas/transform-edit.js"
-import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { linkedTransformLocks, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { resolveQueryTable } from "../datasources/query.js"
+import { canUseOutput } from "../datasources/access-policy.js"
 import { datasourceFieldType } from "../datasources/field-capabilities.js"
 import { automaticTransformInputs, projectedFingerprint, transformProjection } from "../workspaces/transform-policy.js"
 import { aiFailure, cancellationFailure, waitForGeneration } from "./failure.js"
@@ -42,16 +44,16 @@ function targetsFor(document: Document, scope: GenerationScope) {
     const targets: Target[] = []
     const lookup = new Map<string, { field: Field; byName: Map<string, Field>; projection: ReturnType<typeof transformProjection> }>()
     const full = document.components.reduce((n, c) => n + ("transforms" in c ? c.transforms?.length ?? 0 : 0), 0) >= transformLimits.sources
-    const linked = new Set(document.components.flatMap((item) => item.type === "chart" ? item.links ?? [] : []))
     for (const component of document.components) {
         if (component.type === "count" || component.type === "placeholder") continue
-        if (linked.has(component.id) || (component.type === "chart" && !chartSupportsTransforms(component))) continue
+        if (containingSubview(document, component) || component.type === "chart" && (!chartSupportsTransforms(component) || ownedBlocks(document, component.id).length)) continue
         const query = document.queries.find((item) => item.id === component.queryId)
         const source = query && scope.bindings.get(query.datasourceId)
         if (!query || !source) continue
         if (component.type === "table" && component.rowsFrom && !scope.supports(source.id, "data.relatedRows")) continue
         const result = resolveQueryTable(query, source.tables, source.engine, source.relations, source.reservedLookupNames?.get(query.table))
-        const projection = transformProjection(component, query, source.engine, result)
+        const projection = transformProjection(component, query, source.engine, result,
+            field => canUseOutput(source.access, query, field, "script", result), linkedTransformLocks(document, component))
         const byName = new Map<string, Field>()
         for (const { name, type } of result.outputTable.columns) {
             if (!projection.fields.has(name) || !query.fields.includes(name)) continue
@@ -65,7 +67,7 @@ function targetsFor(document: Document, scope: GenerationScope) {
                 label: column?.label ?? ("fieldLabels" in component ? component.fieldLabels?.find((item) => item.field === name)?.label : undefined),
                 ...(existing && { existing: true, previous: { scope: existing.scope, output: existing.output } }),
                 ...(column?.displayPlan && { hasRule: true }),
-                ...((!output || (full && !existing)) && { inputOnly: true }),
+                ...((!output || projection.lockedTargets.has(name) || (full && !existing)) && { inputOnly: true }),
             }
             byName.set(name, field)
             if (!field.inputOnly) lookup.set(field.ref, { field, byName, projection })

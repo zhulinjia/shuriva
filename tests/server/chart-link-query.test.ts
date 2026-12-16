@@ -1,11 +1,13 @@
-import { componentReadKey } from "../../src/app/community/workspaces/runtime/workspace-filter-state.js"
+import { componentReadKey, tableInteractionKey, interactionKey } from "../../src/app/community/workspaces/runtime/workspace-filter-state.js"
+import { changedBindingQueries } from "../../server/workspaces/bindings.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
 import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
 import type { Datasource, TableInfo } from "../../server/datasources/contracts.js"
-import { compileQuery } from "../../server/datasources/query.js"
+import { compileQuery, type QueryRelation } from "../../server/datasources/query.js"
+import { resolveRowsRelation } from "../../server/datasources/related-rows.js"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "../../shared/schemas/browser-transform.js"
 import { TRANSFORM_READ_HEADER } from "../../shared/schemas/transform-access.js"
 import { exportRequestSchema } from "../../shared/schemas/workflow.js"
@@ -48,6 +50,8 @@ test("draft chart links and source conditions invalidate target reads while cosm
         version: 2, title: "订单", queries: [{ ...customer, filters }, totals, list], components: [{ ...source, links, title }, trend, table],
     })
     const current = document(source.links)
+    assert.equal(tableInteractionKey(document(), "list", []), tableInteractionKey(current, "list", []))
+    assert.equal(interactionKey(document(), source.id), interactionKey(current, source.id))
     for (const id of ["list", "trend", source.id]) {
         const key = componentReadKey(current, id)
         assert.notEqual(componentReadKey(document(), id), key)
@@ -127,6 +131,180 @@ test("linked table intersects both fixed filters, table controls and OR groups, 
     assert.deepEqual((await post(root + "/preview", payload, { "x-shuriva-page-info": "total" })).json(), total)
 })
 
+test("saving a row detail reserves its key and the largest incoming chart constraint once", async t => {
+    const { post, document, customer, calendar, list, totals } = await setup(t)
+    const detail = { id: "detail", queryId: list.id, title: "详情", type: "detail", rowFrom: { componentId: table.id, keyField: "id" } }
+    const save = (n: number, withPeriod: boolean) => post(root, {
+        ...document, queries: [customer, calendar, totals, { ...list, filters: Array(n).fill(minimum) }],
+        components: [...document.components.map(c => c.id === table.id ? { ...table, controls: undefined }
+            : !withPeriod && c.id === period.id ? { ...c, links: undefined } : c), detail],
+    })
+    for (const [withPeriod, maximum] of [[true, 16], [false, 17]] as const) {
+        const accepted = await save(maximum, withPeriod)
+        assert.equal(accepted.statusCode, 201, accepted.body)
+        const rejected = await save(maximum + 1, withPeriod)
+        assert.equal(rejected.statusCode, 400, rejected.body)
+        assert.match(rejected.body, /行详情的查询条件过多/)
+    }
+})
+
+test("chart page controls constrain independent metrics, counts, linked table counts and row details", async t => {
+    const { post, document, list } = await setup(t)
+    const scope = { ...source, links: [table.id, "amount", "direct"], pageFilters: table.controls }
+    const count = { id: "direct", title: "总笔数", type: "count", queryId: list.id }
+    const owned = { ...count, id: "owned", filters: [{ ...minimum, operator: "lt", value: 70 }],
+        filtersFrom: { tableId: table.id, controlIds: ["channel"] } }
+    const metric = { id: "amount", title: "总金额", type: "metric", queryId: "sum", field: "total" }
+    const detail = { id: "detail", title: "订单详情", type: "detail", queryId: list.id,
+        rowFrom: { componentId: table.id, keyField: "id" } }
+    const draft = {
+        ...document, queries: [...document.queries, { ...list, id: "sum", fields: ["total"], aggregates: sum, orderBy: undefined }],
+        components: [scope, ...document.components.slice(1), count, owned, metric, detail],
+    }
+    const saved = await post(root, draft)
+    assert.equal(saved.statusCode, 201, saved.body)
+    const { id, revision } = saved.json<{ id: string; revision: number }>()
+    const url = root + "/" + id + "/query"
+    const web = { ...buyer, controls: { channel: "web" } }
+    const read = (componentId: string, params: object) => post(url, { revision, componentId, params })
+    for (const [componentId, params, expected] of [
+        [table.id, { link: web }, page(2, 5, 7)],
+        [metric.id, { link: web }, { rows: [{ total: 140 }] }],
+        [count.id, { link: web }, { rows: [{ count: 3 }] }],
+        [owned.id, { link: web }, { rows: [{ count: 2 }] }],
+        [owned.id, { link: web, controls: { channel: "shop" } }, { rows: [{ count: 0 }] }],
+        [owned.id, { link: january }, { rows: [{ count: 4 }] }],
+        [detail.id, { link: web, rowKey: 1 }, { rows: [] }],
+        [detail.id, { link: web, rowKey: 2 }, { rows: [row(2)] }],
+    ] as const) {
+        const result = await read(componentId, params)
+        assert.equal(result.statusCode, 200, result.body)
+        assert.deepEqual(result.json(), expected)
+        const preview = await post(root + "/preview", { document: draft, componentId, params })
+        assert.equal(preview.statusCode, 200, preview.body)
+        assert.deepEqual(preview.json(), expected)
+    }
+    for (const [componentId, params] of [
+        [metric.id, { link: january }],
+        [owned.id, { link: { ...buyer, controls: { buyer: "A" } } }],
+        [count.id, { link: { ...buyer, controls: { channel: { from: "a" } } } }],
+        [table.id, { link: { ...january, controls: { channel: "shop" } } }],
+        [table.id, { parent: { key: 2, link: buyer } }],
+    ] as const) {
+        const result = await read(componentId, params)
+        assert.equal(result.statusCode, 400, result.body)
+        assert.doesNotMatch(result.body, /"rows"/)
+    }
+})
+
+test("saving linked targets accounts for chart page ranges, target controls and the count's own predicates", async t => {
+    const { post, list, customer } = await setup(t)
+    const chart = { ...source, links: [table.id], pageFilters: [
+        { id: "amount", field: "amount", label: "金额", operator: "range", valueType: "integer" },
+    ] }
+    const count = { id: "count", title: "笔数", type: "count", queryId: list.id, filters: [minimum],
+        filtersFrom: { tableId: table.id, controlIds: ["channel"] } }
+    const save = (conditions: number, withCount: boolean) => post(root, {
+        version: 2, title: "预算", components: withCount ? [chart, table, count] : [chart, table],
+        queries: [customer, { ...list, filters: Array(conditions).fill(minimum) }],
+    })
+    for (const [withCount, maximum] of [[false, 15], [true, 14]] as const) {
+        const accepted = await save(maximum, withCount)
+        assert.equal(accepted.statusCode, 201, accepted.body)
+        const { id, revision } = accepted.json<{ id: string; revision: number }>()
+        const read = await post(root + "/" + id + "/query", { revision, componentId: withCount ? count.id : table.id,
+            params: { controls: { channel: "web" }, link: { ...buyer, controls: { amount: { from: 20, to: 50 } } } } })
+        assert.equal(read.statusCode, 200, read.body)
+        assert.deepEqual(read.json(), withCount ? { rows: [{ count: 2 }] } : page(2, 5))
+        const rejected = await save(maximum + 1, withCount)
+        assert.equal(rejected.statusCode, 400, rejected.body)
+    }
+})
+
+test("time targets reserve the configured date window in addition to incoming chart filters", async t => {
+    const { post, totals, customer } = await setup(t)
+    for (const [range, max] of [["all", 18], ["last7", 16]] as const) {
+        const save = (n: number) => post(root, {
+            version: 2, title: "日期预算", queries: [customer, { ...totals, filters: Array(n).fill(minimum) }],
+            components: [{ ...source, links: [trend.id] }, { ...trend, time: { range } }],
+        })
+        const accepted = await save(max)
+        assert.equal(accepted.statusCode, 201, accepted.body)
+        const { id, revision } = accepted.json<{ id: string; revision: number }>()
+        const read = await post(root + "/" + id + "/query", {
+            revision, componentId: trend.id, params: { link: buyer, chart: range === "all" ? undefined : dates },
+        })
+        assert.equal(read.statusCode, 200, read.body)
+        const denied = await save(max + 1)
+        assert.equal(denied.statusCode, 400, denied.body)
+    }
+})
+
+test("saves, previews and reads enforce filter rights on the chart dimension, physical bucket field and page controls", async t => {
+    const { app, headers, post, customer, calendar, list } = await setup(t)
+    const path = "/api/datasources/" + list.datasourceId
+    const { preferences } = (await app.inject({ method: "GET", url: path + "/schema", headers })).json()
+    const document = {
+        version: 2, title: "图表权限", queries: [customer, calendar, list],
+        components: [{ ...source, links: [table.id], pageFilters: table.controls }, { ...period, links: [table.id] }, { ...table, controls: undefined }],
+    }
+    const saved = await post(root, document)
+    assert.equal(saved.statusCode, 201, saved.body)
+    const { id, revision } = saved.json<{ id: string; revision: number }>()
+    const url = root + "/" + id + "/query"
+    let policyRevision = preferences.revision
+    for (const [name, link] of [["buyer", buyer], ["placed", january], ["channel", { ...buyer, controls: { channel: "web" } }]] as const) {
+        const update = await app.inject({
+            method: "PUT", url: path + "/metadata", headers,
+            payload: { ...preferences, revision: policyRevision++, access: { tables: [{ name: list.table, columns: [{ name, filter: false }] }] } },
+        })
+        assert.equal(update.statusCode, 200, update.body)
+        const request = { componentId: table.id, params: { link } }
+        for (const denied of [
+            await post(root, document), await post(root + "/preview", { document, ...request }),
+            await post(url, { revision, ...request }), await post(url, { revision, ...request }, { "x-shuriva-page-info": "total" }),
+        ]) {
+            assert.equal(denied.statusCode, 403, name + denied.body)
+            assert.doesNotMatch(denied.body, /"rows"|"total"|99999/)
+        }
+        const plain = await post(url, { revision, componentId: table.id })
+        assert.equal(plain.statusCode, 200, plain.body)
+    }
+})
+
+test("row details inherit only the selected table's chart, fixed predicates, date window and primary key", async t => {
+    const { document, post, list } = await setup(t)
+    const detail = { id: "detail", queryId: "detailRows", title: "详情", type: "detail", rowFrom: { componentId: table.id, keyField: "id" } }
+    const personal = { ...list, id: detail.queryId, filters: [{ ...minimum, operator: "lt", value: 70 }] }
+    const draft = { ...document, components: [...document.components, detail], queries: [...document.queries, personal] }
+    const saved = await post(root, draft)
+    assert.equal(saved.statusCode, 201, saved.body)
+    const { id, revision } = saved.json<{ id: string; revision: number }>()
+    const url = root + "/" + id + "/query"
+    const read = (rowKey: number, link?: object) => post(url, { componentId: detail.id, revision, params: { rowKey, link } })
+    for (const [key, link, expected] of [
+        [2, buyer, [row(2)]], [3, buyer, []], [3, { ...buyer, value: "B" }, [row(3)]], [3, undefined, [row(3)]],
+        [7, buyer, []], [8, buyer, []], [9, buyer, []], [2, january, [row(2)]], [6, january, []],
+    ] as const) {
+        const result = await read(key, link)
+        assert.equal(result.statusCode, 200, result.body)
+        assert.deepEqual(result.json().rows, expected)
+        const preview = await post(root + "/preview", { document: draft, componentId: detail.id, params: { rowKey: key, link } })
+        assert.equal(preview.statusCode, 200, preview.body)
+        assert.deepEqual(preview.json().rows, expected)
+    }
+    assert.equal((await read(2, { ...buyer, componentId: trend.id })).statusCode, 400)
+    const unrelated = { ...draft, components: [...document.components, { ...detail, rowFrom: { ...detail.rowFrom, componentId: "separate" } }] }
+    assert.equal((await post(root + "/preview", { document: unrelated, componentId: detail.id, params: { rowKey: 2, link: buyer } })).statusCode, 400)
+    const edited = workspaceDocumentSchema.parse(draft)
+    const current = workspaceDocumentSchema.parse(document)
+    const changed = workspaceDocumentSchema.parse({ ...draft, queries: draft.queries.map(q =>
+        q.id === source.queryId ? { ...q, filters: [] } : q) })
+    assert.notEqual(componentReadKey(edited, detail.id), componentReadKey(changed, detail.id))
+    assert.ok(changedBindingQueries(changed, edited).has(detail.queryId))
+    assert.ok(changedBindingQueries(edited, current).has(source.queryId))
+})
+
 test("linked calendar clips a bucket to the source window, applies target dates and grain independently before grouping", async (t) => {
     const { read } = await setup(t)
     assert.deepEqual(await read(january), page(2, 3, 4, 5))
@@ -144,7 +322,7 @@ test("linked calendar clips a bucket to the source window, applies target dates 
     })
 })
 
-test("reject unbound, stale, unauthenticated, malformed and historical links and never issue browser script grants", async (t) => {
+test("reject unbound, stale, unauthenticated, malformed and historical links and withhold script grants from both linked charts", async (t) => {
     const before = process.env.SHURIVA_BROWSER_TRANSFORMS
     process.env.SHURIVA_BROWSER_TRANSFORMS = "1"
     t.after(() => {
@@ -164,7 +342,8 @@ test("reject unbound, stale, unauthenticated, malformed and historical links and
     assert.doesNotMatch(version.body, /"links"/)
     const headers = { [TRANSFORM_READ_HEADER]: "1", [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL }
     assert.ok((await post(url, { ...request, componentId: "separate" }, headers)).json().transformRead)
-    assert.ok(!("transformRead" in await read(buyer, {}, table.id, headers)))
+    assert.ok((await read(buyer, {}, table.id, headers)).transformRead)
+    assert.ok(!("transformRead" in await read(buyer, {}, trend.id, headers)))
     assert.ok(!("transformRead" in (await post(url, { ...request, componentId: source.id }, headers)).json()))
     for (const link of [
         { ...buyer, componentId: "forged" }, { ...buyer, componentId: trend.id }, { ...buyer, field: "channel" },
@@ -218,7 +397,7 @@ test("preview and save revalidate both endpoints against the editing scope and a
     }
 })
 
-test("only independent links can be persisted, never across sources, multi-hop or through a shared table binding", () => {
+test("linked tables can own row details without allowing direct, cross-source or chained chart targets", () => {
     const { customer, totals, list } = queries(randomUUID())
     const draft = { version: 2, title: "订单", queries: [customer, totals, list], components: [source, trend, table] }
     const controls = { type: "count", id: "count", queryId: "list", title: "数量", filtersFrom: { tableId: "list", controlIds: ["channel"] } }
@@ -233,14 +412,17 @@ test("only independent links can be persisted, never across sources, multi-hop o
     }
     const valid = (change: object) => workspaceDocumentSchema.safeParse({ ...draft, ...change }).success
     assert.ok(valid({}))
+    assert.ok(valid({ components: [...draft.components, detail] }))
+    assert.ok(valid({ components: [...draft.components, controls, child], queries: [...draft.queries, childQuery] }))
     for (const change of [
         { queries: [customer, totals, { ...list, datasourceId: randomUUID() }] },
         { queries: [customer, totals, { ...list, table: "other" }] },
         { queries: [{ ...customer, having: [{ ...minimum, field: "total" }] }, totals, list] },
         { components: [source, { ...trend, links: ["list"] }, table] },
-        { components: [...draft.components, detail] },
-        { components: [...draft.components, controls] },
-        { components: [...draft.components, child], queries: [...draft.queries, childQuery] },
+        { components: [{ ...source, links: [detail.id] }, trend, table, detail] },
+        { components: [source, trend, { ...table, controls: undefined }, controls] },
+        { components: [{ ...source, links: [controls.id] }, trend, table, controls] },
+        { components: [{ ...source, links: [child.id] }, trend, table, child], queries: [...draft.queries, childQuery] },
         { actions: [action] },
     ]) assert.equal(valid(change), false)
 })
@@ -248,10 +430,16 @@ test("only independent links can be persisted, never across sources, multi-hop o
 test("every SQL dialect binds clipped half-open bucket boundaries and the source dimension separately from target filters", () => {
     const id = randomUUID()
     const { list, calendar, customer, totals } = queries(id)
-    const tables: TableInfo[] = [{ name: "orders", columns: [
-        { name: "id", type: "integer" }, { name: "amount", type: "integer" }, { name: "buyer", type: "text" },
+    const tables: TableInfo[] = [{ name: "orders", kind: "table", columns: [
+        { name: "id", type: "integer", primaryKeyPosition: 1, nullable: false }, { name: "amount", type: "integer" }, { name: "buyer", type: "text" },
         { name: "placed", type: "timestamp" }, { name: "state", type: "text" },
+    ] }, { name: "items", kind: "table", columns: [
+        { name: "id", type: "integer", primaryKeyPosition: 1 }, { name: "amount", type: "integer" }, { name: "orderId", type: "integer" },
     ] }]
+    const relation = {
+        id: randomUUID(), source: "user", fromTable: "items", toTable: "orders", mappings: [{ from: "orderId", to: "id" }],
+    } satisfies QueryRelation
+    const child = { ...list, id: "items", table: "items" }
     const config = { host: "localhost", database: "db", user: "reader", password: "", ssl: false }
     const sources: Datasource[] = [
         { id, name: "SQLite", engine: "sqlite", config: { path: "fixture" } },
@@ -259,6 +447,12 @@ test("every SQL dialect binds clipped half-open bucket boundaries and the source
         { id, name: "MySQL", engine: "mysql", config: { ...config, port: 3306 } },
     ]
     for (const source of sources) {
+        const projected = { ...list, fields: ["id", "placed"] }
+        const privateRows = compileQuery(source, projected, tables, "rows", [], { link: { query: calendar, params: { ...january, chart: { ...dates, unit: "month" } } } })
+        const wallClock = /CAST\(`placed` AS CHAR\) AS `placed`/
+        assert.equal(wallClock.test(privateRows.sql), source.engine === "mysql")
+        assert.doesNotMatch(compileQuery(source, projected, tables, "rows", []).sql, wallClock)
+        assert.deepEqual(privateRows.parameters, [10, "paid", "2026-01-01", "2026-01-05"])
         const time = compileQuery(source, totals, tables, "rows", [], {
             chart: dates, link: { query: calendar, params: { ...january, chart: { ...dates, unit: "quarter" } } },
         })
@@ -268,8 +462,26 @@ test("every SQL dialect binds clipped half-open bucket boundaries and the source
         const value = "A' OR 1=1 --"
         const selection = compileQuery(source, list, tables, "tableTotal", [], { link: { query: customer, params: { ...buyer, value } } })
         assert.deepEqual(selection.parameters, [10, "paid", value])
+        const detailOptions = { rowIdentity: { field: "id", value: 2 }, link: { query: customer, params: { ...buyer, value } } }
+        const detail = compileQuery(source, list, tables, "rows", [], detailOptions)
+        assert.deepEqual(detail.parameters, [10, "paid", value, 2])
+        assert.doesNotMatch(detail.sql, /1=1/)
+        assert.doesNotThrow(() => compileQuery(source, { ...list, filters: Array(17).fill(minimum) }, tables, "rows", [], detailOptions))
+        assert.throws(() => compileQuery(source, { ...list, filters: Array(18).fill(minimum) }, tables, "rows", [], detailOptions))
         assert.doesNotMatch(selection.sql, /1=1/)
-        assert.throws(() => compileQuery(source, list, tables, "count", [], { link: { query: customer, params: buyer } }))
+        const count = compileQuery(source, list, tables, "count", [], { link: { query: customer, params: buyer } })
+        assert.deepEqual(count.parameters, [10, "paid", buyer.value])
+        const mapping = resolveRowsRelation(id, source.engine, tables, [relation], relation.id)
+        assert.ok(mapping)
+        const parent = { relationId: relation.id, mappingFingerprint: mapping.mappingFingerprint, query: list, key: 2, link: detailOptions.link }
+        const related = compileQuery(source, child, tables, "rows", [relation], { parent })
+        assert.deepEqual(related.parameters, [10, 2, 10, "paid", value])
+        assert.doesNotMatch(related.sql, /1=1/)
+        assert.match(related.sql.replaceAll("\x60", '"'), /EXISTS .*p\."id" = s\."orderId".*p\."amount" .*p\."state" .*p\."buyer"/)
+        assert.throws(() => compileQuery(source, child, tables, "rows", [relation], { parent, link: parent.link }))
+        assert.throws(() => compileQuery(source, child, tables, "rows", [relation], {
+            parent: { ...parent, link: { query: { ...customer, datasourceId: randomUUID() }, params: buyer } },
+        }))
         assert.throws(() => compileQuery(source, list, tables, "rows", [], {
             link: { query: { ...customer, datasourceId: randomUUID() }, params: buyer },
         }))

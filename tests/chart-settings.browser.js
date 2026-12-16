@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 
 export default async function chartSettings(page, origin) {
     const headers = { origin, "x-shuriva-request": "1" }
@@ -40,7 +41,6 @@ export default async function chartSettings(page, origin) {
     const before = region("申请金额")
     const after = region("每日申请金额")
     const type = page.getByLabel("切换图形", { exact: true })
-    const interval = page.getByLabel("刷新间隔", { exact: true })
     const dialog = page.getByRole("dialog", { name: "图表设置", exact: true })
     const field = (name) => dialog.getByLabel(name, { exact: true })
     const option = (name) => dialog.getByRole("checkbox", { name, exact: true })
@@ -52,6 +52,7 @@ export default async function chartSettings(page, origin) {
     }
     async function setTemporary(control, value) {
         await more()
+        assert.equal(await page.getByLabel("刷新间隔", { exact: true }).count(), 0)
         await control.selectOption(value)
         if (await control.isVisible()) await page.keyboard.press("Escape")
         await control.waitFor({ state: "hidden" })
@@ -79,7 +80,7 @@ export default async function chartSettings(page, origin) {
     await button("图表全屏").waitFor()
     await bars.nth(3).waitFor()
 
-    await setTemporary(interval, "30")
+    await setAutoRefresh(page, before, 30)
     const initialReads = reads.length
     const refresh = page.waitForResponse(workspace + "/query")
     await page.clock.fastForward(31_000)
@@ -92,7 +93,7 @@ export default async function chartSettings(page, origin) {
     await dialog.getByRole("button", { name: "取消", exact: true }).click()
     await dialog.waitFor({ state: "hidden" })
     await bars.nth(3).waitFor()
-    await setTemporary(interval, "0")
+    await setAutoRefresh(page, before, 0)
     await page.clock.fastForward(61_000)
     assert.equal(reads.length, initialReads + 1)
     assert.deepEqual(writes, [])

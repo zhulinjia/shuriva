@@ -39,21 +39,21 @@ function bucketRange(value: unknown, chart: ChartQueryParams | undefined, engine
 
 export function resolveChartLink(
     link: ChartLinkConstraint, target: WorkspaceQuery, source: Datasource, tables: readonly TableInfo[],
-    chart?: ChartQueryParams, table?: TableQueryParams,
+    { chart, table, keyed }: { chart?: ChartQueryParams; table?: TableQueryParams; keyed?: boolean } = {},
 ) {
     const parsed = querySchema.safeParse(link.query)
     const params = chartLinkParamsSchema.safeParse(link.params)
-    if (!parsed.success || !params.success) invalidParams("图表联动参数无效。")
+    if (!parsed.success || !params.success || params.data.controls !== undefined) invalidParams("图表联动参数无效。")
     const query = parsed.data
     const { value, chart: window } = params.data
-    if (query.table !== target.table || query.datasourceId !== target.datasourceId || query.lookup || target.lookup ||
+    if (query.table !== target.table || query.datasourceId !== target.datasourceId || query.sql || target.sql || query.lookup || target.lookup ||
         query.groupBy?.length !== 1 || query.having?.length || (window && !query.timeBucket)) {
         invalidParams("图表联动需要同一数据源同一张表的单维度分组。")
     }
     const { inputTable } = resolveQueryTable(query, tables, source.engine)
     const rules = table?.where?.groups.reduce((count, group) => count + group.rules.length, 0) ?? 0
     const count = target.filters.length + (chart?.from ? 2 : 0) + rules + Number(!!table?.search)
-        + query.filters.length + (query.timeBucket ? 2 : 1)
+        + query.filters.length + (query.timeBucket ? 2 : 1) + Number(!!keyed)
     if (count > WORKSPACE_QUERY_FILTER_LIMIT) invalidParams("图表联动、固定条件和筛选合计超出限制，请减少条件。")
     const field = query.timeBucket?.field ?? query.groupBy[0]!
     const column = inputTable.columns.find((item) => item.name === field)

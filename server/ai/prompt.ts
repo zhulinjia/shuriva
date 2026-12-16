@@ -6,3 +6,4 @@ export const EDIT_PLAN_PROMPT = readFileSync(new URL("./prompts/edit-plan.md", i
 export const STATISTIC_LABELS_PROMPT = readFileSync(new URL("./prompts/statistic-labels.md", import.meta.url), "utf8").trim()
 export const TRANSFORM_PLAN_PROMPT = readFileSync(new URL("./prompts/transform-plan.md", import.meta.url), "utf8").trim()
 export const TRANSFORM_SOURCE_PROMPT = readFileSync(new URL("./prompts/transform-source.md", import.meta.url), "utf8").trim()
+export const SOURCE_DESCRIPTIONS_PROMPT = readFileSync(new URL("./prompts/source-descriptions.md", import.meta.url), "utf8").trim()

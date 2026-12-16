@@ -7,23 +7,12 @@ import { browserSession } from "@/services/api/session-lifecycle"
 import { readWorkspaceTotal } from "@/services/api/workspaces"
 import { workspaceResultsKey } from "../../queries"
 import { useDisplayedPage } from "./use-displayed-page"
-import { getQueryFailure, useWorkspaceComponent, type QueryContext } from "./use-workspace-component"
+import { inspectionReader, useScopeFailure, useWorkspaceComponent, type QueryContext } from "./use-workspace-component"
 
 // Page size and order change which rows are shown, never which rows match.
 function matchingParams({ controls, search, parent, link, table }: WorkspaceRuntimeParams): WorkspaceRuntimeParams {
     const filters = table?.search || table?.where ? { search: table.search, where: table.where } : undefined
     return { controls, search, parent, link, table: filters }
-}
-
-// The total is a second authorized read. A revoked binding invalidates the rows too.
-function invalidScope(error: unknown) {
-    if (!(error instanceof ApiError)) return
-    if ([401, 403, 404, 409].includes(error.status) || error.code === "workspace_field_unavailable"
-        || error.code === "workspace_source_unavailable"
-        || error.code === "file_relation_unavailable" || error.code === "workspace_relation_unavailable"
-        || error.code === "workspace_invalid_rows_binding" || error.code === "workspace_action_unavailable") {
-        return getQueryFailure(error)
-    }
 }
 
 export function useTablePage(context: QueryContext, componentId: string, params: WorkspaceRuntimeParams,
@@ -52,7 +41,7 @@ export function useTablePage(context: QueryContext, componentId: string, params:
         retry: false,
     })
 
-    const denied = invalidScope(count.error)
+    const denied = useScopeFailure(datasourceId, count.error)
     useBlockStatus(scope.kind !== "version" || !denied ? undefined
         : count.error instanceof ApiError && count.error.code === "workspace_revision_conflict" ? "stale" : "failed")
     useEffect(() => {
@@ -80,10 +69,17 @@ export function useTablePage(context: QueryContext, componentId: string, params:
     return {
         result: {
             ...result,
+            inspection: result.inspection && {
+                ...result.inspection,
+                secondary: known !== undefined
+                    ? { label: "总条数", note: "已到最后一页，总条数由当前偏移量和返回行数计算，无需再执行计数查询。" }
+                    : { label: "总条数", read: inspectionReader(client, context, componentId, filters, "total") },
+            },
             ...(initial && { ...blank, status: "loading" as const, pending: true }),
             retained: Boolean(previous),
             ...(previous && {
-                rows: previous.rows, hasMore: previous.hasMore, updatedAt: previous.updatedAt, versionDisplay: previous.versionDisplay, transforms: previous.transforms,
+                rows: previous.rows, defaultHidden: previous.defaultHidden, disabledFields: previous.disabledFields,
+                hasMore: previous.hasMore, updatedAt: previous.updatedAt, versionDisplay: previous.versionDisplay, transforms: previous.transforms,
                 pending: result.pending || emptyPage, refreshing: result.refreshing || emptyPage,
                 failure: result.pending ? undefined : result.failure,
             }),

@@ -237,7 +237,7 @@ export class TransformAccess {
         actor.assertCurrent()
         assertReadEnabled(this.catalog)
         const { saved } = this.savedBinding(input)
-        const scope = await validateTransformSource(this.sources, saved.document, input.componentId)
+        const scope = await validateTransformSource(this.sources, saved.document, input.componentId, input.target)
         return this.store.write(() => {
             enabled()
             actor.assertCurrent()

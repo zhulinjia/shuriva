@@ -90,5 +90,6 @@ export default async function communityCancel(page, origin) {
     await form.getByLabel("选择文件").setInputFiles({ name: "orders.csv", mimeType: "text/csv", buffer: Buffer.from("id,name\n1,一\n") })
     await form.getByRole("button", { name: "确认导入" }).click()
     await page.getByText("已导入 1 张表。", { exact: true }).waitFor()
+    await button("添加数据源").click()
     assert.equal(await form.getByLabel("名称", { exact: true }).inputValue(), "保留的连接草稿")
 }

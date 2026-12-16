@@ -61,7 +61,8 @@ function invalidBinding(): never {
 
 // The server resolves lineage from authorized metadata. Neither client field
 // names nor a stable alias identify the actual projected column on their own.
-export function transformProjection(component: Target, query: WorkspaceQuery, engine: DatasourceEngine, projection: Projection) {
+export function transformProjection(component: Target, query: WorkspaceQuery, engine: DatasourceEngine, projection: Projection,
+    allowed: (field: string) => boolean = () => true, lockedTargets: ReadonlySet<string> = new Set()) {
     const role = component.type === "chart" ? [component.xField, component.yField]
         : component.type === "table" ? component.rowsFrom
         : component.type === "detail" ? component.rowFrom : component.field
@@ -79,9 +80,9 @@ export function transformProjection(component: Target, query: WorkspaceQuery, en
         xField: component.xField, yField: component.yField }
         : component.type === "metric" ? { ...common, type: "metric", field: component.field } : { ...common, type: "detail" }
     const fields = new Map(projection.outputTable.columns.flatMap(({ name, type }) =>
-        datasourceFieldType(type, engine) || isDateTime(type) ? [[name, [type, columnOrigin(query, name, projection)]] as const] : []))
+        allowed(name) && (datasourceFieldType(type, engine) || isDateTime(type)) ? [[name, [type, columnOrigin(query, name, projection)]] as const] : []))
     const { id, datasourceId, table, fields: names, limit, offset } = query
-    return { origin, target, fields, display, query: { id, datasourceId, table, fields: names, limit, offset, filters: [] } }
+    return { origin, target, fields, display, lockedTargets, query: { id, datasourceId, table, fields: names, limit, offset, filters: [] } }
 }
 
 export function automaticTransformInputs(projection: ReturnType<typeof transformProjection>, target: string, scope: TransformSpec["scope"]) {
@@ -93,7 +94,7 @@ export function automaticTransformInputs(projection: ReturnType<typeof transform
 }
 
 export function projectedFingerprint(projection: ReturnType<typeof transformProjection>, spec: TransformSpec, replacing = false) {
-    if (!transformAllowed(projection.target, projection.query, spec)) invalidBinding()
+    if (projection.lockedTargets.has(spec.target) || !transformAllowed(projection.target, projection.query, spec)) invalidBinding()
     const column = projection.fields.get(spec.target)
     if (!column || (!replacing && projection.display.has(spec.target))) invalidBinding()
     // The first positional key is the canonical target in sealed v1 fingerprints.

@@ -10,7 +10,7 @@ import {
 } from "@shared/schemas/workspace-versions"
 import { createClientId } from "@/lib/client-id"
 import { workspaceSummaryListSchema } from "@shared/schemas/workspace-summary"
-import { workspaceQueryPageSchema, workspaceQueryResultSchema, workspaceQueryTotalSchema } from "@shared/schemas/workspace-results"
+import { queryDetailsSchema, workspaceQueryPageSchema, workspaceQueryResultSchema, workspaceQueryTotalSchema } from "@shared/schemas/workspace-results"
 import { workspaceResponseSchema, type StoredWorkspace } from "@shared/schemas/workspace-response"
 import { api, ApiError } from "./http"
 import { comparableDisplayDocument, displayChanges } from "@shared/display-plan/document"
@@ -80,6 +80,20 @@ function componentRequest({ document, scope }: ComponentTarget, componentId: str
     return { path: path + "/query", body: { revision, componentId, params } satisfies QueryWorkspaceRequest }
 }
 
+export async function readQueryDetails(
+    target: ComponentTarget, componentId: string, params: WorkspaceRuntimeParams,
+    mode: "page" | "rows" | "total", signal: AbortSignal,
+) {
+    const { scope, document } = target
+    if (scope.kind === "version") throw new ApiError(400, "历史预览不提供查询详情。")
+    const body = scope.kind === "draft"
+        ? { kind: scope.kind, document, componentId, params, mode, baseline: scope.baseline }
+        : { kind: scope.kind, id: scope.version.id, revision: scope.version.revision, componentId, params, mode }
+    return api("/workspaces/query-details", {
+        method: "POST", body, signal, response: { schema: queryDetailsSchema, message: "无法读取查询详情。" },
+    })
+}
+
 export async function readWorkspaceRows(
     target: ComponentTarget, componentId: string, params: WorkspaceRuntimeParams, signal: AbortSignal, pageInfo = false, transformRead = false,
 ) {
@@ -98,7 +112,8 @@ export async function readWorkspaceRows(
             throw new ApiError(502, "历史显示标记不完整或已过期，此模块不可预览。", "invalid_query_result")
         }
         const { rows, versionDisplay } = parsed.data
-        return { rows, transformRead: parsed.data.transformRead, hasMore: "hasMore" in parsed.data && parsed.data.hasMore === true, versionDisplay: versionDisplay.columns }
+        return { rows, defaultHidden: parsed.data.defaultHidden, disabledFields: parsed.data.disabledFields,
+            transformRead: parsed.data.transformRead, hasMore: "hasMore" in parsed.data && parsed.data.hasMore === true, versionDisplay: versionDisplay.columns }
     }
     const result = await api(path, { method: "POST", body, signal, headers })
     const schema = pageInfo ? workspaceQueryPageSchema : workspaceQueryResultSchema

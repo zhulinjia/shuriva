@@ -1,7 +1,10 @@
-import { useState } from "react"
+import { useId, useState } from "react"
 import type { PublicDatasource } from "@shared/schemas/datasource"
 import { Button } from "@/components/ui/button"
+import { Checkbox } from "@/components/ui/checkbox"
+import { useSourceDescriptions } from "./use-source-descriptions"
 import { Input } from "@/components/ui/input"
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet"
 import { NativeSelect } from "@/components/ui/native-select"
 import { apiErrorMessage } from "@/services/api/http"
 import { useReportDirty, useReportPending } from "../use-report-dirty"
@@ -12,22 +15,32 @@ import { useFileImport } from "./use-file-import"
 
 type Props = {
     inDialog?: boolean
+    drawer?: { open: boolean; close: () => void }
     onDirtyChange: (dirty: boolean) => void
     onPendingChange?: (pending: boolean) => void
-    onCreated: () => void
+    onCreated: (source: PublicDatasource) => void
     onImported: (source: PublicDatasource, count: number, hasConnectionDraft: boolean) => void
 }
 
-export function AddSourceForm({ inDialog = false, onDirtyChange, onPendingChange, onCreated, onImported }: Props) {
+export function AddSourceForm({ drawer, inDialog = !!drawer, onDirtyChange, onPendingChange, onCreated, onImported }: Props) {
     const connection = useDatabaseConnection()
+    const autoFillHint = useId()
+    const descriptions = useSourceDescriptions()
+    const [autoFill, setAutoFill] = useState(true)
+    function added(source: PublicDatasource) {
+        if (autoFill) void descriptions.start(source.id)
+        setAutoFill(true)
+    }
     const [isFile, setIsFile] = useState(false)
     const files = useFileImport(undefined, (source, count) => {
         setIsFile(false)
+        added(source)
         onImported(source, count, connection.edited)
     })
     const { add } = connection
     const pending = add.isPending || !!files.busy
-    useReportDirty(connection.edited, onDirtyChange)
+    const fileDraft = isFile && (!!files.files.length || !!files.name.trim())
+    useReportDirty(connection.edited || (fileDraft && (!!drawer || !inDialog)), onDirtyChange)
     useReportPending(add.isPending || files.busy === "import", onPendingChange)
 
     function changeType(value: string) {
@@ -42,7 +55,7 @@ export function AddSourceForm({ inDialog = false, onDirtyChange, onPendingChange
     }
 
     const error = isFile ? files.error : add.isError && apiErrorMessage(add.error, "连接失败，请检查配置和数据库的只读权限。")
-    return (
+    const form = (
         <form
             aria-label="添加数据源"
             className={
@@ -50,7 +63,10 @@ export function AddSourceForm({ inDialog = false, onDirtyChange, onPendingChange
             }
             onSubmit={(event) => {
                 event.preventDefault()
-                if (!pending && !isFile) add.mutate(undefined, { onSuccess: onCreated })
+                if (!pending && !isFile) add.mutate(undefined, { onSuccess(source) {
+                    added(source)
+                    onCreated(source)
+                } })
             }}
         >
             <div className={inDialog ? "@container overflow-y-auto overscroll-contain px-4 py-3 sm:px-5 sm:py-4" : "@container"}>
@@ -102,12 +118,22 @@ export function AddSourceForm({ inDialog = false, onDirtyChange, onPendingChange
                 </fieldset>
             </div>
             <div className={inDialog ? "grid gap-2 border-t px-4 py-3 sm:px-5" : "mt-3 grid gap-2"}>
+                <div className="space-y-0.5">
+                    <label className="flex cursor-pointer items-center gap-2 text-sm">
+                        <Checkbox checked={autoFill} disabled={pending} onCheckedChange={setAutoFill}
+                            aria-describedby={autoFillHint} aria-label="AI 自动补全表和字段说明" />
+                        AI 自动补全表和字段说明
+                    </label>
+                    <p id={autoFillHint} className="pl-6 text-xs leading-relaxed text-muted-foreground">
+                        仅向默认模型发送已授权的表名、字段名和类型。按批保存，可能消耗模型额度。
+                    </p>
+                </div>
                 {error && (
                     <p role="alert" className="max-h-[20dvh] overflow-y-auto text-sm wrap-anywhere text-destructive">
                         {error}
                     </p>
                 )}
-                {inDialog && !isFile && add.isSuccess && (
+                {inDialog && !drawer && !isFile && add.isSuccess && (
                     <p role="status" className="text-sm text-green-700">
                         连接已添加。
                     </p>
@@ -129,4 +155,16 @@ export function AddSourceForm({ inDialog = false, onDirtyChange, onPendingChange
             </div>
         </form>
     )
+    // Keep connection and file state in this component even when the drawer is closed.
+    if (drawer) return <Sheet open={drawer.open} onOpenChange={open => { if (!open && !pending) drawer.close() }}>
+        <SheetContent showCloseButton={!pending} className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
+            <SheetHeader className="border-b pr-12">
+                <SheetTitle>添加数据源</SheetTitle>
+                <SheetDescription className="text-xs">连接数据库或导入 CSV、Excel 文件。添加后可在列表中查看结构。</SheetDescription>
+            </SheetHeader>
+            {form}
+        </SheetContent>
+    </Sheet>
+    if (inDialog) return form
+    return <div className="min-h-0 flex-1 overflow-y-auto p-4 sm:p-6"><div className="mx-auto max-w-xl">{form}</div></div>
 }

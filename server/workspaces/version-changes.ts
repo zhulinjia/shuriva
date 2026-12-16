@@ -1,3 +1,4 @@
+import { subviewOf } from "../../shared/workspace-subviews.js"
 import { describeWidthChange } from "../../shared/workspace-layout.js"
 import { columnChanges, tableFormatLabels as formats } from "../../shared/table-presentation.js"
 import { isDeepStrictEqual as same } from "node:util"
@@ -54,6 +55,7 @@ function sort(order: WorkspaceQuery["orderBy"]) {
 }
 
 function queryChanges(before: WorkspaceQuery, after: WorkspaceQuery, report: Report) {
+    if (before.sql !== after.sql) report(after.sql ? "修改了 SQL 查询" : "改用结构化查询")
     if (before.datasourceId !== after.datasourceId) report("切换了数据源")
     if (before.table !== after.table) report(`数据表从 ${versionLabel(before.table)} 改为 ${versionLabel(after.table)}`)
     if (!same(before.fields, after.fields)) {
@@ -240,19 +242,32 @@ export function describeVersionChanges(before: WorkspaceDocument, after: Workspa
         add("调整了组件顺序")
     }
     for (const item of before.components) {
-        if (!newComponents.has(item.id)) add(`移除${components[item.type]}「${versionLabel(item.title)}」`)
+        const view = subviewOf(item)
+        if (view && !newComponents.has(item.id)) add(`移除「${versionLabel(oldComponents.get(view.ownerId)?.title ?? item.title)}」的明细入口`)
+        else if (!newComponents.has(item.id)) add(`移除${components[item.type]}「${versionLabel(item.title)}」`)
     }
     const oldQueries = new Map(before.queries.map((item) => [item.id, item]))
     const newQueries = new Map(after.queries.map((item) => [item.id, item]))
     for (const item of after.components) {
         const old = oldComponents.get(item.id)
+        const view = subviewOf(item)
+        if (view && !same(subviewOf(old), view)) {
+            add(`「${versionLabel(newComponents.get(view.ownerId)?.title ?? item.title)}」${old ? "调整" : "新增"}明细${view.mode === "drawer" ? "侧边栏" : "弹窗"}`)
+            if (!old) continue
+        }
         if (!old) {
             add(`新增${components[item.type]}「${versionLabel(item.title)}」`)
             continue
         }
         const report = (change: string) => add(`「${versionLabel(old.title)}」${change}`)
         componentChanges(old, item, report)
+        if (!same("kpi" in old ? old.kpi : undefined, "kpi" in item ? item.kpi : undefined)) report("调整了指标分析或明细入口")
+        if (!same("sections" in old ? old.sections : undefined, "sections" in item ? item.sections : undefined)) report("调整了详情分组或字段显示")
+        if (!same("pageFilters" in old ? old.pageFilters : undefined, "pageFilters" in item ? item.pageFilters : undefined)) report("调整了页面筛选")
+        if (!same("panel" in old ? old.panel : undefined, "panel" in item ? item.panel : undefined)) report("调整了分组或页面说明")
         if (old.type === "table" && item.type === "table") {
+            if (!same("recordView" in old ? old.recordView : undefined, "recordView" in item ? item.recordView : undefined)) report("调整了记录展示方式")
+            if (!same("form" in old ? old.form : undefined, "form" in item ? item.form : undefined)) report("调整了记录操作表单，未执行写入")
             tableChanges(old, item, oldQueries.get(old.queryId)?.fields ?? [], newQueries.get(item.queryId)?.fields ?? [], report)
         }
     }
@@ -265,6 +280,9 @@ export function describeVersionChanges(before: WorkspaceDocument, after: Workspa
         const name = versionLabel(target?.title ?? query.table)
         if (!prior) add(`「${name}」新增查询，读取 ${versionLabel(query.table)}，每页 ${query.limit} 条`)
         else queryChanges(prior, query, (change) => add(`「${name}」${change}`))
+    }
+    if (JSON.stringify(before.version === 2 && before.sqlActions) !== JSON.stringify(after.version === 2 && after.sqlActions)) {
+        add("修改了数据库操作模板，未执行写入")
     }
     if (!changes.length) add("更新了工作台配置")
     if (changes.length > 40) changes.splice(39, changes.length - 39, `另有 ${changes.length - 39} 项修改`)

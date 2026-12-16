@@ -17,6 +17,7 @@ import { handleCellKey, useClipboard } from "./selection/clipboard"
 type Sort = NonNullable<WorkspaceQuery["orderBy"]>
 type TableProps = {
     fields: readonly string[]
+    disabledSorts?: readonly string[]
     columns?: readonly Column[]
     lookup?: WorkspaceQuery["lookup"]
     rows: readonly WorkspaceQueryRow[]
@@ -157,7 +158,7 @@ const densityClasses = {
 }
 
 export function WorkspaceTable({
-    fields, columns, rows, orderBy, sortOrders, onSort, rowKeyField, selectedKey, rowAction, lookup,
+    fields, columns, rows, orderBy, sortOrders, onSort, rowKeyField, selectedKey, rowAction, lookup, disabledSorts,
     leadingHeader, leadingCell, layout, decisions, history, copyReady, busy, retained, pageKey, transforms,
 }: TableProps) {
     const visible = layout?.visible ?? fields.map((field) => columns?.find((item) => item.field === field) ?? { field })
@@ -186,7 +187,7 @@ export function WorkspaceTable({
                     <GroupRow slots={geometry.slots} leading={Boolean(leadingCell)} actions={Boolean(rowAction)} />
                     <TableRow>
                         {leadingCell && <TableHead scope="col" className="sticky left-0 z-1 bg-muted px-0 text-center">{leadingHeader}</TableHead>}
-                        <ColumnHeaders sortable={fields} slots={geometry.slots} layout={layout} orders={sortOrders ?? (orderBy ? [orderBy] : [])} onSort={onSort} />
+                        <ColumnHeaders sortable={fields.filter(field => !disabledSorts?.includes(field))} slots={geometry.slots} layout={layout} orders={sortOrders ?? (orderBy ? [orderBy] : [])} onSort={onSort} />
                         {rowAction && <TableHead scope="col" style={actions} className="border-l bg-muted px-3">操作</TableHead>}
                     </TableRow>
                 </TableHeader>

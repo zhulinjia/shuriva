@@ -291,6 +291,40 @@ test("scatter X is input-only and a monthly chart never offers a script that can
     assert.equal(blocks[0]?.kind, "text")
 })
 
+test("script planning protects linked keys but keeps other fields and independent detail targets", async t => {
+    enable(t)
+    const document = workspaceV2DocumentSchema.parse({
+        version: 2, title: "账户", queries: [query, {
+            id: "groups", datasourceId, table: "accounts", fields: ["visible", "total"], groupBy: ["visible"],
+            aggregates: [{ fn: "count", field: "name", as: "total" }],
+        }],
+        components: [
+            { type: "chart", id: "chart", title: "分组", chartType: "bar", xField: "visible", yField: "total",
+                queryId: "groups", links: [table.id] },
+            table, { ...detail, rowFrom: { componentId: table.id, keyField: "name" } },
+            { ...detail, id: "independent", title: "独立详情" },
+        ],
+    })
+    const accounts = { name: "accounts", columns: columns.map(c => c.name === "name" ? { ...c, primaryKeyPosition: 1 } : c) }
+    const assistant = new WorkspaceAssistant({ ...sources, describe: async () => ({
+        tables: [accounts], warnings: [], preferences: emptyDatasourcePreferences(),
+    }) }, () => ({
+        request: noTools,
+        async planEdit(context) {
+            const targets = (context as Planner).transformTargets
+            assert.deepEqual(targets.map(target => target.title), [table.title, detail.title, "独立详情"])
+            for (const target of targets.slice(0, 2)) {
+                assert.deepEqual(target.fields.filter(f => "inputOnly" in f && f.inputOnly).map(f => f.name), ["name", "visible"])
+                assert.ok(target.fields.some(f => f.name === "email" && !("inputOnly" in f)))
+            }
+            return toolCall("plan_workspace", { actions: [{ kind: "unsupported", reason: "请确认修改字段。" }] })
+        },
+    }), { transformTickets: new TransformTickets() })
+    const task = assistantInput({ current: document, datasourceIds: [datasourceId], instruction })
+    const blocks = await assistant.turn(task, { ...options, onProposal: () => assert.fail("unexpected candidate") })
+    assert.equal(blocks[0]?.kind, "text")
+})
+
 test("chart proposals can read the full query by name but cannot target non-axis inputs or read outside that query", async (t) => {
     enable(t)
     const fields = ["signupCount", "x", "index", "注册 人数", ...Array.from({ length: 96 }, (_, i) => "metric" + i)]

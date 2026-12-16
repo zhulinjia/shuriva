@@ -466,8 +466,12 @@ async function otherComponents(page, edit, endpoint) {
     await button(table, "查看详情：1").click()
     await text(drawer, "Alpha").waitFor()
     await edit.apply("行详情", "name", 'function transform(v) { return "抽屉-" + v.length }')
-    if (!await drawer.isVisible()) await button(table, "查看详情：1").click()
-    await text(drawer, "抽屉-5").waitFor()
+    // The table may close its drawer while reloading the saved revision, after the script dialog exits.
+    const transformed = text(drawer, "抽屉-5")
+    const reopen = button(table, "查看详情：1")
+    await transformed.or(reopen).first().waitFor()
+    if (!await transformed.isVisible()) await reopen.click()
+    await transformed.waitFor()
     await button(drawer, "下一条").click()
     await text(drawer, "抽屉-4").waitFor()
     assert.doesNotMatch(await drawer.innerText(), /Alpha|Beta|抽屉-5/)
@@ -582,6 +586,42 @@ async function protectedInputs(page, edit) {
     await edit.unchanged()
 }
 
+async function linkedTrial(page, origin, datasourceId) {
+    const base = { datasourceId, table: "records" }
+    const created = await page.request.post(origin + "/api/workspaces", {
+        headers: { ...headers, origin }, data: {
+            title: "联动显示", version: 2,
+            queries: [
+                { ...base, id: "rows", fields: ["id", "status", "name"] },
+                { ...base, id: "counts", fields: ["status", "n"], groupBy: ["status"], orderBy: { field: "n", direction: "desc" },
+                    aggregates: [{ fn: "count", field: "id", as: "n" }] },
+            ],
+            components: [
+                { id: "source", type: "chart", chartType: "bar", queryId: "counts", xField: "status", yField: "n",
+                    title: "状态统计", links: ["target"] },
+                { id: "target", type: "table", queryId: "rows", title: "联动列表" },
+                { id: "selected", type: "detail", queryId: "rows", title: "资料", rowFrom: { componentId: "target", keyField: "id" } },
+            ],
+        },
+    })
+    assert.equal(created.status(), 201, await created.text())
+    const initial = await created.json()
+    const edit = editor(page, origin + "/api/workspaces/" + initial.id, initial)
+    await page.goto(origin + "/community?workspace=" + initial.id)
+    await page.locator(".recharts-bar-rectangle path").first().click()
+    const table = region(page, "联动列表")
+    await by(table, "cell", "Gamma").waitFor()
+    await by(table, "cell", "Beta").waitFor()
+    await edit.open("联动列表", "name")
+    const fields = edit.dialog.getByLabel("目标字段", { exact: true })
+    assert.deepEqual(await fields.evaluate(el => Array.from(el.options, opt => opt.value)), ["name"])
+    await edit.preview('row => row.status + "-" + row.name', "row")
+    await edit.write(edit.activate)
+    await by(table, "cell", "new-Alpha").waitFor()
+    await by(table, "cell", "done-Beta").waitFor()
+    await edit.unchanged()
+}
+
 async function dynamicQuery(page, origin, datasourceId) {
     const query = {
         id: "changing", datasourceId, table: "named_rows", fields: ["id", "name", "index"],
@@ -659,6 +699,8 @@ export default async function transformComponents(page, origin) {
     console.log("Ten automatic inputs, scope switching, save, reload and page indices passed")
     await protectedInputs(page, edit)
     console.log("Protected inputs and automatic restoration after removing a sibling script passed")
+    await linkedTrial(page, origin, initial.document.queries[0].datasourceId)
+    console.log("Linked display trial, protected targets and clearing chart selection passed")
     await dynamicQuery(page, origin, initial.document.queries[0].datasourceId)
     console.log("Adding, reordering and removing query fields without retrial passed for both saved scripts")
     const info = await (await page.request.get(origin + "/test-info")).json()

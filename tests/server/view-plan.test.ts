@@ -1,3 +1,4 @@
+import { redactFilters, replayPageDefaults, restoreFilters } from "../../server/ai/workspace-filter-values.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -38,6 +39,90 @@ async function run(action: object, document = current) {
 }
 
 const add = { kind: "addView", targetId: "trend", chartType: "bar" }
+test("record titles survive replanning without renaming the table or disclosing private settings", async () => {
+    const rows = { ...current.components[1], recordView: { kind: "cards", titleField: "day" },
+        panel: { id: "summary", title: "概览", mode: "group", text: "private-note" } }
+    const view = { kind: "list", titleField: "day" }
+    const document = workspaceV2DocumentSchema.parse({ ...current, components: [rows] })
+    let plans = 0
+    const assistant = new WorkspaceAssistant(source, () => ({
+        async planEdit(input) {
+            const prompt = input as { components: { recordView?: object }[]; invalidPlan?: string }
+            assert.deepEqual(prompt.components[0]?.recordView, rows.recordView)
+            assert.doesNotMatch(JSON.stringify(prompt), /private-guard|private-note/)
+            const change = { kind: "update", targetId: "rows", aspect: "recordView" }
+            if (!plans++) return toolCall("plan_workspace", { actions: [change, { kind: "rename", targetId: "rows", title: "日期" }] })
+            assert.equal(prompt.invalidPlan, "record_title")
+            return toolCall("plan_workspace", { actions: [change] })
+        },
+        async request() {
+            return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [
+                { type: "component.update", componentId: "rows", changes: { recordView: view } },
+            ] } })
+        },
+    }))
+    const [block] = await assistant.turn(assistantInput({ current: document, datasourceIds: [id], instruction: "改成列表，标题沿用日期" }), turnOptions)
+    assert.ok(block?.kind === "draft")
+    assert.deepEqual(block.document.components, [{ ...rows, recordView: view }])
+    assert.equal(plans, 2)
+})
+
+test("a retry cannot silently replace a requested record view with a table rename", async () => {
+    const document = workspaceV2DocumentSchema.parse({ ...current, components: [
+        { ...current.components[1], recordView: { kind: "cards", titleField: "day" } },
+    ] })
+    const rename = { kind: "rename", targetId: "rows", title: "day" }
+    for (const initial of [[rename], [rename, { kind: "update", targetId: "rows", aspect: "recordView" }]]) {
+        let tries = 0
+        const assistant = new WorkspaceAssistant(source, () => ({
+            async planEdit() { return toolCall("plan_workspace", { actions: tries++ ? [rename] : initial }) },
+            async request() { throw Error("Ambiguous titles cannot produce a draft") },
+        }))
+        const [block] = await assistant.turn(assistantInput({ current: document, datasourceIds: [id], instruction: "改成列表，标题用 day" }), turnOptions)
+        assert.equal(block?.kind, "question")
+    }
+})
+
+test("a row detail is compiled from the authorized primary key and preserves the table constraints", async () => {
+    const data = { ...source, describe: async () => ({
+        preferences: emptyDatasourcePreferences(), warnings: [],
+        tables: [{ name: "data", columns: [{ name: "day", type: "TEXT", primaryKeyPosition: 1 }, { name: "total", type: "INTEGER" }] }],
+    }) }
+    const assistant = new WorkspaceAssistant(data, () => ({
+        async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "addRowDetail", targetId: "rows" }] }) },
+        async request() { throw Error("No extra column selection is needed") },
+    }))
+    const input = assistantInput({ current, datasourceIds: [id], instruction: "查看明细的选中行" })
+    const [block] = await assistant.turn(input, turnOptions)
+    assert.ok(block?.kind === "draft" && block.document.version === 2)
+    assert.deepEqual(block.document.queries, current.queries)
+    const detail = block.document.components.at(-1)
+    assert.ok(detail?.type === "detail")
+    assert.deepEqual(detail.rowFrom, { componentId: "rows", keyField: "day" })
+    assert.equal(detail.queryId, "daily")
+    const [denied] = await new WorkspaceAssistant(source, () => ({
+        async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "addRowDetail", targetId: "rows" }] }) },
+        async request() { throw Error("Missing primary key") },
+    })).turn(input, turnOptions)
+    assert.ok(denied?.kind === "question" && denied.text.includes("主键"))
+    const mixed = await new WorkspaceAssistant(data, () => ({
+        async planEdit() { return toolCall("plan_workspace", { actions: [
+            { kind: "addView", chartType: "bar", targetId: "rows" }, { kind: "addRowDetail", targetId: "rows" },
+        ] }) },
+        async request() {
+            return toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: { operations: [
+                { type: "component.add", component: { ...current.components[0], id: "bars", chartType: "bar", title: "柱状图" } },
+            ] } })
+        },
+    })).turn({ ...input, instruction: "为明细添加选中行详情，并在表格下方新增柱状图" }, turnOptions)
+    const combined = mixed[0]
+    assert.ok(combined?.kind === "draft" && combined.document.version === 2)
+    assert.deepEqual(combined.document.queries, current.queries)
+    const drawer = combined.document.components.find(c => c.type === "detail")
+    assert.deepEqual(drawer?.rowFrom, detail.rowFrom)
+    assert.ok(combined.document.components.some(c => c.id === "bars" && c.type === "chart" && c.chartType === "bar"))
+})
+
 test("an already represented display from the ordinary tool path is not a new revision", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "other" }] }) },
@@ -104,7 +189,8 @@ test("explicit replacement and copy have different effects and invalid targets n
     assert.ok(copy?.kind === "draft")
     assert.equal(copy.document.components.length, 3)
     assert.deepEqual(copy.document.queries, current.queries)
-    for (const targetId of ["unknown", "rows"]) assert.equal((await run({ ...add, targetId }))?.kind, "question")
+    assert.equal((await run({ ...add, targetId: "unknown" }))?.kind, "question")
+    assert.equal((await run({ ...add, kind: "changeView", targetId: "rows" }))?.kind, "question")
 })
 
 test("placement does not alter visible references during the full proposal and filter restoration", async () => {
@@ -145,4 +231,46 @@ test("a legal edit that replaces a chart instead of adding one is repaired once,
             assert.deepEqual(result.document.components, [...current.components, extra])
         } else assert.equal(result?.kind, "question")
     }
+})
+
+test("adding a chart and removing the original keeps the protected page default on the same query", async () => {
+    const filter = { id: "selected", label: "日期", field: "day", operator: "eq", valueType: "text", defaultValue: "private-guard" }
+    const filtered = workspaceV2DocumentSchema.parse({ ...current, components: [
+        { ...current.components[0], pageFilters: [filter] }, current.components[1],
+    ] })
+    const added = await run(add, filtered)
+    assert.ok(added?.kind === "draft")
+    assert.equal(added.document.components.filter(c => "pageFilters" in c && c.pageFilters?.[0]?.defaultValue === filter.defaultValue).length, 2)
+    const assistant = new WorkspaceAssistant(source, () => ({
+        async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "remove", targetId: "trend" }] }) },
+        async request() {
+            return toolCall("propose_workspace", { mode: "operations", presentation: "live",
+                candidate: { operations: [{ type: "component.remove", componentId: "trend" }] } })
+        },
+    }))
+    const [removed] = await assistant.turn(assistantInput({
+        current: added.document, datasourceIds: [id], instruction: "移除原折线图，保留新的柱状图",
+    }), turnOptions)
+    assert.ok(removed?.kind === "draft")
+    assert.equal(removed.document.components.filter(c => "pageFilters" in c && c.pageFilters?.[0]?.defaultValue === filter.defaultValue).length, 1)
+})
+
+test("verified simultaneous removal and chart duplication never rebind a shared default", () => {
+    const original = { ...current.components[0]!, pageFilters: [
+        { id: "control", field: "day", valueType: "text", operator: "eq", label: "日期", defaultValue: "private-guard" },
+    ] }
+    const before = workspaceV2DocumentSchema.parse({ ...current, components: [original, { ...original, id: "other" }] })
+    const redacted = redactFilters(before)
+    const doc = redacted.current!
+    assert.equal(doc.version, 2)
+    const chart = doc.components[1]!
+    assert.equal(chart.type, "chart")
+    const next = { ...doc, components: [chart, { ...chart, id: "copy" }] }
+    const restored = restoreFilters(next, replayPageDefaults(redacted, next))
+    const copy = restored.components[1]!
+    assert.equal(copy.type, "chart")
+    assert.equal(copy.pageFilters?.[0]?.defaultValue, "private-guard")
+    const moved = structuredClone(next)
+    moved.components[1]!.pageFilters![0]!.field = "total"
+    assert.throws(() => restoreFilters(moved, replayPageDefaults(redacted, moved)))
 })

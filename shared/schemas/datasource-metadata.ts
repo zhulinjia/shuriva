@@ -1,5 +1,8 @@
 import { uuidSchema } from "./identifiers.js"
 import { z } from "zod"
+import { fingerprintSchema as fingerprint, ruleHistorySchema, ruleSummarySchema, semanticsSchema } from "./source-semantics.js"
+import { suggestedRelationSchema } from "./source-insights.js"
+import { sourceAccessSchema } from "./source-access.js"
 
 const identifier = z.string().min(1).max(255)
 const description = z.string().trim().max(1500)
@@ -16,9 +19,15 @@ const scopeTableSchema = z.object({ name: identifier, columns: z.array(identifie
 export const datasourcePreferencesSchema = z
     .object({
         revision: z.number().int().min(0),
+        access: sourceAccessSchema.optional(),
+        semantics: semanticsSchema.optional(),
         tables: z.array(tableNoteSchema).max(500),
         relations: z.array(relationSchema).max(500),
-        aiScope: z.object({ mode: z.enum(["all", "selected"]), tables: z.array(scopeTableSchema).max(500) }).strict(),
+        aiScope: z.strictObject({
+            mode: z.enum(["all", "selected"]), tables: z.array(scopeTableSchema).max(500),
+            excludedTables: z.array(identifier).max(500).optional(),
+            excluded: z.array(scopeTableSchema).max(500).optional(),
+        }),
     })
     .strict()
     .superRefine((value, context) => {
@@ -37,6 +46,10 @@ export const datasourcePreferencesSchema = z
             value.aiScope.tables.map((table) => table.name),
             ["aiScope", "tables"],
         )
+        checkUnique(value.aiScope.excludedTables ?? [], ["aiScope", "excludedTables"])
+        const excluded = value.aiScope.excluded ?? []
+        checkUnique(excluded.map(table => table.name), ["aiScope", "excluded"])
+        excluded.forEach((table, index) => checkUnique(table.columns, ["aiScope", "excluded", index, "columns"]))
         value.tables.forEach((table, index) =>
             checkUnique(
                 table.columns.map((column) => column.name),
@@ -62,15 +75,29 @@ const discoveredRelationSchema = z.object({
     mappings: z.array(z.object({ from: z.string(), to: z.string().nullable() })), source: z.literal("database"),
 })
 const datasourceColumnSchema = z.object({
+    businessRules: z.array(ruleSummarySchema).optional(),
+    defaultVisible: z.boolean().optional(),
+    capabilities: z.object({ read: z.boolean(), filter: z.boolean(), sort: z.boolean(), aggregate: z.boolean(), masked: z.boolean() }).optional(),
+    indexed: z.boolean().optional(), unique: z.boolean().optional(), generated: z.boolean().optional(), hasDefault: z.boolean().optional(),
     name: z.string(), type: z.string(), nullable: z.boolean().nullish(), primaryKeyPosition: z.number().nullish(),
-    comment: z.string().nullish(), description: z.string().optional(),
+    comment: z.string().nullish(), commentOmitted: z.literal(true).optional(), description: z.string().optional(),
 })
 const datasourceTableSchema = z.object({
+        businessRules: z.array(ruleSummarySchema).optional(),
+        fingerprint: fingerprint.optional(), partitioned: z.boolean().optional(),
         name: z.string(), kind: z.enum(["table", "view", "unknown"]).optional(), rowidAlias: z.enum(["_rowid_", "rowid", "oid"]).optional(),
-        comment: z.string().nullish(), description: z.string().optional(), columns: z.array(datasourceColumnSchema), relations: z.array(discoveredRelationSchema).optional(),
+        comment: z.string().nullish(), commentOmitted: z.literal(true).optional(), description: z.string().optional(), columns: z.array(datasourceColumnSchema), relations: z.array(discoveredRelationSchema).optional(),
 })
 const metadataWarning = z.object({ code: z.string(), message: z.string() })
+export const catalogAcceptanceSchema = z.strictObject({ version: fingerprint })
+export const catalogDiffSchema = z.object({
+    version: fingerprint, baseline: fingerprint.optional(), complete: z.boolean(),
+    added: z.array(z.string()), removed: z.array(z.string()), changed: z.array(z.string()),
+})
 export const datasourceSchemaResponse = z.object({
+    catalog: catalogDiffSchema.optional(),
+    ruleHistory: ruleHistorySchema.optional(),
+    suggestions: z.array(suggestedRelationSchema).max(100).optional(),
     tables: z.array(datasourceTableSchema), warnings: z.array(metadataWarning),
     preferences: datasourcePreferencesSchema, fileRevision: z.number().int().positive().optional(),
 })

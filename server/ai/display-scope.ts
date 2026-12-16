@@ -30,6 +30,15 @@ export function displayScope(document: WorkspaceDocument | undefined, continuati
         }
     }
     if (full?.version === 2) for (const item of full.components) {
+        if (item.type === "table" && item.recordView?.kind === "alert") literals.add(String(item.recordView.threshold))
+        if (item.type !== "placeholder") for (const control of item.pageFilters ?? []) {
+            if (control.defaultValue !== undefined) literals.add(control.defaultValue.toLowerCase())
+        }
+        if ((item.type === "metric" || item.type === "count") && item.kpi) {
+            for (const value of [item.kpi.target, item.kpi.baseline, item.kpi.warning?.value]) {
+                if (value !== undefined) literals.add(String(value))
+            }
+        }
         if (item.type !== "chart") continue
         for (const value of [item.analysis?.target, item.analysis?.warning, item.time?.from, item.time?.to,
             item.appearance?.xTitle, item.appearance?.yTitle, item.appearance?.unit]) {

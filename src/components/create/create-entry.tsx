@@ -44,6 +44,7 @@ type CreateEntryProps = {
     promptValue: string
     inputRef: RefObject<HTMLTextAreaElement | null>
     navigation?: ReactNode
+    databaseControl?: ReactNode
     selection?: ReactNode
     onPromptChange: (value: string, origin: "input" | "example") => void
     selectedSources: readonly CreateEntrySource[]
@@ -67,6 +68,7 @@ export function CreateEntry({
     promptValue,
     inputRef: promptRef,
     navigation,
+    databaseControl,
     selection,
     onPromptChange,
     selectedSources,
@@ -178,6 +180,7 @@ export function CreateEntry({
                         sourceStatus={sourceStatus}
                     />
                     {modelControl}
+                    {databaseControl}
                     {generating && onCancel && <Button type="button" variant="outline" onClick={onCancel}>取消请求</Button>}
                     <Button type="button" size="lg" className="w-full px-4 @xl:ml-auto @xl:w-auto" onClick={submit} disabled={generating || submitDisabled}>
                         {generating ? "正在处理…" : retry ? "重试本次请求" : submitLabel}
