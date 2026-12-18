@@ -1,6 +1,6 @@
 import { AssertionError, strict as assert } from "node:assert"
-import { createHash } from "node:crypto"
-import { mkdtempSync, readFileSync, rmSync } from "node:fs"
+import { createHash, randomUUID } from "node:crypto"
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -48,7 +48,7 @@ function evaluationTarget(directory?: string, serviceId?: string, model?: string
         const modelId = model ?? preset.defaultModel
         return {
             config: { provider: "openai", baseUrl: preset.baseUrl, model: modelId, apiKey },
-            selection: { provider: "openai", serviceId: "openai", modelId, serviceRevision: 0 },
+            selection: { provider: "openai", serviceId: randomUUID(), modelId, serviceRevision: 0 },
             assertCurrent() {},
         }
     }
@@ -58,7 +58,7 @@ function evaluationTarget(directory?: string, serviceId?: string, model?: string
     const profile = id && Object.hasOwn(state.profiles, id) && state.profiles[id]
     if (!id || !profile) throw new EvaluationInputError("验收实例没有指定的服务，请核对 --service-id。")
     const selection = {
-        provider: profile.provider, serviceId: id, modelId: model ?? profile.defaultModel, serviceRevision: profile.revision ?? 0,
+        provider: profile.provider, serviceId: id, modelId: model ?? profile.defaultModel, serviceRevision: profile.revision,
     }
     const config = selectConfig(state, selection)
     return {
@@ -184,12 +184,15 @@ async function main() {
                 const cases = available.filter(({ id }) => !values.case || id === values.case)
                 if (!cases.length) throw new EvaluationInputError("找不到指定的评测用例。")
                 for (const sample of cases) assistantTurnSchema.parse(assistantInput(sample.input))
-                const codeSha256 = createHash("sha256")
-                    .update(readFileSync(new URL("../server/ai/service.ts", import.meta.url)))
-                    .update(readFileSync(new URL("../server/ai/turn-loop.ts", import.meta.url)))
-                    .update(readFileSync(new URL("../server/ai/candidates.ts", import.meta.url)))
-                    .update(readFileSync(new URL("../server/ai/provider.ts", import.meta.url)))
-                    .digest("hex")
+                const code = createHash("sha256")
+                for (const folder of ["../server/ai/", "../shared/schemas/workspace-blocks/"]) {
+                    const root = fileURLToPath(new URL(folder, import.meta.url))
+                    for (const path of readdirSync(root, { recursive: true, encoding: "utf8" }).sort()) {
+                        if (!/\.(ts|md)$/.test(path) || path.endsWith("workspace-prompt.md")) continue
+                        code.update(folder + path.replaceAll("\\", "/")).update(readFileSync(join(root, path)))
+                    }
+                }
+                const codeSha256 = code.digest("hex")
                 writeResult({
                     suite, runs, cases: cases.map(({ id }) => id), codeSha256,
                     prompts: prompts.map(({ variant, sha256 }) => ({ variant, sha256 })),

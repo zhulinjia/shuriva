@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { join } from "node:path"
 import { test } from "node:test"
 import Database from "better-sqlite3"
-import { saveAiConfig } from "../../server/ai/config-store.js"
+import { seedModelService } from "../fixtures/model-service.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { ServiceError } from "../../server/errors.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
@@ -28,7 +28,7 @@ test("a selected schema supports direct count, group count and controlled rows w
     const request = (payload: object, url = "assistant/turns") =>
         app.inject({ method: "POST", url: "/api/" + url, headers: { ...WRITE_HEADERS, cookie }, payload })
     const input = assistantInput({ instruction: "只查结构", datasourceIds: [sourceId] })
-    saveAiConfig(storage, { provider: "custom", baseUrl: "https://example.test", apiKey: "fixture", model: input.aiModel.modelId })
+    seedModelService(storage, { provider: "custom", baseUrl: "https://example.test", apiKey: "fixture", model: input.aiModel.modelId })
     const target = { sourceId, tableName: "ledger" }
     const describe = toolCall("describe_dataset", target)
     const steps: unknown[] = [describe, { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }]
@@ -65,7 +65,7 @@ test("a selected schema supports direct count, group count and controlled rows w
         orderBy: { field: "seq", direction: "desc" }, limit: 1,
     })
     const count = rows.components.find((item) => item.type === "count")
-    assert.equal(count?.filtersFrom, undefined)
+    assert.ok(count && !("filtersFrom" in count))
     assert.equal(count?.pageFilters?.[0]?.id, "filter0")
     assert.deepEqual(await preview(rows, "list"), [{ seq: 3 }])
     assert.deepEqual(await preview(rows, "total"), [{ count: 3 }])

@@ -22,6 +22,10 @@ export default async function panels(page, origin) {
         ...document, components: [...components, item("bad", "group", "不一致")],
     } })
     assert.equal(rejected.status(), 400)
+    const retired = await page.request.post(origin + "/api/workspaces", { headers, data: {
+        ...document, components: [{ ...components[0], kpi: { openPanel: "drawer" } }, ...components.slice(1)],
+    } })
+    assert.equal(retired.status(), 400, "Only the panel itself can open its drawer")
     const saved = await post("/api/workspaces", document)
     const reads = new Set()
     page.on("request", request => {

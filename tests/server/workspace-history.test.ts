@@ -10,7 +10,7 @@ import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema, workspaceProposalSchema } from "../../shared/schemas/workspace.js"
 import { workspaceResponseSchema } from "../../shared/schemas/workspace-response.js"
-import { versionPreviewSchema, workspaceVersionsSchema } from "../../shared/schemas/workspace-versions.js"
+import { VERSION_READ_HEADER, versionPreviewSchema, versionQueryPageSchema, workspaceVersionsSchema } from "../../shared/schemas/workspace-versions.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 async function historyFixture(t: TestContext) {
@@ -41,7 +41,8 @@ async function historyFixture(t: TestContext) {
     }
     const put = (id: string, payload: object) => app.inject({ method: "PUT", url: path + "/" + id, headers, payload })
     const preview = (id: string, route: "preview" | "query", payload: object) => app.inject({
-        method: "POST", url: `${path}/${id}/versions/${route}`, headers: { ...headers, "x-shuriva-page-info": "1" }, payload,
+        method: "POST", url: `${path}/${id}/versions/${route}`, payload,
+        headers: route === "query" ? { ...headers, "x-shuriva-page-info": "1", [VERSION_READ_HEADER]: randomUUID() } : headers,
     })
     async function update(id: string, revision: number, change: object) {
         const response = await put(id, { revision, ...change })
@@ -55,31 +56,30 @@ async function historyFixture(t: TestContext) {
     return { app, storage, headers, path, document, create, read, versions, preview, put, update, snapshots, createSource, createSqliteFile }
 }
 
-test("retired display columns disappear from persisted tables, previews and restored revisions only", async (t) => {
-    const { storage, document, read, preview, update, put, snapshots } = await historyFixture(t)
+test("retired display columns cannot be read, previewed or restored by silently rewriting a snapshot", async (t) => {
+    const { app, storage, document, headers, path, read, preview, put, snapshots } = await historyFixture(t)
     const computed = [{ field: "extra", label: "组合", operation: "concat", fields: ["name", "status"], separator: "-" }]
-    const legacy = structuredClone(document)
-    Object.assign(legacy.components[0]!, { computed })
-    assert.equal(workspaceProposalSchema.safeParse(legacy).success, false)
-    assert.equal(workspaceDocumentSchema.safeParse(legacy).success, false)
-    Object.assign(legacy.components[0]!, { columns: [{ field: "extra", label: "组合" }] })
-    const { id, revision } = new WorkspaceStore(storage).create(document, { ...legacy, title: "Earlier" })
-    const current = structuredClone(legacy)
-    Object.assign(current.components[0]!, { columns: [{ field: "extra", width: 100 }, { field: "name", label: "姓名" }] })
-    storage.db.prepare("UPDATE workspaces SET document = ? WHERE id = ?").run(JSON.stringify(current), id)
-    const expected = structuredClone(document)
-    Object.assign(expected.components[0]!, { columns: [{ field: "name", label: "姓名" }] })
+    const invalid = structuredClone(document)
+    Object.assign(invalid.components[0]!, { computed, columns: [{ field: "extra", label: "组合" }] })
+    assert.equal(workspaceProposalSchema.safeParse(invalid).success, false)
+    assert.equal(workspaceDocumentSchema.safeParse(invalid).success, false)
+    const { id, revision } = new WorkspaceStore(storage).create(document, invalid)
     const before = snapshots.all(id)
-    assert.deepEqual((await read(id)).document, expected)
-    assert.equal((await put(id, { revision, document: current })).statusCode, 400)
-    const result = await preview(id, "preview", { revision, targetRevision: 0 })
-    assert.equal(result.statusCode, 200, result.body)
+    assert.equal((await put(id, { revision, document: invalid })).statusCode, 400)
+    const target = { revision, targetRevision: 0 }
+    const result = await preview(id, "preview", target)
+    assert.equal(result.statusCode, 409, result.body)
     assert.doesNotMatch(result.body, /computed|extra|组合/)
+    assert.equal((await put(id, { ...target, history: "restore" })).statusCode, 409)
+    assert.equal((await put(id, { revision, history: "undo" })).statusCode, 409)
+    assert.deepEqual((await read(id)).document, document)
     assert.deepEqual(snapshots.all(id), before)
-    const restored = await update(id, revision, { history: "restore", targetRevision: 0 })
-    assert.deepEqual(restored.document, { ...document, title: "Earlier" })
-    const undone = await update(id, restored.revision, { history: "undo" })
-    assert.deepEqual(undone.document, expected)
+
+    storage.db.prepare("UPDATE workspaces SET document = ? WHERE id = ?").run(JSON.stringify(invalid), id)
+    const response = await app.inject({ method: "GET", url: path + "/" + id, headers })
+    assert.equal(response.statusCode, 409, response.body)
+    assert.equal(response.json().code, "workspace_document_unavailable")
+    assert.doesNotMatch(response.body, /computed|extra|组合/)
 })
 
 test("version preview renders only the selected layout and executes its original private conditions without writing", async (t) => {
@@ -97,11 +97,11 @@ test("version preview renders only the selected layout and executes its original
         }],
         components: [{
             ...document.components[0], columns: [{ field: "status", label: "状态", format: "badge" }],
-            controls: [{ id: "state", label: "状态", field: "status", operator: "eq", valueType: "text", defaultValue: initial }],
+            pageFilters: [{ id: "state", label: "状态", field: "status", operator: "eq", valueType: "text", defaultValue: initial }],
         }, {
             id: "total", title: "Count", type: "count", queryId: "records",
             filters: [{ field: "name", operator: "ne", value: card }],
-            filtersFrom: { tableId: "table", controlIds: ["state"] },
+            pageFilters: [{ id: "state", label: "状态", field: "status", operator: "eq", valueType: "text", defaultValue: initial }],
         }, {
             id: "chart", title: "Counts", type: "chart", queryId: "totals", chartType: "bar", xField: "status", yField: "amount",
         }],
@@ -136,7 +136,10 @@ test("version preview renders only the selected layout and executes its original
     const rows = await preview(id, "query", { ...target, componentId: "table", params: { offset: 2 } })
     assert.equal(rows.statusCode, 200, rows.body)
     assert.equal(rows.headers["cache-control"], "no-store")
-    assert.deepEqual(rows.json(), { rows: [], hasMore: false })
+    const page = versionQueryPageSchema.parse(rows.json())
+    assert.deepEqual(page, { rows: [], hasMore: false, versionDisplay: {
+        ...target, componentId: "table", readId: page.versionDisplay.readId, columns: [],
+    } })
     const total = await preview(id, "query", { ...target, componentId: "total" })
     assert.equal(total.statusCode, 200, total.body)
     assert.deepEqual(total.json().rows, [{ count: 0 }])
@@ -488,7 +491,10 @@ test("a restored table relationship requires confirmation and is validated again
         assert.equal(versionPreviewSchema.parse(layout.json()).document.components.length, 2)
         const child = await preview(saved.id, "query", { ...target, componentId: "items", params: { parent: { key: 1 } } })
         assert.equal(child.statusCode, 200, child.body)
-        assert.deepEqual(child.json(), { rows: [], hasMore: false })
+        const page = versionQueryPageSchema.parse(child.json())
+        assert.deepEqual(page, { rows: [], hasMore: false, versionDisplay: {
+            ...target, componentId: "items", readId: page.versionDisplay.readId, columns: [],
+        } })
         assert.deepEqual(await read(saved.id), saved)
         const request = { revision: saved.revision, history: "undo" }
         const review = await put(saved.id, request)

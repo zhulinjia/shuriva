@@ -26,8 +26,7 @@ type Props = {
 }
 type Check = { pending: true } | { error: string } | { rule: DisplayRule }
 
-export function DisplayFormulaEditor({ column, columns, query, result, tools, initial, draft, onDraftChange, targetId, replacing, onApply }: Props) {
-    const source = draft ?? (initial ? formulaSource(initial) : "")
+function useFormulaInput(tools: DisplayFormulaTools, onDraftChange: Props["onDraftChange"]) {
     const [check, setCheck] = useState<Check>()
     const request = useRef<AbortController | null>(null)
     const input = useRef<HTMLTextAreaElement>(null)
@@ -92,6 +91,13 @@ export function DisplayFormulaEditor({ column, columns, query, result, tools, in
             if (request.current === controller) request.current = null
         }
     }
+
+    return { check, input, hint, change, selectTemplate, complete, validate }
+}
+
+export function DisplayFormulaEditor({ column, columns, query, result, tools, initial, draft, onDraftChange, targetId, replacing, onApply }: Props) {
+    const source = draft ?? (initial ? formulaSource(initial) : "")
+    const { check, input, hint, change, selectTemplate, complete, validate } = useFormulaInput(tools, onDraftChange)
 
     if (source === undefined) return (
         <>

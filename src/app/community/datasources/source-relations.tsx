@@ -29,6 +29,41 @@ type Props = {
 
 const selectClass = "h-9 min-w-0 w-full rounded-md border bg-background px-2 text-sm"
 
+function ConfirmedRelation({ relation, table, tables, onRemove }: Pick<Props, "table" | "tables"> & {
+    relation: Props["relations"][number]
+    onRemove: () => void
+}) {
+    const to = tables.find((item) => item.name === relation.toTable)
+    const valid = Boolean(
+        to &&
+        relation.mappings.every(
+            (mapping) =>
+                table.columns.some((column) => column.name === mapping.from) &&
+                to.columns.some((column) => column.name === mapping.to),
+        ),
+    )
+    return (
+        <div className="mt-3 rounded-md border p-3 text-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="min-w-0 break-all">
+                    <span className="mr-2 rounded bg-muted px-1.5 py-0.5 text-xs">用户确认</span>
+                    {relation.fromTable} → {relation.toTable}
+                </span>
+                <Button variant="ghost" size="sm" onClick={onRemove}>移除关系</Button>
+            </div>
+            <p className="mt-1 break-all text-xs text-muted-foreground">
+                {relation.mappings.map((mapping) => `${mapping.from} → ${mapping.to}`).join("，")}
+            </p>
+            {relation.description && <p className="mt-1 break-words text-xs text-muted-foreground">{relation.description}</p>}
+            {!valid && (
+                <p role="status" className="mt-2 text-xs text-destructive">
+                    关联的表或字段已不可见，请检查后重新添加。
+                </p>
+            )}
+        </div>
+    )
+}
+
 export const SourceRelations = memo(function SourceRelations({ table, tables, relations, onChange, fileSourceId, draft = empty, onDraft }: Props) {
     const showForm = draft.open
     function toggleForm() {
@@ -72,45 +107,10 @@ export const SourceRelations = memo(function SourceRelations({ table, tables, re
                     )}
                 </div>
             ))}
-            {confirmed.map((relation) => {
-                const to = tables.find((item) => item.name === relation.toTable)
-                const valid = Boolean(
-                    to &&
-                    relation.mappings.every(
-                        (mapping) =>
-                            table.columns.some((column) => column.name === mapping.from) &&
-                            to.columns.some((column) => column.name === mapping.to),
-                    ),
-                )
-                return (
-                    <div className="mt-3 rounded-md border p-3 text-sm" key={relation.id}>
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="min-w-0 break-all">
-                                <span className="mr-2 rounded bg-muted px-1.5 py-0.5 text-xs">用户确认</span>
-                                {relation.fromTable} → {relation.toTable}
-                            </span>
-                            <Button
-                                variant="ghost"
-                                size="sm"
-                                onClick={() =>
-                                    onChange(relations.filter((item) => item.id !== relation.id))
-                                }
-                            >
-                                移除关系
-                            </Button>
-                        </div>
-                        <p className="mt-1 break-all text-xs text-muted-foreground">
-                            {relation.mappings.map((mapping) => `${mapping.from} → ${mapping.to}`).join("，")}
-                        </p>
-                        {relation.description && <p className="mt-1 break-words text-xs text-muted-foreground">{relation.description}</p>}
-                        {!valid && (
-                            <p role="status" className="mt-2 text-xs text-destructive">
-                                关联的表或字段已不可见，请检查后重新添加。
-                            </p>
-                        )}
-                    </div>
-                )
-            })}
+            {confirmed.map(relation => (
+                <ConfirmedRelation key={relation.id} relation={relation} table={table} tables={tables}
+                    onRemove={() => onChange(relations.filter(item => item.id !== relation.id))} />
+            ))}
             <AddRelationForm
                 draft={draft}
                 onDraft={onDraft}
@@ -126,17 +126,12 @@ export const SourceRelations = memo(function SourceRelations({ table, tables, re
     )
 })
 
-function AddRelationForm({
-    draft,
-    onDraft,
-    table,
-    tables,
-    fileSourceId,
-    onAdd,
-}: Pick<Props, "table" | "tables" | "fileSourceId" | "onDraft"> & {
+type RelationFormProps = Pick<Props, "table" | "tables" | "fileSourceId" | "onDraft"> & {
     draft: RelationForm
     onAdd: (relation: Props["relations"][number]) => void
-}) {
+}
+
+function useRelationPreview({ draft, onDraft, table, tables, fileSourceId, onAdd }: RelationFormProps) {
     const { targetName, mappings, description } = draft
     const [error, setError] = useState("")
     const target = tables.find((item) => item.name === targetName)
@@ -146,9 +141,6 @@ function AddRelationForm({
     const currentPreview = preview.variables?.relation.toTable === targetName && preview.variables.relation.mappings === mappings
     const stats = currentPreview ? preview.data : undefined
     const invalidTarget = stats && (stats.duplicateKeys > 0 || stats.emptyTargetKeys > 0)
-
-    // Keep the draft and its preview when the user closes and reopens the form.
-    if (!draft.open) return null
 
     function selectTarget(next: string) {
         const targetColumns = new Set(tables.find((item) => item.name === next)?.columns.map((column) => column.name))
@@ -177,6 +169,16 @@ function AddRelationForm({
         onAdd({ id: createClientId(), fromTable: table.name, toTable: target.name, mappings, description })
         setError("")
     }
+    return { target, preview, currentPreview, stats, invalidTarget, error, selectTarget, addRelation }
+}
+
+function AddRelationForm(props: RelationFormProps) {
+    const { draft, table, tables, onDraft, fileSourceId } = props
+    const { targetName, mappings, description } = draft
+    const { target, preview, currentPreview, stats, invalidTarget, error, selectTarget, addRelation } = useRelationPreview(props)
+    // Keep the draft and its preview when the user closes and reopens the form.
+    if (!draft.open) return null
+
     return (
         <fieldset disabled={preview.isPending} className="mt-4 min-w-0 space-y-3 rounded-md border bg-muted/20 p-3">
             <label className="grid gap-1.5 text-sm">

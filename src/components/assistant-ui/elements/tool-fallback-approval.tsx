@@ -1,8 +1,9 @@
 "use client"
 
-import { forwardRef, useCallback, useEffectEvent, useImperativeHandle, useLayoutEffect, useRef, useState } from "react"
-import { CheckIcon, CircleMinusIcon, XCircleIcon } from "lucide-react"
-import type { ToolApprovalAnswer, ToolApprovalOption, ToolApprovalQuestion, ToolCallMessagePart } from "@assistant-ui/react"
+import { forwardRef, useCallback, useEffectEvent, useImperativeHandle, useLayoutEffect, useRef } from "react"
+import type { ToolApprovalOption } from "@assistant-ui/react"
+import { ToolFallbackApprovalReceipt } from "./tool-approval-receipt"
+import { ToolFallbackApprovalQuestions } from "./tool-approval-questions"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
@@ -11,7 +12,6 @@ import {
     approvalOptionLabel,
     isAllowKind,
     isKnownKind,
-    isQuestion,
     isSettled,
     useToolApproval,
     type ApprovalRequest,
@@ -22,9 +22,20 @@ const pressable = "active:scale-[0.98]"
 type ToolFallbackApprovalProps = React.ComponentPropsWithoutRef<"div"> & ApprovalRequest
 type ApprovalControls = ReturnType<typeof useToolApproval>["controls"]
 
-export const ToolFallbackApproval = forwardRef<HTMLDivElement, ToolFallbackApprovalProps>(function ToolFallbackApproval(props, ref) {
+export const ToolFallbackApproval = forwardRef<HTMLDivElement, ToolFallbackApprovalProps>(function ToolFallbackApproval(
+    { approval, status, addResult, resume, interrupt, respondToApproval, ...props },
+    ref,
+) {
     const carryFocusRef = useRef(false)
-    return <ToolFallbackApprovalImpl key={props.approval?.id} carryFocusRef={carryFocusRef} forwardedRef={ref} {...props} />
+    return (
+        <ToolFallbackApprovalImpl
+            key={approval?.id}
+            request={{ approval, status, addResult, resume, interrupt, respondToApproval }}
+            carryFocusRef={carryFocusRef}
+            forwardedRef={ref}
+            {...props}
+        />
+    )
 })
 
 function useApprovalFocus(
@@ -65,26 +76,28 @@ function useApprovalFocus(
     return { receiptRef, focusReceiptRef, setPendingGroup, focusPendingGroup }
 }
 
+function approvalClass(confirming: boolean, questions: boolean) {
+    if (confirming) return "aui-tool-fallback-approval-confirm flex flex-col gap-2 pt-1"
+    return questions
+        ? "aui-tool-fallback-approval flex flex-col gap-3 pt-1"
+        : "aui-tool-fallback-approval flex flex-col gap-2 pt-1"
+}
+
 function ToolFallbackApprovalImpl({
     className,
     forwardedRef,
     carryFocusRef,
-    addResult,
-    resume,
-    interrupt,
-    approval,
-    respondToApproval,
-    status,
+    request,
     ...props
-}: Omit<ToolFallbackApprovalProps, "ref"> & {
+}: React.ComponentPropsWithoutRef<"div"> & {
     forwardedRef: React.ForwardedRef<HTMLDivElement>
     carryFocusRef: React.MutableRefObject<boolean>
+    request: ApprovalRequest
 }) {
+    const { approval, status, interrupt, respondToApproval } = request
     const { receiptRef, focusReceiptRef, setPendingGroup, focusPendingGroup } = useApprovalFocus(approval?.id, forwardedRef, carryFocusRef)
-    const { canAnswer, hidePendingApproval, confirming, controls, error, back, respondWithOption, sendAnswers } = useToolApproval(
-        { approval, status, addResult, resume, interrupt, respondToApproval },
-        focusPendingGroup,
-    )
+    const { canAnswer, hidePendingApproval, confirming, controls, error, back, respondWithOption, sendAnswers } =
+        useToolApproval(request, focusPendingGroup)
 
     useLayoutEffect(() => {
         if (hidePendingApproval) focusReceiptRef.current = null
@@ -109,17 +122,12 @@ function ToolFallbackApprovalImpl({
 
     const hasQuestions = canAnswer && approval?.display === "questions" && respondToApproval != null
     const confirmation = canAnswer && !hasQuestions ? confirming : undefined
-    const rootClass = confirmation
-        ? "aui-tool-fallback-approval-confirm flex flex-col gap-2 pt-1"
-        : hasQuestions
-          ? "aui-tool-fallback-approval flex flex-col gap-3 pt-1"
-          : "aui-tool-fallback-approval flex flex-col gap-2 pt-1"
 
     return (
         <div
             data-slot={confirmation ? "tool-fallback-approval-confirm" : "tool-fallback-approval"}
             tabIndex={-1}
-            className={cn(rootClass, className)}
+            className={cn(approvalClass(!!confirmation, hasQuestions), className)}
             {...props}
             ref={setPendingGroup}
         >
@@ -294,258 +302,6 @@ function ApprovalOptions({
                 </Button>
             )}
             {!acceptsText && dismissButton}
-        </div>
-    )
-}
-
-const questionAcceptsText = (question: ToolApprovalQuestion) => !question.options?.length || question.allowFreeform === true
-
-const answerLabels = (question: ToolApprovalQuestion, answer: ToolApprovalAnswer | undefined) => [
-    ...(answer?.optionIds ?? []).map((id) => question.options?.find((option) => option.id === id)?.label ?? id),
-    ...(answer?.text?.trim() ? [answer.text] : []),
-]
-
-type ApprovalReceipt = {
-    outcome: "allowed" | "refused" | "closed"
-    label: string
-    option?: string | undefined
-}
-
-/**
- * A settled request reads as a past-tense record of what happened to it, so
- * scrolling back never shows a live control for a decision already made.
- */
-const approvalReceipt = (approval: NonNullable<ToolCallMessagePart["approval"]>): ApprovalReceipt => {
-    if (approval.resolution !== undefined)
-        return {
-            outcome: "closed",
-            label: approval.resolution === "cancelled" ? "Cancelled before a decision" : "Expired before a decision",
-        }
-
-    const chosen = approval.optionId === undefined ? undefined : approval.options?.find((option) => option.id === approval.optionId)
-    const option = chosen !== undefined ? approvalOptionLabel(chosen) : approval.optionId === undefined ? undefined : approval.optionId
-    const answered = isQuestion(approval) || (chosen !== undefined && !isKnownKind(chosen.kind))
-    const automatic = approval.isAutomatic ? " automatically" : ""
-
-    if (approval.approved)
-        return {
-            outcome: "allowed",
-            label: `${answered ? "Answered" : "Allowed"}${automatic}`,
-            option,
-        }
-    return {
-        outcome: "refused",
-        label: `${answered ? "Dismissed" : "Denied"}${automatic}`,
-        option,
-    }
-}
-
-const receiptIcons = {
-    allowed: CheckIcon,
-    refused: XCircleIcon,
-    closed: CircleMinusIcon,
-} satisfies Record<ApprovalReceipt["outcome"], React.ElementType>
-
-function ToolFallbackApprovalReceipt({
-    approval,
-    className,
-    focusReceiptRef,
-    receiptRef,
-    ...props
-}: React.ComponentPropsWithoutRef<"div"> & {
-    approval: NonNullable<ToolCallMessagePart["approval"]>
-    focusReceiptRef: React.MutableRefObject<string | null | undefined>
-    receiptRef: React.MutableRefObject<HTMLDivElement | null>
-}) {
-    useLayoutEffect(() => {
-        const shouldFocus = focusReceiptRef.current === approval.id
-        focusReceiptRef.current = null
-        if (shouldFocus) receiptRef.current?.focus({ preventScroll: true })
-    }, [approval.id, focusReceiptRef, receiptRef])
-
-    const receipt = approvalReceipt(approval)
-    const Icon = receiptIcons[receipt.outcome]
-    const notes = [
-        ...new Set([approval.text, approval.reason].filter((value): value is string => typeof value === "string" && value !== "")),
-    ]
-
-    return (
-        <div
-            ref={receiptRef}
-            data-slot="tool-fallback-approval-receipt"
-            data-outcome={receipt.outcome}
-            tabIndex={-1}
-            className={cn("aui-tool-fallback-approval-receipt flex flex-col gap-1.5 pt-1", className)}
-            {...props}
-        >
-            {approval.prompt ? (
-                <p className="aui-tool-fallback-approval-prompt text-muted-foreground whitespace-pre-line">{approval.prompt}</p>
-            ) : null}
-            <p className="aui-tool-fallback-approval-receipt-label flex items-center gap-1.5">
-                <Icon aria-hidden className="text-muted-foreground size-3.5 shrink-0" />
-                <span className="font-medium">{receipt.label}</span>
-                {receipt.option !== undefined ? <span className="text-muted-foreground">· {receipt.option}</span> : null}
-            </p>
-            {approval.answers &&
-                approval.questions?.map((question) => {
-                    const labels = answerLabels(
-                        question,
-                        approval.answers && Object.hasOwn(approval.answers, question.id) ? approval.answers[question.id] : undefined,
-                    )
-                    if (labels.length === 0) return null
-                    return (
-                        <p key={question.id} className="aui-tool-fallback-approval-receipt-answer whitespace-pre-line">
-                            <span className="text-muted-foreground">{question.header ?? question.prompt}</span> · {labels.join(", ")}
-                        </p>
-                    )
-                })}
-            {notes.map((text) => (
-                <p key={text} className="aui-tool-fallback-approval-receipt-note text-muted-foreground whitespace-pre-line">
-                    {text}
-                </p>
-            ))}
-        </div>
-    )
-}
-
-function ToolFallbackApprovalQuestions({
-    questions,
-    dismissible,
-    locked,
-    onSend,
-    onDismiss,
-}: {
-    questions: readonly ToolApprovalQuestion[]
-    dismissible: boolean
-    locked: boolean
-    onSend: (answers: Record<string, ToolApprovalAnswer>) => void
-    onDismiss: () => void
-}) {
-    const [selected, setSelected] = useState<ReadonlyMap<string, readonly string[]>>(() => new Map())
-    const [typed, setTyped] = useState<ReadonlyMap<string, string>>(() => new Map())
-
-    const toggle = (question: ToolApprovalQuestion, optionId: string) =>
-        setSelected((current) => {
-            const chosen = current.get(question.id) ?? []
-            const next = chosen.includes(optionId)
-                ? chosen.filter((id) => id !== optionId)
-                : question.multiple
-                  ? [...chosen, optionId]
-                  : [optionId]
-            return new Map(current).set(question.id, next)
-        })
-
-    const answerOf = (question: ToolApprovalQuestion): ToolApprovalAnswer => {
-        const optionIds = selected.get(question.id) ?? []
-        const draft = typed.get(question.id)
-        const text = draft?.trim() ? draft : undefined
-        return {
-            ...(optionIds.length > 0 && { optionIds }),
-            ...(text !== undefined && { text }),
-        }
-    }
-
-    const complete =
-        questions.length > 0 &&
-        questions.every((question) => {
-            const answer = answerOf(question)
-            return answer.optionIds !== undefined || answer.text !== undefined
-        })
-
-    const send = () => {
-        if (locked || !complete) return
-        onSend(Object.fromEntries(questions.map((question) => [question.id, answerOf(question)])))
-    }
-
-    return (
-        <>
-            {questions.map((question) => (
-                <ApprovalQuestion
-                    key={question.id}
-                    question={question}
-                    chosen={selected.get(question.id) ?? []}
-                    draft={typed.get(question.id) ?? ""}
-                    locked={locked}
-                    onToggle={(optionId) => toggle(question, optionId)}
-                    onType={(value) => setTyped((current) => new Map(current).set(question.id, value))}
-                />
-            ))}
-            <div className="flex items-center gap-2">
-                <Button size="sm" className={pressable} onClick={send} disabled={locked || !complete}>
-                    Send
-                </Button>
-                {dismissible ? (
-                    <Button size="sm" variant="outline" className={pressable} onClick={onDismiss} disabled={locked}>
-                        Dismiss
-                    </Button>
-                ) : null}
-            </div>
-        </>
-    )
-}
-
-function ApprovalQuestion({
-    question,
-    chosen,
-    draft,
-    locked,
-    onToggle,
-    onType,
-}: {
-    question: ToolApprovalQuestion
-    chosen: readonly string[]
-    draft: string
-    locked: boolean
-    onToggle: (optionId: string) => void
-    onType: (value: string) => void
-}) {
-    const described = question.options?.some((option) => option.description) ?? false
-    return (
-        <div
-            role="group"
-            aria-label={question.prompt}
-            data-slot="tool-fallback-approval-question"
-            className="aui-tool-fallback-approval-question flex flex-col gap-2"
-        >
-            <p className="aui-tool-fallback-approval-question-prompt text-foreground whitespace-pre-line">
-                {question.header ? (
-                    <span className="text-muted-foreground me-1.5 text-xs font-medium uppercase">{question.header}</span>
-                ) : null}
-                {question.prompt}
-            </p>
-            {question.options && question.options.length > 0 ? (
-                <div className={cn("flex gap-2", described ? "flex-col items-stretch" : "flex-wrap items-center")}>
-                    {question.options.map((option) => {
-                        const pressed = chosen.includes(option.id)
-                        return (
-                            <Button
-                                key={option.id}
-                                size="sm"
-                                variant={pressed ? "default" : "outline"}
-                                className={cn(
-                                    pressable,
-                                    described && "h-auto flex-col items-start gap-0.5 py-2 text-start whitespace-normal",
-                                )}
-                                aria-pressed={pressed}
-                                onClick={() => onToggle(option.id)}
-                                disabled={locked}
-                            >
-                                <span>{option.label}</span>
-                                {option.description ? <span className="text-xs font-normal opacity-80">{option.description}</span> : null}
-                            </Button>
-                        )
-                    })}
-                </div>
-            ) : null}
-            {questionAcceptsText(question) ? (
-                <Textarea
-                    value={draft}
-                    onChange={(event) => onType(event.target.value)}
-                    disabled={locked}
-                    aria-label={question.prompt}
-                    placeholder={question.options?.length ? "Or type an answer" : "Type your answer"}
-                />
-            ) : null}
         </div>
     )
 }

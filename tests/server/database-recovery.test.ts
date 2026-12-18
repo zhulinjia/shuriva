@@ -2,11 +2,9 @@ import assert from "node:assert/strict"
 import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { join } from "node:path"
 import test, { type TestContext } from "node:test"
 import { promisify } from "node:util"
 import { DatabaseLedger } from "../../server/actions/database-ledger.js"
-import { createStorage } from "../../server/storage.js"
 import { databasePreviewSchema, grantResultSchema, insertReviewSchema } from "../../shared/schemas/database.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
@@ -98,38 +96,14 @@ test("recovery keeps its own live executor but identifies a prior instance with 
     assert.throws(() => ledger.assertExecuting(executionId))
 })
 
-test("opening a PID-only executor table preserves legacy ownership and tracks new instances", async t => {
-    const { directory } = await createFixture(t)
-    const storage = createStorage(join(directory, "legacy-ledger"))
-    try {
-        const { db } = storage
-        const legacy = randomUUID()
-        const session = randomUUID()
-        db.exec("CREATE TABLE database_executors (approval TEXT PRIMARY KEY, pid INTEGER NOT NULL)")
-        db.prepare("INSERT INTO database_executors (approval, pid) VALUES (?, ?)").run(legacy, process.pid)
-        const ledger = new DatabaseLedger(storage)
-        const owner = db.prepare("SELECT approval, pid, instance FROM database_executors WHERE approval=?")
-        assert.deepEqual(owner.get(legacy), { approval: legacy, pid: process.pid, instance: null })
-        // Attach the corresponding interrupted approval after the ledger creates its other tables.
-        db.prepare(`
-            INSERT INTO database_approvals (id, actor, secret, source, operation, target, signature, count,
-                state, proposal, created, expires, updated)
-            VALUES (?, ?, 'old', ?, 'insert', 'old-target', 'old', 1, 'executing', NULL, 0, 0, 0)
-        `).run(legacy, session, randomUUID())
-        ledger.recover()
-        assert.equal(ledger.status(legacy, session).state, "executing")
-        const { executionId, token } = ledger.issue({
-            input: { datasourceId: randomUUID(), sql: "INSERT INTO records(name) VALUES ('new')" },
-            operation: "insert", table: "records", count: 1, highRisk: false, stamp: "test", digest: "test",
-            insertRows: [storage.fingerprint("new")],
-        }, session, () => {})
-        ledger.claim({ executionId, token, confirmed: true }, session)
-        const reopened = new DatabaseLedger(storage)
-        reopened.recover()
-        reopened.assertExecuting(executionId)
-        assert.equal(reopened.status(legacy, session).state, "executing")
-        assert.deepEqual(owner.get(legacy), { approval: legacy, pid: process.pid, instance: null })
-    } finally { storage.close() }
+test("missing executor evidence cannot release a live approval", async t => {
+    const { ledger, storage, session, executionId, token, issue, review } = await pending(t)
+    ledger.claim({ executionId, token, confirmed: true }, session)
+    storage.db.prepare("DELETE FROM database_executors WHERE approval=?").run(executionId)
+    new DatabaseLedger(storage).recover()
+    assert.equal(ledger.status(executionId, session).state, "executing")
+    assert.throws(issue, { reason: "insert_executing" })
+    assert.throws(review, { reason: "insert_review_stale" })
 })
 
 for (const trigger of ["status", "issue"]) {

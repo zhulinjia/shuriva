@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util"
 import type { SchemaRead } from "../../../shared/schemas/datasource-metadata.js"
 import { ServiceError } from "../../errors.js"
 import type { Storage } from "../../storage.js"
@@ -28,16 +29,28 @@ export class SourceAccess implements DatasourceAccess {
     private readonly postgresPools = new Map<string, ReturnType<typeof createPostgresPool>>()
     private readonly sqliteQueues = new Map<string, SqliteQueue>()
     private readonly releasing = new Map<string, Promise<void>>()
+    private readonly connections = new Map<string, Datasource["config"]>()
     private shutdown?: Promise<void>
 
     constructor(private readonly storage: Pick<Storage, "dataDir">) {}
 
-    private assertOpen(id: string) {
+    private checkConnection({ id, engine, config }: Datasource): Promise<never> | undefined {
         if (this.shutdown || this.releasing.has(id)) throw new ServiceError("unavailable", "数据源连接正在关闭。")
+        if (engine === "mysql" || engine === "postgresql") {
+            // Another application instance may have updated the same persisted connection.
+            const previous = this.connections.get(id)
+            if (previous && !isDeepStrictEqual(previous, config)) {
+                return this.release(id).then(() => {
+                    throw new ServiceError("conflict", "数据库连接已更新，请刷新后重试。", "workspace_source_changed")
+                })
+            }
+            this.connections.set(id, config)
+        }
     }
 
     async describe(source: Datasource, detailed = true, signal?: AbortSignal): Promise<SchemaRead> {
-        this.assertOpen(source.id)
+        const closing = this.checkConnection(source)
+        if (closing) return closing
         switch (source.engine) {
             case "file":
             case "sqlite": {
@@ -46,11 +59,13 @@ export class SourceAccess implements DatasourceAccess {
             }
             case "postgresql": return describePostgres(source, pooled(this.postgresPools, source, createPostgresPool), detailed, signal)
             case "mysql": return describeMysql(source, pooled(this.mysqlPools, source, createMysqlPool), detailed, signal)
+            default: throw new ServiceError("forbidden", "该来源不支持数据库结构读取。")
         }
     }
 
     async execute(source: Datasource, query: CompiledQuery, signal?: AbortSignal): Promise<QueryRow[]> {
-        this.assertOpen(source.id)
+        const closing = this.checkConnection(source)
+        if (closing) return closing
         switch (source.engine) {
             case "file":
             case "sqlite": {
@@ -59,6 +74,7 @@ export class SourceAccess implements DatasourceAccess {
             }
             case "postgresql": return executePostgres(pooled(this.postgresPools, source, createPostgresPool), query, signal)
             case "mysql": return executeMysql(pooled(this.mysqlPools, source, createMysqlPool), query, signal)
+            default: throw new ServiceError("forbidden", "该来源不支持数据库查询。")
         }
     }
 
@@ -68,6 +84,7 @@ export class SourceAccess implements DatasourceAccess {
         const mysql = this.mysqlPools.get(id)
         const postgres = this.postgresPools.get(id)
         const sqlite = this.sqliteQueues.get(id)
+        this.connections.delete(id)
         if (!mysql && !postgres && !sqlite) return Promise.resolve()
         this.mysqlPools.delete(id)
         this.postgresPools.delete(id)

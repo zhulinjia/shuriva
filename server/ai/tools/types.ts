@@ -1,5 +1,7 @@
 import type { ReadAction } from "../../actions/read-catalog.js"
+import type { ApiActionDefinition } from "../../../shared/schemas/api-action.js"
 import type { Tool } from "ai"
+import type { ToolContract } from "./declarations.js"
 import type { z } from "zod"
 import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
 import type { DatasourceColumn, DatasourceTable } from "../../../shared/schemas/datasource-metadata.js"
@@ -22,10 +24,18 @@ export type WorkspaceToolResult<T> =
     | { ok: true; data: T }
     | { ok: false; code: WorkspaceToolError; message: string; issues?: readonly WorkspaceDraftIssue[] }
 
-export type WorkspaceToolDefinition<Name extends string, Schema extends z.ZodType, Output> = {
+export type ToolStep = {
+    target: "new" | "edit" | "insert" | "count"
+    evidence: ReadonlySet<"workspace" | "dataset" | "apiAction">
+    repairMode?: string
+}
+
+export type WorkspaceToolDefinition<Name extends string, Schema extends z.ZodType, Output> = ToolContract & {
     name: Name
-    description: string
     inputSchema: Schema
+    provides?: "workspace" | "dataset" | "apiAction"
+    /** Optional model-facing detail. Execution always parses the original contract. */
+    parametersForStep?(step: ToolStep): z.ZodType
     execute(input: z.output<Schema>, context: WorkspaceToolContext): WorkspaceToolResult<Output>
 }
 
@@ -36,6 +46,7 @@ export type WorkspaceToolSource = {
 }
 
 export type WorkspaceToolDataset = {
+    api?: DatasourceTable["api"]
     businessRules?: DatasourceTable["businessRules"]
     name: string
     kind?: DatasourceTable["kind"]
@@ -58,6 +69,8 @@ export type WorkspaceDraftIssue = {
 }
 
 export type WorkspaceToolContext = {
+    apiActions?: readonly (ApiActionDefinition & { datasourceId: string })[]
+    recordApiAction?(datasourceId: string, operationId: string, revision: string): void
     sources: readonly WorkspaceToolSource[]
     getDataset(sourceId: string, tableName: string): WorkspaceToolDataset | undefined
     recordAction?(action: ReadAction): void

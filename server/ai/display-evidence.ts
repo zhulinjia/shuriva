@@ -44,8 +44,7 @@ const tones = { gray: "灰", blue: "蓝", green: "绿", red: "红", orange: "橙
 // Automatic style confirmation requires one named column and an independently
 // identifiable cell color and condition. Richer proposals use the existing review.
 export function confirmsStyle(before: WorkspaceDocument, after: WorkspaceDocument, id: string, text: string) {
-    if (before.version !== 2 || after.version !== 2 ||
-        /别|不|勿|避免|禁止|替换|改文字|显示为|显示成|隐藏|移除|删掉|占位|\b(not|without|replace|hide|never)\b/i.test(text)) return false
+    if (/别|不|勿|避免|禁止|替换|改文字|显示为|显示成|隐藏|移除|删掉|占位|\b(not|without|replace|hide|never)\b/i.test(text)) return false
     const left = before.components.find((item) => item.id === id)
     const right = after.components.find((item) => item.id === id)
     if (left?.type !== "table" || right?.type !== "table") return false

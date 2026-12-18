@@ -17,30 +17,30 @@ export default async function communityRecovery(page, origin) {
 
     const { path } = await (await page.request.get(origin + "/test-info")).json()
     const sourceA = (await (await page.request.get(origin + "/api/datasources")).json())[0]
-    // All three interactive v1 read paths use the saved document. Only the table accepts paging/sorting.
-    const legacyDocument = {
-        version: 1, title: "已保存的旧版组件", description: "",
+    // All three component read paths use the saved document. Only the table accepts paging/sorting.
+    const sharedDocument = {
+        version: 2, title: "共享查询组件", description: "",
         queries: [{ id: "records", datasourceId: sourceA.id, table: "records", fields: ["name"], orderBy: { field: "id", direction: "asc" }, limit: 1 }],
         components: [
-            { id: "table", type: "table", title: "旧版表格", queryId: "records" },
-            { id: "metric", type: "metric", title: "旧版指标", queryId: "records", field: "name" },
-            { id: "detail", type: "detail", title: "旧版详情", queryId: "records" },
+            { id: "table", type: "table", title: "共享查询表格", queryId: "records" },
+            { id: "metric", type: "metric", title: "共享查询指标", queryId: "records", field: "name" },
+            { id: "detail", type: "detail", title: "共享查询详情", queryId: "records" },
         ],
     }
-    const legacy = await page.request.post(origin + "/api/workspaces", { headers, data: legacyDocument })
-    assert.equal(legacy.status(), 201, await legacy.text())
-    const legacyId = (await legacy.json()).id
+    const shared = await page.request.post(origin + "/api/workspaces", { headers, data: sharedDocument })
+    assert.equal(shared.status(), 201, await shared.text())
+    const sharedId = (await shared.json()).id
     const runtimeInputs = new Map()
-    const captureLegacy = (request) => {
+    const captureShared = (request) => {
         if (request.headers()["x-shuriva-page-info"] === "total") return
-        if (request.url().endsWith("/api/workspaces/" + legacyId + "/query")) {
+        if (request.url().endsWith("/api/workspaces/" + sharedId + "/query")) {
             const { componentId, params } = request.postDataJSON()
             runtimeInputs.set(componentId, params)
         }
     }
-    page.on("request", captureLegacy)
-    await page.goto(origin + "/community?workspace=" + legacyId)
-    for (const component of legacyDocument.components) {
+    page.on("request", captureShared)
+    await page.goto(origin + "/community?workspace=" + sharedId)
+    for (const component of sharedDocument.components) {
         const block = page.locator("section").filter({ has: page.getByRole("heading", { name: component.title, exact: true }) })
         await block.getByText("Alpha", { exact: true }).waitFor()
     }
@@ -49,7 +49,7 @@ export default async function communityRecovery(page, origin) {
     assert.equal(runtimeInputs.get("table").orderBy, undefined, "Stored sort by a hidden field must remain a document binding")
     assert.deepEqual(runtimeInputs.get("metric"), {})
     assert.deepEqual(runtimeInputs.get("detail"), {})
-    page.off("request", captureLegacy)
+    page.off("request", captureShared)
 
     const secondFile = join(dirname(path), "second-source.sqlite")
     await copyFile(path, secondFile)

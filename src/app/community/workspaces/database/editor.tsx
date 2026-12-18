@@ -1,29 +1,22 @@
-import { useEffect, useEffectEvent, useRef, useState } from "react"
-import { useQueryClient } from "@tanstack/react-query"
-import { onWorkspaceResultsReset } from "../../queries"
+import { useState } from "react"
 import type { Host } from "./host"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { NativeSelect } from "@/components/ui/native-select"
-import { databaseApi } from "@/services/api/database"
-import { apiErrorMessage } from "@/services/api/http"
 import { createClientId } from "@/lib/client-id"
 import type { AssistantBlock } from "@shared/schemas/assistant-turn"
-import type { DatabasePreview, DatabaseStatus, SavedStatement } from "@shared/schemas/database"
-import { querySchema, workspaceDocumentSchema, type WorkspaceQuery } from "@shared/schemas/workspace"
-import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
+import type { SavedStatement } from "@shared/schemas/database"
+import { workspaceDocumentSchema } from "@shared/schemas/workspace"
+import { useSqlPreview } from "./use-sql-preview"
 import { GrantPanel } from "./access"
-import { InsertReviewPanel, type Review } from "./insert-review"
+import { InsertReviewPanel } from "./insert-review"
 import { Approval, Rows } from "./approval"
 
 type Proposal = Extract<AssistantBlock, { kind: "sql" }>
 
-
 type Draft = { key: string; title: string; datasourceId: string; sql: string }
-type Description = Awaited<ReturnType<typeof databaseApi.inspect>>
-type Preview = { query: WorkspaceQuery; rows: WorkspaceQueryRow[] }
 
 function statements(document?: Host["document"]): Draft[] {
     if (!document) return []
@@ -36,111 +29,27 @@ function statements(document?: Host["document"]): Draft[] {
     ]
 }
 
-export default function Editor({ host, proposal, close }: { host: Host; proposal?: Proposal; close: () => void }) {
+type EditorProps = { host: Host; proposal?: Proposal; close: () => void }
+
+function useStatementDraft({ host, proposal, close }: EditorProps) {
     const doc = host.document
     const saved = statements(doc)
-    const blank = { key: "", title: "", datasourceId: host.selected ?? doc?.queries[0]?.datasourceId ?? host.sources.keys().next().value ?? "", sql: "" }
+    const blank = { key: "", title: "", datasourceId: host.selected ?? host.sources.keys().next().value ?? "", sql: "" }
     const [draft, setDraft] = useState<Draft>(proposal ?
         { ...blank, datasourceId: proposal.sourceId, sql: proposal.sql, title: proposal.table } : blank)
     const { key, title, datasourceId, sql } = draft
-    const [summary, setSummary] = useState<Description>()
-    const [preview, setPreview] = useState<Preview>()
-    const [review, setReview] = useState<Review>()
-    const [notice, setNotice] = useState("")
-    const [approval, setApproval] = useState<DatabasePreview>()
-    const [state, setState] = useState<DatabaseStatus["state"]>()
-    const [permissions, setPermissions] = useState(false)
-    const [busy, setBusy] = useState(false)
-    const [error, setError] = useState("")
-    const client = useQueryClient()
-    const session = useRef({ generation: 0 })
-    const invalidate = useEffectEvent((id: string) => {
-        if (id !== datasourceId) return
-        session.current.generation++
-        setNotice("")
-        setReview(undefined)
-        setPreview(undefined)
-        setPermissions(false)
-        // Keep the outcome of a dispatched operation available even when it invalidates its own table.
-        if (approval && state) return
-        setSummary(undefined)
-        setError("数据源已变化，请重新检查或预览。")
-        if (approval) {
-            setApproval(undefined)
-            void databaseApi.cancel(approval).catch(() => {})
-        }
-    })
-    useEffect(() => {
-        const scope = session.current
-        const unsubscribe = onWorkspaceResultsReset((owner, id) => { if (owner === client) invalidate(id) })
-        return () => { scope.generation++; unsubscribe() }
-    }, [client])
     const action = key.startsWith("a/")
     const id = key.slice(2)
     const prior = key.startsWith("q/") && doc?.queries.find(q => q.id === id)
     const canSave = doc?.queries.some(q => q.datasourceId === datasourceId)
-    const available = !!sql.trim() && host.sources.has(datasourceId) && !busy && !host.disabled
-    const input = { datasourceId, sql, workspace: host.workspace }
+    const result = useSqlPreview(host, draft, prior, close)
+    const { preview, setError, clear } = result
+
     function change(next: Draft) {
-        setSummary(undefined)
-        setError("")
-        setPreview(undefined)
-        setPermissions(false)
-        setNotice("")
+        clear()
         setDraft(next)
     }
-    async function dismiss(exit = true) {
-        if (busy) return
-        if (approval && (!state || state === "pending")) {
-            setBusy(true)
-            try {
-                const status = await databaseApi.cancel(approval).catch(() => databaseApi.status(approval.executionId))
-                if (status.state !== "cancelled") {
-                    setState(status.state)
-                    return
-                }
-            } catch {
-                setState("unknown")
-                return
-            } finally { setBusy(false) }
-        }
-        if (exit) close()
-        else { setState(undefined); setApproval(undefined) }
-    }
-    async function run(mode: "inspect" | "preview" | "permissions") {
-        if (!available || review) return
-        setNotice("")
-        setBusy(true)
-        setError("")
-        setPreview(undefined)
-        try {
-            const request = session.current.generation
-            const result = await databaseApi.inspect(input)
-            if (request !== session.current.generation) return
-            setSummary(result)
-            if (mode === "inspect") return
-            if (result.kind === "mutation") {
-                if (mode === "permissions") { setPermissions(true); return }
-                const ticket = await databaseApi.prepare(input)
-                if ("review" in ticket) {
-                    if (request === session.current.generation) setReview(ticket)
-                    return
-                }
-                if (request !== session.current.generation) {
-                    await databaseApi.cancel(ticket).catch(() => {})
-                    return
-                }
-                setApproval(ticket)
-                return
-            }
-            const query = querySchema.parse({
-                ...(prior || { id: createClientId() }), sql, datasourceId,
-                table: result.table, fields: result.fields.map(f => f.name),
-            })
-            const data = await databaseApi.read(query)
-            if (request === session.current.generation) setPreview({ rows: data.rows, query })
-        } catch (e) { setError(apiErrorMessage(e, "请核对语句和字段。")) } finally { setBusy(false) }
-    }
+
     function apply(data: unknown) {
         const parsed = workspaceDocumentSchema.safeParse(data)
         if (!parsed.success) { setError("输出字段与当前组件不兼容或已达到数量上限。可新增独立查询。"); return }
@@ -168,6 +77,17 @@ export default function Editor({ host, proposal, close }: { host: Host; proposal
             ...base.components, { id: createClientId(), type: "table", queryId: query.id, title: name },
         ] })
     }
+    return { blank, saved, draft, setDraft, action, prior, canSave, change, applyQuery, saveAction, result }
+}
+
+export default function Editor(props: EditorProps) {
+    const { host, proposal } = props
+    const doc = host.document
+    const { blank, saved, draft, setDraft, action, prior, canSave, change, applyQuery, saveAction, result } = useStatementDraft(props)
+    const { key, title, datasourceId, sql } = draft
+    const { notice, busy, setBusy, approval, state, setState, dismiss, review, closeReview,
+        summary, preview, permissions, closePermissions, error, available, run } = result
+
     return <Dialog open onOpenChange={open => { if (!open) dismiss() }}>
         <DialogContent className="max-h-[90dvh] grid-rows-[auto_minmax(0,1fr)] overflow-hidden sm:max-w-3xl" showCloseButton={!busy}>
             <DialogHeader className="pr-6">
@@ -177,7 +97,7 @@ export default function Editor({ host, proposal, close }: { host: Host; proposal
             <div className="grid min-w-0 content-start gap-3 overflow-y-auto p-1">
                 {notice && <p role="status" className="text-label">{notice}</p>}
                 {review ? <InsertReviewPanel pending={review} busy={busy} onBusy={setBusy}
-                    onClose={message => { setReview(undefined); setNotice(message ?? "") }} /> : approval ? <Approval preview={approval} sourceLabel={host.sources.get(approval.datasourceId)} sql={sql} onBusy={setBusy} state={state}
+                    onClose={closeReview} /> : approval ? <Approval preview={approval} sourceLabel={host.sources.get(approval.datasourceId)} sql={sql} onBusy={setBusy} state={state}
                     onConfirm={() => setState("executing")} setState={setState} onCancel={() => dismiss(false)} /> : <>
                     <fieldset className="grid min-w-0 gap-3" disabled={busy || permissions}>
                         <div className="grid min-w-0 items-end gap-2 sm:grid-cols-2">
@@ -210,7 +130,7 @@ export default function Editor({ host, proposal, close }: { host: Host; proposal
                             : `${summary.operation.toUpperCase()} · ${summary.table} · 尚未执行。模板只保存 SQL，不保存执行授权。`}
                     </p>}
                     {permissions && summary && <GrantPanel datasourceId={datasourceId} table={summary.table}
-                        onClose={() => { setPermissions(false); setError("") }} />}
+                        onClose={closePermissions} />}
                     {preview && <><p className="text-label">查询预览 · 最多 10 条</p><Rows rows={preview.rows} names={preview.query.fields} /></>}
                     {!permissions && (preview || (summary?.kind === "mutation" && canSave && !prior)) &&
                         <div className="flex flex-wrap items-end justify-end gap-2 border-t pt-3">

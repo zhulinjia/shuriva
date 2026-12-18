@@ -2,21 +2,20 @@ import { isDeepStrictEqual as equal } from "node:util"
 import { statisticFields } from "../../shared/schemas/workspace-blocks/statistic-labels.js"
 import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 
-type Document = Extract<WorkspaceDocument, { version: 2 }>
-type Chart = Extract<Document["components"][number], { type: "chart" }>
+type Chart = Extract<WorkspaceDocument["components"][number], { type: "chart" }>
 
 export function sameSeriesFields(from: Chart, to: Chart) {
     return from.splitBy === to.splitBy && equal(from.series?.map((s) => s.field), to.series?.map((s) => s.field))
 }
 
-function soleConsumer(document: Document, chart: Chart) {
+function soleConsumer(document: WorkspaceDocument, chart: Chart) {
     return !document.components.some((c) => c.id !== chart.id && c.type !== "placeholder" && c.queryId === chart.queryId)
 }
 
 // A new measure may need another authorized projection from the same source.
 // Keep every original measure, predicate, sort, limit and time bucket. Only the
 // selected split dimension may be added to or removed from the grouping.
-export function matchesSeriesUpdate(before: Document, result: Document, from: Chart, to: Chart,
+export function matchesSeriesUpdate(before: WorkspaceDocument, result: WorkspaceDocument, from: Chart, to: Chart,
     previous: WorkspaceQuery, next: WorkspaceQuery) {
     if (from.queryId !== to.queryId || (equal(from.series, to.series) && from.splitBy === to.splitBy)) return false
     const fields = statisticFields(to, next)

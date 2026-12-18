@@ -2,9 +2,9 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { versionLayout, versionMarks } from "../../server/workspaces/version-preview.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import {
-    matchesVersionRead, VERSION_DISPLAY_HEADER, VERSION_READ_HEADER, versionDisplayPreviewSchema,
+    matchesVersionRead, VERSION_READ_HEADER, versionPreviewSchema,
     versionQueryPageSchema, versionQueryResultSchema,
 } from "../../shared/schemas/workspace-versions.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
@@ -12,13 +12,13 @@ import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 const componentId = "table"
 const manifest = [{ componentId, field: "name" }]
 function versions(sourceId: string) {
-    const document = workspaceV2DocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
+    const document = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
     const rule = (expected: string, value: string) => ({
         id: randomUUID(), when: { op: "text.endsWith", input: { op: "cell" }, expected }, then: { op: "literal", value },
     })
     const displayPlan = { version: 1, rules: [rule("@auto.test", "-"), rule("@mail.test", "private-text")] }
     const columns = [{ field: "name", displayPlan }]
-    const initialDocument = workspaceV2DocumentSchema.parse({
+    const initialDocument = workspaceDocumentSchema.parse({
         ...document, components: [{ ...document.components[0], columns }, { ...document.components[0], id: "other" }],
     })
     return { document, initialDocument }
@@ -36,18 +36,19 @@ test("historical layout, list, page and totals keep private rules on the server 
     const body = { ...target, componentId }
     const url = "/api/workspaces/" + id + "/versions/"
     const readId = randomUUID()
-    const protocol = { [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: readId }
+    const protocol = { [VERSION_READ_HEADER]: readId }
     const post = (path: string, payload: object, extra: Record<string, string> = protocol) =>
         app.inject({ method: "POST", url: url + path, headers: { ...headers, ...extra }, payload })
-    assert.equal((await post("preview", target, {})).statusCode, 409)
-    assert.equal((await post("query", body, {})).statusCode, 409)
+    assert.equal((await post("query", body, {})).statusCode, 400)
+    assert.equal((await post("query", body, { "x-shuriva-page-info": "total" })).statusCode, 400)
     assert.equal((await post("query", body, { ...protocol, [VERSION_READ_HEADER]: "invalid" })).statusCode, 400)
     assert.equal((await post("query", { ...body, revision: revision + 1 })).statusCode, 409)
-    assert.equal((await post("preview", { revision, targetRevision: revision }, {})).statusCode, 200)
-    const layout = await post("preview", target)
+    const current = await post("preview", { revision, targetRevision: revision }, {})
+    assert.deepEqual(versionPreviewSchema.parse(current.json()).displayColumns, [])
+    const layout = await post("preview", target, {})
     assert.equal(layout.statusCode, 200, layout.body)
     assert.doesNotMatch(layout.body, /displayPlan|bindingFingerprint|auto\.test|mail\.test|private-text/)
-    assert.deepEqual(versionDisplayPreviewSchema.parse(layout.json()).displayColumns, manifest)
+    assert.deepEqual(versionPreviewSchema.parse(layout.json()).displayColumns, manifest)
     const list = await post("query", body)
     assert.equal(list.statusCode, 200, list.body)
     assert.doesNotMatch(list.body, /displayPlan|bindingFingerprint|private-text|ruleId/)
@@ -68,11 +69,11 @@ test("historical layout, list, page and totals keep private rules on the server 
 test("historical contracts reject unbound fields, hidden source text, stale identities and incomplete row decisions", () => {
     const { initialDocument } = versions(randomUUID())
     const layout = versionLayout(initialDocument)
-    assert.ok(versionDisplayPreviewSchema.safeParse(layout).success)
+    assert.ok(versionPreviewSchema.safeParse(layout).success)
     for (const displayColumns of [undefined, [...manifest, ...manifest], [{ componentId, field: "missing" }]]) {
-        assert.equal(versionDisplayPreviewSchema.safeParse({ ...layout, displayColumns }).success, false)
+        assert.equal(versionPreviewSchema.safeParse({ ...layout, displayColumns }).success, false)
     }
-    assert.equal(versionDisplayPreviewSchema.safeParse({ ...layout, document: initialDocument }).success, false)
+    assert.equal(versionPreviewSchema.safeParse({ ...layout, document: initialDocument }).success, false)
     const scope = { revision: 4, targetRevision: 0, componentId, readId: randomUUID() }
     const field = { field: "name", marks: ["custom"] }
     const response = { rows: [{ name: "one" }], versionDisplay: { ...scope, columns: [field] } }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import Database from "better-sqlite3"
-import type { Datasource, TableInfo } from "../../server/datasources/contracts.js"
+import { allExportFields, type Datasource, type TableInfo } from "../../server/datasources/contracts.js"
 import { describeCompiledQuery } from "../../server/datasources/query-details.js"
 import { compileQuery } from "../../server/datasources/query.js"
 import { querySchema } from "../../shared/schemas/workspace.js"
@@ -39,6 +39,28 @@ test("dialects preserve quoted schemas, escaped LIKE patterns, detail parameters
     }
 })
 
+test("full exports use one bounded read with ordinary filters and ordering on every dialect", () => {
+    const query = querySchema.parse({
+        id: "q", datasourceId: id, table: "orders", fields: ["id", "name"], limit: 5, offset: 25,
+        filters: [{ field: "id", operator: "gt", value: 0 }],
+    })
+    const options = { pageInfo: true, table: { pageSize: 10, sorts: [{ field: "name", direction: "desc" as const }] } }
+    for (const source of [sqlite, file, postgres, mysql]) {
+        const page = compileQuery(source, query, [orders], "rows", [], options)
+        assert.equal(page.resultBudget, undefined)
+        assert.match(page.sql, /LIMIT 11 OFFSET 25$/)
+        const full = compileQuery(source, query, [orders], "rows", [], { ...options, [allExportFields]: ["name", "id"] })
+        assert.equal(full.resultBudget, "tableExport")
+        assert.equal(full.sql, page.sql.replace("LIMIT 11 OFFSET 25", "LIMIT 5001 OFFSET 0"))
+        assert.deepEqual(full.parameters, [0])
+        const restricted = { tables: [{ name: "orders", columns: [{ name: "name", export: false }] }] }
+        assert.throws(() => compileQuery(source, query, [orders], "rows", [], {
+            [allExportFields]: ["name"], access: restricted,
+        }), { code: "forbidden" })
+        assert.throws(() => compileQuery(source, { ...query, limit: 5001 }, [orders]), { code: "invalid_input" })
+    }
+})
+
 test("unkeyed projections retain deterministic tie breakers across dialects", () => {
     const table = { name: "report", columns: [{ name: "label", type: "text" }] }
     const query = querySchema.parse({ id: "q", datasourceId: id, table: table.name, fields: ["label"] })
@@ -69,6 +91,17 @@ test("file lookups qualify columns and rowid, retain unmatched rows and cannot c
         lookup: { relationId: relation.id, fields: [{ field: "name", as: "label" }] },
     })
     const plan = compileQuery(file, query, tables, "rows", [relation])
+    // Every endpoint must be authorized before an inspection can expose its template.
+    for (const [name, column] of [["orders", "customer"], ["customers", "id"]] as const) {
+        const access = { tables: [{ name, columns: [{ name: column, filter: false }] }] }
+        for (const mode of ["rows", "tableTotal"] as const) {
+            let inspected = false
+            assert.throws(() => compileQuery(file, query, tables, mode, [relation], {
+                access, inspect: () => { inspected = true },
+            }), { code: "forbidden" })
+            assert.equal(inspected, false)
+        }
+    }
     assert.match(plan.sql, /ORDER BY s\."rowid"/)
     assert.deepEqual(db.prepare(plan.sql).all(), [
         { customer: 1, label: "A", __shuriva_lookup_matched: 1 },
@@ -108,4 +141,20 @@ test("a scoped table in the second branch of a SQL union prevents disclosure of 
     const detail = describeCompiledQuery("sqlite", query, "rows", {}, compiled, visible)
     assert.equal(detail.sql, null)
     assert.deepEqual(detail.parameters, [])
+})
+
+test("inspection publishes visibility only after filters and row policies compile successfully", () => {
+    const query = querySchema.parse({ id: "q", datasourceId: id, table: "orders", fields: ["name"] })
+    for (const mode of ["rows", "count", "tableTotal"] as const) {
+        const seen: boolean[] = []
+        const inspect = (visible: boolean) => { seen.push(visible) }
+        assert.throws(() => compileQuery(sqlite, { ...query, filters: [{ field: "id", operator: "gt", value: null }] },
+            [orders], mode, [], { inspect }), { reason: "workspace_invalid_filter_operand" })
+        assert.throws(() => compileQuery(sqlite, query, [orders], mode, [], {
+            inspect, access: { tables: [{ name: "orders", row: { field: "missing", value: 1 } }] },
+        }), { code: "forbidden" })
+        assert.deepEqual(seen, [])
+        compileQuery(sqlite, query, [orders], mode, [], { inspect })
+        assert.deepEqual(seen, [true])
+    }
 })

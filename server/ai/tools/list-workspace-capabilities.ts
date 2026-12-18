@@ -1,3 +1,4 @@
+import { isApiEngine } from "../../../shared/schemas/datasource.js"
 import { workspaceControlTypes } from "../../../shared/workspace-controls.js"
 import { workspaceAggregateFunctions, workspaceFilterOperators } from "../../../shared/schemas/workspace-query.js"
 import { listCapabilitiesInputSchema } from "../schemas/workspace-tool-input.js"
@@ -14,7 +15,6 @@ const capabilities = {
     },
     component: workspaceBlockCapabilities,
     interaction: {
-        minimumDocumentVersion: 2,
         controls: workspaceControlTypes,
         rowDetail: "使用已投影的单列整数或文本主键打开同一数据源与同一张表的详情。",
     },
@@ -22,7 +22,7 @@ const capabilities = {
 
 export const listWorkspaceCapabilities = {
     name: "list_workspace_capabilities",
-    description: "查看所选数据源的可用操作、版本与限制，以及查询、组件和交互。可按 sourceId 和类别筛选。",
+    description: "查看所选数据源的查询、组件、交互、编辑和操作能力及限制。可按 sourceId 和类别筛选。",
     inputSchema: listCapabilitiesInputSchema,
     execute({ category, sourceId }, { sources, recordAction, describeSql }) {
         const selected = sourceId ? sources.filter(({ id }) => id === sourceId) : sources
@@ -34,27 +34,41 @@ export const listWorkspaceCapabilities = {
         const queries = actions.filter(({ id }) => id === "data.query")
         const lookup = queries.some(({ constraints }) => "lookup" in constraints && constraints.lookup)
         const modes = lookup ? [...capabilities.query.modes, "confirmed_lookup"] : capabilities.query.modes
-        const available = {
-            action: actions,
-            query: queries.length ? { ...capabilities.query, modes, ...(describeSql && {
+        const databases = queries.filter(q => !isApiEngine(q.engine))
+        const insertSources = databases.filter(q => q.engine !== "file").map(q => q.sourceId)
+        const interaction = {
+            ...capabilities.interaction,
+            ...(insertSources.length && { recordEntry: {
+                sourceIds: insertSources,
+                binding: "普通表的独占查询，fields 包含单列主键和录入字段。table.form 指定 keyField、fields、operations=['insert']。",
+                standalone: "form 直接展示表单，button 点击后打开表单。只做新增，不读列表，不能附加联动、筛选、列展示或脚本。每次写入仍需授权和预检确认。",
+            } }),
+        }
+        const api = queries.filter(q => isApiEngine(q.engine)).map(q => ({
+            sourceId: q.sourceId, modes: ["rows"], features: ["field_projection"], parameters: "仅接口声明的输入",
+        }))
+        const relational = databases.length ? { ...capabilities.query, modes, ...(describeSql && {
                 sql: {
-                    tools: ["validate_query", "propose_sql"], read: ["SELECT", "WITH", "INNER JOIN", "LEFT JOIN", "UNION", "CASE", "OVER"],
+                    read: ["SELECT", "WITH", "INNER JOIN", "LEFT JOIN", "UNION", "CASE", "OVER"],
                     singleSource: true, mappedJoinsOnly: true, explicitColumns: true, maxLength: 8192,
-                    proposalsOnly: queries.filter(q => q.engine !== "file").map(q => ({
+                    proposalsOnly: queries.filter(q => q.engine !== "file" && !isApiEngine(q.engine)).map(q => ({
                         sourceId: q.sourceId, operations: ["INSERT", "UPDATE", "DELETE"], approval: "每次预检后由用户确认，助手不能执行",
                     })),
                 },
-            }) } : undefined,
+            }) } : undefined
+        const available = {
+            action: actions,
+            query: api.length ? { api, ...(relational && { relational: { ...relational, sourceIds: databases.map(q => q.sourceId) } }) } : relational,
             component: capabilities.component,
             edit: editCatalog,
             interaction: actions.some(({ id }) => id === "data.relatedRows") ? {
-                ...capabilities.interaction,
+                ...interaction,
                 rowsFrom: "子表用 {componentId,relationId} 绑定同源普通父表。父表输出完整单列主键，子表查询独占。选中父行后才取数。",
-            } : capabilities.interaction,
+            } : interaction,
         }
         return {
             ok: true,
-            data: { versions: [1, 2], capabilities: category ? { [category]: available[category] } : available },
+            data: { capabilities: category ? { [category]: available[category] } : available },
         }
     },
 } satisfies WorkspaceToolDefinition<"list_workspace_capabilities", typeof listCapabilitiesInputSchema, unknown>

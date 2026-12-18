@@ -30,7 +30,7 @@ test("a busy catalog during discard releases the snapshot lease for the next rec
     stage.discard()
 })
 
-test("registered SQLite locations are absolute and legacy relative paths require explicit rebinding", async (t) => {
+test("SQLite registration resolves the path once and rejects nonabsolute storage without rewriting it", async (t) => {
     // Keep this fixture on the checkout drive so relative() cannot return an absolute path.
     const { storage, createSqliteFile } = await createFixture(t, process.cwd())
     const { sources } = createApplication(storage)
@@ -43,10 +43,10 @@ test("registered SQLite locations are absolute and legacy relative paths require
     storage.db.prepare("UPDATE datasources SET encrypted_config=? WHERE id=?").run(storage.seal({ path }), id)
     await assert.rejects(
         sources.describe(id),
-        (error: unknown) => error instanceof ServiceError && error.reason === "sqlite_path_requires_rebind",
+        (error: unknown) => error instanceof ServiceError && error.reason === "sqlite_invalid_path",
     )
-    await sources.rebindSqlite(id, file)
-    assert.equal((await sources.describe(id)).tables[0]?.name, "records")
+    const after = storage.db.prepare<[string], { encrypted_config: string }>("SELECT encrypted_config FROM datasources WHERE id=?").get(id)!
+    assert.deepEqual(storage.open(after.encrypted_config), { path })
 })
 
 test("bounded and stable SQLite queries resolve foreign keys using declared casing and reject nullable detail identities", async (t) => {

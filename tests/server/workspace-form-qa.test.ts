@@ -4,7 +4,7 @@ import Database from "better-sqlite3"
 import {
     databasePreviewSchema, databaseStatusSchema, grantResultSchema, type DatabasePreview, type WriteGrant,
 } from "../../shared/schemas/database.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
 const grant: WriteGrant = { operations: ["insert", "update", "delete"], columns: ["name", "status"], maxRows: 2 }
@@ -38,7 +38,7 @@ async function setup(t: TestContext, operations = form.operations) {
     const headers = { ...WRITE_HEADERS, cookie }
     const path = createSqliteFile("active", ["first-row", "second-row"])
     const datasourceId = await createSource(cookie, "名单", path)
-    const document = workspaceV2DocumentSchema.parse({
+    const document = workspaceDocumentSchema.parse({
         version: 2, title: "名单",
         queries: [{ id: "q", datasourceId, table: "records", fields: ["id", "name", "status"] }],
         components: [

@@ -12,8 +12,27 @@ import { selectStyle, type TableSettings } from "./source-settings-types"
 
 type Props = TableSettings & { context: FieldContext; file: boolean }
 
+function FieldAnalysisSection({ context, settings, update }: {
+    context: FieldContext
+    settings: TableSettings
+    update: (patch: Partial<TableAccess>) => void
+}) {
+    const { table, id, preferences, hasDraft } = settings
+    const { available, rule } = context
+    return <section className="space-y-2 border-b bg-muted/20 px-3 py-3">
+        <label className="flex items-center gap-2 font-medium">
+            <input type="checkbox" className="size-4 accent-primary" checked={!!rule?.profile}
+                disabled={!available && !rule?.profile} onChange={e => update({ profile: e.target.checked || undefined })} />
+            允许字段分析
+        </label>
+        <p className="text-xs leading-5 text-muted-foreground">保存后可手动分析。按行范围最多抽取 200 条，结果不发送给 AI。</p>
+        {rule?.profile && available && <FieldAnalysis key={JSON.stringify([table.name, preferences.revision])}
+            id={id} table={table} rule={rule} hasDraft={hasDraft} />}
+    </section>
+}
+
 export function SourcePermissions({ context, file, ...settings }: Props) {
-    const { table, preferences, change, id, hasDraft, current } = settings
+    const { table, preferences, change, current } = settings
     const [editing, setEditing] = useState(false)
     const [analysis, setAnalysis] = useState(false)
     const [pending, setPending] = useState<TableMode>()
@@ -84,16 +103,7 @@ export function SourcePermissions({ context, file, ...settings }: Props) {
             version={version} change={change} close={() => setEditing(false)} />}
         {configured && table.partitioned &&
             <p className="px-4 pt-2 text-xs text-warning">当前权限下无法读取分区父表，请选择已授权的分区。</p>}
-        {analysis && <section className="space-y-2 border-b bg-muted/20 px-3 py-3">
-            <label className="flex items-center gap-2 font-medium">
-                <input type="checkbox" className="size-4 accent-primary" checked={!!rule?.profile}
-                    disabled={!available && !rule?.profile} onChange={e => update({ profile: e.target.checked || undefined })} />
-                允许字段分析
-            </label>
-            <p className="text-xs leading-5 text-muted-foreground">保存后可手动分析。按行范围最多抽取 200 条，结果不发送给 AI。</p>
-            {rule?.profile && available && <FieldAnalysis key={JSON.stringify([name, preferences.revision])}
-                id={id} table={table} rule={rule} hasDraft={hasDraft} />}
-        </section>}
+        {analysis && <FieldAnalysisSection context={context} settings={settings} update={update} />}
         <FieldPermissions key={name} version={version} context={context} {...settings} />
     </div>
 }

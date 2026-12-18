@@ -5,10 +5,10 @@ import { changedBindingQueries } from "../../server/workspaces/bindings.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { additionScope, matchesAddition, prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
-import { workspaceDocumentSchema, workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const datasourceId = randomUUID()
-const original = workspaceV2DocumentSchema.parse({
+const original = workspaceDocumentSchema.parse({
     version: 2, title: "用户列表",
     queries: [{
         id: "users", datasourceId, table: "users", fields: ["id", "status"],
@@ -52,6 +52,16 @@ function edit(operations: unknown[], current = original) {
     return result
 }
 
+test("removing the last display preserves a standalone action form but cannot empty a workspace", () => {
+    const apiActions = [{ id: "send", operationId: "submit", datasourceId: randomUUID(), revision: "a".repeat(64) }]
+    const plain = { ...original }
+    delete plain.actions
+    assert.equal(edit([remove("list")], plain), undefined)
+    assert.equal(edit([remove("list")], { ...original, apiActions }), undefined, "export still references the table")
+    const result = edit([remove("list")], { ...plain, apiActions })
+    assert.deepEqual(result?.document, { ...plain, apiActions, components: [], queries: [] })
+})
+
 test("one batch appends two aggregate queries and inserts three blocks above the unchanged table", () => {
     const result = edit(above)
     assert.ok(result?.target.type === "structure")
@@ -81,7 +91,7 @@ test("updates and moves are replayable and affect only the selected display prop
 })
 
 test("removal retains shared queries until the last consumer is removed, including later consumers in the batch", () => {
-    const current = workspaceV2DocumentSchema.parse(edit(above)?.document)
+    const current = workspaceDocumentSchema.parse(edit(above)?.document)
     const shared = workspaceDocumentSchema.parse(edit([remove("times")], current)?.document)
     assert.deepEqual(shared.queries, current.queries)
     const last = workspaceDocumentSchema.parse(edit([remove("times"), remove("amount")], current)?.document)
@@ -103,7 +113,7 @@ test("an incremental row detail shares its parent query and cannot become a sepa
     assert.equal(edit([add({ ...detail, rowFrom: { componentId: "missing", keyField: "id" } })]), undefined)
 })
 
-test("a batch cannot detach linked components, leak their queries or silently remove dependent controls", () => {
+test("a batch preserves row ownership, and independent counts can outlive the table", () => {
     const details = { id: "details", table: "users", datasourceId, fields: ["id"] }
     const detail = { id: "detail", queryId: "details", title: "用户", type: "detail", rowFrom: { componentId: "list", keyField: "id" } }
     const related = {
@@ -113,8 +123,8 @@ test("a batch cannot detach linked components, leak their queries or silently re
             keyType: "integer", mappingFingerprint: "b".repeat(43),
         },
     }
-    const count = { id: "count", type: "count", title: "数量", queryId: "users", filtersFrom: { tableId: "list", controlIds: ["status"] } }
-    const shared = workspaceV2DocumentSchema.parse({
+    const count = { id: "count", type: "count", title: "数量", queryId: "users" }
+    const shared = workspaceDocumentSchema.parse({
         ...original, components: [...original.components, { ...detail, queryId: "users" }],
     })
     assert.ok(edit([add(count)], shared), "the table query can still be reused when a detail drawer shares it")
@@ -124,18 +134,20 @@ test("a batch cannot detach linked components, leak their queries or silently re
     assert.equal(edit([move("list")], shared), undefined, "a hidden drawer cannot cause a new version")
     const reordered = edit([add(count), move("list")], shared)
     assert.deepEqual(reordered?.document.components.map(({ id }) => id), ["count", "detail", "list"])
-    for (const item of [detail, related, count]) {
+    const standalone = workspaceDocumentSchema.parse({ ...original, actions: [], components: [...original.components, count] })
+    const retained = edit([remove("list")], standalone)
+    assert.deepEqual(retained?.document.components, [count])
+    assert.deepEqual(retained?.document.queries, original.queries)
+    for (const item of [detail, related]) {
         const query = { ...details, table: item === related ? "payments" : "users" }
-        const current = workspaceV2DocumentSchema.parse({
+        const current = workspaceDocumentSchema.parse({
             ...original, actions: [], components: [...original.components, item],
-            queries: item === count ? original.queries : [...original.queries, query],
+            queries: [...original.queries, query],
         })
         const extra = [addQuery(totals), add(amount)]
         assert.equal(edit([...extra, remove("list")], current), undefined)
-        if (item !== count) {
-            const replacement = add({ id: "open", type: "table", queryId: item.queryId, title: "全部" })
-            assert.equal(edit([remove(item.id), replacement], current), undefined)
-        }
+        const replacement = add({ id: "open", type: "table", queryId: item.queryId, title: "全部" })
+        assert.equal(edit([remove(item.id), replacement], current), undefined)
         const removed = workspaceDocumentSchema.parse(edit([...extra, remove("list"), remove(item.id)], current)?.document)
         assert.deepEqual(removed.components, [amount])
         assert.deepEqual(removed.queries.map(({ id }) => id), ["totals"])
@@ -162,8 +174,8 @@ test("unknown targets, id reuse, orphaned queries, mixed scopes and private bind
 })
 
 test("statistic display changes reuse validated bindings while axes and fields still require validation", () => {
-    const before = workspaceV2DocumentSchema.parse(edit(above)?.document)
-    const changed = (id: string, patch: object) => changedBindingQueries(workspaceV2DocumentSchema.parse({
+    const before = workspaceDocumentSchema.parse(edit(above)?.document)
+    const changed = (id: string, patch: object) => changedBindingQueries(workspaceDocumentSchema.parse({
         ...before, components: before.components.map((item) => item.id === id ? { ...item, ...patch } : item),
     }), before)
     for (const id of ["amount", "trend"]) {
@@ -177,10 +189,10 @@ test("statistic display changes reuse validated bindings while axes and fields s
 
 test("layout is a replayable presentation change, not a changed query binding", () => {
     const width = (componentId: string, width: string) => ({ type: "layout.update", componentId, width })
-    const first = workspaceV2DocumentSchema.parse(edit(above)?.document)
+    const first = workspaceDocumentSchema.parse(edit(above)?.document)
     const ops = [width("times", "half"), width("amount", "half"), move("times", "amount")]
     const change = edit(ops, first)!
-    const next = workspaceV2DocumentSchema.parse(change.document)
+    const next = workspaceDocumentSchema.parse(change.document)
     assert.ok(matchesEdit(first, next, change.target))
     assert.deepEqual(changedBindingQueries(next, first), new Set())
     assert.deepEqual(next.components[0]?.layout, { width: "half" })
@@ -241,7 +253,7 @@ test("an aggregate repair cannot add a timestamp dimension, change page size or 
 })
 
 test("positioned additions can share visible queries without widening restricted insertions", () => {
-    const current = workspaceV2DocumentSchema.parse(edit(above)?.document)
+    const current = workspaceDocumentSchema.parse(edit(above)?.document)
     const bars = { ...trend, chartType: "bar", id: "bars" }
     const another = { ...times, id: "again" }
     for (const placement of ["start", "end"]) {

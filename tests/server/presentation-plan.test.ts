@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
@@ -15,9 +15,9 @@ const source = {
         tables: [{ name: "data", columns: [{ name: "day", type: "DATE" }, { name: "total", type: "INTEGER" }] }],
     }),
 }
-const current = workspaceV2DocumentSchema.parse({
+const current = workspaceDocumentSchema.parse({
     version: 2, title: "统计", queries: [{ id: "q", datasourceId: id, table: "data", fields: ["day", "total"],
-        filters: [{ field: "day", operator: "eq", value: "private-guard" }] }],
+        filters: [{ field: "day", operator: "eq", value: "2026-11-19" }] }],
     components: [
         { id: "c", title: "趋势", type: "chart", chartType: "line", queryId: "q", xField: "day", yField: "total" },
         { id: "m", title: "指标", type: "metric", queryId: "q", field: "total" },
@@ -30,7 +30,7 @@ const current = workspaceV2DocumentSchema.parse({
 async function run(actions: object[], document = current) {
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), /private-|queryId|datasourceId/)
+            assert.doesNotMatch(JSON.stringify(input), /private-|2026-11-19|queryId|datasourceId/)
             return toolCall("plan_workspace", { actions })
         },
         async request() { throw Error("The provider cannot replan explicit presentation actions") },

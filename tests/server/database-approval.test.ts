@@ -7,7 +7,7 @@ import {
     type DatabasePreview, type WriteGrant,
 } from "../../shared/schemas/database.js"
 import { workspaceResponseSchema } from "../../shared/schemas/workspace-response.js"
-import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
+import { createFixture, documentFor, tablePreview, WRITE_HEADERS } from "./fixture.js"
 
 const update = "UPDATE records SET name='approved' WHERE id=1"
 const permissions: WriteGrant = { operations: ["update"], columns: ["name"], maxRows: 1 }
@@ -113,7 +113,8 @@ test("database writes require an explicit source/table grant and cannot run thro
     denied(await post("execute", { ...input(update), confirmed: true }))
     denied(await post("prepare", { ...input(update), confirmed: true }))
     denied(await app.inject({
-        method: "POST", url: "/api/workspaces/preview", headers, payload: { ...documentFor(table.datasourceId).queries[0], sql: update },
+        method: "POST", url: "/api/workspaces/preview", headers,
+        payload: tablePreview({ ...documentFor(table.datasourceId).queries[0]!, sql: update }),
     }))
     const other = await createSource(headers.cookie, "other", createSqliteFile("active", ["other"]))
     denied(await post("prepare", { datasourceId: other, sql: update }))
@@ -237,6 +238,24 @@ test("a saved workspace revision is part of the confirmation and later edits inv
     })
     assert.equal(edit.statusCode, 200, edit.body)
     notApplied(await post("execute", approve(preview)))
+    assert.deepEqual(read(), ["one", "two", "three"])
+})
+
+test("recycling and restoring invalidate outstanding confirmations even with the same document", async t => {
+    const { app, headers, authorize, prepare, post, table, read } = await isolatedDatabase(t)
+    await authorize(permissions)
+    const create = await app.inject({ method: "POST", url: "/api/workspaces", headers, payload: documentFor(table.datasourceId) })
+    const { id, revision } = workspaceResponseSchema.parse(create.json())
+    const beforeTrash = await prepare(update, { id, revision })
+    const beforeRestore = await prepare(update, { id, revision })
+    const manage = (action: string, organizationRevision: number) => app.inject({
+        method: "POST", url: "/api/workspaces/" + id + "/manage", headers,
+        payload: { action, organizationRevision, revision: revision + organizationRevision },
+    })
+    assert.equal((await manage("trash", 0)).statusCode, 200)
+    notApplied(await post("execute", approve(beforeTrash)))
+    assert.equal((await manage("restore", 1)).statusCode, 200)
+    notApplied(await post("execute", approve(beforeRestore)))
     assert.deepEqual(read(), ["one", "two", "three"])
 })
 

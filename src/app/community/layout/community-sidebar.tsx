@@ -24,26 +24,14 @@ export function CommunitySidebar({ section, selection, workspaces, workspacesLoa
   onSelect: (selection: string | null) => void
   onLogout: () => void
 }) {
-  const { isMobile, open, setOpenMobile } = useSidebar()
-  const toggleLabel = isMobile ? "关闭导航" : open ? "收起侧栏" : "展开侧栏"
+  const { isMobile, setOpenMobile } = useSidebar()
   const closeMobile = () => { if (isMobile) setOpenMobile(false) }
   const sectionClick = (next: CommunitySection) => { onSection(next); closeMobile() }
   const selectClick = (next: string | null) => { onSelect(next); closeMobile() }
   const recent = workspaces.filter((workspace) => !workspace.unavailable).slice(0, 4)
   return (
     <Sidebar collapsible="icon" aria-label="应用侧栏">
-      <SidebarHeader>
-        <div className="flex h-12 items-center gap-2 px-1.5 group-data-[collapsible=icon]:px-0">
-          <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground group-data-[collapsible=icon]:hidden">
-            <BrandGlyph />
-          </span>
-          <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
-            <div className="font-semibold">Shuriva</div>
-            <div className="truncate text-caption text-muted-foreground">Community · 自部署</div>
-          </div>
-          <SidebarTrigger type="button" className="size-8 shrink-0" aria-label={toggleLabel} title={toggleLabel} aria-expanded={isMobile || open} />
-        </div>
-      </SidebarHeader>
+      <BrandHeader />
       <SidebarContent>
         <SidebarGroup>
           <SidebarMenu aria-label="主导航">
@@ -91,19 +79,44 @@ export function CommunitySidebar({ section, selection, workspaces, workspacesLoa
           </SidebarGroup>
         )}
       </SidebarContent>
-      <SidebarFooter>
-        <SidebarSeparator />
-        <div className="flex items-center gap-2 py-1">
-          <Avatar size="sm" className="group-data-[collapsible=icon]:hidden">
-            <AvatarFallback>{username.slice(0, 1).toUpperCase()}</AvatarFallback>
-          </Avatar>
-          <span className="min-w-0 flex-1 truncate text-sm group-data-[collapsible=icon]:hidden">{username}</span>
-          <Button variant="ghost" size="icon-sm" aria-label="退出登录" title="退出登录" onClick={onLogout}>
-            <LogOut aria-hidden="true" />
-          </Button>
-        </div>
-      </SidebarFooter>
+      <SessionFooter username={username} onLogout={onLogout} />
       <SidebarRail />
     </Sidebar>
+  )
+}
+
+function BrandHeader() {
+  const { isMobile, open } = useSidebar()
+  const toggleLabel = isMobile ? "关闭导航" : open ? "收起侧栏" : "展开侧栏"
+  return (
+    <SidebarHeader>
+      <div className="flex h-12 items-center gap-2 px-1.5 group-data-[collapsible=icon]:px-0">
+        <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-sidebar-primary text-sidebar-primary-foreground group-data-[collapsible=icon]:hidden">
+          <BrandGlyph />
+        </span>
+        <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
+          <div className="font-semibold">Shuriva</div>
+          <div className="truncate text-caption text-muted-foreground">Community · 自部署</div>
+        </div>
+        <SidebarTrigger type="button" className="size-8 shrink-0" aria-label={toggleLabel} title={toggleLabel} aria-expanded={isMobile || open} />
+      </div>
+    </SidebarHeader>
+  )
+}
+
+function SessionFooter({ username, onLogout }: { username: string; onLogout: () => void }) {
+  return (
+    <SidebarFooter>
+      <SidebarSeparator />
+      <div className="flex items-center gap-2 py-1">
+        <Avatar size="sm" className="group-data-[collapsible=icon]:hidden">
+          <AvatarFallback>{username.slice(0, 1).toUpperCase()}</AvatarFallback>
+        </Avatar>
+        <span className="min-w-0 flex-1 truncate text-sm group-data-[collapsible=icon]:hidden">{username}</span>
+        <Button variant="ghost" size="icon-sm" aria-label="退出登录" title="退出登录" onClick={onLogout}>
+          <LogOut aria-hidden="true" />
+        </Button>
+      </div>
+    </SidebarFooter>
   )
 }

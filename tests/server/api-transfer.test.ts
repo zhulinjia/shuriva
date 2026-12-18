@@ -1,0 +1,153 @@
+import assert from "node:assert/strict"
+import { join } from "node:path"
+import test, { type TestContext } from "node:test"
+import Database from "better-sqlite3"
+import { ReadActionCatalog } from "../../server/actions/read-catalog.js"
+import { MetadataStore } from "../../server/datasources/metadata-store.js"
+import { createDatasourceModule } from "../../server/datasources/module.js"
+import { ApiTransfers } from "../../server/workspaces/api-transfer.js"
+import { WorkspaceStore } from "../../server/workspaces/store.js"
+import type { ApiPrepare, ApiRecordRequest } from "../../shared/schemas/api-action.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { canTransferFrom } from "../../shared/workspace-api-transfer.js"
+import { apiFixture, operation } from "../fixtures/api-origin.js"
+
+const signal = new AbortController().signal
+const session = "session-A"
+const write = operation({
+    id: "send", name: "提交", path: "/submit", method: "POST", kind: "write", fields: [],
+    inputs: [{ key: "key", type: "integer" }, { key: "text", type: "string" }, { key: "reason", type: "string" },
+        { key: "constant", type: "integer" }, { key: "many", type: "integer", list: true }],
+    constants: { constant: 9 },
+})
+
+function choose(request: ApiRecordRequest, rowRef: string): ApiPrepare {
+    const { workspaceId, revision, actionId, componentId, params } = request
+    return { workspaceId, revision, actionId, inputs: { reason: "人工输入" },
+        transfer: { componentId, params, allowed: true, rowRef, mappings: [
+            { field: "id", input: "key" }, { field: "name", input: "text" },
+        ] } }
+}
+
+async function setup(t: TestContext) {
+    const records = [{ id: 1, name: "A", secret: "restricted", masked: "restricted" }]
+    const { storage, calls, source, save } = await apiFixture(t, () => ({ items: records }))
+    const target = await save({ ...source, operations: [write] })
+    const store = new WorkspaceStore(storage)
+    const { sources } = createDatasourceModule(storage, store)
+    const transfer = new ApiTransfers(storage, sources, store.requireWorkspace.bind(store), new ReadActionCatalog())
+    function bind(query: object, type: "table" | "detail" = "table", rest = {}) {
+        const document = workspaceDocumentSchema.parse({ version: 2, title: "工作台", queries: [{ id: "q", ...query }],
+            components: [{ id: "list", type, title: "名单", queryId: "q", ...rest }],
+            apiActions: [{ id: "action", operationId: "send", datasourceId: target.id, revision: target.revisions.send }],
+        })
+        const { id, revision } = store.create(document)
+        return { workspaceId: id, revision, componentId: "list", actionId: "action" }
+    }
+    const read = operation({
+        ai: false, identity: "id", inputs: [{ key: "term", type: "string", required: true }],
+        fields: [
+            { key: "id", path: ["id"], type: "integer" }, { key: "name", path: ["name"], type: "string" },
+            { key: "secret", path: ["secret"], type: "string", ai: false },
+            { key: "masked", path: ["masked"], type: "string", mask: true },
+        ],
+    })
+    const rest = await save({ ...source, operations: [read] })
+    const query = { datasourceId: rest.id, fields: ["id", "name", "secret", "masked"], table: "directory",
+        api: { revision: rest.revisions.directory } }
+    const request = { ...bind(query), params: { inputs: { term: "A" }, size: 2 } }
+    return { transfer, bind, request, calls, records, store, sources, storage, query }
+}
+
+test("external references bind exact read inputs, workspace, session, row and mapping, without sending any write", async t => {
+    const { transfer, bind, request, calls, records, query, sources } = await setup(t)
+    try {
+        const result = await transfer.rows(request, session, signal)
+        assert.deepEqual(result.fields, ["id", "name"])
+        assert.deepEqual(result.types, { id: "integer", name: "string" })
+        assert.deepEqual(result.rows[0]?.values, { id: 1, name: "A" })
+        assert.doesNotMatch(JSON.stringify(result), /restricted|secret|masked/)
+        const input = choose(request, result.rows[0]!.rowRef)
+        const other = bind(query)
+        await assert.rejects(transfer.resolve(input, "B", signal))
+        await assert.rejects(transfer.resolve({ ...input, workspaceId: other.workspaceId }, session, signal))
+        await assert.rejects(transfer.resolve({ ...input, transfer: { ...input.transfer!,
+            params: { inputs: { term: "changed" } } } }, session, signal))
+        const expires = Number(input.transfer!.rowRef.split(".")[0])
+        const clock = t.mock.method(Date, "now", () => expires)
+        await assert.rejects(transfer.resolve(input, session, signal))
+        clock.mock.restore()
+        assert.deepEqual(calls, ["/list?term=A"])
+        const resolved = await transfer.resolve(input, session, signal)
+        assert.deepEqual(resolved.inputs, { key: 1, text: "A", reason: "人工输入" })
+        assert.doesNotThrow(resolved.assertCurrent)
+        const otherMap = await transfer.resolve({ ...input, transfer: { ...input.transfer!,
+            mappings: [{ field: "id", input: "key" }] } }, session, signal)
+        assert.notEqual(otherMap.proof, resolved.proof)
+        for (const mapping of [{ field: "secret", input: "text" }, { field: "masked", input: "text" },
+            { field: "id", input: "text" }, { field: "id", input: "many" }, { field: "id", input: "constant" },
+            { field: "name", input: "reason" }]) {
+            await assert.rejects(transfer.resolve({ ...input, transfer: { ...input.transfer!, mappings: [mapping] } }, session, signal))
+        }
+        records[0]!.name = "new"
+        await assert.rejects(transfer.resolve(input, session, signal), { code: "conflict" })
+        records.push({ ...records[0]! })
+        await assert.rejects(transfer.rows(request, session, signal))
+        records[1]!.id = 2
+        assert.equal((await transfer.rows(request, session, signal)).rows.length, 2)
+        const ambiguous = { ...bind(query, "detail"), params: request.params }
+        await assert.rejects(transfer.rows(ambiguous, session, signal), { code: "forbidden" })
+        records.push({ ...records[0]!, id: 3 })
+        await assert.rejects(transfer.rows(request, session, signal))
+        assert.ok(calls.every(url => url === "/list?term=A"))
+    } finally { await sources.close() }
+})
+
+test("SQLite row scope, export permission, masking, hidden fields and live record checks apply before transfer", async t => {
+    const { storage, bind, transfer, sources, calls } = await setup(t)
+    const path = join(storage.dataDir, "isolated-records.sqlite")
+    const db = new Database(path)
+    try {
+        db.exec(`CREATE TABLE people(id INTEGER PRIMARY KEY NOT NULL, name TEXT, secret TEXT, masked TEXT, hidden TEXT, long TEXT, tenant TEXT, status TEXT);
+            INSERT INTO people VALUES
+            (1, 'A', 'restricted', 'restricted', 'restricted', 'text', 'mine', 'YES'),
+            (2, 'other', '', '', '', '', 'other', 'YES'),
+            (3, 'excluded', '', '', '', '', 'mine', 'NO')`)
+        db.prepare("UPDATE people SET long=? WHERE id=1").run("x".repeat(4001))
+        const { id } = await sources.create({ name: "隔离名单", engine: "sqlite", config: { path } })
+        const metadata = new MetadataStore(storage)
+        metadata.save(id, { ...metadata.read(id), access: { tables: [{ name: "people", row: { field: "tenant", value: "mine" },
+            columns: [{ name: "secret", export: false }, { name: "masked", mask: "full" }] }] } })
+        const query = { datasourceId: id, table: "people", fields: ["id", "name", "secret", "masked", "hidden", "long"],
+            filters: [{ field: "status", operator: "eq", value: "YES" }] }
+        const request = bind(query, "table", { columns: [{ field: "hidden", hidden: true }] })
+        const result = await transfer.rows(request, session, signal)
+        assert.deepEqual(result.fields, ["id", "name"])
+        assert.deepEqual(result.rows.map(row => row.values), [{ id: 1, name: "A" }])
+        await assert.rejects(transfer.rows({ ...request, params: { inputs: {} } }, session, signal))
+        await assert.rejects(transfer.rows(bind({ ...query, fields: ["name"] }), session, signal))
+        const input = choose(request, result.rows[0]!.rowRef)
+        const snapshot = await transfer.resolve(input, session, signal)
+        assert.deepEqual(snapshot.inputs, { key: 1, text: "A", reason: "人工输入" })
+        db.prepare("UPDATE people SET name='changed' WHERE id=1").run()
+        await assert.rejects(transfer.resolve(input, session, signal), { code: "conflict" })
+        const detail = bind(query, "detail", { sections: [{ title: "姓名", fields: [{ field: "name" }, { field: "id" }] }] })
+        assert.deepEqual((await transfer.rows(detail, session, signal)).fields, ["id", "name"])
+        metadata.save(id, { ...metadata.read(id), access: { exportDefault: false, tables: [] } })
+        assert.throws(snapshot.assertCurrent)
+        await assert.rejects(transfer.rows(request, session, signal))
+        assert.deepEqual(calls, [])
+    } finally { db.close(); await sources.close() }
+})
+
+test("unbound, non-independent and SQL components cannot supply action fields", () => {
+    const query = { id: "q", datasourceId: "733a91c3-d1df-49c3-b200-992bb22d4b07", table: "people", fields: ["id"] }
+    const table = { id: "t", type: "table", queryId: "q", title: "表" }
+    const doc = { version: 2, title: "表", components: [table], queries: [query] }
+    assert.equal(canTransferFrom(workspaceDocumentSchema.parse(doc), "missing"), false)
+    assert.equal(canTransferFrom(workspaceDocumentSchema.parse({ ...doc, queries: [{ ...query, sql: "SELECT id FROM people" }] }), "t"), false)
+    const linked = workspaceDocumentSchema.parse({ ...doc, components: [table, { id: "d", type: "detail", title: "详情",
+        queryId: "q", rowFrom: { componentId: "t", keyField: "id" } }] })
+    assert.equal(canTransferFrom(linked, "t"), false)
+    assert.equal(canTransferFrom(linked, "d"), false)
+})

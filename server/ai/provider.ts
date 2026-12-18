@@ -4,25 +4,19 @@ import { createOpenAI } from "@ai-sdk/openai"
 import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
 import type { z } from "zod"
 import {
-    APICallError, asSchema, generateText, InvalidToolInputError, JSONParseError, jsonSchema, NoObjectGeneratedError, NoOutputGeneratedError, Output,
+    APICallError, asSchema, generateText, InvalidToolInputError, JSONParseError, NoObjectGeneratedError, NoOutputGeneratedError, Output,
     stepCountIs, ToolChoiceViolationError, type ToolSet,
 } from "ai"
 import type { AiConnectionResult } from "../../shared/schemas/ai-settings.js"
-import { workspaceProposalSchema } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
-import { workspaceOperationsSchema } from "../workspaces/editing/schemas/operations.js"
 import { aiFailure, cancellationFailure, MissingModelStep } from "./failure.js"
-import {
-    CONNECTION_TEST_SYSTEM_PROMPT, EDIT_PLAN_PROMPT, SOURCE_DESCRIPTIONS_PROMPT, STATISTIC_LABELS_PROMPT, TRANSFORM_PLAN_PROMPT,
-    TRANSFORM_SOURCE_PROMPT, WORKSPACE_SYSTEM_PROMPT,
-} from "./prompt.js"
+import { CONNECTION_TEST_SYSTEM_PROMPT, SOURCE_DESCRIPTIONS_PROMPT, WORKSPACE_SYSTEM_PROMPT } from "./prompt.js"
 import { generatedDescriptionsSchema, type DescriptionGenerator } from "./schemas/source-descriptions.js"
 import type { AiConfig } from "./schemas/configuration.js"
 import {
-    connectionReplySchema, countEditSchema, finishTurnSchema, modelStepSchema, stepEnvelopeSchema, structuredStepSchema,
+    connectionReplySchema, finishTurnSchema, modelStepSchema, requiredCallSchema, requiredStructuredCallSchema, stepEnvelopeSchema, structuredStepSchema,
 } from "./schemas/model-output.js"
 import { confirmModelConnection } from "./tools/confirm-model-connection.js"
-import { metadataRead } from "./turn-reads.js"
 import type { WorkspaceModel, WorkspaceModelOptions } from "./workspace-model.js"
 
 type UsageObserver = (tokens: { inputTokens?: number; outputTokens?: number }) => void
@@ -120,49 +114,25 @@ function classifyProviderFailure(error: unknown, signal: AbortSignal): ServiceEr
     return aiFailure("ai_connection_failed")
 }
 
-const nextAction = {
-    description: "选择可用工具并提供参数，或用结果引用组成最终答复。",
-    inputSchema: stepEnvelopeSchema,
-}
 const finishTurn = {
-    description: "提供有依据的答复或澄清问题。用本轮已核实的引用展示结果或工作台预览。",
+    description: "结束本轮。text 的 refs 引用事实，evidence 展示已核实的结构，draft 必须引用已通过校验的候选。只使用本轮结果的 ref。question 最多一个，选项可用结果引用加冒号和从零开始的行号定位对象。问题和候选互斥。",
     inputSchema: finishTurnSchema,
 }
 
-const candidateSchemas = {
-    document: asSchema(workspaceProposalSchema).jsonSchema,
-    operations: asSchema(workspaceOperationsSchema).jsonSchema,
-    count: asSchema(countEditSchema).jsonSchema,
-}
-
-// Derive the model's catalog from this step's allowed tools. Free-form candidate
-// documents still pass through the service's binding and runtime validators.
-function instructions(prompt: string, tools: ToolSet, native: boolean) {
-    const parts = [prompt]
-    if (!native) {
-        const catalog = Object.entries(tools).map(([name, definition]) => ({
-            name,
-            description: definition.description,
-            parameters: asSchema(definition.inputSchema).jsonSchema,
-        }))
-        parts.push(JSON.stringify({ tools: catalog }))
+function withCatalog(context: unknown, tools: ToolSet, allowFinish: boolean) {
+    const toolCatalog = Object.entries(tools).map(([name, definition]) => ({
+        name, description: definition.description, parameters: asSchema(definition.inputSchema).jsonSchema,
+    }))
+    return {
+        ...(context && typeof context === "object" ? context : { context }),
+        toolCatalog, finish: allowFinish ? finishTurn.description : undefined,
     }
-    if (Object.hasOwn(tools, "propose_workspace")) parts.push(JSON.stringify({ candidateSchemas }))
-    return parts.join("\n\n")
 }
 
-function nativeDeclarations(tools: ToolSet): ToolSet {
+function nativeDeclarations(tools: ToolSet, allowFinish: boolean): ToolSet {
     // Never give the SDK an execution function or a tool that could auto-continue.
-    const declarations = Object.entries(tools).map(([name, { description, inputSchema }]) => [name, {
-        description,
-        // Let the query boundary validate the original arguments. SDK defaults
-        // would change the plan before the bounded title/target correction.
-        inputSchema: name === "query_dataset" ? jsonSchema(asSchema(inputSchema).jsonSchema) : inputSchema,
-    }])
-    if (Object.hasOwn(tools, "plan_workspace") || Object.hasOwn(tools, "name_fields") || Object.hasOwn(tools, "write_transform")) {
-        return Object.fromEntries(declarations)
-    }
-    return { ...Object.fromEntries(declarations), finish_turn: finishTurn }
+    const entries = Object.entries(tools).map(([name, { description, inputSchema }]) => [name, { description, inputSchema }])
+    return { ...Object.fromEntries(entries), ...(allowFinish && { finish_turn: finishTurn }) }
 }
 
 function decodeStructuredStep(input: z.output<typeof structuredStepSchema>) {
@@ -171,6 +141,25 @@ function decodeStructuredStep(input: z.output<typeof structuredStepSchema>) {
     try {
         return { ...step, args: JSON.parse(argsJson) as unknown }
     } catch {
+        throw aiFailure("ai_invalid_tool_call")
+    }
+}
+
+function validateDecision(proposal: unknown, tools: ToolSet, allowFinish: boolean) {
+    const parsed = modelStepSchema.safeParse(proposal)
+    if (!parsed.success) throw aiFailure("ai_invalid_response")
+    if (parsed.data.kind === "finish" && !allowFinish) throw aiFailure("ai_invalid_tool_call")
+    if (parsed.data.kind === "call" && !Object.hasOwn(tools, parsed.data.tool)) throw aiFailure("ai_invalid_tool_call")
+    return parsed.data
+}
+
+function checkToolChoice(error: unknown, provider: AiConfig["provider"]) {
+    if (ToolChoiceViolationError.isInstance(error)) {
+        if (((error.toolChoice.type === "tool" && error.toolChoice.toolName === "assistant_step") ||
+            (provider === "deepseek" && error.toolChoice.type === "required")) &&
+            error.finishReason === "stop" && !error.content.some((item) => item.type === "tool-call")) {
+            throw new MissingModelStep()
+        }
         throw aiFailure("ai_invalid_tool_call")
     }
 }
@@ -189,19 +178,21 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
     }
 
     planEdit(context: unknown, options: WorkspaceModelOptions) {
-        const prompt = Object.hasOwn(options.tools, "write_transform") ? TRANSFORM_SOURCE_PROMPT
-            : Object.hasOwn(options.tools, "plan_transform") ? EDIT_PLAN_PROMPT + "\n\n" + TRANSFORM_PLAN_PROMPT
-            : Object.hasOwn(options.tools, "name_fields") ? STATISTIC_LABELS_PROMPT : EDIT_PLAN_PROMPT
-        return this.request(context, options, prompt)
+        return this.send(context, options, false)
     }
 
-    async request(context: unknown, { signal, beforeSend, tools }: WorkspaceModelOptions, prompt = this.#prompt) {
+    request(context: unknown, options: WorkspaceModelOptions) {
+        return this.send(context, options, !options.requireCall)
+    }
+
+    private async send(context: unknown, { signal, beforeSend, tools }: WorkspaceModelOptions, allowFinish: boolean) {
         const config = this.#config
         const native = config.provider === "openai" || config.provider === "deepseek"
+        const description = allowFinish ? "从 toolCatalog 选择一个工具并提交参数，或用 finish 结束本轮。" : "从 toolCatalog 选择一个工具并提交参数。"
         const request = {
             model: createLanguageModel(config, beforeSend),
-            system: instructions(prompt, tools, native),
-            prompt: JSON.stringify(context),
+            system: this.#prompt,
+            prompt: JSON.stringify(native ? context : withCatalog(context, tools, allowFinish)),
             maxRetries: 0,
             abortSignal: signal,
             stopWhen: stepCountIs(1),
@@ -212,24 +203,28 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
             if (config.provider === "anthropic") {
                 const result = await generateText({
                     ...request,
-                    output: Output.object({ schema: structuredStepSchema, name: "assistant_step", description: nextAction.description }),
+                    output: Output.object({ schema: allowFinish ? structuredStepSchema : requiredStructuredCallSchema, name: "assistant_step", description }),
                 })
                 proposal = decodeStructuredStep(result.output)
             } else {
                 const result = await generateText({
                     ...request,
-                    tools: native ? nativeDeclarations(tools) : { assistant_step: nextAction },
+                    tools: native ? nativeDeclarations(tools, allowFinish) : {
+                        assistant_step: { description, inputSchema: allowFinish ? stepEnvelopeSchema : requiredCallSchema },
+                    },
                     ...(config.provider === "deepseek" && { temperature: 0 }),
                     toolChoice: native ? "required" : { type: "tool", toolName: "assistant_step" },
                     providerOptions: config.provider === "openai" ? { openai: { parallelToolCalls: false, strictJsonSchema: false } }
                         : config.provider === "deepseek" ? { deepseek: { thinking: { type: "disabled" } } } : undefined,
                 })
                 const [call] = result.toolCalls
-                if (config.provider === "deepseek" && result.toolCalls.length > 1) {
+                if (allowFinish && config.provider === "deepseek" && result.toolCalls.length > 1) {
                     const calls = result.toolCalls.map((item) => {
                         const step = modelStepSchema.safeParse({ kind: "call", tool: item.toolName, args: item.input })
-                        if (item.invalid || !step.success || step.data.kind !== "call" || !Object.hasOwn(tools, item.toolName)
-                            || !metadataRead(step.data.tool, step.data.args)) throw aiFailure("ai_invalid_tool_call")
+                        // The turn validates the entire batch as metadata reads before executing any item.
+                        if (item.invalid || !step.success || step.data.kind !== "call" || !Object.hasOwn(tools, item.toolName)) {
+                            throw aiFailure("ai_invalid_tool_call")
+                        }
                         return step.data
                     })
                     return { kind: "metadata", calls }
@@ -239,28 +234,18 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
                 // A malformed decision envelope is different from a rejected tool.
                 // No inner tool has been selected or executed at this point.
                 if (call.invalid) {
-                    const brokenProposal = call.toolName === "propose_workspace" && Object.hasOwn(tools, call.toolName) &&
+                    const brokenPayload = Object.hasOwn(tools, call.toolName) &&
                         InvalidToolInputError.isInstance(call.error) && JSONParseError.isInstance(call.error.cause)
-                    if (!native || call.toolName === "finish_turn" || brokenProposal) throw aiFailure("ai_invalid_response")
+                    if (!native || call.toolName === "finish_turn" || brokenPayload) throw aiFailure("ai_invalid_response")
                     throw aiFailure("ai_invalid_tool_call")
                 }
                 if (!native) proposal = call.input
                 else if (call.toolName === "finish_turn") proposal = { kind: "finish", ...finishTurnSchema.parse(call.input) }
                 else proposal = { kind: "call", tool: call.toolName, args: call.input }
             }
-            const parsed = modelStepSchema.safeParse(proposal)
-            if (!parsed.success) throw aiFailure("ai_invalid_response")
-            if (parsed.data.kind === "call" && !Object.hasOwn(tools, parsed.data.tool)) throw aiFailure("ai_invalid_tool_call")
-            return parsed.data
+            return validateDecision(proposal, tools, allowFinish)
         } catch (error) {
-            if (ToolChoiceViolationError.isInstance(error)) {
-                if (((error.toolChoice.type === "tool" && error.toolChoice.toolName === "assistant_step") ||
-                    (config.provider === "deepseek" && error.toolChoice.type === "required")) &&
-                    error.finishReason === "stop" && !error.content.some((item) => item.type === "tool-call")) {
-                    throw new MissingModelStep()
-                }
-                throw aiFailure("ai_invalid_tool_call")
-            }
+            checkToolChoice(error, config.provider)
             throw classifyProviderFailure(error, signal)
         }
     }

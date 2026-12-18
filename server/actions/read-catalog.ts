@@ -3,7 +3,7 @@ import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { WorkflowPolicy } from "./workflow-policy.js"
 import { unavailable } from "./bindings.js"
 import type { NotePolicy } from "./note-policy.js"
-import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
+import { isApiEngine, type DatasourceEngine } from "../../shared/schemas/datasource.js"
 import { queryOperation, WORKSPACE_QUERY_FILTER_LIMIT, WORKSPACE_QUERY_ROW_LIMIT } from "../../shared/schemas/workspace.js"
 import type { DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import { resolveRowsRelation } from "../datasources/related-rows.js"
@@ -37,8 +37,8 @@ const readers = {
         constraints: (source: Scope) => {
             if (source.warnings.some((code) => code === "tables_truncated" || code === "columns_truncated")) return
             return {
-                maxRows: WORKSPACE_QUERY_ROW_LIMIT, maxFilters: WORKSPACE_QUERY_FILTER_LIMIT,
-                lookup: source.relations.some(({ id }) => !!id),
+                maxRows: WORKSPACE_QUERY_ROW_LIMIT, maxFilters: isApiEngine(source.engine) ? 0 : WORKSPACE_QUERY_FILTER_LIMIT,
+                lookup: !isApiEngine(source.engine) && source.relations.some(({ id }) => !!id),
             }
         },
     },
@@ -107,7 +107,7 @@ export class ReadActionCatalog {
                 inputs: reader.inputs, resultKind: reader.resultKind, constraints,
             }] : []
         })
-        if (!this.has("data.query") || source.warnings.length) return actions
+        if (!this.has("data.query") || source.warnings.length || isApiEngine(source.engine)) return actions
         const common = { version: 1, sourceId: source.id, engine: source.engine, inputs: ["trigger.componentId"] }
         const unrestricted = source.tables.filter(t => !tablePolicy(source.access, t.name))
         const note = source.engine === "postgresql" && this.notes?.describe(source.id, unrestricted)

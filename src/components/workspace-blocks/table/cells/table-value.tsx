@@ -76,7 +76,7 @@ function renderLink(value: WorkspaceCellValue, format: TableFormatOptions["forma
 function renderContent(value: WorkspaceCellValue, options: TableFormatOptions, color?: TableTone) {
     const { format } = options
     const mapped = dictionaryEntry(value, options)
-    if (!mapped && typeof value === "string" && (format === "date" || format === "datetime")) {
+    if (!mapped && typeof value === "string" && (format === "date" || format === "datetime" || format === "datetimeMinute")) {
         const time = displayTimestamp(value, options)
         if (time) return <time dateTime={time.dateTime} title={value} className="whitespace-nowrap tabular-nums">{time.text}</time>
     }

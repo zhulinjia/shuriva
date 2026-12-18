@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { transformLimits, transformSpec, type TransformBinding } from "../../shared/schemas/browser-transform.js"
 import type { TransformChange } from "../../shared/schemas/transform-edit.js"
-import { workspaceV2DocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
 import { DEFAULT_REQUEST_BODY_BYTES } from "../request-limits.js"
 import type { TransformStore } from "./transform-store.js"
@@ -16,7 +16,7 @@ export type TransformWrite = {
 }
 
 export function transformBindings(document: WorkspaceDocument): TransformBinding[] {
-    return document.version === 2 ? document.components.flatMap((item) => "transforms" in item ? item.transforms ?? [] : []) : []
+    return document.components.flatMap((item) => "transforms" in item ? item.transforms ?? [] : [])
 }
 
 function conflict(): never {
@@ -28,7 +28,7 @@ function conflict(): never {
 export function editTransforms(input: WorkspaceDocument, changes: TransformChange[], authorize: (
     change: ApplyTransform, prior?: TransformBinding,
 ) => { digest: string; fingerprint: string }) {
-    if (input.version !== 2 || !changes.length) conflict()
+    if (!changes.length) conflict()
     const document = structuredClone(input)
     const removed: TransformBinding[] = []
     const recheck = new Set<string>()
@@ -65,7 +65,7 @@ export function editTransforms(input: WorkspaceDocument, changes: TransformChang
             }
         }
     }
-    const parsed = workspaceV2DocumentSchema.safeParse(document)
+    const parsed = workspaceDocumentSchema.safeParse(document)
     if (!parsed.success || Buffer.byteLength(JSON.stringify(parsed.data)) > DEFAULT_REQUEST_BODY_BYTES) {
         throw new ServiceError("invalid_input", "请检查组件脚本的目标、输入字段和数量限制。", "workspace_transform_binding")
     }

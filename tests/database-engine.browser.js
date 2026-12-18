@@ -32,8 +32,8 @@ export default async function databaseEngine(page, origin) {
     const draftReads = []
     page.on("pageerror", (error) => errors.push(error.message))
     page.on("request", (request) => {
-        if (request.url() === origin + "/api/workspaces/preview" && request.postDataJSON()?.document) {
-            draftReads.push(request.postDataJSON().componentId)
+        if (request.url() === origin + "/api/workspaces/preview") {
+            draftReads.push(request.postDataJSON())
         }
         if (request.url() === database + "execute") executions.push(request.postDataJSON().executionId)
         if (request.url() === database + "cancel") cancellations.push(request.postDataJSON().executionId)
@@ -111,7 +111,20 @@ export default async function databaseEngine(page, origin) {
     const edited = await save("应用查询修改")
     assert.deepEqual(edited.queries, [saved.document.queries[0], { ...added.queries[1], sql: descending }])
     assert.deepEqual(edited.components, added.components)
-    assert.deepEqual(draftReads, [], "SQL autosave should only read the committed revision")
+    assert.equal(draftReads.length, 2, "Only explicit SQL previews may read a draft during autosave")
+    for (const [index, { componentId, document, baseline }] of draftReads.entries()) {
+        assert.equal(baseline, undefined)
+        assert.equal(document.components.length, 1)
+        assert.equal(document.queries.length, 1)
+        const [table] = document.components
+        const [query] = document.queries
+        assert.equal(componentId, table.id)
+        assert.equal(table.type, "table")
+        assert.equal(table.queryId, query.id)
+        assert.equal(query.sql, [select, descending][index])
+        assert.equal(query.limit, 10)
+        assert.equal(query.offset, 0)
+    }
 
     await open()
     const update = "UPDATE records SET name='Approved' WHERE id=1"

@@ -1,14 +1,14 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { retainPrivateColumns } from "../../server/ai/table-presentation.js"
 import { describeForModel } from "../../server/ai/candidates.js"
-import { storedWorkspaceDocumentSchema } from "../../server/workspaces/schemas/stored-document.js"
+import { storedWorkspaceDocumentSchema } from "../../shared/schemas/workspace-response.js"
 import { versionLayout } from "../../server/workspaces/version-preview.js"
 import { losesTableSettings } from "../../src/app/community/workspaces/table-edit-review.js"
 
-const original = workspaceV2DocumentSchema.parse({
+const original = workspaceDocumentSchema.parse({
     version: 2, title: "记录",
     queries: [{ id: "q", datasourceId: randomUUID(), table: "items", fields: ["x", "y", "z"] }],
     components: [{
@@ -27,19 +27,19 @@ test("private view searches and display literals never enter model descriptions 
 })
 
 test("removing an unrelated field preserves the view and private formatting on the same source", () => {
-    const proposal = workspaceV2DocumentSchema.parse(describeForModel(original))
+    const proposal = workspaceDocumentSchema.parse(describeForModel(original))
     retainPrivateColumns(original, proposal)
     assert.equal(losesTableSettings(original, proposal), false)
-    const smaller = workspaceV2DocumentSchema.parse(describeForModel(original))
+    const smaller = workspaceDocumentSchema.parse(describeForModel(original))
     smaller.queries[0]!.fields = ["x", "y"]
     retainPrivateColumns(original, smaller)
-    const table = workspaceV2DocumentSchema.parse(smaller).components[0]!
+    const table = workspaceDocumentSchema.parse(smaller).components[0]!
     assert.equal(table.type, "table")
     for (const token of ["private-search", "private-match", "private-hint", "private-id"]) {
         assert.ok(JSON.stringify(table).includes(token))
     }
     assert.equal(losesTableSettings(original, smaller), false)
-    const different = workspaceV2DocumentSchema.parse(describeForModel(original))
+    const different = workspaceDocumentSchema.parse(describeForModel(original))
     different.queries[0]!.datasourceId = randomUUID()
     retainPrivateColumns(original, different)
     assert.doesNotMatch(JSON.stringify(different), /private-/)
@@ -47,13 +47,13 @@ test("removing an unrelated field preserves the view and private formatting on t
 })
 
 test("losing a field used in a saved search still requires review", () => {
-    const replacement = workspaceV2DocumentSchema.parse(describeForModel(original))
+    const replacement = workspaceDocumentSchema.parse(describeForModel(original))
     replacement.queries[0]!.fields = ["y", "z"]
     retainPrivateColumns(original, replacement)
     assert.equal(losesTableSettings(original, replacement), true)
 })
 
-test("discard private status expressions and their labels before exposing historical layouts", () => {
+test("reject retired expressions and their private labels when reading stored layouts", () => {
     const table = original.components[0]!
     assert.equal(table.type, "table")
     const stored = {
@@ -65,10 +65,8 @@ test("discard private status expressions and their labels before exposing histor
             columns: [...table.columns!, { field: "flag", label: "private-header" }],
         }],
     }
-    const restored = storedWorkspaceDocumentSchema.parse(stored)
-    assert.deepEqual(restored, original)
-    for (const doc of [describeForModel(restored), versionLayout(restored).document]) {
-        assert.doesNotMatch(JSON.stringify(doc), /private-|flag/)
-    }
-    assert.ok(stored.components[0]!.computed.length)
+    assert.equal(storedWorkspaceDocumentSchema.safeParse(stored).success, false)
+    assert.equal(storedWorkspaceDocumentSchema.safeParse({
+        ...original, components: [{ ...table, computed: stored.components[0]!.computed }],
+    }).success, false)
 })

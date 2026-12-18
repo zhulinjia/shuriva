@@ -3,12 +3,15 @@ import { randomUUID } from "node:crypto"
 import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
 import { prepareSources } from "../../server/ai/generation-sources.js"
+import { checkDraft } from "../../server/ai/draft-validation.js"
+import { redactFilters } from "../../server/ai/workspace-filter-values.js"
 import { describeStatement } from "../../server/ai/tools/propose-sql.js"
 import { WorkspaceTools } from "../../server/ai/workspace-tools.js"
 import { createDatasourceModule } from "../../server/datasources/module.js"
 import { validateWorkspaceBindings } from "../../server/workspaces/runtime-validation.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { buildMetricQuery } from "../../shared/business-metric.js"
 import type { DatasourcePreferences } from "../../shared/schemas/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
@@ -107,6 +110,55 @@ test("tools find current field terms, return compact descriptions and disclose o
     ]), /处理环节|工单队列|已办结/)
 })
 
+test("metric discovery and AI candidate validation share the current scope and never project fixed conditions", async (t) => {
+    const { sourceId, rule, tools, target, prepare, save, change } = await setup(t)
+    const definition = { ...rule("结算余额", "amount"), metric: {
+        fn: "sum" as const, filters: [{ field: "tenant", operator: "eq" as const, value: "private-tenant" }],
+    } }
+    const semantics = [definition]
+    await save({ semantics })
+    async function inspect() {
+        const ai = await tools()
+        const response = ["describe_dataset", "get_business_rules"].map(name =>
+            ai.run(name, name === "get_business_rules" ? { ...target, field: "amount" } : target))
+        for (const item of response) {
+            assert.ok(item.ok)
+            assert.doesNotMatch(JSON.stringify(item.data), forbidden)
+        }
+        return response.map(item => JSON.stringify(item))
+    }
+    for (const output of await inspect()) {
+        assert.ok(output.includes(definition.id))
+        assert.match(output, /结算余额/)
+        assert.match(output, /"fn":"sum"/)
+    }
+    const query = buildMetricQuery(definition, sourceId, "balance")
+    const document = workspaceDocumentSchema.parse({ ...documentFor(sourceId), queries: [query],
+        components: [{ id: "card", title: "余额", type: "metric", field: "metricValue", queryId: query.id }] })
+    const prepared = await prepare()
+    validateWorkspaceBindings(document, prepared.bindings)
+    const before = redactFilters(document)
+    const check = (doc: unknown) => checkDraft(doc, before, prepared.bindings, { instruction: "修改标题" })
+    assert.ok("document" in check({ ...document, title: "换标题" }))
+    const dropped = { ...query, metricId: undefined }
+    assert.ok("issues" in check({ ...document, queries: [dropped] }))
+    assert.ok("issues" in check({ ...document, queries: [{ ...dropped, id: "other" }],
+        components: [{ ...document.components[0], queryId: "other" }] }))
+    const other = { ...query, metricId: randomUUID() }
+    assert.throws(() => validateWorkspaceBindings({ ...document, queries: [other] }, prepared.bindings))
+    await save({ semantics, aiScope: { mode: "selected", tables: [{ name: "records", columns: ["amount"] }] } })
+    assert.throws(() => prepared.assertScopeCurrent())
+    for (const output of await inspect()) assert.doesNotMatch(output, /结算余额|metricId/)
+    const restricted = await prepare()
+    assert.throws(() => validateWorkspaceBindings(document, restricted.bindings))
+    await save({ semantics: [{ ...definition, description: "private-notes" }, rule("forbidden-note", "amount")],
+        access: { tables: [{ name: "records", columns: [{ name: "amount", read: false, aggregate: true }] }] } })
+    for (const output of await inspect()) assert.ok(output.includes(definition.id))
+    await save({ semantics })
+    change("ALTER TABLE records ADD COLUMN created TEXT")
+    for (const output of await inspect()) assert.doesNotMatch(output, /结算余额|metricId/)
+})
+
 test("the tool directory and direct rule lookups both honor AI, read, masking and selection policies", async (t) => {
     const { target, rule, term, save, tools } = await setup(t)
     const excluded = ["name", "blocked", "ignored", "amount", "tenant"]
@@ -144,10 +196,10 @@ test("the tool directory and direct rule lookups both honor AI, read, masking an
     assert.equal(direct.run("get_business_rules", { ...target, sourceId: randomUUID() }).ok, false)
 })
 
-test("a saved v1 table receives default columns and sort restrictions without changing the document", async (t) => {
+test("a saved table receives default columns and sort restrictions without changing the document", async (t) => {
     const { sourceId, post, save } = await setup(t)
     const doc = workspaceDocumentSchema.parse(documentFor(sourceId))
-    assert.equal(doc.version, 1)
+    assert.equal(doc.version, 2)
     const saved = await post("/api/workspaces", doc)
     assert.equal(saved.statusCode, 201, saved.body)
     const { id, revision } = saved.json<{ id: string; revision: number }>()

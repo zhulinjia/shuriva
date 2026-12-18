@@ -1,4 +1,6 @@
+import { instance, ownerExited } from "./execution-owner.js"
 import { DatabaseInserts } from "./database-inserts.js"
+import { DATABASE_HISTORY_LIMIT, type DatabaseHistory } from "../../shared/schemas/database-history.js"
 import type { ReconcileInsert } from "../../shared/schemas/database.js"
 import { randomUUID } from "node:crypto"
 import { databaseStatusSchema, writeGrantSchema, type DatabaseApproval, type DatabaseStatus, type GrantInput, type DatabaseInput } from "../../shared/schemas/database.js"
@@ -25,23 +27,6 @@ type Entry = {
 
 function stale(): never { throw new ServiceError("conflict", "授权已失效或已使用，请核对执行状态。") }
 
-// The runtime start time also distinguishes a previous process assigned the same PID on restart.
-const instance = String(performance.timeOrigin)
-
-// Signal 0 only tests for existence. If we cannot establish that the owner exited,
-// the receipt must stay in progress, never become eligible for reconciliation.
-function ownerExited(pid: number | null, owner: string | null) {
-    if (pid === null) return true // legacy execution without an owner
-    if (pid === process.pid) return owner !== null && owner !== instance
-    if (pid <= 0) return false
-    try {
-        process.kill(pid, 0)
-        return false
-    } catch (error) {
-        return (error as NodeJS.ErrnoException).code === "ESRCH"
-    }
-}
-
 export class DatabaseLedger {
     private readonly inserts: DatabaseInserts
 
@@ -61,14 +46,16 @@ export class DatabaseLedger {
                 approval TEXT PRIMARY KEY REFERENCES database_approvals(id) ON DELETE CASCADE,
                 pid INTEGER NOT NULL, instance TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS database_workspace_history (
+                approval TEXT PRIMARY KEY REFERENCES database_approvals(id) ON DELETE CASCADE,
+                workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL CHECK(kind IN ('form','sql')), metadata_revision INTEGER NOT NULL,
+                grant_revision TEXT NOT NULL, created INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS database_history_by_workspace ON database_workspace_history(workspace_id, created);
             CREATE INDEX IF NOT EXISTS database_open_tasks ON database_approvals(source, state)
                 WHERE state IN ('executing','unknown')
         `)
-        // Preserve ownership when a directory created by the PID-only version is reopened.
-        storage.db.transaction(() => {
-            const hasInstance = storage.db.prepare("SELECT 1 FROM pragma_table_info('database_executors') WHERE name='instance'").get()
-            if (!hasInstance) storage.db.exec("ALTER TABLE database_executors ADD COLUMN instance TEXT")
-        }).immediate()
         this.inserts = new DatabaseInserts(storage)
     }
 
@@ -77,11 +64,11 @@ export class DatabaseLedger {
         this.sweep()
     }
 
-    usesDatasource(id: string) {
+    usesDatasource(id: string, passwordOnly = false) {
         return !!this.storage.db.prepare(`
             SELECT 1 FROM database_approvals WHERE source=? AND state IN ('executing','unknown')
-                AND (state='executing' OR operation='insert') LIMIT 1
-        `).get(id)
+                AND (state='executing' OR (operation='insert' AND ?=0)) LIMIT 1
+        `).get(id, Number(passwordOnly))
     }
 
     private recoverInterrupted() {
@@ -97,7 +84,7 @@ export class DatabaseLedger {
 
     private sweep() {
         const now = Date.now()
-        this.storage.db.prepare("UPDATE database_approvals SET state='expired', proposal=NULL WHERE state='pending' AND expires<=?").run(now)
+        this.storage.db.prepare("UPDATE database_approvals SET state='expired', proposal=NULL, updated=expires WHERE state='pending' AND expires<=?").run(now)
         this.storage.db.prepare("DELETE FROM database_approvals WHERE updated<? AND state NOT IN ('executing','unknown')").run(now - 90 * 86400000)
     }
 
@@ -133,7 +120,7 @@ export class DatabaseLedger {
         }).immediate()
     }
 
-    issue(intent: Intent, session: string, check: () => void) {
+    issue(intent: Intent, session: string, check: () => void, metadata?: number) {
         // Commit recovery even if this new request is rejected for overlapping an unresolved INSERT.
         if (intent.insertRows) this.recoverInterrupted()
         return this.storage.db.transaction(() => {
@@ -144,6 +131,16 @@ export class DatabaseLedger {
             const priorInsertAt = intent.insertRows && this.inserts.priorInsertAt(target, intent.insertRows)
             const highRisk = intent.highRisk || priorInsertAt !== undefined
             const ticket = this.issueTicket({ ...intent, highRisk }, session)
+            if (intent.input.workspace) {
+                if (metadata === undefined) stale()
+                const kind = "sql" in intent.input ? "sql" : "form"
+                const linked = this.storage.db.prepare(`
+                    INSERT INTO database_workspace_history (approval, workspace_id, kind, metadata_revision, grant_revision, created)
+                    SELECT a.id, ?, ?, ?, g.revision, a.created FROM database_approvals a
+                    JOIN database_grants g ON g.resource=a.target AND g.config IS NOT NULL WHERE a.id=?
+                `).run(intent.input.workspace.id, kind, metadata, ticket.executionId)
+                if (!linked.changes) stale()
+            }
             if (intent.insertRows) this.inserts.register(ticket.executionId, intent.insertRows)
             return { ...ticket, highRisk, priorInsertAt }
         }).immediate()
@@ -173,6 +170,24 @@ export class DatabaseLedger {
         this.recoverInterrupted()
         const { state, count } = this.entry(executionId, session)
         return databaseStatusSchema.parse({ executionId, state, count })
+    }
+
+    history(workspaceId: string, authorized: (source: string, metadata: number) => boolean) {
+        this.recover()
+        type Entry = DatabaseHistory[number] & { source: string; metadata: number }
+        const rows = this.storage.db.prepare<[string], Entry>(`
+            SELECT a.id AS executionId, a.state, a.count, a.operation, h.kind, a.created AS createdAt, a.updated AS updatedAt,
+                a.source, h.metadata_revision AS metadata
+            FROM database_workspace_history h JOIN database_approvals a ON a.id=h.approval
+            JOIN database_grants g ON g.resource=a.target AND g.revision=h.grant_revision AND g.config IS NOT NULL
+            WHERE h.workspace_id=? ORDER BY h.created DESC, h.rowid DESC
+        `).iterate(workspaceId)
+        const records: DatabaseHistory = []
+        for (const { source, metadata, ...record } of rows) {
+            if (authorized(source, metadata)) records.push(record)
+            if (records.length === DATABASE_HISTORY_LIMIT) break
+        }
+        return records
     }
 
     claim(approval: DatabaseApproval, session: string, cancel = false) {

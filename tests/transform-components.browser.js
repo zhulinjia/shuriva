@@ -5,7 +5,7 @@ const by = (scope, role, name) => scope.getByRole(role, { name, exact: true })
 const button = (scope, name) => by(scope, "button", name)
 const region = (scope, title) => by(scope, "region", title)
 const text = (scope, value) => scope.getByText(value, { exact: true })
-const headers = { "x-shuriva-request": "1", "x-shuriva-transforms": "4" }
+const headers = { "x-shuriva-request": "1", "x-shuriva-transforms": "5" }
 const tableSource = 'const 隐藏 = v => "=safe-" + v.length; // 保留原文'
 const namedFields = ["状态 标签", "id", "name", "index", "a", "b", "c", "d", "e", "f"]
 
@@ -586,11 +586,11 @@ async function protectedInputs(page, edit) {
     await edit.unchanged()
 }
 
-async function linkedTrial(page, origin, datasourceId) {
+async function independentTrial(page, origin, datasourceId) {
     const base = { datasourceId, table: "records" }
     const created = await page.request.post(origin + "/api/workspaces", {
         headers: { ...headers, origin }, data: {
-            title: "联动显示", version: 2,
+            title: "独立显示", version: 2,
             queries: [
                 { ...base, id: "rows", fields: ["id", "status", "name"] },
                 { ...base, id: "counts", fields: ["status", "n"], groupBy: ["status"], orderBy: { field: "n", direction: "desc" },
@@ -598,8 +598,8 @@ async function linkedTrial(page, origin, datasourceId) {
             ],
             components: [
                 { id: "source", type: "chart", chartType: "bar", queryId: "counts", xField: "status", yField: "n",
-                    title: "状态统计", links: ["target"] },
-                { id: "target", type: "table", queryId: "rows", title: "联动列表" },
+                    title: "状态统计" },
+                { id: "target", type: "table", queryId: "rows", title: "独立列表" },
                 { id: "selected", type: "detail", queryId: "rows", title: "资料", rowFrom: { componentId: "target", keyField: "id" } },
             ],
         },
@@ -609,12 +609,12 @@ async function linkedTrial(page, origin, datasourceId) {
     const edit = editor(page, origin + "/api/workspaces/" + initial.id, initial)
     await page.goto(origin + "/community?workspace=" + initial.id)
     await page.locator(".recharts-bar-rectangle path").first().click()
-    const table = region(page, "联动列表")
+    const table = region(page, "独立列表")
     await by(table, "cell", "Gamma").waitFor()
     await by(table, "cell", "Beta").waitFor()
-    await edit.open("联动列表", "name")
+    await edit.open("独立列表", "name")
     const fields = edit.dialog.getByLabel("目标字段", { exact: true })
-    assert.deepEqual(await fields.evaluate(el => Array.from(el.options, opt => opt.value)), ["name"])
+    assert.deepEqual(await fields.evaluate(el => Array.from(el.options, opt => opt.value)), ["id", "status", "name"])
     await edit.preview('row => row.status + "-" + row.name', "row")
     await edit.write(edit.activate)
     await by(table, "cell", "new-Alpha").waitFor()
@@ -699,8 +699,8 @@ export default async function transformComponents(page, origin) {
     console.log("Ten automatic inputs, scope switching, save, reload and page indices passed")
     await protectedInputs(page, edit)
     console.log("Protected inputs and automatic restoration after removing a sibling script passed")
-    await linkedTrial(page, origin, initial.document.queries[0].datasourceId)
-    console.log("Linked display trial, protected targets and clearing chart selection passed")
+    await independentTrial(page, origin, initial.document.queries[0].datasourceId)
+    console.log("Independent table script trial and unchanged chart scope passed")
     await dynamicQuery(page, origin, initial.document.queries[0].datasourceId)
     console.log("Adding, reordering and removing query fields without retrial passed for both saved scripts")
     const info = await (await page.request.get(origin + "/test-info")).json()

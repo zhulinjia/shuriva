@@ -55,7 +55,7 @@ export default function BoundChart({ component, query, source, context, commitCh
         pending: result.pending || prior.pending, refreshing: result.refreshing || prior.refreshing,
         refresh: () => { result.refresh(); prior.refresh() },
     }
-    return <blockRegistry.chart pendingScript={pendingScript} document={context.document.version === 2 ? context.document : undefined}
+    return <blockRegistry.chart pendingScript={pendingScript} document={context.document}
         onPoint={onPoint} comparison={comparison} commitChart={commitChart} readOnly={context.scope.kind === "version"} component={component} query={query} source={source} result={combined}
         time={timed ? time : undefined} window={calendar} today={today}
         changeTime={timed && context.scope.kind !== "version" ? changeTime : undefined} />

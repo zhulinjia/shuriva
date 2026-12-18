@@ -1,3 +1,4 @@
+import { workspaceRuntimeParamsSchema } from "../../shared/schemas/workspace.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -9,7 +10,7 @@ import { automaticTransformInputs, projectedFingerprint, transformProjection } f
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import type { FieldAccess } from "../../shared/schemas/source-access.js"
 import { exportRequestSchema, refundRequestSchema } from "../../shared/schemas/workflow.js"
-import { chartLinkBudget, linkedTransformLocks, workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { chartLinkBudget, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { workflowPageParams } from "../../src/app/community/workspaces/runtime/workflow-page.js"
 import { pivotAxes, recordPage } from "../../src/components/workspace-blocks/records/record-page.js"
 import { tableDecisions } from "../../src/components/workspace-blocks/table/cells/display-page.js"
@@ -27,23 +28,23 @@ const sources = {
 }
 const rows = { id: "rows", datasourceId: id, table: table.name, fields: columns.map(c => c.name) }
 const list = { id: "list", title: "订单", queryId: rows.id, type: "table" }
-const current = workspaceV2DocumentSchema.parse({ version: 2, title: "日报", queries: [rows], components: [list] })
+const current = workspaceDocumentSchema.parse({ version: 2, title: "日报", queries: [rows], components: [list] })
 const chart = { id: "extra", type: "chart", title: "金额", queryId: rows.id, chartType: "bar", xField: "zone", yField: "amount" }
 
 const fixed = { field: "amount", operator: "gte", value: 3 }
 const byZone = { ...rows, id: "zones", fields: ["zone", "total"], groupBy: ["zone"], filters: [fixed],
     aggregates: [{ fn: "sum", field: "amount", as: "total" }] }
-const linked = { ...chart, queryId: byZone.id, yField: "total", links: [list.id], pageFilters: [
+const summaryChart = { ...chart, queryId: byZone.id, yField: "total", pageFilters: [
     { id: "amounts", field: "amount", label: "金额", operator: "range", valueType: "integer" },
 ] }
 const pivot = { ...list, recordView: { kind: "pivot", rowField: "zone", columnField: "channel", valueField: "total" } }
 const matrix = { ...byZone, id: rows.id, fields: ["zone", "channel", "total"], groupBy: ["zone", "channel"] }
-const linkedPage = workspaceV2DocumentSchema.parse({
-    ...current, queries: [byZone, matrix], components: [linked, pivot],
+const report = workspaceDocumentSchema.parse({
+    ...current, queries: [byZone, matrix], components: [summaryChart, pivot],
 })
 
 test("pivot axes accept consistent script labels but never expose original keys or merge ambiguous groups", () => {
-    const query = linkedPage.queries[1]!
+    const query = report.queries[1]!
     const data = [
         { zone: "网店", channel: "opaque-first", total: 5 },
         { zone: "北", channel: "opaque-first", total: 8 },
@@ -78,8 +79,8 @@ test("pivot axes accept consistent script labels but never expose original keys 
     assert.equal(pivotAxes(expired)(0, target), undefined)
 })
 
-test("a linked pivot honors both group fields, its aggregate input and protected script targets", () => {
-    const validate = (...fields: FieldAccess[]) => validateWorkspaceBindings(linkedPage, new Map([[id, {
+test("a pivot honors both group fields and its own aggregate and script permissions", () => {
+    const validate = (...fields: FieldAccess[]) => validateWorkspaceBindings(report, new Map([[id, {
         engine: "sqlite" as const, tables: [table], primaryKeyTables: [table],
         access: { tables: [{ name: table.name, columns: fields }] },
     }]]))
@@ -88,31 +89,35 @@ test("a linked pivot honors both group fields, its aggregate input and protected
         { name: "zone", filter: false }, { name: "channel", filter: false },
         { name: "amount", aggregate: false }, { name: "amount", filter: false },
     ]) assert.throws(() => validate(field), { code: "forbidden" })
-    const component = linkedPage.components[1]
+    const component = report.components[1]
     assert.ok(component?.type === "table")
-    const query = linkedPage.queries[1]!
+    const query = report.queries[1]!
     const projection = resolveQueryTable(query, [table], "sqlite")
     const access = { tables: [{ name: table.name, columns: [{ name: "amount", script: false }] }] }
     const scope = transformProjection(component, query, "sqlite", projection,
-        field => canUseOutput(access, query, field, "script", projection), linkedTransformLocks(linkedPage, component))
+        field => canUseOutput(access, query, field, "script", projection))
     const spec = { version: 1, kind: "browser-js", target: "channel", scope: "row", output: "text" } as const
     assert.doesNotThrow(() => projectedFingerprint(scope, spec))
     assert.deepEqual(automaticTransformInputs(scope, spec.target, spec.scope), ["channel", "zone"])
-    for (const target of ["zone", "total"]) {
-        assert.throws(() => projectedFingerprint(scope, { ...spec, target }), { reason: "workspace_transform_binding" })
-    }
+    assert.doesNotThrow(() => projectedFingerprint(scope, { ...spec, target: "zone" }))
+    assert.throws(() => projectedFingerprint(scope, { ...spec, target: "total" }), { reason: "workspace_transform_binding" })
 })
 
-test("saved pivot searches reserve the source chart range and dimension, counting only the largest source", () => {
+test("saved pivot searches reserve only their own predicates unless opened as private chart details", () => {
     const view = { name: "查找区域", columns: [{ field: "zone", order: 0 }], options: { search: { fields: ["zone"], value: "A" } } }
-    const page = (n: number) => workspaceV2DocumentSchema.safeParse({
+    const page = (n: number, privateTable = false) => workspaceDocumentSchema.safeParse({
         ...current, queries: [byZone, { ...matrix, filters: Array(n).fill(fixed) }],
-        components: [linked, { ...linked, id: "second", pageFilters: undefined }, { ...pivot, views: [view] }],
+        components: [summaryChart, { ...summaryChart, id: "second", pageFilters: undefined }, { ...pivot, views: [view],
+            ...(privateTable && { subview: { ownerId: summaryChart.id, event: "point", mode: "drawer", title: "指标详情" } }) }],
     })
-    const exact = page(15)
+    const independent = page(19)
+    assert.ok(independent.success)
+    assert.equal(chartLinkBudget(independent.data, list.id), 0)
+    assert.ok(!page(20).success)
+    const exact = page(15, true)
     assert.ok(exact.success)
     assert.equal(chartLinkBudget(exact.data, list.id), 4)
-    assert.ok(!page(16).success)
+    assert.ok(!page(16, true).success)
 })
 
 test("workflow parameters emitted after clearing a filter pass both wire schemas and never drop active restrictions", () => {
@@ -123,7 +128,7 @@ test("workflow parameters emitted after clearing a filter pass both wire schemas
     assert.deepEqual(params.table, { pageSize: 25 })
     assert.ok(exportRequestSchema.safeParse({ ...request, params }).success)
     assert.ok(refundRequestSchema.safeParse({ ...request, params, key: 26 }).success)
-    assert.equal(workflowPageParams({ table, search: { field: "zone", value: "A" } }), undefined)
+    assert.equal(workspaceRuntimeParamsSchema.safeParse({ table, search: { field: "zone", value: "A" } }).success, false)
     assert.equal(workflowPageParams({ table, link: { componentId: "chart", value: "A" } }), undefined)
     assert.equal(workflowPageParams({ table, parent: { key: 26 } }), undefined)
     assert.equal(workflowPageParams({ table: { ...table, search: { fields: ["zone"], value: "A" } } }), undefined)

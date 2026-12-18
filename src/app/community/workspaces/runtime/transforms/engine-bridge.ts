@@ -7,12 +7,7 @@ const bootstrap = `
     const parse = JSON.parse, encode = JSON.stringify
     const getPrototype = Object.getPrototypeOf, functionPrototype = Function.prototype
     const finite = Number.isFinite
-    // A legacy script may install its approved entry indirectly. Check the
-    // actual guest binding before accepting any inferred function handle.
-    const entry = candidate => {
-        const fn = typeof transform === "undefined" ? candidate : transform
-        return typeof fn === "function" && getPrototype(fn) === functionPrototype ? fn : null
-    }
+    const entry = fn => typeof fn === "function" && getPrototype(fn) === functionPrototype ? fn : null
     functionPrototype.constructor = undefined
     delete getPrototype(function*(){}).constructor
     delete getPrototype(async()=>{}).constructor

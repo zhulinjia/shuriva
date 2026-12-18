@@ -35,7 +35,6 @@ export class NoteService {
         const saved = workspace(id)
         if (saved.revision !== revision) throw new ServiceError("conflict", "工作台已变更，请刷新后重新预检。", "workspace_revision_conflict")
         const document = saved.document
-        if (document.version !== 2) denied()
         const binding = document.actions?.find((item) => item.id === actionId)
         if (binding?.operation !== "support.note.update") denied()
         const { target, policy: stamp } = policy.authorize(triggerQuery(document, binding), binding)

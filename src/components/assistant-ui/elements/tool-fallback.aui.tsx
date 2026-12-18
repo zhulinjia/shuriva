@@ -1,15 +1,14 @@
 "use client";
 
 import { memo, useLayoutEffect, useRef, useState } from "react"
-import { AlertCircleIcon, CheckIcon, ChevronDownIcon, LoaderIcon, XCircleIcon } from "lucide-react"
+import { ToolFallbackTrigger } from "./tool-fallback-trigger"
 import {
-    useToolCallElapsed,
     type ToolCallMessagePart,
     type ToolCallMessagePartStatus,
     type ToolCallMessagePartComponent,
 } from "@assistant-ui/react"
 import { cn } from "@/lib/utils"
-import { CollapsibleContent, CollapsibleTrigger } from "./collapsible-root"
+import { CollapsibleContent } from "./collapsible-root"
 import { ToolCollapsibleRoot, type ToolCollapsibleRootProps } from "./tool-collapsible-root"
 import { formatUnknownValue, offersInterruptAction } from "./tool-fallback-helpers"
 import { ToolFallbackApproval } from "./tool-fallback-approval"
@@ -25,114 +24,6 @@ function ToolFallbackRoot({ className, ...props }: ToolFallbackRootProps) {
             {...props}
         />
     )
-}
-
-type ToolStatus = ToolCallMessagePartStatus["type"];
-
-const statusIconMap: Record<ToolStatus, React.ElementType> = {
-  running: LoaderIcon,
-  complete: CheckIcon,
-  incomplete: XCircleIcon,
-  "requires-action": AlertCircleIcon,
-};
-
-const formatToolDuration = (ms: number) => {
-  if (ms < 1000) return "<1s";
-  const seconds = ms / 1000;
-  if (seconds < 10) return `${(Math.floor(seconds * 10) / 10).toFixed(1)}s`;
-  if (seconds < 60) return `${Math.floor(seconds)}s`;
-  return `${Math.floor(seconds / 60)}m ${Math.floor(seconds % 60)}s`;
-};
-
-function ToolFallbackDuration({
-  className,
-  ...props
-}: React.ComponentProps<"span">) {
-  const elapsedMs = useToolCallElapsed();
-  if (elapsedMs === undefined) return null;
-
-  return (
-    <span
-      data-slot="tool-fallback-duration"
-      className={cn(
-        "aui-tool-fallback-duration text-muted-foreground text-xs tabular-nums",
-        className,
-      )}
-      {...props}
-    >
-      {formatToolDuration(elapsedMs)}
-    </span>
-  );
-}
-
-function ToolFallbackTrigger({
-  toolName,
-  status,
-  responseDeliveryStatus,
-  className,
-  ...props
-}: React.ComponentProps<typeof CollapsibleTrigger> & {
-  toolName: string;
-  status?: ToolCallMessagePartStatus;
-  responseDeliveryStatus?: ToolCallMessagePart["responseDeliveryStatus"];
-}) {
-  const statusType = status?.type ?? "complete";
-  const isRunning = statusType === "running";
-  const isCancelled =
-    status?.type === "incomplete" && status.reason === "cancelled";
-
-  const Icon = statusIconMap[statusType];
-  const label =
-    responseDeliveryStatus === "queued"
-      ? "Reply queued, not sent yet"
-      : statusType === "running"
-        ? "Running tool"
-        : statusType === "requires-action"
-          ? "Waiting on tool"
-          : statusType === "incomplete"
-            ? `${isCancelled ? "Cancelled" : "Failed"} tool`
-            : "Used tool";
-
-  return (
-    <CollapsibleTrigger
-      data-slot="tool-fallback-trigger"
-      className={cn(
-        "aui-tool-fallback-trigger group/trigger text-muted-foreground hover:text-foreground flex w-fit max-w-full origin-left items-center gap-2 py-1.5 text-sm transition-[color,scale] active:scale-[0.98]",
-        className,
-      )}
-      {...props}
-    >
-      <Icon
-        data-slot="tool-fallback-trigger-icon"
-        className={cn(
-          "aui-tool-fallback-trigger-icon size-4 shrink-0",
-          isCancelled && "text-muted-foreground",
-          isRunning && "animate-spin [animation-duration:0.6s]",
-        )}
-      />
-      <span
-        data-slot="tool-fallback-trigger-label"
-        className={cn(
-          "aui-tool-fallback-trigger-label-wrapper inline-block min-w-0 text-start leading-none wrap-anywhere",
-          isCancelled && "text-muted-foreground line-through",
-          isRunning && "shimmer motion-reduce:animate-none",
-        )}
-      >
-        {label}: <b>{toolName}</b>
-      </span>
-      <ToolFallbackDuration />
-      <ChevronDownIcon
-        data-slot="tool-fallback-trigger-chevron"
-        className={cn(
-          "aui-tool-fallback-trigger-chevron size-4 shrink-0",
-          "transition-transform duration-(--animation-duration) ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none",
-          "-rotate-90",
-          "group-data-open/trigger:rotate-0",
-          "group-data-panel-open/trigger:rotate-0",
-        )}
-      />
-    </CollapsibleTrigger>
-  );
 }
 
 function ToolFallbackContent({
@@ -250,32 +141,11 @@ function ToolFallbackError({
   );
 }
 
-const ToolFallbackImpl: ToolCallMessagePartComponent = ({
-  toolName,
-  argsText,
-  result,
-  status,
-  responseDeliveryStatus,
-  addResult,
-  resume,
-  interrupt,
-  approval,
-  respondToApproval,
-}) => {
-  const isCancelled =
-    status?.type === "incomplete" && status.reason === "cancelled";
+function useApprovalFocusReturn(
+  approval: ToolCallMessagePart["approval"],
+  status: ToolCallMessagePartStatus | undefined,
+) {
   const isRequiresAction = status?.type === "requires-action";
-  const shouldRenderApproval =
-    approval != null ||
-    (isRequiresAction && offersInterruptAction(status, approval, interrupt));
-
-  const [open, setOpen] = useState(isRequiresAction);
-  const [prevRequiresAction, setPrevRequiresAction] =
-    useState(isRequiresAction);
-  if (isRequiresAction !== prevRequiresAction) {
-    setPrevRequiresAction(isRequiresAction);
-    if (isRequiresAction) setOpen(true);
-  }
   const approvalHadFocusRef = useRef(false);
   const approvalElementRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -302,6 +172,58 @@ const ToolFallbackImpl: ToolCallMessagePartComponent = ({
     }
   }, [approval, isRequiresAction, status?.type]);
 
+  return {
+    onFocusCapture(event: React.FocusEvent<HTMLDivElement>) {
+      const root = event.currentTarget.closest(
+        '[data-slot="tool-fallback-root"]',
+      );
+      triggerRef.current =
+        root?.querySelector<HTMLButtonElement>(
+          '[data-slot="tool-fallback-trigger"]',
+        ) ?? null;
+      approvalElementRef.current = event.currentTarget;
+      approvalHadFocusRef.current = true;
+    },
+    onBlurCapture(event: React.FocusEvent<HTMLDivElement>) {
+      const relatedTarget = event.relatedTarget;
+      const stillFocused = relatedTarget
+        ? event.currentTarget.contains(relatedTarget as Node)
+        : event.currentTarget.contains(
+            event.currentTarget.ownerDocument.activeElement,
+          );
+      if (!stillFocused) approvalHadFocusRef.current = false;
+    },
+  };
+}
+
+const ToolFallbackImpl: ToolCallMessagePartComponent = ({
+  toolName,
+  argsText,
+  result,
+  status,
+  responseDeliveryStatus,
+  addResult,
+  resume,
+  interrupt,
+  approval,
+  respondToApproval,
+}) => {
+  const isCancelled =
+    status?.type === "incomplete" && status.reason === "cancelled";
+  const isRequiresAction = status?.type === "requires-action";
+  const shouldRenderApproval =
+    approval != null ||
+    (isRequiresAction && offersInterruptAction(status, approval, interrupt));
+
+  const [open, setOpen] = useState(isRequiresAction);
+  const [prevRequiresAction, setPrevRequiresAction] =
+    useState(isRequiresAction);
+  if (isRequiresAction !== prevRequiresAction) {
+    setPrevRequiresAction(isRequiresAction);
+    if (isRequiresAction) setOpen(true);
+  }
+  const focusHandlers = useApprovalFocusReturn(approval, status);
+
   return (
     <ToolFallbackRoot open={open} onOpenChange={setOpen}>
       <ToolFallbackTrigger
@@ -323,26 +245,7 @@ const ToolFallbackImpl: ToolCallMessagePartComponent = ({
             approval={approval}
             respondToApproval={respondToApproval}
             status={status}
-            onFocusCapture={(event) => {
-              const root = event.currentTarget.closest(
-                '[data-slot="tool-fallback-root"]',
-              );
-              triggerRef.current =
-                root?.querySelector<HTMLButtonElement>(
-                  '[data-slot="tool-fallback-trigger"]',
-                ) ?? null;
-              approvalElementRef.current = event.currentTarget;
-              approvalHadFocusRef.current = true;
-            }}
-            onBlurCapture={(event) => {
-              const relatedTarget = event.relatedTarget;
-              const stillFocused = relatedTarget
-                ? event.currentTarget.contains(relatedTarget as Node)
-                : event.currentTarget.contains(
-                    event.currentTarget.ownerDocument.activeElement,
-                  );
-              if (!stillFocused) approvalHadFocusRef.current = false;
-            }}
+            {...focusHandlers}
           />
         )}
         <ToolFallbackResult result={result} />

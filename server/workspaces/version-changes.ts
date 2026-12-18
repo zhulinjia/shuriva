@@ -1,5 +1,6 @@
+import { operationChanges, queryBindingChange } from "../../shared/workspace-binding-changes.js"
 import { subviewOf } from "../../shared/workspace-subviews.js"
-import { describeWidthChange } from "../../shared/workspace-layout.js"
+import { describeLayoutChange } from "../../shared/workspace-layout.js"
 import { columnChanges, tableFormatLabels as formats } from "../../shared/table-presentation.js"
 import { isDeepStrictEqual as same } from "node:util"
 import type { WorkspaceDocument, WorkspaceQuery, WorkspaceTableColumn } from "../../shared/schemas/workspace.js"
@@ -55,7 +56,8 @@ function sort(order: WorkspaceQuery["orderBy"]) {
 }
 
 function queryChanges(before: WorkspaceQuery, after: WorkspaceQuery, report: Report) {
-    if (before.sql !== after.sql) report(after.sql ? "修改了 SQL 查询" : "改用结构化查询")
+    const binding = queryBindingChange(before, after)
+    if (binding) report(binding)
     if (before.datasourceId !== after.datasourceId) report("切换了数据源")
     if (before.table !== after.table) report(`数据表从 ${versionLabel(before.table)} 改为 ${versionLabel(after.table)}`)
     if (!same(before.fields, after.fields)) {
@@ -78,9 +80,11 @@ function queryChanges(before: WorkspaceQuery, after: WorkspaceQuery, report: Rep
 }
 
 function tableChanges(before: Table, after: Table, oldFields: string[], newFields: string[], report: Report) {
+    if (!same(before.recordView, after.recordView)) report("调整了记录展示方式")
+    if (!same(before.form, after.form)) report("调整了记录操作表单，未执行写入")
     const columns = (items: WorkspaceTableColumn[] = []) => new Map(items.map((column) => [column.field, column]))
-    const oldColumns = columns("columns" in before ? before.columns : undefined)
-    const newColumns = columns("columns" in after ? after.columns : undefined)
+    const oldColumns = columns(before.columns)
+    const newColumns = columns(after.columns)
     for (const field of new Set([...oldColumns.keys(), ...newColumns.keys()])) {
         // Adding or removing a field is already reported by the query diff.
         if (!oldFields.includes(field) || !newFields.includes(field)) continue
@@ -95,8 +99,8 @@ function tableChanges(before: Table, after: Table, oldFields: string[], newField
         for (const change of columnChanges(prior, next)) report(`「${to}」${change}`)
     }
     if (!same("views" in before && before.views, "views" in after && after.views)) report("修改了表格视图")
-    const oldControls = "controls" in before ? before.controls ?? [] : []
-    const newControls = "controls" in after ? after.controls ?? [] : []
+    const oldControls = before.controls ?? []
+    const newControls = after.controls ?? []
     for (const control of oldControls) {
         if (!newControls.some((item) => item.id === control.id)) report(`移除筛选控件「${versionLabel(control.label)}」`)
     }
@@ -166,11 +170,7 @@ function analysisChanges(before: ChartAnalysis = {}, after: ChartAnalysis = {}, 
     if (changed.length) report("调整了" + changed.map((key) => names[key]).join("、"))
 }
 
-function componentChanges(before: Component, after: Component, report: Report) {
-    const widthChange = describeWidthChange(before, after)
-    if (widthChange) report(widthChange)
-    if (before.type !== after.type) report(`从${components[before.type]}改为${components[after.type]}`)
-    if (before.title !== after.title) report(`改名为「${versionLabel(after.title)}」`)
+function scriptChanges(before: Component, after: Component, report: Report) {
     const oldScripts = "transforms" in before ? before.transforms ?? [] : []
     const scripts = "transforms" in after ? after.transforms ?? [] : []
     for (const item of scripts) {
@@ -180,6 +180,27 @@ function componentChanges(before: Component, after: Component, report: Report) {
     for (const item of oldScripts) {
         if (!scripts.some((other) => other.target === item.target)) report(`移除了「${versionLabel(item.target)}」的组件脚本`)
     }
+}
+
+type Chart = Extract<Component, { type: "chart" }>
+
+function chartChanges(before: Chart, after: Chart, report: Report) {
+    chartTimeChanges(before.time, after.time, report)
+    appearanceChanges(before.appearance, after.appearance, report)
+    analysisChanges(before.analysis, after.analysis, report)
+    seriesChanges(before.series, after.series, report)
+    if (before.splitBy !== after.splitBy) report(after.splitBy ? "按 " + versionLabel(after.splitBy) + " 拆分系列" : "取消按维度拆分系列")
+    if (before.chartType !== after.chartType) report("改为" + chartTypeNames[after.chartType])
+    if (before.xField !== after.xField) report(`横轴改为 ${versionLabel(after.xField)}`)
+    if (before.yField !== after.yField) report(`纵轴改为 ${versionLabel(after.yField)}`)
+}
+
+function componentChanges(before: Component, after: Component, report: Report) {
+    const layoutChange = describeLayoutChange(before, after)
+    if (layoutChange) report(layoutChange)
+    if (before.type !== after.type) report(`从${components[before.type]}改为${components[after.type]}`)
+    if (before.title !== after.title) report(`改名为「${versionLabel(after.title)}」`)
+    scriptChanges(before, after, report)
     if (before.type === "placeholder" || after.type === "placeholder") {
         if (before.type === "placeholder" && after.type === "placeholder" &&
             before.description !== after.description) report("更新了组件说明")
@@ -200,33 +221,18 @@ function componentChanges(before: Component, after: Component, report: Report) {
     if (before.type === "detail" && after.type === "detail" &&
         !same("rowFrom" in before && before.rowFrom, "rowFrom" in after && after.rowFrom)) report("调整了详情关联")
     if (before.type === "chart" && after.type === "chart") {
-        chartTimeChanges(before.time, after.time, report)
-        appearanceChanges(before.appearance, after.appearance, report)
-        analysisChanges(before.analysis, after.analysis, report)
-        if (!same(before.links, after.links)) report(after.links ? `调整了图表联动，现有 ${after.links.length} 个目标` : "取消图表联动")
-        seriesChanges(before.series, after.series, report)
-        if (before.splitBy !== after.splitBy) report(after.splitBy ? "按 " + versionLabel(after.splitBy) + " 拆分系列" : "取消按维度拆分系列")
-        if (before.chartType !== after.chartType) report("改为" + chartTypeNames[after.chartType])
-        if (before.xField !== after.xField) report(`横轴改为 ${versionLabel(after.xField)}`)
-        if (before.yField !== after.yField) report(`纵轴改为 ${versionLabel(after.yField)}`)
+        chartChanges(before, after, report)
     }
     if (before.type === "count" && after.type === "count") {
         if (!same(before.display, after.display)) report("调整了计数卡的显示设置")
         filterChanges(before.filters, after.filters, (item) => report(`计数条件${item}`))
-        if (!same(before.filtersFrom, after.filtersFrom)) report("更改了共享筛选")
     }
 }
 
-export function describeVersionChanges(before: WorkspaceDocument, after: WorkspaceDocument): string[] {
-    if (same(before, after)) return []
-    const changes: string[] = []
-    const add = (text: string) => changes.push(text.length <= 240 ? text : text.slice(0, 239).replace(/[\uD800-\uDBFF]$/, "") + "…")
-    if (before.title !== after.title) add(`工作台标题从「${versionLabel(before.title)}」改为「${versionLabel(after.title)}」`)
-    if (before.description !== after.description) add("更新了工作台说明")
-    const oldComponents = new Map(before.components.map((item) => [item.id, item]))
-    const newComponents = new Map(after.components.map((item) => [item.id, item]))
-    const oldActions = before.version === 2 ? before.actions ?? [] : []
-    const newActions = after.version === 2 ? after.actions ?? [] : []
+function actionChanges(before: WorkspaceDocument, after: WorkspaceDocument, oldComponents: Map<string, Component>,
+    newComponents: Map<string, Component>, add: Report) {
+    const oldActions = before.actions ?? []
+    const newActions = after.actions ?? []
     for (const item of oldActions) {
         if (!newActions.some((next) => next.id === item.id && next.operation === item.operation)) {
             const name = oldComponents.get(item.trigger.componentId)?.title ?? "表格"
@@ -238,6 +244,24 @@ export function describeVersionChanges(before: WorkspaceDocument, after: Workspa
         const name = newComponents.get(action.trigger.componentId)?.title ?? "表格"
         add(`「${versionLabel(name)}」${prior ? "重新绑定" : "新增"}操作「${actions[action.operation]}」`)
     }
+}
+
+function layoutChanges(old: Component, item: Component, report: Report) {
+    if (!same("kpi" in old ? old.kpi : undefined, "kpi" in item ? item.kpi : undefined)) report("调整了指标分析或明细入口")
+    if (!same("sections" in old ? old.sections : undefined, "sections" in item ? item.sections : undefined)) report("调整了详情分组或字段显示")
+    if (!same("pageFilters" in old ? old.pageFilters : undefined, "pageFilters" in item ? item.pageFilters : undefined)) report("调整了页面筛选")
+    if (!same("panel" in old ? old.panel : undefined, "panel" in item ? item.panel : undefined)) report("调整了分组或页面说明")
+}
+
+export function describeVersionChanges(before: WorkspaceDocument, after: WorkspaceDocument): string[] {
+    if (same(before, after)) return []
+    const changes: string[] = []
+    const add = (text: string) => changes.push(text.length <= 240 ? text : text.slice(0, 239).replace(/[\uD800-\uDBFF]$/, "") + "…")
+    if (before.title !== after.title) add(`工作台标题从「${versionLabel(before.title)}」改为「${versionLabel(after.title)}」`)
+    if (before.description !== after.description) add("更新了工作台说明")
+    const oldComponents = new Map(before.components.map((item) => [item.id, item]))
+    const newComponents = new Map(after.components.map((item) => [item.id, item]))
+    actionChanges(before, after, oldComponents, newComponents, add)
     if (!same([...oldComponents.keys()].filter((id) => newComponents.has(id)), [...newComponents.keys()].filter((id) => oldComponents.has(id)))) {
         add("调整了组件顺序")
     }
@@ -246,6 +270,7 @@ export function describeVersionChanges(before: WorkspaceDocument, after: Workspa
         if (view && !newComponents.has(item.id)) add(`移除「${versionLabel(oldComponents.get(view.ownerId)?.title ?? item.title)}」的明细入口`)
         else if (!newComponents.has(item.id)) add(`移除${components[item.type]}「${versionLabel(item.title)}」`)
     }
+    for (const change of operationChanges(before, after)) add(change)
     const oldQueries = new Map(before.queries.map((item) => [item.id, item]))
     const newQueries = new Map(after.queries.map((item) => [item.id, item]))
     for (const item of after.components) {
@@ -261,13 +286,8 @@ export function describeVersionChanges(before: WorkspaceDocument, after: Workspa
         }
         const report = (change: string) => add(`「${versionLabel(old.title)}」${change}`)
         componentChanges(old, item, report)
-        if (!same("kpi" in old ? old.kpi : undefined, "kpi" in item ? item.kpi : undefined)) report("调整了指标分析或明细入口")
-        if (!same("sections" in old ? old.sections : undefined, "sections" in item ? item.sections : undefined)) report("调整了详情分组或字段显示")
-        if (!same("pageFilters" in old ? old.pageFilters : undefined, "pageFilters" in item ? item.pageFilters : undefined)) report("调整了页面筛选")
-        if (!same("panel" in old ? old.panel : undefined, "panel" in item ? item.panel : undefined)) report("调整了分组或页面说明")
+        layoutChanges(old, item, report)
         if (old.type === "table" && item.type === "table") {
-            if (!same("recordView" in old ? old.recordView : undefined, "recordView" in item ? item.recordView : undefined)) report("调整了记录展示方式")
-            if (!same("form" in old ? old.form : undefined, "form" in item ? item.form : undefined)) report("调整了记录操作表单，未执行写入")
             tableChanges(old, item, oldQueries.get(old.queryId)?.fields ?? [], newQueries.get(item.queryId)?.fields ?? [], report)
         }
     }
@@ -280,9 +300,6 @@ export function describeVersionChanges(before: WorkspaceDocument, after: Workspa
         const name = versionLabel(target?.title ?? query.table)
         if (!prior) add(`「${name}」新增查询，读取 ${versionLabel(query.table)}，每页 ${query.limit} 条`)
         else queryChanges(prior, query, (change) => add(`「${name}」${change}`))
-    }
-    if (JSON.stringify(before.version === 2 && before.sqlActions) !== JSON.stringify(after.version === 2 && after.sqlActions)) {
-        add("修改了数据库操作模板，未执行写入")
     }
     if (!changes.length) add("更新了工作台配置")
     if (changes.length > 40) changes.splice(39, changes.length - 39, `另有 ${changes.length - 39} 项修改`)

@@ -7,7 +7,7 @@ import { matchesPlan } from "../../server/ai/edit-result.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { chartTypeNames, type ChartType } from "../../shared/schemas/workspace-blocks/chart.js"
 import { editCatalog } from "../../shared/schemas/workspace-blocks/capabilities.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
@@ -26,10 +26,10 @@ const source = {
 const query = { id: "q", datasourceId: id, table: "data", fields: ["step", "users", "orders", "region"],
     filters: [{ field: "region", operator: "eq", value: "private-region" }] }
 const chart = { id: "trend", title: "分析", type: "chart", chartType: "line", queryId: "q", xField: "step", yField: "users" }
-const document = (config: object = {}) => workspaceV2DocumentSchema.parse({
+const document = (config: object = {}) => workspaceDocumentSchema.parse({
     version: 2, title: "图表", components: [{ ...chart, ...config }], queries: [query],
 })
-const split = workspaceV2DocumentSchema.parse({
+const split = workspaceDocumentSchema.parse({
     version: 2, title: "图表", components: [{ ...chart, splitBy: "region", yField: "total" }],
     queries: [{ ...query, groupBy: ["step", "region"], fields: ["step", "region", "total"],
         aggregates: [{ field: "users", fn: "sum", as: "total" }] }],

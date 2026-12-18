@@ -1,7 +1,9 @@
+import { preflightEdit } from "../../server/ai/edit-preflight.js"
+import { editPlanSchema } from "../../server/ai/schemas/edit-plan.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { availableEdits, supportsEdit, type EditCapability } from "../../shared/schemas/workspace-blocks/capabilities.js"
 
 const datasourceId = randomUUID()
@@ -16,7 +18,7 @@ const chart = {
     queryId: groups.id, xField: "region", yField: "total",
 }
 
-function check(document: ReturnType<typeof workspaceV2DocumentSchema.parse>, id: string,
+function check(document: ReturnType<typeof workspaceDocumentSchema.parse>, id: string,
     expected: Partial<Record<EditCapability, boolean>>) {
     const component = document.components.find(item => item.id === id)
     assert.ok(component)
@@ -30,7 +32,7 @@ function check(document: ReturnType<typeof workspaceV2DocumentSchema.parse>, id:
 
 test("ordinary and aggregated tables advertise edits for their own query shape", () => {
     const summary = { ...table, id: "summary", title: "地区汇总", queryId: groups.id }
-    const document = workspaceV2DocumentSchema.parse({
+    const document = workspaceDocumentSchema.parse({
         version: 2, title: "会员", queries: [rows, groups], components: [summary, table],
     })
     check(document, table.id, { addRowDetail: true, appendFields: true, form: true })
@@ -50,7 +52,7 @@ test("a related child table and a row detail expose only their supported interac
         id: "detail", type: "detail", title: "会员详情", queryId: rows.id,
         rowFrom: { componentId: table.id, keyField: "id" },
     }
-    const document = workspaceV2DocumentSchema.parse({
+    const document = workspaceDocumentSchema.parse({
         version: 2, title: "会员与订单", queries: [rows, orders], components: [table, child, detail],
     })
     check(document, child.id, { form: false, appendFields: false, addView: false, addRowDetail: false, columns: true })
@@ -70,10 +72,30 @@ test("chart capabilities distinguish a grouped category, a time axis and a scrip
             digest: "d".repeat(43), bindingFingerprint: "f".repeat(43),
         }],
     }
-    const document = workspaceV2DocumentSchema.parse({
+    const document = workspaceDocumentSchema.parse({
         version: 2, title: "会员分析", queries: [rows, groups, days], components: [table, chart, daily, scripted],
     })
-    check(document, chart.id, { links: true, time: false, analysis: true })
+    check(document, chart.id, { time: false, analysis: true })
     check(document, daily.id, { time: true })
     check(document, scripted.id, { analysis: false, appearance: true })
+})
+
+test("API chart preflight reports the source restriction, not an unrelated display script", () => {
+    const doc = { version: 2, title: "API", queries: [{ ...rows, id: groups.id, fields: groups.fields,
+        api: { revision: "c".repeat(64) } }], components: [chart] }
+    const parsed = workspaceDocumentSchema.parse(doc)
+    check(parsed, chart.id, { analysis: false, time: false, appearance: true })
+    for (const aspect of ["analysis", "time"]) {
+        const plan = editPlanSchema.parse({ actions: [{ kind: "update", targetId: chart.id, aspect }] })
+        const response = preflightEdit(parsed, plan)
+        assert.equal(response?.kind, "question")
+        assert.match(response.text, /接口/)
+        assert.doesNotMatch(response.text, /脚本/)
+    }
+    const analyzed = { ...chart, analysis: { summary: true } }
+    assert.ok(workspaceDocumentSchema.safeParse({ ...doc, queries: [groups], components: [analyzed] }).success)
+    const rejected = workspaceDocumentSchema.safeParse({ ...doc, components: [analyzed] })
+    assert.ok(!rejected.success)
+    assert.deepEqual(rejected.error.issues.map(issue => issue.path), [["components", 0]])
+    assert.match(rejected.error.issues[0]!.message, /接口/)
 })

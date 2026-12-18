@@ -12,9 +12,9 @@ import { changedBindingQueries } from "../../server/workspaces/bindings.js"
 import { WorkspaceService } from "../../server/workspaces/service.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { VERSION_DISPLAY_HEADER, VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
+import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
 import { workspaceDocumentSchema, type WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
-import { createFixture, WRITE_HEADERS } from "./fixture.js"
+import { createFixture, tablePreview, WRITE_HEADERS } from "./fixture.js"
 
 const selection = { parent: { key: 1 } }
 const first = { rows: [{ ref: 102, cost: 40 }], hasMore: true }
@@ -157,7 +157,9 @@ test("related reads reject missing, foreign or malformed controls and cannot be 
         assert.equal("rows" in result.json(), false)
     }
     assert.equal((await query(selection, devices.id)).statusCode, 400)
-    assert.equal((await post("/api/workspaces/preview", { ...child, parent: selection.parent })).statusCode, 400)
+    const unbound = tablePreview(child)
+    assert.equal((await post("/api/workspaces/preview", unbound)).statusCode, 200)
+    assert.equal((await post("/api/workspaces/preview", { ...unbound, params: selection })).statusCode, 400)
     const otherSource = await connectOther()
     await sources.updateMetadata(otherSource, { ...preferences, revision: 0 })
     const otherQueries = draft.queries.map((query) => ({ ...query, datasourceId: otherSource }))
@@ -281,14 +283,14 @@ test("an offline parent source cannot block a table from an independent source",
     assert.deepEqual(independentTotal.rows, [{ count: 1 }])
 })
 
-test("disabled actions refuse new bindings, raw and legacy entry points and never fall back to unfiltered child reads", async (t) => {
+test("disabled actions refuse new bindings, component previews and saved reads and never fall back to unfiltered child reads", async (t) => {
     const { sources, store, document, workspaces, devices, jobs, parent, open } = await setup(t)
     const { id, revision } = await open()
-    const legacy = workspaceDocumentSchema.parse({
-        version: 1, title: "历史设备", queries: [parent],
+    const standalone = workspaceDocumentSchema.parse({
+        version: 2, title: "设备", queries: [parent],
         components: [{ type: "table", id: devices.id, title: devices.title, queryId: parent.id }],
     })
-    const old = await workspaces.create(legacy)
+    const old = await workspaces.create(standalone)
     const basic = new WorkspaceService(store, sources, new ReadActionCatalog(["schema.describe", "data.query"]))
     const disabled = new WorkspaceService(store, sources, new ReadActionCatalog(["schema.describe"]))
     const calls = t.mock.method(sources, "execute")
@@ -297,10 +299,9 @@ test("disabled actions refuse new bindings, raw and legacy entry points and neve
     await assert.rejects(basic.preview({ document, componentId: jobs.id, params: selection }), reason)
     await assert.rejects(basic.query(id, revision, jobs.id, selection), reason)
     await assert.rejects(basic.queryResult(id, revision, jobs.id, selection, { tableTotal: true }), reason)
-    await assert.rejects(disabled.create(legacy), reason)
-    await assert.rejects(disabled.preview(legacy.queries[0]!), reason)
+    await assert.rejects(disabled.create(standalone), reason)
+    await assert.rejects(disabled.preview({ document: standalone, componentId: devices.id }), reason)
     await assert.rejects(disabled.preview({ document, componentId: devices.id }), reason)
-    await assert.rejects(disabled.legacyQuery(old.id, parent.id), reason)
     await assert.rejects(disabled.query(old.id, old.revision, devices.id), reason)
     await assert.rejects(disabled.queryResult(old.id, old.revision, devices.id, {}, { tableTotal: true }), reason)
     assert.equal(calls.mock.callCount(), 0)
@@ -370,7 +371,7 @@ test("logout during binding validation prevents both a create receipt and a work
         }
     }
     await revoke(cookie, "POST", "/api/workspaces", document)
-    assert.deepEqual(store.list(), [])
+    assert.deepEqual(store.summaries(), [])
     assert.equal(storage.db.prepare("SELECT 1 FROM create_receipts WHERE operation_key = ?").get(key), undefined)
     const token = await login()
     const created = await app.inject({
@@ -382,12 +383,12 @@ test("logout during binding validation prevents both a create receipt and a work
     assert.deepEqual(store.requireWorkspace(id), created.json())
 })
 
-test("linked parent selection keeps the chart, parent and child conditions in saved reads, totals and previews", async t => {
+test("an independent chart cannot override parent and child conditions in saved reads, totals or previews", async t => {
     const { devices, jobs, draft, post, preview, save, datasourceId, app, headers, sources, preferences } = await setup(t)
     const regions = { id: "regions", datasourceId, table: "devices", fields: ["region", "n"], groupBy: ["region"],
         aggregates: [{ field: "asset", fn: "count", as: "n" }], filters: [{ field: "asset", operator: "lt", value: 3 }] }
     const chart = { id: "distribution", type: "chart", chartType: "bar", title: "区域设备", queryId: regions.id,
-        xField: "region", yField: "n", links: [devices.id],
+        xField: "region", yField: "n",
         pageFilters: [{ id: "deviceName", field: "label", label: "名称", operator: "eq", valueType: "text" }] }
     const document = { ...draft, queries: [...draft.queries, regions], components: [chart, ...draft.components] }
     const saved = await save({ document, initialDocument: { ...document, title: "旧版" } })
@@ -396,20 +397,16 @@ test("linked parent selection keeps the chart, parent and child conditions in sa
     const url = "/api/workspaces/" + id + "/query"
     const read = (params: object) => post(url, { componentId: jobs.id, revision, params })
     const east = { componentId: chart.id, value: "East", controls: { deviceName: "A" } }
-    const west = { ...east, value: "West" }
     const historical = await app.inject({
         method: "POST", url: "/api/workspaces/" + id + "/versions/query",
-        headers: { ...headers, [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: randomUUID() },
+        headers: { ...headers, [VERSION_READ_HEADER]: randomUUID() },
         payload: { revision, targetRevision: 0, componentId: jobs.id, params: { parent: { key: 1, link: east } } },
     })
     assert.equal(historical.statusCode, 400)
     for (const [parent, expected, total] of [
-        [{ key: 1, link: east }, first, 2],
-        [{ key: 1, link: west }, empty, 0],
-        [{ key: 1, link: { ...east, controls: { deviceName: "B" } } }, empty, 0],
-        [{ key: 2, link: west }, other, 1],
-        [{ key: 2, link: west, controls: { area: "East" } }, empty, 0],
-        [{ key: 4, link: { ...east, controls: { deviceName: "C" } } }, empty, 0],
+        [{ key: 1 }, first, 2],
+        [{ key: 2 }, other, 1],
+        [{ key: 2, controls: { area: "East" } }, empty, 0],
     ] as const) {
         const params = { parent }
         const [rows, count, scratch] = await Promise.all([read(params), app.inject({
@@ -420,10 +417,11 @@ test("linked parent selection keeps the chart, parent and child conditions in sa
         assert.deepEqual(scratch.json(), expected)
         assert.deepEqual(count.json(), { total })
     }
-    for (const params of [{ link: east, ...selection },
+    for (const params of [{ link: east, ...selection }, { parent: { key: 1, link: east } },
         { parent: { key: 1, link: { ...east, controls: { area: "East" } } } },
         { parent: { key: 1, link: { ...east, componentId: devices.id } } }]) {
         assert.equal((await read(params)).statusCode, 400)
+        assert.equal((await preview(document, params)).statusCode, 400)
     }
     await sources.updateMetadata(datasourceId, { ...preferences, access: { tables: [
         { name: "devices", columns: [{ name: "region", filter: false }] },
@@ -435,8 +433,9 @@ test("chart selection narrows a pivot before grouping and counts the filtered gr
     const { datasourceId, save, post, headers, app } = await setup(t)
     const base = { datasourceId, table: "devices", aggregates: [{ field: "asset", fn: "count", as: "n" }] }
     const chart = { id: "regions", title: "区域", queryId: "areas", type: "chart", chartType: "bar",
-        xField: "region", yField: "n", links: ["pivot"] }
+        xField: "region", yField: "n" }
     const table = { id: "pivot", title: "状态", type: "table", queryId: "groups",
+        subview: { ownerId: chart.id, event: "point", mode: "drawer", title: "分组" },
         recordView: { kind: "pivot", rowField: "region", columnField: "label", valueField: "n" } }
     const saved = await save({ version: 2, title: "透视", components: [chart, table], queries: [
         { ...base, id: "areas", groupBy: ["region"], fields: ["region", "n"] },
@@ -450,4 +449,18 @@ test("chart selection narrows a pivot before grouping and counts the filtered gr
     assert.deepEqual((await post(url, payload)).json(), { rows: [{ region: "East", label: "A", n: 1 }], hasMore: false })
     const total = await app.inject({ method: "POST", url, headers: { ...headers, "x-shuriva-page-info": "total" }, payload })
     assert.deepEqual(total.json(), { total: 1 })
+})
+
+test("a standalone preview rechecks metadata after the read before returning any rows", async t => {
+    const { sources, workspaces, parent, devices, preferences, datasourceId } = await setup(t)
+    const document = workspaceDocumentSchema.parse({ version: 2, title: "设备", queries: [parent], components: [devices] })
+    const input = { document, componentId: devices.id }
+    assert.ok((await workspaces.preview(input)).length)
+    const execute = sources.execute.bind(sources)
+    t.mock.method(sources, "execute", async (...args: Parameters<typeof execute>) => {
+        const rows = await execute(...args)
+        await sources.updateMetadata(datasourceId, { ...preferences, relations: [] })
+        return rows
+    })
+    await assert.rejects(workspaces.preview(input), { reason: "workspace_source_changed" })
 })

@@ -1,3 +1,4 @@
+import { fixtureServiceId, providerInput } from "../fixtures/model-service.js"
 import { assistantInput } from "../fixtures/assistant-input.js"
 import { strict as assert } from "node:assert"
 import { readFile } from "node:fs/promises"
@@ -53,8 +54,8 @@ test("connection testing is authenticated, contains no business context, and nev
     const cookie = await login()
     await createSource(cookie, "private-source-not-for-test", createSqliteFile("private", ["private-record-not-for-test"]))
     const model = await modelFixture(t, (_, response) => connectionReply(response))
-    const original = { baseUrl: model.baseUrl, model: "saved-model", apiKey: "saved-secret" }
-    const saved = await app.inject({ method: "PUT", url: "/api/settings/ai", headers: { ...WRITE_HEADERS, cookie }, payload: original })
+    const original = { provider: "custom" as const, serviceId: fixtureServiceId, baseUrl: model.baseUrl, model: "saved-model", apiKey: "saved-secret" }
+    const saved = await app.inject({ method: "PUT", url: "/api/settings/ai/providers", headers: { ...WRITE_HEADERS, cookie }, payload: providerInput(original) })
     assert.equal(saved.statusCode, 200)
     const before = storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get()
     const draft = { ...original, model: "draft-model", apiKey: "draft-secret" }
@@ -90,8 +91,9 @@ test("connection testing is authenticated, contains no business context, and nev
     assert.ok(!JSON.stringify(call.body).includes("private-record-not-for-test"))
     assert.deepEqual(storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get(), before)
 
-    const current = await app.inject({ method: "GET", url: "/api/settings/ai", headers: { cookie } })
-    assert.deepEqual(current.json(), { configured: true, provider: "custom", baseUrl: model.baseUrl, model: "saved-model", revision: 1 })
+    const current = await app.inject({ method: "GET", url: "/api/settings/ai/providers", headers: { cookie } })
+    assert.equal(current.json().providers[0].defaultModel, "saved-model")
+    assert.equal(current.json().providers[0].revision, 1)
 })
 
 test("saved keys can be reused only at the same normalized endpoint, including during save", async (t) => {
@@ -99,19 +101,22 @@ test("saved keys can be reused only at the same normalized endpoint, including d
     const cookie = await login()
     const first = await modelFixture(t, (_, response) => connectionReply(response))
     const second = await modelFixture(t, (_, response) => connectionReply(response))
-    const write = (url: string, payload: object, method: "POST" | "PUT" = "POST") =>
-        app.inject({ method, url, headers: { ...WRITE_HEADERS, cookie }, payload })
+    const write = (url: string, data: { baseUrl: string; model: string; apiKey?: string; revision?: number }, method: "POST" | "PUT" = "POST") => {
+        const { revision, ...draft } = data
+        const payload = method === "PUT" ? providerInput({ ...draft, revision }) : { provider: "custom", serviceId: fixtureServiceId, ...draft }
+        return app.inject({ method, url, headers: { ...WRITE_HEADERS, cookie }, payload })
+    }
     const missing = await write("/api/settings/ai/test", { baseUrl: first.baseUrl, model: "model" })
     assert.equal(missing.statusCode, 400)
     assert.equal(missing.json().code, "ai_key_required")
-    await write("/api/settings/ai", { baseUrl: first.baseUrl, model: "model", apiKey: "first-secret" }, "PUT")
+    await write("/api/settings/ai/providers", { baseUrl: first.baseUrl, model: "model", apiKey: "first-secret" }, "PUT")
 
     const same = await write("/api/settings/ai/test", { baseUrl: first.baseUrl + "/", model: "another-model" })
     assert.equal(same.statusCode, 200)
     assert.equal(first.calls[0]?.authorization, "Bearer first-secret")
     for (const [url, method] of [
         ["/api/settings/ai/test", "POST"],
-        ["/api/settings/ai", "PUT"],
+        ["/api/settings/ai/providers", "PUT"],
     ] as const) {
         const changed = await write(url, { baseUrl: second.baseUrl, model: "model", revision: 1 }, method)
         assert.equal(changed.statusCode, 400)
@@ -122,16 +127,17 @@ test("saved keys can be reused only at the same normalized endpoint, including d
     const tested = await write("/api/settings/ai/test", { baseUrl: second.baseUrl, model: "model", apiKey: "second-secret" })
     assert.equal(tested.statusCode, 200)
     assert.equal(second.calls[0]?.authorization, "Bearer second-secret")
-    const afterTest = await app.inject({ method: "GET", url: "/api/settings/ai", headers: { cookie } })
-    assert.equal(afterTest.json().baseUrl, first.baseUrl)
+    const afterTest = await app.inject({ method: "GET", url: "/api/settings/ai/providers", headers: { cookie } })
+    assert.equal(afterTest.json().providers[0].baseUrl, first.baseUrl)
 
-    const replacement = await write("/api/settings/ai", { baseUrl: second.baseUrl, model: "model", apiKey: "second-secret", revision: afterTest.json().revision }, "PUT")
-    const updated = await write("/api/settings/ai", { baseUrl: second.baseUrl, model: "updated-model", revision: replacement.json().revision }, "PUT")
+    const replacement = await write("/api/settings/ai/providers", { baseUrl: second.baseUrl, model: "model", apiKey: "second-secret", revision: afterTest.json().providers[0].revision }, "PUT")
+    const updated = await write("/api/settings/ai/providers", { baseUrl: second.baseUrl, model: "updated-model", revision: replacement.json().providers[0].revision }, "PUT")
     assert.equal(updated.statusCode, 200)
-    assert.deepEqual(updated.json(), { configured: true, provider: "custom", baseUrl: second.baseUrl, model: "updated-model", revision: 3 })
+    assert.equal(updated.json().providers[0].defaultModel, "updated-model")
+    assert.equal(updated.json().providers[0].revision, 3)
     const encrypted = storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get() as { value: string }
     assert.ok(!encrypted.value.includes("second-secret"))
-    assert.equal((storage.open(encrypted.value) as { profiles: { custom: { apiKey: string } } }).profiles.custom.apiKey, "second-secret")
+    assert.equal((storage.open(encrypted.value) as { profiles: Record<string, { apiKey: string }> }).profiles[fixtureServiceId]?.apiKey, "second-secret")
 })
 
 test("model failures have safe actionable codes and do not invalidate the local session", async (t) => {
@@ -177,7 +183,7 @@ test("model failures have safe actionable codes and do not invalidate the local 
             method: "POST",
             url: "/api/settings/ai/test",
             headers: { ...WRITE_HEADERS, cookie },
-            payload: { baseUrl: model.baseUrl, model: "model", apiKey: "request-secret" },
+            payload: { provider: "custom", serviceId: fixtureServiceId, baseUrl: model.baseUrl, model: "model", apiKey: "request-secret" },
         })
         assert.equal(result.statusCode, 502, String(nextMode))
         assert.equal(result.json().code, code, String(nextMode))
@@ -188,8 +194,8 @@ test("model failures have safe actionable codes and do not invalidate the local 
     }
     const session = await app.inject({ method: "GET", url: "/api/auth/session", headers: { cookie } })
     assert.equal(session.statusCode, 200)
-    const settings = await app.inject({ method: "GET", url: "/api/settings/ai", headers: { cookie } })
-    assert.deepEqual(settings.json(), { configured: false })
+    const settings = await app.inject({ method: "GET", url: "/api/settings/ai/providers", headers: { cookie } })
+    assert.deepEqual(settings.json(), { activeServiceId: null, providers: [] })
 })
 
 test("connection tests reject malformed endpoints before contacting a provider", async (t) => {
@@ -206,7 +212,7 @@ test("connection tests reject malformed endpoints before contacting a provider",
             method: "POST",
             url: "/api/settings/ai/test",
             headers: { ...WRITE_HEADERS, cookie },
-            payload: { baseUrl, model: "model", apiKey: "secret" },
+            payload: { provider: "custom", serviceId: fixtureServiceId, baseUrl, model: "model", apiKey: "secret" },
         })
         assert.equal(result.statusCode, 400)
         assert.ok(!result.body.includes("password"))
@@ -247,16 +253,16 @@ test("a generation failure preserves the saved workspace and returns the same sa
     })
     await app.inject({
         method: "PUT",
-        url: "/api/settings/ai",
+        url: "/api/settings/ai/providers",
         headers: { ...WRITE_HEADERS, cookie },
-        payload: { baseUrl: model.baseUrl, model: "model", apiKey: "secret" },
+        payload: providerInput({ baseUrl: model.baseUrl, model: "model", apiKey: "secret" }),
     })
     const failed = await app.inject({
         method: "POST",
         url: "/api/assistant/turns",
         headers: { ...WRITE_HEADERS, cookie },
         payload: assistantInput({ instruction: "Change the title", datasourceIds: [sourceId], current: saved.json().document },
-            { provider: "custom", serviceId: "custom", modelId: "model", serviceRevision: 1 }),
+            { provider: "custom", serviceId: fixtureServiceId, modelId: "model", serviceRevision: 1 }),
     })
     assert.equal(failed.statusCode, 502)
     assert.equal(failed.json().code, "ai_authentication_failed")
@@ -265,24 +271,26 @@ test("a generation failure preserves the saved workspace and returns the same sa
     assert.deepEqual(reopened.json(), saved.json())
 })
 
-test("both settings endpoints compare the same provider revision before writing", async (t) => {
+test("only the service directory accepts writes and edits require the current revision", async (t) => {
     const { app, login } = await createFixture(t)
     const cookie = await login()
     const headers = { ...WRITE_HEADERS, cookie }
-    const legacy = { provider: "custom", baseUrl: "http://127.0.0.1:1", model: "a" }
-    const put = (path: string, payload: object) => app.inject({ method: "PUT", url: "/api/settings/ai" + path, headers, payload })
-    const first = await put("", { ...legacy, apiKey: "fixture" })
-    assert.equal(first.json().revision, 1)
-    const profile = { provider: "custom", baseUrl: legacy.baseUrl, models: [{ id: "b", label: "B", enabled: true }], defaultModel: "b", revision: 1 }
-    assert.equal((await put("/providers", profile)).statusCode, 200)
-    for (const stale of [legacy, { ...legacy, revision: 1 }]) {
-        const result = await put("", stale)
+    const url = "/api/settings/ai/providers"
+    const put = (payload: object) => app.inject({ method: "PUT", url, headers, payload })
+    const initial = providerInput({ baseUrl: "http://127.0.0.1:1", model: "a", apiKey: "fixture" })
+    const first = await put(initial)
+    assert.equal(first.json().providers[0].revision, 1)
+    const change = providerInput({ baseUrl: initial.baseUrl, model: "b", revision: 1 })
+    assert.equal((await put(change)).statusCode, 200)
+    for (const stale of [initial, change]) {
+        const result = await put(stale)
         assert.equal(result.statusCode, 409)
         assert.equal(result.json().code, "ai_provider_revision_conflict")
     }
-    const read = await app.inject({ method: "GET", url: "/api/settings/ai", headers: { cookie } })
-    assert.equal(read.json().model, "b")
-    assert.equal(read.json().revision, 2)
-    assert.equal((await put("", { ...legacy, revision: read.json().revision })).json().revision, 3)
-    assert.equal((await put("/providers", { ...profile, revision: 2 })).statusCode, 409)
+    assert.equal((await put({ ...change, revision: undefined })).statusCode, 400)
+    assert.equal((await app.inject({ method: "GET", url: "/api/settings/ai", headers })).statusCode, 404)
+    assert.equal((await app.inject({ method: "PUT", url: "/api/settings/ai", headers, payload: initial })).statusCode, 404)
+    const read = await app.inject({ method: "GET", url, headers })
+    assert.equal(read.json().providers[0].defaultModel, "b")
+    assert.equal(read.json().providers[0].revision, 2)
 })

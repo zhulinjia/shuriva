@@ -10,7 +10,7 @@ import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { changedBindingQueries } from "../../server/workspaces/bindings.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { workspaceCells } from "../../src/app/community/workspaces/workspace-grid.js"
 
 const query = {
@@ -23,7 +23,7 @@ const list = {
     controls: [{ id: "state", field: "state", valueType: "text", label: "状态", operator: "eq" }],
 }
 const card = (id: string) => ({ id, type: "count", title: "计数" + id, queryId: query.id })
-const workspace = (components: object[]) => workspaceV2DocumentSchema.parse({
+const workspace = (components: object[]) => workspaceDocumentSchema.parse({
     version: 2, title: "订单统计", queries: [query], components,
 })
 const panel = { id: "billing", mode: "group", title: "支付", text: "仅限已付款", tab: "概览" }
@@ -34,7 +34,7 @@ test("panel membership and removal are replayable presentation edits with stable
     const before = workspace([list, card("total"), card("other")])
     const result = prepareWorkspaceEdit(before, { operations: [update("list", panel), update("total", { ...panel, tab: "总数" })] })
     assert.ok(result?.target.type === "structure")
-    const grouped = workspaceV2DocumentSchema.parse(result.document)
+    const grouped = workspaceDocumentSchema.parse(result.document)
     assert.ok(matchesEdit(before, grouped, result.target))
     assert.ok(matchesPlan(before, grouped, plan("list", "total")))
     assert.ok(!matchesPlan(before, grouped, plan("list")))
@@ -48,7 +48,7 @@ test("panel membership and removal are replayable presentation edits with stable
 
     const move = prepareWorkspaceEdit(grouped, { operations: [update("list", null)] })
     assert.ok(move)
-    const moved = workspaceV2DocumentSchema.parse(move.document)
+    const moved = workspaceDocumentSchema.parse(move.document)
     assert.ok(matchesPlan(grouped, moved, plan("list")))
     assert.deepEqual(moved.components[0], before.components[0])
     assert.deepEqual(moved.components[1], grouped.components[1])
@@ -91,7 +91,7 @@ test("one edit can change record presentation, form and page filter together, wi
     assert.ok(preflightEdit(before, { actions: [...actions.actions, actions.actions[0]!] }))
     const updated = prepareWorkspaceEdit(before, { operations: [{ type: "component.update", componentId: "list", changes }] })
     assert.ok(updated)
-    const result = workspaceV2DocumentSchema.parse(updated.document)
+    const result = workspaceDocumentSchema.parse(updated.document)
     assert.ok(matchesPlan(before, result, actions))
     assert.ok(!matchesPlan(before, result, { actions: actions.actions.slice(0, 2) }))
     const partial = workspace([{ ...list, ...changes, form: undefined }])

@@ -27,7 +27,7 @@ export function RefundActionRows({ binding, context, query, params, keyTransform
             <>
                 <p className="px-4 py-2 text-caption text-muted-foreground">
                     {enabledActionIds ? "当前未开放退款申请（沙箱），仍可查看表格。"
-                        : "预览期间不可申请退款。请确认工作台已保存，收起 AI 后再在沙箱中操作。"}
+                        : "预览期间不可申请退款，请等工作台保存完成后再在沙箱中操作。"}
                 </p>
                 {children(() => <Button type="button" variant="outline" size="sm" disabled>申请退款（沙箱）</Button>)}
             </>

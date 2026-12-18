@@ -132,12 +132,14 @@ export class AssistantEvidence {
             return {
                 kind: "evidence",
                 ref,
-                title: "数据表与视图",
+                title: datasets.some(({ sourceId }) => scope.bindings.get(sourceId)?.tables.some(t => t.api)) ? "可用数据集" : "数据表与视图",
                 warning,
                 columns: ["数据源", "名称", "类型", "说明"],
                 pageRef: nextCursor === null ? undefined : pageRef({ tool, args: { ...input.data, cursor: nextCursor } }),
                 rows: datasets.map(({ sourceId, tableName, kind, description }) => ({
-                    cells: [names.get(sourceId) ?? "", tableName, kind === "view" ? "视图" : kind === "table" ? "表" : "未知", description ?? ""],
+                    cells: [names.get(sourceId) ?? "", tableName, kind === "view" ? "视图" : kind === "table" ? "表" :
+                        scope.bindings.get(sourceId)?.engine === "rest" ? "REST API" :
+                        scope.bindings.get(sourceId)?.engine === "graphql" ? "GraphQL" : "未知", description ?? ""],
                     ...(tableName.length <= 255 && {
                         objectRef: this.#objectRef(session, scope, sourceId, tableName),
                         pageRef: pageRef({ tool: "describe_dataset", args: { sourceId, tableName } }),
@@ -150,6 +152,7 @@ export class AssistantEvidence {
         const result = describeDataset.execute(input.data, { getDataset })
         if (!result.ok) throw aiFailure("ai_source_scope_changed")
         const { sourceId, name, columns, primaryKey, relations, nextCursor, nextRelationCursor } = result.data
+        const api = !!getDataset(sourceId, name)?.api
         // The two cursors advance independently. Pin an exhausted stream at its end so it cannot restart.
         const nextPage = nextCursor === null && nextRelationCursor === null ? undefined : pageRef({
             tool,
@@ -162,7 +165,7 @@ export class AssistantEvidence {
         const rows = columns.map((column) => {
             const position = primaryKey?.indexOf(column.name) ?? -1
             const nullable = column.nullable == null ? "未知" : column.nullable ? "是" : "否"
-            return { cells: [column.name, column.type, nullable, position < 0 ? "" : String(position + 1), column.description ?? ""] }
+            return { cells: [column.name, column.type, nullable, ...api ? [] : [position < 0 ? "" : String(position + 1)], column.description ?? ""] }
         })
         for (const { fromTable, toTable, mappings, description } of relations) {
             const fields = mappings.map(({ from, to }) => `${fromTable}.${from} → ${toTable}.${to}`).join("，")
@@ -174,7 +177,8 @@ export class AssistantEvidence {
             title: `${names.get(sourceId)} · ${name}`,
             objectRef: this.#objectRef(session, scope, sourceId, name),
             pageRef: nextPage,
-            columns: ["字段", "类型", "允许空值", "主键顺序", "说明"],
+            ...(api && { isApi: true as const }),
+            columns: ["字段", "类型", "允许空值", ...api ? [] : ["主键顺序"], "说明"],
             rows,
             warning,
         }

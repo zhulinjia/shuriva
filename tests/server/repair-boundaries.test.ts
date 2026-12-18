@@ -10,6 +10,7 @@ import { createStorage, openStorageReadOnly } from "../../server/storage.js"
 import { CreateOperations } from "../../server/create-operation.js"
 import { AdminAccountChange } from "../../server/auth/admin-account.js"
 import { AuthStore } from "../../server/auth/store.js"
+import { workspaceSummaryListSchema } from "../../shared/schemas/workspace-summary.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 test("a restored instance verifies the key before accepting writes, including pre-verifier databases", (t) => {
@@ -154,13 +155,21 @@ test("catalog isolates restored documents and stale deletion leaves the newer wo
     assert.equal(staleUpdate.json().code, "workspace_revision_conflict")
     assert.equal((await app.inject({ method: "DELETE", url, headers, payload: { revision: 1 } })).statusCode, 409)
     storage.db.prepare("INSERT INTO workspaces(id,document,revision,updated_at) VALUES(?,?,1,?)").run(randomUUID(), '{"version":99}', new Date().toISOString())
-    const rows = (await app.inject({ url: base + "?view=summary", headers })).json()
+    const catalog = await app.inject({ url: base, headers })
+    assert.equal(catalog.statusCode, 200)
+    const rows = workspaceSummaryListSchema.parse(catalog.json())
     assert.equal(rows.length, 2)
-    assert.ok(rows.some((row: { unavailable: boolean }) => row.unavailable))
-    assert.ok(rows.some((row: { title: string }) => row.title === "new"))
-    assert.ok(rows.every((row: object) => !("document" in row)))
-    assert.equal((await app.inject({ url: base, headers })).statusCode, 200)
-    const table = { componentId: "table", revision: 2, params: { search: { field: "name", value: "A" } } }
+    assert.ok(rows.some(row => row.unavailable))
+    const summary = rows.find(row => row.id === res.json().id)
+    assert.ok(summary && !summary.unavailable)
+    assert.deepEqual(summary.datasourceIds, [src])
+    assert.equal(summary.title, "new")
+    assert.equal(summary.componentCount, document.components.length)
+    assert.equal(summary.revision, 2)
+    const saved = (await app.inject({ url, headers })).json()
+    assert.equal(saved.document.title, summary.title)
+    assert.equal(saved.document.queries[0].datasourceId, src)
+    const table = { componentId: "table", revision: 2, params: { table: { search: { fields: ["name"], value: "A" } } } }
     const query = (payload: object) => app.inject({method: "POST", url: url + "/query", headers:{...headers, "x-shuriva-page-info": "1"}, payload})
     assert.equal((await query({...table, revision: 1})).statusCode, 409)
     const filtered = await query(table)

@@ -11,7 +11,7 @@ function mapValues(document: WorkspaceDocument, convert: (value: Value, binding:
     const queryMap = new Map(document.queries.map((query) => [query.id, query]))
     const binding = (query: WorkspaceQuery, field: string, ...parts: string[]) => {
         const linked = query.lookup?.fields.find(({ as }) => as === field)
-        return JSON.stringify([query.id, query.datasourceId, query.table, field,
+        return JSON.stringify([query.id, query.datasourceId, query.table, query.metricId, field,
             ...(linked ? [query.lookup!.relationId, linked.field] : []), ...parts])
     }
     const queries = document.queries.map((query) => ({
@@ -37,7 +37,6 @@ function mapValues(document: WorkspaceDocument, convert: (value: Value, binding:
             value: convert(filter.value, binding(query, filter.field, "query", filter.operator), filter.field, "query", query.id),
         })),
     }))
-    if (document.version === 1) return { ...document, queries }
     // One opaque value per page input. Bind it to every recipient, independently of display order.
     const pageValues = new Map<string, string>()
     for (const item of document.components) {
@@ -104,7 +103,7 @@ export function redactFilters(document: WorkspaceDocument | undefined) {
 // Replay may drop a deleted recipient or duplicate a chart on its exact, already-bound query.
 export function replayPageDefaults(redacted: ReturnType<typeof redactFilters>, proposed: WorkspaceDocument) {
     const { current, values } = redacted
-    if (current?.version !== 2 || proposed.version !== 2 || ![...values.values()].some(v => v.kind === "page")) return values
+    if (!current || ![...values.values()].some(v => v.kind === "page")) return values
     const next = new Map(values)
     const components = current.components.filter(item => proposed.components.some(c => c.id === item.id))
     for (const addition of proposed.components) {

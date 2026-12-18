@@ -7,7 +7,7 @@ import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 type Task = { instruction: string; datasourceIds: string[]; current?: WorkspaceDocument; targetComponentId?: string }
 export function assistantInput(
     { instruction, datasourceIds, current, targetComponentId }: Task,
-    aiModel: AssistantTurn["aiModel"] = { provider: "custom", serviceId: "custom", serviceRevision: 1, modelId: "test-model" },
+    aiModel: AssistantTurn["aiModel"] = { provider: "custom", serviceId: "71b8459e-0e16-40da-9aeb-d2a8775e59cb", serviceRevision: 1, modelId: "test-model" },
 ): AssistantTurn {
     return {
         requestId: randomUUID(), instruction, datasourceIds, aiModel,

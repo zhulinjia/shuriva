@@ -9,7 +9,8 @@ import { resolveRowsRelation } from "../dist-server/server/datasources/related-r
 import { createStorage } from "../dist-server/server/storage.js"
 import { datasourceInputSchema } from "../dist-server/shared/schemas/datasource.js"
 import { workspaceDocumentSchema } from "../dist-server/shared/schemas/workspace.js"
-import { startMysql, startPostgres, temporaryDirectory } from "./temporary-databases.mjs"
+import { rotateTemporaryReader, startMysql, startPostgres, temporaryDirectory } from "./temporary-databases.mjs"
+import { verifyTableExports } from "./verify-table-exports.mjs"
 
 const fields = ["id", "origin", "label"]
 const label = "O'Hara!_%"
@@ -50,7 +51,31 @@ async function prepare(sources, engine, { admin, config }) {
     return source
 }
 
+async function verifyRotation(connections, source, server) {
+    const { id, engine } = source
+    const details = connections.details(id)
+    assert.ok(!Object.hasOwn(details.connection.config, "password"))
+    assert.ok((await connections.test(id, details)).canSave)
+    await rotateTemporaryReader(server)
+    // A test on the old pool would still succeed with the revoked password.
+    await assert.rejects(connections.test(id, details))
+    await assert.rejects(connections.save(id, details))
+    assert.deepEqual(connections.details(id), details)
+    const update = structuredClone(details)
+    update.connection.config.password = server.config.password
+    assert.ok((await connections.test(id, update)).canSave)
+    assert.deepEqual(connections.details(id), details)
+    await connections.save(id, update)
+    const saved = connections.details(id)
+    assert.notEqual(saved.revision, details.revision)
+    assert.ok(!Object.hasOwn(saved.connection.config, "password"))
+    assert.ok((await connections.test(id, saved)).canSave)
+    await assert.rejects(connections.save(id, update))
+    console.log(engine, "new credentials verified, stale save refused and previous bindings retained")
+}
+
 function documentFor(sources) {
+    const pageFilters = [{ id: "label", label: "Label", field: "label", valueType: "text", operator: "contains" }]
     return workspaceDocumentSchema.parse({
         version: 2,
         title: "Live databases",
@@ -61,11 +86,11 @@ function documentFor(sources) {
         components: sources.flatMap(({ engine }) => [
             {
                 id: "table_" + engine, type: "table", title: engine, queryId: engine,
-                controls: [{ id: "label", label: "Label", field: "label", valueType: "text", operator: "contains" }],
+                pageFilters,
             },
             {
                 id: "count_" + engine, type: "count", title: engine, queryId: engine,
-                filtersFrom: { tableId: "table_" + engine, controlIds: ["label"] },
+                pageFilters,
             },
         ]),
     })
@@ -261,10 +286,13 @@ async function check() {
     controller.signal.throwIfAborted()
     const storage = createStorage(join(root, "app"))
     resources.defer(() => storage.close())
-    const { sources, workspaces } = createApplication(storage)
+    const { sources, workspaces, connections, tableExports } = createApplication(storage)
     resources.defer(() => sources.close())
     const a = await prepare(sources, "postgresql", postgres)
     const b = await prepare(sources, "mysql", mysqlServer)
+    const saved = await workspaces.create(documentFor([a, b]))
+    await verifyRotation(connections, a, postgres)
+    await verifyRotation(connections, b, mysqlServer)
     controller.signal.throwIfAborted()
     await verifyDistinct(sources, a, controller.signal)
     await verifyDistinct(sources, b, controller.signal)
@@ -272,13 +300,14 @@ async function check() {
     await verifyAggregates(sources, b, mysqlServer, controller.signal)
     await verifyTableRuntime(workspaces, a, postgres.admin, controller.signal)
     await verifyTableRuntime(workspaces, b, mysqlServer.admin, controller.signal)
-    const saved = await workspaces.create(documentFor([a, b]))
     async function read(component, params) {
         const options = { sessionScope: "live", pageInfo: true, signal: controller.signal }
         const result = await workspaces.queryResult(saved.id, saved.revision, component, params, options)
         return JSON.parse(JSON.stringify(result))
     }
     await Promise.all([verify(read, "postgresql", [4, 3, 1]), verify(read, "mysql", [6, 4, 3, 1])])
+    await verifyTableExports(tableExports, saved, "postgresql", label, [4, 3, 1], controller.signal)
+    await verifyTableExports(tableExports, saved, "mysql", label, [6, 4, 3, 1], controller.signal)
 
     controller.signal.throwIfAborted()
     await postgres.admin.query("REVOKE SELECT ON records FROM reader")

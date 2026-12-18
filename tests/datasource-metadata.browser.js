@@ -44,7 +44,7 @@ export default async function runScenario(page, origin) {
         await source.waitFor()
         await Promise.all([
             testPage.waitForResponse(response => response.url().endsWith("/api/datasources") && response.request().method() === "GET"),
-            testPage.waitForResponse(response => response.url().endsWith("/api/workspaces?view=summary")),
+            testPage.waitForResponse(response => response.url().endsWith("/api/workspaces") && response.request().method() === "GET"),
             testPage.getByRole("button", { name: "刷新列表" }).click(),
         ])
         assert(schemaRequests === 0, "Listing, sorting, adding and refreshing must not request a source schema")

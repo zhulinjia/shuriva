@@ -58,6 +58,7 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
         assert.deepEqual(rows.map((row) => row[field]).sort(), [...expected].sort())
     }
 
+    const datesFilter = { id: "dates", label: "下单日期", field: "placed_day", operator: "range", valueType: "date" } as const
     const currentCount: WorkspaceDocument = {
         version: 2, title: "订单", description: "",
         queries: [{
@@ -65,10 +66,8 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
             fields: ["reference_code", "fulfillment_state", "placed_day"], limit: 20, offset: 0, filters: [],
         }],
         components: [
-            { id: "table", type: "table", title: "明细", queryId: "orders", controls: [
-                { id: "dates", label: "下单日期", field: "placed_day", operator: "range", valueType: "date" },
-            ] },
-            { id: "alert", type: "count", title: "待处理", queryId: "orders", filtersFrom: { tableId: "table", controlIds: ["dates"] },
+            { id: "table", type: "table", title: "明细", queryId: "orders", pageFilters: [datesFilter] },
+            { id: "alert", type: "count", title: "待处理", queryId: "orders", pageFilters: [datesFilter],
                 display: { type: "threshold-alert", props: { threshold: 10 } } },
         ],
     }
@@ -85,7 +84,7 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
                 assert.deepEqual(document.components[0], currentCount.components[0])
                 const card = document.components[1]
                 assert.ok(card?.type === "count")
-                assert.deepEqual(card.filtersFrom, { tableId: "table", controlIds: ["dates"] })
+                assert.deepEqual(card.pageFilters, [datesFilter])
                 assert.deepEqual(card.filters, [{ field: "fulfillment_state", operator: "eq", value: "open" }])
                 assert.deepEqual(card.display, { type: "threshold-alert", props: { threshold: 20 } })
                 const params = { controls: { dates: { from: "2026-06-01" } } }
@@ -102,15 +101,18 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
             async verify(document) {
                 assert.equal(document.version, 2)
                 const table = findTable(document, sales.id, "sales_orders")
-                const status = findControl(table, "fulfillment_state", "eq")
-                const dates = findControl(table, "placed_day", "range")
-                assert.ok("controls" in table && table.controls?.find(({ id }) => id === status)?.defaultValue === "open")
+                assert.ok("pageFilters" in table && table.pageFilters)
+                const status = table.pageFilters.find(control => control.field === "fulfillment_state" && control.operator === "eq")
+                const dates = table.pageFilters.find(control => control.field === "placed_day" && control.operator === "range")
+                assert.ok(status?.defaultValue === "open" && dates)
                 const card = document.components.find((item) => item.type === "count")
-                assert.ok(card?.type === "count" && card.filtersFrom?.tableId === table.id)
-                assert.deepEqual(new Set(card.filtersFrom.controlIds), new Set([status, dates]))
+                assert.ok(card?.type === "count")
+                for (const filter of [status, dates]) {
+                    assert.deepEqual(card.pageFilters?.find(control => control.id === filter.id), filter)
+                }
                 assert.equal(card.display?.type, "threshold-alert")
                 assert.equal(card.display.props.threshold, 2)
-                const controls = { [status]: "open", [dates]: { from: "2026-06-01", to: "2026-06-03" } }
+                const controls = { [status.id]: "open", [dates.id]: { from: "2026-06-01", to: "2026-06-03" } }
                 await verifyRows(document, table.id, "reference_code", ["SO-002", "SO-005"], { controls })
                 const rows = await executeWorkspaceComponent(sources, document, card.id, { controls })
                 assert.equal(Number(rows[0]?.count), 2)

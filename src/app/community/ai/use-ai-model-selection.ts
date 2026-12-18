@@ -16,7 +16,7 @@ function matches(model: Model, pinned: Model) {
 export function useAiModelSelection(initial?: Model, enabled = true, remembered?: ModelChoice) {
     const providers = useQuery({ ...providerListQuery, enabled })
     const [choice, setChoice] = useState<ModelChoice | undefined>(() => initial ? { model: initial, fromDefault: false } : remembered)
-    const profiles = providers.data?.providers.filter((profile) => profile.configured) ?? []
+    const profiles = providers.data?.providers ?? []
     const options = profiles.flatMap((profile) =>
         profile.models
             .filter((model) => model.enabled)

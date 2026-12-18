@@ -1,24 +1,16 @@
 import { z } from "zod"
 import {
-    aiProviderSchema,
-    aiProviderSettingsInputSchema,
+    aiServiceProfileSchema,
     aiServiceIdSchema,
-    aiServiceNameSchema,
     aiSettingsInputSchema,
 } from "../../../shared/schemas/ai-settings.js"
 
 const apiKey = aiSettingsInputSchema.shape.apiKey.unwrap()
-export const aiConfigSchema = aiSettingsInputSchema.omit({ revision: true, serviceId: true }).extend({ apiKey })
+export const aiConfigSchema = aiSettingsInputSchema.omit({ serviceId: true }).extend({ apiKey })
 // The record key is the only source of service identity in storage.
-const previousProfileSchema = aiProviderSettingsInputSchema.safeExtend({
+export const aiProviderConfigSchema = aiServiceProfileSchema.safeExtend({
     apiKey,
-    serviceId: z.never().optional(),
-    serviceName: z.never().optional(),
-})
-export const aiProviderConfigSchema = aiProviderSettingsInputSchema.safeExtend({
-    apiKey,
-    serviceId: z.never().optional(),
-    serviceName: aiServiceNameSchema,
+    revision: z.int().positive(),
 })
 
 export type AiConfig = z.infer<typeof aiConfigSchema>
@@ -33,10 +25,7 @@ export const configurationSchema = z
     .strict()
     .superRefine((state, context) => {
         const names = new Set<string>()
-        for (const [id, config] of Object.entries(state.profiles)) {
-            if (aiProviderSchema.safeParse(id).success && config.provider !== id) {
-                context.addIssue({ code: "custom", message: "Provider configuration mismatch" })
-            }
+        for (const config of Object.values(state.profiles)) {
             const name = config.serviceName.toLowerCase()
             if (names.has(name)) context.addIssue({ code: "custom", message: "Duplicate service name" })
             names.add(name)
@@ -47,16 +36,3 @@ export const configurationSchema = z
     })
 
 export type Configuration = z.infer<typeof configurationSchema>
-
-export const previousConfigurationSchema = z.discriminatedUnion("version", [
-    z.strictObject({
-        version: z.literal(2),
-        activeProvider: aiProviderSchema.nullable(),
-        profiles: z.partialRecord(aiProviderSchema, aiConfigSchema),
-    }),
-    z.strictObject({
-        version: z.literal(3),
-        activeProvider: aiProviderSchema.nullable(),
-        profiles: z.partialRecord(aiProviderSchema, previousProfileSchema),
-    }),
-])

@@ -3,6 +3,7 @@ import { transformSourceSchema, transformSpecSchema } from "../../../shared/sche
 
 const reference = z.string().regex(/^[A-Za-z0-9_-]{8}$/)
 export const planTransformSchema = z.strictObject({
+    leaveSubview: z.literal(true).optional().describe("仅在用户明确要求离开当前明细并修改外部组件的显示脚本时提供。"),
     targetRef: reference.describe("transformTargets 内要修改显示效果的字段 ref。目标字段自动作为输入。"),
     scope: transformSpecSchema.shape.scope,
     output: transformSpecSchema.shape.output,

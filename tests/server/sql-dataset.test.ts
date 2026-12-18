@@ -8,6 +8,7 @@ import { compileQuery, getQueryRelations, resolveQueryTable } from "../../server
 import { compileDataset } from "../../server/datasources/sql/select.js"
 import { querySchema, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { workspaceResponseSchema } from "../../shared/schemas/workspace-response.js"
+import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 const source: Datasource = { id: randomUUID(), name: "test", engine: "sqlite", config: { path: ":memory:" } }
@@ -152,7 +153,10 @@ test("preview, save, update and history read the correct SQL revision and hide p
     const id = await createSource(cookie, "local", createSqliteFile("active", [first, second]))
     const document = report(id, first)
     const post = (suffix: string, payload: object) => app.inject({
-        method: "POST", url: "/api/workspaces" + suffix, headers: { ...headers, "idempotency-key": randomUUID() }, payload,
+        method: "POST", url: "/api/workspaces" + suffix, headers: {
+            ...headers, "idempotency-key": randomUUID(),
+            ...(suffix.endsWith("/versions/query") && { [VERSION_READ_HEADER]: randomUUID() }),
+        }, payload,
     })
     const preview = await post("/preview", { componentId: "table", document })
     assert.equal(preview.statusCode, 200, preview.body)
@@ -183,6 +187,6 @@ test("preview, save, update and history read the correct SQL revision and hide p
     })
     assert.equal(restricted.statusCode, 200, restricted.body)
     const hidden = querySchema.parse({ ...document.queries[0], fields: ["id"], sql: "SELECT id FROM records WHERE name IS NOT NULL" })
-    assert.equal((await post("/preview", hidden)).statusCode, 400)
+    assert.equal((await post("/preview", { document: { ...document, queries: [hidden] }, componentId: "table" })).statusCode, 400)
     assert.equal((await post("", { ...document, queries: [hidden] })).statusCode, 400)
 })

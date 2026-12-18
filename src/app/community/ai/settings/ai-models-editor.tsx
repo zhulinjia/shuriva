@@ -117,6 +117,88 @@ function ModelList({ onCollapse, ...props }: Props & { onCollapse?: () => void }
     )
 }
 
+function ModelFields({ id, model, index, errors, pending, onChange }: Pick<Props, "errors" | "pending" | "onChange"> & {
+    id: string
+    model: AiModelDraft
+    index: number
+}) {
+    return (
+        <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
+            <Field data-invalid={Boolean(errors[`models.${index}.label`])}>
+                <FieldLabel htmlFor={`${id}-label`} className="text-xs">
+                    显示名称
+                </FieldLabel>
+                <Input
+                    id={`${id}-label`}
+                    name={`models.${index}.label`}
+                    value={model.label}
+                    placeholder="例如：业务分析模型"
+                    disabled={pending}
+                    onChange={(event) => onChange(model.rowKey, { label: event.target.value })}
+                    aria-invalid={Boolean(errors[`models.${index}.label`])}
+                    aria-describedby={errors[`models.${index}.label`] ? `${id}-label-error` : undefined}
+                />
+                <FieldError id={`${id}-label-error`}>{errors[`models.${index}.label`]}</FieldError>
+            </Field>
+            <Field data-invalid={Boolean(errors[`models.${index}.id`])}>
+                <FieldLabel htmlFor={`${id}-api-id`} className="text-xs">
+                    API 模型 ID
+                </FieldLabel>
+                <Input
+                    id={`${id}-api-id`}
+                    name={`models.${index}.id`}
+                    value={model.id}
+                    placeholder="服务商提供的实际模型 ID"
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={pending}
+                    onChange={(event) => onChange(model.rowKey, { id: event.target.value })}
+                    aria-invalid={Boolean(errors[`models.${index}.id`])}
+                    aria-describedby={errors[`models.${index}.id`] ? `${id}-id-error` : undefined}
+                />
+                <FieldError id={`${id}-id-error`}>{errors[`models.${index}.id`]}</FieldError>
+            </Field>
+        </div>
+    )
+}
+
+function ModelActivation({
+    model, label, isDefault, pending, onChange, onDefault,
+}: Pick<Props, "pending" | "onChange" | "onDefault"> & {
+    model: AiModelDraft
+    label: string
+    isDefault: boolean
+}) {
+    return (
+        <>
+            <label className="flex items-center gap-2 text-xs">
+                <Switch
+                    size="sm"
+                    checked={model.enabled}
+                    disabled={pending}
+                    aria-label={`启用 ${label}`}
+                    onCheckedChange={(enabled) => onChange(model.rowKey, { enabled })}
+                />
+                启用
+            </label>
+            {isDefault ? (
+                <span className="rounded bg-muted px-2 py-1 text-xs">默认模型</span>
+            ) : (
+                <Button
+                    type="button"
+                    size="xs"
+                    variant="ghost"
+                    disabled={pending}
+                    aria-label={`将 ${label} 设为默认`}
+                    onClick={() => onDefault(model.rowKey)}
+                >
+                    设为默认
+                </Button>
+            )}
+        </>
+    )
+}
+
 function ModelRow({ model, index, ...props }: Props & { model: AiModelDraft; index: number }) {
     const id = useId()
     const label = model.label || model.id || `模型 ${index + 1}`
@@ -128,67 +210,16 @@ function ModelRow({ model, index, ...props }: Props & { model: AiModelDraft; ind
     const error = props.testFailure?.model === modelId ? props.testFailure.message : undefined
     return (
         <div role="group" aria-label={`模型 ${label}`} className="grid min-w-0 scroll-mb-28 gap-2 py-3">
-            <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)]">
-                <Field data-invalid={Boolean(props.errors[`models.${index}.label`])}>
-                    <FieldLabel htmlFor={`${id}-label`} className="text-xs">
-                        显示名称
-                    </FieldLabel>
-                    <Input
-                        id={`${id}-label`}
-                        name={`models.${index}.label`}
-                        value={model.label}
-                        placeholder="例如：业务分析模型"
-                        disabled={props.pending}
-                        onChange={(event) => props.onChange(model.rowKey, { label: event.target.value })}
-                        aria-invalid={Boolean(props.errors[`models.${index}.label`])}
-                        aria-describedby={props.errors[`models.${index}.label`] ? `${id}-label-error` : undefined}
-                    />
-                    <FieldError id={`${id}-label-error`}>{props.errors[`models.${index}.label`]}</FieldError>
-                </Field>
-                <Field data-invalid={Boolean(props.errors[`models.${index}.id`])}>
-                    <FieldLabel htmlFor={`${id}-api-id`} className="text-xs">
-                        API 模型 ID
-                    </FieldLabel>
-                    <Input
-                        id={`${id}-api-id`}
-                        name={`models.${index}.id`}
-                        value={model.id}
-                        placeholder="服务商提供的实际模型 ID"
-                        autoComplete="off"
-                        spellCheck={false}
-                        disabled={props.pending}
-                        onChange={(event) => props.onChange(model.rowKey, { id: event.target.value })}
-                        aria-invalid={Boolean(props.errors[`models.${index}.id`])}
-                        aria-describedby={props.errors[`models.${index}.id`] ? `${id}-id-error` : undefined}
-                    />
-                    <FieldError id={`${id}-id-error`}>{props.errors[`models.${index}.id`]}</FieldError>
-                </Field>
-            </div>
+            <ModelFields id={id} model={model} index={index} errors={props.errors} pending={props.pending} onChange={props.onChange} />
             <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
-                <label className="flex items-center gap-2 text-xs">
-                    <Switch
-                        size="sm"
-                        checked={model.enabled}
-                        disabled={props.pending}
-                        aria-label={`启用 ${label}`}
-                        onCheckedChange={(enabled) => props.onChange(model.rowKey, { enabled })}
-                    />
-                    启用
-                </label>
-                {isDefault ? (
-                    <span className="rounded bg-muted px-2 py-1 text-xs">默认模型</span>
-                ) : (
-                    <Button
-                        type="button"
-                        size="xs"
-                        variant="ghost"
-                        disabled={props.pending}
-                        aria-label={`将 ${label} 设为默认`}
-                        onClick={() => props.onDefault(model.rowKey)}
-                    >
-                        设为默认
-                    </Button>
-                )}
+                <ModelActivation
+                    model={model}
+                    label={label}
+                    isDefault={isDefault}
+                    pending={props.pending}
+                    onChange={props.onChange}
+                    onDefault={props.onDefault}
+                />
                 <div className="ml-auto flex items-center gap-2">
                     {!isDefault && <Button
                         id={`${id}-test-button`}

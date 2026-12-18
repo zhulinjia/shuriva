@@ -1,5 +1,8 @@
 import { tablePolicy } from "../shared/schemas/source-access.js"
+import { ServiceError } from "./errors.js"
 import { DatabaseService } from "./actions/database-service.js"
+import { ApiActions } from "./actions/api-actions.js"
+import { ApiTransfers } from "./workspaces/api-transfer.js"
 import { RefundLedger } from "./actions/refund-ledger.js"
 import { RefundService } from "./actions/refund-service.js"
 import { PageExport } from "./actions/page-export.js"
@@ -16,6 +19,7 @@ import { AiSettingsStore } from "./ai/config-store.js"
 import { SourceDescriptions } from "./ai/source-descriptions.js"
 import { ConfiguredWorkspaceModel, descriptionGenerator, testAiConnection } from "./ai/provider.js"
 import { WorkspaceAssistant } from "./ai/service.js"
+import { TurnDiagnostics } from "./ai/turn-diagnostics.js"
 import { TransformTickets } from "./ai/transform-tickets.js"
 import { AiSettingsService } from "./ai/settings-service.js"
 import { SessionService } from "./auth/session.js"
@@ -25,6 +29,8 @@ import type { Storage } from "./storage.js"
 import { WorkspaceService } from "./workspaces/service.js"
 import { assertOrdinaryTransformWrite } from "./workspaces/transform-policy.js"
 import { WorkspaceStore } from "./workspaces/store.js"
+import { SourceRepairs } from "./workspaces/source-repair.js"
+import { TableExports } from "./workspaces/table-export.js"
 import { TransformAccess } from "./workspaces/transform-access.js"
 import { TransformStore } from "./workspaces/transform-store.js"
 
@@ -37,14 +43,19 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
     const endpoint = workflows?.refunds
     const sandbox = endpoint && validSandbox(endpoint) && workflows.reviewer === "local-operator"
     const refundLedger = sandbox || RefundLedger.exists(storage) ? new RefundLedger(storage) : undefined
-    const { sources, fileImports, requireSource } = createDatasourceModule(storage, {
-        usesDatasource: (id): boolean => {
-            database.assertRemovable(id)
-            return workspaceStore.usesDatasource(id) || !!ledger?.usesDatasource(id) || !!refundLedger?.usesDatasource(id)
-        },
+    const pending = (id: string, passwordOnly = false): boolean => {
+        database.assertConnectionMutable(id, passwordOnly)
+        return apiActions.usesDatasource(id) || !!ledger?.usesDatasource(id) || !!refundLedger?.usesDatasource(id)
+    }
+    const { sources, apiWriter, fileImports, requireSource, maintain } = createDatasourceModule(storage, {
+        usesDatasource: id => pending(id) || workspaceStore.usesDatasource(id),
         lookupAliases: (id) => workspaceStore.lookupAliases(id),
     })
     const database = new DatabaseService(storage, sources, requireSource, id => workspaceStore.revision(id), id => workspaceStore.requireWorkspace(id))
+    const apiActions = new ApiActions(storage, apiWriter, id => workspaceStore.requireWorkspace(id))
+    const connections = maintain({ workspaces: id => workspaceStore.connectionImpact(id), assertMutable(id, passwordOnly) {
+        if (pending(id, passwordOnly)) throw new ServiceError("conflict", "该连接有操作尚未完成，请先核对操作状态。")
+    } })
     const policy = options && new NotePolicy(options.pilot, requireSource, storage)
     const driver = options && (options.driver ?? new PostgresNoteDriver())
     const workflowPolicy = workflows && new WorkflowPolicy(workflows, requireSource, storage)
@@ -52,11 +63,13 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
         process.env.SHURIVA_DISABLE_RELATED_ROWS === "1" ? ["schema.describe", "data.query"] : undefined, policy, workflowPolicy,
     )
     const scripts = new TransformStore(storage)
+    const apiTransfers = new ApiTransfers(storage, sources, id => workspaceStore.requireWorkspace(id), catalog)
     const transformTickets = new TransformTickets((id, bindingId) => scripts.state(id, bindingId)?.epoch)
     const transforms = new TransformAccess(workspaceStore, scripts, sources, catalog, transformTickets)
     const workspaces = new WorkspaceService(workspaceStore, sources, catalog, {
         assertMutable(id) {
             ledger?.assertMutable(id)
+            apiActions.assertMutable(id)
             refundLedger?.assertMutable(id)
         },
     }, transforms)
@@ -69,37 +82,40 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
     } : undefined)
     const recover = () => {
         database.recover()
+        apiActions.recover()
         ledger?.recoverPending()
         refundLedger?.recoverPending()
     }
+    const diagnostics = new TurnDiagnostics()
     const close = async () => {
+        diagnostics.dispose()
         transformTickets.dispose()
         exports?.close()
         try { await Promise.all([driver?.close(), refunds?.close()]) } finally { await sources.close() }
     }
-    const config = new AiSettingsStore(storage)
-    const settings = new AiSettingsService(config, testAiConnection)
-    const descriptions = new SourceDescriptions(sources, () => ({
-        version: JSON.stringify(settings.get()),
-        generate: descriptionGenerator(settings.select()),
-    }))
+    const settings = new AiSettingsService(new AiSettingsStore(storage), testAiConnection)
+    const descriptions = new SourceDescriptions(sources, () => {
+        const { version, config } = settings.activeModel()
+        return { version, generate: descriptionGenerator(config) }
+    })
     const assistant = new WorkspaceAssistant(sources, (selection) => new ConfiguredWorkspaceModel(settings.select(selection)), {
         catalog, transformTickets,
-        assertTransformRevision(workspace) {
-            if (workspace) workspaces.assertRevision(workspace.id, workspace.revision)
-        },
+        assertTransformRevision(workspace) { if (workspace) workspaces.assertRevision(workspace.id, workspace.revision) },
         assertSavedEditor(editor, negotiated) {
             workspaces.assertRevision(editor.workspaceId, editor.revision)
             const prior = workspaceStore.requireWorkspace(editor.workspaceId)
             assertOrdinaryTransformWrite(prior.document, editor.document, negotiated)
+            return prior.document
         },
         assertVersions({ aiModel, editor }) {
             if (editor?.kind === "saved") workspaces.assertRevision(editor.workspaceId, editor.revision)
             settings.select(aiModel)
         },
     })
-    return { catalog, database, notes, exports, refunds, close, recover, operations: new CreateOperations(storage), sessions, sources,
-        fileImports, workspaces, transforms, transformTickets, settings, assistant, descriptions }
+    return { catalog, database, apiActions, apiTransfers, notes, exports, refunds, close, recover, operations: new CreateOperations(storage), sessions, sources,
+        connections, fileImports, workspaces, tableExports: new TableExports(workspaceStore, sources, catalog),
+        repairs: new SourceRepairs(workspaceStore, sources, catalog, workspaces),
+        transforms, transformTickets, settings, assistant, descriptions, diagnostics }
 }
 
 export type Application = ReturnType<typeof createApplication>

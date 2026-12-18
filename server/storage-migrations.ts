@@ -1,5 +1,6 @@
 import type Database from "better-sqlite3"
 import type { SecretCodec } from "./secrets.js"
+import { storageVersion as currentVersion, storageKeyMarker as markerKey } from "./storage-format.js"
 import { expireReceipts, installReceiptLifecycle } from "./receipt-storage.js"
 import { installWorkspaceHistory } from "./workspaces/history.js"
 import { installTransformStorage } from "./workspaces/transform-store.js"
@@ -57,7 +58,6 @@ function installBaseTables(db: Database.Database) {
 }
 
 function verifyInstanceKey(db: Database.Database, codec: SecretCodec) {
-    const markerKey = "storage-key-check-v1"
     const marker = db.prepare<[string], { value: string }>("SELECT value FROM settings WHERE key = ?").get(markerKey)
     if (marker) {
         if (codec.open(marker.value) !== markerKey) throw new Error("Master key does not match this instance")
@@ -72,8 +72,6 @@ function verifyInstanceKey(db: Database.Database, codec: SecretCodec) {
         db.prepare("INSERT INTO settings(key, value) VALUES (?, ?)").run(markerKey, codec.seal(markerKey))
     }
 }
-
-const currentVersion = 7
 
 export function migrateStorage(db: Database.Database, codec: SecretCodec) {
     db.transaction(() => {
@@ -98,6 +96,44 @@ export function migrateStorage(db: Database.Database, codec: SecretCodec) {
                 datasource_id TEXT NOT NULL REFERENCES datasources(id) ON DELETE CASCADE,
                 revision INTEGER NOT NULL, encrypted_payload TEXT NOT NULL,
                 PRIMARY KEY (datasource_id, revision)
+            );
+        `)
+        if (version < 8) db.exec(`
+            CREATE TABLE IF NOT EXISTS api_dispatch (
+                id TEXT PRIMARY KEY,
+                workspace_id TEXT NOT NULL, workspace_revision INTEGER NOT NULL, action_id TEXT NOT NULL,
+                datasource_id TEXT NOT NULL, operation_id TEXT NOT NULL, encrypted_name TEXT NOT NULL,
+                ticket_hash TEXT NOT NULL UNIQUE, session_hash TEXT NOT NULL, input_hash TEXT NOT NULL,
+                approval_hash TEXT NOT NULL, target_hash TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('prepared','dispatching','unknown','accepted','succeeded','failed')),
+                created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, verified_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS api_dispatch_history ON api_dispatch(workspace_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS api_dispatch_expiry ON api_dispatch(expires_at) WHERE state='prepared';
+            CREATE UNIQUE INDEX IF NOT EXISTS api_dispatch_operation ON api_dispatch(datasource_id, operation_id)
+                WHERE state IN ('dispatching','unknown','accepted');
+            CREATE UNIQUE INDEX IF NOT EXISTS api_dispatch_target ON api_dispatch(target_hash)
+                WHERE state IN ('dispatching','unknown','accepted');
+        `)
+        if (version < 9) {
+            // Only the ledger creates this table. Leave missing process identities unknown.
+            const columns = db.prepare<[], { name: string }>("PRAGMA table_info(database_executors)").all()
+            if (columns.length && !columns.some(column => column.name === "instance")) {
+                db.exec("ALTER TABLE database_executors ADD COLUMN instance TEXT")
+            }
+            // Document validation changed. Rebuild derived data from the originals on first use.
+            db.exec(`
+                DELETE FROM workspace_summaries;
+                INSERT OR IGNORE INTO pending_workspace_references(workspace_id) SELECT id FROM workspaces;
+            `)
+        }
+        if (version < 10) db.exec(`
+            CREATE TABLE IF NOT EXISTS workspace_organization (
+                id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+                organization_revision INTEGER NOT NULL CHECK (organization_revision > 0),
+                favorite INTEGER NOT NULL CHECK (favorite IN (0,1)),
+                group_name TEXT,
+                trashed_at TEXT
             );
         `)
         if (version < currentVersion) db.pragma(`user_version = ${currentVersion}`)

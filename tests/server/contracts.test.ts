@@ -9,7 +9,7 @@ import { compileQuery } from "../../server/datasources/query.js"
 import { querySchema } from "../../shared/schemas/workspace.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { workspaceQueryPageSchema, workspaceQueryResultSchema } from "../../shared/schemas/workspace-results.js"
-import { createFixture, documentFor, TEST_PASSWORD, TEST_USERNAME, WRITE_HEADERS } from "./fixture.js"
+import { createFixture, documentFor, tablePreview, TEST_PASSWORD, TEST_USERNAME, WRITE_HEADERS } from "./fixture.js"
 
 test("assistant turns allow no source for questions and cap selections at ten", () => {
     const ids = Array.from({ length: 11 }, () => randomUUID())
@@ -88,13 +88,15 @@ test("SQLite credentials remain encrypted and query filters are parameterized", 
   })
   assert.equal(blocked.statusCode, 400)
 
-  const query = { ...documentFor(sourceId).queries[0], filters: [{ field: "name", operator: "contains", value: "%" }] }
-  const filtered = await app.inject({ method: "POST", url: "/api/workspaces/preview", headers: { ...WRITE_HEADERS, cookie }, payload: query })
+  const query = { ...documentFor(sourceId).queries[0]!, filters: [{ field: "name", operator: "contains", value: "%" }] }
+  const preview = (payload: object) => app.inject({ method: "POST", url: "/api/workspaces/preview", headers: { ...WRITE_HEADERS, cookie }, payload })
+  assert.equal((await preview(query)).statusCode, 400)
+  const filtered = await preview(tablePreview(query))
   assert.equal(filtered.statusCode, 200)
   assert.deepEqual(filtered.json().rows.map((row: { name: string }) => row.name), ["100%"])
 
   const injectedValue = { ...query, filters: [{ field: "name", operator: "eq", value: "' OR 1=1 --" }] }
-  const result = await app.inject({ method: "POST", url: "/api/workspaces/preview", headers: { ...WRITE_HEADERS, cookie }, payload: injectedValue })
+  const result = await preview(tablePreview(injectedValue))
   assert.equal(result.statusCode, 200)
   assert.deepEqual(result.json().rows, [])
 })
@@ -118,8 +120,13 @@ test("workspace revisions prevent lost updates and preserve supported placeholde
     url: `/api/workspaces/${workspace.id}/queries/records`,
     headers: { cookie },
   })
-  assert.equal(savedQuery.statusCode, 200)
-  assert.equal(savedQuery.json().rows[0].name, "Alpha")
+  assert.equal(savedQuery.statusCode, 404)
+  const result = await app.inject({
+    method: "POST", url: `/api/workspaces/${workspace.id}/query`,
+    headers: { ...WRITE_HEADERS, cookie }, payload: { revision: workspace.revision, componentId: "table" },
+  })
+  assert.equal(result.statusCode, 200)
+  assert.equal(result.json().rows[0].name, "Alpha")
 
   const update = (title: string) => app.inject({
     method: "PUT",

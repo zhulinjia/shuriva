@@ -13,17 +13,15 @@ function isConflict(error: unknown) {
 export function useVersionPreview({ id, revision, targetRevision }: VersionPreviewTarget, available: boolean) {
     const instance = useId()
     // Parent-row selections are tied to the identity of this scope across loading and rendering transitions.
-    const scope = useMemo<VersionReadScope>(() => ({
-        kind: "version", instance, version: { id, revision, targetRevision },
-    }), [instance, id, revision, targetRevision])
+    const version = useMemo(() => ({ id, revision, targetRevision }), [id, revision, targetRevision])
     const [checks, setChecks] = useState({ loading: 0, ready: 0, failed: 0, stale: 0 })
     const register = useCallback((status: BlockStatus) => {
         setChecks((current) => ({ ...current, [status]: current[status] + 1 }))
         return () => setChecks((current) => ({ ...current, [status]: current[status] - 1 }))
     }, [])
     const layout = useQuery({
-        queryKey: ["workspace-version-preview", browserSession.generation, scope],
-        queryFn: ({ signal }) => getVersionPreview(scope.version, signal),
+        queryKey: ["workspace-version-preview", browserSession.generation, instance, version],
+        queryFn: ({ signal }) => getVersionPreview(version, signal),
         enabled: available,
         gcTime: 0,
         networkMode: "always",
@@ -32,7 +30,9 @@ export function useVersionPreview({ id, revision, targetRevision }: VersionPrevi
     })
     const filterCounts = layout.data?.filterCounts
     const displayColumns = layout.data?.displayColumns
-    const previewScope = useMemo(() => ({ ...scope, filterCounts, displayColumns }), [scope, filterCounts, displayColumns])
+    const previewScope = useMemo<VersionReadScope | undefined>(() => filterCounts && displayColumns
+        ? { kind: "version", instance, version, filterCounts, displayColumns }
+        : undefined, [instance, version, filterCounts, displayColumns])
     return {
         scope: previewScope,
         register,

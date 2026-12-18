@@ -1,10 +1,19 @@
-import { subviewOf } from "./workspace-subviews.js"
+import { containingSubview, ownedTable, subviewOf } from "./workspace-subviews.js"
 import type { RecentEdits } from "./schemas/assistant-turn.js"
 import type { WorkspaceDocument } from "./schemas/workspace.js"
 import { occupiesCell } from "./workspace-layout.js"
 
 type Saved = { id: string; revision: number; document: WorkspaceDocument }
 type Turn = RecentEdits["turns"][number]
+
+// Reopening an unchanged view refocuses it without fabricating a saved revision.
+export function refocusSubview(saved: Saved, ownerId: string, previous?: RecentEdits): RecentEdits | undefined {
+    const child = ownedTable(saved.document, ownerId)
+    if (!child) return
+    const entry = { id: ownerId, subviewId: child.id, change: "updated" as const }
+    const past = previous?.workspaceId === saved.id && previous.revision === saved.revision ? previous.turns.slice(0, 2) : []
+    return { workspaceId: saved.id, revision: saved.revision, turns: [[entry], ...past] }
+}
 
 // Derive references only from the acknowledged document. Never cache row data, filter values or draft instructions here.
 export function recordEdit(before: WorkspaceDocument, saved: Saved, previous?: RecentEdits): RecentEdits {
@@ -34,12 +43,20 @@ export function recordEdit(before: WorkspaceDocument, saved: Saved, previous?: R
     }
     const targets = new Map<string, Turn[number]>()
     for (const entry of changed) {
-        const view = subviewOf(current.find(item => item.id === entry.id))
-        if (!view) targets.set(entry.id, entry)
-        else targets.set(view.ownerId, { id: view.ownerId, change: "updated" })
+        const child = current.find(item => item.id === entry.id)
+        const view = child && containingSubview(saved.document, child)
+        if (!view) {
+            if (!targets.has(entry.id)) targets.set(entry.id, entry)
+        } else {
+            const table = ownedTable(saved.document, view.ownerId)
+            const subviewId = table && (child?.id === table.id || child?.type === "detail" &&
+                "rowFrom" in child && child.rowFrom?.componentId === table.id) ? table.id : undefined
+            targets.set(view.ownerId, { id: view.ownerId, change: "updated", ...(subviewId && { subviewId }) })
+        }
     }
     const context = previous?.workspaceId === saved.id && previous.revision + 1 === saved.revision
-        ? previous.turns.slice(0, 2).map((turn) => turn.filter((entry) => visible.has(entry.id))) : []
+        ? previous.turns.slice(0, 2).map((turn) => turn.filter((entry) => visible.has(entry.id) &&
+            (!entry.subviewId || subviewOf(current.find(item => item.id === entry.subviewId))?.ownerId === entry.id))) : []
     return { workspaceId: saved.id, revision: saved.revision, turns: [[...targets.values()], ...context] }
 }
 
@@ -47,8 +64,14 @@ export function recordEdit(before: WorkspaceDocument, saved: Saved, previous?: R
 export function visibleEdits(editor: { workspaceId: string; revision: number; recent?: RecentEdits }, current: WorkspaceDocument) {
     const { recent } = editor
     if (!recent || recent.workspaceId !== editor.workspaceId || recent.revision !== editor.revision) return
-    const visible = new Set(current.components.map((item) => item.id))
+    const visible = new Set(current.components.filter(item => !containingSubview(current, item)).map(item => item.id))
     if (recent.turns.some((turn) => new Set(turn.map((item) => item.id)).size !== turn.length ||
-        turn.some((item) => !visible.has(item.id)))) return
-    return recent.turns
+        turn.some(({ id, subviewId, change }) => {
+            if (!visible.has(id)) return true
+            if (!subviewId) return false
+            return change !== "updated" || ownedTable(current, id)?.id !== subviewId
+        }))) return
+    // Only an owner-relative path crosses the model boundary, never an editable private ID.
+    return recent.turns.map(turn => turn.map(({ id, change, subviewId }) =>
+        ({ id, change, ...(subviewId && { part: "subview" as const }) })))
 }

@@ -1,3 +1,4 @@
+import { fixtureServiceId } from "./fixtures/model-service.js"
 import assert from "node:assert/strict"
 import { once } from "node:events"
 import { readFile } from "node:fs/promises"
@@ -66,7 +67,7 @@ async function installModels({ storage, resources, sourceId, workflows }: Workfl
     const address = server.address()
     assert.ok(address && typeof address === "object")
     new AiSettingsStore(storage).change((config) => updateProvider(config, {
-        provider: "custom", serviceId: "custom", revision: 0, apiKey: "fixture-only",
+        provider: "custom", serviceId: fixtureServiceId, serviceName: "Fixture", revision: 0, apiKey: "fixture-only",
         baseUrl: "http://127.0.0.1:" + address.port + "/v1", defaultModel: "model-a",
         models: ["model-a", "model-b"].map((id) => ({ id, label: id, enabled: true })),
     }))
@@ -96,7 +97,7 @@ test("Chrome reviews and saves action changes, switches models and preserves ind
     })
     const button = (label: string) => page.getByRole("button", { name: label, exact: true }).first()
     const cell = (value: string) => page.getByRole("cell", { name: value, exact: true })
-    const refund = button("申请退款（沙箱）")
+    const refund = page.getByRole("button", { name: /^申请退款（沙箱）(?:：.+)?$/ }).first()
     const download = button("导出当前页")
     await page.goto(origin + "/community?workspace=new")
     await page.getByLabel("管理员账号").fill("admin")
@@ -125,7 +126,7 @@ test("Chrome reviews and saves action changes, switches models and preserves ind
     await button("收起 AI").waitFor()
     const review = page.getByRole("dialog", { name: "确认工作台变更" })
     const count = model.models.length
-    await page.getByLabel("生成模型", { exact: true }).selectOption(JSON.stringify({ provider: "custom", serviceId: "custom", modelId: "model-b" }))
+    await page.getByLabel("生成模型", { exact: true }).selectOption(JSON.stringify({ provider: "custom", serviceId: fixtureServiceId, modelId: "model-b" }))
     async function remove() {
         await page.getByLabel("描述工作台需求", { exact: true }).fill("仅移除沙箱退款操作，保留当前页导出")
         const edit = turn()
@@ -138,6 +139,8 @@ test("Chrome reviews and saves action changes, switches models and preserves ind
     await remove()
     await review.getByRole("button", { name: "保留当前草稿" }).click()
     await refund.waitFor()
+    await page.getByRole("button", { name: /^申请退款（沙箱）：/ }).first().waitFor()
+    assert.ok(await refund.isEnabled() && await download.isEnabled())
     assert.deepEqual(await (await page.request.get(url)).json(), saved)
     await remove()
     const committing = page.waitForResponse((r) => r.url() === url && r.request().method() === "PUT")

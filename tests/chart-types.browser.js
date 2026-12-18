@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 
 export default async function chartTypes(page, origin) {
-    const headers = { origin, "x-shuriva-request": "1", "x-shuriva-transforms": "4" }
+    const headers = { origin, "x-shuriva-request": "1", "x-shuriva-transforms": "5" }
     const post = async (path, data) => {
         const response = await page.request.post(origin + path, { headers, data })
         assert.ok(response.ok(), await response.text())

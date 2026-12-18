@@ -76,11 +76,11 @@ async function checkDisplayedRevision(page, origin, { button, field, headers, or
 
     // Rotate the fixture credential on the same service, without changing the selectable model ID.
     await chooser.selectOption(explicit)
-    const { provider, serviceId, baseUrl, models, defaultModel } = original
+    const { provider, serviceId, serviceName, baseUrl, models, defaultModel } = original
     let revision = original.revision
     for (const apiKey of ["temporary-fixture-key", "test-only-key"]) {
         const rotated = await page.request.put(endpoint, {
-            headers, data: { provider, serviceId, revision, baseUrl, models, defaultModel, apiKey },
+            headers, data: { provider, serviceId, serviceName, revision, baseUrl, models, defaultModel, apiKey },
         })
         assert.ok(rotated.ok())
         const directory = await refresh()

@@ -62,11 +62,17 @@ export function formatCellText(
     now = Date.now(),
 ): string {
     if (value == null) return displayValue(value)
+    if (column.format === "maskedPhone") {
+        const digits = String(value).replace(/[ ()-]/g, "")
+        const parts = /^(\+?\d{1,6})\d{4}(\d{4})$/.exec(digits)
+        return parts ? parts[1] + "****" + parts[2] : "****"
+    }
     const mapping = dictionaryEntry(value, column)
     if (mapping) return mapping.label
     const raw = typeof value === "object" ? jsonText(value, false) : displayValue(value)
     switch (column.format) {
         case "date":
+        case "datetimeMinute":
         case "datetime": return displayTimestamp(value, column)?.text ?? raw
         case "duration": return secondsText(value) ?? raw
         case "relativeTime": return relativeTime(value, now) ?? raw

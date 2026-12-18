@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto"
 import type Database from "better-sqlite3"
-import { transformSpec, type TransformBinding, type TransformSpec } from "../../shared/schemas/browser-transform.js"
+import { TRANSFORM_PROTOCOL, transformSpec, type TransformBinding, type TransformSpec } from "../../shared/schemas/browser-transform.js"
 import type { Storage } from "../storage.js"
 import { ServiceError } from "../errors.js"
 import { sealedTransformSchema } from "./schemas/transform-source.js"
@@ -21,12 +21,7 @@ export function installTransformStorage(db: Database.Database) {
 }
 
 export function transformDigest(spec: TransformSpec, source: string) {
-    // Single-value scripts retain their sealed target encoding. No row schema is part of the digest.
-    const { version, kind, target, scope, output } = spec
-    const descriptor = scope === "value"
-        ? { version, kind, target, scope, inputs: [{ slot: "v1", field: target }], output }
-        : transformSpec(spec)
-    return createHash("sha256").update(JSON.stringify(["quickjs-sync-v1", descriptor, source])).digest("base64url")
+    return createHash("sha256").update(JSON.stringify(["quickjs-sync", TRANSFORM_PROTOCOL, transformSpec(spec), source])).digest("base64url")
 }
 
 type Activation = { epoch: string; digest: string; paused: number }

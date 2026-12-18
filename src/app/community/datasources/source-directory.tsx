@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react"
+import { useEffect, useState, type ReactNode } from "react"
 import { useQuery, type UseQueryResult } from "@tanstack/react-query"
-import { ArrowUpRight, Trash2, Database, LayoutDashboard, Plus, RefreshCw, Search } from "lucide-react"
+import { ArrowUpRight, Trash2, Database, LayoutDashboard, Plus, RefreshCw, Search, Settings2 } from "lucide-react"
 import { Link } from "react-router"
 import { labelSources } from "@shared/datasource-labels"
 import type { DatasourcePreferences } from "@shared/schemas/datasource-metadata"
-import type { ListedDatasource, PublicDatasource } from "@shared/schemas/datasource"
+import { isApiEngine, type ListedDatasource, type PublicDatasource } from "@shared/schemas/datasource"
 import type { WorkspaceSummary } from "@shared/schemas/workspace-summary"
 import { EngineMark } from "@/components/datasources/engine-mark"
 import { Button } from "@/components/ui/button"
@@ -12,12 +12,13 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
 import { MobileNavigation } from "../layout/community-sidebar"
-import { workspaceListQuery } from "../queries"
+import { workspaceListQuery, workspaceTrashQuery } from "../queries"
 import { useReportPending } from "../use-report-dirty"
 import { useSourceDescriptions } from "./use-source-descriptions"
 import { DescriptionAction, DescriptionStatus } from "./source-descriptions"
 import { useSourceRemoval } from "./use-source-removal"
 import { engineName } from "./source-display"
+import { ConnectionSheet, ConnectionStatus } from "./connection-sheet"
 
 type Props = {
     sources: UseQueryResult<ListedDatasource[]>
@@ -31,7 +32,7 @@ type Props = {
     onSelect: (source: PublicDatasource) => void
 }
 
-const columns = "grid grid-cols-[minmax(0,1fr)_4.25rem_4.25rem] items-center gap-2 px-3 @min-[620px]:grid-cols-[minmax(0,1fr)_13%_16%_21%_7.75rem] @min-[620px]:px-5"
+const columns = "grid grid-cols-[minmax(0,1fr)_4rem_6rem] items-center gap-2 px-3 @min-[620px]:grid-cols-[minmax(0,1fr)_13%_14%_20%_9rem] @min-[620px]:px-5"
 const dateFormat = new Intl.DateTimeFormat("zh-CN", {
     year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
 })
@@ -47,7 +48,9 @@ function RelatedWorkspaces({ name, items }: { name: string; items?: WorkspaceSum
         <PopoverContent className="max-w-[90vw] gap-2 p-2" align="center">
             <PopoverTitle className="truncate px-2 pt-1">{name} · 关联工作台</PopoverTitle>
             <div className="max-h-60 overflow-y-auto overscroll-contain">
-                {items.map(item => <Link key={item.id} to={"/community?workspace=" + encodeURIComponent(item.id)}
+                {items.map(item => item.trashedAt ? <span key={item.id} className="block wrap-anywhere px-2 py-2 text-sm text-muted-foreground">
+                    {item.title}（回收站）
+                </span> : <Link key={item.id} to={"/community?workspace=" + encodeURIComponent(item.id)}
                     className="flex min-w-0 items-center justify-between gap-2 rounded-md px-2 py-2 text-sm hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
                     <span className="truncate" title={item.title}>{item.title}</span>
                     <ArrowUpRight className="size-3.5 shrink-0" aria-hidden />
@@ -57,23 +60,38 @@ function RelatedWorkspaces({ name, items }: { name: string; items?: WorkspaceSum
     </Popover>
 }
 
-export function SourceDirectory({ sources, created, drafts, disabled, connectionDirty, onAdd, onSelect, onRemoved, onRemoving }: Props) {
-    const descriptions = useSourceDescriptions()
-    const removal = useSourceRemoval(id => {
-        descriptions.stop(id)
-        onRemoved(id)
-    })
-    useReportPending(removal.pending, onRemoving)
-    // The shell already loads workspace summaries. Listing sources must never open their schema or run a query.
-    const summaries = useQuery({ ...workspaceListQuery, enabled: false })
+function useRelatedWorkspaces() {
+    // Recycled workspaces still reference their sources. Read summaries only, never the workspace documents.
+    const active = useQuery({ ...workspaceListQuery, enabled: false })
+    const trash = useQuery(workspaceTrashQuery)
     const related = new Map<string, WorkspaceSummary[]>()
-    for (const item of summaries.data ?? []) {
+    const isFetching = active.isFetching || trash.isFetching
+    const entries = new Map<string, WorkspaceSummary>()
+    for (const item of [...active.data ?? [], ...trash.data ?? []]) entries.set(item.id, item)
+    for (const item of entries.values()) {
         for (const id of new Set(item.datasourceIds)) {
             const existing = related.get(id)
             if (existing) existing.push(item)
             else related.set(id, [item])
         }
     }
+    return {
+        related, isFetching, isSuccess: active.isSuccess && trash.isSuccess, isError: active.isError || trash.isError,
+        refetch() { void active.refetch(); void trash.refetch() },
+    }
+}
+
+function useDirectory({ sources, created, onRemoved, onRemoving }: Props) {
+    const descriptions = useSourceDescriptions()
+    const removal = useSourceRemoval(id => {
+        descriptions.stop(id)
+        onRemoved(id)
+    })
+    const [editing, setEditing] = useState<string>()
+    const [checking, setChecking] = useState(false)
+    useReportPending(removal.pending || checking, onRemoving)
+    const summaries = useRelatedWorkspaces()
+    const { related } = summaries
     const [search, setSearch] = useState("")
     const [engine, setEngine] = useState("")
     const [order, setOrder] = useState("recent")
@@ -96,6 +114,133 @@ export function SourceDirectory({ sources, created, drafts, disabled, connection
         void sources.refetch()
         void summaries.refetch()
     }
+    function resetFilters() {
+        setEngine("")
+        setSearch("")
+    }
+    function remove(item: ListedDatasource, label: string, draft: boolean) {
+        setNotice(undefined)
+        removal.request({ source: item, label, draft, linked: related.get(item.id)?.length ?? 0 })
+    }
+    return {
+        list, labels, rows, related, notice, empty, refreshing, refreshDirectory, summaries, removal, remove,
+        filters: { search, setSearch, engine, setEngine, order, setOrder, term, resetFilters },
+        progress: descriptions.progress,
+        edit: setEditing,
+        sheet: editing && <ConnectionSheet key={editing} id={editing}
+            pending={checking} onPending={setChecking} close={() => setEditing(undefined)}
+            onSaved={message => {
+                setEditing(undefined)
+                setNotice({ id: editing, message })
+            }} />,
+    }
+}
+
+type Directory = ReturnType<typeof useDirectory>
+
+function DirectoryRow({ item, draft, disabled, onSelect, directory }: Pick<Props, "disabled" | "onSelect"> & {
+    item: ListedDatasource
+    draft: boolean
+    directory: Directory
+}) {
+    const { labels, progress, notice, summaries, related, removal, remove } = directory
+    const api = isApiEngine(item.engine)
+    const label = labels.get(item.id) ?? item.name
+    const database = !api && item.engine !== "file"
+    const filling = progress.get(item.id)?.busy
+    const date = new Date(item.createdAt)
+    const time = Number.isNaN(date.getTime()) ? "—" : dateFormat.format(date)
+    return <li className={columns + " group relative py-3 hover:bg-muted/40 focus-within:bg-muted/40 " +
+        (notice?.id === item.id ? "bg-success-soft" : "")}>
+        <button type="button" aria-label={api ? "查看接口" : "查看结构"} aria-describedby={"source-" + item.id}
+            disabled={disabled || filling}
+            className="flex min-w-0 items-center gap-3 text-left text-sm after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
+            onClick={() => onSelect(item)}>
+            <EngineMark engine={engineName[item.engine]} size="lg" />
+            <span className="min-w-0 flex-1" id={"source-" + item.id}>
+                <span className="flex items-center gap-1.5">
+                    <span className="truncate font-medium" title={label}>{item.name}</span>
+                    {label !== item.name && <span className="max-w-1/2 truncate text-xs text-muted-foreground" title={label}>
+                        {label.slice(item.name.length).trim()}
+                    </span>}
+                    {draft && <span className="shrink-0 text-xs text-warning">未保存</span>}
+                </span>
+                <span className="block truncate text-xs text-muted-foreground @min-[620px]:hidden">
+                    {engineName[item.engine]}<span className="hidden @min-[430px]:inline"> · {time}</span>
+                </span>
+                {database && <ConnectionStatus id={item.id} />}
+            </span>
+        </button>
+        <span className="hidden text-sm @min-[620px]:inline">{engineName[item.engine]}</span>
+        <RelatedWorkspaces name={label} items={summaries.isSuccess ? related.get(item.id) ?? [] : undefined} />
+        <span className="hidden text-xs tabular-nums text-muted-foreground @min-[620px]:inline">{time}</span>
+        <div className="relative flex items-center justify-end gap-1">
+            {!api && <DescriptionAction id={item.id} label={label} draft={draft} disabled={disabled || removal.pending} />}
+            {database && <Button variant="ghost" size="icon-sm" aria-label={"连接设置 " + label}
+                className="text-muted-foreground" title={draft ? "请先保存该数据源的修改" : "连接设置"}
+                disabled={disabled || removal.pending || filling || draft} onClick={() => directory.edit(item.id)}>
+                <Settings2 aria-hidden />
+            </Button>}
+            <Button className="relative text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                variant="ghost" size="icon-sm" title="删除数据源" aria-label={"删除数据源 " + label}
+                disabled={disabled || removal.pending || filling} onClick={() => remove(item, label, draft)}>
+                <Trash2 aria-hidden />
+            </Button>
+        </div>
+        {!api && <DescriptionStatus id={item.id} />}
+    </li>
+}
+
+function DirectoryList({ directory, options, refreshButton }: {
+    directory: Directory
+    options: Props
+    refreshButton: ReactNode
+}) {
+    const { sources, drafts, disabled, onSelect } = options
+    const { rows, summaries } = directory
+    const { search, setSearch, engine, setEngine, order, setOrder, term, resetFilters } = directory.filters
+    return <div className="flex min-h-0 flex-col overflow-hidden rounded-lg border bg-card">
+        <div className="flex flex-wrap items-center gap-2 p-3">
+            <div className="relative w-full @min-[545px]:mr-auto @min-[545px]:w-auto @min-[545px]:max-w-80 @min-[545px]:flex-1">
+                <Search aria-hidden className="pointer-events-none absolute top-2 left-2.5 size-4 text-muted-foreground" />
+                <Input type="search" className="pl-8" aria-label="搜索数据源" placeholder="搜索名称或类型"
+                    value={search} onChange={event => setSearch(event.target.value)} />
+            </div>
+            <NativeSelect aria-label="筛选数据源类型" value={engine} onChange={e => setEngine(e.target.value)}>
+                <option value="">全部类型</option>
+                {Object.entries(engineName).map(([value, label]) => <option key={value} value={value}>
+                    {label}
+                </option>)}
+            </NativeSelect>
+            <NativeSelect aria-label="数据源排序" value={order} onChange={e => setOrder(e.target.value)}>
+                <option value="recent">最近添加</option>
+                <option value="oldest">最早添加</option>
+                <option value="name">名称排序</option>
+            </NativeSelect>
+            {refreshButton}
+        </div>
+        {sources.isRefetchError && <p role="alert" className="px-3 pb-2 text-xs text-warning">刷新失败，正在显示上一次的列表。</p>}
+        {summaries.isError && <p role="alert" className="px-3 pb-2 text-xs text-warning">无法获取关联工作台，请刷新列表重试。</p>}
+        <div className={columns + " border-y bg-muted/70 py-2 text-xs font-medium text-muted-foreground"}>
+            <span>数据源名称{(term || engine) && "（" + rows.length + "）"}</span>
+            <span className="hidden @min-[620px]:inline">类型</span>
+            <span>关联工作台</span>
+            <span className="hidden @min-[620px]:inline">添加时间</span>
+            <span className="text-center">操作</span>
+        </div>
+        {rows.length ? <ul aria-label="已连接的数据源" className="min-h-0 divide-y overflow-y-auto overscroll-contain">
+            {rows.map(item => <DirectoryRow key={item.id} item={item} draft={!!drafts[item.id]}
+                directory={directory} disabled={disabled} onSelect={onSelect} />)}
+        </ul> : <p className="px-3 py-10 text-center text-sm text-muted-foreground">
+            没有匹配的数据源。<Button variant="link" onClick={resetFilters}>清空搜索</Button>
+        </p>}
+    </div>
+}
+
+export function SourceDirectory(props: Props) {
+    const { sources, disabled, connectionDirty, onAdd } = props
+    const directory = useDirectory(props)
+    const { list, notice, empty, refreshing, refreshDirectory, removal } = directory
     const addButton = <Button onClick={onAdd} disabled={disabled || (!list.length && sources.isFetching)} aria-label="添加数据源">
         <Plus aria-hidden />{connectionDirty ? "继续添加" : "添加数据源"}
     </Button>
@@ -103,10 +248,6 @@ export function SourceDirectory({ sources, created, drafts, disabled, connection
         disabled={refreshing || disabled} onClick={refreshDirectory}>
         <RefreshCw className={refreshing ? "animate-spin" : ""} />
     </Button>
-    function resetFilters() {
-        setEngine("")
-        setSearch("")
-    }
     return <section aria-label="数据源列表" className="@container mx-auto flex h-dvh min-h-[22rem] max-w-6xl flex-col gap-4 p-3 sm:p-5 lg:p-6">
         <header className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -117,6 +258,7 @@ export function SourceDirectory({ sources, created, drafts, disabled, connection
             {!empty && addButton}
         </header>
         {removal.feedback}
+        {directory.sheet}
         {notice && <p role="status" className="text-sm text-success">{notice.message}</p>}
         {sources.isPending ? <p className="text-sm text-muted-foreground">正在读取数据源…</p> :
             sources.isError && !list.length ? <p role="alert" className="text-sm text-destructive">
@@ -124,85 +266,11 @@ export function SourceDirectory({ sources, created, drafts, disabled, connection
             </p> : !list.length ? <div className="grid justify-items-center gap-3 rounded-lg border border-dashed bg-card px-4 py-14 text-center">
                 <Database aria-hidden className="size-7 text-muted-foreground" />
                 <h2 className="font-medium">还没有数据源</h2>
-                <p className="text-sm text-muted-foreground">连接数据库，或导入 CSV、Excel 文件。</p>
+                <p className="text-sm text-muted-foreground">连接数据库或 API，或导入 CSV、Excel 文件。</p>
                 <div className="flex items-center gap-2">
                     {addButton}
                     {refreshButton}
                 </div>
-            </div> : <div className="flex min-h-0 flex-col overflow-hidden rounded-lg border bg-card">
-                <div className="flex flex-wrap items-center gap-2 p-3">
-                    <div className="relative w-full @min-[545px]:mr-auto @min-[545px]:w-auto @min-[545px]:max-w-80 @min-[545px]:flex-1">
-                        <Search aria-hidden className="pointer-events-none absolute top-2 left-2.5 size-4 text-muted-foreground" />
-                        <Input type="search" className="pl-8" aria-label="搜索数据源" placeholder="搜索名称或类型"
-                            value={search} onChange={event => setSearch(event.target.value)} />
-                    </div>
-                    <NativeSelect aria-label="筛选数据源类型" value={engine} onChange={e => setEngine(e.target.value)}>
-                        <option value="">全部类型</option>
-                        {Object.entries(engineName).map(([value, label]) => <option key={value} value={value}>
-                            {label}
-                        </option>)}
-                    </NativeSelect>
-                    <NativeSelect aria-label="数据源排序" value={order} onChange={e => setOrder(e.target.value)}>
-                        <option value="recent">最近添加</option>
-                        <option value="oldest">最早添加</option>
-                        <option value="name">名称排序</option>
-                    </NativeSelect>
-                    {refreshButton}
-                </div>
-                {sources.isRefetchError && <p role="alert" className="px-3 pb-2 text-xs text-warning">刷新失败，正在显示上一次的列表。</p>}
-                {summaries.isError && <p role="alert" className="px-3 pb-2 text-xs text-warning">无法获取关联工作台，请刷新列表重试。</p>}
-                <div className={columns + " border-y bg-muted/70 py-2 text-xs font-medium text-muted-foreground"}>
-                    <span>数据源名称{(term || engine) && "（" + rows.length + "）"}</span>
-                    <span className="hidden @min-[620px]:inline">类型</span>
-                    <span>关联工作台</span>
-                    <span className="hidden @min-[620px]:inline">添加时间</span>
-                    <span className="text-center">操作</span>
-                </div>
-                {rows.length ? <ul aria-label="已连接的数据源" className="min-h-0 divide-y overflow-y-auto overscroll-contain">
-                    {rows.map(item => {
-                        const label = labels.get(item.id) ?? item.name
-                        const filling = descriptions.progress.get(item.id)?.busy
-                        const date = new Date(item.createdAt)
-                        const time = Number.isNaN(date.getTime()) ? "—" : dateFormat.format(date)
-                        return <li key={item.id} className={columns + " group relative py-3 hover:bg-muted/40 focus-within:bg-muted/40 " +
-                            (notice?.id === item.id ? "bg-success-soft" : "")}>
-                            <button type="button" aria-label="查看结构" aria-describedby={"source-" + item.id} disabled={disabled || filling}
-                                className="flex min-w-0 items-center gap-3 text-left text-sm after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
-                                onClick={() => onSelect(item)}>
-                                <EngineMark engine={engineName[item.engine]} size="lg" />
-                                <span className="min-w-0 flex-1" id={"source-" + item.id}>
-                                    <span className="flex items-center gap-1.5">
-                                        <span className="truncate font-medium" title={label}>{item.name}</span>
-                                        {label !== item.name && <span className="max-w-1/2 truncate text-xs text-muted-foreground" title={label}>
-                                            {label.slice(item.name.length).trim()}
-                                        </span>}
-                                        {!!drafts[item.id] && <span className="shrink-0 text-xs text-warning">未保存</span>}
-                                    </span>
-                                    <span className="block truncate text-xs text-muted-foreground @min-[620px]:hidden">
-                                        {engineName[item.engine]}<span className="hidden @min-[430px]:inline"> · {time}</span>
-                                    </span>
-                                </span>
-                            </button>
-                            <span className="hidden text-sm @min-[620px]:inline">{engineName[item.engine]}</span>
-                            <RelatedWorkspaces name={label} items={summaries.isSuccess ? related.get(item.id) ?? [] : undefined} />
-                            <span className="hidden text-xs tabular-nums text-muted-foreground @min-[620px]:inline">{time}</span>
-                            <div className="relative flex items-center justify-end gap-1">
-                                <DescriptionAction id={item.id} label={label} draft={!!drafts[item.id]} disabled={disabled || removal.pending} />
-                                <Button className="relative text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                                    variant="ghost" size="icon-sm" title="删除数据源" aria-label={"删除数据源 " + label}
-                                    disabled={disabled || removal.pending || filling} onClick={() => {
-                                        setNotice(undefined)
-                                        removal.request({ source: item, label, draft: !!drafts[item.id], linked: related.get(item.id)?.length ?? 0 })
-                                    }}>
-                                    <Trash2 aria-hidden />
-                                </Button>
-                            </div>
-                            <DescriptionStatus id={item.id} />
-                        </li>
-                    })}
-                </ul> : <p className="px-3 py-10 text-center text-sm text-muted-foreground">
-                    没有匹配的数据源。<Button variant="link" onClick={resetFilters}>清空搜索</Button>
-                </p>}
-            </div>}
+            </div> : <DirectoryList directory={directory} options={props} refreshButton={refreshButton} />}
     </section>
 }

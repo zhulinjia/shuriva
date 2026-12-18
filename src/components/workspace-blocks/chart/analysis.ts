@@ -71,6 +71,101 @@ function rollingMean(values: (bigint | null)[], period: number, scale: number, f
     })
 }
 
+type AnalysisSettings = NonNullable<Chart["analysis"]>
+type Annotations = { lines: AnalysisLine[]; details: string[]; notes: string[] }
+
+function summarize({ slots, metrics }: Plot, known: Reading[], scale: number, settings: AnalysisSettings,
+    { lines, details, notes }: Annotations) {
+    const { summary, top, anomaly } = settings
+    const total = known.reduce((sum, item) => sum + item.units, 0n)
+    const ordered = known.toSorted((a, b) => a.units === b.units ? 0 : a.units > b.units ? -1 : 1)
+    const gaps = known.length !== slots.length
+    if (summary) {
+        const high = slots[ordered[0]!.index]!
+        const low = slots[ordered.at(-1)!.index]!
+        const average = mean(total, scale, known.length, metrics[0]!.format)
+        details.unshift(`最高 ${high.originals[0]}（${high.label}）`, `最低 ${low.originals[0]}（${low.label}）`, "平均 " + average.original)
+        lines.push({ value: average.value, kind: "average", name: "平均线" })
+    }
+    if (anomaly) {
+        if (known.length < 4) notes.push("识别异常值至少需要 4 个有效数据点。")
+        else {
+            const unusual = outliers(ordered.toReversed())
+            for (const { index } of unusual) annotate(slots[index]!, "异常值")
+            details.push(`异常值 ${unusual.length} 项（1.5 倍四分位距）`)
+        }
+    }
+    if (gaps && (summary || top || anomaly)) notes.push("统计与排名仅包含有值的数据点。")
+    return { total, ordered, gaps }
+}
+
+type SeriesInput = {
+    chart: Chart
+    settings: AnalysisSettings
+    values: (bigint | null)[]
+    total: bigint
+    scale: number
+    gaps: boolean
+    minimum: bigint
+}
+
+function addDerivedSeries({ slots, metrics }: Plot, notes: string[], input: SeriesInput) {
+    const { chart, settings, values, total, scale, gaps, minimum } = input
+    const main = metrics[0]!
+    const { cumulative, movingAverage, share } = settings
+
+    function append(name: string, points: (Point | null)[], percentage = false) {
+        if (points.some((p) => p && !Number.isFinite(p.value))) {
+            notes.push(name + "超出可绘制范围，已省略该曲线。")
+            return
+        }
+        const index = metrics.length
+        metrics.push({
+            field: chart.yField, index, name, color: colorAt(index), mark: "line",
+            axis: percentage ? "right" : "left", format: percentage ? { format: "percent", precision: 2 } : main.format,
+        })
+        slots.forEach((slot, i) => {
+            const point = points[i]
+            slot.values.push(point?.value ?? null)
+            slot.originals.push(point?.original ?? "—")
+            // An analytical value is never a new addressable source record.
+            slot.indices.push(undefined)
+        })
+    }
+    if (cumulative) {
+        let sum = 0n
+        let complete = true
+        append("累计", values.map((units) => {
+            if (units == null) complete = false
+            if (!complete || units == null) return null
+            sum += units
+            const text = amount(sum, scale)
+            return { value: Number(text), original: formattedValue(text, main.format) }
+        }))
+        if (gaps) notes.push("首个缺失时段起，累计值留空。")
+    }
+    if (movingAverage) {
+        const points = rollingMean(values, movingAverage, scale, main.format)
+        if (points.some(Boolean)) append(`${movingAverage} 期移动平均`, points)
+        if (gaps || !points.some(Boolean)) notes.push(`移动平均需要连续 ${movingAverage} 期有效数据。`)
+    }
+    if (share) {
+        if (gaps) notes.push("存在空值，无法计算占比。")
+        else if (total <= 0n || minimum < 0n) notes.push("占比需要非负数值且合计大于零。")
+        else {
+            const digits = total.toString().length
+            const points = values.map((units) => {
+                const text = amount(units!, 0, total, digits - units!.toString().length + 20)
+                const original = formattedValue(amount(units!, 0, total, 4), { format: "percent", precision: 2 })
+                return { value: Number(text), original }
+            })
+            if (chart.chartType === "horizontalBar") {
+                slots.forEach((slot, i) => annotate(slot, "占比 " + points[i]!.original))
+            } else append("占比", points, true)
+        }
+    }
+}
+
 export function analyze(plot: Plot, chart: Chart, partial: boolean): AnalysisPlot {
     const settings = chart.analysis
     const main = plot.metrics[0]
@@ -107,76 +202,8 @@ export function analyze(plot: Plot, chart: Chart, partial: boolean): AnalysisPlo
         return output
     }
 
-    const total = known.reduce((sum, item) => sum + item.units, 0n)
-    const ordered = known.toSorted((a, b) => a.units === b.units ? 0 : a.units > b.units ? -1 : 1)
-    const gaps = known.length !== slots.length
-    if (summary) {
-        const high = slots[ordered[0]!.index]!
-        const low = slots[ordered.at(-1)!.index]!
-        const average = mean(total, scale, known.length, main.format)
-        details.unshift(`最高 ${high.originals[0]}（${high.label}）`, `最低 ${low.originals[0]}（${low.label}）`, "平均 " + average.original)
-        lines.push({ value: average.value, kind: "average", name: "平均线" })
-    }
-    if (anomaly) {
-        if (known.length < 4) notes.push("识别异常值至少需要 4 个有效数据点。")
-        else {
-            const unusual = outliers(ordered.toReversed())
-            for (const { index } of unusual) annotate(slots[index]!, "异常值")
-            details.push(`异常值 ${unusual.length} 项（1.5 倍四分位距）`)
-        }
-    }
-    if (gaps && (summary || top || anomaly)) notes.push("统计与排名仅包含有值的数据点。")
-
-    function append(name: string, points: (Point | null)[], percentage = false) {
-        if (points.some((p) => p && !Number.isFinite(p.value))) {
-            notes.push(name + "超出可绘制范围，已省略该曲线。")
-            return
-        }
-        const index = metrics.length
-        metrics.push({
-            field: chart.yField, index, name, color: colorAt(index), mark: "line",
-            axis: percentage ? "right" : "left", format: percentage ? { format: "percent", precision: 2 } : main!.format,
-        })
-        slots.forEach((slot, i) => {
-            const point = points[i]
-            slot.values.push(point?.value ?? null)
-            slot.originals.push(point?.original ?? "—")
-            // An analytical value is never a new addressable source record.
-            slot.indices.push(undefined)
-        })
-    }
-    if (cumulative) {
-        let sum = 0n
-        let complete = true
-        append("累计", values.map((units) => {
-            if (units == null) complete = false
-            if (!complete || units == null) return null
-            sum += units
-            const text = amount(sum, scale)
-            return { value: Number(text), original: formattedValue(text, main.format) }
-        }))
-        if (gaps) notes.push("首个缺失时段起，累计值留空。")
-    }
-    if (movingAverage) {
-        const points = rollingMean(values, movingAverage, scale, main.format)
-        if (points.some(Boolean)) append(`${movingAverage} 期移动平均`, points)
-        if (gaps || !points.some(Boolean)) notes.push(`移动平均需要连续 ${movingAverage} 期有效数据。`)
-    }
-    if (share) {
-        if (gaps) notes.push("存在空值，无法计算占比。")
-        else if (total <= 0n || ordered.at(-1)!.units < 0n) notes.push("占比需要非负数值且合计大于零。")
-        else {
-            const digits = total.toString().length
-            const points = values.map((units) => {
-                const text = amount(units!, 0, total, digits - units!.toString().length + 20)
-                const original = formattedValue(amount(units!, 0, total, 4), { format: "percent", precision: 2 })
-                return { value: Number(text), original }
-            })
-            if (chart.chartType === "horizontalBar") {
-                slots.forEach((slot, i) => annotate(slot, "占比 " + points[i]!.original))
-            } else append("占比", points, true)
-        }
-    }
+    const { total, ordered, gaps } = summarize(output, known, scale, settings, { lines, details, notes })
+    addDerivedSeries(output, notes, { chart, settings, values, total, scale, gaps, minimum: ordered.at(-1)!.units })
     if (top) {
         output.slots = ordered.slice(0, top).map(({ index }) => slots[index]!)
         notes.push(`按指标从高到低显示前 ${top} 项，统计基于排名前的全部结果。`)

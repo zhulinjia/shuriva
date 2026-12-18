@@ -9,11 +9,13 @@ import Database from "better-sqlite3"
 import { hash } from "argon2"
 import { createApp } from "../server/app.js"
 import { createStorage } from "../server/storage.js"
-import { AiSettingsStore, saveAiConfig } from "../server/ai/config-store.js"
+import { fixtureServiceId, seedModelService } from "./fixtures/model-service.js"
+import { AiSettingsStore } from "../server/ai/config-store.js"
 import { relatedStep } from "./fixtures/related-assistant.js"
 import { analyticsStep } from "./fixtures/analytics-assistant.js"
 import { chatToolReply } from "./fixtures/chat-tool-reply.js"
 import { seedStoreOrders, storeOrderWorkspace } from "./fixtures/store-orders.js"
+import { browserApiResponse, browserApiStep } from "./fixtures/api-browser.js"
 
 if (!process.send || !process.env.SHURIVA_BROWSER_FIXTURE_DIR) throw new Error("Run browser fixtures with pnpm test:browser")
 // Explicitly isolate the opt-in, including when the developer's shell already enables it.
@@ -70,6 +72,9 @@ if (!ordersDb.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'orders'").get()
                 id === 10 ? "2026-06-02" : "2026-06-01", id === 13 ? 0 : 1)
         }
     })()
+}
+if (process.env.SHURIVA_BROWSER_SCENARIO === "assistant-subview.browser.js") {
+    ordersDb.exec("UPDATE orders SET placed_day = '2026-06-09' WHERE id = 10")
 }
 seedStoreOrders(ordersDb)
 ordersDb.close()
@@ -135,15 +140,46 @@ let generationRequests = 0
 let transformCase: "syntax" | "trend" | "entry" | "runtime" | "valid" | "repeat" | "failedRepair" | undefined
 const transformSteps: string[] = []
 let providerOffline = false
+const apiAssistant = process.env.SHURIVA_BROWSER_SCENARIO === "api-assistant.browser.js"
+const apiActions = process.env.SHURIVA_BROWSER_SCENARIO === "api-actions.browser.js"
+const apiTransfer = process.env.SHURIVA_BROWSER_SCENARIO === "api-transfer.browser.js"
+const dispatched: string[] = []
+const localApi = apiAssistant || apiActions || apiTransfer || process.env.SHURIVA_BROWSER_SCENARIO === "api-workspace.browser.js"
 const provider = createServer((request, response) => {
     let body = ""
-    request.on("data", (chunk: Buffer) => {
-        body += chunk.toString()
+    request.setEncoding("utf8")
+    request.on("data", (chunk: string) => {
+        body += chunk
     })
     request.on("end", () => {
-        const input = JSON.parse(body) as { model: string; messages: { content: string }[] }
+        if (apiTransfer && request.url === "/fixture-api/transfer") {
+            const input = JSON.parse(body) as { title?: string }
+            const valid = request.method === "POST" && Object.keys(input).length === 1
+            dispatched.push(valid && input.title === "Alpha" ? "db" : valid && input.title === "row-only" ? "api" : "unexpected")
+            response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ done: true }))
+            return
+        }
+        if (localApi && request.url?.startsWith("/fixture-api/dispatch")) {
+            const graph = request.url === "/fixture-api/dispatch-graphql"
+            const valid = request.method === "POST" && (graph ? body.includes("mutation") && body.includes("publish") :
+                request.url === "/fixture-api/dispatch" && JSON.parse(body).label === "local-ticket")
+            dispatched.push(!valid ? "invalid" : graph ? "mutation" : "rest")
+            response.writeHead(!valid ? 400 : graph ? 200 : 202, { "content-type": "application/json" })
+                .end(JSON.stringify(graph ? { data: { publish: true } } : { accepted: true }))
+            return
+        }
+        if (localApi && request.url?.startsWith("/fixture-api/")) {
+            const result = browserApiResponse(request.url, body)
+            response.writeHead(result ? 200 : 400, { "content-type": "application/json" }).end(JSON.stringify(result ?? {}))
+            return
+        }
         if (request.headers.authorization !== "Bearer test-only-key") {
             response.writeHead(401, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: "Test key rejected" } }))
+            return
+        }
+        let input: { model: string; messages: { content: string }[] }
+        try { input = JSON.parse(body) } catch {
+            response.writeHead(400).end()
             return
         }
         if (request.url !== "/v1/chat/completions" || !["test-model", "test-alt-model"].includes(input.model)) {
@@ -159,12 +195,15 @@ const provider = createServer((request, response) => {
             inputs?: { name: string }[]
             diagnostic?: string
             recentEdits?: { id: string; change: string }[][]
+            focus?: { ownerId: string; part: string }
+            invalidPlan?: string
             groups?: { fields: { field: string; ref: string }[] }[]
             instruction: string
             goal?: string
             sources: { id: string; name: string }[]
             clarification?: string
             targetComponentId?: string
+            componentScope?: { targetComponentId: string }
             current?: boolean
             page?: { tool: string; args: unknown }
             selection?: { tableName: string }
@@ -198,6 +237,13 @@ const provider = createServer((request, response) => {
             response.end(JSON.stringify(chatToolReply(action, "assistant_step")))
         }
         const call = (tool: string, args: unknown) => step({ kind: "call", tool, args })
+        if (apiAssistant) {
+            if (/fixture-api|secretCode|row-only|private-value|upstream-private|"api":\{"revision"/.test(input.messages[1]!.content)) {
+                response.writeHead(400).end()
+                return
+            }
+            return step(browserApiStep(context))
+        }
         if (transformAI) {
             // Keep only operation names. Never copy actual model inputs into test logs.
             if (/Alpha|Beta|Gamma|guest-only-|private-diagnostic|bindingFingerprint/.test(input.messages[1]!.content)) {
@@ -260,6 +306,11 @@ const provider = createServer((request, response) => {
                 return call("plan_workspace", { actions: [{ kind: "rename", targetId: "list", title: "调整后列表" }] })
             }
         }
+        if (context.purpose === "subview_labels") {
+            const names: Record<string, string> = { id: "编号", reference: "单号", status: "状态", placed_day: "日期" }
+            return call("name_fields", { labels: context.groups?.flatMap(({ fields }) =>
+                fields.map(({ field, ref }) => ({ ref, label: names[field] }))) })
+        }
         if (context.purpose === "statistic_labels") {
             const names: Record<string, string> = {
                 paid_at: "支付时间", paid_day: "支付日期", amount: "金额", daily_total: "每日金额",
@@ -270,6 +321,25 @@ const provider = createServer((request, response) => {
         }
         if (context.purpose === "edit_plan") {
             const plan = (...actions: object[]) => call("plan_workspace", { actions })
+            if (context.componentScope && context.instruction === "改名为指定明细") {
+                return plan({ kind: "rename", targetId: context.componentScope.targetComponentId, title: "指定明细" })
+            }
+            const detail = { kind: "subview", targetId: "daysChart" }
+            if (context.instruction === "点击每日订单查看抽屉列表") {
+                return plan({ ...detail, fields: ["id", "reference", "status", "placed_day"] })
+            }
+            if (context.focus?.ownerId === detail.targetId && context.focus.part === "subview") {
+                if (context.instruction === "里面的列表数据字段要用中文显示") {
+                    if (context.invalidPlan !== "subview_scope") return plan({ kind: "labelFields", scope: "charts", language: "zh" })
+                    return plan({ ...detail, language: "zh" })
+                }
+                if (context.instruction === "把单号放第一列") {
+                    return plan({ ...detail, columns: [{ field: "reference", order: 0, width: 210 }] })
+                }
+                if (context.instruction === "改页面原列表的名称") {
+                    return call("plan_workspace", { leaveSubview: true, actions: [{ kind: "rename", targetId: "mainList", title: "修改前确认" }] })
+                }
+            }
             switch (context.instruction) {
                 case "只把折线图的标题换成「每日变化」，保留柱状图":
                     return plan({ kind: "rename", targetId: "trend", title: "每日变化" })
@@ -514,7 +584,10 @@ const provider = createServer((request, response) => {
             return
         }
         if (context.instruction.includes("订单") && /告警|阈值/.test(context.instruction)) {
-            const filtersFrom = { tableId: "orders-list", controlIds: ["status", "day"] }
+            const pageFilters = [
+                { id: "status", label: "订单状态", field: "status", operator: "eq", valueType: "text", defaultValue: "open" },
+                { id: "day", label: "下单日期", field: "placed_day", operator: "range", valueType: "date" },
+            ]
             const document = {
                 version: 2,
                 title: "订单统计工作台",
@@ -524,16 +597,14 @@ const provider = createServer((request, response) => {
                     filters: [{ field: "visible", operator: "eq", value: 1 }],
                 }],
                 components: [
-                    { type: "count", id: "total", title: "订单总数", queryId: "orders", filtersFrom },
+                    { type: "count", id: "total", title: "订单总数", queryId: "orders", pageFilters },
                     {
-                        type: "count", id: "alert", title: "订单量告警", queryId: "orders", filtersFrom,
+                        type: "count", id: "alert", title: "订单量告警", queryId: "orders", pageFilters,
                         display: { type: "threshold-alert", props: { threshold: 10 } },
                     },
                     {
-                        type: "table", id: "orders-list", title: "订单列表", queryId: "orders",
+                        type: "table", id: "orders-list", title: "订单列表", queryId: "orders", pageFilters,
                         controls: [
-                            { id: "status", label: "订单状态", field: "status", operator: "eq", valueType: "text", defaultValue: "open" },
-                            { id: "day", label: "下单日期", field: "placed_day", operator: "range", valueType: "date" },
                             { id: "reference", label: "订单号", field: "reference", operator: "contains", valueType: "text" },
                         ],
                     },
@@ -611,14 +682,13 @@ if (!storage.db.prepare("SELECT id FROM datasources WHERE name = ?").get("验收
     storage.db
         .prepare("INSERT INTO datasources(id, name, engine, encrypted_config, created_at) VALUES (?, ?, 'sqlite', ?, ?)")
         .run(randomUUID(), "验收测试库", storage.seal({ path }), new Date().toISOString())
-const configuredAi = new AiSettingsStore(storage).read().profiles.custom
+const configuredAi = new AiSettingsStore(storage).read().profiles[fixtureServiceId]
 if (
     !configuredAi ||
     (configuredAi.provider === "custom" && configuredAi.defaultModel === "test-model" && configuredAi.apiKey === "test-only-key")
 ) {
-    saveAiConfig(storage, {
+    seedModelService(storage, {
         provider: "custom",
-        serviceId: "custom",
         revision: configuredAi?.revision ?? 0,
         baseUrl: `http://127.0.0.1:${address.port}/v1`,
         model: "test-model",
@@ -628,13 +698,15 @@ if (
 // Observe outbound requests without recording their URLs, payloads or credentials.
 let unexpectedRequests = 0
 const expectedOrigin = `http://127.0.0.1:${address.port}`
+if (localApi) process.env.SHURIVA_API_ALLOWED_ORIGINS = expectedOrigin
+const expectedPath = (path: string) => path === "/v1/chat/completions" || localApi && path.startsWith("/fixture-api/")
 channel("undici:request:create").subscribe((message) => {
     const { request } = message as { request: { origin: string; path: string } }
-    if (request.origin !== expectedOrigin || request.path !== "/v1/chat/completions") unexpectedRequests++
+    if (request.origin !== expectedOrigin || !expectedPath(request.path)) unexpectedRequests++
 })
 channel("http.client.request.start").subscribe((message) => {
     const { request } = message as { request: { host: string; path: string } }
-    if (request.host !== "127.0.0.1" || request.path !== "/v1/chat/completions") unexpectedRequests++
+    if (request.host !== "127.0.0.1" || !expectedPath(request.path)) unexpectedRequests++
 })
 const app = await createApp(storage, { serveStatic: true })
 app.post("/test-related/model-off", async () => {
@@ -660,6 +732,7 @@ for (const operation of ["revoke", "restore"]) {
     })
 }
 app.get("/test-info", async () => ({ path, metadataPath, catalogPath, paymentPath, relatedPath, unexpectedRequests,
+    ...(localApi && { dispatched }),
     provider: `http://127.0.0.1:${address.port}/v1`, generationRequests, ...(transformAI && { transformSteps }) }))
 const url = await app.listen({ host: "127.0.0.1", port: 0 })
 process.send({ origin: url })

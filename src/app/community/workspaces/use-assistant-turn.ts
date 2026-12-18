@@ -6,11 +6,11 @@ import { submitAssistantTurn } from "@/services/api/ai"
 import { ApiError } from "@/services/api/http"
 
 export type SubmittedTurn = Omit<AssistantTurn, "requestId">
-export type AssistantReply = { requestId: string; instruction: string; blocks: AssistantBlock[] }
+export type AssistantReply = { requestId: string; traceId: string; instruction: string; blocks: AssistantBlock[] }
 
 export function useAssistantTurn(scope: string) {
     const pending = useRef<AbortController | null>(null)
-    const [state, setState] = useState<{ scope: string; failure?: ApiError } | null>(null)
+    const [state, setState] = useState<{ scope: string; requestId: string; failure?: ApiError } | null>(null)
     if (state && state.scope !== scope) setState(null)
     const failure = state?.scope === scope ? state.failure : undefined
     const processing = state?.scope === scope && !failure
@@ -30,16 +30,17 @@ export function useAssistantTurn(scope: string) {
         if (pending.current) return
         const request = new AbortController()
         pending.current = request
-        setState({ scope })
+        const requestId = createClientId()
+        setState({ scope, requestId })
         try {
-            const { blocks, requestId, proposal } = await submitAssistantTurn({ requestId: createClientId(), ...input }, request.signal)
+            const { blocks, traceId, proposal } = await submitAssistantTurn({ requestId, ...input }, request.signal)
             if (pending.current !== request) return
             setState(null)
-            onComplete({ requestId, instruction: input.instruction, blocks }, proposal)
+            onComplete({ requestId, traceId, instruction: input.instruction, blocks }, proposal)
         } catch (error) {
             if (pending.current !== request || request.signal.aborted) return
             if (error instanceof ApiError && error.assistant?.action === "refresh") invalidate()
-            setState({ scope, failure: error instanceof ApiError ? error : new ApiError(0, "暂时无法完成请求，请重试。") })
+            setState({ scope, requestId, failure: error instanceof ApiError ? error : new ApiError(0, "暂时无法完成请求，请重试。") })
         } finally {
             if (pending.current === request) pending.current = null
         }
@@ -48,6 +49,7 @@ export function useAssistantTurn(scope: string) {
     const diagnostic = failure?.assistant
     return {
         processing, submit, cancel,
+        pendingRequestId: processing ? state.requestId : undefined,
         reset: () => setState(null),
         action: failure?.assistant?.action,
         diagnostic,

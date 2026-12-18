@@ -66,7 +66,7 @@ export function displayTimestamp(value: unknown, { format, timeZone = "UTC" }: T
     const iso = date.toISOString().slice(0, 19)
     const wall = !zone || timeZone === "UTC" ? iso.replace("T", " ") : (timeZone === "local" ? local : china).format(date)
     const label = timeZone === "Asia/Shanghai" ? "北京时间" : timeZone === "local" ? "本地" : "UTC"
-    const text = (dateOnly ? wall.slice(0, 10) : wall) + (zone ? " " + label : "")
+    const text = (dateOnly ? wall.slice(0, 10) : format === "datetimeMinute" ? wall.slice(0, 16) : wall) + (zone ? " " + label : "")
     const dateTime = dateOnly ? wall.slice(0, 10) : iso + (zone ? "Z" : "")
     return { text, dateTime }
 }

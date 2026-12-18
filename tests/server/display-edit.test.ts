@@ -5,11 +5,11 @@ import { applyDisplayEdit } from "../../server/ai/display-edit.js"
 import { matchesDisplayEdit } from "../../server/ai/display-result.js"
 import { displayColumns } from "../../shared/display-plan/document.js"
 import { compileDisplayPlan } from "../../shared/display-plan/evaluate.js"
-import { workspaceV2DocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { uuidSchema } from "../../shared/schemas/identifiers.js"
 
 type Action = Parameters<typeof applyDisplayEdit>[1]
-const base = workspaceV2DocumentSchema.parse({
+const base = workspaceDocumentSchema.parse({
     version: 2, title: "Rules", description: "",
     queries: [{ id: "q", datasourceId: randomUUID(), table: "t", fields: ["address", "label", "internal"],
         filters: [{ field: "internal", operator: "eq", value: "private" }] }],

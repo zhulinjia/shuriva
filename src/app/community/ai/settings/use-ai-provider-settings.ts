@@ -70,6 +70,63 @@ function validateProviderOperation(
     return action ?? { errors }
 }
 
+function useProviderMutation(
+    forgetDraft: () => void,
+    onTest: (result: AiModelTestResult) => void,
+    onKeyError: (message: string) => void,
+) {
+    const client = useQueryClient()
+    return useMutation({
+        mutationFn: async (action: Operation): Promise<Result> => {
+            if (action.kind === "test") return { kind: "test", result: await testAiSettings(action.input), source: action.source }
+            if (action.kind === "activate") return { kind: "activate", state: await activateAiProvider(action.provider, action.serviceId) }
+            return { kind: "save", state: await saveAiProviderSettings(action.input) }
+        },
+        retry: false,
+        onSuccess: async (result) => {
+            if (result.kind === "test") {
+                onTest({ ...result.result, source: result.source })
+                return
+            }
+            // A background read started before this write can still contain the previous default.
+            await client.cancelQueries({ queryKey: providerListQuery.queryKey })
+            client.setQueryData(providerListQuery.queryKey, result.state)
+            if (result.kind === "save") forgetDraft()
+        },
+        onError: (error) => {
+            if (
+                error instanceof ApiError &&
+                ["ai_key_required", "ai_key_endpoint_changed"].includes(error.code ?? "")
+            ) {
+                onKeyError(error.message)
+            }
+        },
+    })
+}
+
+function operationFeedback(operation: ReturnType<typeof useProviderMutation>, errors: FieldErrors, notice: string | null) {
+    const testFailure =
+        operation.isError && operation.variables.kind === "test" && !errors.apiKey
+            ? {
+                  model: operation.variables.input.model,
+                  source: operation.variables.source,
+                  message: apiErrorMessage(operation.error, "连接测试失败，请稍后重试。"),
+              }
+            : undefined
+    const failure =
+        notice ??
+        (operation.isError && operation.variables.kind !== "test" && !errors.apiKey
+            ? apiErrorMessage(operation.error, "操作失败，请稍后重试。")
+            : null)
+    const success =
+        operation.isSuccess && operation.data.kind !== "test"
+            ? operation.data.kind === "activate"
+                ? "已切换当前使用的服务。"
+                : "配置已保存。"
+            : null
+    return { testFailure, failure, success }
+}
+
 function useProviderOperations(forgetDraft: () => void) {
     const client = useQueryClient()
     const [reloading, setReloading] = useState(false)
@@ -82,34 +139,14 @@ function useProviderOperations(forgetDraft: () => void) {
         if (element instanceof HTMLElement) element.focus()
         else formRef.current?.querySelector<HTMLElement>("[data-model-list]")?.focus()
     }
-    const operation = useMutation({
-        mutationFn: async (action: Operation): Promise<Result> => {
-            if (action.kind === "test") return { kind: "test", result: await testAiSettings(action.input), source: action.source }
-            if (action.kind === "activate") return { kind: "activate", state: await activateAiProvider(action.provider, action.serviceId) }
-            return { kind: "save", state: await saveAiProviderSettings(action.input) }
+    const operation = useProviderMutation(
+        forgetDraft,
+        (result) => setTestedModels((current) => ({ ...current, [result.model]: result })),
+        (message) => {
+            setErrors({ apiKey: message })
+            requestAnimationFrame(() => focusField("apiKey"))
         },
-        retry: false,
-        onSuccess: async (result) => {
-            if (result.kind === "test") {
-                setTestedModels((current) => ({ ...current, [result.result.model]: { ...result.result, source: result.source } }))
-                return
-            }
-            // A background read started before this write can still contain the previous default.
-            await client.cancelQueries({ queryKey: providerListQuery.queryKey })
-            client.setQueryData(providerListQuery.queryKey, result.state)
-            if (result.kind === "save") forgetDraft()
-            await client.invalidateQueries({ queryKey: ["live-ai-settings"] })
-        },
-        onError: (error) => {
-            if (
-                error instanceof ApiError &&
-                ["ai_key_required", "ai_key_endpoint_changed", "ai_key_provider_changed"].includes(error.code ?? "")
-            ) {
-                setErrors({ apiKey: error.message })
-                requestAnimationFrame(() => focusField("apiKey"))
-            }
-        },
-    })
+    )
     const resetFeedback = () => {
         setErrors({})
         setNotice(null)
@@ -151,25 +188,6 @@ function useProviderOperations(forgetDraft: () => void) {
         operation.mutate(action)
     }
 
-    const testFailure =
-        operation.isError && operation.variables.kind === "test" && !errors.apiKey
-            ? {
-                  model: operation.variables.input.model,
-                  source: operation.variables.source,
-                  message: apiErrorMessage(operation.error, "连接测试失败，请稍后重试。"),
-              }
-            : undefined
-    const failure =
-        notice ??
-        (operation.isError && operation.variables.kind !== "test" && !errors.apiKey
-            ? apiErrorMessage(operation.error, "操作失败，请稍后重试。")
-            : null)
-    const success =
-        operation.isSuccess && operation.data.kind !== "test"
-            ? operation.data.kind === "activate"
-                ? "已切换当前使用的服务。"
-                : "配置已保存。"
-            : null
     return {
         operation,
         reloading,
@@ -177,14 +195,34 @@ function useProviderOperations(forgetDraft: () => void) {
         errors,
         testedModels,
         reloadAfterConflict: conflict ? reloadAfterConflict : undefined,
-        failure,
-        testFailure,
-        success,
+        ...operationFeedback(operation, errors, notice),
         resetFeedback,
         setNotice,
         clearTests: () => setTestedModels({}),
         submit,
     }
+}
+
+function modelActions(draft: AiProviderDraft, setDraft: (draft: AiProviderDraft, invalidateTests?: boolean) => void) {
+    const updateModel = (rowKey: string, patch: Partial<AiModel>) => setDraft(changeModel(draft, rowKey, patch), patch.id !== undefined)
+    const addModel = () => setDraft({ ...draft, models: [...draft.models, { id: "", label: "", enabled: true, rowKey: createClientId() }] })
+    const removeModel = (rowKey: string) => {
+        const removed = draft.models.find((model) => model.rowKey === rowKey)
+        const models = draft.models.filter((model) => model.rowKey !== rowKey)
+        setDraft(
+            {
+                ...draft,
+                models,
+                defaultModel: removed?.id === draft.defaultModel ? (models.find((model) => model.enabled)?.id ?? "") : draft.defaultModel,
+            },
+            true,
+        )
+    }
+    const setDefaultModel = (rowKey: string) => {
+        const model = draft.models.find((item) => item.rowKey === rowKey)
+        if (model) setDraft({ ...changeModel(draft, rowKey, { enabled: true }), defaultModel: model.id })
+    }
+    return { updateModel, addModel, removeModel, setDefaultModel }
 }
 
 export function useAiProviderSettings(
@@ -195,7 +233,7 @@ export function useAiProviderSettings(
 ) {
     const [template, setTemplate] = useState<AiProvider>(initialDraft?.provider ?? "deepseek")
     const [local, setLocal] = useState(initialDraft)
-    const saved = state.providers.find((profile) => profile.configured && profile.serviceId === serviceId) ?? {
+    const saved = state.providers.find((profile) => profile.serviceId === serviceId) ?? {
         configured: false as const,
         provider: template,
     }
@@ -228,24 +266,6 @@ export function useAiProviderSettings(
     }
     const updateField = (field: "serviceName" | "baseUrl" | "apiKey", value: string) =>
         setDraft({ ...draft, [field]: value }, field !== "serviceName")
-    const updateModel = (rowKey: string, patch: Partial<AiModel>) => setDraft(changeModel(draft, rowKey, patch), patch.id !== undefined)
-    const addModel = () => setDraft({ ...draft, models: [...draft.models, { id: "", label: "", enabled: true, rowKey: createClientId() }] })
-    const removeModel = (rowKey: string) => {
-        const removed = draft.models.find((model) => model.rowKey === rowKey)
-        const models = draft.models.filter((model) => model.rowKey !== rowKey)
-        setDraft(
-            {
-                ...draft,
-                models,
-                defaultModel: removed?.id === draft.defaultModel ? (models.find((model) => model.enabled)?.id ?? "") : draft.defaultModel,
-            },
-            true,
-        )
-    }
-    const setDefaultModel = (rowKey: string) => {
-        const model = draft.models.find((item) => item.rowKey === rowKey)
-        if (model) setDraft({ ...changeModel(draft, rowKey, { enabled: true }), defaultModel: model.id })
-    }
     const run = (kind: Operation["kind"], modelId = draft.defaultModel, source: "row" | "default" = "default") => {
         if (operation.isPending || reloading) return
         resetFeedback()
@@ -259,7 +279,6 @@ export function useAiProviderSettings(
             kind === "save" &&
             state.providers.some(
                 (profile) =>
-                    profile.configured &&
                     profile.serviceId !== serviceId &&
                     profile.serviceName.toLowerCase() === draft.serviceName.trim().toLowerCase(),
             )
@@ -278,10 +297,7 @@ export function useAiProviderSettings(
         canReuseKey,
         selectProvider,
         updateField,
-        updateModel,
-        addModel,
-        removeModel,
-        setDefaultModel,
+        ...modelActions(draft, setDraft),
         run,
     }
 }

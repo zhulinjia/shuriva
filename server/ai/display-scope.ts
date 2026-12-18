@@ -1,6 +1,7 @@
 import { chartDates } from "./chart-dates.js"
 import { randomBytes } from "node:crypto"
 import { displayColumns } from "../../shared/display-plan/document.js"
+import { containingSubview } from "../../shared/workspace-subviews.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import type { AssistantContinuation } from "../../shared/schemas/assistant-turn.js"
 import type { DisplayCondition } from "../../shared/schemas/workspace-blocks/display-plan.js"
@@ -29,7 +30,7 @@ export function displayScope(document: WorkspaceDocument | undefined, continuati
             if (rule.then.value !== "-") literals.add(rule.then.value.toLowerCase())
         }
     }
-    if (full?.version === 2) for (const item of full.components) {
+    if (full) for (const item of full.components) {
         if (item.type === "table" && item.recordView?.kind === "alert") literals.add(String(item.recordView.threshold))
         if (item.type !== "placeholder") for (const control of item.pageFilters ?? []) {
             if (control.defaultValue !== undefined) literals.add(control.defaultValue.toLowerCase())
@@ -46,6 +47,8 @@ export function displayScope(document: WorkspaceDocument | undefined, continuati
         }
     }
     if (document) for (const { componentId, field, plan } of displayColumns(document).values()) {
+        const item = document.components.find(c => c.id === componentId)
+        if (item && containingSubview(document, item)) continue
         for (const rule of plan.rules) {
             const recent = hint === "display-rule:" + JSON.stringify([componentId, field, rule.id])
             if (displayRules.length >= 96 && !recent) continue

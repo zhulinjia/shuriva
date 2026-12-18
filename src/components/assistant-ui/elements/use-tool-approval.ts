@@ -84,27 +84,10 @@ function useApprovalAttempt(status: ApprovalRequest["status"], focusPendingGroup
     return { submitted, locked, error, confirmingId, setConfirmingId, answer, setAnswer, submit }
 }
 
-export function useToolApproval(
+function approvalResponses(
     { approval, status, addResult, resume, interrupt, respondToApproval }: ApprovalRequest,
-    focusPendingGroup: () => void,
+    { locked, answer, submit }: ReturnType<typeof useApprovalAttempt>,
 ) {
-    const { submitted, locked, error, confirmingId, setConfirmingId, answer, setAnswer, submit } = useApprovalAttempt(
-        status,
-        focusPendingGroup,
-    )
-    const canAnswer = useAuiState((s) => s.thread.capabilities.answerToolCall)
-    const hidePendingApproval =
-        approval != null &&
-        !isSettled(approval) &&
-        status !== undefined &&
-        status.type !== "requires-action" &&
-        !(submitted && status.type === "running")
-    // A declared option list is a host constraint: the kit never adds an
-    // approval path beyond it, and preserves a refusal path only where the
-    // request is an action the user may refuse.
-    const declaredOptions = respondToApproval ? approval?.options : undefined
-    const acceptsText = approval != null && respondToApproval != null && toolApprovalAcceptsText(approval)
-
     const respond = (approved: boolean) => {
         if (locked) return
         if (approval != null && approval.approved === undefined && respondToApproval) {
@@ -147,6 +130,35 @@ export function useToolApproval(
         void submit(() => respondToApproval?.({ approved: false }))
     }
 
+    function sendAnswers(answers: Record<string, ToolApprovalAnswer>) {
+        if (locked || !respondToApproval) return
+        void submit(() => respondToApproval({ answers }))
+    }
+
+    return { respond, respondWithOption, sendAnswers, submitAnswer, dismiss }
+}
+
+export function useToolApproval(
+    request: ApprovalRequest,
+    focusPendingGroup: () => void,
+) {
+    const { approval, status, respondToApproval } = request
+    const attempt = useApprovalAttempt(status, focusPendingGroup)
+    const { submitted, locked, error, confirmingId, setConfirmingId, answer, setAnswer } = attempt
+    const { respond, respondWithOption, sendAnswers, submitAnswer, dismiss } = approvalResponses(request, attempt)
+    const canAnswer = useAuiState((s) => s.thread.capabilities.answerToolCall)
+    const hidePendingApproval =
+        approval != null &&
+        !isSettled(approval) &&
+        status !== undefined &&
+        status.type !== "requires-action" &&
+        !(submitted && status.type === "running")
+    // A declared option list is a host constraint: the kit never adds an
+    // approval path beyond it, and preserves a refusal path only where the
+    // request is an action the user may refuse.
+    const declaredOptions = respondToApproval ? approval?.options : undefined
+    const acceptsText = approval != null && respondToApproval != null && toolApprovalAcceptsText(approval)
+
     const handleOption = (option: ToolApprovalOption) => {
         if (option.confirm) {
             focusPendingGroup()
@@ -164,11 +176,6 @@ export function useToolApproval(
     function back() {
         focusPendingGroup()
         setConfirmingId(null)
-    }
-
-    function sendAnswers(answers: Record<string, ToolApprovalAnswer>) {
-        if (locked || !respondToApproval) return
-        void submit(() => respondToApproval({ answers }))
     }
 
     return {

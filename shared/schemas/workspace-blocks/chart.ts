@@ -51,7 +51,6 @@ export type ChartAnalysis = z.infer<typeof chartAnalysisSchema>
 
 export const chartSchema = z.strictObject({
     analysis: chartAnalysisSchema.optional(),
-    links: z.array(identifier).min(1).max(6).optional(),
     appearance: chartAppearanceSchema.optional(),
     series: z.array(chartSeriesSchema).min(1).max(7).optional(),
     splitBy: identifier.optional(),

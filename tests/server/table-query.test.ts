@@ -8,13 +8,14 @@ import { SharedReads } from "../../server/workspaces/shared-reads.js"
 import { tableQueryParamsSchema, type TableFilterRule } from "../../shared/schemas/table-query.js"
 import { exportRequestSchema, refundRequestSchema, workflowPageSupported } from "../../shared/schemas/workflow.js"
 import { querySchema, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 function filter(field: string, operator: TableFilterRule["operator"], ...values: (string | number | boolean)[]) {
     return { join: "and" as const, groups: [{ join: "and" as const, rules: [{ field, operator, values }] }] }
 }
 
-test("v2 table reads apply server filters, sort priority and page size without broadening the saved query or history", async (t) => {
+test("table reads apply server filters, sort priority and page size without broadening the saved query or history", async (t) => {
     const { directory, app, login, createSource } = await createFixture(t)
     const path = join(directory, "table-query.sqlite")
     const db = new Database(path)
@@ -48,7 +49,10 @@ test("v2 table reads apply server filters, sort priority and page size without b
         components: [table, { id: "total", title: "Count", type: "count", queryId: "records" }],
     })
     const endpoint = "/api/workspaces"
-    const post = (url: string, payload: object) => app.inject({ method: "POST", url, headers, payload })
+    const post = (url: string, payload: object) => app.inject({
+        method: "POST", url, payload,
+        headers: url.endsWith("/versions/query") ? { ...headers, [VERSION_READ_HEADER]: randomUUID() } : headers,
+    })
     const created = await post(endpoint, document)
     assert.equal(created.statusCode, 201, created.body)
     const { id, revision } = created.json()
@@ -92,7 +96,7 @@ test("v2 table reads apply server filters, sort priority and page size without b
     assert.deepEqual(result(await post(url, { revision, componentId })), [[1], true])
     assert.equal((await post(url, { revision, componentId: "total", params: { table: params } })).statusCode, 400)
     assert.equal((await post(endpoint + "/preview", {
-        document: documentFor(datasourceId), componentId, params: { table: { pageSize: 10 } },
+        document: { ...documentFor(datasourceId), version: 1 }, componentId, params: { table: { pageSize: 10 } },
     })).statusCode, 400)
     assert.equal((await read(params, { orderBy: { field: "name", direction: "desc" } })).statusCode, 400)
     // The retired table operations must be rejected, never silently converted to a regular read.

@@ -5,7 +5,7 @@ import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
 import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { assistantInput, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
@@ -24,7 +24,7 @@ const appearance = {
 }
 const chart = { id: "trend", title: "分析", type: "chart", chartType: "line", queryId: "q", xField: "step", yField: "users",
     valueFormat: { format: "number", precision: 1 } }
-const original = workspaceV2DocumentSchema.parse({
+const original = workspaceDocumentSchema.parse({
     version: 2, title: "图表", queries: [{ id: "q", datasourceId: id, table: "data", fields: ["step", "users"] }],
     components: [{ ...chart, appearance }, { type: "table", title: "详情", queryId: "q", id: "table" }],
 })
@@ -103,7 +103,7 @@ test("appearance changes reject invalid styles and cannot modify bindings, numbe
     assert.ok(matchesPlan(original, reset.document, { actions: [action] }))
     assert.doesNotMatch(JSON.stringify(describeVersionChanges(original, reset.document)), /private-/)
     for (const extra of [{ title: "新标题" }, { valueFormat: { format: "plain" } }, { chartType: "area" }]) {
-        const next = workspaceV2DocumentSchema.parse({ ...original, components: [{ ...chart, ...extra }, original.components[1]] })
+        const next = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, ...extra }, original.components[1]] })
         assert.ok(!matchesPlan(original, next, { actions: [action] }))
     }
 })

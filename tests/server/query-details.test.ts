@@ -49,16 +49,18 @@ async function fixture(t: TestContext) {
         version: 2, title: "private-label",
         queries: [
             { ...base, id: "list", fields: ["id", "name", "status", "amount"], limit: 3 },
+            { ...base, id: "privateList", fields: ["id", "name", "status", "amount"], limit: 3 },
             { ...base, id: "amount", fields: ["total"], aggregates: totals },
             { ...base, id: "groups", fields: ["status", "total"], groupBy: ["status"], aggregates: totals },
         ],
         components: [
             { ...table, controls: [{ id: "state", field: "status", label: "Status", valueType: "text", operator: "eq" }] },
             { id: "count", type: "count", title: "Count", queryId: "list" },
-            { id: "detail", type: "detail", title: "Selected", queryId: "list", rowFrom: { componentId: "list", keyField: "id" } },
+            { ...table, id: "pointRows", queryId: "privateList", subview: { ownerId: "chart", event: "point", mode: "drawer", title: "Rows" } },
+            { id: "detail", type: "detail", title: "Selected", queryId: "privateList", rowFrom: { componentId: "pointRows", keyField: "id" } },
             { id: "sum", type: "metric", title: "Total", queryId: "amount", field: "total" },
             { id: "chart", type: "chart", title: "Groups", queryId: "groups", chartType: "bar",
-                xField: "status", yField: "total", links: ["list"] },
+                xField: "status", yField: "total" },
         ],
     })
     const created = await post(root, document)
@@ -229,11 +231,11 @@ test("a current revision number cannot legitimize an older workspace returned by
     assert.equal(calls.callCount(), 0)
 })
 
-test("a runtime sort cannot bypass a revoked saved sort permission on a v1 table", async t => {
+test("a runtime sort cannot bypass a revoked saved sort permission on a saved table", async t => {
     const { datasourceId, store, restrict, post, details, calls } = await fixture(t)
-    const legacy = workspaceDocumentSchema.parse(documentFor(datasourceId))
-    legacy.queries[0]!.orderBy = { field: "name", direction: "asc" }
-    const { id, revision } = store.create(legacy)
+    const storedTable = workspaceDocumentSchema.parse(documentFor(datasourceId))
+    storedTable.queries[0]!.orderBy = { field: "name", direction: "asc" }
+    const { id, revision } = store.create(storedTable)
     const request = { revision, componentId: "table", params: { orderBy: { field: "id", direction: "desc" } } }
     const read = () => post(root + "/" + id + "/query", request)
     const inspect = () => details({ ...request, kind: "saved", id, mode: "rows" })

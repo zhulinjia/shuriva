@@ -1,6 +1,8 @@
 import { WorkspaceSections } from "@/components/workspace-blocks/container/workspace-sections"
+import { BlockIssue, useBlockStatus } from "@/components/workspace-blocks/shared/block-status"
+import { hiddenComponentIds } from "./component-management"
 import { viewLabels } from "@shared/schemas/workspace-blocks/record-view"
-import { useState } from "react"
+import { lazy, Suspense, useState } from "react"
 import type { ComponentProps } from "react"
 import type { ActionBinding } from "@shared/schemas/action-binding"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
@@ -13,6 +15,7 @@ import { LiveWorkspaceComponents } from "./runtime/workspace-components"
 import { describeChart, describeGrouping, describeRowsFrom, displayField } from "@/components/workspace-blocks/shared/query-description"
 
 const types = { table: "表格", count: "计数", detail: "详情", metric: "指标" }
+const ActionPanel = lazy(() => import("./api-actions/panel"))
 
 function describeAction(action: ActionBinding) {
     switch (action.operation) {
@@ -28,13 +31,22 @@ function LayoutPreview({ document, sourceNames }: { document: WorkspaceDocument;
         <section aria-label="布局预览" className="@container/blocks grid min-w-0 grid-cols-12 gap-4">
             <WorkspaceSections cells={workspaceCells(document)}>{({ component, span }) => {
                 const query = component.type === "placeholder" ? null : queries.get(component.queryId)
+                if (component.type === "table" && component.form?.standalone) {
+                    return <div className={`min-w-0 space-y-1 rounded-lg border bg-card p-4 wrap-anywhere ${span}`} key={component.id}>
+                        <h2 className="text-label font-medium">{component.title}</h2>
+                        <p className="text-caption text-muted-foreground">
+                            {component.form.standalone === "form" ? "新增表单" : "新增按钮"} · 预览期间不可提交
+                        </p>
+                        <p className="text-label">{component.form.fields.map(item => item.label ?? item.field).join("、")}</p>
+                    </div>
+                }
                 const labels = "fieldLabels" in component ? component.fieldLabels : undefined
                 const grouping = describeGrouping(query ?? undefined, labels)
                 const rowsFrom = describeRowsFrom(document, component)
-                const detail = document.version === 2 && document.components.find(
+                const detail = document.components.find(
                     (item) => item.type === "detail" && item.rowFrom?.componentId === component.id,
                 )
-                const actions = document.version === 2 ? document.actions?.filter((action) => action.trigger.componentId === component.id) : []
+                const actions = document.actions?.filter((action) => action.trigger.componentId === component.id)
                 return (
                     <div className={`min-w-0 space-y-1 rounded-lg border bg-card p-4 wrap-anywhere ${span}`} key={component.id}>
                         <h2 className="text-label font-medium group-data-[same-title=true]/preview:hidden">{component.title}</h2>
@@ -77,25 +89,42 @@ function LayoutPreview({ document, sourceNames }: { document: WorkspaceDocument;
     )
 }
 
-export function WorkspacePreview({ live, displayTitle, ...props }: ComponentProps<typeof LiveWorkspaceComponents> & {
+export function WorkspacePreview({ live, displayTitle, apiActionsEnabled, receiptWorkspaceId, fileSources, ...props }: ComponentProps<typeof LiveWorkspaceComponents> & {
     live: boolean
+    fileSources?: string[]
+    apiActionsEnabled?: boolean
+    receiptWorkspaceId?: string
     displayTitle?: string
 }) {
     const [previewRequested, setPreviewRequested] = useState(false)
     // A local rename changes the heading, never the document used for reads or pagination.
-    const { components, title } = props.document
+    const { title } = props.document
+    const hidden = hiddenComponentIds(props.document)
+    const components = props.document.components.filter(item => !hidden.has(item.id))
+    const allHidden = !components.length && hidden.size > 0
+    useBlockStatus(allHidden && props.versionScope ? "ready" : undefined)
+    const actions = props.document.apiActions
+    const saved = !props.versionScope && props.saved?.document === props.document ? props.saved : null
+    const receiptId = !props.versionScope && props.saved?.id === receiptWorkspaceId ? receiptWorkspaceId : undefined
     const sameTitle = components.length === 1 && components[0]?.type === "table" && components[0].title === (displayTitle ?? title)
     return (
         <div className="group/preview contents" data-same-title={sameTitle}>
-            {props.saved || live || previewRequested ? <LiveWorkspaceComponents {...props} /> : (
+            {allHidden && <p className="py-4 text-label text-muted-foreground">
+                {props.editTarget ? "所有组件已隐藏，可在「调整布局」中恢复显示。" : "所有组件已隐藏。"}
+            </p>}
+            {(!!actions?.length || !!receiptId) && <Suspense fallback={<><BlockIssue status="loading" /><p role="status">正在加载接口操作…</p></>}>
+                <ActionPanel key={JSON.stringify([saved?.id, saved?.revision, actions])} actions={actions ?? []} receiptId={receiptId}
+                    names={props.sourceNames} saved={saved} enabled={!!apiActionsEnabled} fileSources={fileSources} />
+            </Suspense>}
+            {!!components.length && (props.saved || live || previewRequested ? <LiveWorkspaceComponents {...props} /> : (
                 <div className="grid gap-4 pt-4">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                         <p className="text-label text-muted-foreground">当前仅展示布局和数据绑定，尚未读取业务记录。</p>
                         <Button variant="outline" onClick={() => setPreviewRequested(true)}>打开实时预览</Button>
                     </div>
-                    <LayoutPreview document={props.document} sourceNames={props.sourceNames} />
+                    <LayoutPreview document={{ ...props.document, components }} sourceNames={props.sourceNames} />
                 </div>
-            )}
+            ))}
         </div>
     )
 }
@@ -123,7 +152,6 @@ export function SeparatePreview({ document, live, sourceNames, onClose, onPendin
                         live={live}
                         saved={null}
                         sourceNames={sourceNames}
-                        editCount={{ targetId: null, disabled: true, select: () => {} }}
                     />
                 </div>
                 <DialogFooter className="items-center">

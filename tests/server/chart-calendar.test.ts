@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { interval, bucket, calendarSlots, step, drillWindow } from "../../src/components/workspace-blocks/chart/calendar.js"
 import { projectTimeline } from "../../src/components/workspace-blocks/chart/timeline.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const component = { type: "chart", id: "daily", title: "活跃", queryId: "q", xField: "period", yField: "visitors", chartType: "line" } as const
 
@@ -37,7 +37,7 @@ test("drilling respects partial periods and leap-year cutoffs", () => {
 })
 
 test("time settings require a time dimension and a validated custom interval", () => {
-    const verify = (range: string, from?: string, to?: string, timed = true) => workspaceV2DocumentSchema.safeParse({
+    const verify = (range: string, from?: string, to?: string, timed = true) => workspaceDocumentSchema.safeParse({
         title: "统计", version: 2, components: [{ ...component, time: { range, from, to } }],
         queries: [{ id: "q", datasourceId: "11111111-1111-4111-8111-111111111111", table: "users", fields: ["period", "visitors"],
             groupBy: ["period"], aggregates: [{ fn: "countDistinct", field: "id", as: "visitors" }],

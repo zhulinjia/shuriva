@@ -6,6 +6,7 @@ import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import { getQueryRelations } from "./query-relations.js"
 import type { RuleSummary } from "../../shared/schemas/source-semantics.js"
 import { currentRules } from "./semantics.js"
+import { availableMetrics } from "./business-metric.js"
 import { effectiveAccess } from "./access-policy.js"
 import { canAggregate, canRead, fieldPolicy, hasAccessPolicy } from "../../shared/schemas/source-access.js"
 
@@ -13,6 +14,21 @@ import { canAggregate, canRead, fieldPolicy, hasAccessPolicy } from "../../share
 export function completeKeyTables(physical: readonly DatasourceTable[], visible: readonly DatasourceTable[]) {
     const keySizes = new Map(physical.map(({ name, columns }) => [name, columns.filter((c) => c.primaryKeyPosition).length]))
     return visible.filter(({ name, columns }) => columns.filter((c) => c.primaryKeyPosition).length === keySizes.get(name))
+}
+
+function ruleDirectory(schema: SchemaRead, preferences: DatasourcePreferences, engine: DatasourceEngine) {
+    const rules = [
+        ...currentRules({ ...schema, preferences }).filter(rule => !rule.metric),
+        ...availableMetrics(schema, preferences, engine),
+    ]
+    return (table: string, field?: string, aggregateOnly = false): RuleSummary[] => {
+        return rules.filter(r => r.table === table && r.field === field && (!aggregateOnly || r.metric))
+            .map(({ label, description, field, unit, dictionary, id, metric }) => {
+                if (!metric) return { label, description, field, unit, dictionary }
+                return { label, field, unit, description: aggregateOnly ? "" : description,
+                    metric: { metricId: id, fn: metric.fn, timeField: metric.timeField } }
+            })
+    }
 }
 
 /** Limit the model context on the server, including relation endpoints and their fields. */
@@ -23,11 +39,7 @@ export function buildAiMetadata(
     datasourceId: string,
 ) {
     const access = effectiveAccess(preferences.access, schema.tables, engine)
-    const rules = currentRules({ ...schema, preferences })
-    function meaning(table: string, field?: string) {
-        return rules.filter(r => r.table === table && r.field === field)
-            .map(({ label, description, field, unit, dictionary }) => ({ label, description, field, unit, dictionary }))
-    }
+    const meaning = ruleDirectory(schema, preferences, engine)
     function describe(items: RuleSummary[], note?: string | null) {
         if (!items.length) return note || undefined
         return [...items.map(r => [r.label, r.unit && "单位 " + r.unit, r.description,
@@ -51,8 +63,9 @@ export function buildAiMetadata(
         const hasCompleteKey = table.columns.every(c => !c.primaryKeyPosition || visible.includes(c))
         const columns = visible.map((column) => {
                 const field = fieldPolicy(policy, column.name)
-                const businessRules = field?.mask || !canRead(policy, field) ? [] : meaning(table.name, column.name)
-                const description = field?.mask || !canRead(policy, field) ? undefined : describe(businessRules, columnNotes.get(column.name) || column.comment)
+                const businessRules = field?.mask ? [] : meaning(table.name, column.name, !canRead(policy, field))
+                const label = table.api ? column.description : columnNotes.get(column.name) || column.comment
+                const description = field?.mask || !canRead(policy, field) ? undefined : describe(businessRules, label)
                 return {
                     name: column.name,
                     type: column.type,
@@ -71,8 +84,14 @@ export function buildAiMetadata(
             })
         if (!columns.length) return []
         const businessRules = meaning(table.name)
-        const description = describe(businessRules, note?.description || table.comment)
-        return [{ name: table.name, kind: table.kind, ...(businessRules.length ? { businessRules } : {}), ...(description ? { description } : {}), columns }]
+        const description = describe(businessRules, table.api ? table.description : note?.description || table.comment)
+        const api = table.api && {
+            ...table.api,
+            sort: table.api.sort.filter(key => columns.some(c => c.name === key)),
+            identity: columns.some(c => c.name === table.api?.identity) ? table.api.identity : undefined,
+        }
+        return [{ name: table.name, kind: table.kind, ...(api ? { api } : {}),
+            ...(businessRules.length ? { businessRules } : {}), ...(description ? { description } : {}), columns }]
     })
     const allowedTables = new Map(tables.map((table) => [table.name,
         new Set(table.columns.filter(c => c.capabilities?.filter !== false).map(column => column.name))]))

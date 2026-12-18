@@ -33,25 +33,9 @@ export function AiModelSelect({
     const compact = variant !== undefined
     const defaultLabel = defaultOption?.shortLabel
     const encode = ({ provider, serviceId, modelId }: AiModelSelection) =>
-        JSON.stringify({ provider, serviceId: serviceId ?? provider, modelId })
+        JSON.stringify({ provider, serviceId, modelId })
     if (compact && (providers.isError || providers.isPending || !options.length)) {
-        const offline = providers.fetchStatus === "paused"
-        const retry = providers.isError || offline
-        const busy = providers.isFetching
-        return (
-            <Button
-                type="button"
-                variant={toolbar ? "ghost" : "outline"}
-                size={toolbar ? "sm" : "lg"}
-                className={toolbar ? "min-w-0 flex-1 justify-start px-1.5" : "min-w-0 flex-1 bg-card @sm:flex-initial"}
-                disabled={disabled || busy || offline}
-                onClick={retry ? () => void providers.refetch() : onOpenSettings}
-                aria-haspopup={retry ? undefined : "dialog"}
-            >
-                {retry ? <RefreshCw aria-hidden="true" /> : <Cpu aria-hidden="true" />}
-                <span className="truncate">{offline ? "当前离线" : busy ? "正在读取模型…" : retry ? "重试读取模型" : "配置模型"}</span>
-            </Button>
-        )
+        return <ModelSetupButton providers={providers} disabled={disabled} onOpenSettings={onOpenSettings} toolbar={toolbar} />
     }
     return (
         <div className={toolbar ? "flex min-w-0 flex-1 items-center gap-1"
@@ -96,6 +80,51 @@ export function AiModelSelect({
                 ))}
                 {providers.data && <NativeSelectOption value="settings">管理模型服务…</NativeSelectOption>}
             </NativeSelect>
+            <ModelSelectionHelp
+                id={id}
+                providers={providers}
+                disabled={disabled}
+                variant={variant}
+                recovery={recovery}
+                options={options}
+                reselect={reselect}
+                onOpenSettings={onOpenSettings}
+            />
+        </div>
+    )
+}
+
+function ModelSetupButton({
+    providers, disabled, onOpenSettings, toolbar,
+}: Pick<Props, "providers" | "disabled" | "onOpenSettings"> & { toolbar: boolean }) {
+    const offline = providers.fetchStatus === "paused"
+    const retry = providers.isError || offline
+    const busy = providers.isFetching
+    return (
+        <Button
+            type="button"
+            variant={toolbar ? "ghost" : "outline"}
+            size={toolbar ? "sm" : "lg"}
+            className={toolbar ? "min-w-0 flex-1 justify-start px-1.5" : "min-w-0 flex-1 bg-card @sm:flex-initial"}
+            disabled={disabled || busy || offline}
+            onClick={retry ? () => void providers.refetch() : onOpenSettings}
+            aria-haspopup={retry ? undefined : "dialog"}
+        >
+            {retry ? <RefreshCw aria-hidden="true" /> : <Cpu aria-hidden="true" />}
+            <span className="truncate">{offline ? "当前离线" : busy ? "正在读取模型…" : retry ? "重试读取模型" : "配置模型"}</span>
+        </Button>
+    )
+}
+
+function ModelSelectionHelp({
+    id, providers, disabled, variant, recovery, options, reselect, onOpenSettings,
+}: Pick<Props, "providers" | "disabled" | "variant" | "recovery" | "options" | "reselect" | "onOpenSettings"> & {
+    id: string
+}) {
+    const toolbar = variant === "toolbar"
+    const compact = variant !== undefined
+    return (
+        <>
             {recovery === "reselect" && (
                 <Button type="button" size={toolbar ? "icon-sm" : "xs"} variant={toolbar ? "ghost" : "link"}
                     aria-label="重新读取模型" title="重新读取模型" disabled={providers.isFetching || disabled} onClick={() => void providers.refetch()}>
@@ -137,6 +166,6 @@ export function AiModelSelect({
                     "仅用于本次生成，不更改默认模型。"
                 )}
             </div>
-        </div>
+        </>
     )
 }

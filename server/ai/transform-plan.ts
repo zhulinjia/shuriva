@@ -6,8 +6,8 @@ import {
 } from "../../shared/schemas/browser-transform.js"
 import type { TransformRepairRequest } from "../../shared/schemas/transform-access.js"
 import { transformCandidateSchema } from "../../shared/schemas/transform-edit.js"
-import { linkedTransformLocks, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { resolveQueryTable } from "../datasources/query.js"
+import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { resolveBindingTable } from "../workspaces/runtime-validation.js"
 import { canUseOutput } from "../datasources/access-policy.js"
 import { datasourceFieldType } from "../datasources/field-capabilities.js"
 import { automaticTransformInputs, projectedFingerprint, transformProjection } from "../workspaces/transform-policy.js"
@@ -15,12 +15,12 @@ import { aiFailure, cancellationFailure, waitForGeneration } from "./failure.js"
 import type { GenerationScope } from "./generation-sources.js"
 import { reserveModelSend } from "./model-budget.js"
 import { modelStepSchema } from "./schemas/model-output.js"
+import { planningTools } from "./tools/planning.js"
 import { planTransformSchema, writeTransformSchema } from "./schemas/transform-plan.js"
 import type { TransformTickets } from "./transform-tickets.js"
 import type { TurnOptions, TurnUsage } from "./turn-loop.js"
 import type { WorkspaceModel } from "./workspace-model.js"
 
-type Document = Extract<WorkspaceDocument, { version: 2 }>
 type Revision = { id: string; revision: number }
 type SelectModel = (selection: AssistantTurn["aiModel"]) => WorkspaceModel
 type Diagnostic = TransformRepairRequest["code"]
@@ -40,20 +40,22 @@ type Request = {
 }
 
 // Per-turn handles never serve as authorization. Resolve the same current projection as the runtime.
-function targetsFor(document: Document, scope: GenerationScope) {
+function targetsFor(document: WorkspaceDocument, scope: GenerationScope, targetId?: string) {
     const targets: Target[] = []
     const lookup = new Map<string, { field: Field; byName: Map<string, Field>; projection: ReturnType<typeof transformProjection> }>()
     const full = document.components.reduce((n, c) => n + ("transforms" in c ? c.transforms?.length ?? 0 : 0), 0) >= transformLimits.sources
     for (const component of document.components) {
+        if (targetId && targetId !== component.id) continue
+        if (component.type === "table" && component.form?.standalone) continue
         if (component.type === "count" || component.type === "placeholder") continue
         if (containingSubview(document, component) || component.type === "chart" && (!chartSupportsTransforms(component) || ownedBlocks(document, component.id).length)) continue
         const query = document.queries.find((item) => item.id === component.queryId)
         const source = query && scope.bindings.get(query.datasourceId)
-        if (!query || !source) continue
+        if (!query || query.api || !source) continue
         if (component.type === "table" && component.rowsFrom && !scope.supports(source.id, "data.relatedRows")) continue
-        const result = resolveQueryTable(query, source.tables, source.engine, source.relations, source.reservedLookupNames?.get(query.table))
+        const result = resolveBindingTable(query, source)
         const projection = transformProjection(component, query, source.engine, result,
-            field => canUseOutput(source.access, query, field, "script", result), linkedTransformLocks(document, component))
+            field => canUseOutput(source.access, query, field, "script", result))
         const byName = new Map<string, Field>()
         for (const { name, type } of result.outputTable.columns) {
             if (!projection.fields.has(name) || !query.fields.includes(name)) continue
@@ -67,7 +69,7 @@ function targetsFor(document: Document, scope: GenerationScope) {
                 label: column?.label ?? ("fieldLabels" in component ? component.fieldLabels?.find((item) => item.field === name)?.label : undefined),
                 ...(existing && { existing: true, previous: { scope: existing.scope, output: existing.output } }),
                 ...(column?.displayPlan && { hasRule: true }),
-                ...((!output || projection.lockedTargets.has(name) || (full && !existing)) && { inputOnly: true }),
+                ...((!output || (full && !existing)) && { inputOnly: true }),
             }
             byName.set(name, field)
             if (!field.inputOnly) lookup.set(field.ref, { field, byName, projection })
@@ -107,7 +109,7 @@ async function generate(model: WorkspaceModel, prompt: object, signal: AbortSign
     if (!model.planEdit) throw aiFailure("ai_invalid_tool_call")
     const raw = await waitForGeneration(() => model.planEdit!(structuredClone(prompt), {
         signal,
-        tools: { write_transform: { description: "仅返回候选显示函数或待澄清的问题，不保存或执行。", inputSchema: writeTransformSchema } },
+        tools: planningTools("source"),
         beforeSend(bytes) { check(); reserveModelSend(usage, bytes) },
     }), signal)
     check()
@@ -153,8 +155,8 @@ export function createTransformPlan(request: Request): TransformPlan | undefined
     const { input, options, scope, model, signal, usage, tickets } = request
     const { editor } = input
     const { onProposal, session } = options
-    if (!options.transformProtocol || !onProposal || !tickets.available || !model.planEdit || editor?.document.version !== 2) return
-    const { targets, resolve } = targetsFor(editor.document, scope)
+    if (!options.transformProtocol || !onProposal || !tickets.available || !model.planEdit || !editor) return
+    const { targets, resolve } = targetsFor(editor.document, scope, editor.targetComponentId)
     if (!targets.length) return
     const check = () => {
         request.check()

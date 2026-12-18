@@ -4,7 +4,7 @@ import { uuidSchema } from "./identifiers.js"
 import { transformLimits } from "./browser-transform.js"
 import { transformReadSchema } from "./transform-access.js"
 import { transformChangeSchema } from "./transform-edit.js"
-import { querySchema, workspaceDocumentSchema, workspaceRuntimeParamsSchema } from "./workspace.js"
+import { workspaceDocumentSchema, workspaceRuntimeParamsSchema } from "./workspace.js"
 
 const revision = z.number().int().positive()
 const componentRequest = z.strictObject({
@@ -12,6 +12,7 @@ const componentRequest = z.strictObject({
     params: workspaceRuntimeParamsSchema.optional(),
 })
 
+export const listWorkspacesSchema = z.strictObject({})
 export const deleteWorkspaceSchema = z.strictObject({ revision })
 const transformChanges = z.array(transformChangeSchema).min(1).max(transformLimits.sources)
     .refine((items) => items.length === 1 || items.every((item) => item.action === "remove"))
@@ -50,17 +51,16 @@ export const updateWorkspaceSchema = z.union([
     workspaceHistoryRequestSchema,
 ])
 export const queryWorkspaceSchema = componentRequest.extend({ revision })
-const draftComponentSchema = componentRequest.extend({
+export const previewWorkspaceSchema = componentRequest.extend({
     document: workspaceDocumentSchema,
     baseline: z.strictObject({ id: uuidSchema, revision }).optional(),
 })
-export const previewWorkspaceSchema = z.union([querySchema, draftComponentSchema])
 
 const mode = z.enum(["rows", "page", "total"])
 // Historical layouts intentionally omit private queries and predicates.
 export const queryDetailsRequestSchema = z.discriminatedUnion("kind", [
     queryWorkspaceSchema.extend({ kind: z.literal("saved"), id: uuidSchema, mode }),
-    draftComponentSchema.extend({ kind: z.literal("draft"), mode }),
+    previewWorkspaceSchema.extend({ kind: z.literal("draft"), mode }),
 ])
 export type QueryDetailsRequest = z.infer<typeof queryDetailsRequestSchema>
 

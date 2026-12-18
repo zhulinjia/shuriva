@@ -1,3 +1,4 @@
+import { createApplication } from "../../server/application.js"
 import { strict as assert } from "node:assert"
 import { renameSync } from "node:fs"
 import { test } from "node:test"
@@ -72,16 +73,19 @@ test("text row identities reject SQLite display collisions and have their own li
     assert.equal(workspaceDocumentSchema.safeParse({ ...document, queries: document.queries.map((q) => ({ ...q, filters: [filter] })) }).success, false)
 })
 
-test("saved component reads recheck only the revision and reject concurrent update or removal", async (t) => {
-    const { storage } = await createFixture(t)
+test("saved component reads validate the source, then reject concurrent update or removal without rereading the document", async (t) => {
+    const { storage, createSource, login, createSqliteFile } = await createFixture(t)
+    const datasourceId = await createSource(await login(), "Current", createSqliteFile("open", []))
+    const { sources } = createApplication(storage)
+    t.after(() => sources.close())
     const store = new WorkspaceStore(storage)
-    const document = workspaceDocumentSchema.parse(documentFor("fdd60853-5bd6-41b4-b186-8be4c1fce41b"))
+    const document = workspaceDocumentSchema.parse(documentFor(datasourceId))
     const saved = store.create(document)
     const fullReads = t.mock.method(store, "get")
     for (const change of ["read", "update", "remove"]) {
         const revision = store.revision(saved.id)!
         const result = new SavedQueries(store, {
-            getPublic: () => null, describe: async () => { throw new Error("Unexpected schema read") },
+            getPublic: sources.getPublic.bind(sources), describe: sources.describe.bind(sources),
             execute: async () => {
                 if (change === "update") store.update(saved.id, revision, document)
                 if (change === "remove") store.remove(saved.id, revision)
@@ -253,20 +257,21 @@ test("interactive workspaces filter, sort, resolve keys and persist independentl
     assert.deepEqual(orders(await run("members", { controls: { card: "0012" } })).map((row) => row.card_no), ["0012"])
 })
 
-test("old workspaces remain readable and the existing raw query preview still runs", async (t) => {
+test("the current workspace reopens and previews only a bound component", async (t) => {
     const { app, createSource, createSqliteFile, login } = await createFixture(t)
     const cookie = await login()
     const source = await createSource(cookie, "旧数据源", createSqliteFile("legacy", ["旧记录"]))
     const document = documentFor(source)
     const write = (url: string, payload: object) => app.inject({ method: "POST", url, headers: { ...WRITE_HEADERS, cookie }, payload })
+    assert.equal((await write("/api/workspaces", { ...document, version: 1 })).statusCode, 400)
     const saved = await write("/api/workspaces", document)
     assert.equal(saved.statusCode, 201, saved.body)
     const { id, revision } = saved.json<{ id: string; revision: number }>()
     const reopened = await app.inject({ url: `/api/workspaces/${id}`, headers: { cookie } })
-    assert.equal(reopened.json().document.version, 1)
-    const legacy = await write("/api/workspaces/preview", document.queries[0]!)
+    assert.equal(reopened.json().document.version, 2)
+    const preview = await write("/api/workspaces/preview", { document, componentId: "table" })
     const current = await write(`/api/workspaces/${id}/query`, { revision, componentId: "table" })
-    assert.equal(legacy.statusCode, 200, legacy.body)
+    assert.equal(preview.statusCode, 200, preview.body)
     assert.equal(current.statusCode, 200, current.body)
-    assert.deepEqual(legacy.json(), current.json())
+    assert.deepEqual(preview.json(), current.json())
 })

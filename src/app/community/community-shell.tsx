@@ -11,7 +11,7 @@ import { SidebarProvider } from "@/components/ui/sidebar"
 import { getWorkspace } from "@/services/api/workspaces"
 import type { StoredWorkspace } from "@shared/schemas/workspace-response"
 import { workspaceEditorKey, type CommunitySection } from "./navigation"
-import { subscribeToSourceChanges, workspaceListQuery } from "./queries"
+import { subscribeToSourceChanges, subscribeToWorkspaceChanges, workspaceDetailKey, workspaceListQuery } from "./queries"
 import { CommunitySidebar, MobileNavigation } from "./layout/community-sidebar"
 
 const SourcePage = lazy(async () => ({ default: (await import("./datasources/source-page")).SourcePage }))
@@ -25,6 +25,7 @@ function workspaceLocation(id: string | null) {
 export function CommunityShell({ username, onLogout }: { username: string; onLogout: () => Promise<void> }) {
     const client = useQueryClient()
     useEffect(() => subscribeToSourceChanges(client), [client])
+    useEffect(() => subscribeToWorkspaceChanges(client), [client])
     const navigate = useNavigate()
     const location = useLocation()
     const [params] = useSearchParams()
@@ -39,7 +40,7 @@ export function CommunityShell({ username, onLogout }: { username: string; onLog
     const safeDestination = useRef<string | null>(null)
     const { setDirty, setSaving, logoutError, handleLogout, dialog } = useCommunityLeave(onLogout, safeDestination)
     const workspaces = useQuery(workspaceListQuery)
-    const detailKey = ["live-workspace", selectedId] as const
+    const detailKey = workspaceDetailKey(selectedId)
     const detail = useQuery({
         queryKey: detailKey,
         queryFn: () => getWorkspace(selectedId!),
@@ -52,7 +53,7 @@ export function CommunityShell({ username, onLogout }: { username: string; onLog
         if (next !== section) void navigate(next === "workspaces" ? "/community" : `/community?section=${next}`)
     }
     const saved = (workspace: StoredWorkspace) => {
-        client.setQueryData(["live-workspace", workspace.id], workspace)
+        client.setQueryData(workspaceDetailKey(workspace.id), workspace)
         if (selectedId === workspace.id) return
         const destination = workspaceLocation(workspace.id)
         safeDestination.current = destination

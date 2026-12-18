@@ -7,7 +7,7 @@ import { datasourceFieldType } from "../datasources/field-capabilities.js"
 import type { resolveQueryTable } from "../datasources/query.js"
 import { ServiceError } from "../errors.js"
 
-type InteractiveTable = Extract<Extract<WorkspaceDocument, { version: 2 }>["components"][number], { type: "table" }>
+type InteractiveTable = Extract<WorkspaceDocument["components"][number], { type: "table" }>
 type Projection = ReturnType<typeof resolveQueryTable>
 export type DisplayBindingMode = "draft" | "write" | "stored"
 

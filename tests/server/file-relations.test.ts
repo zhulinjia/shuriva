@@ -16,7 +16,7 @@ import { assertFileRelations, previewFileRelation } from "../../server/datasourc
 import { fileDatasourcePath } from "../../server/datasources/files/snapshot.js"
 import { validateWorkspaceBindings } from "../../server/workspaces/runtime-validation.js"
 import { assistantInput, turnOptions } from "../fixtures/assistant-input.js"
-import { createFixture, WRITE_HEADERS } from "./fixture.js"
+import { createFixture, tablePreview, WRITE_HEADERS } from "./fixture.js"
 
 const relation = {
     id: randomUUID(), fromTable: "orders", toTable: "customers",
@@ -90,7 +90,8 @@ test("only confirmed same-source file relationships execute and remain valid acr
         lookup: { relationId: relation.id, fields: [{ field: "name", as: name }] },
         orderBy: { field: "id", direction: "asc" },
     })
-    const run = (payload: object) => app.inject({ method: "POST", url: "/api/workspaces/preview", headers, payload })
+    const previewWorkspace = (payload: object) => app.inject({ method: "POST", url: "/api/workspaces/preview", headers, payload })
+    const run = (input: typeof query) => previewWorkspace(tablePreview(input))
     const matchFlag = getLookupMatchField(query.fields)
     assert.equal(matchFlag, "__shuriva_lookup_matched_")
     const read = await run(query)
@@ -105,9 +106,9 @@ test("only confirmed same-source file relationships execute and remain valid acr
     ] })
     const workspace = await app.inject({ method: "POST", url: "/api/workspaces", headers, payload: document })
     assert.equal(workspace.statusCode, 201, workspace.body)
-    assert.deepEqual((await run({ document, componentId: "count" })).json().rows, [{count: 4}])
+    assert.deepEqual((await previewWorkspace({ document, componentId: "count" })).json().rows, [{count: 4}])
     assert.ok((await run({ ...query, datasourceId: otherId })).statusCode >= 400)
-    assert.ok((await run({ ...query, lookup: { ...query.lookup, relationId: randomUUID() } })).statusCode >= 400)
+    assert.ok((await run({ ...query, lookup: { ...query.lookup!, relationId: randomUUID() } })).statusCode >= 400)
     const collision = { ...query, lookup: { relationId: relation.id, fields: [{ field: "name", as: "ID" }] }, fields: ["ID"] }
     assert.ok((await run(collision)).statusCode >= 400)
 

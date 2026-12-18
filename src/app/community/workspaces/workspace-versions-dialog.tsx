@@ -92,11 +92,11 @@ function PreviewBody({ preview, sourceNames }: {
             <Button variant="outline" size="sm" onClick={() => void layout.refetch()}>重试</Button>
         </div>
     )
-    if (!layout.data) return <p role="status" className="pt-4 text-label text-muted-foreground">正在读取工作台布局…</p>
+    if (!layout.data || !scope) return <p role="status" className="pt-4 text-label text-muted-foreground">正在读取工作台布局…</p>
     return (
         <>
             <p className="pt-3 text-caption text-muted-foreground">历史预览省略命名视图、列说明、字典和条件规则。图表按历史范围查询，预览省略自定义日期边界。恢复时会保留这些配置。</p>
-            {!!layout.data.displayColumns?.length && (
+            {!!layout.data.displayColumns.length && (
                 <p className="pt-1 text-caption text-muted-foreground">
                     仅预览当前有权读取的数据。自定义替换文字已省略，统一显示为“已替换”。无权查看或无法计算的效果显示为“不可预览”。
                 </p>
@@ -110,9 +110,55 @@ function PreviewBody({ preview, sourceNames }: {
                 saved={null}
                 live
                 versionScope={scope}
-                editCount={{ targetId: null, disabled: true, select: () => {} }}
             />
         </>
+    )
+}
+
+type VersionSelection = {
+    versions: WorkspaceVersion[]
+    index: number
+    select: (revision: number) => void
+}
+
+function VersionList({ versions, index, select }: VersionSelection) {
+    return (
+        <div className="hidden min-h-0 space-y-1 overflow-y-auto overscroll-contain border-r bg-muted/30 p-2 sm:block">
+            {versions.map((version, i) => (
+                <button
+                    type="button"
+                    key={version.revision}
+                    aria-label={`查看${versionName(version.revision)}${i === 0 ? "（当前）" : ""}`}
+                    aria-description={`${versionTime(version)}，${summary(version)}`}
+                    aria-pressed={index === i}
+                    onClick={() => select(version.revision)}
+                    className="block w-full rounded-md px-3 py-2 text-left text-label hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring aria-pressed:bg-accent aria-pressed:text-accent-foreground"
+                >
+                    <span className="flex items-center justify-between font-medium">
+                        {versionName(version.revision)}
+                        {i === 0 && <span className="text-caption text-primary">当前版本</span>}
+                    </span>
+                    <span className="block text-caption text-muted-foreground tabular-nums">{versionTime(version)}</span>
+                    <span className="block truncate">{summary(version)}</span>
+                </button>
+            ))}
+        </div>
+    )
+}
+
+function VersionSelect({ versions, index, select }: VersionSelection) {
+    const selected = versions[index]
+    return (
+        <div className="shrink-0 px-3 pt-3 sm:hidden">
+            <NativeSelect aria-label="选择版本" className="w-full" value={selected.revision}
+                onChange={(event) => select(Number(event.target.value))}>
+                {versions.map((version, i) => (
+                    <NativeSelectOption key={version.revision} value={version.revision}>
+                        {versionName(version.revision)}{i === 0 ? "（当前）" : ""} · {versionTime(version)} · {summary(version)}
+                    </NativeSelectOption>
+                ))}
+            </NativeSelect>
+        </div>
     )
 }
 
@@ -127,44 +173,16 @@ function VersionPicker({ id, revision, versions, sourceNames, onRestore, onClose
         return () => setLeases((list) => list.filter((key) => !keys.includes(key)))
     }, [])
     const document = preview.layout.data?.document
-    const expected = document?.version === 2 ? document.components.reduce((n, c) =>
-        n + ("transforms" in c ? c.transforms?.length ?? 0 : 0), 0) : 0
+    const expected = document?.components.reduce((n, c) =>
+        n + ("transforms" in c ? c.transforms?.length ?? 0 : 0), 0) ?? 0
     const canChoose = index !== 0 && selected.available && !selected.identical && !preview.stale && !!document
     const canRestore = canChoose && preview.ready && leases.length === expected
     return (
         <>
             <div className="workspace-versions-panes border-y">
-                <div className="hidden min-h-0 space-y-1 overflow-y-auto overscroll-contain border-r bg-muted/30 p-2 sm:block">
-                    {versions.map((version, i) => (
-                        <button
-                            type="button"
-                            key={version.revision}
-                            aria-label={`查看${versionName(version.revision)}${i === 0 ? "（当前）" : ""}`}
-                            aria-description={`${versionTime(version)}，${summary(version)}`}
-                            aria-pressed={index === i}
-                            onClick={() => select(version.revision)}
-                            className="block w-full rounded-md px-3 py-2 text-left text-label hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring aria-pressed:bg-accent aria-pressed:text-accent-foreground"
-                        >
-                            <span className="flex items-center justify-between font-medium">
-                                {versionName(version.revision)}
-                                {i === 0 && <span className="text-caption text-primary">当前版本</span>}
-                            </span>
-                            <span className="block text-caption text-muted-foreground tabular-nums">{versionTime(version)}</span>
-                            <span className="block truncate">{summary(version)}</span>
-                        </button>
-                    ))}
-                </div>
+                <VersionList versions={versions} index={index} select={select} />
                 <div className="flex min-h-0 min-w-0 flex-col">
-                    <div className="shrink-0 px-3 pt-3 sm:hidden">
-                        <NativeSelect aria-label="选择版本" className="w-full" value={selected.revision}
-                            onChange={(event) => select(Number(event.target.value))}>
-                            {versions.map((version, i) => (
-                                <NativeSelectOption key={version.revision} value={version.revision}>
-                                    {versionName(version.revision)}{i === 0 ? "（当前）" : ""} · {versionTime(version)} · {summary(version)}
-                                </NativeSelectOption>
-                            ))}
-                        </NativeSelect>
-                    </div>
+                    <VersionSelect versions={versions} index={index} select={select} />
                     {!selected.available ? (
                         <p className="p-4 text-label text-muted-foreground">无法读取配置，或关联的数据源已移除。请选择其他版本。</p>
                     ) : (
@@ -201,7 +219,7 @@ function VersionPicker({ id, revision, versions, sourceNames, onRestore, onClose
                         index > 0 && selected.identical ? "与当前版本内容相同，无需恢复。" :
                         expected && !canRestore ? "脚本默认暂停。请在各组件预览脚本，也可仅恢复配置。" :
                         preview.failed ? "预览未完整加载，请检查出错的模块。" :
-                        preview.layout.data?.displayColumns?.length ? "恢复时会完整还原显示规则和省略的文字，自动保存为新版本，可撤销。" :
+                        preview.layout.data?.displayColumns.length ? "恢复时会完整还原显示规则和省略的文字，自动保存为新版本，可撤销。" :
                         "恢复后自动保存为新版本，可撤销。业务数据不变。"}
                 </p>
                 <div className="flex flex-wrap justify-end gap-2">

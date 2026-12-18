@@ -209,10 +209,28 @@ function compileChange(action: Action, text: string, plan: DisplayPlan | undefin
     return { kind: action.operation, rule: { id: prior?.id ?? randomUUID(), when, then: { op: "literal", value } } }
 }
 
+function updateDisplayPlan(document: WorkspaceDocument, tableId: string, field: string, next?: DisplayPlan): Response {
+    const draft = structuredClone(document)
+    const target = draft.components.find((item) => item.id === tableId)
+    if (target?.type !== "table") return ask("请重新选择要修改的表格。")
+    const columns = target.columns ?? []
+    const entry = columns.find((item) => item.field === field)
+    if (next) {
+        if (entry) entry.displayPlan = next
+        else columns.push({ field, displayPlan: next })
+    } else if (entry) {
+        delete entry.displayPlan
+        if (Object.keys(entry).length === 1) columns.splice(columns.indexOf(entry), 1)
+    }
+    if (columns.length) target.columns = columns
+    else delete target.columns
+    if (!workspaceDocumentSchema.safeParse(draft).success) return ask("工作台无法保存这项显示设置，请简化规则后重试。")
+    return { kind: "draft", mode: "edit", presentation: "live", document: draft }
+}
+
 export function applyDisplayEdit(
     document: WorkspaceDocument, action: Action, instruction: string, refs: DisplayReferences, partial?: Action,
 ): Response {
-    if (document.version !== 2) return ask("请选择当前工作台中要调整的表格列。")
     const table = document.components.find((item) => item.id === action.targetId)
     const query = table?.type === "table" && document.queries.find((item) => item.id === table.queryId)
     const field = action.field
@@ -257,20 +275,5 @@ export function applyDisplayEdit(
     }
     if (planKey(next) === planKey(current)) return { kind: "text", text: "该列已按此规则显示，未重复保存。", refs: [] }
 
-    const draft = structuredClone(document)
-    const target = draft.components.find((item) => item.id === table.id)
-    if (target?.type !== "table") return ask("请重新选择要修改的表格。")
-    const columns = target.columns ?? []
-    const entry = columns.find((item) => item.field === field)
-    if (next) {
-        if (entry) entry.displayPlan = next
-        else columns.push({ field, displayPlan: next })
-    } else if (entry) {
-        delete entry.displayPlan
-        if (Object.keys(entry).length === 1) columns.splice(columns.indexOf(entry), 1)
-    }
-    if (columns.length) target.columns = columns
-    else delete target.columns
-    if (!workspaceDocumentSchema.safeParse(draft).success) return ask("工作台无法保存这项显示设置，请简化规则后重试。")
-    return { kind: "draft", mode: "edit", presentation: "live", document: draft }
+    return updateDisplayPlan(document, table.id, field, next)
 }

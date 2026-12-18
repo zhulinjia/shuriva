@@ -1,46 +1,13 @@
 import type { ReadableStorage, Storage } from "../storage.js"
-import { AI_PROVIDER_PRESETS, initialAiModels } from "../../shared/ai-settings.js"
-import type { AiProvider, AiSettingsInput } from "../../shared/schemas/ai-settings.js"
-import {
-    aiConfigSchema,
-    configurationSchema,
-    previousConfigurationSchema,
-    type AiConfig,
-    type AiProviderConfig,
-    type Configuration,
-} from "./schemas/configuration.js"
-import { defaultConfig, updateLegacyConfig } from "./settings-policy.js"
-
-function upgradeProfile(config: AiConfig | Omit<AiProviderConfig, "serviceName">): AiProviderConfig {
-    const serviceName = AI_PROVIDER_PRESETS[config.provider].label
-    if ("models" in config) return { ...config, serviceName }
-    return {
-        serviceName,
-        provider: config.provider,
-        baseUrl: config.baseUrl,
-        apiKey: config.apiKey,
-        models: initialAiModels(config.provider, config.model),
-        defaultModel: config.model,
-    }
-}
+import { ServiceError } from "../errors.js"
+import { configurationSchema, type Configuration } from "./schemas/configuration.js"
 
 export function readConfiguration(storage: ReadableStorage): Configuration {
     const row = storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get() as { value: string } | undefined
     if (!row) return { version: 4, activeServiceId: null, profiles: {} }
-    const value = storage.open(row.value)
-    if (typeof value === "object" && value !== null && "version" in value) {
-        if (value.version === 4) return configurationSchema.parse(value)
-        const previous = previousConfigurationSchema.parse(value)
-        return configurationSchema.parse({
-            version: 4,
-            activeServiceId: previous.activeProvider,
-            profiles: Object.fromEntries(
-                Object.entries(previous.profiles).map(([provider, config]) => [provider, upgradeProfile(config!)]),
-            ),
-        })
-    }
-    const legacy = aiConfigSchema.parse(value)
-    return { version: 4, activeServiceId: legacy.provider, profiles: { [legacy.provider]: upgradeProfile(legacy) } }
+    const current = configurationSchema.safeParse(storage.open(row.value))
+    if (!current.success) throw new ServiceError("conflict", "模型配置格式无效，请核对实例配置。", "ai_configuration_invalid")
+    return current.data
 }
 
 function writeConfiguration(storage: Storage, state: Configuration): void {
@@ -70,12 +37,4 @@ export class AiSettingsStore {
             })
             .immediate()
     }
-}
-
-export function readAiConfig(storage: ReadableStorage, provider?: AiProvider): AiConfig | null {
-    return defaultConfig(readConfiguration(storage), provider)
-}
-
-export function saveAiConfig(storage: Storage, input: AiSettingsInput) {
-    return new AiSettingsStore(storage).change((state) => updateLegacyConfig(state, input))
 }

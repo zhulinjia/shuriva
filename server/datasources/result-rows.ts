@@ -1,18 +1,24 @@
 import { ServiceError } from "../errors.js"
-import type { QueryRow } from "./contracts.js"
+import type { CompiledQuery, QueryRow } from "./contracts.js"
 
 const MAX_VALUE_BYTES = 256 * 1024
 const MAX_RESULT_BYTES = 2 * 1024 * 1024
+const MAX_EXPORT_RESULT_BYTES = 16 * 1024 * 1024
 
 /** Normalize driver values before transport and enforce the limit on their actual JSON representation. */
 export class ResultBuffer {
     readonly rows: QueryRow[] = []
     #bytes = 2
+    readonly #maxBytes: number
+
+    constructor(budget?: CompiledQuery["resultBudget"]) {
+        this.#maxBytes = budget === "tableExport" ? MAX_EXPORT_RESULT_BYTES : MAX_RESULT_BYTES
+    }
 
     append(row: Record<string, unknown>): void {
         const normalized: QueryRow = Object.create(null)
         let bytes = this.#bytes + 2 + Number(this.rows.length > 0)
-        if (bytes > MAX_RESULT_BYTES) tooLarge()
+        if (bytes > this.#maxBytes) tooLarge()
         let fields = 0
         for (const [name, value] of Object.entries(row)) {
             let cell = value
@@ -24,7 +30,7 @@ export class ResultBuffer {
             const size = Buffer.byteLength(encoded)
             if (size > MAX_VALUE_BYTES) tooLarge()
             bytes += Buffer.byteLength(JSON.stringify(name)) + 1 + Number(fields++ > 0) + size
-            if (bytes > MAX_RESULT_BYTES) tooLarge()
+            if (bytes > this.#maxBytes) tooLarge()
             normalized[name] = typeof cell === "string" ? cell : (JSON.parse(encoded) as QueryRow[string])
         }
         this.rows.push(normalized)
@@ -32,8 +38,8 @@ export class ResultBuffer {
     }
 }
 
-export function readResultRows(rows: Iterable<Record<string, unknown>>): QueryRow[] {
-    const buffer = new ResultBuffer()
+export function readResultRows(rows: Iterable<Record<string, unknown>>, budget?: CompiledQuery["resultBudget"]): QueryRow[] {
+    const buffer = new ResultBuffer(budget)
     for (const row of rows) buffer.append(row)
     return buffer.rows
 }

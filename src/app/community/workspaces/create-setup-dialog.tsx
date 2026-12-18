@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import { LiveSourcePicker } from "../datasources/source-picker"
 import { datasourceListQuery } from "../queries"
@@ -62,8 +62,13 @@ function SetupForm({ setup, providers, onDirtyChange, onPendingChange, onClose, 
     const [pending, setPending] = useState(false)
     const [imported, setImported] = useState(false)
     useReportPending(pending, onPendingChange)
+    const requestClose = useRef<(() => void) | null>(null)
     function close() {
         if (pending) return
+        if (requestClose.current) requestClose.current()
+        else finishClose()
+    }
+    function finishClose() {
         if (imported) onSourceAdded()
         else onClose()
     }
@@ -99,7 +104,7 @@ function SetupForm({ setup, providers, onDirtyChange, onPendingChange, onClose, 
                     <>
                         <DialogHeader className="border-b py-4 pr-12 pl-4 sm:pl-5">
                             <DialogTitle className="font-semibold">添加数据源</DialogTitle>
-                            <DialogDescription className="sr-only">连接数据库或导入文件，再选择本次工作台使用的数据源。</DialogDescription>
+                            <DialogDescription className="sr-only">连接数据库、API 或导入文件，再选择本次工作台使用的数据源。</DialogDescription>
                             {imported && (
                                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                                     <p role="status" className="text-xs text-muted-foreground">
@@ -112,6 +117,7 @@ function SetupForm({ setup, providers, onDirtyChange, onPendingChange, onClose, 
                             )}
                         </DialogHeader>
                         <AddSourceForm
+                            dialogClose={{ request: requestClose, close: finishClose }}
                             inDialog
                             onDirtyChange={onDirtyChange}
                             onPendingChange={setPending}

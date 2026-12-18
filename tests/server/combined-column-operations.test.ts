@@ -7,7 +7,7 @@ import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { redactFilters } from "../../server/ai/workspace-filter-values.js"
 import { applyOperations, matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { workspaceOperationsSchema } from "../../server/workspaces/editing/schemas/operations.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const datasourceId = randomUUID()
 const query = { id: "q", datasourceId, table: "orders", fields: ["id", "state", "name"] }
@@ -22,7 +22,7 @@ const list = {
     ],
 }
 const card = { id: "total", type: "count", queryId: query.id, title: "笔数" }
-const before = workspaceV2DocumentSchema.parse({ version: 2, title: "订单", queries: [query], components: [list, card] })
+const before = workspaceDocumentSchema.parse({ version: 2, title: "订单", queries: [query], components: [list, card] })
 const columns = [{ field: "state", width: 200 }, { field: "id", label: "编号" }]
 const control = { id: "status", label: "状态", field: "state", valueType: "text", operator: "eq" }
 const recordView = { kind: "cards", titleField: "name" }
@@ -37,7 +37,7 @@ const sources = (filter = true) => new Map([[datasourceId, {
 test("column edits compose with structural updates and replay exactly, preserving private presentation and hidden fields", () => {
     const changes = { controls: [control], recordView }
     const baseline = structuredClone(before)
-    const expected = workspaceV2DocumentSchema.parse({
+    const expected = workspaceDocumentSchema.parse({
         ...before, components: [{ ...list, ...changes, columns: [
             { ...list.columns[0], label: "编号" }, { ...list.columns[1], width: 200 }, list.columns[2],
         ] }, card],
@@ -70,7 +70,7 @@ test("single column target survives, private display plans cannot be introduced 
     const single = prepareWorkspaceEdit(before, { operations: [patch] })
     assert.equal(single?.target.type, "table.columns")
     assert.ok(single && matchesEdit(before, single.document, single.target))
-    const forged = workspaceV2DocumentSchema.parse(single.document)
+    const forged = workspaceDocumentSchema.parse(single.document)
     const table = forged.components[0]!
     assert.equal(table.type, "table")
     table.columns![1]!.displayPlan!.rules[0]!.id = "other"
@@ -84,14 +84,14 @@ test("single column target survives, private display plans cannot be introduced 
 })
 
 test("field appends require the standalone evidence path even if the combined batch would otherwise be valid", () => {
-    const standalone = workspaceV2DocumentSchema.parse({ ...before, components: [list] })
+    const standalone = workspaceDocumentSchema.parse({ ...before, components: [list] })
     const append = { ...patch, columns: [{ field: "extra", width: 200 }], appendFields: ["extra"] }
     const combined = [append, update({ recordView })]
     const single = prepareWorkspaceEdit(standalone, { operations: [append] })
     assert.deepEqual(single?.target, { type: "table.columns", componentId: list.id, appendFields: ["extra"] })
     const shared = prepareWorkspaceEdit(before, { operations: [append] })
     assert.ok(shared && matchesEdit(before, shared.document, shared.target))
-    const [table, count] = workspaceV2DocumentSchema.parse(shared.document).components
+    const [table, count] = workspaceDocumentSchema.parse(shared.document).components
     assert.ok(table?.type === "table" && count?.type === "count")
     assert.equal(table.queryId, query.id)
     assert.deepEqual(table.columns?.find(c => c.field === "state")?.displayPlan, displayPlan)
@@ -113,7 +113,7 @@ test("mixed edits stay on projected table fields and cannot hide the final visib
     ]) assert.equal(prepareWorkspaceEdit(before, { operations: [update({ recordView }), invalid] }), undefined)
     const hidden = update({ columns: [{ field: "name", hidden: true }, { field: "state", hidden: true }] })
     const draft = prepareWorkspaceEdit(before, { operations: [patch, hidden] })
-    assert.equal(workspaceV2DocumentSchema.safeParse(draft?.document).success, false)
+    assert.equal(workspaceDocumentSchema.safeParse(draft?.document).success, false)
 })
 
 test("combined controls undergo live binding checks and retain protected default ownership", () => {
@@ -121,13 +121,13 @@ test("combined controls undergo live binding checks and retain protected default
     const redacted = redactFilters(before)
     const edit = prepareWorkspaceEdit(redacted.current, { operations: [patch, update({ controls: [control] })] })
     assert.ok(edit)
-    const validate = (filter: boolean) => checkDraft(edit.document, redacted, sources(filter), request, undefined, undefined, edit.target)
+    const validate = (filter: boolean) => checkDraft(edit.document, redacted, sources(filter), request, undefined, edit.target)
     const allowed = validate(true)
     assert.ok("document" in allowed, JSON.stringify(allowed))
     const denied = validate(false)
     assert.ok("issues" in denied && denied.issues[0]?.code === "invalid_binding")
     const protectedTable = { ...list, controls: [{ ...control, defaultValue: "private-default" }] }
-    const protectedDraft = redactFilters(workspaceV2DocumentSchema.parse({ ...before, components: [protectedTable, card] }))
+    const protectedDraft = redactFilters(workspaceDocumentSchema.parse({ ...before, components: [protectedTable, card] }))
     const table = protectedDraft.current?.components[0]
     assert.ok(table?.type === "table" && "controls" in table && table.controls?.length)
     const masked = table.controls[0]!
@@ -135,21 +135,22 @@ test("combined controls undergo live binding checks and retain protected default
     for (const controls of [null, [], [{ ...masked, field: "name" }]]) {
         const changed = prepareWorkspaceEdit(protectedDraft.current, { operations: [patch, update({ controls })] })
         assert.ok(changed)
-        assert.ok("issues" in checkDraft(changed.document, protectedDraft, sources(), request, undefined, undefined, changed.target))
+        assert.ok("issues" in checkDraft(changed.document, protectedDraft, sources(), request, undefined, changed.target))
     }
 })
 
-test("clearing ordinary controls never silently detaches a dependent count", () => {
-    const table = { ...list, controls: [control] }
-    const count = { ...card, filtersFrom: { tableId: list.id, controlIds: [control.id] } }
+test("clearing local controls preserves explicit page filters on both components", () => {
+    const pageFilters = [{ ...control, id: "page" }]
+    const table = { ...list, controls: [control], pageFilters }
+    const count = { ...card, pageFilters }
+    const current = workspaceDocumentSchema.parse({ ...before, components: [table, count] })
     for (const controls of [[], null]) {
-        const operations = [patch, update({ controls })]
-        const current = workspaceV2DocumentSchema.parse({ ...before, components: [table, card] })
-        const changed = prepareWorkspaceEdit(current, { operations })
-        const cleared = workspaceV2DocumentSchema.parse(changed?.document)
+        const changed = prepareWorkspaceEdit(current, { operations: [patch, update({ controls })] })
+        const cleared = workspaceDocumentSchema.parse(changed?.document)
         assert.equal("controls" in cleared.components[0]!, false)
-        const linked = workspaceV2DocumentSchema.parse({ ...before, components: [table, count] })
-        const broken = prepareWorkspaceEdit(linked, { operations })
-        assert.equal(workspaceV2DocumentSchema.safeParse(broken?.document).success, false)
+        assert.deepEqual(cleared.components[1], count)
+        const target = cleared.components[0]
+        assert.ok(target?.type === "table")
+        assert.deepEqual(target.pageFilters, pageFilters)
     }
 })

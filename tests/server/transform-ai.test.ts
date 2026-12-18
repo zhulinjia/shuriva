@@ -10,7 +10,7 @@ import { transformFingerprint } from "../../server/workspaces/transform-policy.j
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { assistantResponseSchema } from "../../shared/schemas/assistant-turn.js"
 import type { TransformProposal } from "../../shared/schemas/transform-access.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 
@@ -32,7 +32,7 @@ const table = {
     ],
 }
 const detail = { type: "detail", id: "detail", title: "明细", queryId: "q" }
-const current = workspaceV2DocumentSchema.parse({ version: 2, title: "账户", queries: [query], components: [table, detail] })
+const current = workspaceDocumentSchema.parse({ version: 2, title: "账户", queries: [query], components: [table, detail] })
 const input = assistantInput({ current, datasourceIds: [datasourceId], instruction })
 const actor = { session: turnOptions.session, assertCurrent() {} }
 const source = "function transform(input) { return 'private-first-candidate' }"
@@ -80,9 +80,11 @@ test("DeepSeek plans with scoped handles and writes using output names, repair n
         assert.deepEqual(prompt.inputs, [
             { name: "email", type: "text", label: "邮箱" }, { name: "name", type: "text" }, { name: "visible", type: "text" },
         ])
-        assert.match(body.messages[0].content, /row\.signupCount/)
-        assert.match(body.messages[0].content, /map\(function\(row, index\)/)
-        assert.doesNotMatch(body.messages[0].content, /\bv[12]\b|row\.index/)
+        const guidance = body.tools[0].function.description
+        assert.match(guidance, /按 name/)
+        assert.match(guidance, /map 回调的第二个参数/)
+        assert.doesNotMatch(guidance, /\bv[12]\b|row\.index/)
+        assert.ok(!body.messages[0].content.includes(guidance))
         assert.equal(prompt.instruction, instruction)
         assert.doesNotMatch(raw, /private-first-candidate|private-replacement|accounts-table|private-filter|private-label|private-key/)
         return Response.json(chatToolReply({ source: prompt.diagnostic ? second : source }, "write_transform"))
@@ -201,7 +203,7 @@ test("automatic table inputs exclude hidden, non-scalar, scripted and rule-bound
     const records = [{ name: "accounts", columns: [...columns, { name: "file", type: "BLOB" }] }]
     const plan = { version: 1, rules: [{ id: randomUUID(), when: { op: "text.startsWith", input: { op: "cell" }, expected: "x" },
         then: { op: "literal", value: "-" } }] }
-    const document = workspaceV2DocumentSchema.parse({
+    const document = workspaceDocumentSchema.parse({
         version: 2, title: "账户", queries: [{ ...query, fields: [...query.fields, "file"] }],
         components: [{ ...table, columns: [...table.columns, { field: "visible", displayPlan: plan }] }],
     })
@@ -231,7 +233,7 @@ test("automatic table inputs exclude hidden, non-scalar, scripted and rule-bound
 
 test("metric row proposals automatically read other authorized outputs, value sees only its own field", async (t) => {
     enable(t)
-    const document = workspaceV2DocumentSchema.parse({
+    const document = workspaceDocumentSchema.parse({
         version: 2, title: "账户", queries: [{ id: "q", datasourceId, table: "accounts", fields: ["total", "withEmail"],
             aggregates: [{ fn: "count", field: "name", as: "total" }, { fn: "count", field: "email", as: "withEmail" }] }],
         components: [{ type: "metric", id: "m", title: "有邮箱的用户数", queryId: "q", field: "withEmail" }],
@@ -261,7 +263,7 @@ test("metric row proposals automatically read other authorized outputs, value se
 test("scatter X is input-only and a monthly chart never offers a script that cannot be saved", async (t) => {
     enable(t)
     const chart = { type: "chart", id: "points", title: "分布", queryId: "q", chartType: "scatter", xField: "x", yField: "y" }
-    const document = workspaceV2DocumentSchema.parse({
+    const document = workspaceDocumentSchema.parse({
         version: 2, title: "图表", components: [chart, { ...chart, id: "month", queryId: "trend", title: "月趋势",
             chartType: "line", xField: "period", yField: "total", time: { unit: "month", range: "all" } }],
         queries: [
@@ -291,16 +293,18 @@ test("scatter X is input-only and a monthly chart never offers a script that can
     assert.equal(blocks[0]?.kind, "text")
 })
 
-test("script planning protects linked keys but keeps other fields and independent detail targets", async t => {
+test("script planning excludes private point views and keeps independent targets", async t => {
     enable(t)
-    const document = workspaceV2DocumentSchema.parse({
-        version: 2, title: "账户", queries: [query, {
+    const document = workspaceDocumentSchema.parse({
+        version: 2, title: "账户", queries: [query, { ...query, id: "private", filters: [] }, {
             id: "groups", datasourceId, table: "accounts", fields: ["visible", "total"], groupBy: ["visible"],
             aggregates: [{ fn: "count", field: "name", as: "total" }],
         }],
         components: [
             { type: "chart", id: "chart", title: "分组", chartType: "bar", xField: "visible", yField: "total",
-                queryId: "groups", links: [table.id] },
+                queryId: "groups" },
+            { type: "table", id: "inside", title: "私有明细", queryId: "private",
+                subview: { ownerId: "chart", event: "point", mode: "drawer", title: "私有明细" } },
             table, { ...detail, rowFrom: { componentId: table.id, keyField: "name" } },
             { ...detail, id: "independent", title: "独立详情" },
         ],
@@ -314,7 +318,7 @@ test("script planning protects linked keys but keeps other fields and independen
             const targets = (context as Planner).transformTargets
             assert.deepEqual(targets.map(target => target.title), [table.title, detail.title, "独立详情"])
             for (const target of targets.slice(0, 2)) {
-                assert.deepEqual(target.fields.filter(f => "inputOnly" in f && f.inputOnly).map(f => f.name), ["name", "visible"])
+                assert.deepEqual(target.fields.filter(f => "inputOnly" in f && f.inputOnly).map(f => f.name), [])
                 assert.ok(target.fields.some(f => f.name === "email" && !("inputOnly" in f)))
             }
             return toolCall("plan_workspace", { actions: [{ kind: "unsupported", reason: "请确认修改字段。" }] })
@@ -331,7 +335,7 @@ test("chart proposals can read the full query by name but cannot target non-axis
     const records = { name: "records", columns: [...fields, "unselected"].map((name) => ({
         name, type: name === "注册 人数" ? "TEXT" : "INTEGER",
     })) }
-    const document = workspaceV2DocumentSchema.parse({
+    const document = workspaceDocumentSchema.parse({
         version: 2, title: "图表", queries: [{ id: "q", datasourceId, table: records.name, fields }],
         components: [{ type: "chart", id: "points", title: "分布", queryId: "q", chartType: "scatter", xField: "x", yField: "signupCount" }],
     })
@@ -396,7 +400,7 @@ test("clarifying a script on a wide authorized query stays within the assistant 
     enable(t)
     const fields = ["email", ...Array.from({ length: 99 }, (_, i) => "field_" + i + "_".repeat(78))]
     const metadata = [{ name: query.table, columns: fields.map((name) => ({ name, type: "TEXT" })) }]
-    const document = workspaceV2DocumentSchema.parse({
+    const document = workspaceDocumentSchema.parse({
         version: 2, title: "宽表", queries: [{ ...query, filters: [], fields }], components: [{ ...table, columns: undefined }],
     })
     const component = document.components[0]!

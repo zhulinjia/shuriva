@@ -3,19 +3,10 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Textarea } from "@/components/ui/textarea"
-import { browserSession } from "@/services/api/session-lifecycle"
-import { editTransform, pauseTransform } from "@/services/api/transforms"
-import { transformOutput, transformSpec, type TransformSpec } from "@shared/schemas/browser-transform"
-import type { TransformSourceRequest } from "@shared/schemas/transform-access"
-import type { TransformCandidate } from "@shared/schemas/transform-edit"
-import { useRuntimeGeneration } from "./use-display"
+import type { TransformSpec } from "@shared/schemas/browser-transform"
 import { TransformHost } from "./host"
-import { foreground, privateKey, runtimeVersion, transformScheduler, watchRuntime } from "./runtime"
-import { targetFields, checkSyntax, trialError, tryTransform, type Trial, type TrialTarget } from "./trial"
-
-type EditorProps = TrialTarget & { updatedAt: number; close: (applied?: boolean) => void; refresh: () => void; ready: boolean }
-type FieldProps = EditorProps & { field: string; candidate?: TransformCandidate }
-type Action = "check" | "trial" | "apply" | "remove" | "pause"
+import { targetFields, type Trial } from "./trial"
+import { useScriptEditor, type EditorProps, type FieldEditorProps } from "./use-script-editor"
 
 export default function TransformEditor({ finalFocus, ...props }: EditorProps & { finalFocus?: RefObject<HTMLButtonElement | null> }) {
     const { component, close } = props
@@ -53,206 +44,70 @@ export default function TransformEditor({ finalFocus, ...props }: EditorProps & 
     )
 }
 
-type FieldEditorProps = FieldProps & {
-    fields: string[]
-    onField: (name: string) => void
-    saving: (value: boolean) => void
-}
-
-// Keep the source local to the open field. A new field, session or revision
-// cannot reuse a previous response, even if the first request finishes late.
-function useEditorSource(request: TransformSourceRequest | undefined, candidate?: TransformCandidate) {
-    const { workspaceId, revision, componentId, target, digest } = request ?? {}
-    const epoch = useRuntimeGeneration(!!request)
-    const [session] = useState(() => browserSession.generation)
-    const [attempt, retry] = useState(0)
-    const [source, setSource] = useState<string | undefined>(candidate?.source ?? (request ? undefined : ""))
-    const [failed, setFailed] = useState<{ epoch: string; message: string }>()
-    useEffect(() => {
-        if (!workspaceId || !revision || !componentId || !target || !digest) return
-        if (session !== browserSession.generation || !foreground()) return
-        const controller = new AbortController()
-        const current = () => !controller.signal.aborted && runtimeVersion() === epoch
-        void editTransform({ workspaceId, revision, componentId, target, digest }, controller.signal).then(
-            (result) => { if (current()) setSource(result.source) },
-            (reason) => { if (current()) setFailed({ epoch, message: trialError(reason) }) },
-        )
-        return () => controller.abort()
-    }, [workspaceId, revision, componentId, target, digest, epoch, session, attempt])
-    const loadError = request && !navigator.onLine ? "当前离线，联网后会重新加载脚本。"
-        : failed?.epoch === epoch ? failed.message : undefined
-    return {
-        source, setSource, loadError,
-        reload() { setFailed(undefined); retry((n) => n + 1) },
-    }
-}
-
-function useScriptEditor(props: FieldEditorProps) {
-    const { component, context, field, candidate, close, refresh } = props
-    const host = useContext(TransformHost)!
-    const bound = component.transforms?.find((b) => b.target === field)
-    const scope = context.scope
-    const saved = scope.kind === "saved" ? scope.version : scope.kind === "draft" ? scope.baseline : undefined
-    const [spec, setSpec] = useState<TransformSpec>(() => candidate?.spec ?? (bound ? transformSpec(bound) : {
-        version: 1, kind: "browser-js", target: field, scope: "value",
-        output: transformOutput(component, field) === "number" ? "number" : "text",
-    }))
-    const readSaved = !!(host.enabled && !candidate && bound && saved)
-    const { source, setSource, loadError, reload } = useEditorSource(readSaved ? {
-        workspaceId: saved.id, revision: saved.revision, componentId: component.id, target: field, digest: bound.digest,
-    } : undefined, candidate)
-    const [accepted, setTrial] = useState<(Trial & { updatedAt: number })>()
-    const trial = accepted?.updatedAt === props.updatedAt && props.ready ? accepted : undefined
-    if (accepted && !trial) setTrial(undefined)
-    const [error, setError] = useState("")
-    const [notice, setNotice] = useState(candidate ? host.note ?? "" : "")
-    const proposal = useRef(candidate ? host.proposalRef : undefined)
-    const [remove, setRemove] = useState(false)
-    const [busy, setBusy] = useState<Action>()
-    const operation = useRef<{ controller: AbortController; publishing: boolean } | null>(null)
-    useEffect(() => {
-        const leave = watchRuntime(() => {
-            setTrial(undefined)
-            setSource(readSaved ? undefined : "")
-            setNotice("")
-            // A sent write cannot be cancelled. Keep the dialog locked until the server replies.
-            if (operation.current?.publishing) return
-            operation.current?.controller.abort()
-            setBusy(undefined)
-            setError("页面状态已变化，请重新检查并试运行。")
-        })
-        return () => { leave(); operation.current?.controller.abort() }
-    }, [readSaved, setSource])
-    useEffect(() => {
-        if (!trial) return
-        const timer = window.setTimeout(() => {
-            setTrial(undefined)
-            setError("本次预览授权已过期，请重新试运行。")
-        }, Math.max(0, trial.deadline - performance.now()))
-        return () => clearTimeout(timer)
-    }, [trial])
-
-    function reset() {
-        setError("")
-        setNotice("")
-        setTrial(undefined)
-        setRemove(false)
-    }
-    async function act(action: Action) {
-        if (source === undefined && action !== "pause" && action !== "remove") return
-        if (busy || (operation.current && !operation.current.controller.signal.aborted)) return
-        const controller = new AbortController()
-        const { signal } = controller
-        const componentId = component.id
-        const input = { componentId, spec, source: source ?? "" }
-        const publishing = action === "apply" || action === "remove"
-        operation.current = { controller, publishing }
-        props.saving(publishing)
-        setBusy(action)
-        reset()
-        try {
-            if (action === "apply" && trial) {
-                if (!foreground() || performance.now() >= trial.deadline || !props.ready) throw new Error("请重新试运行。")
-                const { digest, bindingFingerprint, trial: ticket } = trial.grant
-                await host.commit({ digest, fingerprint: bindingFingerprint, change: {
-                    ...input, action: "apply", priorDigest: bound?.digest ?? null, confirmed: true, trial: ticket,
-                } })
-                transformScheduler().resume(trial.key)
-                if (bound?.digest === digest && !signal.aborted) refresh()
-                close(true)
-            } else if (action === "trial") {
-                const result = await tryTransform(props, input, signal, proposal.current, () => { proposal.current = undefined })
-                if (!signal.aborted) setTrial({ ...result, updatedAt: props.updatedAt })
-            } else if (action === "check") {
-                await checkSyntax(input, signal)
-                if (!signal.aborted) setNotice("语法检查通过，尚未读取数据。")
-            } else if (bound && saved) {
-                const key = { componentId, target: field, digest: bound.digest }
-                const body = { ...key, workspaceId: saved.id, revision: saved.revision }
-                if (action === "pause") {
-                    transformScheduler().pause(privateKey(saved.id, componentId, bound.digest))
-                    if (navigator.onLine) {
-                        await pauseTransform(body)
-                        setNotice("脚本已暂停，重新启用需试运行。")
-                    } else setNotice("本设备已暂停，联网后可暂停其他设备。")
-                    refresh()
-                } else if (action === "remove") {
-                    await host.commit({ digest: bound.digest, change: { action: "remove", ...key } })
-                    close()
-                }
-            }
-        } catch (reason) {
-            if (!signal.aborted) setError(action === "pause" ? "本设备已暂停，未确认其他设备的状态。" : trialError(reason))
-            if (action === "pause") refresh()
-        } finally {
-            if (operation.current?.controller === controller) {
-                operation.current = null
-                if (publishing) props.saving(false)
-                if (!signal.aborted) setBusy(undefined)
-            }
-        }
-    }
-    const canRun = host.enabled && !!source?.trim() && !busy && !host.locked
-    return {
-        host, bound, spec, source, loadError, reload, busy, trial, error, notice, remove, canRun, act,
-        changeSpec(next: TransformSpec) { reset(); setSpec(next) },
-        changeSource(next: string) { reset(); setSource(next) },
-        confirmRemoval() { if (remove) void act("remove"); else setRemove(true) },
-    }
+function ScriptTarget({
+    component, field, candidate, onField, fields, editor,
+}: Pick<FieldEditorProps, "component" | "field" | "candidate" | "fields" | "onField"> & {
+    editor: ReturnType<typeof useScriptEditor>
+}) {
+    const { host, busy, spec, changeSpec } = editor
+    const targetId = useId()
+    const scopeId = useId()
+    const outputId = useId()
+    const metric = component.type === "metric"
+    return (
+        <div className="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)]">
+            <div className="col-span-2 min-w-0 space-y-1.5 sm:col-span-1">
+                <label htmlFor={targetId} className="block text-label">目标字段</label>
+                <NativeSelect id={targetId} className="w-full min-w-0" value={field} title={field} autoFocus={!candidate}
+                    disabled={!!busy || !!candidate} onChange={(event) => onField(event.target.value)}>
+                    {fields.map((name) => (
+                        <NativeSelectOption key={name} value={name}>{name}</NativeSelectOption>
+                    ))}
+                </NativeSelect>
+            </div>
+            {host.enabled && <>
+                <div className="min-w-0 space-y-1.5">
+                    <label htmlFor={scopeId} className="block text-label">处理范围</label>
+                    <NativeSelect id={scopeId} className="w-full" value={spec.scope} disabled={!!busy} onChange={(e) => {
+                        const scope = e.target.value as TransformSpec["scope"]
+                        changeSpec({ ...spec, scope })
+                    }}>
+                        <NativeSelectOption value="value">单个值</NativeSelectOption>
+                        <NativeSelectOption value="row">同一行</NativeSelectOption>
+                        {(component.type === "chart" || component.type === "table") &&
+                            <NativeSelectOption value="page">当前结果</NativeSelectOption>}
+                    </NativeSelect>
+                </div>
+                <div className="min-w-0 space-y-1.5">
+                    <label htmlFor={outputId} className="block text-label">返回类型</label>
+                    {metric ? (
+                        <NativeSelect id={outputId} className="w-full" value={spec.output} disabled={!!busy}
+                            onChange={(e) => changeSpec({ ...spec, output: e.target.value as TransformSpec["output"] })}>
+                            <NativeSelectOption value="text">纯文本</NativeSelectOption>
+                            <NativeSelectOption value="number">数值</NativeSelectOption>
+                        </NativeSelect>
+                    ) : <output id={outputId} className="flex h-8 items-center rounded-lg bg-muted/60 px-2.5 text-sm">
+                        {spec.output === "text" ? "纯文本" : "数值"}
+                    </output>}
+                </div>
+            </>}
+        </div>
+    )
 }
 
 function FieldEditor(props: FieldEditorProps) {
     const { component, field, candidate, close } = props
     const id = useId()
+    const editor = useScriptEditor(props)
     const { host, bound, spec, source, loadError, reload, busy, trial, error, notice, remove, canRun, act,
-        changeSpec, changeSource, confirmRemoval } = useScriptEditor(props)
+        changeSource, confirmRemoval } = editor
     const different = bound && (bound.scope !== spec.scope || bound.output !== spec.output)
     const replacing = component.type === "table" && component.columns?.some((c) => c.field === field && c.displayPlan)
-    const targetId = useId()
-    const scopeId = useId()
-    const outputId = useId()
     const multi = spec.scope !== "value"
-    const metric = component.type === "metric"
     return (
         <>
             <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain p-4 sm:px-5">
-                <div className="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)]">
-                    <div className="col-span-2 min-w-0 space-y-1.5 sm:col-span-1">
-                        <label htmlFor={targetId} className="block text-label">目标字段</label>
-                        <NativeSelect id={targetId} className="w-full min-w-0" value={field} title={field} autoFocus={!candidate}
-                            disabled={!!busy || !!candidate} onChange={(event) => props.onField(event.target.value)}>
-                            {props.fields.map((name) => (
-                                <NativeSelectOption key={name} value={name}>{name}</NativeSelectOption>
-                            ))}
-                        </NativeSelect>
-                    </div>
-                    {host.enabled && <>
-                        <div className="min-w-0 space-y-1.5">
-                            <label htmlFor={scopeId} className="block text-label">处理范围</label>
-                            <NativeSelect id={scopeId} className="w-full" value={spec.scope} disabled={!!busy} onChange={(e) => {
-                                const scope = e.target.value as TransformSpec["scope"]
-                                changeSpec({ ...spec, scope })
-                            }}>
-                                <NativeSelectOption value="value">单个值</NativeSelectOption>
-                                <NativeSelectOption value="row">同一行</NativeSelectOption>
-                                {(component.type === "chart" || component.type === "table") &&
-                                    <NativeSelectOption value="page">当前结果</NativeSelectOption>}
-                            </NativeSelect>
-                        </div>
-                        <div className="min-w-0 space-y-1.5">
-                            <label htmlFor={outputId} className="block text-label">返回类型</label>
-                            {metric ? (
-                                <NativeSelect id={outputId} className="w-full" value={spec.output} disabled={!!busy}
-                                    onChange={(e) => changeSpec({ ...spec, output: e.target.value as TransformSpec["output"] })}>
-                                    <NativeSelectOption value="text">纯文本</NativeSelectOption>
-                                    <NativeSelectOption value="number">数值</NativeSelectOption>
-                                </NativeSelect>
-                            ) : <output id={outputId} className="flex h-8 items-center rounded-lg bg-muted/60 px-2.5 text-sm">
-                                {spec.output === "text" ? "纯文本" : "数值"}
-                            </output>}
-                        </div>
-                    </>}
-                </div>
+                <ScriptTarget component={component} field={field} candidate={candidate} fields={props.fields} onField={props.onField} editor={editor} />
                 {host.enabled && <>
                     {different && bound && <ScopeChange previous={bound} next={spec} />}
                     {replacing && <p className="text-label text-destructive">启用将替换本列的显示规则。试运行会读取原值。</p>}

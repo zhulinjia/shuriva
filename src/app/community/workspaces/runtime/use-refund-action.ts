@@ -23,9 +23,34 @@ function failure(error: unknown) {
     return "暂时无法核对退款申请，请稍后重试。"
 }
 
+function refundOutcome(storageKey: string, { state, executionId }: RefundStatus): View {
+    if (state === "prepared" || state === "dispatching" || state === "unknown") {
+        return { step: "unknown", executionId }
+    }
+    clearExecution(storageKey, executionId)
+    if (state === "accepted") {
+        return { step: "idle", message: `沙箱已受理退款申请，未发生真实退款。执行编号 ${executionId}` }
+    }
+    if (state === "not_sent") return { step: "idle", error: "申请未发出，请检查沙箱连接和权限后重试。" }
+    return { step: "idle", error: state === "expired" ? expired : "沙箱已拒绝退款申请，请核对该记录。" }
+}
+
+function useRefundView(storageKey: string) {
+    const [view, setView] = useState<View>(() => restoreExecution(storageKey, "unknown"))
+    const expiresAt = view.step === "review" ? view.preview.expiresAt : undefined
+    useEffect(() => {
+        if (!expiresAt) return
+        const timer = window.setTimeout(() => {
+            setView((current) => current.step === "review" ? { step: "idle", error: expired } : current)
+        }, expiresAt - Date.now())
+        return () => window.clearTimeout(timer)
+    }, [expiresAt])
+    return [view, setView] as const
+}
+
 export function useRefundAction(target: WorkflowTarget & { keyField: string }, revision: number, params: RefundRequest["params"], ready: boolean) {
     const storageKey = `shuriva:refund:${target.workspaceId}:${revision}:${target.actionId}`
-    const [view, setView] = useState<View>(() => restoreExecution(storageKey, "unknown"))
+    const [view, setView] = useRefundView(storageKey)
     const running = useRef<AbortController | null>(null)
     useEffect(() => () => running.current?.abort(), [])
 
@@ -36,15 +61,6 @@ export function useRefundAction(target: WorkflowTarget & { keyField: string }, r
         running.current?.abort()
         running.current = null
     }, [ready, view.step])
-
-    const expiresAt = view.step === "review" ? view.preview.expiresAt : undefined
-    useEffect(() => {
-        if (!expiresAt) return
-        const timer = window.setTimeout(() => {
-            setView((current) => current.step === "review" ? { step: "idle", error: expired } : current)
-        }, expiresAt - Date.now())
-        return () => window.clearTimeout(timer)
-    }, [expiresAt])
 
     async function prepare(key: number) {
         if (!ready || view.step !== "idle" || running.current) return
@@ -62,28 +78,13 @@ export function useRefundAction(target: WorkflowTarget & { keyField: string }, r
         }
     }
 
-    function settle({ state, executionId }: RefundStatus) {
-        if (state === "prepared" || state === "dispatching" || state === "unknown") {
-            setView({ step: "unknown", executionId })
-            return
-        }
-        clearExecution(storageKey, executionId)
-        if (state === "accepted") {
-            setView({ step: "idle", message: `沙箱已受理退款申请，未发生真实退款。执行编号 ${executionId}` })
-        } else if (state === "not_sent") {
-            setView({ step: "idle", error: "申请未发出，请检查沙箱连接和权限后重试。" })
-        } else {
-            setView({ step: "idle", error: state === "expired" ? expired : "沙箱已拒绝退款申请，请核对该记录。" })
-        }
-    }
-
     async function receive(executionId: string, request: (signal: AbortSignal) => Promise<RefundStatus>) {
         const controller = new AbortController()
         running.current = controller
         try {
             const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
             const status = await request(signal)
-            if (!controller.signal.aborted) settle(status)
+            if (!controller.signal.aborted) setView(refundOutcome(storageKey, status))
         } catch (error) {
             const denied = error instanceof ApiError && (error.status === 403 || error.status === 404)
             setView({ step: "unknown", executionId, denied })

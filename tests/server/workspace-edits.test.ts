@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
+import { projectTarget, restoreTarget } from "../../server/ai/targeted-edit.js"
 import { ConfiguredWorkspaceModel } from "../../server/ai/provider.js"
 import { AI_PROVIDER_PRESETS } from "../../shared/ai-settings.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
@@ -228,6 +229,58 @@ test("a model can select a named component or ask about ambiguous titles without
     assert.equal(calls, 3)
     for (const instruction of ["只改标题", "把工作台标题改为 Sales"]) {
         assert.deepEqual(await run(instruction, rename), { ...current, title: "Sales" })
+    }
+})
+
+test("in-place changes to projected nested fields cannot mutate the server's comparison baseline", () => {
+    const full = structuredClone(original)
+    const target = projectTarget(full, "list")
+    target.document.queries[0]!.filters[0]!.value = "changed"
+    target.document.components[0]!.title = "changed"
+    assert.deepEqual(full, original)
+    const result = restoreTarget(target, { kind: "draft", mode: "edit", document: target.document })
+    assert.ok(result.kind === "question" && result.text.includes("共享查询"))
+})
+
+test("a selected table can edit its exclusive query, never a shared one or an owner outside the projection", async () => {
+    const instruction = "新增固定筛选 id 等于 12"
+    const task = { ...input, instruction, targetComponentId: "list" }
+    const isolated = { ...original, components: original.components.slice(0, 1) }
+    const changed = await scriptedDraft(sources, { ...task, current: isolated }, "operations", () => ({ operations: [addFilter] }))
+    assert.deepEqual(changed.queries[0]!.filters, [...original.queries[0]!.filters, addFilter.filter])
+    const run = (operations: object[]) => {
+        const assistant = new WorkspaceAssistant(sources, () => ({
+            async request(context) {
+                assert.doesNotMatch(JSON.stringify(context), /private-value|Overview|总数/)
+                if (!(context as { results: object[] }).results.length) return toolCall("describe_workspace", {})
+                return toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: { operations } })
+            },
+        }))
+        return assistant.turn(assistantInput(task), turnOptions)
+    }
+    const [shared] = await run([addFilter])
+    assert.ok(shared?.kind === "question" && shared.text.includes("共享查询"))
+    const [page] = await run(rename.operations)
+    assert.ok(page?.kind === "question" && page.text.includes("选中"))
+    const [sibling] = await run([{ type: "component.rename", componentId: "total", title: "另一组件" }])
+    assert.ok(sibling?.kind === "question" && sibling.text.includes("选中"))
+    assert.equal(original.queries[0]!.filters.length, 1)
+})
+
+test("chart, metric and row-detail targets keep protected fields, ownership and sibling identities", async () => {
+    const current = workspaceDocumentSchema.parse({ ...original, components: [...original.components,
+        { id: "trend", type: "chart", chartType: "bar", title: "趋势", xField: "status", yField: "id", queryId: "orders" },
+        { id: "number", type: "metric", title: "指标", field: "id", queryId: "orders" },
+        { id: "selected", type: "detail", title: "选中行", queryId: "orders", rowFrom: { componentId: "list", keyField: "id" } },
+    ] })
+    for (const targetComponentId of ["trend", "number", "selected"]) {
+        const task = { ...input, current, targetComponentId, instruction: "把这块标题改为我的数据" }
+        const edited = await scriptedDraft(sources, task, "operations", observation => {
+            assert.doesNotMatch(JSON.stringify(observation), /Overview|private-value|列表|总数|rowFrom/)
+            return { operations: [{ type: "component.rename", componentId: targetComponentId, title: "我的数据" }] }
+        })
+        assert.deepEqual(edited, { ...current, components: current.components.map(c =>
+            c.id === targetComponentId ? { ...c, title: "我的数据" } : c) })
     }
 })
 

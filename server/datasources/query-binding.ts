@@ -1,6 +1,8 @@
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import type { DatasourceColumn, DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import { queryModel, type StructuredQuery } from "../../shared/schemas/workspace-query.js"
+import { isApiEngine } from "../../shared/schemas/datasource.js"
 import { ServiceError } from "../errors.js"
 import { compileDataset } from "./sql/select.js"
 import { datasourceFieldType } from "./field-capabilities.js"
@@ -62,18 +64,32 @@ export function resolveQueryTable(
     qualifier = "",
     access?: import("../../shared/schemas/source-access.js").SourceAccess,
 ) {
-    if (query.sql) {
-        if (query.lookup || query.timeBucket || query.groupBy || query.distinct || query.aggregates || query.having) {
-            invalidParams("高级 SQL 的分组、去重及关联请写在查询中。")
-        }
-        const dataset = compileDataset(query.sql, tables, engine, relations, qualifier, access)
+    const model = queryModel(query)
+    if (model.kind === "invalid") invalidParams(model.message)
+    if (isApiEngine(engine) !== (model.kind === "api")) unavailable()
+    if (model.kind === "api") {
+        const { table: name, fields, api } = model.query
+        const table = tables.find(item => item.name === name)
+        if (!table?.api || table.api.revision !== api.revision || new Set(fields).size !== fields.length) unavailable()
+        const columns = new Map(table.columns.map(column => [column.name, column]))
+        const outputTable = { name, columns: fields.map(field => columns.get(field) ?? unavailable()) }
+        return { table, inputTable: table, outputTable, grouped: false, relation: undefined, dataset: undefined }
+    }
+    if (model.kind === "sql") {
+        const { sql, table: name, fields, filters, orderBy } = model.query
+        const dataset = compileDataset(sql, tables, engine, relations, qualifier, access)
         const { table } = dataset
-        if (table.name !== query.table || table.columns.length !== query.fields.length ||
-            table.columns.some((column, index) => query.fields[index] !== column.name) ||
-            query.filters.some(({ field }) => !query.fields.includes(field)) ||
-            (query.orderBy && !query.fields.includes(query.orderBy.field))) unavailable()
+        if (table.name !== name || table.columns.length !== fields.length ||
+            table.columns.some((column, index) => fields[index] !== column.name) ||
+            filters.some(({ field }) => !fields.includes(field)) ||
+            (orderBy && !fields.includes(orderBy.field))) unavailable()
         return { table, inputTable: table, outputTable: table, grouped: false, relation: undefined, dataset }
     }
+    return structuredProjection(model.query, tables, engine, relations, reservedNames)
+}
+
+function structuredProjection(query: StructuredQuery, tables: readonly DatasourceTable[], engine: DatasourceEngine,
+    relations: readonly QueryRelation[], reservedNames?: ReadonlySet<string>) {
     const base = tables.find((item) => item.name === query.table)
     if (!base || new Set(query.fields).size !== query.fields.length) unavailable()
     const names = new Set(base.columns.map((column) => column.name.toLowerCase()))
@@ -137,5 +153,5 @@ export function resolveQueryTable(
     const output = query.fields.map((name) => columns.get(name) ?? unavailable())
     const table = { ...base, columns: [...columns.values()] }
     const outputTable = { name: base.name, columns: output }
-    return { table, inputTable, outputTable, relation, grouped }
+    return { table, inputTable, outputTable, relation, grouped, dataset: undefined }
 }

@@ -8,7 +8,7 @@ import { isDateTime, type resolveQueryTable } from "../datasources/query-binding
 import { ServiceError } from "../errors.js"
 import { columnOrigin } from "./display-binding.js"
 
-type Component = Extract<WorkspaceDocument, { version: 2 }>["components"][number]
+type Component = WorkspaceDocument["components"][number]
 type Target = Exclude<Component, { type: "placeholder" | "count" }>
 type Projection = ReturnType<typeof resolveQueryTable>
 
@@ -32,7 +32,7 @@ export function assertNoTransformCreate(document: WorkspaceDocument, initial?: W
 
 function owners(document: WorkspaceDocument) {
     const entries = new Map<string, Pick<Target, "type" | "queryId" | "transforms">>()
-    if (document.version === 2) for (const item of document.components) {
+    for (const item of document.components) {
         if ("transforms" in item && item.transforms?.length) {
             entries.set(item.id, { type: item.type, queryId: item.queryId, transforms: item.transforms })
         }
@@ -62,7 +62,7 @@ function invalidBinding(): never {
 // The server resolves lineage from authorized metadata. Neither client field
 // names nor a stable alias identify the actual projected column on their own.
 export function transformProjection(component: Target, query: WorkspaceQuery, engine: DatasourceEngine, projection: Projection,
-    allowed: (field: string) => boolean = () => true, lockedTargets: ReadonlySet<string> = new Set()) {
+    allowed: (field: string) => boolean = () => true) {
     const role = component.type === "chart" ? [component.xField, component.yField]
         : component.type === "table" ? component.rowsFrom
         : component.type === "detail" ? component.rowFrom : component.field
@@ -82,7 +82,7 @@ export function transformProjection(component: Target, query: WorkspaceQuery, en
     const fields = new Map(projection.outputTable.columns.flatMap(({ name, type }) =>
         allowed(name) && (datasourceFieldType(type, engine) || isDateTime(type)) ? [[name, [type, columnOrigin(query, name, projection)]] as const] : []))
     const { id, datasourceId, table, fields: names, limit, offset } = query
-    return { origin, target, fields, display, lockedTargets, query: { id, datasourceId, table, fields: names, limit, offset, filters: [] } }
+    return { origin, target, fields, display, query: { id, datasourceId, table, fields: names, limit, offset, filters: [] } }
 }
 
 export function automaticTransformInputs(projection: ReturnType<typeof transformProjection>, target: string, scope: TransformSpec["scope"]) {
@@ -94,13 +94,12 @@ export function automaticTransformInputs(projection: ReturnType<typeof transform
 }
 
 export function projectedFingerprint(projection: ReturnType<typeof transformProjection>, spec: TransformSpec, replacing = false) {
-    if (projection.lockedTargets.has(spec.target) || !transformAllowed(projection.target, projection.query, spec)) invalidBinding()
+    if (!transformAllowed(projection.target, projection.query, spec)) invalidBinding()
     const column = projection.fields.get(spec.target)
     if (!column || (!replacing && projection.display.has(spec.target))) invalidBinding()
-    // The first positional key is the canonical target in sealed v1 fingerprints.
     // Sibling outputs belong to the read, never to the persistent identity.
     return createHash("sha256").update(JSON.stringify([
-        ...projection.origin, spec.version, spec.kind, spec.scope, spec.output, spec.target, [["v1", ...column]],
+        ...projection.origin, spec.version, spec.kind, spec.scope, spec.output, spec.target, column,
     ])).digest("base64url")
 }
 

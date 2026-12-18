@@ -7,12 +7,12 @@ import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { mentionsCountFilterValue } from "../../server/ai/count-filter-evidence.js"
-import { initialAiModels } from "../../shared/ai-settings.js"
-import { publicProviders, updateLegacyConfig, updateProvider } from "../../server/ai/settings-policy.js"
+import { providerInput } from "../fixtures/model-service.js"
+import { publicProviders, updateProvider } from "../../server/ai/settings-policy.js"
 import type { Configuration } from "../../server/ai/schemas/configuration.js"
 import { describeDataset } from "../../server/ai/tools/describe-dataset.js"
 import { ServiceError } from "../../server/errors.js"
-import { storedWorkspaceDocumentSchema } from "../../server/workspaces/schemas/stored-document.js"
+import { storedWorkspaceDocumentSchema } from "../../shared/schemas/workspace-response.js"
 
 const id = randomUUID()
 const other = randomUUID()
@@ -44,7 +44,18 @@ test("retained filters survive caption edits, new placeholders and unused querie
     await assert.rejects(submit({ ...doc, queries: [template] }, { instruction: "新增门店搜索", datasourceIds: [id] }), /工作台/)
     const unused = { ...doc, queries: [...doc.queries, { ...query, id: "other" }] }
     assert.equal(workspaceDocumentSchema.safeParse(unused).success, false)
-    assert.equal(storedWorkspaceDocumentSchema.safeParse(unused).success, true)
+    assert.equal(storedWorkspaceDocumentSchema.safeParse(unused).success, false)
+})
+
+test("assistant creation and replacement reject an unsupported document version before accepting the draft", async () => {
+    const current = { ...doc, queries: [{ ...doc.queries[0]!, filters: [] }] }
+    const candidate = { ...current, title: "新标题" }
+    for (const mode of ["create", "replace"] as const) {
+        const task = { instruction: "使用新标题", datasourceIds: [id], current: mode === "replace" ? current : undefined }
+        const submit = (version: number) => scriptedDraft(source, task, mode, () => ({ ...candidate, version }), "shops")
+        assert.deepEqual(await submit(2), candidate)
+        await assert.rejects(submit(1), { reason: "ai_invalid_workspace" })
+    }
 })
 
 test("targeted count edits require only the target source and preserve the rest of the document", async () => {
@@ -83,12 +94,13 @@ test("generation preserves source conflicts and enforces a byte budget before mo
 test("provider updates use the revision that was actually edited and preserve long API model IDs", () => {
     const state: Configuration = { version: 4, activeServiceId: null, profiles: {} }
     const model = "x".repeat(120)
-    updateLegacyConfig(state, { provider: "custom", baseUrl: "https://example.test", model, apiKey: "test" })
+    const initial = providerInput({ baseUrl: "https://example.test", model, apiKey: "test" })
+    updateProvider(state, initial)
     const profile = publicProviders(state).providers.find((p) => p.provider === "custom")
     assert.ok(profile?.configured)
     assert.equal(profile.defaultModel, model)
     assert.equal(profile.models[0]?.label.length, 80)
-    const input = { provider: profile.provider, baseUrl: profile.baseUrl, defaultModel: model, models: initialAiModels("custom", model), revision: profile.revision }
+    const input = { ...initial, revision: profile.revision }
     updateProvider(state, input)
     assert.throws(() => updateProvider(state, input), (e) => e instanceof ServiceError && e.reason === "ai_provider_revision_conflict")
 })

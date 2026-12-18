@@ -28,7 +28,7 @@ export async function createWorkspace(
     }
     const result = await runCreate(request, operations, "workspace", parsed.data,
         (operation) => workspaces.create(document, operation, assertCurrent, initialDocument, changes, actor),
-        actor && ((id, revision) => workspaces.replayTransformCreate(id, revision, actor)))
+        workspaces.createReplayLoader(document, actor))
     assertCurrent()
     return reply.code(201).send(workspaces.withActionAvailability(result))
 }

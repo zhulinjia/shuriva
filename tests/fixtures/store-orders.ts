@@ -13,7 +13,7 @@ export function seedStoreOrders(db: Database.Database) {
 }
 
 export function storeOrderWorkspace(datasourceId: string): WorkspaceDocument {
-    const filtersFrom = { tableId: "orders-list", controlIds: ["store"] }
+    const pageFilters = [{ id: "store", label: "门店", field: "store", operator: "eq", valueType: "text", defaultValue: "江北" } as const]
     return {
         version: 2,
         title: "门店订单看板",
@@ -23,14 +23,14 @@ export function storeOrderWorkspace(datasourceId: string): WorkspaceDocument {
             filters: [], orderBy: { field: "id", direction: "asc" }, limit: 20, offset: 0,
         }],
         components: [
-            { type: "count", id: "total", title: "订单总数", queryId: "orders", filtersFrom },
+            { type: "count", id: "total", title: "订单总数", queryId: "orders", pageFilters },
             {
-                type: "count", id: "alert", title: "订单量告警", queryId: "orders", filtersFrom,
+                type: "count", id: "alert", title: "订单量告警", queryId: "orders", pageFilters,
                 display: { type: "threshold-alert", props: { threshold: 10 } },
             },
             {
                 type: "table", id: "orders-list", title: "订单明细", queryId: "orders",
-                controls: [{ id: "store", label: "门店", field: "store", operator: "eq", valueType: "text", defaultValue: "江北" }],
+                pageFilters,
             },
         ],
     }

@@ -12,18 +12,24 @@ export default async function aiSettingsRegression(page, origin) {
     }
     let provider
     let workspaceId
+    const providerState = async () => (await testPage.request.get(origin + "/api/settings/ai/providers")).json()
+    const activeService = async () => {
+        const state = await providerState()
+        return state.providers.find((item) => item.serviceId === state.activeServiceId)
+    }
     const saveCustomKey = async (apiKey) => {
         const state = await (await testPage.request.get(origin + "/api/settings/ai/providers")).json()
-        const revision = state.providers.find((profile) => profile.provider === "custom").revision
-        const saved = await testPage.request.put(origin + "/api/settings/ai", {
+        const { revision, serviceId, serviceName, defaultModel, models } = state.providers.find((profile) => profile.provider === "custom")
+        const saved = await testPage.request.put(origin + "/api/settings/ai/providers", {
             headers,
-            data: { provider: "custom", revision, baseUrl: provider, model: "test-model", apiKey },
+            data: { provider: "custom", revision, serviceId, serviceName, baseUrl: provider, defaultModel, models, apiKey },
         })
         assert(saved.ok(), "Could not configure the fixture model")
+        return serviceId
     }
     const restoreSettings = async () => {
-        await saveCustomKey("test-only-key")
-        const active = await testPage.request.post(origin + "/api/settings/ai/active", { headers, data: { provider: "custom" } })
+        const serviceId = await saveCustomKey("test-only-key")
+        const active = await testPage.request.post(origin + "/api/settings/ai/active", { headers, data: { provider: "custom", serviceId } })
         assert(active.ok(), "Could not activate the fixture model")
     }
     try {
@@ -33,7 +39,7 @@ export default async function aiSettingsRegression(page, origin) {
         await testPage.getByRole("button", { name: "登录", exact: true }).click()
         await testPage.getByRole("heading", { name: "我的工作台", exact: true }).waitFor()
         provider = (await (await testPage.request.get(origin + "/test-info")).json()).provider
-        const initial = await (await testPage.request.get(origin + "/api/settings/ai")).json()
+        const initial = await activeService()
         await testPage.getByRole("button", { name: "模型服务", exact: true }).first().click()
         const address = testPage.getByLabel("服务地址", { exact: true })
         const model = testPage.getByLabel("API 模型 ID", { exact: true }).first()
@@ -45,12 +51,11 @@ export default async function aiSettingsRegression(page, origin) {
             await edit(name)
         }
         await edit("自定义（OpenAI 兼容）")
-        const providerState = async () => (await testPage.request.get(origin + "/api/settings/ai/providers")).json()
         await address.waitFor()
         assert((await address.inputValue()) === provider, "The saved address must populate the form")
         assert((await model.inputValue()) === "test-model", "The saved model must populate the form")
         assert((await key.inputValue()) === "", "Stored credentials must never populate the form")
-        assert((await providerState()).activeProvider === "custom", "Legacy settings must remain active")
+        assert((await activeService()).provider === "custom", "Fixture settings must remain active")
         for (const [name, id, baseUrl, exampleModel] of [
             ["DeepSeek", "deepseek", "https://api.deepseek.com", "deepseek-flash"],
             ["OpenAI", "openai", "https://api.openai.com/v1", "gpt-5.4-mini"],
@@ -74,8 +79,8 @@ export default async function aiSettingsRegression(page, origin) {
             await testPage.getByText("配置已保存。", { exact: true }).waitFor()
             assert((await key.inputValue()) === "", "Saving must clear the credential")
             const snapshot = await providerState()
-            assert(snapshot.activeProvider === "custom", "Saving an inactive provider must not switch generation")
-            assert(snapshot.providers.find((item) => item.provider === id && item.configured).model === exampleModel, "The provider must save independently")
+            assert(snapshot.activeServiceId === initial.serviceId, "Saving an inactive provider must not switch generation")
+            assert(snapshot.providers.find((item) => item.provider === id && item.configured).defaultModel === exampleModel, "The provider must save independently")
         }
         await selectProvider("DeepSeek")
         assert((await model.inputValue()) === "deepseek-flash", "Returning to a provider must restore its own saved model")
@@ -87,7 +92,7 @@ export default async function aiSettingsRegression(page, origin) {
         await model.fill("gpt-5.4-mini")
         await testPage.getByRole("button", { name: "设为当前使用", exact: true }).click()
         await testPage.getByText("已切换当前使用的服务。", { exact: true }).waitFor()
-        assert((await providerState()).activeProvider === "openai", "Activation must change the selected runtime provider")
+        assert((await activeService()).provider === "openai", "Activation must change the selected runtime provider")
         await testPage.screenshot({ path: ".playwright-cli/ai-providers-desktop.png" })
         await testPage.reload()
         await testPage.getByRole("heading", { name: "AI 设置", exact: true }).waitFor()
@@ -99,7 +104,7 @@ export default async function aiSettingsRegression(page, origin) {
             (await address.inputValue()) === provider && (await model.inputValue()) === "test-model",
             "Returning to the saved provider must restore its configuration",
         )
-        assert((await providerState()).activeProvider === "openai", "Selecting an editor must not switch the active provider")
+        assert((await activeService()).provider === "openai", "Selecting an editor must not switch the active provider")
         await testPage.getByRole("button", { name: "设为当前使用", exact: true }).click()
         await testPage.getByText("已切换当前使用的服务。", { exact: true }).waitFor()
 
@@ -134,7 +139,7 @@ export default async function aiSettingsRegression(page, origin) {
         )
         assert(testCalls === 1, "A connection test must make one request")
         await testPage.unroute("**/api/settings/ai/test")
-        const afterTest = await (await testPage.request.get(origin + "/api/settings/ai")).json()
+        const afterTest = await activeService()
         assert(JSON.stringify(afterTest) === JSON.stringify(initial), "Testing must not save the draft")
 
         await address.fill("")
@@ -159,7 +164,7 @@ export default async function aiSettingsRegression(page, origin) {
         await testPage.getByRole("button", { name: /^(测试连接|重新测试连接)$/ }).click()
         await testPage.getByText("找不到模型或接口，请检查服务地址和模型名称。", { exact: true }).waitFor()
         assert((await model.inputValue()) === "missing-model", "The model draft must survive a failed test")
-        const afterFailure = await (await testPage.request.get(origin + "/api/settings/ai")).json()
+        const afterFailure = await activeService()
         assert(JSON.stringify(afterFailure) === JSON.stringify(initial), "A failed test must not alter saved settings")
 
         await model.fill("test-model")
@@ -188,7 +193,7 @@ export default async function aiSettingsRegression(page, origin) {
 
         const sources = await (await testPage.request.get(origin + "/api/datasources")).json()
         const workspaceDocument = {
-            version: 1,
+            version: 2,
             title: "连接测试工作台",
             queries: [
                 { id: "records", datasourceId: sources[0].id, table: "records", fields: ["id", "name", "status"], filters: [], limit: 2 },
@@ -252,9 +257,8 @@ export default async function aiSettingsRegression(page, origin) {
                 status: 200,
                 contentType: "application/json",
                 body: JSON.stringify({
-                    activeProvider: null,
                     activeServiceId: null,
-                    providers: ["deepseek", "openai", "anthropic", "custom"].map((provider) => ({ provider, configured: false })),
+                    providers: [],
                 }),
             }),
         )

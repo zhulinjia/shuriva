@@ -4,9 +4,11 @@ import { createServer } from "node:http"
 import type { ServerResponse } from "node:http"
 import { test } from "node:test"
 import type { TestContext } from "node:test"
-import { AI_PROVIDER_PRESETS, initialAiModels } from "../../shared/ai-settings.js"
+import { AI_PROVIDER_PRESETS, initialAiModels, aiModelLabel } from "../../shared/ai-settings.js"
 import { aiProvidersStateSchema } from "../../shared/schemas/ai-settings.js"
-import { readAiConfig } from "../../server/ai/config-store.js"
+import { readConfiguration } from "../../server/ai/config-store.js"
+import { selectConfig } from "../../server/ai/settings-policy.js"
+import { providerInput } from "../fixtures/model-service.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
@@ -31,12 +33,13 @@ function textContent(content: MessageContent | undefined): string {
     return typeof content === "string" ? content : (content ?? []).map((part) => part.text ?? "").join("")
 }
 
+const ids = { custom: randomUUID(), openai: randomUUID(), anthropic: randomUUID(), deepseek: randomUUID() }
 const assistantUrl = "/api/assistant/turns"
 function turnPayload(sourceId: string, settings: unknown, overrides: Record<string, unknown> = {}) {
     const state = aiProvidersStateSchema.parse(settings)
     const active = state.providers.find((item) => item.configured && item.serviceId === state.activeServiceId)
     assert.ok(active?.configured)
-    const selected = state.providers.find((item) => item.configured && item.serviceId === (overrides.serviceId ?? overrides.provider))
+    const selected = state.providers.find((item) => item.configured && item.serviceId === overrides.serviceId)
     const profile = selected?.configured ? selected : active
     return assistantInput({ instruction: "Show records", datasourceIds: [sourceId] }, {
         provider: profile.provider,
@@ -161,24 +164,24 @@ test("each preset uses its own protocol for connection tests and controlled work
                 reply(response, call, { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate } })
             })
             const settings = {
-                provider,
+                provider, serviceId: ids[provider],
                 baseUrl: model.baseUrl,
                 model: AI_PROVIDER_PRESETS[provider].defaultModel || "test-model",
                 apiKey: `${provider}-private-key`,
             }
             const saved = await app.inject({
                 method: "PUT",
-                url: "/api/settings/ai",
+                url: "/api/settings/ai/providers",
                 headers: { ...WRITE_HEADERS, cookie },
-                payload: settings,
+                payload: providerInput(settings),
             })
             assert.equal(saved.statusCode, 200)
-            assert.equal(saved.json().provider, provider)
+            assert.equal(saved.json().providers[0].provider, provider)
             const tested = await app.inject({
                 method: "POST",
                 url: "/api/settings/ai/test",
                 headers: { ...WRITE_HEADERS, cookie },
-                payload: { provider, baseUrl: model.baseUrl, model: settings.model },
+                payload: { provider, serviceId: ids[provider], baseUrl: model.baseUrl, model: settings.model },
             })
             assert.equal(tested.statusCode, 200, tested.body)
             assert.equal(tested.json().provider, provider)
@@ -213,7 +216,7 @@ test("each preset uses its own protocol for connection tests and controlled work
                     url: assistantUrl,
                     headers: { ...WRITE_HEADERS, cookie },
                     payload: assistantInput({ instruction: "Show records", datasourceIds: [sourceId] }, {
-                        provider, serviceId: provider, modelId: settings.model, serviceRevision: saved.json().revision,
+                        provider, serviceId: ids[provider], modelId: settings.model, serviceRevision: saved.json().providers[0].revision,
                     }),
                 })
             const generated = await generate()
@@ -242,7 +245,7 @@ test("each preset uses its own protocol for connection tests and controlled work
                 method: "POST",
                 url: "/api/workspaces/preview",
                 headers: { ...WRITE_HEADERS, cookie },
-                payload: draft.document.queries[0],
+                payload: { document: draft.document, componentId: draft.document.components[0].id },
             })
             assert.equal(preview.statusCode, 200)
             assert.equal(preview.json().rows[0].name, rowName)
@@ -276,75 +279,27 @@ test("each preset uses its own protocol for connection tests and controlled work
     }
 })
 
-test("legacy configurations stay custom and switching protocol cannot reuse a saved key", async (t) => {
+test("unsupported settings are rejected without changing storage or exposing secrets", async (t) => {
     const { app, storage, login } = await createFixture(t)
-    const cookie = await login()
-    const model = await providerFixture(t, (call, response) => reply(response, call, { ok: true }))
-    const legacy = storage.seal({ baseUrl: model.baseUrl, model: "legacy-model", apiKey: "legacy-secret" })
-    storage.db.prepare("INSERT INTO settings(key, value) VALUES ('ai', ?)").run(legacy)
-    const settings = await app.inject({ method: "GET", url: "/api/settings/ai", headers: { cookie } })
-    assert.deepEqual(settings.json(), { configured: true, provider: "custom", baseUrl: model.baseUrl, model: "legacy-model", revision: 0 })
-    assert.deepEqual(storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get(), { value: legacy })
-    for (const [url, method] of [
-        ["/api/settings/ai/test", "POST"],
-        ["/api/settings/ai", "PUT"],
-    ] as const) {
-        const rejected = await app.inject({
-            method,
-            url,
-            headers: { ...WRITE_HEADERS, cookie },
-            payload: { provider: "anthropic", baseUrl: model.baseUrl, model: "claude-sonnet-5-5" },
-        })
-        assert.equal(rejected.statusCode, 400)
-        assert.equal(rejected.json().code, "ai_key_provider_changed")
-        assert.ok(!rejected.body.includes("legacy-secret"))
+    const headers = { ...WRITE_HEADERS, cookie: await login() }
+    const saved = { provider: "custom", baseUrl: "https://example.test", model: "model", apiKey: "old-secret" }
+    for (const value of [
+        saved,
+        { version: 2, activeProvider: "custom", profiles: { custom: saved } },
+        { version: 3, activeProvider: "custom", profiles: { custom: saved } },
+        { version: 4, activeServiceId: "custom", profiles: { custom: saved } },
+    ]) {
+        const sealed = storage.seal(value)
+        storage.db.prepare("INSERT OR REPLACE INTO settings(key, value) VALUES ('ai', ?)").run(sealed)
+        for (const method of ["GET", "PUT"] as const) {
+            const payload = method === "PUT" ? providerInput({ baseUrl: saved.baseUrl, model: "new", apiKey: "new-secret" }) : undefined
+            const result = await app.inject({ method, url: "/api/settings/ai/providers", headers, payload })
+            assert.equal(result.statusCode, 409)
+            assert.equal(result.json().code, "ai_configuration_invalid")
+            assert.doesNotMatch(result.body, /old-secret|new-secret/)
+            assert.deepEqual(storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get(), { value: sealed })
+        }
     }
-    assert.equal(model.calls.length, 0)
-    const legacyTest = await app.inject({
-        method: "POST",
-        url: "/api/settings/ai/test",
-        headers: { ...WRITE_HEADERS, cookie },
-        payload: { baseUrl: model.baseUrl, model: "legacy-model" },
-    })
-    assert.equal(legacyTest.statusCode, 200)
-    assert.equal(model.calls[0]?.bearer, "Bearer legacy-secret")
-    const newTest = await app.inject({
-        method: "POST",
-        url: "/api/settings/ai/test",
-        headers: { ...WRITE_HEADERS, cookie },
-        payload: { provider: "anthropic", baseUrl: model.baseUrl, model: "claude-sonnet-5-5", apiKey: "new-provider-secret" },
-    })
-    assert.equal(newTest.statusCode, 200, newTest.body)
-    assert.equal(model.calls[1]?.key, "new-provider-secret")
-    assert.equal(model.calls[1]?.bearer, undefined)
-    const unchanged = await app.inject({ method: "GET", url: "/api/settings/ai", headers: { cookie } })
-    assert.equal(unchanged.json().provider, "custom")
-    const unknown = await app.inject({
-        method: "POST",
-        url: "/api/settings/ai/test",
-        headers: { ...WRITE_HEADERS, cookie },
-        payload: { provider: "unregistered", baseUrl: model.baseUrl, model: "model", apiKey: "secret" },
-    })
-    assert.equal(unknown.statusCode, 400)
-    assert.equal(model.calls.length, 2)
-    const upgraded = await app.inject({
-        method: "PUT",
-        url: "/api/settings/ai",
-        headers: { ...WRITE_HEADERS, cookie },
-        payload: { provider: "anthropic", baseUrl: model.baseUrl, model: "claude-sonnet-5-5", apiKey: "new-provider-secret" },
-    })
-    assert.equal(upgraded.statusCode, 200)
-    const profiles = await app.inject({ method: "GET", url: "/api/settings/ai/providers", headers: { cookie } })
-    assert.equal(profiles.json().activeProvider, "custom")
-    assert.equal(profiles.json().providers.filter((profile: { configured: boolean }) => profile.configured).length, 2)
-    const legacyAgain = await app.inject({
-        method: "POST",
-        url: "/api/settings/ai/test",
-        headers: { ...WRITE_HEADERS, cookie },
-        payload: { baseUrl: model.baseUrl, model: "legacy-model" },
-    })
-    assert.equal(legacyAgain.statusCode, 200)
-    assert.equal(model.calls[2]?.bearer, "Bearer legacy-secret", "Upgrading must preserve the previous provider's credential")
 })
 
 test("provider profiles persist independently and generation changes only after explicit activation", async (t) => {
@@ -360,32 +315,32 @@ test("provider profiles persist independently and generation changes only after 
     const write = (url: string, payload: object, method: "POST" | "PUT" = "POST") =>
         app.inject({ method, url, headers: { ...WRITE_HEADERS, cookie }, payload })
     const empty = await read()
-    assert.equal(empty.json().activeProvider, null)
-    assert.equal(empty.json().providers.length, 4)
+    assert.equal(empty.json().activeServiceId, null)
+    assert.equal(empty.json().providers.length, 0)
     const first = await write(
-        "/api/settings/ai",
-        { provider: "deepseek", baseUrl: model.baseUrl, model: "ds-model", apiKey: "ds-secret" },
+        "/api/settings/ai/providers",
+        providerInput({ provider: "deepseek", serviceId: ids.deepseek, baseUrl: model.baseUrl, model: "ds-model", apiKey: "ds-secret" }),
         "PUT",
     )
     assert.equal(first.statusCode, 200)
-    assert.equal((await read()).json().activeProvider, "deepseek", "The first saved configuration becomes active")
+    assert.equal((await read()).json().activeServiceId, ids.deepseek, "The first saved configuration becomes active")
     const saves = await Promise.all(
-        ["openai", "anthropic"].map((provider) =>
+        (["openai", "anthropic"] as const).map((provider) =>
             write(
-                "/api/settings/ai",
-                {
-                    provider,
+                "/api/settings/ai/providers",
+                providerInput({
+                    provider, serviceId: ids[provider],
                     baseUrl: model.baseUrl,
                     model: `${provider}-model`,
                     apiKey: `${provider}-secret`,
-                },
+                }),
                 "PUT",
             ),
         ),
     )
     assert.ok(saves.every((result) => result.statusCode === 200))
     const profiles = await read()
-    assert.equal(profiles.json().activeProvider, "deepseek", "Saving another provider must not change the active one")
+    assert.equal(profiles.json().activeServiceId, ids.deepseek, "Saving another provider must not change the active one")
     assert.equal(profiles.json().providers.filter((profile: { configured: boolean }) => profile.configured).length, 3)
     assert.ok(!profiles.body.includes("secret"))
     assert.ok(!profiles.body.includes("apiKey"))
@@ -393,23 +348,23 @@ test("provider profiles persist independently and generation changes only after 
     assert.ok(!stored.value.includes("secret"))
     assert.equal((storage.open(stored.value) as { version: number }).version, 4)
 
-    const tested = await write("/api/settings/ai/test", { provider: "anthropic", baseUrl: model.baseUrl, model: "draft-model" })
+    const tested = await write("/api/settings/ai/test", { provider: "anthropic", serviceId: ids.anthropic, baseUrl: model.baseUrl, model: "draft-model" })
     assert.equal(tested.statusCode, 200, tested.body)
     assert.equal(model.calls.at(-1)?.key, "anthropic-secret", "Inactive providers reuse only their own stored credential")
-    assert.equal((await read()).json().activeProvider, "deepseek")
+    assert.equal((await read()).json().activeServiceId, ids.deepseek)
     assert.equal(
-        (await read()).json().providers.find((profile: { provider: string }) => profile.provider === "anthropic").model,
+        (await read()).json().providers.find((profile: { provider: string }) => profile.provider === "anthropic").defaultModel,
         "anthropic-model",
     )
     const generate = async () => write(assistantUrl, turnPayload(sourceId, (await read()).json()))
     assert.equal((await generate()).statusCode, 200)
     assert.equal(model.calls.at(-1)?.bearer, "Bearer ds-secret")
     for (const provider of ["openai", "anthropic", "deepseek"] as const) {
-        const activated = await write("/api/settings/ai/active", { provider })
+        const activated = await write("/api/settings/ai/active", { provider, serviceId: ids[provider] })
         assert.equal(activated.statusCode, 200)
-        assert.equal(activated.json().activeProvider, provider)
+        assert.equal(activated.json().activeServiceId, ids[provider])
         assert.ok(!activated.body.includes("secret"))
-        assert.equal((await read("/api/settings/ai")).json().provider, provider)
+        assert.equal((await read()).json().activeServiceId, ids[provider])
         assert.equal((await generate()).statusCode, 200)
         const call = model.calls.at(-1)!
         assert.equal(
@@ -417,14 +372,14 @@ test("provider profiles persist independently and generation changes only after 
             provider === "anthropic" ? "anthropic-secret" : `Bearer ${provider === "deepseek" ? "ds" : "openai"}-secret`,
         )
     }
-    const missing = await write("/api/settings/ai/active", { provider: "custom" })
+    const missing = await write("/api/settings/ai/active", { provider: "custom", serviceId: ids.custom })
     assert.equal(missing.statusCode, 400)
     assert.equal(missing.json().code, "ai_provider_not_configured")
-    assert.equal((await read()).json().activeProvider, "deepseek")
+    assert.equal((await read()).json().activeServiceId, ids.deepseek)
     assert.equal((await write("/api/settings/ai/active", { provider: "unregistered" })).statusCode, 400)
     assert.equal((await app.inject({ method: "GET", url: "/api/settings/ai/providers" })).statusCode, 401)
     assert.equal(
-        (await app.inject({ method: "POST", url: "/api/settings/ai/active", headers: WRITE_HEADERS, payload: { provider: "openai" } }))
+        (await app.inject({ method: "POST", url: "/api/settings/ai/active", headers: WRITE_HEADERS, payload: { provider: "openai", serviceId: ids.openai } }))
             .statusCode,
         401,
     )
@@ -434,12 +389,12 @@ test("provider profiles persist independently and generation changes only after 
                 method: "POST",
                 url: "/api/settings/ai/active",
                 headers: { ...WRITE_HEADERS, cookie, origin: "https://untrusted.example" },
-                payload: { provider: "openai" },
+                payload: { provider: "openai", serviceId: ids.openai },
             })
         ).statusCode,
         403,
     )
-    assert.equal((await read()).json().activeProvider, "deepseek")
+    assert.equal((await read()).json().activeServiceId, ids.deepseek)
 })
 
 test("all registered model IDs reach their native SDK unchanged and per-request selection preserves global defaults", async (t) => {
@@ -458,7 +413,7 @@ test("all registered model IDs reach their native SDK unchanged and per-request 
         const result = await write(
             "/api/settings/ai/providers",
             {
-                provider,
+                provider, serviceId: ids[provider], serviceName: provider, revision: 0,
                 baseUrl: model.baseUrl,
                 apiKey: `${provider}-key`,
                 defaultModel: AI_PROVIDER_PRESETS[provider].defaultModel,
@@ -470,11 +425,11 @@ test("all registered model IDs reach their native SDK unchanged and per-request 
         assert.ok(!result.body.includes("apiKey"))
     }
     assert.deepEqual(AI_PROVIDER_PRESETS.deepseek.models, ["deepseek-flash"])
-    await write("/api/settings/ai/active", { provider: "openai" })
+    await write("/api/settings/ai/active", { provider: "openai", serviceId: ids.openai })
     const beforeSelections = (await read()).json()
     for (const provider of ["deepseek", "openai", "anthropic"] as const) {
         for (const modelId of AI_PROVIDER_PRESETS[provider].models) {
-            const generated = await write(assistantUrl, turnPayload(sourceId, beforeSelections, { provider, modelId }))
+            const generated = await write(assistantUrl, turnPayload(sourceId, beforeSelections, { provider, serviceId: ids[provider], modelId }))
             assert.equal(generated.statusCode, 200, generated.body)
             assert.equal(model.calls.at(-1)?.body.model, modelId)
             assert.equal(model.calls.at(-1)?.path, provider === "anthropic" ? "/v1/messages" : "/v1/chat/completions")
@@ -482,7 +437,7 @@ test("all registered model IDs reach their native SDK unchanged and per-request 
                 provider === "anthropic" ? model.calls.at(-1)?.key : model.calls.at(-1)?.bearer,
                 provider === "anthropic" ? `${provider}-key` : `Bearer ${provider}-key`,
             )
-            const tested = await write("/api/settings/ai/test", { provider, baseUrl: model.baseUrl, model: modelId })
+            const tested = await write("/api/settings/ai/test", { provider, serviceId: ids[provider], baseUrl: model.baseUrl, model: modelId })
             assert.equal(tested.statusCode, 200, tested.body)
             assert.equal(model.calls.at(-1)?.body.model, modelId)
         }
@@ -491,7 +446,7 @@ test("all registered model IDs reach their native SDK unchanged and per-request 
     const generateDefault = async () => write(assistantUrl, turnPayload(sourceId, (await read()).json()))
     assert.equal((await generateDefault()).statusCode, 200)
     assert.equal(model.calls.at(-1)?.body.model, "gpt-5.4-mini")
-    const profile = { provider: "openai", baseUrl: model.baseUrl, defaultModel: "gpt-5.4", models: initialAiModels("openai"),
+    const profile = { provider: "openai", serviceId: ids.openai, serviceName: "openai", baseUrl: model.baseUrl, defaultModel: "gpt-5.4", models: initialAiModels("openai"),
         revision: beforeSelections.providers.find((item: { provider: string }) => item.provider === "openai").revision }
     const saved = await write("/api/settings/ai/providers", profile, "PUT")
     assert.equal(saved.statusCode, 200)
@@ -510,7 +465,7 @@ test("all registered model IDs reach their native SDK unchanged and per-request 
         assert.equal(rejected.statusCode, 400)
     }
     assert.equal(model.calls.length, count, "Rejected selections must not contact any model service")
-    assert.equal((await read()).json().activeProvider, "openai")
+    assert.equal((await read()).json().activeServiceId, ids.openai)
     assert.equal((await generateDefault()).statusCode, 200)
     assert.equal(model.calls.at(-1)?.body.model, "gpt-5.4")
 })
@@ -519,7 +474,7 @@ test("model lists enforce unique IDs, enabled defaults, endpoint key boundaries 
     const { app, storage, login } = await createFixture(t)
     const cookie = await login()
     const payload = {
-        provider: "openai",
+        provider: "openai", serviceId: ids.openai, serviceName: "openai", revision: 0,
         baseUrl: "http://127.0.0.1:1/v1",
         defaultModel: "gpt-5.4-mini",
         models: initialAiModels("openai"),
@@ -541,7 +496,7 @@ test("model lists enforce unique IDs, enabled defaults, endpoint key boundaries 
     const changedEndpoint = await write({ ...payload, revision: 1, apiKey: undefined, baseUrl: "http://127.0.0.1:2/v1" })
     assert.equal(changedEndpoint.json().code, "ai_key_endpoint_changed")
     const changedProvider = await write({ ...payload, apiKey: undefined, provider: "anthropic" })
-    assert.equal(changedProvider.json().code, "ai_key_provider_changed")
+    assert.equal(changedProvider.json().code, "ai_provider_not_configured")
     assert.equal((await write(payload, WRITE_HEADERS)).statusCode, 401)
     assert.equal((await write(payload, { ...WRITE_HEADERS, cookie, origin: "https://untrusted.example" })).statusCode, 403)
     assert.deepEqual(storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get(), before)
@@ -610,7 +565,7 @@ test("two services with the same endpoint and model ID select independent creden
     assert.equal(switched.json().activeServiceId, second)
     assert.equal((await generate()).statusCode, 200)
     assert.equal(model.calls.at(-1)?.bearer, "Bearer beta-secret")
-    assert.equal(readAiConfig(storage)?.apiKey, "beta-secret")
+    assert.equal(selectConfig(readConfiguration(storage)).apiKey, "beta-secret")
     const edited = await save({ serviceId: first, serviceName: "Alpha 2", revision: 1, apiKey: "new-alpha-secret" })
     assert.equal(edited.statusCode, 200)
     assert.equal(edited.json().activeServiceId, second)
@@ -632,7 +587,7 @@ test("service identity, name and protocol are checked before contacting a model 
     const serviceId = randomUUID()
     const payload = {
         serviceId,
-        serviceName: "Orders",
+        serviceName: "Orders", revision: 0,
         provider: "openai",
         baseUrl: model.baseUrl,
         defaultModel: "common",
@@ -643,7 +598,7 @@ test("service identity, name and protocol are checked before contacting a model 
         app.inject({ method: "PUT", url: "/api/settings/ai/providers", headers, payload: { ...payload, ...fields } })
     const post = (url: string, body: object) => app.inject({ method: "POST", url, headers, payload: body })
     assert.equal((await save({})).statusCode, 200)
-    assert.equal(readAiConfig(storage, "openai")?.apiKey, "orders-secret")
+    assert.equal(selectConfig(readConfiguration(storage)).apiKey, "orders-secret")
     const stored = () => storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get()
     const before = stored()
     for (const serviceName of [" ", "x".repeat(81), undefined]) {
@@ -660,7 +615,7 @@ test("service identity, name and protocol are checked before contacting a model 
         post("/api/settings/ai/test", { provider: "openai", serviceId, baseUrl: model.baseUrl, model: "common", ...fields })
     assert.equal((await testConnection(changedUrl)).json().code, "ai_key_endpoint_changed")
     assert.equal((await testConnection({ provider: "custom", apiKey: "fresh-secret" })).statusCode, 400)
-    assert.equal((await testConnection({ serviceId: undefined })).json().code, "ai_service_id_required")
+    assert.equal((await testConnection({ serviceId: undefined })).statusCode, 400)
     for (const selection of [
         { provider: "custom", serviceId },
         { provider: "openai", serviceId: randomUUID() },
@@ -677,161 +632,6 @@ test("service identity, name and protocol are checked before contacting a model 
     assert.deepEqual(stored(), before)
 })
 
-test("v3 profiles keep their IDs, keys, model lists and revisions alongside a new same-protocol service", async (t) => {
-    const { app, storage, login, createSource, createSqliteFile } = await createFixture(t)
-    const cookie = await login()
-    const headers = { ...WRITE_HEADERS, cookie }
-    const sourceId = await createSource(cookie, "records", createSqliteFile("records", ["sample"]))
-    const model = await providerFixture(t, (call, response) => reply(response, call, { ok: true }))
-    const original = {
-        provider: "custom",
-        baseUrl: model.baseUrl,
-        defaultModel: "a",
-        models: [
-            { id: "a", label: "Primary", enabled: true },
-            { id: "b", label: "Secondary", enabled: false },
-        ],
-        revision: 1,
-    }
-    const previous = storage.seal({
-        version: 3,
-        activeProvider: "custom",
-        profiles: { custom: { ...original, apiKey: "original-secret" } },
-    })
-    storage.db.prepare("INSERT INTO settings(key, value) VALUES ('ai', ?)").run(previous)
-    const read = (url = "/api/settings/ai") => app.inject({ method: "GET", url, headers: { cookie } })
-    const stored = () => storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get() as { value: string }
-    const legacy = aiProvidersStateSchema.parse((await read("/api/settings/ai/providers")).json())
-    assert.equal(legacy.activeServiceId, "custom")
-    const profile = legacy.providers.find((entry) => entry.configured)
-    assert.ok(profile?.configured)
-    assert.equal(profile.serviceId, "custom")
-    assert.equal(profile.serviceName, AI_PROVIDER_PRESETS.custom.label)
-    assert.deepEqual(profile.models, original.models)
-    assert.equal(profile.revision, 1)
-    assert.equal(stored().value, previous)
-    const serviceId = randomUUID()
-    const saved = await app.inject({
-        method: "PUT",
-        url: "/api/settings/ai/providers",
-        headers,
-        payload: { ...original, serviceId, serviceName: "Another", revision: 0, apiKey: "another-secret" },
-    })
-    assert.equal(saved.statusCode, 200)
-    assert.equal(saved.json().activeServiceId, "custom")
-    assert.doesNotMatch(stored().value, /secret/)
-    const activated = await app.inject({
-        method: "POST",
-        url: "/api/settings/ai/active",
-        headers,
-        payload: { provider: "custom", serviceId },
-    })
-    assert.equal(activated.statusCode, 200)
-    const current = await read()
-    assert.equal(current.json().serviceId, serviceId)
-    assert.doesNotMatch(current.body, /secret|apiKey/)
-    const putLegacy = (id?: string) =>
-        app.inject({
-            method: "PUT",
-            url: "/api/settings/ai",
-            headers,
-            payload: { serviceId: id, provider: "custom", baseUrl: original.baseUrl, model: "b", revision: 1 },
-        })
-    assert.equal((await putLegacy()).json().code, "ai_service_id_required")
-    const otherSession = await login()
-    const switchedBack = await app.inject({
-        method: "POST",
-        url: "/api/settings/ai/active",
-        headers: { ...WRITE_HEADERS, cookie: otherSession },
-        payload: { provider: "custom", serviceId: "custom" },
-    })
-    assert.equal(switchedBack.json().activeServiceId, "custom")
-    assert.equal((await read()).json().serviceId, "custom")
-    const beforeStaleWrite = stored().value
-    // An old client drops the UUID it read earlier. Both profiles still have revision 1.
-    const staleWrite = await putLegacy()
-    assert.equal(staleWrite.statusCode, 409)
-    assert.equal(staleWrite.json().code, "ai_service_id_required")
-    const ambiguous = [
-        { method: "PUT", url: "/api/settings/ai/providers", payload: original },
-        { method: "POST", url: "/api/settings/ai/active", payload: { provider: "custom" } },
-        { method: "POST", url: "/api/settings/ai/test", payload: { provider: "custom", baseUrl: model.baseUrl, model: "a" } },
-
-    ] as const
-    for (const request of ambiguous) {
-        const rejected = await app.inject({ ...request, headers })
-        assert.equal(rejected.statusCode, 409, request.url)
-        assert.equal(rejected.json().code, "ai_service_id_required")
-    }
-    assert.equal(model.calls.length, 0)
-    const partialSelection = await app.inject({
-        method: "POST",
-        url: assistantUrl,
-        headers,
-        payload: {
-            ...assistantInput({ instruction: "Show records", datasourceIds: [sourceId] }),
-            aiModel: { provider: "custom", modelId: "a", serviceRevision: 1 },
-        },
-    })
-    assert.equal(partialSelection.statusCode, 400)
-    assert.equal(model.calls.length, 0)
-    assert.equal(stored().value, beforeStaleWrite)
-    const update = await putLegacy(serviceId)
-    assert.equal(update.statusCode, 200)
-    assert.equal(update.json().revision, 2)
-    const upgraded = storage.open(stored().value) as { version: number; profiles: Record<string, typeof original & { apiKey: string }> }
-    assert.equal(upgraded.version, 4)
-    assert.equal(upgraded.profiles.custom?.apiKey, "original-secret")
-    assert.equal(upgraded.profiles.custom?.revision, 1)
-    assert.deepEqual(upgraded.profiles.custom?.models, original.models)
-    assert.equal(upgraded.profiles[serviceId]?.apiKey, "another-secret")
-    assert.equal(upgraded.profiles[serviceId]?.defaultModel, "b")
-    assert.equal((await putLegacy("custom")).statusCode, 200)
-})
-
-test("v2 provider configurations upgrade on write without losing keys, defaults or existing models", async (t) => {
-    const { app, storage, login } = await createFixture(t)
-    const cookie = await login()
-    const previous = storage.seal({
-        version: 2,
-        activeProvider: "openai",
-        profiles: {
-            openai: { provider: "openai", baseUrl: "http://127.0.0.1:1/v1", model: "account-model", apiKey: "openai-secret" },
-            deepseek: { provider: "deepseek", baseUrl: "http://127.0.0.1:2/v1", model: "deepseek-flash", apiKey: "deepseek-secret" },
-        },
-    })
-    storage.db.prepare("INSERT INTO settings(key, value) VALUES ('ai', ?)").run(previous)
-    const read = await app.inject({ method: "GET", url: "/api/settings/ai/providers", headers: { cookie } })
-    const openai = read.json().providers.find((item: { provider: string }) => item.provider === "openai")
-    assert.equal(openai.defaultModel, "account-model")
-    assert.deepEqual(
-        openai.models.filter((item: { enabled: boolean }) => item.enabled),
-        [{ id: "account-model", label: "account-model", enabled: true }],
-    )
-    assert.deepEqual(storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get(), { value: previous })
-    const saved = await app.inject({
-        method: "PUT",
-        url: "/api/settings/ai/providers",
-        headers: { ...WRITE_HEADERS, cookie },
-        payload: {
-            provider: "openai",
-            baseUrl: openai.baseUrl,
-            revision: openai.revision,
-            models: openai.models,
-            defaultModel: openai.defaultModel,
-        },
-    })
-    assert.equal(saved.statusCode, 200)
-    const row = storage.db.prepare("SELECT value FROM settings WHERE key = 'ai'").get() as { value: string }
-    const upgraded = storage.open(row.value) as { version: number; profiles: Record<string, { apiKey: string; defaultModel: string }> }
-    assert.equal(upgraded.version, 4)
-    assert.equal(upgraded.profiles.openai?.apiKey, "openai-secret")
-    assert.equal(upgraded.profiles.deepseek?.apiKey, "deepseek-secret")
-    assert.equal(upgraded.profiles.openai?.defaultModel, "account-model")
-})
-
 test("custom model IDs never inherit built-in object labels", () => {
-    for (const id of ["constructor", "toString", "__proto__"]) {
-        assert.deepEqual(initialAiModels("custom", id), [{ id, label: id, enabled: true }])
-    }
+    for (const id of ["constructor", "toString", "__proto__"]) assert.equal(aiModelLabel(id), id)
 })

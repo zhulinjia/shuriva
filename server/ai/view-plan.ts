@@ -6,8 +6,7 @@ import type { StructureOperation } from "../workspaces/editing/schemas/operation
 import type { EditPlan } from "./schemas/edit-plan.js"
 import { sameChartData } from "./chart-config.js"
 
-type Document = Extract<WorkspaceDocument, { version: 2 }>
-type Chart = Extract<Document["components"][number], { type: "chart" }>
+type Chart = Extract<WorkspaceDocument["components"][number], { type: "chart" }>
 
 function clarify() {
     return { kind: "question" as const, text: "要基于哪张现有图表调整？请说明图表名称和希望保留的展示方式。", options: [] }
@@ -19,7 +18,7 @@ function viewTitle(chart: Chart, label: string) {
 }
 
 /** Compile display-only plans from authorized components. The normal proposal path still checks every binding. */
-export function compileViewPlan(current: Document, { actions }: EditPlan) {
+export function compileViewPlan(current: WorkspaceDocument, { actions }: EditPlan) {
     const cells = current.components.filter(occupiesCell)
     const charts = cells.filter((item): item is Chart => item.type === "chart")
     const removed = new Set(actions.flatMap((a) => a.kind === "remove" ? [a.targetId] : []))
@@ -49,7 +48,6 @@ export function compileViewPlan(current: Document, { actions }: EditPlan) {
         if (action.kind === "addView" && charts.some((chart) => sameChartData(source, chart) && chart.chartType === chartType)) continue
         const label = action.kind === "copy" ? "副本" : chartTypeNames[chartType]
         const component: Chart = { ...source, id: "view-" + randomUUID(), chartType, title: title ?? viewTitle(source, label) }
-        delete component.links
         const position = action.kind === "copy" ? "after" : action.position
         const beforeId = position === "end" ? undefined : position === "start" ? cells[0]?.id
             : position === "before" ? source.id : cells[cells.indexOf(source) + 1]?.id

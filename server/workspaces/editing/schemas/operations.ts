@@ -18,7 +18,7 @@ const title = interactiveDocument.shape.title
 const id = querySchema.shape.id
 const beforeId = id.optional().describe("插入到该组件之前。省略时放在末尾。")
 
-// Cross-table links, saved views and action bindings require their own authorization path.
+// Row relationships, saved views and action bindings require their own authorization path.
 const addedComponent = z.discriminatedUnion("type", [
     proposalTable.omit({ rowsFrom: true }), metricSchema.extend({ ...layoutShape, kpi: kpiSchema.optional() }), chartSchema.extend(layoutShape),
     makeCountBlockSchema(installedCountDisplaySchema).extend({ ...layoutShape, kpi: kpiSchema.optional() }),
@@ -42,7 +42,6 @@ const changes = z.strictObject({
     columns: proposalColumnsSchema.optional().describe("按现有查询输出字段合并列展示，未提交的设置保留，不追加字段。"),
     controls: proposalTable.shape.controls.nullable().describe("表格筛选控件的最终列表，空数组或 null 清除。"),
     filters: countSchema.shape.filters.nullable(),
-    filtersFrom: countSchema.shape.filtersFrom.nullable(),
     kpi: kpiSchema.nullish(),
     sections: sectionsSchema.nullish(),
     recordView: proposalTable.shape.recordView.nullable(),
@@ -61,7 +60,6 @@ const changes = z.strictObject({
     splitBy: chartSchema.shape.splitBy.nullable().describe("按分组维度拆分主指标，null 清除。"),
     appearance: appearancePatch.nullish().describe("图表外观按选项合并。单项为 null 恢复该项默认值，整体为 null 清除全部外观设置。"),
     analysis: analysisPatch.nullish().describe("分析按选项合并。目标与预警值须由用户明确指定。单项为 null 清除该项，整体为 null 清除全部分析。"),
-    links: chartSchema.shape.links.or(z.tuple([])).nullable().describe("保留的联动目标组件 ID，最多 6 个，空数组或 null 清除。"),
     time: chartTimeSchema.partial().refine((patch) => Object.values(patch).some((value) => value !== undefined))
         .optional().describe("仅提交变化的选项。切换到预设范围时清除旧自定义日期。"),
 }).refine((patch) => Object.values(patch).some((value) => value !== undefined), "请提供需要修改的展示属性。")

@@ -7,7 +7,7 @@ import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "../../shared/schemas/browser-transform.js"
 import { TRANSFORM_READ_HEADER, transformProposalSchema } from "../../shared/schemas/transform-access.js"
 import type { TransformCandidate } from "../../shared/schemas/transform-edit.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 const candidate: TransformCandidate = { componentId: "table", source: "opaque bytes", spec: {
@@ -16,7 +16,7 @@ const candidate: TransformCandidate = { componentId: "table", source: "opaque by
 const fixed = { ...candidate, source: "different opaque bytes" }
 const actor = { session: "session", assertCurrent() {} }
 const editor = { kind: "saved" as const, workspaceId: randomUUID(), revision: 1, localRevision: 1,
-    document: workspaceV2DocumentSchema.parse({ ...documentFor(randomUUID()), version: 2 }) }
+    document: workspaceDocumentSchema.parse({ ...documentFor(randomUUID()), version: 2 }) }
 const read = { scope: { kind: "saved" as const, baseline: { id: editor.workspaceId, revision: editor.revision } },
     documentKey: transformKey(editor.document) }
 const trial = { ...candidate, read: "a".repeat(43), confirmed: true as const }
@@ -141,7 +141,7 @@ test("current activation generation and bounded proposal eviction invalidate sta
     const { input } = fixture(t)
     let epoch = "first"
     const tickets = new TransformTickets(() => epoch)
-    const document = workspaceV2DocumentSchema.parse({ ...editor.document, components: [{ ...editor.document.components[0],
+    const document = workspaceDocumentSchema.parse({ ...editor.document, components: [{ ...editor.document.components[0],
         transforms: [{ ...candidate.spec, id: randomUUID(), digest: "z".repeat(43), bindingFingerprint: "x".repeat(43) }] }] })
     const attempt = () => tickets.issue({ ...input, editor: { ...editor, document } })
     const { ref } = attempt()
@@ -179,7 +179,7 @@ test("real Community routes share trial authority, reject extra data and support
     const cookie = await login()
     const other = await login()
     const datasourceId = await createSource(cookie, "local", createSqliteFile("fixture", ["private record"]))
-    const document = workspaceV2DocumentSchema.parse({ ...documentFor(datasourceId), version: 2 })
+    const document = workspaceDocumentSchema.parse({ ...documentFor(datasourceId), version: 2 })
     const saved = new WorkspaceStore(storage).create(document)
     const headers = { ...WRITE_HEADERS, cookie, [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL, [TRANSFORM_READ_HEADER]: "1" }
     const post = (path: string, payload: object, patch: Record<string, string> = {}) =>

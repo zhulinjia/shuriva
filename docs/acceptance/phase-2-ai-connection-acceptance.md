@@ -65,7 +65,7 @@
 
 即使服务类型和地址相同，也不能借用另一服务的密钥。Claude 使用原生 Messages 接口与 JSON Schema 输出；设置代理地址时，需要代理支持对应提供商的协议。自定义服务仍使用原有 OpenAI 兼容适配。
 
-旧单配置和版本 2、3 均可读取。原模型、密钥、默认项和修订号保留，首次保存或切换时升级为加密的版本 4。旧页面需刷新再使用，缺少服务 ID 的歧义请求应被拒绝。
+只读取版本 4 的加密配置，每个服务用独立的 UUID 标识。旧格式明确拒绝，不自动升级或覆盖。选择、编辑和启用服务都要使用目录中的服务 ID。
 
 模型可用性以账号权限和实际连接结果为准。官方参考：[DeepSeek 模型与接口](https://api-docs.deepseek.com/quick_start/pricing/)、[OpenAI GPT-5.4 mini](https://developers.openai.com/api/docs/models/gpt-5.4-mini)、[Claude 模型列表](https://platform.claude.com/docs/en/models/overview)。
 

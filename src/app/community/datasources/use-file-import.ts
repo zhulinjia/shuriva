@@ -59,19 +59,13 @@ function defaultSourceName(file?: File) {
         .slice(0, 120)
 }
 
-export function useFileImport(existing: ExistingSource | undefined, onImported: (source: PublicDatasource, tableCount: number) => void) {
-    const [target, setTarget] = useState(existing)
-    const [customName, setCustomName] = useState<string | null>(null)
-    const creation = useCreateOperation()
+type Busy = "preview" | "import" | "refresh" | null
+
+function useFileSelection(setBusy: (value: Busy) => void, setError: (message: string) => void) {
     const [files, setFiles] = useState<File[]>([])
-    const defaultName = defaultSourceName(files[0])
-    const name = customName ?? defaultName
     const [preview, setPreview] = useState<Awaited<ReturnType<typeof previewFileImport>>>()
     const [choices, setChoices] = useState<ImportTableChoice[]>([])
     const [sampleIndex, setSampleIndex] = useState<number | null>(0)
-    const [busy, setBusy] = useState<"preview" | "import" | "refresh" | null>(null)
-    const [error, setError] = useState("")
-    const [conflict, setConflict] = useState(false)
 
     function resetSelection() {
         setFiles([])
@@ -104,6 +98,21 @@ export function useFileImport(existing: ExistingSource | undefined, onImported: 
         setChoices((previous) => previous.map((choice, position) => (position === index ? { ...choice, ...change } : choice)))
         setError("")
     }
+
+    return { resetSelection, files, preview, choices, sampleIndex, setSampleIndex, readPreview, changeChoice }
+}
+
+export function useFileImport(existing: ExistingSource | undefined, onImported: (source: PublicDatasource, tableCount: number) => void) {
+    const [target, setTarget] = useState(existing)
+    const [customName, setCustomName] = useState<string | null>(null)
+    const creation = useCreateOperation()
+    const [busy, setBusy] = useState<Busy>(null)
+    const [error, setError] = useState("")
+    const [conflict, setConflict] = useState(false)
+    const selection = useFileSelection(setBusy, setError)
+    const { files, preview, choices, readPreview, resetSelection } = selection
+    const defaultName = defaultSourceName(files[0])
+    const name = customName ?? defaultName
 
     async function refreshTarget() {
         if (!target) return
@@ -160,17 +169,10 @@ export function useFileImport(existing: ExistingSource | undefined, onImported: 
         target,
         name,
         setName: setCustomName,
-        resetSelection,
-        files,
-        preview,
-        choices,
-        sampleIndex,
-        setSampleIndex,
+        ...selection,
         busy,
         error,
         conflict,
-        readPreview,
-        changeChoice,
         refreshTarget,
         submit,
     }

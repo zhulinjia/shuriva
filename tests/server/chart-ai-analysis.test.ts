@@ -9,7 +9,7 @@ import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
@@ -34,7 +34,7 @@ const chart = {
 }
 const analysis = { target: 923456.75, warning: 812345.25, summary: true }
 const privateValues = /923,?456|812,?345/
-const original = workspaceV2DocumentSchema.parse({
+const original = workspaceDocumentSchema.parse({
     version: 2, title: "销售", queries: [query], components: [{ ...chart, analysis }],
 })
 const task = { datasourceIds: [id], current: original, instruction: "改为近90天，与上年同期对比，加7天移动平均，显示累计和异常标记" }
@@ -66,16 +66,16 @@ test("multiple local chart edits require exactly the planned aspects on the same
     assert.ok(preflightEdit(original, { actions: [style, style] }))
     for (const extra of [{ title: "其他标题" }, { valueFormat: { format: "number" } }, { chartType: "area" },
         { analysis: { ...analysis, movingAverage: 7 } }, { appearance: undefined }]) {
-        const next = workspaceV2DocumentSchema.parse({ ...original, components: [{ ...updated, ...extra }] })
+        const next = workspaceDocumentSchema.parse({ ...original, components: [{ ...updated, ...extra }] })
         assert.ok(!matchesPlan(original, next, { actions }))
     }
-    const retimed = workspaceV2DocumentSchema.parse({ ...original, components: [updated], queries: [{ ...query, limit: 20 }] })
+    const retimed = workspaceDocumentSchema.parse({ ...original, components: [updated], queries: [{ ...query, limit: 20 }] })
     assert.ok(!matchesPlan(original, retimed, { actions }))
-    const full = workspaceV2DocumentSchema.parse({ ...original, components: [{
-        ...updated, chartType: "bar", analysis: { ...analysis, movingAverage: 7 }, links: ["peer"],
+    const full = workspaceDocumentSchema.parse({ ...original, components: [{
+        ...updated, chartType: "bar", analysis: { ...analysis, movingAverage: 7 },
     }, { ...chart, id: "peer" }] })
-    const paired = workspaceV2DocumentSchema.parse({ ...original, components: [...original.components, { ...chart, id: "peer" }] })
-    const combined = [...actions, action, { ...action, aspect: "links" } as const,
+    const paired = workspaceDocumentSchema.parse({ ...original, components: [...original.components, { ...chart, id: "peer" }] })
+    const combined = [...actions, action,
         { kind: "changeView", targetId: "trend", chartType: "bar" } as const]
     assert.equal(preflightEdit(paired, { actions: combined }), undefined)
     assert.ok(matchesPlan(paired, full, { actions: combined }))
@@ -83,7 +83,7 @@ test("multiple local chart edits require exactly the planned aspects on the same
 
 test("threshold evidence converts exact display amounts and rejects mismatched or ambiguous units", async () => {
     const cents = { format: "currency", currency: "CNY", scale: "cents" } as const
-    const current = workspaceV2DocumentSchema.parse({ ...original, components: [{ ...chart, valueFormat: cents }] })
+    const current = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, valueFormat: cents }] })
     const submit = async (instruction: string, target: number) => {
         const assistant = new WorkspaceAssistant(source, () => ({
             async planEdit() { return toolCall("plan_workspace", { actions: [action] }) },
@@ -186,7 +186,7 @@ test("new and edited thresholds require a user-specified number for that particu
     const instruction = "显示销售前 10 天及占比，目标线设为 1,234.5，预警值为 -10.25"
     const document = { version: 2, title: "销售", queries: [query], components: [{ ...chart, analysis: settings }] }
     const created = await scriptedDraft(source, { datasourceIds: [id], instruction }, "create", () => document, "data")
-    assert.deepEqual(created, workspaceV2DocumentSchema.parse(document))
+    assert.deepEqual(created, workspaceDocumentSchema.parse(document))
     const zero = await scriptedDraft(source, { ...task, instruction: "预警线改为 0" }, "operations", () => patch({ warning: 0 }))
     assert.deepEqual(zero.components[0], { ...chart, analysis: { ...analysis, warning: 0 } })
     for (const [instruction, settings] of [
@@ -207,7 +207,7 @@ test("new and edited thresholds require a user-specified number for that particu
     }
     assert.ok(confirmedThreshold({ instruction: "50", goal: "加一条预警线" }, "warning", 50))
     assert.ok(!confirmedThreshold({ instruction: "50", goal: "加目标和预警线" }, "warning", 50))
-    const newMetric = workspaceV2DocumentSchema.parse({ ...original, queries: [{
+    const newMetric = workspaceDocumentSchema.parse({ ...original, queries: [{
         ...query, aggregates: [{ field: "user", fn: "countDistinct", as: "total" }],
     }] })
     const issue = unconfirmedChartValues(newMetric, original, { instruction: "改统计用户数" })
@@ -218,7 +218,7 @@ test("new and edited thresholds require a user-specified number for that particu
 test("analysis patches reject invalid limits, incompatible marks and non-additive metrics", () => {
     function accepted(document: typeof original, settings: object, time?: object) {
         const edit = prepareWorkspaceEdit(document, patch(settings, time))
-        return !!edit && workspaceV2DocumentSchema.safeParse(edit.document).success
+        return !!edit && workspaceDocumentSchema.safeParse(edit.document).success
     }
     for (const bad of [{}, { movingAverage: 1 }, { movingAverage: 91 }, { top: 0 }, { top: 101 }, { summary: 1 },
         { comparison: "month" }, { target: "100" }, { top: 2, movingAverage: 3 }, { top: 5, comparison: "previous" }]) {
@@ -228,7 +228,7 @@ test("analysis patches reject invalid limits, incompatible marks and non-additiv
         assert.ok(!accepted(original, { comparison: "year" }, time))
     }
     for (const fn of ["avg", "countDistinct"]) {
-        const nonAdditive = workspaceV2DocumentSchema.parse({ ...original, queries: [{
+        const nonAdditive = workspaceDocumentSchema.parse({ ...original, queries: [{
             ...query, aggregates: [{ field: "amount", as: "total", fn }],
         }] })
         for (const settings of [{ cumulative: true }, { share: true }]) {
@@ -236,7 +236,7 @@ test("analysis patches reject invalid limits, incompatible marks and non-additiv
         }
     }
     for (const chartType of ["horizontalBar", "pie", "donut"]) {
-        const other = workspaceV2DocumentSchema.parse({ ...original, components: [{ ...chart, chartType }] })
+        const other = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, chartType }] })
         assert.ok(!accepted(other, { movingAverage: 5 }))
     }
 })

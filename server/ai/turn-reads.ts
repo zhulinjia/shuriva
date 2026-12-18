@@ -1,12 +1,14 @@
+import type { Turn } from "./turn-loop.js"
+import { MAX_SENDS } from "./model-budget.js"
 import type { AssistantBlock, EvidenceBlock } from "../../shared/schemas/assistant-turn.js"
 import type { ModelStep } from "./schemas/model-output.js"
 import { aiFailure } from "./failure.js"
 import {
-    describeDatasetInputSchema, listCapabilitiesInputSchema, listDatasetsInputSchema, ruleLookupSchema, workspaceDescriptionSchema,
+    describeDatasetInputSchema, listApiActionsInputSchema, listCapabilitiesInputSchema, listDatasetsInputSchema, ruleLookupSchema, workspaceDescriptionSchema,
 } from "./schemas/workspace-tool-input.js"
 import { withinToolInputLimit } from "./workspace-tools.js"
 
-type ReadTool = "describe_workspace" | "describe_dataset" | "list_datasets" | "list_workspace_capabilities" | "get_business_rules"
+type ReadTool = "list_api_actions" | "describe_workspace" | "describe_dataset" | "list_datasets" | "list_workspace_capabilities" | "get_business_rules"
 type Read = { tool: ReadTool; key: string; search?: boolean; sourceId?: string }
 type Reference = { tool: ReadTool; ref: string }
 type VerifiedRead = Reference & { evidence?: EvidenceBlock }
@@ -32,6 +34,12 @@ export function metadataRead(tool: string, args: Record<string, unknown>, onlySo
             if (!input.success) return
             const { sourceId, tableName, cursor = 0, relationCursor = 0 } = input.data
             return { tool, key: JSON.stringify([tool, sourceId, tableName, cursor, relationCursor]) }
+        }
+        case "list_api_actions": {
+            const input = listApiActionsInputSchema.safeParse(args)
+            if (!input.success) return
+            const { sourceId = onlySource, cursor, search } = input.data
+            return { tool, key: JSON.stringify([tool, sourceId, cursor, search?.toLowerCase()]) }
         }
         case "list_datasets": {
             const input = listDatasetsInputSchema.safeParse(args)
@@ -104,9 +112,48 @@ export class TurnReads {
         // Do not offer a selectable table from a different read or source.
         const evidence = prior.evidence
         let text = "助手未完成本次请求。请补充要使用的数据表或业务规则。"
-        if (evidence?.objectRef) text = "已读取表结构，尚未完成本次请求。请补充要使用的字段或统计口径。"
+        if (prior.tool === "list_api_actions") text = "已读取接口操作目录，请说明要添加的操作或所属来源。"
+        else if (evidence?.objectRef) text = "已读取表结构，尚未完成本次请求。请补充要使用的字段或统计口径。"
         else if (evidence?.rows.length) text = "请在上方选择要使用的表，或补充表的业务名称。"
         else if (prior.tool === "describe_workspace") text = "已读取工作台，尚未应用修改。请补充目标组件或涉及的数据表。"
         return [...(evidence?.rows.length ? [evidence] : []), { kind: "question", text, options: [] }]
     }
+}
+
+/** A second identical miss cannot identify a table. Offer the scoped catalog without selecting a table for the user. */
+function clarifyTable(turn: Turn, reads: TurnReads, sourceId: string | undefined, index: number): AssistantBlock[] {
+    const { tools, evidence, scope, options } = turn
+    const args = { sourceId }
+    let catalog = reads.find(metadataRead("list_datasets", args))?.evidence
+    if (!catalog) {
+        const page = tools.run("list_datasets", args)
+        if (!page.ok) {
+            if (page.code === "budget_exhausted") throw aiFailure("ai_tool_budget_exhausted")
+            if (page.code === "output_limit") throw aiFailure("ai_context_too_large")
+            throw aiFailure("ai_invalid_tool_call")
+        }
+        turn.check()
+        catalog = evidence.block(options.session, scope, "list_datasets", args, "r" + index)
+    }
+    if (!catalog?.rows.length) throw aiFailure("ai_no_progress")
+    return [catalog, { kind: "question", text: "没有找到与关键词直接匹配的表。请在上方选择要查看的表，再发送原问题。", options: [] }]
+}
+
+export async function reuseRead(turn: Turn, reads: TurnReads, read: Read, prior: VerifiedRead, index: number) {
+    const { scope, signal, check, usage, candidates, options: { onStage } } = turn
+    await scope.assertStructureCurrent(signal)
+    check()
+    const miss = read.search && !prior.evidence?.rows.length
+    const consecutiveMiss = miss && prior.ref === "r" + (index - 1)
+    const reuse = !consecutiveMiss && index < MAX_SENDS && usage.requests < MAX_SENDS && reads.remind(prior)
+    const decisions = usage.readDecisions ??= []
+    const decision: ReadDecision = { tool: read.tool, ref: prior.ref, action: reuse ? "reuse" : "stalled" }
+    decisions.push(decision)
+    if (reuse) return
+    if (candidates.accepted) throw aiFailure("ai_no_progress")
+    onStage?.("delivery")
+    check()
+    const blocks = miss ? clarifyTable(turn, reads, read.sourceId, index) : reads.clarification(prior)
+    decision.action = "clarify"
+    return blocks
 }

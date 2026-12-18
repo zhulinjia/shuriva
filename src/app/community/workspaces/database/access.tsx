@@ -27,6 +27,34 @@ export function GrantPanel(props: Props) {
 
 type Permission = Awaited<ReturnType<typeof databaseApi.grant>>
 
+function toggle<T extends string>(items: T[], item: T) {
+    return items.includes(item) ? items.filter(i => i !== item) : [...items, item]
+}
+
+function GrantChoices({ grant, columns, setGrant }: {
+    grant: WriteGrant
+    columns: NonNullable<Permission["editor"]>["columns"]
+    setGrant: (value: WriteGrant) => void
+}) {
+    return <>
+        <div className="flex flex-wrap gap-4">
+            {(["insert", "update", "delete"] as const).map(op => <label key={op} className="inline-flex items-center gap-1.5">
+                <input type="checkbox" checked={grant.operations.includes(op)}
+                    onChange={() => setGrant({ ...grant, operations: toggle(grant.operations, op) })} />
+                {{ insert: "新增", update: "更新", delete: "删除" }[op]}
+            </label>)}
+        </div>
+        <p className="text-label">允许写入及筛选的字段（主键始终可用于定位）</p>
+        <div className="grid max-h-32 grid-cols-2 gap-2 overflow-auto sm:grid-cols-3">
+            {columns.map(c => <label key={c.name} className="flex min-w-0 items-center gap-1.5 text-label">
+                <input type="checkbox" checked={grant.columns.includes(c.name)}
+                    onChange={() => setGrant({ ...grant, columns: toggle(grant.columns, c.name) })} />
+                <span className="truncate" title={c.name}>{c.name}</span>
+            </label>)}
+        </div>
+    </>
+}
+
 function GrantEditor({ datasourceId, table, initial, onClose, onReload }: Props & {
     initial: Permission; onReload: () => void
 }) {
@@ -40,9 +68,6 @@ function GrantEditor({ datasourceId, table, initial, onClose, onReload }: Props 
     const [error, setError] = useState("")
     const [busy, setBusy] = useState(false)
     const [conflict, setConflict] = useState(false)
-    function toggle<T extends string>(items: T[], item: T) {
-        return items.includes(item) ? items.filter(i => i !== item) : [...items, item]
-    }
     async function save(revoke = false) {
         if (busy || (!revoke && !available)) return
         const type = columns.find(c => c.name === scope)?.type ?? ""
@@ -84,21 +109,7 @@ function GrantEditor({ datasourceId, table, initial, onClose, onReload }: Props 
         {available && <>
             {!stale && <p role="status" className="text-label">{initial.status === "active" ? "授权有效" : "未授权"}</p>}
             <p className="text-label text-muted-foreground">每次写入仍需本人确认。删除会移除整行。</p>
-            <div className="flex flex-wrap gap-4">
-                {(["insert", "update", "delete"] as const).map(op => <label key={op} className="inline-flex items-center gap-1.5">
-                    <input type="checkbox" checked={grant.operations.includes(op)}
-                        onChange={() => setGrant({ ...grant, operations: toggle(grant.operations, op) })} />
-                    {{ insert: "新增", update: "更新", delete: "删除" }[op]}
-                </label>)}
-            </div>
-            <p className="text-label">允许写入及筛选的字段（主键始终可用于定位）</p>
-            <div className="grid max-h-32 grid-cols-2 gap-2 overflow-auto sm:grid-cols-3">
-                {columns.map(c => <label key={c.name} className="flex min-w-0 items-center gap-1.5 text-label">
-                    <input type="checkbox" checked={grant.columns.includes(c.name)}
-                        onChange={() => setGrant({ ...grant, columns: toggle(grant.columns, c.name) })} />
-                    <span className="truncate" title={c.name}>{c.name}</span>
-                </label>)}
-            </div>
+            <GrantChoices grant={grant} columns={columns} setGrant={setGrant} />
             <div className="flex flex-wrap items-end gap-2">
                 <label className="grid min-w-0 gap-1 text-label">行范围
                     <NativeSelect value={scope} onChange={e => { setScope(e.target.value); setValue("") }}>

@@ -24,7 +24,7 @@ type Settings = {
     onApply: (plan: DisplayPlan | undefined) => void
 }
 
-function RuleEditor({ column, columns, query, result, formula, onApply }: Settings) {
+function useRuleDraft({ column, columns, query, result, formula, onApply }: Settings) {
     const plan = column.displayPlan
     const rules = plan?.rules ?? []
     const [newId] = useState(createClientId)
@@ -76,6 +76,59 @@ function RuleEditor({ column, columns, query, result, formula, onApply }: Settin
         onApply(next)
     }
 
+    function setMode(advanced: boolean) {
+        setAdvanced(advanced)
+        setMessage("")
+    }
+
+    return {
+        rules, editing, edit, remove, apply, message, setMode, full, preview, candidate,
+        inputs: { form, change, expectedInput, valueInput },
+        advanced: {
+            tools, draft: formulaDraft, onDraftChange: setFormulaDraft,
+            initial: candidate?.rule ?? editing, targetId: editing?.id ?? newId, replacing: !!editing,
+        },
+    }
+}
+
+function RuleInputs({ form, change, expectedInput, valueInput }: ReturnType<typeof useRuleDraft>["inputs"]) {
+    return (
+        <>
+            {form.preserved ? <p>保留原有复杂条件，此处仅修改显示结果。</p> : (
+                <>
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        <NativeSelect size="sm" aria-label="显示条件" value={form.op}
+                            onChange={(event) => change({ op: event.target.value as RuleForm["op"] })}>
+                            {Object.entries(operators).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                        </NativeSelect>
+                        {form.op !== "isEmpty" && (
+                            <Input ref={expectedInput} aria-label="匹配内容" className="h-7 flex-[1_1_8rem]" maxLength={512}
+                                placeholder={form.op === "email" ? "如 example.com" : "输入匹配内容"} value={form.expected}
+                                onChange={(event) => change({ expected: event.target.value })} />
+                        )}
+                    </div>
+                    {form.op === "email" ? <p className="text-muted-foreground">仅匹配完整域名，不含 @，忽略英文大小写。</p>
+                        : form.op !== "isEmpty" && (
+                            <label className="flex items-center gap-1.5 text-muted-foreground">
+                                <Checkbox checked={form.insensitive} onCheckedChange={(checked) => change({ insensitive: checked })} />
+                                忽略英文大小写
+                            </label>
+                        )}
+                </>
+            )}
+            <label className="flex min-w-0 items-center gap-2">
+                <span className="shrink-0">显示为</span>
+                <Input ref={valueInput} aria-label="显示结果" className="h-7" placeholder="如 - 或 暂无" maxLength={512}
+                    value={form.value} onChange={(event) => change({ value: event.target.value })} />
+            </label>
+        </>
+    )
+}
+
+function RuleEditor(props: Settings) {
+    const { column, columns, query, result, formula, onApply } = props
+    const { rules, editing, edit, remove, apply, message, setMode, full, preview, candidate, inputs, advanced } = useRuleDraft(props)
+    const { tools } = advanced
     return (
         <div className="mt-1 grid min-w-0 gap-2 leading-relaxed">
             <p className="text-muted-foreground">仅影响本表显示与复制，详情、查询和已授权导出仍用原值。</p>
@@ -102,45 +155,16 @@ function RuleEditor({ column, columns, query, result, formula, onApply }: Settin
             {!full && formula && (
                 <div className="flex items-center gap-1">
                     <Button type="button" size="xs" variant={!tools ? "secondary" : "ghost"} aria-pressed={!tools}
-                        onClick={() => { setAdvanced(false); setMessage("") }}>普通条件</Button>
+                        onClick={() => setMode(false)}>普通条件</Button>
                     <Button type="button" size="xs" variant={tools ? "secondary" : "ghost"} aria-pressed={!!tools}
-                        onClick={() => { setAdvanced(true); setMessage("") }}>高级公式</Button>
+                        onClick={() => setMode(true)}>高级公式</Button>
                 </div>
             )}
             {full ? <p>此列已有 {displayLimits.rules} 条规则，请先修改或删除已有规则。</p> : tools ? (
-                <DisplayFormulaEditor column={column} columns={columns} query={query} result={result} tools={tools}
-                    draft={formulaDraft} onDraftChange={setFormulaDraft}
-                    initial={candidate?.rule ?? editing} targetId={editing?.id ?? newId} replacing={!!editing} onApply={onApply} />
+                <DisplayFormulaEditor {...advanced} column={column} columns={columns} query={query}
+                    result={result} tools={tools} onApply={onApply} />
             ) : (
-                <>
-                    {form.preserved ? <p>保留原有复杂条件，此处仅修改显示结果。</p> : (
-                        <>
-                            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                                <NativeSelect size="sm" aria-label="显示条件" value={form.op}
-                                    onChange={(event) => change({ op: event.target.value as RuleForm["op"] })}>
-                                    {Object.entries(operators).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-                                </NativeSelect>
-                                {form.op !== "isEmpty" && (
-                                    <Input ref={expectedInput} aria-label="匹配内容" className="h-7 flex-[1_1_8rem]" maxLength={512}
-                                        placeholder={form.op === "email" ? "如 example.com" : "输入匹配内容"} value={form.expected}
-                                        onChange={(event) => change({ expected: event.target.value })} />
-                                )}
-                            </div>
-                            {form.op === "email" ? <p className="text-muted-foreground">仅匹配完整域名，不含 @，忽略英文大小写。</p>
-                                : form.op !== "isEmpty" && (
-                                    <label className="flex items-center gap-1.5 text-muted-foreground">
-                                        <Checkbox checked={form.insensitive} onCheckedChange={(checked) => change({ insensitive: checked })} />
-                                        忽略英文大小写
-                                    </label>
-                                )}
-                        </>
-                    )}
-                    <label className="flex min-w-0 items-center gap-2">
-                        <span className="shrink-0">显示为</span>
-                        <Input ref={valueInput} aria-label="显示结果" className="h-7" placeholder="如 - 或 暂无" maxLength={512}
-                            value={form.value} onChange={(event) => change({ value: event.target.value })} />
-                    </label>
-                </>
+                <RuleInputs {...inputs} />
             )}
             {!tools && <div role="status" className="text-muted-foreground">
                 {candidate && preview.counts && <p>当前页预计命中 {preview.counts.get(candidate.rule.id) ?? 0} 条</p>}

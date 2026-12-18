@@ -1,3 +1,4 @@
+import { workspaceSourceIds } from "../../shared/workspace-sources.js"
 import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
 import type { WorkspaceVersions } from "../../shared/schemas/workspace-versions.js"
 import type { VersionSnapshot } from "./history.js"
@@ -9,7 +10,7 @@ export function describeVersions(
 ): WorkspaceVersions {
     const known = new Map<string, boolean>()
     const entries: VersionSnapshot[] = [current, ...history.map((entry) => {
-        const readable = entry.document?.queries.every(({ datasourceId }) => {
+        const readable = entry.document && workspaceSourceIds(entry.document).every((datasourceId) => {
             if (!known.has(datasourceId)) known.set(datasourceId, hasSource(datasourceId))
             return known.get(datasourceId)
         })

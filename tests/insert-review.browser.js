@@ -152,7 +152,7 @@ export default async function insertReview(page, origin) {
             assert.equal(ticket.executionId, executionId)
             assert.equal(ticket.datasourceId, source.id)
             assert.equal(ticket.table, target.table)
-            assert.equal(ticket.legacy, false)
+            assert.equal("legacy" in ticket, false)
             assert.equal("token" in ticket, false)
             await dialog.getByText("核对上次新增", { exact: true }).waitFor()
             assert.ok((await dialog.innerText()).includes(executionId))

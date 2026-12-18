@@ -1,47 +1,34 @@
 import { describeCompiledQuery } from "./query-details.js"
-import { hasAccessPolicy, tablePolicy } from "../../shared/schemas/source-access.js"
+import { isApiEngine } from "../../shared/schemas/datasource.js"
+import type { ApiService } from "./api/service.js"
+import { tablePolicy } from "../../shared/schemas/source-access.js"
 import { relationCheck, suggestRelations } from "./relation-insights.js"
 import { PROFILE_LIMIT, relationCheckSchema, type ProfileRequest, type SuggestedRelation } from "../../shared/schemas/source-insights.js"
 import { requireAnalysis, summarizeField } from "./field-profile.js"
 import { querySchema } from "../../shared/schemas/workspace-query.js"
 import { datasourceFieldType } from "./field-capabilities.js"
-import { isAbsolute } from "node:path"
-import { effectiveAccess, checkAccessConfig, maskResults, restricted } from "./access-policy.js"
+import { checkAccessConfig, maskResults, restricted } from "./access-policy.js"
 import { realpathSync } from "node:fs"
 import type { CreateOperation } from "../create-operation.js"
 import { randomUUID } from "node:crypto"
 import type { DatasourceInput, PublicDatasource } from "../../shared/schemas/datasource.js"
-import { validateRules } from "./semantics.js"
+import { validateBusinessRules } from "./business-metric.js"
 import { compareCatalog, snapshot, tableFingerprint } from "./catalog-diff.js"
 import type { DatasourcePreferences, DatasourceSchema, SchemaRead } from "../../shared/schemas/datasource-metadata.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
-import type { ChartQueryParams } from "../../shared/schemas/workspace-query.js"
-import type { TableQueryParams } from "../../shared/schemas/table-query.js"
 import { ServiceError } from "../errors.js"
 import type { DatasourceCatalog } from "./catalog.js"
 import type {
-    ChartLinkConstraint, CompiledQuery, Datasource, DatasourceAccess, ParentConstraint, QueryExecutionOptions, QueryResultMode, QueryRow, RowIdentity, WorkspaceReferences,
+    CompiledQuery, Datasource, DatasourceAccess, QueryResultMode, QueryRow, WorkspaceReferences,
 } from "./contracts.js"
 import type { FileRelationMapping } from "../../shared/schemas/file-import.js"
 import type { FileSnapshots } from "./files/snapshot.js"
 import { relationExists } from "./metadata.js"
 import type { MetadataStore } from "./metadata-store.js"
-import { compileQuery, getQueryRelations } from "./query.js"
-
-type PreparedSchema = Pick<DatasourceSchema, "tables" | "fileRevision"> & {
-    preferences: Pick<DatasourcePreferences, "revision" | "relations">
-}
+import { compileRead, type ReadOptions } from "./query-read.js"
 
 export type BindingRevisions = ReadonlyMap<string, { snapshot?: number; metadata: number }>
-
-type ReadOptions = QueryExecutionOptions & {
-    prepared?: { id: string; schema: PreparedSchema }
-    rowIdentity?: RowIdentity
-    parent?: ParentConstraint
-    table?: TableQueryParams
-    chart?: ChartQueryParams
-    link?: ChartLinkConstraint
-}
+export { snapshot as sourceSnapshot } from "./catalog-diff.js"
 
 type SourceCatalog = Pick<DatasourceCatalog, keyof DatasourceCatalog>
 type SourceMetadata = Pick<MetadataStore, "read" | "save" | "baseline" | "accept" | "ruleHistory">
@@ -60,6 +47,7 @@ export class DatasourceService {
         snapshots: SourceSnapshots,
         access: DatasourceAccess,
         references: Pick<WorkspaceReferences, "usesDatasource">,
+        private readonly remote?: ApiService,
     ) {
         this.#catalog = catalog
         this.#metadata = metadata
@@ -72,8 +60,16 @@ export class DatasourceService {
     }
 
     list() { return this.#catalog.list() }
+    get api() {
+        if (!this.remote) throw new ServiceError("unavailable", "API 服务不可用。")
+        return this.remote
+    }
+    private apiSource(id: string) {
+        return !!this.remote && isApiEngine(this.#catalog.getPublic(id)?.engine ?? "")
+    }
     getPublic(id: string) { return this.#catalog.getPublic(id) }
     async close() {
+        this.remote?.close()
         const drained = this.#snapshots.close()
         try {
             await this.#access.close()
@@ -107,37 +103,15 @@ export class DatasourceService {
         }
     }
 
-    async rebindSqlite(id: string, path: string, assertCurrent?: () => void) {
-        const current = this.#catalog.requireSource(id)
-        if (current.engine !== "sqlite" || isAbsolute(current.config.path))
-            throw new ServiceError("conflict", "仅历史相对路径连接需要重新绑定。")
-        if (!isAbsolute(path)) throw new ServiceError("invalid_input", "请填写原数据库的绝对路径。")
-        let canonical: string
-        try {
-            canonical = realpathSync(path)
-            await this.#access.describe({ ...current, config: { path: canonical } }, false)
-        } catch {
-            throw new ServiceError("invalid_input", "无法读取指定的数据库，请核对原文件。")
-        }
-        return this.#catalog.write(() => {
-            assertCurrent?.()
-            const latest = this.#catalog.requireSource(id)
-            if (latest.engine !== "sqlite" || latest.config.path !== current.config.path)
-                throw new ServiceError("conflict", "连接已在其他页面修改。")
-            this.#catalog.setConfig(id, { path: canonical })
-            return { id, name: current.name, engine: current.engine }
-        })
-    }
-
     async describe(id: string, signal?: AbortSignal): Promise<DatasourceSchema> {
+        if (this.apiSource(id)) return this.api.describe(id)
+        const preferences = this.#metadata.read(id)
         const source = this.#catalog.requireSource(id)
         try {
             const fileRevision = source.engine === "file" ? this.#snapshots.revision(id) : undefined
             const schema = await this.#access.describe(source, true, signal)
-            if (fileRevision !== undefined && this.#snapshots.revision(id) !== fileRevision) {
-                throw new ServiceError("conflict", "文件数据源已更新，请刷新结构后重试。")
-            }
-            return { ...schema, preferences: this.#metadata.read(id), ...(fileRevision !== undefined && { fileRevision }) }
+            this.assertCurrent(id, preferences.revision, fileRevision)
+            return { ...schema, preferences, ...(fileRevision !== undefined && { fileRevision }) }
         } catch (error) {
             if (error instanceof ServiceError) throw error
             throw new ServiceError("unavailable", "Datasource unavailable")
@@ -174,6 +148,7 @@ export class DatasourceService {
     }
 
     async describeCatalog(id: string, signal?: AbortSignal) {
+        if (this.apiSource(id)) return this.api.describe(id)
         const schema = await this.describe(id, signal)
         const suggestions = suggestRelations(schema, this.#catalog.requireSource(id).engine)
         const tables = schema.tables.map(table => ({ ...table, fingerprint: tableFingerprint(table) }))
@@ -199,6 +174,7 @@ export class DatasourceService {
 
     async updateMetadata(id: string, preferences: DatasourcePreferences, assertCurrent?: () => void,
         validateSchema?: (schema: DatasourceSchema) => void): Promise<DatasourcePreferences> {
+        if (this.apiSource(id)) throw new ServiceError("forbidden", "请在接口设置中修改说明和授权。")
         const schema = await this.describe(id)
         assertCurrent?.()
         validateSchema?.(schema)
@@ -206,10 +182,10 @@ export class DatasourceService {
         const changed = preferences.relations.filter((relation) => JSON.stringify(prior.get(relation.id)) !== JSON.stringify(relation))
         if (preferences.revision !== schema.preferences.revision)
             throw new ServiceError("conflict", "数据源说明已在其他页面更新，请重新读取后再保存。")
-        if (preferences.semantics) validateRules(schema, preferences.semantics)
-        else if (schema.preferences.semantics) preferences = { ...preferences, semantics: schema.preferences.semantics }
+        if (!preferences.semantics && schema.preferences.semantics) preferences = { ...preferences, semantics: schema.preferences.semantics }
         const priorAccess = schema.preferences.access
         if (!preferences.access && priorAccess) preferences = { ...preferences, access: priorAccess }
+        if (preferences.semantics) validateBusinessRules(schema, preferences, this.#catalog.requireSource(id).engine)
         if (JSON.stringify(preferences.access) !== JSON.stringify(priorAccess)) {
             checkAccessConfig(preferences.access, schema.tables, this.#catalog.requireSource(id).engine)
         }
@@ -248,6 +224,8 @@ export class DatasourceService {
 
     private async withQuery<T>(query: WorkspaceQuery, resultMode: QueryResultMode, options: ReadOptions,
         consume: (source: Datasource, compiled: CompiledQuery) => T | Promise<T>, inspect?: (visible: boolean) => void) {
+        if (query.api) throw new ServiceError("forbidden", "接口查询不能通过数据库执行。")
+        const preferences = this.#metadata.read(query.datasourceId)
         const source = this.#catalog.requireSource(query.datasourceId)
         try {
             const prepared = options.prepared?.id === source.id ? options.prepared.schema : undefined
@@ -255,8 +233,6 @@ export class DatasourceService {
             const schema = prepared ?? await this.#access.describe(source, true, options.signal)
             // A deletion while reading metadata must not reopen the released connection pool.
             if (!prepared && !this.#catalog.getPublic(source.id)) throw new ServiceError("not_found", "Datasource not found")
-            const needsRelations = query.sql || query.lookup || options.parent
-            const preferences = this.#metadata.read(source.id)
             if (prepared && preferences.revision !== prepared.preferences.revision) {
                 throw new ServiceError("conflict", "权限已变化，请重新加载。", "workspace_source_changed")
             }
@@ -264,13 +240,7 @@ export class DatasourceService {
                 this.assertCurrent(source.id, preferences.revision, fileRevision)
             }
             checkCurrent()
-            const relations = needsRelations && preferences
-                ? getQueryRelations(schema.tables, preferences.relations, source.engine, source.id)
-                : []
-            const access = effectiveAccess(preferences.access, schema.tables, source.engine)
-            const tables = hasAccessPolicy(access) ? schema.tables.filter(t =>
-                t.kind === "table" || (t.kind === "view" && access.tables.some(rule => rule.name === t.name && rule.read === true))) : schema.tables
-            const compiled = compileQuery(source, query, tables, resultMode, relations, { ...options, access, inspect })
+            const compiled = compileRead(source, query, schema, preferences, resultMode, options, inspect)
             const result = await consume(source, compiled)
             checkCurrent()
             return result

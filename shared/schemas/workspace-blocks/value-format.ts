@@ -15,6 +15,8 @@ export const valueFormatSchema = z.strictObject({
 export type ValueFormat = z.infer<typeof valueFormatSchema>
 
 export function supportsColumnFormat(query: WorkspaceQuery, column: TableFormatOptions & { field: string }) {
+    if (column.format === "datetimeMinute") return supportsValueFormat(query, column.field, { format: "datetime" })
+    if (column.format === "maskedPhone") return fieldMeaning(query, column.field).operation === "raw"
     const format = valueFormatSchema.shape.format.safeParse(column.format)
     return !format.success || supportsValueFormat(query, column.field, { format: format.data, scale: column.scale })
 }

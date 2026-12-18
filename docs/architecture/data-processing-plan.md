@@ -281,7 +281,7 @@ declare function resolveCell(
 
 | 通道 | 处理约定 |
 | --- | --- |
-| 当前工作台 | [当前文档存储](../../server/workspaces/store.ts)和[历史快照](../../server/workspaces/history.ts)保护方式不同。v1 仅接受可随工作台展示给有权用户的普通业务字面量。不能把密钥、凭证或须隐藏的名单嵌入文档。须保密的规则另行设计服务端引用与授权，首期拒绝 |
+| 当前工作台 | [当前文档存储](../../server/workspaces/store.ts)和[历史快照](../../server/workspaces/history.ts)保护方式不同。显示规则只接受可随工作台展示给有权用户的普通业务字面量。不能把密钥、凭证或须隐藏的名单嵌入文档。须保密的规则另行设计服务端引用与授权，首期拒绝 |
 | AI 请求 | 用户本次主动输入的文本可能包含条件常量，界面需提示。已保存规则只提供授权字段、类型、受控操作名和短期引用。将 `describeForModel` 的剩余属性展开改为显式许可，覆盖格式目标、修正反馈、错误和工具结果。[上下文与规划输入](../../server/ai/service.ts)同时处理历史文本。涉及此类规则时按下文统一裁剪，不自动重发规则原文、样本、命中数或结果 |
 | 绑定与权限 | [绑定检查](../../server/workspaces/bindings.ts)、[运行校验](../../server/workspaces/runtime-validation.ts)及[私有列保留](../../server/ai/table-presentation.ts)共同核对组件、查询、数据源、真实表、来源列、关联、聚合和输出类型。相同标题或别名不足以证明同一来源。切换绑定、字段消失或权限变化时阻止静默搬移、丢弃或读取。用户明确移除依赖或重新绑定后再保存 |
 | 查询与动作 | [共享读取](../../server/workspaces/shared-reads.ts)不接收显示后的行。[页面快照](../../shared/table-export-snapshot.ts)、[动作导出](../../server/actions/page-export.ts)和[工作流](../../server/workspaces/workflow-pages.ts)继续按原有权限重验。展示字符串绝不替代主键、参数或真实行。未来若提供“按显示导出”，需单独授权，在服务端按绑定的规则版本重放并执行导出防护 |

@@ -1,12 +1,14 @@
 import type { ToolSet } from "ai"
+import { declarations } from "./tools/declarations.js"
 import type { z } from "zod"
 import { describeDataset } from "./tools/describe-dataset.js"
 import { listDatasets } from "./tools/list-datasets.js"
+import { listApiActions } from "./tools/list-api-actions.js"
 import { listWorkspaceCapabilities } from "./tools/list-workspace-capabilities.js"
 import { queryDataset } from "./tools/query-dataset.js"
 import { proposeSql, validateQuery } from "./tools/propose-sql.js"
 import { describeWorkspace, proposeWorkspace } from "./tools/workspace.js"
-import type { WorkspaceToolContext, WorkspaceToolDefinition, WorkspaceToolEvent, WorkspaceToolResult } from "./tools/types.js"
+import type { ToolStep, WorkspaceToolContext, WorkspaceToolDefinition, WorkspaceToolEvent, WorkspaceToolResult } from "./tools/types.js"
 
 import { getBusinessRules, proposeBusinessRule } from "./tools/business-rules.js"
 
@@ -25,6 +27,7 @@ export function withinToolInputLimit(value: unknown) {
 }
 
 type WorkspaceToolOptions = WorkspaceToolContext & {
+    target?: ToolStep["target"]
     signal: AbortSignal
     onEvent?(event: WorkspaceToolEvent): void
 }
@@ -33,9 +36,10 @@ export type RegisteredTool = WorkspaceToolDefinition<string, z.ZodType, unknown>
 
 /** Only declarations leave this process. All calls run through one turn's budget. */
 export class WorkspaceTools {
-    readonly tools: ToolSet = {}
+    readonly tools: ToolSet
     readonly #definitions = new Map<string, RegisteredTool>()
     readonly #options: WorkspaceToolOptions
+    readonly #evidence = new Set<"workspace" | "dataset" | "apiAction">()
     #calls = 0
     #resultBytes = 0
 
@@ -43,6 +47,7 @@ export class WorkspaceTools {
         this.#options = options
         const definitions = [
             listWorkspaceCapabilities,
+            ...(options.apiActions?.length ? [listApiActions] : []),
             ...(options.sources.length ? [listDatasets, describeDataset, getBusinessRules, proposeBusinessRule] : []),
             ...(options.describeWorkspace ? [describeWorkspace] : []),
             ...(options.propose && options.observedColumns ? [queryDataset] : []),
@@ -50,16 +55,22 @@ export class WorkspaceTools {
             ...(options.describeSql ? [validateQuery, proposeSql] : []),
             ...extensions,
         ]
-        for (const definition of definitions) {
-            const { name, description, inputSchema } = definition
-            if (name === "finish_turn" || name in this.tools) throw new Error("Invalid or duplicate tool registration")
-            this.#definitions.set(name, definition)
-            this.tools[name] = { description, inputSchema, strict: false }
-        }
+        this.tools = declarations(definitions)
+        for (const definition of definitions) this.#definitions.set(definition.name, definition)
     }
 
     get remainingCalls() {
         return Math.max(0, MAX_WORKSPACE_TOOL_CALLS - this.#calls)
+    }
+
+    forStep(required?: string, repairMode?: string) {
+        const step: ToolStep = {
+            target: this.#options.target ?? (this.#options.describeWorkspace ? "edit" : "new"),
+            evidence: this.#evidence, repairMode,
+        }
+        const active = [...this.#definitions.values()].filter(def => !required || def.name === required)
+        return declarations(active.map(def => def.parametersForStep
+            ? { ...def, inputSchema: def.parametersForStep(step) } : def))
     }
 
     run(name: string, input: unknown): WorkspaceToolResult<unknown> {
@@ -91,6 +102,7 @@ export class WorkspaceTools {
             return { ok: false, code: "output_limit", message: "可返回的信息超出上限，请缩小范围。" }
         }
         this.#resultBytes += size
+        if (result.ok && definition.provides) this.#evidence.add(definition.provides)
         return result
     }
 }

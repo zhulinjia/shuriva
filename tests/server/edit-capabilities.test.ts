@@ -13,7 +13,10 @@ test("discovery does not grant source access, editing or query execution", () =>
     assert.deepEqual(Object.keys(tools.tools), ["list_workspace_capabilities"])
     const result = tools.run("list_workspace_capabilities", {})
     assert.ok(result.ok)
-    const { capabilities } = result.data as { capabilities: { query?: unknown; component: object; action: unknown[] } }
+    const data = result.data as { capabilities: { query?: unknown; component: object; action: unknown[]; interaction: object } }
+    const { capabilities } = data
+    assert.ok(!("versions" in data))
+    assert.ok(!("minimumDocumentVersion" in capabilities.interaction))
     assert.equal(capabilities.query, undefined)
     assert.deepEqual(capabilities.action, [])
     assert.deepEqual(Object.keys(capabilities.component).sort(), ["chart", "count", "detail", "metric", "placeholder", "table"])
@@ -41,11 +44,11 @@ test("editor discovery and enforcement use the same registry without granting a 
     const tools = new WorkspaceTools({ sources: [], getDataset: () => undefined, signal: new AbortController().signal })
     const result = tools.run("list_workspace_capabilities", { category: "edit" })
     assert.ok(result.ok)
-    assert.deepEqual(result.data, { versions: [1, 2], capabilities: { edit: editCatalog } })
+    assert.deepEqual(result.data, { capabilities: { edit: editCatalog } })
     assert.deepEqual(Object.keys(editCatalog.blocks).sort(), Object.keys(workspaceBlockCapabilities).sort())
     const chart = { id: "c", type: "chart", title: "图表", queryId: "q", chartType: "line", xField: "x", yField: "y" } as const
     const detail = { type: "detail", id: "d", title: "详情", queryId: "q", rowFrom: { componentId: "t", keyField: "id" } } as const
-    const doc = { version: 2, title: "列表", description: "", components: [detail], queries: [] } as Extract<WorkspaceDocument, { version: 2 }>
+    const doc = { version: 2, title: "列表", description: "", components: [detail], queries: [] } as WorkspaceDocument
     assert.equal(compileViewPlan(doc, { actions: [{ kind: "update", targetId: "d", aspect: "query" }] }), undefined)
     assert.equal(compileViewPlan(doc, { actions: [{ kind: "remove", targetId: "d" }] }), undefined)
     assert.equal(compileViewPlan(doc, { actions: [{ kind: "move", targetId: "d" }] })?.kind, "question")

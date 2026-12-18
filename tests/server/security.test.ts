@@ -1,4 +1,5 @@
-import { assistantInput, finishDraft, toolCall } from "../fixtures/assistant-input.js"
+import { fixtureServiceId, providerInput } from "../fixtures/model-service.js"
+import { assistantInput, toolCall } from "../fixtures/assistant-input.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { strict as assert } from "node:assert"
 import { createServer } from "node:http"
@@ -13,7 +14,7 @@ import { createStorage } from "../../server/storage.js"
 import { AuthStore } from "../../server/auth/store.js"
 import { SessionService } from "../../server/auth/session.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
-import { createFixture, documentFor, TEST_PASSWORD, TEST_USERNAME, WRITE_HEADERS } from "./fixture.js"
+import { createFixture, documentFor, tablePreview, TEST_PASSWORD, TEST_USERNAME, WRITE_HEADERS } from "./fixture.js"
 
 test("parallel failed logins are rate-limited without exposing protected routes", async (t) => {
   const { app } = await createFixture(t)
@@ -86,11 +87,11 @@ test("multiple SQLite sources stay isolated and workspace references prevent del
   const first = documentFor(firstId).queries[0]!
   const second = documentFor(secondId).queries[0]!
 
-  const query = async (input: object) => app.inject({
+  const query = async (input: typeof first) => app.inject({
     method: "POST",
     url: "/api/workspaces/preview",
     headers: { ...WRITE_HEADERS, cookie },
-    payload: input,
+    payload: tablePreview(input),
   })
   const [firstResult, secondResult] = await Promise.all([query(first), query(second)])
   assert.equal(firstResult.statusCode, 200)
@@ -158,14 +159,15 @@ test("encrypted settings reject tampering, malformed values and the wrong key", 
   assert.throws(() => codec.open(parts.join(":")))
 })
 
-test("existing v1 encrypted settings remain readable", () => {
+test("the settings codec validates the current AES-GCM envelope against an independent encoder", () => {
   const key = randomBytes(32)
   const iv = randomBytes(12)
   const cipher = createCipheriv("aes-256-gcm", key, iv)
-  const plaintext = JSON.stringify({ apiKey: "legacy-test-key" })
+  const plaintext = JSON.stringify({ apiKey: "fixture-key" })
   const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()])
-  const legacy = ["v1", iv.toString("base64"), cipher.getAuthTag().toString("base64"), ciphertext.toString("base64")].join(":")
-  assert.deepEqual(new SecretCodec(key).open(legacy), { apiKey: "legacy-test-key" })
+  const envelope = ["v1", iv.toString("base64"), cipher.getAuthTag().toString("base64"), ciphertext.toString("base64")].join(":")
+  assert.deepEqual(new SecretCodec(key).open(envelope), { apiKey: "fixture-key" })
+  assert.throws(() => new SecretCodec(key).open(envelope.replace(/^v1:/, "v0:")))
 })
 
 test("an existing data directory is not silently re-keyed when its master key is missing", async (t) => {
@@ -260,14 +262,14 @@ test("AI requests protect filter values and reject invalid or unselected data so
       authorizations.push(request.headers.authorization)
       const payload = JSON.parse(body) as { messages: { role: string; content: string }[] }
       const userMessage = payload.messages.find((message) => message.role === "user")
-      const { results } = JSON.parse(userMessage!.content)
+      const { purpose, results } = JSON.parse(userMessage!.content)
       const send = (step: unknown) => {
         response.writeHead(200, { "content-type": "application/json" })
         response.end(JSON.stringify(chatToolReply(step, "assistant_step")))
       }
+      if (purpose === "edit_plan") return send(toolCall("plan_workspace", { actions: [{ kind: "workspace", aspect: "title" }] }))
       if (!results.length) return send(toolCall("describe_workspace", {}))
-      if (results.length === 2) return send(finishDraft("r2"))
-      const context = { current: results[0].data }
+      const context = { current: { ...results[0].data, title: "Records overview" } }
       if (mode === "move-token") context.current.queries[0]!.filters[0]!.field = "status"
       if (mode === "move-source") context.current.queries[0]!.datasourceId = secondId
       if (mode === "move-table") context.current.queries[0]!.table = "other_records"
@@ -287,16 +289,16 @@ test("AI requests protect filter values and reject invalid or unselected data so
 
   const invalidUrl = await app.inject({
     method: "PUT",
-    url: "/api/settings/ai",
+    url: "/api/settings/ai/providers",
     headers: { ...WRITE_HEADERS, cookie },
-    payload: { baseUrl: "not-a-url", model: "test", apiKey: "private-key" },
+    payload: providerInput({ baseUrl: "not-a-url", model: "test", apiKey: "private-key" }),
   })
   assert.equal(invalidUrl.statusCode, 400)
   const settings = await app.inject({
     method: "PUT",
-    url: "/api/settings/ai",
+    url: "/api/settings/ai/providers",
     headers: { ...WRITE_HEADERS, cookie },
-    payload: { baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "test", apiKey: "private-key" },
+    payload: providerInput({ baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "test", apiKey: "private-key" }),
   })
   assert.equal(settings.statusCode, 200)
   assert.ok(!settings.body.includes("private-key"))
@@ -308,10 +310,11 @@ test("AI requests protect filter values and reject invalid or unselected data so
     url: "/api/assistant/turns",
     headers: { ...WRITE_HEADERS, cookie },
     payload: assistantInput({ ...body, current: workspaceDocumentSchema.parse(body.current) },
-      { provider: "custom", serviceId: "custom", modelId: "test", serviceRevision: 1 }),
+      { provider: "custom", serviceId: fixtureServiceId, modelId: "test", serviceRevision: 1 }),
   })
-  const valid = await generate({ instruction: "Adjust the view", datasourceIds: [firstId], current })
+  const valid = await generate({ instruction: "Rename this workspace to Records overview", datasourceIds: [firstId], current })
   assert.equal(valid.statusCode, 200, valid.body)
+  assert.equal(valid.json().blocks[0].document.title, "Records overview")
   assert.equal(valid.json().blocks[0].document.queries[0].filters[0].value, "sensitive-filter-value")
   assert.equal(received.length, 3)
   assert.equal(paths[0], "/v1/chat/completions")
@@ -377,9 +380,9 @@ test("AI provider failures are bounded, never retried, and never expose provider
   assert.ok(address && typeof address === "object")
   await app.inject({
     method: "PUT",
-    url: "/api/settings/ai",
+    url: "/api/settings/ai/providers",
     headers: { ...WRITE_HEADERS, cookie },
-    payload: { baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "test", apiKey: "private-key" },
+    payload: providerInput({ baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "test", apiKey: "private-key" }),
   })
 
   for (const nextMode of ["failure", "oversized", "redirect"] as const) {
@@ -390,7 +393,7 @@ test("AI provider failures are bounded, never retried, and never expose provider
       url: "/api/assistant/turns",
       headers: { ...WRITE_HEADERS, cookie },
       payload: assistantInput({ instruction: "Show records", datasourceIds: [sourceId] },
-        { provider: "custom", serviceId: "custom", modelId: "test", serviceRevision: 1 }),
+        { provider: "custom", serviceId: fixtureServiceId, modelId: "test", serviceRevision: 1 }),
     })
     assert.equal(result.statusCode, 502, nextMode)
     assert.equal(calls, previousCalls + 1, `${nextMode} must not be retried`)

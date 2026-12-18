@@ -6,7 +6,7 @@ import { queryDatasetInputSchema } from "../../server/ai/schemas/workspace-tool-
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { resolveQueryTable } from "../../server/datasources/query-binding.js"
 import { workspaceOperationsSchema } from "../../server/workspaces/editing/schemas/operations.js"
-import { storedWorkspaceDocumentSchema } from "../../server/workspaces/schemas/stored-document.js"
+import { storedWorkspaceDocumentSchema } from "../../shared/schemas/workspace-response.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { transformFingerprint } from "../../server/workspaces/transform-policy.js"
 import { transformDigest } from "../../server/workspaces/transform-store.js"
@@ -14,8 +14,8 @@ import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import {
     TRANSFORM_HEADER, TRANSFORM_PROTOCOL, transformBindingSchema, transformSourceSchema, transformSpecSchema,
 } from "../../shared/schemas/browser-transform.js"
-import { workspaceDocumentSchema, workspaceProposalSchema, workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
-import { VERSION_DISPLAY_HEADER, VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
+import { workspaceDocumentSchema, workspaceProposalSchema } from "../../shared/schemas/workspace.js"
+import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
 import { assistantInput, finishDraft, type MockContext, scriptedDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
@@ -75,17 +75,18 @@ test("transform specifications and server-bound descriptors have separate strict
     }
 })
 
-test("only persisted single-value snapshots with an exact target slot can omit their redundant inputs", () => {
+test("stored scripts use the current descriptor and never accept or hash positional input slots", () => {
     const current = binding()
     const legacy = { ...current, inputs: inputs("name") }
     const snapshot = (item: object) => doc({ ...table, transforms: [item] })
-    const normalized = storedWorkspaceDocumentSchema.parse(snapshot(legacy))
-    assert.deepEqual(normalized, workspaceV2DocumentSchema.parse(snapshot(current)))
-    assert.deepEqual(legacy.inputs, inputs("name"))
-    assert.equal(workspaceV2DocumentSchema.safeParse(snapshot(legacy)).success, false)
-    const sealed = { version: 1, kind: "browser-js", target: "name", scope: "value", inputs: legacy.inputs, output: "text" }
-    const bytes = JSON.stringify(["quickjs-sync-v1", sealed, "opaque-content"])
-    assert.equal(transformDigest(transformSpecSchema.parse(spec), "opaque-content"), createHash("sha256").update(bytes).digest("base64url"))
+    assert.deepEqual(storedWorkspaceDocumentSchema.parse(snapshot(current)), workspaceDocumentSchema.parse(snapshot(current)))
+    assert.equal(storedWorkspaceDocumentSchema.safeParse(snapshot(legacy)).success, false)
+    assert.equal(workspaceDocumentSchema.safeParse(snapshot(legacy)).success, false)
+    for (const scope of ["value", "row", "page"]) {
+        const parsed = transformSpecSchema.parse({ ...spec, scope })
+        const bytes = JSON.stringify(["quickjs-sync", TRANSFORM_PROTOCOL, parsed, "opaque-content"])
+        assert.equal(transformDigest(parsed, "opaque-content"), createHash("sha256").update(bytes).digest("base64url"))
+    }
     for (const patch of [
         { scope: "row" }, { scope: "page" }, { inputs: [] }, { inputs: inputs("status") }, { inputs: inputs("name", "status") },
         { inputs: [{ slot: "v2", field: "name" }] }, { inputs: [{ slot: "v1", field: "name", sourceId: datasourceId }] },
@@ -93,7 +94,7 @@ test("only persisted single-value snapshots with an exact target slot can omit t
     ]) assert.equal(storedWorkspaceDocumentSchema.safeParse(snapshot({ ...legacy, ...patch })).success, false, JSON.stringify(patch))
 })
 
-test("only supported v2 component targets can own bindings and model descriptions omit them", () => {
+test("only supported component targets can own bindings and model descriptions omit them", () => {
     const permitted = [
         { ...table, transforms: [binding()] },
         { ...detail, transforms: [binding(row)] },
@@ -113,16 +114,15 @@ test("only supported v2 component targets can own bindings and model description
         const add = (component: object) => ({ operations: [{ type: "component.add", component }] })
         assert.ok(workspaceOperationsSchema.safeParse(add(plain)).success)
         assert.equal(workspaceOperationsSchema.safeParse(add(item)).success, false)
-        if (item.type === "chart") continue
-        assert.ok(workspaceDocumentSchema.safeParse({ ...doc(plain), version: 1 }).success)
+        assert.equal(workspaceDocumentSchema.safeParse({ ...doc(plain), version: 1 }).success, false)
         assert.equal(workspaceDocumentSchema.safeParse({ ...doc(item), version: 1 }).success, false)
     }
     for (const item of [
         { ...base, id: "count", type: "count" },
         { id: "hint", type: "placeholder", title: "说明", description: "待接入" },
     ]) {
-        assert.ok(workspaceV2DocumentSchema.safeParse(doc(table, item)).success)
-        assert.equal(workspaceV2DocumentSchema.safeParse(doc(table, { ...item, transforms: [binding()] })).success, false)
+        assert.ok(workspaceDocumentSchema.safeParse(doc(table, item)).success)
+        assert.equal(workspaceDocumentSchema.safeParse(doc(table, { ...item, transforms: [binding()] })).success, false)
     }
 })
 
@@ -138,7 +138,7 @@ test("bindings support independent siblings but reject hidden targets, conflicti
         { ...table, transforms: [binding(row), status] },
         { ...table, transforms: [binding(row)], columns: [{ field: "status", hidden: true }] },
         { ...withPlan("status"), transforms: [binding(row)] },
-    ]) assert.ok(workspaceV2DocumentSchema.safeParse(doc(item)).success)
+    ]) assert.ok(workspaceDocumentSchema.safeParse(doc(item)).success)
     for (const item of [
         { ...table, transforms: [name, binding()] },
         { ...table, transforms: [binding({ target: "other" })] },
@@ -153,12 +153,12 @@ test("bindings support independent siblings but reject hidden targets, conflicti
         { ...chart, transforms: [status] },
         { ...chart, transforms: [binding({ output: "number" })] },
         { ...chart, transforms: [binding({ ...numeric, output: "text" })] },
-    ]) assert.equal(workspaceV2DocumentSchema.safeParse(doc(item)).success, false, JSON.stringify(item))
+    ]) assert.equal(workspaceDocumentSchema.safeParse(doc(item)).success, false, JSON.stringify(item))
     const configured = { ...table, transforms: [name] }
-    assert.equal(workspaceV2DocumentSchema.safeParse(doc(configured, { ...detail, transforms: [name] })).success, false)
+    assert.equal(workspaceDocumentSchema.safeParse(doc(configured, { ...detail, transforms: [name] })).success, false)
     const many = Array.from({ length: 17 }, (_, i) => ({ ...table, id: "t" + i, transforms: [binding()] }))
-    assert.ok(workspaceV2DocumentSchema.safeParse(doc(...many.slice(0, 16))).success)
-    assert.equal(workspaceV2DocumentSchema.safeParse(doc(...many)).success, false)
+    assert.ok(workspaceDocumentSchema.safeParse(doc(...many.slice(0, 16))).success)
+    assert.equal(workspaceDocumentSchema.safeParse(doc(...many)).success, false)
 })
 
 const catalog = [{ name: query.table, columns: query.fields.map((name) => ({ name, type: "TEXT" })) }]
@@ -181,18 +181,18 @@ test("query tools, mixed edit batches and full model drafts cannot inject privat
         { type: "table.columns", componentId: table.id, columns: [{ ...column, transforms }] },
     ]) assert.equal(workspaceOperationsSchema.safeParse({ operations: [rename, invalid] }).success, false)
 
-    const current = workspaceV2DocumentSchema.parse(doc(table))
+    const current = workspaceDocumentSchema.parse(doc(table))
     const proposed = { ...table, columns: [column] }
     for (const mode of ["create", "replace"] as const) {
         const task = { current: mode === "replace" ? current : undefined, instruction: "姓名列宽改为 180", datasourceIds: [datasourceId] }
         const propose = (item: object) => scriptedDraft(sources, task, mode, () => doc(item), query.table)
-        assert.deepEqual(await propose(proposed), workspaceV2DocumentSchema.parse(doc(proposed)))
+        assert.deepEqual(await propose(proposed), workspaceDocumentSchema.parse(doc(proposed)))
         await assert.rejects(propose({ ...proposed, transforms }), { reason: "ai_invalid_workspace" })
     }
 })
 
 test("ordinary AI edits preserve the hidden binding and cannot transfer it to a replacement component", async () => {
-    const current = workspaceV2DocumentSchema.parse(doc({ ...table, transforms: [binding(row)] }, detail))
+    const current = workspaceDocumentSchema.parse(doc({ ...table, transforms: [binding(row)] }, detail))
     const component = current.components[0]
     const records = current.queries[0]!
     assert.ok(component?.type === "table" && component.transforms?.[0])
@@ -217,12 +217,12 @@ test("ordinary AI edits preserve the hidden binding and cannot transfer it to a 
         const blocks = await assistant.turn({ ...assistantInput(task), editor }, { ...turnOptions, transformProtocol: true })
         return blocks.find((block) => block.kind === "draft")?.document
     }
-    const expected = workspaceV2DocumentSchema.parse(doc({ ...rename, transforms: [privateBinding] }, detail))
+    const expected = workspaceDocumentSchema.parse(doc({ ...rename, transforms: [privateBinding] }, detail))
     assert.deepEqual(await propose(rename), expected)
     await assert.rejects(propose({ ...rename, id: "another" }), { reason: "ai_invalid_workspace" })
     await assert.rejects(propose({ ...rename, transforms: [privateBinding] }), { reason: "ai_invalid_workspace" })
     const hidden = { ...rename, columns: [{ field: "status", hidden: true }] }
-    assert.deepEqual(await propose(hidden), workspaceV2DocumentSchema.parse(doc({ ...hidden, transforms: [privateBinding] }, detail)))
+    assert.deepEqual(await propose(hidden), workspaceDocumentSchema.parse(doc({ ...hidden, transforms: [privateBinding] }, detail)))
     await assert.rejects(propose({ ...rename, columns: [{ field: "name", hidden: true }] }), { reason: "ai_invalid_workspace" })
     await assert.rejects(propose({ type: "component.remove", componentId: component.id }, "operations"), { reason: "ai_invalid_workspace" })
     assert.equal(component.title, table.title)
@@ -234,9 +234,9 @@ test("ordinary HTTP writes and previews cannot smuggle descriptors even with a n
     const source = await createSource(cookie, "空表", createSqliteFile("empty", []))
     const headers = { ...WRITE_HEADERS, cookie }
     const path = "/api/workspaces"
-    const document = workspaceV2DocumentSchema.parse({ ...documentFor(source), version: 2 })
+    const document = workspaceDocumentSchema.parse({ ...documentFor(source), version: 2 })
     const injected = { ...document, components: [{ ...table, transforms: [binding()] }] }
-    assert.ok(workspaceV2DocumentSchema.safeParse(injected).success)
+    assert.ok(workspaceDocumentSchema.safeParse(injected).success)
     const created = await app.inject({ method: "POST", url: path, headers, payload: document })
     assert.equal(created.statusCode, 201, created.body)
     const { id, revision } = created.json<{ id: string; revision: number }>()
@@ -275,8 +275,8 @@ test("negotiation gates saved and historical reads without authorizing moves, re
     const { app, storage, login, createSource, createSqliteFile } = await createFixture(t)
     const cookie = await login()
     const source = await createSource(cookie, "空表", createSqliteFile("empty", []))
-    const plain = workspaceV2DocumentSchema.parse({ ...documentFor(source), version: 2 })
-    const document = workspaceV2DocumentSchema.parse({ ...plain, components: [{ ...table, transforms: [binding()] }] })
+    const plain = workspaceDocumentSchema.parse({ ...documentFor(source), version: 2 })
+    const document = workspaceDocumentSchema.parse({ ...plain, components: [{ ...table, transforms: [binding()] }] })
     const current = document.components[0]
     const records = document.queries[0]!
     assert.ok(current?.type === "table" && current.transforms?.[0])
@@ -303,12 +303,15 @@ test("negotiation gates saved and historical reads without authorizing moves, re
         assert.equal(rejected.json().code, reason, rejected.body)
         assert.ok(!rejected.body.includes(digest))
     }
-    for (const requestHeaders of [old, ...["1", "2", "3"].map((version) => ({ ...old, [TRANSFORM_HEADER]: version }))]) {
-        for (const path of [url, "/api/workspaces"]) {
-            const response = await app.inject({ method: "GET", url: path, headers: requestHeaders })
-            assert.equal(response.statusCode, 409)
-            assert.ok(!response.body.includes(digest))
-        }
+    for (const requestHeaders of [old, ...["1", "2", "3", "4"].map((version) => ({ ...old, [TRANSFORM_HEADER]: version }))]) {
+        const response = await app.inject({ method: "GET", url, headers: requestHeaders })
+        assert.equal(response.statusCode, 409)
+        assert.ok(!response.body.includes(digest))
+        const list = await app.inject({ method: "GET", url: "/api/workspaces", headers: requestHeaders })
+        assert.equal(list.statusCode, 200)
+        assert.equal(list.json()[0].id, id)
+        assert.doesNotMatch(list.body, /"document"|"transforms"/)
+        assert.ok(!list.body.includes(digest))
         assert.equal((await app.inject({ method: "POST", url: url + "/query", headers: requestHeaders, payload: query })).statusCode, 409)
         assert.equal((await app.inject({ method: "PUT", url, headers: requestHeaders, payload: rename })).statusCode, 409)
     }
@@ -332,7 +335,7 @@ test("negotiation gates saved and historical reads without authorizing moves, re
     assert.equal(success.statusCode, 200, success.body)
     assert.deepEqual(success.json().document, rename.document)
     const target = { revision: revision + 1, targetRevision: revision }
-    const historyHeaders = { ...old, [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: randomUUID() }
+    const historyHeaders = { ...old, [VERSION_READ_HEADER]: randomUUID() }
     for (const kind of ["preview", "query"]) {
         const path = url + "/versions/" + kind
         const payload = kind === "preview" ? target : { ...target, componentId: table.id }

@@ -69,7 +69,25 @@ export default async function communityNavigation(page, origin) {
     await page.getByText(/当前输入已保留/).waitFor()
     await roundTrip("尚未生成的普通文字")
     await prompt.fill("查看记录")
-    await build(true)
+    // A newly created workspace already contains unsaved work while the editor chunk is in flight.
+    const editor = Promise.withResolvers()
+    await page.route("**/assets/workspace-editor-*.js", async route => {
+        await editor.promise
+        await route.abort("failed")
+    }, { times: 1 })
+    try {
+        await build(true)
+        await page.getByText("正在加载工作台编辑器…", { exact: true }).waitFor()
+        await checkUnload(true)
+        await button("数据源").click()
+        await dialog.getByRole("button", { name: "继续编辑" }).click()
+        await dialog.waitFor({ state: "hidden" })
+    } finally {
+        editor.resolve()
+    }
+    await button("重新加载编辑器").waitFor()
+    await checkUnload(true)
+    await button("重新加载编辑器").click()
     await button("保存工作台").waitFor()
     await checkUnload(true)
     await button("退出登录").click()

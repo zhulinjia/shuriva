@@ -39,8 +39,8 @@
 | --- | --- | --- |
 | [应用装配](../../server/application.ts)、[路由表](../../server/routes/index.ts)、[HTTP 访问校验](../../server/http/request-access.ts) | 统一挂载 API、会话和来源检查 | 在装配处注入能力目录与用例。沿用现有认证、请求来源和禁止缓存规则，执行前再次授权 |
 | [工具目录](../../server/ai/workspace-tools.ts)、[能力说明](../../server/ai/tools/list-workspace-capabilities.ts)、[候选校验](../../server/ai/candidates.ts) | 每轮限制模型可用工具，依据已观察到的结构生成草稿 | 将可绑定操作的受限描述提供给模型。保留证据、修正次数、字节和调用预算，不给执行凭证 |
-| [工作台契约](../../shared/schemas/workspace.ts)、[请求契约](../../shared/schemas/workspace-requests.ts)、[存储解码](../../server/workspaces/schemas/stored-document.ts) | 查询绑定数据源，组件绑定查询，存储解码独立 | 查询维持原结构。v2 增加可选的受控绑定，动作定义带版本。新建、编辑、加载、差异预览及修订冲突都要覆盖 |
-| [运行时](../../server/workspaces/runtime.ts)、[绑定校验](../../server/workspaces/runtime-validation.ts)、[已保存查询](../../server/workspaces/saved-queries.ts) | 已有同表行详情、汇总、同源多对一查找与读请求合并 | 读路径复用解析、参数校验、保存基线和查询计划。新增操作不能借用原始预览、v1 查询或合并读路径执行写入 |
+| [工作台契约](../../shared/schemas/workspace.ts)、[请求契约](../../shared/schemas/workspace-requests.ts)、[存储解码](../../shared/schemas/workspace-response.ts) | 查询绑定数据源，组件绑定查询，存储和响应复用同一份读取契约 | 查询维持原结构。v2 增加可选的受控绑定，动作定义带版本。新建、编辑、加载、差异预览及修订冲突都要覆盖 |
+| [运行时](../../server/workspaces/runtime.ts)、[绑定校验](../../server/workspaces/runtime-validation.ts)、[已保存查询](../../server/workspaces/saved-queries.ts) | 已有同表行详情、汇总、同源多对一查找与读请求合并 | 读路径复用解析、参数校验、保存基线和查询计划。组件预览和合并读取只执行查询，写入走单独的授权流程 |
 | [数据源服务](../../server/datasources/service.ts)、[编译器](../../server/datasources/query.ts)、[方言](../../server/datasources/dialects/sql.ts)、[连接资源](../../server/datasources/adapters/source-access.ts) | 按源校验、参数绑定、超时、资源释放。PostgreSQL 和 MySQL 读事务，SQLite 只读 Worker | 保留读适配器。写入必须显式启用独立的最小权限凭证和写用例，不把现有连接切到读写模式 |
 | [本地创建回执](../../server/create-operation.ts)、[文件导入](../../server/datasources/files/import-service.ts) | 回执随本地资源在同一事务提交，文件走独立快照流程 | 保留已有语义。外部业务库和 HTTP 服务无法参加本地回执事务，另建执行状态和核对流程 |
 | [工作台请求](../../src/services/api/workspaces.ts)、[组件查询](../../src/app/community/workspaces/runtime/use-workspace-component.ts) | 组件按草稿或已保存版本查询和刷新 | 读操作继续使用查询缓存。改变状态的操作只由用户事件触发，完成后刷新受影响的数据 |

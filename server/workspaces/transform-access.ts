@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from "node:crypto"
+import { createHash } from "node:crypto"
 import { TRANSFORM_TTL_MS, type TransformPauseRequest, type TransformRenewRequest,
     type TransformRunRequest, type TransformTrialRequest, type TransformSourceRequest } from "../../shared/schemas/transform-access.js"
 import type { TransformBinding } from "../../shared/schemas/browser-transform.js"
@@ -10,6 +10,7 @@ import type { WorkspaceDocument, WorkspaceRuntimeParams } from "../../shared/sch
 import type { DatasourceService } from "../datasources/service.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
 import { ServiceError } from "../errors.js"
+import { TransformSessionTickets, expired } from "./transform-session-tickets.js"
 import { assertReadEnabled } from "./bindings.js"
 import { automaticTransformInputs, browserTransformsEnabled, projectedFingerprint, type transformProjection } from "./transform-policy.js"
 import { transformDigest, type TransformStore } from "./transform-store.js"
@@ -47,10 +48,6 @@ export function transformKey(value: unknown) {
     return createHash("sha256").update(JSON.stringify(value)).digest("base64url")
 }
 
-function expired(): never {
-    throw new ServiceError("conflict", "组件数据或授权已变化，请刷新后重试。", "workspace_transform_expired")
-}
-
 function readFields(read: Read, { target, scope }: TransformBinding | TransformTrialRequest["spec"]) {
     const fields = automaticTransformInputs(read.projection, target, scope)
     // A malformed row must not silently remove a valid column from every other row.
@@ -64,48 +61,10 @@ function enabled() {
     }
 }
 
-// Random capabilities identify a single checked response, never a client-selected
-// page number or caller-supplied version preview ID. Restart invalidates them.
-class Tickets<T> {
-    readonly #items = new Map<string, { session: string; expires: number; value: T }>()
-    #cleanup?: NodeJS.Timeout
-
-    // Trial scope callbacks can retain model authorization metadata. Release
-    // them on expiry even if the user never makes another request.
-    private schedule(delay: number) {
-        this.#cleanup = setTimeout(() => {
-            this.#cleanup = undefined
-            const now = performance.now()
-            let next = Infinity
-            for (const [key, item] of this.#items) {
-                if (item.expires <= now) this.#items.delete(key)
-                else next = Math.min(next, item.expires)
-            }
-            if (next < Infinity) this.schedule(next - now)
-        }, Math.ceil(delay)).unref()
-    }
-
-    issue(session: string, value: T) {
-        const key = randomBytes(32).toString("base64url")
-        while (this.#items.size >= 256) this.#items.delete(this.#items.keys().next().value!)
-        this.#items.set(key, { session, expires: performance.now() + TRANSFORM_TTL_MS, value })
-        if (!this.#cleanup) this.schedule(TRANSFORM_TTL_MS)
-        return key
-    }
-
-    require(session: string, key: string) {
-        const entry = this.#items.get(key)
-        if (!entry || entry.session !== session || entry.expires <= performance.now()) expired()
-        return entry
-    }
-
-    consume(key: string) { this.#items.delete(key) }
-}
-
 export class TransformAccess {
-    readonly #reads = new Tickets<Read>()
-    readonly #trials = new Tickets<Trial>()
-    readonly #leases = new Tickets<Lease>()
+    readonly #reads = new TransformSessionTickets<Read>()
+    readonly #trials = new TransformSessionTickets<Trial>()
+    readonly #leases = new TransformSessionTickets<Lease>()
     readonly #approvals = new Set<string>()
 
     constructor(private readonly store: WorkspaceStore, private readonly scripts: TransformStore,
@@ -224,7 +183,7 @@ export class TransformAccess {
 
     private savedBinding(input: TransformSourceRequest) {
         const saved = this.store.requireWorkspace(input.workspaceId)
-        if (saved.revision !== input.revision || saved.document.version !== 2) expired()
+        if (saved.revision !== input.revision) expired()
         const component = saved.document.components.find((item) => item.id === input.componentId)
         const binding = component && "transforms" in component &&
             component.transforms?.find((item) => item.target === input.target && item.digest === input.digest)
@@ -259,6 +218,16 @@ export class TransformAccess {
             read.documentKey !== documentKey || read.projection.target.id !== input.componentId ||
             target !== input.spec.target || digest !== transformDigest(input.spec, input.source)) expired()
         return trial
+    }
+
+    // A copy owns its encrypted sources. Session tickets and live execution grants stay with the original.
+    copyPaused(sourceId: string, targetId: string, document: WorkspaceDocument) {
+        const bindings = transformBindings(document)
+        for (const binding of bindings) {
+            this.scripts.put(targetId, binding, this.scripts.source(sourceId, binding))
+            this.scripts.rotate(targetId, binding, true)
+        }
+        verifySources(this.scripts, targetId, bindings)
     }
 
     prepare(document: WorkspaceDocument, changes: TransformChange[], actor: TransformActor, saved?: StoredWorkspace): TransformWrite {

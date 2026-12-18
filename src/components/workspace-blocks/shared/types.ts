@@ -2,7 +2,7 @@ import type { WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspac
 import type { QueryDetails, WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import type { VersionDisplay } from "@shared/schemas/workspace-versions"
 
-type Component = Extract<WorkspaceDocument, { version: 2 }>["components"][number]
+type Component = WorkspaceDocument["components"][number]
 type Configs = { [C in Component as C["type"]]: C }
 export type BlockType = keyof Configs
 export type BlockConfig<T extends BlockType> = Configs[T]
@@ -18,6 +18,8 @@ export type QueryInspection = {
 }
 
 export type BlockResult = {
+    queryControls?: import("react").ReactNode
+    emptyMessage?: string
     inspection?: QueryInspection
     defaultHidden?: string[]
     disabledFields?: { filter: string[]; sort: string[] }

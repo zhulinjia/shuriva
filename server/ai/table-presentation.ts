@@ -2,16 +2,23 @@ import { reservedConditions, validateViewReferences } from "../../shared/schemas
 import type { WorkspaceDocument, WorkspaceTableColumn } from "../../shared/schemas/workspace.js"
 import { validateFormatReferences } from "../../shared/schemas/workspace-blocks/table-format.js"
 
+const publicProperties = new Set(["field", "label", "format", "precision", "currency", "scale", "timeZone",
+    "width", "order", "pin", "hidden", "wrap", "align", "group"])
+
+export function publicColumns(columns?: WorkspaceTableColumn[]) {
+    return columns?.map(column => Object.fromEntries(Object.entries(column).filter(([key]) => publicProperties.has(key))))
+        .filter(item => Object.keys(item).length > 1)
+}
+
 // Whole-document proposals cannot echo private literals that were omitted from the model context.
 export function retainPrivateColumns(before: WorkspaceDocument, next: WorkspaceDocument) {
-    if (before.version !== 2 || next.version !== 2) return
     for (const component of next.components) {
         if (component.type !== "table") continue
         const table = before.components.find((item) => item.id === component.id)
         if (table?.type !== "table" || table.queryId !== component.queryId) continue
         const query = next.queries.find(({ id }) => id === table.queryId)
         const previous = before.queries.find(({ id }) => id === table.queryId)
-        if (!query || !previous || query.datasourceId !== previous.datasourceId || query.table !== previous.table ||
+        if (!query || !previous || query.datasourceId !== previous.datasourceId || query.table !== previous.table || query.metricId !== previous.metricId ||
             JSON.stringify([query.lookup, query.aggregates, query.timeBucket]) !==
                 JSON.stringify([previous.lookup, previous.aggregates, previous.timeBucket])) continue
         const fixed = reservedConditions(query.filters.length, component.controls)

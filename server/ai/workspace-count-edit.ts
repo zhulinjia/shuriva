@@ -1,12 +1,15 @@
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { containingSubview } from "../../shared/workspace-subviews.js"
 import { ServiceError } from "../errors.js"
 import { countEditSchema } from "./schemas/model-output.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 
 export function prepareCountEdit(current: WorkspaceDocument | null, id: string) {
-    if (current?.version !== 2) throw new ServiceError("invalid_input", "请先打开带有计数卡的工作台。")
+    if (!current) throw new ServiceError("invalid_input", "请先打开带有计数卡的工作台。")
     const component = current.components.find((item) => item.id === id)
-    if (component?.type !== "count") throw new ServiceError("invalid_input", "请选择当前草稿中的计数卡后重试。")
+    if (component?.type !== "count" || containingSubview(current, component)) {
+        throw new ServiceError("invalid_input", "请选择当前工作台的独立计数卡后重试。")
+    }
     const query = current.queries.find((item) => item.id === component.queryId)
     if (!query) throw new ServiceError("invalid_input", "所选计数卡缺少查询绑定。")
 

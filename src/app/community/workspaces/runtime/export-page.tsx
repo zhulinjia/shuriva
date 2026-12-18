@@ -11,6 +11,7 @@ import { ApiError } from "@/services/api/http"
 import { downloadExport, prepareExport, type WorkflowTarget } from "@/services/api/workflow"
 import type { QueryContext } from "./use-workspace-component"
 import { ExportReview } from "./export-review"
+import { saveDownload } from "./save-download"
 
 type ExportScope = {
     rows: readonly WorkspaceQueryRow[]
@@ -50,18 +51,6 @@ async function selectionFor(query: WorkspaceQuery, page?: ExportScope): Promise<
     return { snapshot, indices: [...page.selected].sort((left, right) => left - right) }
 }
 
-function saveCsv(csv: Blob) {
-    const url = URL.createObjectURL(csv)
-    try {
-        const link = document.createElement("a")
-        link.href = url
-        link.download = "shuriva-page.csv"
-        link.click()
-    } finally {
-        window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-    }
-}
-
 export function ExportPage({ actionId, context, query, params, enabledActionIds, ready, page }: {
     actionId: string
     context: QueryContext
@@ -75,7 +64,7 @@ export function ExportPage({ actionId, context, query, params, enabledActionIds,
         return (
             <>
                 <span className="text-caption text-muted-foreground">
-                    {!enabledActionIds ? "预览期间不可导出。请确认工作台已保存，收起 AI 后再操作。"
+                    {!enabledActionIds ? "预览期间不可导出，请等工作台保存完成后再操作。"
                         : !enabledActionIds.includes(actionId) ? "当前未开放导出。" : "读到本页数据后可导出。"}
                 </span>
                 <Button size="sm" variant="outline" disabled>导出当前页</Button>
@@ -94,15 +83,15 @@ export function ExportPage({ actionId, context, query, params, enabledActionIds,
     )
 }
 
-function ExportButton({ target, revision, params, page }: {
+type ExportButtonProps = {
     target: WorkflowTarget
     revision: number
     params: NonNullable<ExportRequest["params"]>
     page?: ExportScope
-}) {
+}
+
+function useExportReview({ target, revision, params, page }: ExportButtonProps) {
     const [view, setView] = useState<View>({ step: "idle" })
-    const trigger = useRef<HTMLButtonElement>(null)
-    const heading = useRef<HTMLHeadingElement>(null)
     const running = useRef<AbortController | null>(null)
     useEffect(() => () => running.current?.abort(), [])
     const expiresAt = view.step === "review" && "confirmation" in view.preview && !view.limitError ? view.preview.expiresAt : undefined
@@ -150,7 +139,7 @@ function ExportButton({ target, revision, params, page }: {
             const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)])
             const csv = await downloadExport(target, view.input, view.preview, signal)
             signal.throwIfAborted()
-            saveCsv(csv)
+            saveDownload(csv, "shuriva-page.csv")
             setView({ step: "idle", message: "已发起 CSV 下载。" })
         } catch (error) {
             setView({ step: "idle", error: failure(error) })
@@ -162,6 +151,14 @@ function ExportButton({ target, revision, params, page }: {
     function close() {
         if (view.step === "review" && !running.current) setView({ step: "idle" })
     }
+    return { view, prepare, confirm, close }
+}
+
+function ExportButton(props: ExportButtonProps) {
+    const { page, params, target } = props
+    const { view, prepare, confirm, close } = useExportReview(props)
+    const trigger = useRef<HTMLButtonElement>(null)
+    const heading = useRef<HTMLHeadingElement>(null)
     const selected = page?.selected.length
     const review = "preview" in view ? view : undefined
     return (

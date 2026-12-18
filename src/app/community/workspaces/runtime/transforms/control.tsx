@@ -22,7 +22,6 @@ export function TransformControl({ context, componentId, params, ready, display,
     const [open, setOpen] = useState(false)
     const trigger = useRef<HTMLButtonElement>(null)
     const { document, scope } = context
-    if (document.version !== 2) return
     const component = document.components.find((item) => item.id === componentId)
     if (!component || component.type === "placeholder" || component.type === "count" || containingSubview(document, component)) return
     if (scope.kind === "version") {

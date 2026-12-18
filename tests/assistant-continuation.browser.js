@@ -2,20 +2,21 @@ import assert from "node:assert/strict"
 
 async function addAlternateModel(page, origin, headers) {
     const endpoint = origin + "/api/settings/ai/providers"
-    const { providers } = await (await page.request.get(endpoint)).json()
-    const { baseUrl, defaultModel, models, revision } = providers.find((profile) => profile.serviceId === "custom")
+    const { providers, activeServiceId } = await (await page.request.get(endpoint)).json()
+    const { serviceId, serviceName, baseUrl, defaultModel, models, revision } = providers.find((profile) => profile.serviceId === activeServiceId)
     const response = await page.request.put(endpoint, {
         headers, data: {
-            provider: "custom", baseUrl, defaultModel, revision,
+            provider: "custom", serviceId, serviceName, baseUrl, defaultModel, revision,
             models: [...models, { id: "test-alt-model", label: "备用模型", enabled: true }],
         },
     })
     assert.ok(response.ok())
+    return serviceId
 }
 
-async function checkModelChange(page, { prompt, button, requests, send }) {
+async function checkModelChange(page, { serviceId, prompt, button, requests, send }) {
     const chooser = page.getByLabel("生成模型", { exact: true })
-    const alternate = JSON.stringify({ provider: "custom", serviceId: "custom", modelId: "test-alt-model" })
+    const alternate = JSON.stringify({ provider: "custom", serviceId, modelId: "test-alt-model" })
     const goal = "做一张订单表"
     const continuing = page.getByText(`继续原需求「${goal}」`, { exact: true })
     await send(goal)
@@ -62,7 +63,7 @@ export default async function continuation(page, origin) {
     const headers = { origin, "x-shuriva-request": "1" }
     const login = await page.request.post(origin + "/api/auth/login", { headers, data: { username: "admin", password: "shuriva" } })
     assert.ok(login.ok())
-    await addAlternateModel(page, origin, headers)
+    const serviceId = await addAlternateModel(page, origin, headers)
     const { catalogPath } = await info()
     const catalog = await page.request.post(origin + "/api/datasources", {
         headers, data: { name: "验收目录", engine: "sqlite", config: { path: catalogPath } },
@@ -162,7 +163,7 @@ export default async function continuation(page, origin) {
         choices: [{ label: "付款日" }, { label: "下单日" }], choicesRef: afterManual.choicesRef,
     })
     await button("清除选择").click()
-    await checkModelChange(page, { prompt, button, requests, send })
+    await checkModelChange(page, { serviceId, prompt, button, requests, send })
     await send("列出这些表")
     await button("下一页").waitFor()
     assert.equal(requests.at(-1).continuation, undefined)

@@ -4,7 +4,8 @@ import { identifier, WORKSPACE_QUERY_FIELD_LIMIT } from "./table-query.js"
 import type { WorkspaceDocument, WorkspaceQuery } from "./workspace.js"
 
 export const TRANSFORM_HEADER = "x-shuriva-transforms"
-export const TRANSFORM_PROTOCOL = "4"
+// Changing entry semantics invalidates previous approvals and source digests.
+export const TRANSFORM_PROTOCOL = "5"
 export const transformLimits = {
     sources: 16, sourceBytes: 16_384, documentBytes: 65_536, inputs: WORKSPACE_QUERY_FIELD_LIMIT,
     inputBytes: 524_288, outputBytes: 262_144, textBytes: 4096, rows: 200,
@@ -28,13 +29,13 @@ export const transformBindingSchema = transformSpecSchema.safeExtend({
 export type TransformBinding = z.infer<typeof transformBindingSchema>
 export const transformShape = { transforms: z.array(transformBindingSchema).min(1).max(transformLimits.sources).optional() }
 
-type Component = Extract<WorkspaceDocument, { version: 2 }>["components"][number]
+type Component = WorkspaceDocument["components"][number]
 export function hasTransforms(document: WorkspaceDocument) {
-    return document.version === 2 && document.components.some((item) => "transforms" in item && item.transforms?.length)
+    return document.components.some((item) => "transforms" in item && item.transforms?.length)
 }
 
 export function chartSupportsTransforms(chart: Extract<Component, { type: "chart" }>) {
-    return !chart.analysis && !chart.links && (!chart.time?.unit || chart.time.unit === "day")
+    return !chart.analysis && (!chart.time?.unit || chart.time.unit === "day")
 }
 
 // All projected chart fields may be read. Only supported axes can be transformed.
@@ -60,7 +61,7 @@ export function transformAllowed(component: Component, query: WorkspaceQuery, sp
 // A script only sees raw query outputs. Another script's target never becomes an input.
 export function transformFieldAllowed(component: Component, query: WorkspaceQuery, target: string, field: string) {
     if (component.type === "placeholder" || component.type === "count" || component.queryId !== query.id) return false
-    if (!query.fields.includes(field)) return false
+    if (query.api || !query.fields.includes(field)) return false
     if (field !== target && component.transforms?.some((other) => other.target === field)) return false
     const column = component.type === "table" && component.columns?.find((c) => c.field === field)
     return !column || (!column.hidden && !column.displayPlan)

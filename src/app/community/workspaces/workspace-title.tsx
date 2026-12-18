@@ -1,25 +1,14 @@
 import { useId, useLayoutEffect, useRef } from "react"
 import { Check, Pencil, X } from "lucide-react"
-import { workspaceV2DocumentSchema } from "@shared/schemas/workspace"
+import { workspaceDocumentSchema } from "@shared/schemas/workspace"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 
 export type TitleEdit = { value: string | null; setValue: (value: string | null) => void }
 
-export function WorkspaceTitle({
-    title,
-    disabled,
-    edit,
-    onApply,
-}: {
-    title: string
-    disabled: boolean
-    edit: TitleEdit
-    onApply: (title: string) => void
-}) {
+function useTitleFocus(edit: TitleEdit) {
     const button = useRef<HTMLButtonElement>(null)
     const input = useRef<HTMLInputElement>(null)
-    const errorId = useId()
     const editing = edit.value !== null
     useLayoutEffect(() => {
         if (editing) {
@@ -32,6 +21,23 @@ export function WorkspaceTitle({
         edit.setValue(null)
         requestAnimationFrame(() => button.current?.focus())
     }
+
+    return { button, input, close }
+}
+
+export function WorkspaceTitle({
+    title,
+    disabled,
+    edit,
+    onApply,
+}: {
+    title: string
+    disabled: boolean
+    edit: TitleEdit
+    onApply: (title: string) => void
+}) {
+    const { button, input, close } = useTitleFocus(edit)
+    const errorId = useId()
 
     if (edit.value === null) {
         return (
@@ -53,7 +59,7 @@ export function WorkspaceTitle({
         )
     }
 
-    const name = workspaceV2DocumentSchema.shape.title.safeParse(edit.value)
+    const name = workspaceDocumentSchema.shape.title.safeParse(edit.value)
     const error = name.success ? undefined : edit.value.trim() ? "工作台标题不能超过 120 个字符。" : "请输入工作台标题。"
     return (
         <form

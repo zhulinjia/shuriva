@@ -1,30 +1,11 @@
 import type { WorkspaceDocument, WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
 import { ReadActionCatalog } from "../actions/read-catalog.js"
-import { assertReadEnabled } from "./bindings.js"
 import { assertTransformProtocol } from "./transform-policy.js"
 import { SharedReads } from "./shared-reads.js"
 import type { ActionTarget, ComponentReadOptions, WorkspaceSources } from "./runtime.js"
 import { ServiceError } from "../errors.js"
 import { readComponentResult } from "./query-result.js"
 import type { WorkspaceStore } from "./store.js"
-
-export async function executeLegacyWorkspaceQuery(
-    workspaces: SavedStore, sources: Pick<WorkspaceSources, "execute">, catalog: ReadActionCatalog,
-    id: string, queryId: string, signal?: AbortSignal,
-) {
-    assertReadEnabled(catalog)
-    const { document, revision } = workspaces.requireWorkspace(id)
-    if (document.version !== 1) {
-        throw new ServiceError("invalid_input", "当前工作台需要按组件运行查询。", "workspace_component_required")
-    }
-    const query = document.queries.find((item) => item.id === queryId)
-    if (!query) throw new ServiceError("not_found", "Query not found")
-    // GET clients supply no revision. Pin the version observed at the start of this request.
-    const rows = await sources.execute(query, "rows", { signal })
-    assertReadEnabled(catalog)
-    assertWorkspaceRevision(workspaces.revision(id), revision)
-    return rows
-}
 
 export function assertWorkspaceRevision(actual: number | undefined, expected: number): void {
     if (actual !== expected) {

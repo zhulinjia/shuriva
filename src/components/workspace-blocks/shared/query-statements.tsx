@@ -1,15 +1,16 @@
 import { useEffect, useEffectEvent, useState } from "react"
 import { Check, Copy } from "lucide-react"
 import type { QueryDetails } from "@shared/schemas/workspace-results"
+import { isApiEngine } from "@shared/schemas/datasource"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import type { QueryInspection } from "./types"
 
-const engines = { file: "文件 · SQLite", sqlite: "SQLite", mysql: "MySQL", postgresql: "PostgreSQL" }
+const engines = { file: "文件 · SQLite", sqlite: "SQLite", mysql: "MySQL", postgresql: "PostgreSQL", rest: "REST API", graphql: "GraphQL" }
 const modes = { count: "统计符合条件的记录数", tableTotal: "统计分页前的总条数", rows: "读取当前结果" }
 const features = {
     custom: "自定义查询", group: "分组或聚合", distinct: "去重", filters: "条件筛选", sort: "排序",
-    link: "图表联动", related: "关联记录", selection: "选中行", lookup: "关联字段",
+    link: "图表明细", related: "关联记录", selection: "选中行", lookup: "关联字段",
 }
 const types = { string: "文本", number: "数值", boolean: "布尔值", null: "空值" }
 
@@ -35,14 +36,14 @@ function Statement({ detail, source }: { detail: QueryDetails; source?: string }
     return <div className="min-w-0 space-y-4">
         <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 wrap-anywhere">
             <dt className="text-muted-foreground">数据源</dt><dd>{[source, engines[engine]].filter(Boolean).join(" · ")}</dd>
-            <dt className="text-muted-foreground">主表</dt><dd>{table}</dd>
+            <dt className="text-muted-foreground">{isApiEngine(engine) ? "接口" : "主表"}</dt><dd>{table}</dd>
             <dt className="text-muted-foreground">查询说明</dt><dd>{[modes[mode], ...detail.features.map(key => features[key])].join(" · ")}</dd>
             {page && <><dt className="text-muted-foreground">读取范围</dt>
                 <dd>从第 {page.offset + 1} 条开始，最多显示 {page.limit} 条
                     {page.extraRow && <p className="mt-1 text-xs text-muted-foreground">多读取 1 条，用于判断是否还有数据。</p>}
                 </dd></>}
         </dl>
-        {!sql ? <p role="status" className="rounded-lg bg-muted p-3 text-muted-foreground">
+        {isApiEngine(engine) ? null : !sql ? <p role="status" className="rounded-lg bg-muted p-3 text-muted-foreground">
             查询包含受保护的字段或行范围，已隐藏 SQL 和参数。
         </p> : <>
             <div className="space-y-2">

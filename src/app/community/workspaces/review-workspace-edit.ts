@@ -1,14 +1,25 @@
-import { describeWidthChange } from "@shared/workspace-layout"
-import { describeColumnStyle, losesTableSettings } from "./table-edit-review"
+import { operationChanges, queryBindingChange } from "@shared/workspace-binding-changes"
+import { describeLayoutChange } from "@shared/workspace-layout"
+import { reviewColumns, losesTableSettings } from "./table-edit-review"
 import { displayEdit } from "./display-feedback"
-import { columnChanges, tableFormatLabels as columnFormats } from "@shared/table-presentation"
 import type { ActionBinding } from "@shared/schemas/action-binding"
-import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery, WorkspaceTableColumn } from "@shared/schemas/workspace"
+import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspace"
 import { countDraftChanges } from "./count-draft-changes"
 import { statisticDraftChanges } from "./statistic-draft-changes"
 import { describeChart, describeFilters, describeGrouping, describeRowsFrom } from "@/components/workspace-blocks/shared/query-description"
 
 export type EditReview = { changes: string[]; apply: () => void; description?: string }
+
+// Compare the rest of the document, including the owner, siblings, query bindings and order.
+export function leavesSubview(before: WorkspaceDocument, after: WorkspaceDocument, id: string) {
+    const child = before.components.find(c => c.id === id)
+    if (child?.type !== "table") return true
+    const outside = (doc: WorkspaceDocument) => JSON.stringify({
+        ...doc, components: doc.components.filter(c => c.id !== id),
+        queries: doc.queries.filter(q => q.id !== child.queryId),
+    })
+    return outside(before) !== outside(after)
+}
 
 const operationDetails = {
     "support.note.update": { label: "写入操作「修改客服备注」", summary: "每次仅可确认修改一条记录。" },
@@ -17,7 +28,7 @@ const operationDetails = {
 } satisfies Record<ActionBinding["operation"], { label: string; summary: string }>
 
 function actionBindings(document: WorkspaceDocument) {
-    const actions = document.version === 2 ? document.actions ?? [] : []
+    const actions = document.actions ?? []
     return actions.map((action) => {
         const table = document.components.find(({ id }) => id === action.trigger.componentId)
         const query = table?.type === "table" ? document.queries.find(({ id }) => id === table.queryId) : undefined
@@ -75,29 +86,6 @@ function describeControl(control: WorkspaceControl) {
     return `${label}（${field} · ${operators[operator]} · ${valueType}）${defaultValue === undefined ? "" : `默认值「${defaultValue}」`}`
 }
 
-
-function reviewColumns(title: string, previous: WorkspaceTableColumn[] = [], current: WorkspaceTableColumn[] = []) {
-    const before = new Map(previous.map((column) => [column.field, column]))
-    const after = new Map(current.map((column) => [column.field, column]))
-    const changes: string[] = []
-    for (const field of new Set([...before.keys(), ...after.keys()])) {
-        const prior = before.get(field)
-        const next = after.get(field)
-        const label = prior?.label ?? field
-        const newLabel = next?.label ?? field
-        const format = columnFormats[prior?.format ?? "plain"]
-        const newFormat = columnFormats[next?.format ?? "plain"]
-        const details = []
-        if (label !== newLabel) details.push(`标题从「${label}」改为「${newLabel}」`)
-        if (format !== newFormat) details.push(`格式从${format}改为${newFormat}`)
-        details.push(...describeColumnStyle(prior, next))
-        details.push(...columnChanges(prior && { ...prior, rules: undefined, dictionary: undefined },
-            next && { ...next, rules: undefined, dictionary: undefined }))
-        if (details.length) changes.push(`「${title}」的列「${field}」${details.join("，")}`)
-    }
-    return changes
-}
-
 function describeLookup(lookup: WorkspaceQuery["lookup"]) {
     if (!lookup) return "无"
     return `${lookup.relationId}（${lookup.fields.map(({ field, as }) => `${field} → ${as}`).join("、")}）`
@@ -113,9 +101,7 @@ function describeBinding(query: WorkspaceQuery | undefined, names: ReadonlyMap<s
 function describeSettings(component: WorkspaceDocument["components"][number]) {
     if (component.type === "chart") return describeChart(component)
     if (component.type === "count") {
-        const shared = component.filtersFrom
         return [
-            shared && `跟随 ${shared.tableId} 的筛选 ${shared.controlIds.join("、")}`,
             component.filters?.length && `卡片专属筛选「${describeFilters(component.filters)}」`,
             component.display && `展示类型 ${component.display.type}`,
         ].filter(Boolean).join("，")
@@ -129,102 +115,9 @@ function describeSettings(component: WorkspaceDocument["components"][number]) {
     return ""
 }
 
-export function reviewWorkspaceEdit(before: WorkspaceDocument, after: WorkspaceDocument, names: ReadonlyMap<string, string>) {
-    const changes = reviewActionBindings(before, after, names)
-    if (before.title !== after.title) changes.push(`工作台标题从「${before.title}」改为「${after.title}」`)
-    if (before.description !== after.description) changes.push(`工作台说明从「${before.description || "无"}」改为「${after.description || "无"}」`)
+function reviewQueryChanges(before: WorkspaceDocument, after: WorkspaceDocument, names: ReadonlyMap<string, string>) {
+    const changes: string[] = []
     const queries = new Map(before.queries.map((query) => [query.id, query]))
-    const components = new Map(after.components.map((component) => [component.id, component]))
-    const previousIds = new Set(before.components.map((component) => component.id))
-    const order = before.components.filter((item) => components.has(item.id)).map((item) => item.id)
-    const reordered = after.components.filter((item) => previousIds.has(item.id))
-    if (reordered.some((item, index) => item.id !== order[index])) changes.push(`组件顺序改为 ${after.components.map((item) => item.title).join("、")}`)
-    for (const component of after.components) {
-        const prior = before.components.find((item) => item.id === component.id)
-        if (prior?.type === component.type) continue
-        if (component.type === "placeholder") {
-            changes.push(`新增占位组件「${component.title}」`)
-            continue
-        }
-        const binding = after.queries.find((query) => query.id === component.queryId)
-        if (!binding) continue
-        const data = component.type === "count" ? "计数" : component.type === "metric" ? component.field : binding.fields.join("、")
-        changes.push(`新增「${component.title}」，读取 ${names.get(binding.datasourceId) ?? binding.datasourceId} / ${binding.table} 的${data}`)
-        const settings = describeSettings(component)
-        if (settings) changes.push(`「${component.title}」${settings}`)
-        if (component.type === "table" && "columns" in component) {
-            changes.push(...reviewColumns(component.title, [], component.columns))
-        }
-        const rowsFrom = describeRowsFrom(after, component)
-        if (rowsFrom) changes.push(`「${component.title}」${rowsFrom}`)
-    }
-    for (const original of before.components) {
-        const next = components.get(original.id)
-        if (!next || original.type !== next.type) {
-            const previous = describeRowsFrom(before, original)
-            changes.push(`移除${next ? "原来的" : ""}「${original.title}」${previous ? "，原设置为" + previous : ""}`)
-            continue
-        }
-        const widthChange = describeWidthChange(original, next)
-        if (widthChange) changes.push(`「${original.title}」${widthChange}`)
-        if (original.type === "placeholder" && next.type === "placeholder" && original.description !== next.description) {
-            changes.push(`「${original.title}」说明改为「${next.description}」`)
-        }
-        if (original.type !== "count" && original.title !== next.title) changes.push(`「${original.title}」改名为「${next.title}」`)
-        if (original.type === "placeholder" || next.type === "placeholder") continue
-        if (original.queryId !== next.queryId) {
-            const from = describeBinding(queries.get(original.queryId), names)
-            const to = describeBinding(after.queries.find((query) => query.id === next.queryId), names)
-            changes.push(`「${original.title}」的查询从 ${from} 改为 ${to}`)
-        }
-        if (original.type === "metric" && next.type === "metric" && original.field !== next.field) {
-            changes.push(`「${original.title}」的指标字段从 ${original.field} 改为 ${next.field}`)
-        }
-        if ((original.type === "metric" || original.type === "chart") && original.type === next.type) {
-            changes.push(...statisticDraftChanges(original, next))
-            if (original.type === "chart" && next.type === "chart" && describeChart(original) !== describeChart(next)) {
-                changes.push(`「${original.title}」从「${describeChart(original)}」改为「${describeChart(next)}」`)
-            } else if (JSON.stringify(original.fieldLabels) !== JSON.stringify(next.fieldLabels)) {
-                changes.push(`「${original.title}」更新了字段显示名`)
-            }
-        }
-        if (original.type === "table" && next.type === "table") {
-            const oldColumns = "columns" in original ? original.columns : undefined
-            const newColumns = "columns" in next ? next.columns : undefined
-            changes.push(...reviewColumns(original.title, oldColumns, newColumns))
-            const lost = ("views" in original ? original.views?.length ?? 0 : 0) - ("views" in next ? next.views?.length ?? 0 : 0)
-            if (lost > 0) changes.push(`「${original.title}」将移除 ${lost} 个无法继续使用的视图`)
-            const oldBinding = "rowsFrom" in original ? original.rowsFrom : undefined
-            const newBinding = "rowsFrom" in next ? next.rowsFrom : undefined
-            if (JSON.stringify(oldBinding) !== JSON.stringify(newBinding)) {
-                const from = describeRowsFrom(before, original) || "独立查询"
-                const to = describeRowsFrom(after, next) || "独立查询"
-                changes.push(from === to
-                    ? `「${original.title}」的关联定义已变更，请重新核对映射并确认绑定。新旧字段名相同，均为${to}。`
-                    : `「${original.title}」的关联从${from}改为${to}`)
-            }
-            const previous = "controls" in original ? original.controls ?? [] : []
-            const current = "controls" in next ? next.controls ?? [] : []
-            if (JSON.stringify(previous) !== JSON.stringify(current)) {
-                const from = previous.map(describeControl).join("、") || "无"
-                const to = current.map(describeControl).join("、") || "无"
-                changes.push(`「${original.title}」筛选控件从「${from}」改为「${to}」`)
-            }
-        }
-        if (original.type === "detail" && next.type === "detail") {
-            const from = describeSettings(original) || "首行"
-            const to = describeSettings(next) || "首行"
-            if (from !== to) changes.push(`「${original.title}」详情关联从「${from}」改为「${to}」`)
-        }
-        if (original.type === "count" && next.type === "count") {
-            changes.push(...countDraftChanges(original, next).map((change) => `「${original.title}」${change}`))
-            if (JSON.stringify(original.filtersFrom) !== JSON.stringify(next.filtersFrom)) {
-                const from = original.filtersFrom ? `${original.filtersFrom.tableId} / ${original.filtersFrom.controlIds.join("、")}` : "无"
-                const to = next.filtersFrom ? `${next.filtersFrom.tableId} / ${next.filtersFrom.controlIds.join("、")}` : "无"
-                changes.push(`「${original.title}」共享筛选从「${from}」改为「${to}」`)
-            }
-        }
-    }
     for (const query of after.queries) {
         const prior = queries.get(query.id)
         const title = after.components.filter((c) => c.type !== "placeholder" && c.queryId === query.id).map((c) => c.title).join("、") || query.id
@@ -232,6 +125,8 @@ export function reviewWorkspaceEdit(before: WorkspaceDocument, after: WorkspaceD
         if (!prior) {
             changes.push(`「${title}」新增查询，来源为 ${target}，字段为 ${query.fields.join("、")}，每页 ${query.limit} 条`)
         } else {
+            const binding = queryBindingChange(prior, query)
+            if (binding) changes.push(`「${title}」${binding}`)
             if (prior.datasourceId !== query.datasourceId || prior.table !== query.table) {
                 changes.push(`「${title}」从 ${names.get(prior.datasourceId) ?? prior.datasourceId} / ${prior.table} 改为 ${target}`)
             }
@@ -263,5 +158,138 @@ export function reviewWorkspaceEdit(before: WorkspaceDocument, after: WorkspaceD
             changes.push(`移除查询「${query.id}」，来源为 ${names.get(query.datasourceId) ?? query.datasourceId} / ${query.table}`)
         }
     }
+    return changes
+}
+
+type ReviewedComponent = WorkspaceDocument["components"][number]
+type ReviewedTable = Extract<ReviewedComponent, { type: "table" }>
+
+function reviewTable(
+    before: WorkspaceDocument, after: WorkspaceDocument, original: ReviewedTable, next: ReviewedTable,
+) {
+    const changes: string[] = []
+    changes.push(...reviewColumns(original.title, original.columns, next.columns))
+    const lost = (original.views?.length ?? 0) - (next.views?.length ?? 0)
+    if (lost > 0) changes.push(`「${original.title}」将移除 ${lost} 个无法继续使用的视图`)
+    const oldBinding = original.rowsFrom
+    const newBinding = next.rowsFrom
+    if (JSON.stringify(oldBinding) !== JSON.stringify(newBinding)) {
+        const from = describeRowsFrom(before, original) || "独立查询"
+        const to = describeRowsFrom(after, next) || "独立查询"
+        changes.push(from === to
+            ? `「${original.title}」的关联定义已变更，请重新核对映射并确认绑定。新旧字段名相同，均为${to}。`
+            : `「${original.title}」的关联从${from}改为${to}`)
+    }
+    const previous = original.controls ?? []
+    const current = next.controls ?? []
+    if (JSON.stringify(previous) !== JSON.stringify(current)) {
+        const from = previous.map(describeControl).join("、") || "无"
+        const to = current.map(describeControl).join("、") || "无"
+        changes.push(`「${original.title}」筛选控件从「${from}」改为「${to}」`)
+    }
+    return changes
+}
+
+function reviewStatistics(original: ReviewedComponent, next: ReviewedComponent) {
+    const changes: string[] = []
+    if (original.type === "metric" && next.type === "metric" && original.field !== next.field) {
+        changes.push(`「${original.title}」的指标字段从 ${original.field} 改为 ${next.field}`)
+    }
+    if ((original.type === "metric" || original.type === "chart") && original.type === next.type) {
+        changes.push(...statisticDraftChanges(original, next))
+        if (original.type === "chart" && next.type === "chart" && describeChart(original) !== describeChart(next)) {
+            changes.push(`「${original.title}」从「${describeChart(original)}」改为「${describeChart(next)}」`)
+        } else if (JSON.stringify(original.fieldLabels) !== JSON.stringify(next.fieldLabels)) {
+            changes.push(`「${original.title}」更新了字段显示名`)
+        }
+    }
+    return changes
+}
+
+function reviewPageFilters(original: ReviewedComponent, next: ReviewedComponent) {
+    const changes: string[] = []
+    const priorPage = "pageFilters" in original ? original.pageFilters ?? [] : []
+    const currentPage = "pageFilters" in next ? next.pageFilters ?? [] : []
+    if (JSON.stringify(priorPage) !== JSON.stringify(currentPage)) {
+        const from = priorPage.map(describeControl).join("、") || "无"
+        const to = currentPage.map(describeControl).join("、") || "无"
+        changes.push(from === to ? `「${original.title}」的页面筛选绑定已更新` :
+            `「${original.title}」页面筛选从「${from}」改为「${to}」`)
+    }
+    return changes
+}
+
+function reviewComponents(
+    before: WorkspaceDocument, after: WorkspaceDocument, names: ReadonlyMap<string, string>,
+    components: ReadonlyMap<string, WorkspaceDocument["components"][number]>,
+) {
+    const changes: string[] = []
+    const queries = new Map(before.queries.map((query) => [query.id, query]))
+    for (const original of before.components) {
+        const next = components.get(original.id)
+        if (!next || original.type !== next.type) {
+            const previous = describeRowsFrom(before, original)
+            changes.push(`移除${next ? "原来的" : ""}「${original.title}」${previous ? "，原设置为" + previous : ""}`)
+            continue
+        }
+        const layoutChange = describeLayoutChange(original, next)
+        if (layoutChange) changes.push(`「${original.title}」${layoutChange}`)
+        if (original.type === "placeholder" && next.type === "placeholder" && original.description !== next.description) {
+            changes.push(`「${original.title}」说明改为「${next.description}」`)
+        }
+        if (original.type !== "count" && original.title !== next.title) changes.push(`「${original.title}」改名为「${next.title}」`)
+        if (original.type === "placeholder" || next.type === "placeholder") continue
+        changes.push(...reviewPageFilters(original, next))
+        if (original.queryId !== next.queryId) {
+            const from = describeBinding(queries.get(original.queryId), names)
+            const to = describeBinding(after.queries.find((query) => query.id === next.queryId), names)
+            changes.push(`「${original.title}」的查询从 ${from} 改为 ${to}`)
+        }
+        changes.push(...reviewStatistics(original, next))
+        if (original.type === "table" && next.type === "table") {
+            changes.push(...reviewTable(before, after, original, next))
+        }
+        if (original.type === "detail" && next.type === "detail") {
+            const from = describeSettings(original) || "首行"
+            const to = describeSettings(next) || "首行"
+            if (from !== to) changes.push(`「${original.title}」详情关联从「${from}」改为「${to}」`)
+        }
+        if (original.type === "count" && next.type === "count") {
+            changes.push(...countDraftChanges(original, next).map((change) => `「${original.title}」${change}`))
+        }
+    }
+    return changes
+}
+
+export function reviewWorkspaceEdit(before: WorkspaceDocument, after: WorkspaceDocument, names: ReadonlyMap<string, string>) {
+    const changes = reviewActionBindings(before, after, names)
+    if (before.title !== after.title) changes.push(`工作台标题从「${before.title}」改为「${after.title}」`)
+    if (before.description !== after.description) changes.push(`工作台说明从「${before.description || "无"}」改为「${after.description || "无"}」`)
+    changes.push(...operationChanges(before, after))
+    const components = new Map(after.components.map((component) => [component.id, component]))
+    const previousIds = new Set(before.components.map((component) => component.id))
+    const order = before.components.filter((item) => components.has(item.id)).map((item) => item.id)
+    const reordered = after.components.filter((item) => previousIds.has(item.id))
+    if (reordered.some((item, index) => item.id !== order[index])) changes.push(`组件顺序改为 ${after.components.map((item) => item.title).join("、")}`)
+    for (const component of after.components) {
+        const prior = before.components.find((item) => item.id === component.id)
+        if (prior?.type === component.type) continue
+        if (component.type === "placeholder") {
+            changes.push(`新增占位组件「${component.title}」`)
+            continue
+        }
+        const binding = after.queries.find((query) => query.id === component.queryId)
+        if (!binding) continue
+        const data = component.type === "count" ? "计数" : component.type === "metric" ? component.field : binding.fields.join("、")
+        changes.push(`新增「${component.title}」，读取 ${names.get(binding.datasourceId) ?? binding.datasourceId} / ${binding.table} 的${data}`)
+        const settings = describeSettings(component)
+        if (settings) changes.push(`「${component.title}」${settings}`)
+        if (component.type === "table" && "columns" in component) {
+            changes.push(...reviewColumns(component.title, [], component.columns))
+        }
+        const rowsFrom = describeRowsFrom(after, component)
+        if (rowsFrom) changes.push(`「${component.title}」${rowsFrom}`)
+    }
+    changes.push(...reviewComponents(before, after, names, components), ...reviewQueryChanges(before, after, names))
     return changes
 }

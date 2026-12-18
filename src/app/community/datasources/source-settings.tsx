@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { acceptStructure, checkRelation } from "@/services/api/source-insights"
 import { schemaQueryKey } from "../queries"
 import type { SourceSettings, TableSettings } from "./source-settings-types"
+import { SourceImpactButton } from "./source-impact"
 
 export function StructureChanges({ id, current, preferences, change, hasDraft, stale }: SourceSettings & { stale: TableAccess[] }) {
     const client = useQueryClient()
@@ -18,8 +19,11 @@ export function StructureChanges({ id, current, preferences, change, hasDraft, s
     return <section className="space-y-2 border-b bg-muted/35 px-4 py-2 text-sm wrap-anywhere">
         <div className="flex flex-wrap items-center justify-between gap-2">
             <strong>{!catalog.complete ? "结构读取不完整" : !catalog.baseline ? "尚未建立结构基准" : "数据结构变更"}</strong>
-            {catalog.version !== catalog.baseline && <Button size="sm" variant="outline" disabled={!catalog.complete || hasDraft || accept.isPending || !!stale.length}
-                onClick={() => accept.mutate(catalog.version)}>确认当前结构</Button>}
+            {catalog.version !== catalog.baseline && <div className="flex flex-wrap gap-2">
+                <SourceImpactButton id={id} changed={!!catalog.baseline} disabled={accept.isPending} hasDraft={hasDraft} />
+                <Button size="sm" variant="outline" disabled={!catalog.complete || hasDraft || accept.isPending || !!stale.length}
+                    onClick={() => accept.mutate(catalog.version)}>确认当前结构</Button>
+            </div>}
         </div>
         {catalog.baseline && <details>
             <summary className="cursor-pointer">新增 {catalog.added.length} · 变更 {catalog.changed.length} · 移除 {catalog.removed.length}</summary>

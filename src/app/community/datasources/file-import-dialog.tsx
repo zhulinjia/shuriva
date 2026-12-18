@@ -45,6 +45,63 @@ function TableSample({ preview }: { preview: ImportTablePreview }) {
     )
 }
 
+type ImportTableProps = {
+    item: ImportTablePreview
+    filename: string
+    target?: ExistingSource
+    choice: ImportTableChoice
+    expanded: boolean
+    onToggle: () => void
+    onChange: (change: Partial<ImportTableChoice>) => void
+}
+
+function ImportDestination({ item, target, choice, onChange }: Pick<ImportTableProps, "item" | "target" | "choice" | "onChange">) {
+    return (
+        <div className="grid gap-2 sm:grid-cols-2">
+            {target && (
+                <label className="grid gap-1.5 text-xs">
+                    导入方式
+                    <NativeSelect
+                        className="w-full"
+                        value={choice.mode}
+                        onChange={(event) => {
+                            const mode = event.target.value === "replace" ? "replace" : "add"
+                            const table =
+                                mode === "replace" ? (target.tableNames.find((name) => name === item.table) ?? "") : item.table
+                            onChange({ mode, table })
+                        }}
+                    >
+                        <option value="add">新增表</option>
+                        <option value="replace">替换已有表</option>
+                    </NativeSelect>
+                </label>
+            )}
+            <label className="grid gap-1.5 text-xs">
+                目标表名
+                {choice.mode === "replace" && target ? (
+                    <NativeSelect
+                        className="w-full"
+                        value={choice.table}
+                        onChange={(event) => onChange({ table: event.target.value })}
+                    >
+                        <option value="">请选择要替换的表</option>
+                        {target.tableNames.map((table) => (
+                            <option key={table}>{table}</option>
+                        ))}
+                    </NativeSelect>
+                ) : (
+                    <Input value={choice.table} onChange={(event) => onChange({ table: event.target.value })} />
+                )}
+            </label>
+            {choice.mode === "replace" && (
+                <p className="text-xs text-muted-foreground sm:col-span-2">
+                    确认导入后，目标表的全部记录将更新为本次文件中的数据。
+                </p>
+            )}
+        </div>
+    )
+}
+
 function ImportTable({
     item,
     filename,
@@ -53,15 +110,7 @@ function ImportTable({
     expanded,
     onToggle,
     onChange,
-}: {
-    item: ImportTablePreview
-    filename: string
-    target?: ExistingSource
-    choice: ImportTableChoice
-    expanded: boolean
-    onToggle: () => void
-    onChange: (change: Partial<ImportTableChoice>) => void
-}) {
+}: ImportTableProps) {
     const title = /\.xlsx$/i.test(filename) ? `${filename} · ${item.sheet}` : filename
     return (
         <section className="min-w-0 space-y-3 rounded-lg border p-3">
@@ -83,50 +132,7 @@ function ImportTable({
                 {item.rowCount} 行 · {item.columns.length} 列
             </p>
             {expanded && <TableSample preview={item} />}
-            {choice.selected && (
-                <div className="grid gap-2 sm:grid-cols-2">
-                    {target && (
-                        <label className="grid gap-1.5 text-xs">
-                            导入方式
-                            <NativeSelect
-                                className="w-full"
-                                value={choice.mode}
-                                onChange={(event) => {
-                                    const mode = event.target.value === "replace" ? "replace" : "add"
-                                    const table =
-                                        mode === "replace" ? (target.tableNames.find((name) => name === item.table) ?? "") : item.table
-                                    onChange({ mode, table })
-                                }}
-                            >
-                                <option value="add">新增表</option>
-                                <option value="replace">替换已有表</option>
-                            </NativeSelect>
-                        </label>
-                    )}
-                    <label className="grid gap-1.5 text-xs">
-                        目标表名
-                        {choice.mode === "replace" && target ? (
-                            <NativeSelect
-                                className="w-full"
-                                value={choice.table}
-                                onChange={(event) => onChange({ table: event.target.value })}
-                            >
-                                <option value="">请选择要替换的表</option>
-                                {target.tableNames.map((table) => (
-                                    <option key={table}>{table}</option>
-                                ))}
-                            </NativeSelect>
-                        ) : (
-                            <Input value={choice.table} onChange={(event) => onChange({ table: event.target.value })} />
-                        )}
-                    </label>
-                    {choice.mode === "replace" && (
-                        <p className="text-xs text-muted-foreground sm:col-span-2">
-                            确认导入后，目标表的全部记录将更新为本次文件中的数据。
-                        </p>
-                    )}
-                </div>
-            )}
+            {choice.selected && <ImportDestination item={item} target={target} choice={choice} onChange={onChange} />}
         </section>
     )
 }

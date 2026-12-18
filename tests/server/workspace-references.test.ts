@@ -49,8 +49,8 @@ function documentFor(datasourceId: string, alias?: string) {
 
 test("migration indexes historical workspaces in batches and preserves unreadable documents", (t) => {
     const source = randomUUID()
-    const legacy = JSON.stringify({ ...documentFor(source), version: 1 })
-    const damaged = '{"version":99}'
+    const legacy = JSON.stringify(documentFor(source))
+    const damaged = JSON.stringify({ ...documentFor(source), version: 1 })
     const { db, store, open } = isolatedStorage(t, (old) => {
         const insert = old.prepare("INSERT INTO workspaces VALUES (?, ?, 1, 'legacy')")
         insert.run("broken", damaged)

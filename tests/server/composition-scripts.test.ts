@@ -8,14 +8,15 @@ import { resolveRowsRelation } from "../../server/datasources/related-rows.js"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL, type TransformSpec } from "../../shared/schemas/browser-transform.js"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import { TRANSFORM_READ_HEADER, transformRunResponseSchema, transformTrialResponseSchema } from "../../shared/schemas/transform-access.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { workspaceQueryResultSchema } from "../../shared/schemas/workspace-results.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
 const root = "/api/workspaces"
 const source = "opaque bytes only, deliberately not a program"
 const link = { componentId: "zones", value: "East" }
-const parent = { key: 1, link }
+const east = { controls: { zone: "East" } }
+const parent = { key: 1, ...east }
 const spec = (target: string, scope: TransformSpec["scope"] = "row", output: TransformSpec["output"] = "text"): TransformSpec =>
     ({ version: 1, kind: "browser-js", target, scope, output })
 
@@ -28,7 +29,7 @@ async function setup(t: TestContext) {
     })
     const { app, login, createSource, directory } = await createFixture(t)
     const headers = { ...WRITE_HEADERS, cookie: await login(), [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL, [TRANSFORM_READ_HEADER]: "1" }
-    const path = join(directory, "links.sqlite")
+    const path = join(directory, "orders.sqlite")
     const db = new Database(path)
     try {
         db.exec(`
@@ -71,20 +72,26 @@ async function setup(t: TestContext) {
         ...groups, id: "dates", fields: ["bucket", "total"], groupBy: ["bucket"],
         timeBucket: { field: "placed", as: "bucket", unit: "day" },
     }
-    // Matching the label of the date bucket must not protect this unrelated aggregate.
     const totals = { ...base, id: "totals", fields: ["bucket"], aggregates: [{ ...sum, as: "bucket" }] }
     const lines = { datasourceId, table: "lines", id: "items", fields: ["order_id", "zone", "label"] }
     const chart = {
         id: "zones", type: "chart", title: "区域", chartType: "bar", queryId: groups.id,
-        xField: "zone", yField: "total", links: ["list", "amount", "trend", "editor"],
+        xField: "zone", yField: "total",
     }
-    const period = { ...chart, id: "calendar", title: "日期", xField: "bucket", queryId: dates.id, links: ["list", "amount"] }
+    const period = { ...chart, id: "calendar", title: "日期", xField: "bucket", queryId: dates.id }
+    const pageFilters = [{ id: "zone", field: "zone", label: "区域", operator: "eq", valueType: "text" }]
+    const zoneRows = { ...rows, id: "zoneRows" }
+    const dateRows = { ...rows, id: "dateRows" }
     const table = { id: "list", type: "table", title: "订单", queryId: rows.id, columns: [{ field: "hidden", hidden: true }] }
-    const document = workspaceV2DocumentSchema.parse({
-        version: 2, title: "联动与显示脚本", queries: [groups, dates, rows, totals, lines],
+    const document = workspaceDocumentSchema.parse({
+        version: 2, title: "私有明细与显示脚本", queries: [groups, dates, rows, totals, lines, zoneRows, dateRows],
         components: [
-            chart, period, { ...period, id: "trend", title: "趋势", links: undefined }, table,
-            { id: "amount", title: "合计", type: "metric", queryId: totals.id, field: "bucket" },
+            chart, period, { ...period, id: "trend", title: "趋势" }, { ...table, pageFilters },
+            { ...table, id: "zoneList", queryId: zoneRows.id,
+                subview: { ownerId: chart.id, event: "point", title: "区域明细", mode: "drawer" } },
+            { ...table, id: "dateList", queryId: dateRows.id,
+                subview: { ownerId: period.id, event: "point", title: "每日明细", mode: "drawer" } },
+            { id: "amount", title: "合计", type: "metric", queryId: totals.id, field: "bucket", pageFilters },
             { id: "details", title: "详情", type: "detail", queryId: rows.id, rowFrom: { componentId: table.id, keyField } },
             { id: "lines", title: "明细", type: "table", queryId: lines.id,
                 rowsFrom: { componentId: table.id, relationId, keyField, keyType, childField, mappingFingerprint } },
@@ -120,7 +127,7 @@ async function savedSource(t: TestContext) {
     const { document, token, trial, access, put, configure, revision, workspaceId } = await setup(t)
     const componentId = "list"
     const input = spec("label")
-    const result = await trial(componentId, await token(componentId, { link }), input)
+    const result = await trial(componentId, await token(componentId, east), input)
     assert.equal(result.statusCode, 200, result.body)
     const { trial: ticket, digest } = transformTrialResponseSchema.parse(result.json())
     const change = { action: "apply", componentId, spec: input, priorDigest: null, confirmed: true, source, trial: ticket }
@@ -129,7 +136,7 @@ async function savedSource(t: TestContext) {
     const current = saved.json<{ revision: number }>().revision
     const key = { componentId, target: input.target, digest }
     const load = () => access("source", { ...key, workspaceId, revision: current })
-    const read = () => token(componentId, { link }, current)
+    const read = () => token(componentId, east, current)
     const run = (read: string) => access("run", { ...key, read, confirmed: true })
     assert.deepEqual((await load()).json(), { source })
     return { load, read, run, configure }
@@ -163,23 +170,27 @@ test("revoking script or read permission still blocks access to an existing scri
     }
 })
 
-test("linked reads offer script tickets only on non-empty eligible results, bound to their component", async t => {
+test("script tickets bind to eligible, non-empty results outside private views and their source charts", async t => {
     const { read, token, trial, revision } = await setup(t)
     for (const preview of [true, false]) {
-        for (const [id, params] of [["zones", {}], ["calendar", {}], ["trend", { link }]] as const) {
+        await token("trend", {}, revision, preview)
+        for (const [id, params] of [
+            ["zones", {}], ["calendar", {}], ["zoneList", { link }],
+            ["dateList", { link: { componentId: "calendar", value: "2026-05-01", chart: { unit: "day" } } }],
+        ] as const) {
             const result = await read(id, params, revision, preview)
             assert.ok(result.rows.length)
             assert.equal(result.transformRead, undefined)
         }
         for (const [id, params] of [
-            ["list", { link: { ...link, value: "nowhere" } }], ["details", { link, rowKey: 2 }],
+            ["list", { controls: { zone: "nowhere" } }], ["details", { rowKey: 99 }],
             ["lines", { parent: { ...parent, key: 2 } }],
         ] as const) {
             const result = await read(id, params, revision, preview)
             assert.deepEqual(result.rows, [])
             assert.equal(result.transformRead, undefined)
         }
-        const grant = await token("list", { link }, revision, preview)
+        const grant = await token("list", east, revision, preview)
         assert.equal((await trial("details", grant, spec("label"))).statusCode, 409)
         for (const [scope, expected] of [
             ["value", ["label"]], ["row", ["label", "id", "zone", "placed", "amount"]],
@@ -193,43 +204,46 @@ test("linked reads offer script tickets only on non-empty eligible results, boun
     }
 })
 
-test("protected targets reject trials and forged descriptors, without blocking permitted raw inputs or same-named fields elsewhere", async t => {
+test("independent display scripts may format keys and page filter fields while preserving field and private view restrictions", async t => {
     const { document, token, trial } = await setup(t)
-    for (const [id, params, forbidden, allowed, expected] of [
+    for (const [id, params, displayFields, allowed, expected] of [
         ["list", {}, ["id", "zone", "placed"], spec("label"), ["label", "id", "zone", "placed", "amount"]],
-        ["details", { rowKey: 1, link }, ["id", "zone", "placed"], spec("label"), ["label", "id", "zone", "placed", "amount", "hidden"]],
+        ["details", { rowKey: 1 }, ["id", "zone", "placed"], spec("label"), ["label", "id", "zone", "placed", "amount", "hidden"]],
         ["lines", { parent }, ["order_id"], spec("zone", "page"), ["zone", "order_id", "label"]],
-        ["editor", { link }, ["id", "zone"], spec("amount", "value"), ["amount"]],
+        ["editor", {}, ["id", "zone"], spec("amount", "value"), ["amount"]],
         ["independent", {}, [], spec("id", "value"), ["id"]],
-        ["amount", { link }, [], spec("bucket", "value", "number"), ["bucket"]],
+        ["amount", east, [], spec("bucket", "value", "number"), ["bucket"]],
     ] as const) {
         const grant = await token(id, params)
-        for (const field of forbidden) {
-            const denied = await trial(id, grant, spec(field))
-            assert.equal(denied.json().code, "workspace_transform_binding", id + "." + field)
-            assert.ok(!("trial" in denied.json()))
-            const binding = { ...spec(field), id: randomUUID(), digest: "a".repeat(43), bindingFingerprint: "b".repeat(43) }
-            const components = document.components.map(c => c.id === id ? { ...c, transforms: [binding] } : c)
-            assert.equal(workspaceV2DocumentSchema.safeParse({ ...document, components }).success, false, id + "." + field)
+        for (const field of displayFields) {
+            const result = await trial(id, grant, spec(field))
+            assert.equal(result.statusCode, 200, id + "." + field + " " + result.body)
         }
         const accepted = await trial(id, grant, allowed)
         assert.equal(accepted.statusCode, 200, accepted.body)
         assert.deepEqual(transformTrialResponseSchema.parse(accepted.json()).fields, expected)
     }
-    const grant = await token("list", { link })
+    for (const [id, input] of [
+        ["list", spec("hidden")], ["zoneList", spec("label")], ["zones", spec("total", "value", "number")],
+    ] as const) {
+        const binding = { ...input, id: randomUUID(), digest: "a".repeat(43), bindingFingerprint: "b".repeat(43) }
+        const components = document.components.map(c => c.id === id ? { ...c, transforms: [binding] } : c)
+        assert.equal(workspaceDocumentSchema.safeParse({ ...document, components }).success, false, id + "." + input.target)
+    }
+    const grant = await token("list", east)
     for (const field of ["notes", "hidden"]) assert.equal((await trial("list", grant, spec(field))).json().code, "workspace_transform_binding")
 })
 
-test("confirmed bindings survive switching groups, with fresh per-read fields and revocable leases for each component", async t => {
+test("confirmed bindings survive switching page filters and selected rows, with fresh per-read fields and revocable leases for each component", async t => {
     const { document, token, trial, access, read, put, revision, restrict } = await setup(t)
     let current = document
     let version = revision
-    const west = { ...link, value: "West" }
+    const west = { controls: { zone: "West" } }
     for (const [componentId, before, after, input, expected] of [
-        ["list", { link }, { link: west }, spec("label", "page"), ["label", "id", "zone", "placed", "amount"]],
-        ["details", { rowKey: 1, link }, { rowKey: 2, link: west }, spec("amount"), ["amount", "id", "zone", "placed", "label", "hidden"]],
-        ["lines", { parent }, { parent: { key: 2, link: west } }, spec("zone"), ["zone", "order_id", "label"]],
-        ["amount", { link }, { link: west }, spec("bucket", "value", "number"), ["bucket"]],
+        ["list", east, west, spec("label", "page"), ["label", "id", "zone", "placed", "amount"]],
+        ["details", { rowKey: 1 }, { rowKey: 2 }, spec("amount"), ["amount", "id", "zone", "placed", "label", "hidden"]],
+        ["lines", { parent }, { parent: { key: 2, ...west } }, spec("zone"), ["zone", "order_id", "label"]],
+        ["amount", east, west, spec("bucket", "value", "number"), ["bucket"]],
     ] as const) {
         const initial = await token(componentId, before, version)
         const grant = await trial(componentId, initial, input)
@@ -239,7 +253,7 @@ test("confirmed bindings survive switching groups, with fresh per-read fields an
         const saved = await put({ revision: version, document: current, transformChanges: [change] })
         assert.equal(saved.statusCode, 200, saved.body)
         assert.doesNotMatch(saved.body, /opaque bytes|private note/)
-        current = workspaceV2DocumentSchema.parse(saved.json().document)
+        current = workspaceDocumentSchema.parse(saved.json().document)
         version++
         const key = { componentId, target: input.target, digest }
         assert.equal((await access("run", { ...key, read: initial, confirmed: true })).statusCode, 409)
@@ -252,7 +266,7 @@ test("confirmed bindings survive switching groups, with fresh per-read fields an
         assert.equal(permission.source, source)
         assert.deepEqual(permission.fields, expected)
     }
-    const previous = await token("list", { link }, version)
+    const previous = await token("list", east, version)
     const item = current.components.find(c => c.id === "list")
     assert.ok(item?.type === "table" && item.transforms?.[0])
     const key = { componentId: item.id, digest: item.transforms[0].digest, target: "label" }
@@ -261,7 +275,7 @@ test("confirmed bindings survive switching groups, with fresh per-read fields an
     await restrict("notes", "amount")
     assert.equal((await access("renew", { leases: [lease] })).statusCode, 409)
     assert.equal((await access("run", { ...key, read: previous, confirmed: true })).statusCode, 409)
-    const next = await token("list", { link }, version)
+    const next = await token("list", east, version)
     const fresh = await access("run", { ...key, read: next, confirmed: true })
     assert.equal(fresh.statusCode, 200, fresh.body)
     assert.deepEqual(transformRunResponseSchema.parse(fresh.json()).fields, ["label", "id", "zone", "placed"])

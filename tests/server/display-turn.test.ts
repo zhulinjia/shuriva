@@ -8,7 +8,7 @@ import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { compileDisplayPlan } from "../../shared/display-plan/evaluate.js"
 import type { AssistantBlock, AssistantContinuation, AssistantTurn } from "../../shared/schemas/assistant-turn.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const datasourceId = randomUUID()
@@ -19,7 +19,7 @@ const email = {
     hint: "private-hint", rules: [{ when: [{ operator: "contains", value: "private-style" }], color: "gray" }],
     dictionary: [{ value: "private-value", label: "private-label" }],
 }
-const original = workspaceV2DocumentSchema.parse({
+const original = workspaceDocumentSchema.parse({
     version: 2, title: "列表",
     queries: [{ id: "q", datasourceId, table: "users", fields: ["id", "email", "nickname", "internal"],
         filters: [{ field: "nickname", operator: "eq", value: "private-filter" }] }],
@@ -59,7 +59,7 @@ function savedRule() {
 
 function withRule(rule: ReturnType<typeof savedRule>, only = false) {
     const column = only ? { field: "email" } : email
-    return workspaceV2DocumentSchema.parse({
+    return workspaceDocumentSchema.parse({
         ...original, components: [
             { ...table, columns: [{ ...column, displayPlan: { version: 1, rules: [rule] } }] },
             ...original.components.slice(1),
@@ -69,7 +69,7 @@ function withRule(rule: ReturnType<typeof savedRule>, only = false) {
 
 function draft(block: AssistantBlock) {
     assert.ok(block.kind === "draft" && block.mode === "edit")
-    return workspaceV2DocumentSchema.parse(block.document)
+    return workspaceDocumentSchema.parse(block.document)
 }
 
 function firstTable(current: Document) {
@@ -199,12 +199,26 @@ test("a placeholder or short literal does not drop an unrelated date or longer i
     }
 })
 
-test("a generic planning question gets one bounded slot check and a literal answer never repeats the prompt", async () => {
+test("a word used in a different context cannot trigger a display rule repair", async () => {
+    let calls = 0
+    const assistant = new WorkspaceAssistant(source, () => ({
+        async planEdit() {
+            calls++
+            return toolCall("plan_workspace", { actions: [{ kind: "clarify", question: "要替换哪张图？" }] })
+        },
+        async request() { throw Error("Unexpected general request") },
+    }))
+    const [answer] = await assistant.turn(assistantInput({ current: original, instruction: "替换一张图", datasourceIds: [datasourceId] }), turnOptions)
+    assert.equal(answer?.kind, "question")
+    assert.equal(calls, 1)
+})
+
+test("an incomplete display rule gets one bounded slot check without wording triggers or repeating a private question", async () => {
     let requests = 0
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(input) {
             requests++
-            if (requests === 1) return toolCall("plan_workspace", { actions: [{ kind: "clarify", question: "private-question" }] })
+            if (requests === 1) return toolCall("plan_workspace", { actions: [{ kind: "clarify", incomplete: "displayRule", question: "private-question" }] })
             assert.equal(requests, 2)
             assert.equal((input as { invalidPlan?: string }).invalidPlan, "display_slots")
             assert.doesNotMatch(JSON.stringify(input), /private-question/)
@@ -212,7 +226,7 @@ test("a generic planning question gets one bounded slot check and a literal answ
         },
         async request() { throw new Error("Unexpected general request") },
     }))
-    const task = assistantInput({ current: original, instruction: "邮箱域名是 example.test 的替换整格显示文字", datasourceIds: [datasourceId] })
+    const task = assistantInput({ current: original, instruction: "邮箱域名是 example.test 的那批换个文案", datasourceIds: [datasourceId] })
     const [question] = await assistant.turn(task, turnOptions)
     assert.ok(question?.kind === "question" && question.privateContext && question.choicesRef)
     const [reply] = await assistant.turn({

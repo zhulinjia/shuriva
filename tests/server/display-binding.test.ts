@@ -5,9 +5,9 @@ import Database from "better-sqlite3"
 import { DatasourceService } from "../../server/datasources/service.js"
 import { displayChanges, displayColumns } from "../../shared/display-plan/document.js"
 import { planSize, type DisplayPlan, type DisplayRule } from "../../shared/schemas/workspace-blocks/display-plan.js"
-import { workspaceV2DocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { workspaceResponseSchema, type StoredWorkspace } from "../../shared/schemas/workspace-response.js"
-import { VERSION_DISPLAY_HEADER, VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
+import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 function textRule(expected = "prefix", value = "-"): DisplayRule {
@@ -23,16 +23,16 @@ async function fixture(t: TestContext) {
     const cookie = await login()
     const path = createSqliteFile("test", [])
     const sourceId = await createSource(cookie, "Display", path)
-    const base = workspaceV2DocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
+    const base = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
     function withRules(rules: DisplayRule[], field = "name") {
-        return workspaceV2DocumentSchema.parse({
+        return workspaceDocumentSchema.parse({
             ...base, components: [{ ...base.components[0], columns: [{ field, displayPlan: { version: 1, rules } }] }],
         })
     }
     const headers = { ...WRITE_HEADERS, cookie }
     const root = "/api/workspaces"
     const post = (payload: object, url = root) => app.inject({
-        method: "POST", url, headers: { ...headers, [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: randomUUID() }, payload,
+        method: "POST", url, headers: { ...headers, [VERSION_READ_HEADER]: randomUUID() }, payload,
     })
     const put = (saved: StoredWorkspace, fields: object) => app.inject({
         method: "PUT", url: root + "/" + saved.id, headers, payload: { revision: saved.revision, ...fields },
@@ -49,9 +49,29 @@ async function fixture(t: TestContext) {
         payload: { revision, tables: [], relations, aiScope: narrow
             ? { mode: "selected", tables: [{ name: "records", columns: ["id"] }] } : { mode: "all", tables: [] } },
     })
-    return { root, post, put, update, create, withRules, base, metadata, path,
+    return { app, headers, root, post, put, update, create, withRules, base, metadata, path,
         secondSource: () => createSource(cookie, "Another", createSqliteFile("another", [])) }
 }
+
+test("a repeated create returns the committed display bindings and remains editable at the same revision", async t => {
+    const { app, headers, root, withRules, update } = await fixture(t)
+    const draft = withRules([textRule()])
+    const key = randomUUID()
+    const submit = () => app.inject({ method: "POST", url: root, headers: { ...headers, "idempotency-key": key }, payload: draft })
+    const first = await submit()
+    const replay = await submit()
+    assert.equal(first.statusCode, 201, first.body)
+    assert.equal(replay.statusCode, 201, replay.body)
+    assert.deepEqual(replay.json(), first.json())
+    const saved = workspaceResponseSchema.parse(replay.json())
+    assert.notEqual(firstPlan(saved.document).rules[0]!.id, firstPlan(draft).rules[0]!.id)
+    assert.equal(firstPlan(saved.document).bindingFingerprint?.length, 43)
+    const rename = await update(saved, { ...saved.document, title: "已更名" })
+    assert.equal(rename.statusCode, 200, rename.body)
+    assert.equal((await submit()).statusCode, 409)
+    const catalog = await app.inject({ method: "GET", url: root, headers })
+    assert.deepEqual(catalog.json<{ id: string }[]>().map(item => item.id), [saved.id])
+})
 
 test("workspace saves assign IDs once, preserve replacement identity and prevent undeclared loss or duplicate revisions", async (t) => {
     const { base, withRules, create, update, put } = await fixture(t)
@@ -193,7 +213,7 @@ test("the final binding fingerprints count towards column and workspace byte bud
         const components = Array.from({ length: count }, (_, i) => ({
             ...base.components[0], id: "table" + i, columns: [{ field: "name", displayPlan: sizedPlan(bytes) }],
         }))
-        const draft = workspaceV2DocumentSchema.parse({ ...base, components })
+        const draft = workspaceDocumentSchema.parse({ ...base, components })
         assert.equal((await post(draft)).json().code, "workspace_display_limit")
     }
 })

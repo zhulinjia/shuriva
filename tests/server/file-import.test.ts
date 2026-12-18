@@ -101,7 +101,8 @@ test("file import previews real CSV/XLSX, selects sheets, preserves identifiers,
         [selection(0, "orders", "replace")], 2)
     assert.equal(aliasConflict.statusCode, 409)
     assert.match(aliasConflict.json().error, /CustomerName/)
-    const afterConflict = await post("/api/workspaces/preview", query)
+    const afterConflict = await post("/api/workspaces/preview", { document: workspace.json().document, componentId: "list" })
+    assert.equal(afterConflict.statusCode, 200, afterConflict.body)
     assert.equal(afterConflict.json().rows.length, 3)
     assert.equal(afterConflict.json().rows[0].CustomerName, "王五")
     const badKeys = await update([csv("customers.csv", "编码,姓名\n001,王五\n001,赵六")], [selection(0, "customers", "replace")], 2)
@@ -157,7 +158,8 @@ test("workspace saves recheck snapshots and relation metadata after async schema
         return checked
     })
     await assert.rejects(workspaces.create(document), changedDuringSave)
-    assert.deepEqual(workspaces.list(), [saved])
+    assert.deepEqual(workspaces.summaries().map(item => item.id), [saved.id])
+    assert.deepEqual(workspaces.requireWorkspace(saved.id), saved)
     snapshotChange.mock.restore()
 
     const other = createApplication(storage)

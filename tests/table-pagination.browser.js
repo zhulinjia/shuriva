@@ -135,12 +135,12 @@ export default async function tablePagination(page, origin) {
     await total(12)
     assert.equal(await jump.count(), 0)
     assert.equal(await button("上一页").count(), 0)
-    // Older documents can start between two numbered pages. Pagination must then use the same offsets as a jump.
+    // Queries can start between two numbered pages. Pagination must then use the same offsets as a jump.
     const openAt = async (offset) => {
         const response = await page.request.post(origin + "/api/workspaces", {
             headers: { origin, "x-shuriva-request": "1" },
             data: {
-                version: 1, title: "起始位置",
+                version: 2, title: "起始位置",
                 queries: [{ id: "q", datasourceId: source.id, table: "orders", fields: ["reference"],
                     orderBy: { field: "id", direction: "asc" }, offset, limit: 5 }],
                 components: [{ id: "orders", type: "table", title: "订单", queryId: "q" }],

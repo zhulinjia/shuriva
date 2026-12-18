@@ -6,7 +6,7 @@ import { displayChanges } from "../../shared/display-plan/document.js"
 import { compileDisplayPlan } from "../../shared/display-plan/evaluate.js"
 import { uuidSchema } from "../../shared/schemas/identifiers.js"
 import { displayRuleSchema } from "../../shared/schemas/workspace-blocks/display-plan.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { workspaceResponseSchema } from "../../shared/schemas/workspace-response.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
@@ -130,7 +130,7 @@ test("unsupported branches and type or syntax errors return positions without ec
 test("checking never edits or queries the workspace and normal saves persist only the validated rule", async (t) => {
     const { app, storage, createSource, createSqliteFile, cookie, headers, check } = await setup(t)
     const id = await createSource(cookie, "Display", createSqliteFile("ready", ["A.end", "B"]))
-    const current = workspaceV2DocumentSchema.parse({ ...documentFor(id), version: 2 })
+    const current = workspaceDocumentSchema.parse({ ...documentFor(id), version: 2 })
     const created = await app.inject({ method: "POST", url: "/api/workspaces", headers, payload: current })
     assert.equal(created.statusCode, 201)
     const initial = workspaceResponseSchema.parse(created.json())
@@ -147,7 +147,7 @@ test("checking never edits or queries the workspace and normal saves persist onl
     const candidate = (plan: object) => ({
         ...current, components: [{ ...current.components[0], columns: [{ field: "name", displayPlan: plan }] }],
     })
-    const valid = workspaceV2DocumentSchema.parse(candidate(displayPlan))
+    const valid = workspaceDocumentSchema.parse(candidate(displayPlan))
     const update = (document: object) => app.inject({
         method: "PUT", url, headers,
         payload: { revision: initial.revision, document, displayChanges: displayChanges(initial.document, valid) },
@@ -159,7 +159,7 @@ test("checking never edits or queries the workspace and normal saves persist onl
     const saved = workspaceResponseSchema.parse(result.json())
     assert.equal(saved.revision, initial.revision + 1)
     assert.deepEqual(saved.document.queries, current.queries)
-    const table = workspaceV2DocumentSchema.parse(saved.document).components[0]
+    const table = workspaceDocumentSchema.parse(saved.document).components[0]
     assert.ok(table?.type === "table")
     const persisted = table.columns?.[0]?.displayPlan?.rules[0]
     assert.ok(persisted && persisted.id !== rule.id)
@@ -171,11 +171,11 @@ test("turning off formula authoring leaves saved rules, history and normal saves
     const { app, createSource, createSqliteFile, cookie, headers, check, post } = await setup(t)
     const rule = await check(source)
     const id = await createSource(cookie, "Local", createSqliteFile("ready", ["A.end"]))
-    const doc = workspaceV2DocumentSchema.parse({ ...documentFor(id), version: 2 })
+    const doc = workspaceDocumentSchema.parse({ ...documentFor(id), version: 2 })
     const created = await app.inject({ method: "POST", url: "/api/workspaces", headers, payload: doc })
     const initial = workspaceResponseSchema.parse(created.json())
     const url = "/api/workspaces/" + initial.id
-    const changed = workspaceV2DocumentSchema.parse({
+    const changed = workspaceDocumentSchema.parse({
         ...doc, components: [{ ...doc.components[0], columns: [{ field: "name", displayPlan: { version: 1, rules: [rule] } }] }],
     })
     const write = async (payload: object) => {
@@ -196,7 +196,7 @@ test("turning off formula authoring leaves saved rules, history and normal saves
     assert.doesNotMatch(disabled.body, /startsWith/)
     const fetched = workspaceResponseSchema.parse((await app.inject({ url, headers })).json())
     assert.deepEqual(fetched.document, saved.document)
-    const component = workspaceV2DocumentSchema.parse(fetched.document).components[0]
+    const component = workspaceDocumentSchema.parse(fetched.document).components[0]
     assert.ok(component?.type === "table")
     const plan = component.columns?.[0]?.displayPlan
     assert.equal(compileDisplayPlan(plan).evaluate("A.end").kind, "text")

@@ -2,14 +2,16 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import type { NetworkFields, useDatabaseConnection } from "./use-database-connection"
 
-function NetworkConnectionFields({
+export function NetworkConnectionFields({
     engine,
     fields,
     onChange,
+    passwordMode = "new",
 }: {
     engine: "postgresql" | "mysql"
     fields: NetworkFields
     onChange: (change: Partial<NetworkFields>) => void
+    passwordMode?: "new" | "keep" | "required" | "empty"
 }) {
     const { host, port, database, user, password, schema, ssl } = fields
     return (
@@ -62,7 +64,9 @@ function NetworkConnectionFields({
                 <Input
                     type="password"
                     autoComplete="new-password"
-                    placeholder="无密码可留空"
+                    placeholder={passwordMode === "keep" ? "留空保留原密码" : passwordMode === "required" ? "请重新输入密码" : "无密码可留空"}
+                    disabled={passwordMode === "empty"}
+                    required={passwordMode === "required"}
                     value={password}
                     onChange={(event) => onChange({ password: event.target.value })}
                 />
@@ -75,15 +79,18 @@ function NetworkConnectionFields({
     )
 }
 
-export function DatabaseConnectionFields({ connection }: { connection: ReturnType<typeof useDatabaseConnection> }) {
-    const { engine, path, setPath, network, updateNetwork } = connection
-    return engine === "sqlite" ? (
+export function SqlitePath({ path, setPath }: { path: string; setPath: (value: string) => void }) {
+    return (
         <label className="col-span-full grid gap-1.5 text-sm">
             服务器上的数据库文件路径
             <Input placeholder="如 /data/orders.sqlite" value={path} onChange={(event) => setPath(event.target.value)} required />
             <span className="text-xs text-muted-foreground">填写运行 Shuriva 的服务器可访问的路径。</span>
         </label>
-    ) : (
-        <NetworkConnectionFields engine={engine} fields={network} onChange={updateNetwork} />
     )
+}
+
+export function DatabaseConnectionFields({ connection }: { connection: ReturnType<typeof useDatabaseConnection> }) {
+    const { engine, path, setPath, network, updateNetwork } = connection
+    return engine === "sqlite" ? <SqlitePath path={path} setPath={setPath} /> :
+        <NetworkConnectionFields engine={engine} fields={network} onChange={updateNetwork} />
 }

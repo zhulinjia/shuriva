@@ -11,17 +11,13 @@ export type EditTarget =
     | { type: "query.addFilter"; queryId: string }
     | { type: "structure"; operations: StructureOperation[] }
 
-// Split only the output projection. A count sharing table controls must stay on its
-// owner's query. No client-supplied id or filter is used to construct the copy.
+// Isolate the table projection without accepting query ids or filters from the model.
 export function isolateAppendTarget(current: WorkspaceDocument, id: string): WorkspaceDocument {
-    if (current.version !== 2) return current
     const table = current.components.find(c => c.id === id)
     if (table?.type !== "table" || !supportsEdit(table, "appendFields", current)) return current
     const query = current.queries.find(q => q.id === table.queryId)
     if (!query) return current
-    const group = current.components.filter(c => c.type !== "placeholder" && c.queryId === query.id)
-    const owned = new Set(group.filter(c => c.id === id || (c.type === "count" && c.filtersFrom?.tableId === id)).map(c => c.id))
-    if (group.every(c => owned.has(c.id))) return current
+    if (!current.components.some(c => c.type !== "placeholder" && c.queryId === query.id && c.id !== id)) return current
     // Preserve a scripted table's binding. The final transform and action checks
     // still reject any split that would invalidate a protected sibling.
     const retainOwner = !!table.transforms?.length || !!table.columns?.some(column => column.displayPlan)
@@ -30,7 +26,7 @@ export function isolateAppendTarget(current: WorkspaceDocument, id: string): Wor
     const copy = { ...structuredClone(query), id: "projection-" + n }
     return {
         ...current, queries: [...current.queries, copy],
-        components: current.components.map(c => c.type !== "placeholder" && c.queryId === query.id && owned.has(c.id) !== retainOwner
+        components: current.components.map(c => c.type !== "placeholder" && c.queryId === query.id && (c.id === id) !== retainOwner
             ? { ...c, queryId: copy.id } : c),
     }
 }
@@ -54,7 +50,7 @@ export function applyOperations(current: WorkspaceDocument, operations: Workspac
                 break
             }
             case "table.columns": {
-                if (!singleColumns || draft.version !== 2) return
+                if (!singleColumns) return
                 const table = draft.components.find((item) => item.id === operation.componentId)
                 if (table?.type !== "table") return
                 if (operation.appendFields) {
@@ -84,7 +80,7 @@ export function applyOperations(current: WorkspaceDocument, operations: Workspac
     return draft
 }
 
-/** Full-document replies from older models must be reproducible with only the allowed edit. */
+/** Full-document replacements must be reproducible with only the allowed edit. */
 export function matchesEdit(current: WorkspaceDocument, draft: WorkspaceDocument, target: EditTarget): boolean {
     let operations: WorkspaceOperation[]
     switch (target.type) {
@@ -101,7 +97,6 @@ export function matchesEdit(current: WorkspaceDocument, draft: WorkspaceDocument
             break
         }
         case "table.columns": {
-            if (draft.version !== 2) return false
             const table = draft.components.find((item) => item.id === target.componentId)
             if (table?.type !== "table" || !table.columns) return false
             // Private display plans may only come from the original column, never the reply.

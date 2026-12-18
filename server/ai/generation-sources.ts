@@ -1,4 +1,5 @@
 import type { ActionReference } from "../../shared/schemas/action-binding.js"
+import { isApiEngine } from "../../shared/schemas/datasource.js"
 import { validationAccess } from "../datasources/access-policy.js"
 import { ReadActionCatalog, type ReadAction } from "../actions/read-catalog.js"
 import { labelSources } from "../../shared/datasource-labels.js"
@@ -6,15 +7,17 @@ import { createHash } from "node:crypto"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { buildAiMetadata, completeKeyTables } from "../datasources/ai-metadata.js"
+import { metricBinding } from "../datasources/business-metric.js"
 import type { DatasourceService } from "../datasources/service.js"
 import { ServiceError } from "../errors.js"
 import { datasourceFieldType } from "../datasources/field-capabilities.js"
+import { resolveQueryTable } from "../datasources/query.js"
 import { getWorkspacePrimaryKey, type WorkspaceBindingSource } from "../workspaces/runtime-validation.js"
 import { aiFailure, waitForGeneration } from "./failure.js"
 import type { WorkspaceToolDataset } from "./tools/types.js"
 
 export type GenerationSources = Pick<DatasourceService, "getPublic" | "describe" | "isScopeCurrent">
-export type GenerationTarget = { sourceId: string; tableName: string; lookup?: WorkspaceQuery["lookup"] }
+export type GenerationTarget = { sourceId: string; tableName: string; lookup?: WorkspaceQuery["lookup"]; sqlKey?: string }
 type SourceWarning = { name: string; message: string }
 type ActionGrant = { sourceId: string; operation: ActionReference["operation"]; stamp: string }
 type SourceVersion = Pick<GenerationSource, "id" | "metadataRevision" | "fileRevision">
@@ -29,6 +32,7 @@ function assertVersions(sources: GenerationSources, versions: Iterable<SourceVer
 }
 
 type GenerationSource = Omit<WorkspaceBindingSource, "relations"> & {
+    apiActions?: DatasourceSchema["apiActions"]
     id: string
     name: string
     metadataRevision: number
@@ -61,6 +65,19 @@ function isTruncated(warnings: readonly string[]) {
 
 function digest(value: unknown) {
     return createHash("sha256").update(JSON.stringify(value)).digest("base64url")
+}
+
+export function savedSqlKey(query: WorkspaceQuery) {
+    return digest([query.datasourceId, query.id, query.table, query.sql])
+}
+
+// Keep the AI-authorized dependencies server-side. Only the original SQL may resolve against them.
+function savedSqlResolver(sqlKey: string, allowed: ReturnType<typeof buildAiMetadata>,
+    engine: WorkspaceBindingSource["engine"], access: WorkspaceBindingSource["access"]) {
+    return (query: WorkspaceQuery) => {
+        if (savedSqlKey(query) !== sqlKey) throw aiFailure("ai_source_scope_changed")
+        return resolveQueryTable(query, allowed.tables, engine, allowed.relations, undefined, "", access)
+    }
 }
 
 export async function prepareSources(
@@ -108,15 +125,20 @@ export async function prepareSources(
         } else if (codes.some((code) => code.startsWith("keys_"))) {
             warnings.push({ name: source.name, message: "主键或关联信息不完整，空白处不代表不存在。" })
         }
-        if (!tables.length) warnings.push({ name: source.name, message: "没有可供 AI 使用的表和字段，请检查所选范围。" })
+        const apiActions = !target && isApiEngine(source.engine) ? schema.apiActions?.filter(action => action.ai) : undefined
+        if (!tables.length && !apiActions?.length) warnings.push({ name: source.name, message: "没有可供 AI 使用的表和字段，请检查所选范围。" })
         // Output aliases share a namespace with every physical base column.
         // Keep those names server-side even when the AI can only see a projection.
         const visibleTables = new Set(tables.map(({ name }) => name))
         const reservedLookupNames = new Map(schema.tables.filter((table) => visibleTables.has(table.name))
             .map((table) => [table.name, new Set(table.columns.map(({ name }) => name.toLowerCase()))]))
+        const access = validationAccess(schema.preferences.access, schema.tables, source.engine)
         metadata.set(id, {
+            apiActions,
+            validateMetric: metricBinding(schema, schema.preferences, source.engine),
             reservedLookupNames,
-            access: validationAccess(schema.preferences.access, schema.tables, source.engine),
+            access,
+            resolveSavedSql: target?.sqlKey ? savedSqlResolver(target.sqlKey, allowed, source.engine, access) : undefined,
             id,
             name: source.name,
             engine: source.engine,
@@ -124,7 +146,7 @@ export async function prepareSources(
             fileRevision: schema.fileRevision,
             tables,
             relations,
-            relationHash: digest(allowed.relations),
+            relationHash: digest(target?.sqlKey ? allowed : allowed.relations),
             primaryKeyTables: completeKeyTables(schema.tables, tables),
             warnings: codes.length || !schema.warnings.length ? codes : ["incomplete_metadata"],
         })
@@ -224,7 +246,7 @@ export class GenerationScope {
         const hash = createHash("sha256")
         for (const source of this.#metadata.values()) {
             const { id, engine, metadataRevision, fileRevision, tables, relationHash, warnings } = source
-            hash.update(JSON.stringify({ id, engine, metadataRevision, fileRevision, tables, relationHash, warnings }))
+            hash.update(JSON.stringify({ id, engine, metadataRevision, fileRevision, tables, relationHash, warnings, apiActions: source.apiActions }))
         }
         hash.update(JSON.stringify(this.#actionGrants))
         return hash.digest("base64url")
@@ -250,8 +272,13 @@ export class GenerationScope {
         }))
     }
 
+    apiActions() {
+        return Array.from(this.#metadata.values()).flatMap(({ id, apiActions }) =>
+            apiActions?.map(action => ({ datasourceId: id, ...action })) ?? [])
+    }
+
     scopeSummary() {
-        const visible = Array.from(this.#metadata.values()).filter(({ tables }) => tables.length)
+        const visible = Array.from(this.#metadata.values()).filter(({ tables, apiActions }) => tables.length || apiActions?.length)
         return visible.map(({ id, name, engine }) => ({ id, name, engine }))
     }
 

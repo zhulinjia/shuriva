@@ -14,8 +14,8 @@ import { type WorkspaceDocument, type WorkspaceRuntimeParams } from "@shared/sch
 
 type SavedVersion = Pick<StoredWorkspace, "id" | "revision">
 export type VersionReadScope = { kind: "version"; version: VersionPreviewTarget; instance: string
-    filterCounts?: readonly { id: string; count: number }[]
-    displayColumns?: readonly VersionDisplayColumn[]
+    filterCounts: readonly { id: string; count: number }[]
+    displayColumns: readonly VersionDisplayColumn[]
 }
 export type WorkspaceQueryScope =
     | VersionReadScope
@@ -61,14 +61,11 @@ export function useScopeFailure(datasourceId: string, error: unknown) {
     if (denied || local) return getQueryFailure(error)
 }
 
-export function useWorkspaceComponent(
-    context: QueryContext,
-    componentId: string,
-    input: WorkspaceRuntimeParams,
-    { enabled = true, pageInfo = false } = {},
-): BlockResult {
+function useComponentRows(
+    context: QueryContext, componentId: string, input: WorkspaceRuntimeParams,
+    enabled: boolean, pageInfo: boolean, client: QueryClient,
+) {
     const { datasourceId, scope } = context
-    const client = useQueryClient()
     const component = context.document.components.find((item) => item.id === componentId)
     const params = context.filters && component?.type !== "table"
         ? { ...input, controls: { ...input.controls, ...context.filters } } : input
@@ -94,6 +91,18 @@ export function useWorkspaceComponent(
         staleTime: 0,
     })
     useScopeFailure(datasourceId, result.error)
+    return { params, scripted, epoch, active, result }
+}
+
+export function useWorkspaceComponent(
+    context: QueryContext,
+    componentId: string,
+    input: WorkspaceRuntimeParams,
+    { enabled = true, pageInfo = false } = {},
+): BlockResult {
+    const { datasourceId, scope } = context
+    const client = useQueryClient()
+    const { params, scripted, epoch, active, result } = useComponentRows(context, componentId, input, enabled, pageInfo, client)
     const fresh = active && result.isSuccess && result.fetchStatus === "idle"
     const display = useTransformDisplay(context, componentId, epoch, fresh ? result.data.rows : undefined,
         fresh ? result.data.transformRead : undefined)

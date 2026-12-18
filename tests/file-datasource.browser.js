@@ -118,19 +118,19 @@ export default async function runScenario(page, origin) {
         ])
         assert(created.status() === 201, "Could not save the file workspace")
         const saved = await created.json()
-        const legacyTitle = "旧版文件订单"
+        const separateLookupTitle = "独立文件订单"
         const table = saved.document.components.find((item) => item.type === "table")
-        const legacy = await view.request.post(workspaceUrl, {
+        const separateLookup = await view.request.post(workspaceUrl, {
             headers: { "x-shuriva-request": "1" },
             data: {
                 ...saved.document,
-                version: 1,
-                title: legacyTitle,
+                queries: saved.document.queries.filter(item => item.id === table.queryId),
+                title: separateLookupTitle,
                 components: [{ type: "table", id: table.id, title: table.title, queryId: table.queryId }],
             },
         })
-        assert(legacy.status() === 201, "Could not prepare a saved v1 lookup workspace")
-        const legacyId = (await legacy.json()).id
+        assert(separateLookup.status() === 201, "Could not prepare a saved independent lookup workspace")
+        const separateLookupId = (await separateLookup.json()).id
         await view.reload()
         await openWorkspace()
         await checkRows("青禾")
@@ -158,7 +158,7 @@ export default async function runScenario(page, origin) {
         await dialog.getByRole("button", { name: "取消" }).click()
         await openWorkspace()
         await checkRows("青禾更新")
-        await openWorkspace(view, legacyTitle)
+        await openWorkspace(view, separateLookupTitle)
         await view.getByRole("cell", { name: "青禾更新", exact: true }).waitFor()
         stage = "invalidate a removed relation"
         await openSource()
@@ -171,15 +171,15 @@ export default async function runScenario(page, origin) {
         await view.getByRole("alert").first().waitFor()
         assert(await view.getByRole("cell", { name: "青禾更新" }).count() === 0, "A removed relationship must stop serving joined rows")
         const [response] = await Promise.all([
-            view.waitForResponse((res) => res.url() === origin + "/api/workspaces/" + legacyId + "/query", { timeout: 10000 }),
-            openWorkspace(view, legacyTitle),
+            view.waitForResponse((res) => res.url() === origin + "/api/workspaces/" + separateLookupId + "/query", { timeout: 10000 }),
+            openWorkspace(view, separateLookupTitle),
         ])
-        assert(response.status() === 400, "A saved v1 lookup must recheck its relation")
+        assert(response.status() === 400, "A saved independent lookup must recheck its relation")
         await view.getByRole("alert").filter({ hasText: "查询引用的文件表关系已失效" }).waitFor()
-        assert(await view.getByRole("cell", { name: "青禾更新", exact: true }).count() === 0, "A v1 workspace must discard old joined rows")
+        assert(await view.getByRole("cell", { name: "青禾更新", exact: true }).count() === 0, "A independent workspace must discard old joined rows")
         assert(errors.length === 0, `Unhandled browser errors: ${errors.join("; ")}`)
         return { csv: true, xlsxSheets: 2, importedTables: 2, orders: 5, amount: 50, matched: 3, emptyKeys: 1, orphanKeys: 1,
-            savedReopened: true, separateSession: true, replacement: true, rollback: true, removedRelationRejected: true, legacyRelationRechecked: true, mobile: true, pageErrors: 0 }
+            savedReopened: true, separateSession: true, replacement: true, rollback: true, removedRelationRejected: true, separateLookupRelationRechecked: true, mobile: true, pageErrors: 0 }
     } catch (error) {
         throw new Error(`Failed at ${stage}. ${error.message}. Page: ${(await view.locator("body").innerText()).slice(-1600)}`)
     } finally {

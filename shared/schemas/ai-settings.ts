@@ -2,8 +2,7 @@ import { z } from "zod"
 
 export const aiProviderSchema = z.enum(["deepseek", "openai", "anthropic", "custom"])
 export type AiProvider = z.infer<typeof aiProviderSchema>
-// Existing installations have one service per protocol. New services use stable UUIDs.
-export const aiServiceIdSchema = z.union([aiProviderSchema, z.uuid().toLowerCase()])
+export const aiServiceIdSchema = z.uuid().toLowerCase()
 export const aiServiceNameSchema = z.string().trim().min(1, "请填写服务名称。").max(80, "服务名称最多 80 个字符。")
 
 function isSupportedServiceUrl(value: string): boolean {
@@ -17,9 +16,8 @@ function isSupportedServiceUrl(value: string): boolean {
 
 export const aiSettingsInputSchema = z
     .object({
-        provider: aiProviderSchema.default("custom"),
-        serviceId: aiServiceIdSchema.optional(),
-        revision: z.number().int().nonnegative().optional(),
+        provider: aiProviderSchema,
+        serviceId: aiServiceIdSchema,
         baseUrl: z
             .string()
             .trim()
@@ -33,17 +31,6 @@ export const aiSettingsInputSchema = z
     .strict()
 
 export type AiSettingsInput = z.infer<typeof aiSettingsInputSchema>
-const configuredProfile = z.object({
-    configured: z.literal(true),
-    provider: aiProviderSchema,
-    serviceId: aiServiceIdSchema.optional(),
-    baseUrl: z.string(),
-    model: z.string(),
-    revision: z.number().int().nonnegative(),
-})
-export const publicAiSettingsSchema = z.discriminatedUnion("configured", [z.object({ configured: z.literal(false) }), configuredProfile])
-export type PublicAiSettings = z.infer<typeof publicAiSettingsSchema>
-
 export const aiModelSchema = z
     .object({
         id: z.string().trim().min(1, "请填写 API 模型 ID。").max(255, "模型 ID 最多 255 个字符。"),
@@ -53,17 +40,15 @@ export const aiModelSchema = z
     .strict()
 export type AiModel = z.infer<typeof aiModelSchema>
 
-export const aiProviderSettingsInputSchema = aiSettingsInputSchema
-    .omit({ model: true })
+export const aiServiceProfileSchema = aiSettingsInputSchema
+    .omit({ model: true, serviceId: true })
     .extend({
-        serviceName: aiServiceNameSchema.optional(),
+        serviceName: aiServiceNameSchema,
+        revision: z.int().nonnegative(),
         models: z.array(aiModelSchema).min(1, "请至少添加一个模型。").max(50, "每个服务最多配置 50 个模型。"),
         defaultModel: aiModelSchema.shape.id,
     })
     .superRefine((input, context) => {
-        if (input.serviceId && input.serviceId !== input.provider && !input.serviceName) {
-            context.addIssue({ code: "custom", path: ["serviceName"], message: "请填写服务名称。" })
-        }
         const seen = new Set<string>()
         input.models.forEach((model, index) => {
             if (seen.has(model.id))
@@ -74,22 +59,23 @@ export const aiProviderSettingsInputSchema = aiSettingsInputSchema
             context.addIssue({ code: "custom", path: ["defaultModel"], message: "请启用至少一个模型，并将已启用的模型设为默认。" })
         }
     })
+export const aiProviderSettingsInputSchema = aiServiceProfileSchema.safeExtend({ serviceId: aiServiceIdSchema })
 export type AiProviderSettingsInput = z.infer<typeof aiProviderSettingsInputSchema>
 
-export const activateAiProviderSchema = z.strictObject({ provider: aiProviderSchema, serviceId: aiServiceIdSchema.optional() })
-export const aiModelSelectionSchema = activateAiProviderSchema.extend({ modelId: aiModelSchema.shape.id })
+export const activateAiProviderSchema = z.strictObject({ provider: aiProviderSchema, serviceId: aiServiceIdSchema })
+export const aiModelSelectionSchema = activateAiProviderSchema.extend({ modelId: aiModelSchema.shape.id, serviceRevision: z.int().nonnegative() })
 export type AiModelSelection = z.infer<typeof aiModelSelectionSchema>
-const publicProfile = z.discriminatedUnion("configured", [
-    z.object({ provider: aiProviderSchema, configured: z.literal(false) }),
-    configuredProfile.extend({
-        serviceId: aiServiceIdSchema,
-        serviceName: aiServiceNameSchema,
-        defaultModel: z.string(),
-        models: z.array(aiModelSchema),
-    }),
-])
-export const aiProvidersStateSchema = z.object({
-    activeProvider: aiProviderSchema.nullable(),
+const publicProfile = z.strictObject({
+    configured: z.literal(true),
+    provider: aiProviderSchema,
+    serviceId: aiServiceIdSchema,
+    serviceName: aiServiceNameSchema,
+    baseUrl: z.string(),
+    defaultModel: aiModelSchema.shape.id,
+    models: z.array(aiModelSchema),
+    revision: z.int().positive(),
+})
+export const aiProvidersStateSchema = z.strictObject({
     activeServiceId: aiServiceIdSchema.nullable(),
     providers: z.array(publicProfile),
 })

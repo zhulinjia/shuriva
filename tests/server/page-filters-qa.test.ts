@@ -4,7 +4,7 @@ import test from "node:test"
 import { checkDraft, unconfirmedQueryValue } from "../../server/ai/draft-validation.js"
 import { redactFilters, restoreFilters } from "../../server/ai/workspace-filter-values.js"
 import { versionLayout, versionParams } from "../../server/workspaces/version-preview.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { transition, type TableStates, type WorkspaceState } from "../../src/app/community/workspaces/runtime/workspace-events.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
@@ -18,7 +18,7 @@ test("page filters reject unknown controls and enforce current filter rights on 
     const cookie = await login()
     const id = await createSource(cookie, "地区", createSqliteFile("enabled", ["east", "west"]))
     const headers = { ...WRITE_HEADERS, cookie }
-    const document = workspaceV2DocumentSchema.parse({
+    const document = workspaceDocumentSchema.parse({
         version: 2, title: "地区", queries: [data(id)],
         components: [{ ...table, pageFilters: [page] }, { ...table, id: "other" }],
     })
@@ -54,7 +54,7 @@ test("page filters reject unknown controls and enforce current filter rights on 
 
 test("shared page defaults survive unrelated AI edits without exposing values or allowing field rebinding", () => {
     const id = randomUUID()
-    const document = workspaceV2DocumentSchema.parse({
+    const document = workspaceDocumentSchema.parse({
         version: 2, title: "地区", queries: [data(id)],
         components: [{ ...table, pageFilters: [filter] }, { ...table, id: "other", pageFilters: [{ ...filter, field: "status" }] }],
     })
@@ -79,7 +79,7 @@ test("shared page defaults survive unrelated AI edits without exposing values or
 
 test("historical custom chart ranges still apply the protected shared default on the server", () => {
     const time = { range: "custom", from: "2026-01-01", to: "2026-01-31" }
-    const document = workspaceV2DocumentSchema.parse({
+    const document = workspaceDocumentSchema.parse({
         version: 2, title: "地区",
         queries: [{ ...data(randomUUID()), fields: ["day", "total"], groupBy: ["day"],
             timeBucket: { field: "created", as: "day", unit: "day" }, aggregates: [{ field: "id", fn: "countDistinct", as: "total" }] }],
@@ -97,17 +97,17 @@ test("historical custom chart ranges still apply the protected shared default on
 test("only page filter recipients and their descendants lose selection and paging", () => {
     const chart = { id: "distribution", type: "chart", chartType: "bar", title: "分布", queryId: "q",
         xField: "name", yField: "id", pageFilters: [page] }
-    const document = workspaceV2DocumentSchema.parse({
+    const document = workspaceDocumentSchema.parse({
         version: 2, title: "范围", queries: [data(randomUUID())],
         components: [chart, { ...table, pageFilters: [page] }, { ...table, id: "target" }, { ...table, id: "other" }],
     })
     const tables: TableStates<string> = new Map(["list", "target", "child", "other"].map(key =>
-        [key, { key, offset: 20, shared: {}, selection: { scope: key, params: { key: 1 } } }]))
+        [key, { key, offset: 20, selection: { scope: key, params: { key: 1 } } }]))
     const state: WorkspaceState<string> = {
         tables,
     }
     const bindings = { tables, linkedTables: new Map([["list", { children: ["child"] }]]) }
-    const next = transition(document, bindings, state, { type: "filters", key: "new", previous: { region: "east" }, values: { region: "west" } })
+    const next = transition(document, bindings, state, { type: "filters", keys: new Map([["region", "new"]]), previous: { region: "east" }, values: { region: "west" } })
     assert.equal(next.tables.get("target"), tables.get("target"))
     for (const key of ["list", "child"]) {
         assert.equal(next.tables.get(key)?.offset, 0)

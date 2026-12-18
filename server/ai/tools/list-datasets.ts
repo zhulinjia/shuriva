@@ -1,3 +1,4 @@
+import { isApiEngine } from "../../../shared/schemas/datasource.js"
 import { listDatasetsInputSchema } from "../schemas/workspace-tool-input.js"
 import type { WorkspaceToolDefinition } from "./types.js"
 
@@ -7,7 +8,7 @@ const maxSuggestionBytes = 12_000
 
 export const listDatasets = {
     name: "list_datasets",
-    description: "列出当前生成允许使用的表和视图及其所属来源。结果分页，只包含名称、类型和简短业务说明。search 也检索已确认的字段术语。",
+    description: "分页列出获准的表、视图和只读接口。tableName 为表名、视图名或接口标识。search 可搜索名称、业务说明、字段术语和接口字段标签。",
     inputSchema: listDatasetsInputSchema,
     execute({ sourceId, search, cursor = 0 }, { sources, getDataset }) {
         const scoped = sources.filter((source) => !sourceId || source.id === sourceId)
@@ -15,18 +16,21 @@ export const listDatasets = {
             return { ok: false, code: "scope_restricted", message: "该来源在本次可用范围之外。" }
         }
         const keyword = search?.toLowerCase() ?? ""
-        const matches = scoped.flatMap((source) =>
-            source.tables
+        const matches = scoped.flatMap((source) => {
+            const engine = source.actions?.[0]?.engine
+            const protocol = engine && isApiEngine(engine) ? engine : undefined
+            return source.tables
                 .filter((table) => `${table.name} ${table.description ?? ""}`.toLowerCase().includes(keyword) ||
                     !!getDataset(source.id, table.name)?.columns.some(c =>
+                        protocol && (c.name.toLowerCase().includes(keyword) || c.description?.toLowerCase().includes(keyword)) ||
                         c.businessRules?.some(rule => rule.label.toLowerCase().includes(keyword))))
                 .map((table) => ({
                     sourceId: source.id,
                     tableName: table.name,
-                    kind: table.kind,
+                    kind: protocol ?? table.kind,
                     description: table.description?.slice(0, 200),
-                })),
-        )
+                }))
+        })
         const next = cursor + pageSize
         const page: {
             datasets: typeof matches

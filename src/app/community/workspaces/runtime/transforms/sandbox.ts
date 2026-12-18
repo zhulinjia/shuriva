@@ -85,6 +85,11 @@ export function runSandbox(input: SandboxJob, signal?: AbortSignal): Promise<San
     const job = { source, scope, output, checkOnly, inputs: input.inputs.map((row) => ({ ...row })) }
     const width = Math.ceil(job.inputs.length / count)
     const parts = Array.from({ length: count }, (_, i) => ({ ...job, inputs: job.inputs.slice(i * width, (i + 1) * width) }))
+    return executeParts(job, parts, signal)
+}
+
+function executeParts(job: SandboxJob, parts: SandboxJob[], signal?: AbortSignal): Promise<SandboxReply> {
+    const count = parts.length
     running += count
     return new Promise((resolve) => {
         const workers: Worker[] = []

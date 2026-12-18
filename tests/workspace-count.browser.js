@@ -51,7 +51,7 @@ export default async function runScenario(page, origin) {
         await button(main, "打开实时预览").click()
         await expectCount(10)
         assert(await status.inputValue() === "open", "Generated default filter must be visible")
-        await button(main, "清空共享筛选").click()
+        await button(main, "清空页面筛选").click()
         await expectCount(12)
         await cell("SO-01").waitFor()
         // Community uses networkMode "always". Offline reads fail, then retry the same page.
@@ -80,13 +80,13 @@ export default async function runScenario(page, origin) {
         await expectCount(12)
 
         await status.fill("open")
-        await button(main, "应用共享筛选").click()
+        await button(main, "应用页面筛选").click()
         await expectCount(10)
         await cell("SO-01").waitFor()
         assert(await button(orders, "上一页").isDisabled(), "Shared filters must reset pagination")
         await dayFrom.fill("2026-06-01")
         await dayTo.fill("2026-06-01")
-        await button(main, "应用共享筛选").click()
+        await button(main, "应用页面筛选").click()
         await expectCount(9)
         await reference.fill("SO-03")
         await button(orders, "应用筛选").click()
@@ -100,7 +100,7 @@ export default async function runScenario(page, origin) {
         await button(detail, "关闭详情").click()
 
         await status.fill("unknown-status")
-        await button(main, "应用共享筛选").click()
+        await button(main, "应用页面筛选").click()
         await expectCount(0)
         await orders.getByText("没有符合条件的数据。", { exact: true }).waitFor()
         const [saved] = await Promise.all([
@@ -110,7 +110,12 @@ export default async function runScenario(page, origin) {
         assert(saved.ok(), "Could not save generated workspace")
         const workspace = await saved.json()
         const persisted = workspace.document.components.find((component) => component.id === "alert")
-        assert(persisted.display.props.threshold === 10 && persisted.filtersFrom.tableId === "orders-list", "Save lost the alert configuration")
+        assert(persisted.display.props.threshold === 10, "Save lost the alert configuration")
+        for (const id of ["total", "alert", "orders-list"]) {
+            const item = workspace.document.components.find(component => component.id === id)
+            deepStrictEqual(item.pageFilters.map(filter => filter.id), ["status", "day"])
+            assert(!item.filtersFrom, "A page filter must not create a hidden dependency on another component")
+        }
         await view.waitForURL(origin + "/community?workspace=" + workspace.id)
         await view.reload()
         await main.getByRole("heading", { name: "订单统计工作台", exact: true }).waitFor()
@@ -141,11 +146,12 @@ export default async function runScenario(page, origin) {
         await status.fill("")
         await dayFrom.fill(from)
         await dayTo.fill(to)
-        await button(main, "应用共享筛选").click()
+        await button(main, "应用页面筛选").click()
         await expectCount(11)
         await button(orders, "下一页").click()
         await cell("SO-11").waitFor()
 
+        await status.fill("unapplied")
         const draft = structuredClone(workspace.document)
         draft.queries.find((query) => query.id === "orders").limit = 3
         await view.route(origin + "/api/assistant/turns", (route) => route.fulfill({ json: draftReply(route, draft) }), { times: 1 })
@@ -159,12 +165,44 @@ export default async function runScenario(page, origin) {
         await button(main, "放弃修改").click()
         await expectCount(11)
         await cell("SO-11").waitFor()
+        assert(await status.inputValue() === "unapplied", "Unsubmitted input must survive an unrelated page size edit")
+        await status.fill("")
         assert(await cell("SO-10").count() === 0, "Discard must restore the applied date range")
         deepStrictEqual(
             [await status.inputValue(), await dayFrom.inputValue(), await dayTo.inputValue()],
             ["", from, to],
             "After discard, shared filters must match the restored order rows and counts",
         )
+
+        // A page-only edit must have a visible summary if its autosave fails.
+        const changed = structuredClone(workspace.document)
+        delete changed.components.find(item => item.id === "alert").pageFilters
+        await view.route(origin + "/api/assistant/turns", route => route.fulfill({ json: draftReply(route, changed) }), { times: 1 })
+        await view.route(origin + "/api/workspaces/" + workspace.id, route => route.abort("failed"), { times: 1 })
+        if (await button(main, "展开 AI").isVisible()) await button(main, "展开 AI").click()
+        await view.getByLabel("描述工作台需求").fill("订单量告警不再使用页面筛选")
+        await button(main, "发送").click()
+        await main.getByRole("alert").filter({ hasText: "保存失败" }).waitFor()
+        await main.getByText(/查看草稿变更/).click()
+        await main.getByText(/「订单量告警」页面筛选从.*改为「无」/).waitFor()
+        await cell("SO-01").waitFor()
+        assert(await button(orders, "上一页").isDisabled(), "The affected table must reset to page one")
+        await button(main, "放弃修改").click()
+        await cell("SO-11").waitFor()
+
+        // A retired table-owned binding cannot replace page filters, even with valid control IDs.
+        const retired = structuredClone(workspace.document)
+        for (const item of retired.components) {
+            if (!item.pageFilters) continue
+            if (item.type === "count") item.filtersFrom = { tableId: "orders-list", controlIds: ["status", "day"] }
+            if (item.type === "table") item.controls = [...item.pageFilters, ...item.controls]
+            delete item.pageFilters
+        }
+        const rejected = await view.request.post(origin + "/api/workspaces", {
+            headers: { origin, "x-shuriva-request": "1" }, data: retired,
+        })
+        assert(rejected.status() === 400, "Table-owned filters must be rejected")
+        await cell("SO-11").waitFor()
 
         const finalInfo = await (await view.request.get(origin + "/test-info")).json()
         assert(finalInfo.generationRequests === 3, "Filtering, pagination, retry and reopening must not call the model")

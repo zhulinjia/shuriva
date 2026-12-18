@@ -33,7 +33,7 @@ function declarations(source: string): Prepared {
     const body = parse(source, options).body.filter((node) => node.type !== "EmptyStatement")
     const bindings = new Map<string, Binding>()
     const last = body.at(-1)
-    let expression: Entry | undefined
+    let indirectAssignment = false
     for (const node of body) {
         if (node.type === "FunctionDeclaration") bindings.set(node.id.name, node)
         if (node.type === "VariableDeclaration") {
@@ -45,37 +45,32 @@ function declarations(source: string): Prepared {
         const value = node.expression
         if (isFunction(value)) {
             if (node !== last) return { error: "entry_ambiguous" }
-            expression = value
+            return prepare(value, source)
         }
         if (value.type !== "AssignmentExpression" || value.operator !== "=") continue
         const target = value.left
         if (target.type === "Identifier" && bindings.has(target.name)) bindings.set(target.name, value.right)
-        if (target.type === "MemberExpression" && target.object.type === "Identifier" && target.object.name === "globalThis") {
-            const key = target.property
-            const name = !target.computed && key.type === "Identifier" ? key.name : key.type === "Literal" ? key.value : undefined
-            if (name === "transform") bindings.set(name, value.right)
-        }
+        else indirectAssignment = true
     }
 
-    // A saved entry can be bound dynamically (for example with bind()). Never
-    // substitute a helper for it. QuickJS checks dynamic values at trial time.
-    let name: string
-    if (bindings.has("transform")) name = "transform"
-    else if (expression) return prepare(expression, source)
-    else if (last?.type === "ExpressionStatement" && last.expression.type === "Identifier") name = last.expression.name
-    else {
-        const candidates = [...bindings].filter(([, value]) => isFunction(value))
-        if (candidates.length > 1) return { error: "entry_ambiguous" }
-        if (!candidates.length) return { error: "entry_missing" }
-        name = candidates[0]![0]
+    // An explicit final name also supports a bound function or factory result.
+    // Only the isolated guest can verify dynamically produced values.
+    if (last?.type === "ExpressionStatement" && last.expression.type === "Identifier") {
+        const fn = bindings.get(last.expression.name)
+        if (isFunction(fn)) return prepare(fn, source)
+        if (!fn || fn.type === "Literal" || fn.type === "ObjectExpression" || fn.type === "ArrayExpression") {
+            return { error: "entry_missing" }
+        }
+        return { program: source }
     }
-    const fn = bindings.get(name)
-    const program = source + "\n;" + name
-    if (isFunction(fn)) return prepare(fn, program)
-    if (!fn || fn.type === "Literal" || fn.type === "ObjectExpression" || fn.type === "ArrayExpression") {
-        return { error: "entry_missing" }
+    // Never infer a helper when a second entry might be created indirectly.
+    const candidates = [...bindings].filter((pair): pair is [string, Entry] => isFunction(pair[1]))
+    const candidate = candidates[0]
+    if (!candidate) return { error: "entry_missing" }
+    if (indirectAssignment || candidates.length > 1 || [...bindings.values()].some((fn) => fn?.type === "CallExpression")) {
+        return { error: "entry_ambiguous" }
     }
-    return { program }
+    return prepare(candidate[1], source + "\n;" + candidate[0])
 }
 
 // Once per Worker batch. Only QuickJS compiles or runs the resulting program.

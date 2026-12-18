@@ -2,23 +2,12 @@ import * as React from "react"
 import { cn } from "cn"
 import * as RechartsPrimitive from "recharts"
 import type { TooltipValueType } from "recharts"
+import { THEMES, resolveChartConfig, type ChartConfig } from "./chart-config"
 
-// Format: { THEME_NAME: CSS_SELECTOR }
-const THEMES = { light: "", dark: ".dark" } as const
+export type { ChartConfig }
 
 const INITIAL_DIMENSION = { width: 320, height: 200 } as const
 type TooltipNameType = number | string
-
-export type ChartConfig = Record<
-  string,
-  {
-    label?: React.ReactNode
-    icon?: React.ComponentType
-  } & (
-    | { color?: string; theme?: never }
-    | { color?: never; theme: Record<keyof typeof THEMES, string> }
-  )
->
 
 type ChartContextProps = {
   config: ChartConfig
@@ -146,7 +135,7 @@ function ChartTooltipContent({
 
         const [item] = payload
         const key = `${labelKey ?? item?.dataKey ?? item?.name ?? "value"}`
-        const itemConfig = getPayloadConfigFromPayload(config, item, key)
+        const itemConfig = resolveChartConfig(config, item, key)
         const value = !labelKey && typeof label === "string" ? (config[label]?.label ?? label) : itemConfig?.label
 
         if (labelFormatter) {
@@ -206,7 +195,7 @@ type TooltipRowProps = Pick<ChartTooltipContentProps, "nameKey" | "color" | "ind
 function TooltipRow({ item, index, nameKey, color, indicator, hideIndicator, formatter, nestLabel, tooltipLabel }: TooltipRowProps) {
     const { config } = useChart()
     const key = `${nameKey ?? item.name ?? item.dataKey ?? "value"}`
-    const itemConfig = getPayloadConfigFromPayload(config, item, key)
+    const itemConfig = resolveChartConfig(config, item, key)
     const indicatorColor = color ?? item.payload?.fill ?? item.color
 
     return (
@@ -287,7 +276,7 @@ function ChartLegendContent({
         .filter((item) => item.type !== "none")
         .map((item, index) => {
           const key = `${nameKey ?? item.dataKey ?? "value"}`
-          const itemConfig = getPayloadConfigFromPayload(config, item, key)
+          const itemConfig = resolveChartConfig(config, item, key)
 
           return (
             <div
@@ -312,42 +301,6 @@ function ChartLegendContent({
         })}
     </div>
   )
-}
-
-function getPayloadConfigFromPayload(
-  config: ChartConfig,
-  payload: unknown,
-  key: string
-) {
-  if (typeof payload !== "object" || payload === null) {
-    return undefined
-  }
-
-  const payloadPayload =
-    "payload" in payload &&
-    typeof payload.payload === "object" &&
-    payload.payload !== null
-      ? payload.payload
-      : undefined
-
-  let configLabelKey: string = key
-
-  if (
-    key in payload &&
-    typeof payload[key as keyof typeof payload] === "string"
-  ) {
-    configLabelKey = payload[key as keyof typeof payload] as string
-  } else if (
-    payloadPayload &&
-    key in payloadPayload &&
-    typeof payloadPayload[key as keyof typeof payloadPayload] === "string"
-  ) {
-    configLabelKey = payloadPayload[
-      key as keyof typeof payloadPayload
-    ] as string
-  }
-
-  return configLabelKey in config ? config[configLabelKey] : config[key]
 }
 
 export {

@@ -39,7 +39,7 @@ export default async function transformAI(page, origin) {
     page.setDefaultTimeout(12_000)
     await page.setViewportSize({ width: 1366, height: 720 })
     const api = origin + "/api"
-    const headers = { origin, "x-shuriva-request": "1", "x-shuriva-transforms": "4" }
+    const headers = { origin, "x-shuriva-request": "1", "x-shuriva-transforms": "5" }
     const initial = await setup(page, api, headers)
     const endpoint = api + "/workspaces/" + initial.id
     const turns = api + "/assistant/turns"

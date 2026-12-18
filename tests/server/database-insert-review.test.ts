@@ -53,6 +53,7 @@ async function setup(t: TestContext) {
         const lost = storage.db.prepare("UPDATE database_approvals SET state='executing', proposal=NULL WHERE id=? AND state=?")
             .run(preview.executionId, committed ? "succeeded" : "pending")
         assert.equal(lost.changes, 1)
+        storage.db.prepare("INSERT INTO database_executors VALUES (?,?,?)").run(preview.executionId, process.pid, "departed")
         ledger.recover()
         const response = await post("status", { executionId: preview.executionId })
         assert.equal(response.statusCode, 200, response.body)
@@ -76,7 +77,7 @@ async function setup(t: TestContext) {
         assert.ok(typeof reviewToken === "string" && reviewToken.length && reviewToken !== preview.token)
         return { input: input(sql), executionId, reviewToken, expiresAt, confirmed: true, tableConfirmation: table }
     }
-    return { post, read, input, login, prepare, execute, recover, blocked, review, authorize, revision }
+    return { storage, post, read, input, login, prepare, execute, recover, blocked, review, authorize, revision }
 }
 
 test("a recovered INSERT fences overlapping rows across column order, batches, sessions and renewed grants", async t => {
@@ -114,7 +115,7 @@ test("present reconciliation requires its own session, exact receipt and explici
     const foreign = await post("reconcile", ticket)
     assert.ok([400, 403, 404, 409].includes(foreign.statusCode))
     for (const patch of [
-        { reviewToken: randomUUID() }, { executionId: randomUUID() }, { expiresAt: ticket.expiresAt + 1 },
+        { legacyConfirmation: ticket.executionId }, { reviewToken: randomUUID() }, { executionId: randomUUID() }, { expiresAt: ticket.expiresAt + 1 },
         { confirmed: false }, { tableConfirmation: "another" }, { input: input("INSERT INTO records(name,status) VALUES ('other','active')") },
     ]) {
         const rejected = await post("reconcile", { ...ticket, ...patch }, other)
@@ -179,3 +180,18 @@ test("resolving a partial batch is forbidden and an outstanding review expires o
     assert.equal((await post("reconcile", { ...record, outcome: "absent" })).statusCode, 409)
     await blocked(single)
 })
+
+for (const retained of [0, 1]) {
+    test("incomplete batch evidence blocks reconciliation and unrelated inserts with " + retained + " row retained", async t => {
+        const { storage, post, prepare, recover, read, input, blocked, review } = await setup(t)
+        const original = await prepare(batch)
+        await recover(original)
+        const ticket = await review(batch, original)
+        storage.db.prepare("DELETE FROM database_insert_rows WHERE approval=? AND position>=?").run(original.executionId, retained)
+        await blocked("INSERT INTO records(name,status) VALUES ('other','active')")
+        assert.equal((await post("insert-review", input(batch))).statusCode, 409)
+        assert.equal((await post("reconcile", { ...ticket, outcome: "absent" })).statusCode, 409)
+        await blocked(single)
+        assert.deepEqual(read(), ["first", "second"])
+    })
+}

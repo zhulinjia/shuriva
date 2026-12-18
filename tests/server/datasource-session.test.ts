@@ -47,7 +47,7 @@ async function setup(t: TestContext) {
     return { ...fixture, catalog, revoke }
 }
 
-test("revoked data source requests withhold schema and cannot register, rebind or change AI visibility", async (t) => {
+test("revoked data source requests withhold schema and cannot register or change AI visibility", async (t) => {
     const { createSqliteFile, createSource, login, catalog, revoke } = await setup(t)
     const path = createSqliteFile("source", ["private"])
     await revoke("POST", "/api/datasources", { name: "source", engine: "sqlite", config: { path } })
@@ -57,10 +57,19 @@ test("revoked data source requests withhold schema and cannot register, rebind o
     await revoke("GET", base + "/schema")
     await revoke("PUT", base + "/metadata", { ...emptyDatasourcePreferences(), aiScope: { mode: "selected", tables: [] } })
     assert.equal(catalog.getScope(id)?.revision, 0)
-    const legacy = { path: "legacy.sqlite" }
-    catalog.setConfig(id, legacy)
-    await revoke("PUT", base + "/sqlite-path", { path })
-    assert.deepEqual(catalog.requireSource(id).config, legacy)
+})
+
+test("the retired SQLite path endpoint cannot replace a registered source", async t => {
+    const { app, createSqliteFile, createSource, login, catalog } = await setup(t)
+    const cookie = await login()
+    const id = await createSource(cookie, "source", createSqliteFile("source", ["original"]))
+    const original = catalog.requireSource(id).config
+    const response = await app.inject({
+        method: "PUT", url: "/api/datasources/" + id + "/sqlite-path", headers: { ...WRITE_HEADERS, cookie },
+        payload: { path: createSqliteFile("other", ["different"]) },
+    })
+    assert.equal(response.statusCode, 404)
+    assert.deepEqual(catalog.requireSource(id).config, original)
 })
 
 test("logout withholds file previews and discards unpublished new and replacement snapshots", async (t) => {

@@ -5,6 +5,7 @@ import {
     type ExportRequest, type ExportTicket,
 } from "../../shared/schemas/workflow.js"
 import { ServiceError } from "../errors.js"
+import { csv } from "../export-csv.js"
 import type { Storage } from "../storage.js"
 import type { ActionCaller } from "./bindings.js"
 import type { ActionLocation, PageReader } from "./workflow-policy.js"
@@ -16,7 +17,6 @@ const maxPending = 64
 const maxBytes = 1024 * 1024
 const actor = "admin:1"
 
-type Cell = Awaited<ReturnType<PageReader>>["rows"][number][string]
 type Grant = {
     location: ActionLocation
     input: ExportRequest
@@ -35,25 +35,6 @@ function unavailable(): never {
 
 function limitExceeded(): never {
     throw new ServiceError("invalid_input", "当前页导出最多 200 行、1 MiB，请缩小查询范围。", "export_limit")
-}
-
-// Quote every field, including the header. Treat formula-like text as text but preserve typed negative numbers.
-function csv(columns: string[], values: Cell[][]) {
-    let text = "\uFEFF"
-    let byteCount = Buffer.byteLength(text)
-    for (const row of [columns, ...values]) {
-        for (const [index, value] of row.entries()) {
-            const cell = String(value ?? "")
-            if (byteCount + cell.length > maxBytes) return
-            const prefix = typeof value === "string" && /^[\s\p{Cc}\p{Cf}]*[=+@＝＋－＠\t\r\n-]/u.test(cell) ? "'" : ""
-            const separator = index === row.length - 1 ? "\r\n" : ","
-            const field = `"${prefix}${cell.replaceAll('"', '""')}"${separator}`
-            byteCount += Buffer.byteLength(field)
-            if (byteCount > maxBytes) return
-            text += field
-        }
-    }
-    return { text, byteCount }
 }
 
 function sameRequest(grant: Grant, location: ActionLocation, input: ExportRequest, caller: ActionCaller) {
@@ -206,7 +187,7 @@ export class PageExport {
         const selected = selection ? selection.indices.map((index) => projection[index]!) : projection
         const positions = columns.map((name) => allowed.indexOf(name))
         const summary = { sourceId, sourceName, table, columns, rowCount: selected.length }
-        const file = csv(columns, selected.map((row) => positions.map((index) => row[index]!)))
+        const file = csv(columns, selected.map((row) => positions.map((index) => row[index]!)), maxBytes)
         if (!file) return { options: { ...summary, reason: "export_limit" } }
         return {
             summary: { ...summary, byteCount: file.byteCount },

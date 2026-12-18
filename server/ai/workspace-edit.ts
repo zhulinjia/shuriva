@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util"
 import { randomUUID } from "node:crypto"
-import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import { WORKSPACE_DOCUMENT_VERSION, type WorkspaceDocument, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { occupiesCell, type WorkspaceWidth } from "../../shared/workspace-layout.js"
 import { applyOperations, type EditTarget } from "../workspaces/editing/operations.js"
 import { isStructureOperation, workspaceOperationsSchema, type WorkspaceOperation } from "../workspaces/editing/schemas/operations.js"
@@ -29,7 +29,7 @@ function editTarget(operations: WorkspaceOperation[]): EditTarget | undefined {
 // Only a fully visible first component can redundantly specify placement=start.
 // Normalize the parsed copy for both execution and comparison across corrections.
 function normalizePlacement(operations: WorkspaceOperation[], visible?: WorkspaceDocument | null) {
-    const first = visible?.version === 2 && visible.components.find(occupiesCell)?.id
+    const first = visible?.components.find(occupiesCell)?.id
     if (!first || operations.some((op) => op.type === "component.add" && op.component.id === first)) return
     for (const op of operations) {
         if (op.type === "component.add" && op.beforeId === first) delete op.beforeId
@@ -45,11 +45,22 @@ function placeSharedViews(current: WorkspaceDocument, operations: WorkspaceOpera
         if (op.type === "query.add") continue
         if (op.type === "layout.update" && added.has(op.componentId)) continue
         if (op.type !== "component.add" || (op.beforeId && !added.has(op.beforeId))) return
-        if (op.component.type === "count" && op.component.filtersFrom && !added.has(op.component.filtersFrom.tableId)) return
         if (!op.beforeId && first && placement === "start") op.beforeId = first
         added.add(op.component.id)
     }
     return applyOperations(current, operations)
+}
+
+// Matching page filters are references to the visible table. An isolated
+// insertion would allocate new IDs for them and silently detach the chart.
+function sharesTableFilters(current: WorkspaceDocument, operations: WorkspaceOperation[], plan?: EditPlan) {
+    const action = plan?.actions.length === 1 && plan.actions[0]
+    if (!action || action.kind !== "addView") return false
+    const table = current.components.find(c => c.id === action.targetId)
+    const added = operations.filter(op => op.type === "component.add")
+    const chart = added.length === 1 && added[0]?.component
+    return table?.type === "table" && !!table.pageFilters?.length && chart && chart.type === "chart" &&
+        isDeepStrictEqual(table.pageFilters, chart.pageFilters)
 }
 
 /** The model chooses an operation. Its validated target limits the resulting diff. */
@@ -58,21 +69,22 @@ export function prepareWorkspaceEdit(current: WorkspaceDocument | null, output: 
     const parsed = workspaceOperationsSchema.safeParse(output)
     if (!parsed.success) return
     const { operations, placement } = parsed.data
-    if (plan && !restricted && current?.version === 2) retainViewConfig(current, operations, plan)
+    if (plan && !restricted && current) retainViewConfig(current, operations, plan)
     if (!restricted && placement === "start") normalizePlacement(operations, current)
     const target = editTarget(operations)
     if (!target) return
     if (target.type === "structure" && (restricted || placement)) {
         if (!operations.every((op) => op.type === "query.add" || op.type === "component.add" || op.type === "layout.update")) return
-        if (!restricted && current?.version === 2 && placement) {
+        if (!restricted && current && placement) {
             const local = new Set(operations.flatMap((op) => op.type === "query.add" ? [op.query.id] : []))
-            if (operations.some((op) => op.type === "component.add" && !local.has(op.component.queryId))) {
+            if (operations.some((op) => op.type === "component.add" && !local.has(op.component.queryId)) ||
+                sharesTableFilters(current, operations, plan)) {
                 const document = placeSharedViews(current, operations, placement)
                 return document && { document, target, insertion: undefined }
             }
         }
         // Resolve every reference inside the batch, never against a hidden component.
-        const base: WorkspaceDocument = { version: 2, title: "新增内容", description: "", queries: [], components: [] }
+        const base: WorkspaceDocument = { version: WORKSPACE_DOCUMENT_VERSION, title: "新增内容", description: "", queries: [], components: [] }
         const document = applyOperations(base, operations)
         return document && { document, target, insertion: { base, placement: placement ?? "end" } }
     }
@@ -122,7 +134,6 @@ export function additionScope(candidate: unknown, visible?: WorkspaceDocument | 
             time: component.type === "chart" ? component.time : undefined,
             appearance: component.type === "chart" ? component.appearance : undefined,
             analysis: component.type === "chart" ? component.analysis : undefined,
-            links: component.type === "chart" ? component.links : undefined,
             series: component.type === "chart" ? component.series?.map(({ field, ...style }) =>
                 ({ ...style, field: projection(query, field) })) : undefined,
             splitBy: component.type === "chart" && component.splitBy ? projection(query, component.splitBy) : undefined,
@@ -132,7 +143,7 @@ export function additionScope(candidate: unknown, visible?: WorkspaceDocument | 
         placement: parsed.data.placement, displays, widths: [...widths.values()],
         queries: queries.map((query) => ({
             datasourceId: query.datasourceId, table: query.table, filters: query.filters, timeField: query.timeBucket?.field,
-            limit: query.limit, offset: query.offset,
+            metricId: query.metricId, limit: query.limit, offset: query.offset,
             order: query.orderBy && [projection(query, query.orderBy.field), query.orderBy.direction],
             metrics: query.aggregates!.map(({ field, fn }) => ({ field, fn })),
             dimensions: (query.groupBy ?? []).filter((key) => key !== query.timeBucket?.as),

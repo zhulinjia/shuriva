@@ -10,12 +10,12 @@ import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { workspaceOperationsSchema } from "../../server/workspaces/editing/schemas/operations.js"
 import { validateWorkspaceForSave } from "../../server/workspaces/runtime.js"
 import { historyEntrySchema } from "../../server/workspaces/schemas/history.js"
-import { storedWorkspaceDocumentSchema } from "../../server/workspaces/schemas/stored-document.js"
+import { storedWorkspaceDocumentSchema } from "../../shared/schemas/workspace-response.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { versionLayout } from "../../server/workspaces/version-preview.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { comparableDisplayDocument, displayChanges } from "../../shared/display-plan/document.js"
-import { workspaceDocumentSchema, workspaceProposalSchema, workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema, workspaceProposalSchema } from "../../shared/schemas/workspace.js"
 import { displayPlanSchema, type DisplayPlan, type DisplayRule } from "../../shared/schemas/workspace-blocks/display-plan.js"
 import { versionPreviewSchema } from "../../shared/schemas/workspace-versions.js"
 import { losesTableSettings } from "../../src/app/community/workspaces/table-edit-review.js"
@@ -33,7 +33,7 @@ const second = rule("private-id-2", "private-match-2", "private-result-2")
 const plan = (...rules: DisplayRule[]): DisplayPlan => ({ version: 1, rules })
 const configured = { ...plain, displayPlan: plan(first) }
 const raw = (column: object) => ({ version: 2, title: "记录", queries: [query], components: [{ ...table, columns: [column] }] })
-const parse = (column: object) => workspaceV2DocumentSchema.parse(raw(column))
+const parse = (column: object) => workspaceDocumentSchema.parse(raw(column))
 const sources = {
     getPublic: (id: string) => ({ id, name: id, engine: "sqlite" as const }),
     describe: async () => ({
@@ -90,13 +90,13 @@ test("a rename must not replace the table ID and silently discard its rules in a
     assert.equal(losesTableSettings(current, safe), false)
     assert.deepEqual(displayChanges(current, safe), { version: 1, columns: [] })
     await assert.rejects(scriptedDraft(sources, task, "replace", () => rename("other")), { reason: "ai_invalid_workspace" })
-    assert.equal(losesTableSettings(current, workspaceV2DocumentSchema.parse(rename("other"))), true)
+    assert.equal(losesTableSettings(current, workspaceDocumentSchema.parse(rename("other"))), true)
     assert.equal(losesTableSettings(current, parse(plain)), true)
 })
 
 test("editing a selected table preserves rules on the unselected source without exposing them", async () => {
     const other = randomUUID()
-    const current = workspaceV2DocumentSchema.parse({
+    const current = workspaceDocumentSchema.parse({
         ...raw(plain), queries: [query, { ...query, id: "other", datasourceId: other }],
         components: [...raw(plain).components, { ...table, id: "private-table", queryId: "other", columns: [configured] }],
     })
@@ -128,7 +128,7 @@ test("editing a selected table preserves rules on the unselected source without 
 
 test("a disconnected independent source with an unchanged direct field rule does not block another table's edits", async () => {
     const other = randomUUID()
-    const start = workspaceV2DocumentSchema.parse({
+    const start = workspaceDocumentSchema.parse({
         ...raw(configured), queries: [query, { ...query, id: "other", datasourceId: other }],
         components: [...raw(configured).components, { ...table, id: "online", queryId: "other" }],
     })
@@ -173,12 +173,12 @@ test("model and historical projections cannot disclose literals or leave invalid
     for (const column of [{ ...plain, displayPlan }, { field: "email", displayPlan }]) {
         const original = parse(column)
         const model = describeForModel(original)
-        const historical = versionLayout(original, true)
+        const historical = versionLayout(original)
         assert.deepEqual(historical.displayColumns, [{ componentId: "t", field: "email" }])
         assert.doesNotMatch(JSON.stringify({ model, historical }), /private-|displayPlan|bindingFingerprint|x{43}/)
         assert.ok(versionPreviewSchema.safeParse(historical).success)
         assert.ok(!versionPreviewSchema.safeParse({ ...historical, document: original }).success)
-        assert.ok(workspaceV2DocumentSchema.safeParse(model).success)
+        assert.ok(workspaceDocumentSchema.safeParse(model).success)
         assert.ok(workspaceProposalSchema.safeParse(model).success)
         assert.deepEqual(original, parse(column))
     }
@@ -228,7 +228,7 @@ test("a change list identifies only affected table columns even when aliases and
     const reversed = parse({ ...plain, displayPlan: plan(second, first) })
     assert.deepEqual(displayChanges(multi, reversed), manifest([first.id, second.id], [second.id, first.id]))
     const sibling = { ...table, id: "sibling", columns: [{ ...plain, displayPlan: plan(second) }] }
-    const withSibling = (doc: typeof single) => workspaceV2DocumentSchema.parse({ ...doc, components: [...doc.components, sibling] })
+    const withSibling = (doc: typeof single) => workspaceDocumentSchema.parse({ ...doc, components: [...doc.components, sibling] })
     assert.deepEqual(displayChanges(withSibling(single), withSibling(start)), manifest([first.id], []))
     assert.deepEqual(displayChanges(withSibling(start), withSibling(parse({ ...plain, width: 185 }))), { version: 1, columns: [] })
 })
@@ -252,7 +252,7 @@ test("the 64 KiB document budget covers all components even if each individual p
     }))
     const atLimit = { ...raw(plain), components }
     const over = { ...atLimit, components: [...components, { ...table, columns: [configured] }] }
-    for (const schema of [workspaceDocumentSchema, workspaceV2DocumentSchema, storedWorkspaceDocumentSchema]) {
+    for (const schema of [workspaceDocumentSchema, storedWorkspaceDocumentSchema]) {
         assert.ok(schema.safeParse(atLimit).success)
         assert.ok(!schema.safeParse(over).success)
     }
@@ -266,7 +266,7 @@ test("deep and unprojected rule inputs fail validation even when nested in an ot
     for (let i = 0; i < 10_000; i++) when = { op: "all", items: [when] }
     const deep = raw({ ...plain, displayPlan: { version: 1, rules: [{ ...first, when }] } })
     const unknownField = raw({ ...configured, field: "not_projected" })
-    for (const schema of [workspaceDocumentSchema, workspaceV2DocumentSchema, storedWorkspaceDocumentSchema]) {
+    for (const schema of [workspaceDocumentSchema, storedWorkspaceDocumentSchema]) {
         assert.ok(!schema.safeParse(deep).success)
         assert.ok(!schema.safeParse(unknownField).success)
     }

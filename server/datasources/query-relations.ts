@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto"
-import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
+import { isApiEngine, type DatasourceEngine } from "../../shared/schemas/datasource.js"
 import type { DatasourcePreferences, DatasourceRelation, DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import { datasourceFieldType } from "./field-capabilities.js"
 
@@ -24,6 +24,7 @@ export function foreignKeyId(datasourceId: string, relation: QueryRelation) {
 /** File imports enforce unique lookup keys when validating and replacing the snapshot.
  * Live database mappings have to cover a current primary key, even for a user-defined relationship. */
 export function supportsLookup(base: DatasourceTable, target: DatasourceTable, relation: QueryRelation, engine: DatasourceEngine) {
+    if (isApiEngine(engine)) return false
     const { mappings } = relation
     if (!mappings.length || mappings.length > 20 || new Set(mappings.map(({ from }) => from)).size !== mappings.length ||
         new Set(mappings.map(({ to }) => to)).size !== mappings.length) return false

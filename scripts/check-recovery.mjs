@@ -1,4 +1,6 @@
 import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
+import { promisify } from "node:util"
 import { randomBytes, randomUUID } from "node:crypto"
 import { cpSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -42,7 +44,7 @@ async function seedLegacy(directory, path) {
         db.prepare("INSERT INTO admin VALUES(1, ?, ?)").run(credentials.username, await hash(credentials.password))
         db.prepare("INSERT INTO datasources VALUES(?, 'History', 'sqlite', ?, ?)").run(sourceId, codec.seal({ path }), now)
         const document = {
-            version: 1, title: "History", description: "",
+            version: 2, title: "History", description: "",
             queries: [{ id: "list", datasourceId: sourceId, table: "records", fields: ["id", "name"], limit: 2, filters: [] }],
             components: [{ id: "orders", type: "table", title: "Orders", queryId: "list" }],
         }
@@ -68,13 +70,17 @@ async function resetRestoredAccount(storage, previousCookie) {
 async function withServer(directory, check, previousCookie) {
     const storage = createStorage(directory)
     try {
-        assert.equal(storage.db.pragma("user_version", { simple: true }), 5)
+        assert.equal(storage.db.pragma("user_version", { simple: true }), 10)
         assert.equal(storage.db.pragma("integrity_check", { simple: true }), "ok")
         assert.deepEqual(storage.db.pragma("foreign_key_check"), [])
         const account = previousCookie ? await resetRestoredAccount(storage, previousCookie) : credentials
         const app = await createApp(storage, { serveStatic: true })
         try {
             const origin = await app.listen({ host: "127.0.0.1", port: 0 })
+            const { stdout } = await promisify(execFile)(process.execPath, ["scripts/health.mjs"], {
+                env: { ...process.env, SHURIVA_PORT: new URL(origin).port }, timeout: 10_000,
+            })
+            assert.match(stdout, /Shuriva 服务可用/)
             const headers = { origin, "x-shuriva-request": "1", "content-type": "application/json" }
             async function post(path, body, status = 200) {
                 const response = await fetch(origin + "/api" + path, {
@@ -169,7 +175,7 @@ try {
     assert.throws(() => createStorage(restored), /authenticate|Master key does not match/)
     cpSync(backup, rollback, { recursive: true })
     checkRollback(rollback, path)
-    console.log("Recovery passed: v0 to v3, compiled SPA/API, old session and password revoked, v1/v2 reads, snapshot, keys and rollback data.")
+    console.log("Recovery passed: storage upgrade, compiled SPA/API, old session and password revoked, current workspace reads, snapshot, keys and rollback data.")
 } finally {
     rmSync(root, { recursive: true, force: true })
 }

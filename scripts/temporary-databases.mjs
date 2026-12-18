@@ -149,11 +149,20 @@ export async function startMysql(resources, root, bin) {
     return { admin, config: reader }
 }
 
+// Called only with a disposable, loopback-only server created by this module.
+export async function rotateTemporaryReader({ admin, config }) {
+    const next = password()
+    await createReader(admin, config.schema
+        ? `ALTER ROLE reader PASSWORD '${next}'`
+        : `ALTER USER 'reader'@'127.0.0.1' IDENTIFIED BY '${next}'`)
+    config.password = next
+}
+
 async function createReader(admin, statement) {
     try {
         await admin.query(statement)
     } catch (error) {
-        // The native error can contain the full CREATE USER statement.
-        throw new Error("Could not create temporary reader: " + error.code)
+        // Driver errors may include the generated password.
+        throw new Error("Could not configure temporary reader: " + error.code)
     }
 }

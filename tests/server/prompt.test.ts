@@ -10,7 +10,7 @@ import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { createApplication } from "../../server/application.js"
 import { ServiceError } from "../../server/errors.js"
 import { createWorkspacePromptCases } from "../workspace-prompt-eval-cases.js"
-import { assistantInput, turnOptions } from "../fixtures/assistant-input.js"
+import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 import { createFixture } from "./fixture.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 
@@ -22,6 +22,27 @@ const modelOptions = {
     tools: { fixture_info: tool },
     beforeSend() {},
 }
+
+test("the phrasing evaluation accepts scoped translations and rejects swapped meanings or incidental edits", async t => {
+    const { directory, storage } = await createFixture(t)
+    const { sources } = createApplication(storage)
+    t.after(() => sources.close())
+    const cases = (await createWorkspacePromptCases(directory, sources)).filter(c => c.id.startsWith("owned-table-phrasing-"))
+    assert.equal(cases.length, 3)
+    for (const sample of cases) {
+        assert.ok("verify" in sample && sample.input.current?.version === 2)
+        const doc = structuredClone(sample.input.current)
+        const child = doc.components[2]
+        assert.ok(child?.type === "table")
+        child.columns = [{ field: "order_number", label: "单号" }, { field: "total_amount", label: "总金额" }]
+        await sample.verify(doc, [])
+        await assert.rejects(async () => sample.verify({ ...doc, title: "外部改动" }, []))
+        child.columns[0]!.hidden = true
+        await assert.rejects(async () => sample.verify(doc, []))
+        child.columns = [{ field: "order_number", label: "总金额" }, { field: "total_amount", label: "单号" }]
+        await assert.rejects(async () => sample.verify(doc, []))
+    }
+})
 
 test("the workflow prompt advertises just the registered tools and reserves actual UTF-8 request bytes", async (t) => {
     const action = { kind: "call", tool: "fixture_info", args: { id: "example" } }
@@ -57,11 +78,13 @@ test("the workflow prompt advertises just the registered tools and reserves actu
     const messages: { role: string; content: string }[] = JSON.parse(requests[0]!).messages
     const markdown = await readFile(new URL("../../server/ai/prompts/workspace-prompt.md", import.meta.url), "utf8")
     const system = messages.find(({ role }) => role === "system")!.content
-    assert.ok(system.startsWith(markdown.trim()))
+    assert.equal(system, markdown.trim())
     assert.match(system, /工作流程/)
-    assert.match(system, /fixture_info/)
-    assert.doesNotMatch(system, /candidateSchemas":|test-key/)
-    assert.deepEqual(JSON.parse(messages.find(({ role }) => role === "user")!.content), context)
+    assert.doesNotMatch(system, /fixture_info|candidateSchemas":|test-key/)
+    const { toolCatalog, finish, ...requestContext } = JSON.parse(messages.find(({ role }) => role === "user")!.content)
+    assert.deepEqual(toolCatalog.map((item: { name: string }) => item.name), ["fixture_info"])
+    assert.ok(finish)
+    assert.deepEqual(requestContext, context)
     for (let index = 1; index < replies.length; index++) {
         await assert.rejects(request(), (e: unknown) => e instanceof ServiceError &&
             (e.reason === "ai_invalid_response" || e.reason === "ai_invalid_tool_call"))
@@ -195,16 +218,13 @@ test("prompt comparison uses one decision protocol for both variants and never e
         requests.push(body)
         const messages: { role: string; content: string }[] = JSON.parse(body).messages
         const input = JSON.parse(messages.find(({ role }) => role === "user")!.content)
-        const results: { ref: string; tool: string }[] = input.results
-        const proposed = results.find(({ tool }) => tool === "propose_workspace")
-        if (proposed) {
-            return Response.json(chatToolReply({ kind: "finish", blocks: [{ kind: "draft", ref: proposed.ref }] }, "assistant_step"))
-        }
-        if (!results.length) {
-            return Response.json(chatToolReply({ kind: "call", tool: "describe_workspace", args: {} }, "assistant_step"))
-        }
-        const candidate = { operations: [{ type: "workspace.rename", title: "订单待核查" }] }
-        return Response.json(chatToolReply({ kind: "call", tool: "propose_workspace", args: { mode: "operations", candidate } }, "assistant_step"))
+        const plan = { actions: [{ kind: "workspace", aspect: "title" }] }
+        if (input.purpose === "edit_plan") return Response.json(chatToolReply(toolCall("plan_workspace", plan), "assistant_step"))
+        assert.deepEqual(input.editPlan, plan)
+        const step = input.results.length === 0 ? toolCall("describe_workspace", {}) : toolCall("propose_workspace", {
+            mode: "operations", candidate: { operations: [{ type: "workspace.rename", title: "订单待核查" }] },
+        })
+        return Response.json(chatToolReply(step, "assistant_step"))
     })
     for (const path of ["../fixtures/workspace-prompt-baseline.md", "../../server/ai/prompts/workspace-prompt.md"]) {
         const prompt = await readFile(new URL(path, import.meta.url), "utf8")

@@ -1,16 +1,16 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { workspaceDocumentSchema, workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { fieldMeaning, valueFormatSchema } from "../../shared/schemas/workspace-blocks/value-format.js"
 import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { historyEntrySchema } from "../../server/workspaces/schemas/history.js"
-import { storedWorkspaceDocumentSchema } from "../../server/workspaces/schemas/stored-document.js"
+import { storedWorkspaceDocumentSchema } from "../../shared/schemas/workspace-response.js"
 import { statisticDraftChanges } from "../../src/app/community/workspaces/statistic-draft-changes.js"
 import { formattedValue } from "../../src/components/workspace-blocks/shared/scalar.js"
 import { formatCellText } from "../../src/components/workspace-blocks/table/cells/format-value.js"
 
-const doc = workspaceV2DocumentSchema.parse({
+const doc = workspaceDocumentSchema.parse({
     version: 2, title: "统计",
     queries: [{ id: "q", datasourceId: randomUUID(), table: "payments", fields: ["day", "total", "volume"],
         timeBucket: { field: "paid", as: "day", unit: "day" }, groupBy: ["day"],
@@ -32,12 +32,12 @@ test("date buckets, aggregates and raw keys retain independent meanings within t
     const valueFormat = { format: "currency", currency: "CNY", precision: 2, scale: "wan" }
     const chart = patch("c", { valueFormat, xFormat: { format: "date" } })
     assert.ok(chart)
-    assert.deepEqual(workspaceV2DocumentSchema.parse(chart.document).queries, doc.queries)
+    assert.deepEqual(workspaceDocumentSchema.parse(chart.document).queries, doc.queries)
     for (const edit of [patch("m", { valueFormat }), patch("c", { xFormat: valueFormat }), patch("c", { valueFormat: { format: "date" } })]) {
-        assert.ok(!workspaceV2DocumentSchema.safeParse(edit?.document).success)
+        assert.ok(!workspaceDocumentSchema.safeParse(edit?.document).success)
     }
     assert.ok(!patch("m", { xFormat: { format: "date" } }))
-    const table = (field: string, format: object) => workspaceV2DocumentSchema.safeParse({
+    const table = (field: string, format: object) => workspaceDocumentSchema.safeParse({
         ...doc, components: [{ type: "table", id: "t", title: "统计", queryId: "q", columns: [{ field, ...format }] }],
     }).success
     assert.ok(!table("day", valueFormat))
@@ -62,7 +62,7 @@ test("the same currency, precision, date and scale produce identical text for ca
     }
 })
 
-test("only persisted tables and historical snapshots fall back to raw display for obsolete aggregate formats", () => {
+test("persisted and historical tables use the same aggregate formats as new documents", () => {
     const column = { field: "volume", label: "次数", width: 210, dictionary: [{ value: 1, label: "首次" }] }
     const table = { id: "t", type: "table", title: "统计", queryId: "q" }
     const snapshot = { ...doc, components: [...doc.components, { ...table, columns: [
@@ -71,16 +71,14 @@ test("only persisted tables and historical snapshots fall back to raw display fo
         { field: "day", format: "number" },
     ] }] }
     const original = structuredClone(snapshot)
-    const expected = workspaceDocumentSchema.parse({ ...doc, components: [...doc.components, { ...table, columns: [
-        { ...column, format: "plain" }, { field: "total", format: "plain" }, { field: "day", format: "plain" },
-    ] }] })
-    assert.ok(!workspaceDocumentSchema.safeParse(snapshot).success)
-    assert.deepEqual(storedWorkspaceDocumentSchema.parse(snapshot), expected)
-    const entry = historyEntrySchema.parse({ workspaceId: randomUUID(), direction: "undo", revision: 1, document: snapshot })
-    assert.deepEqual(entry.document, expected)
+    const history = { workspaceId: randomUUID(), direction: "undo", revision: 1 }
+    assert.equal(workspaceDocumentSchema.safeParse(snapshot).success, false)
+    assert.equal(storedWorkspaceDocumentSchema.safeParse(snapshot).success, false)
+    assert.equal(historyEntrySchema.safeParse({ ...history, document: snapshot }).success, false)
     assert.deepEqual(snapshot, original)
     const valid = { ...doc, components: [{ ...table, columns: [{ ...column, format: "number", precision: 0 }] }] }
     assert.deepEqual(storedWorkspaceDocumentSchema.parse(valid), workspaceDocumentSchema.parse(valid))
+    assert.deepEqual(historyEntrySchema.parse({ ...history, document: valid }).document, workspaceDocumentSchema.parse(valid))
     for (const invalid of [{ field: "missing", format: "date" }, { ...column, format: "currency", precision: -1 }]) {
         assert.ok(!storedWorkspaceDocumentSchema.safeParse({ ...doc, components: [{ ...table, columns: [invalid] }] }).success)
     }

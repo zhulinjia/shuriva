@@ -2,12 +2,14 @@ import assert from "node:assert/strict"
 
 async function checkConnectionForm(page) {
     const dialog = page.getByRole("dialog", { name: "添加数据源" })
-    const engine = dialog.getByRole("combobox")
+    const engine = dialog.getByRole("combobox", { name: "类型", exact: true })
     const port = dialog.getByLabel("端口")
     const schema = dialog.getByLabel("Schema")
     const submit = dialog.getByRole("button", { name: "测试并添加" })
     assert.equal(await dialog.getByRole("button", { name: /导入文件|导入 CSV 或 Excel/ }).count(), 0)
-    assert.deepEqual(await engine.locator("option").allTextContents(), ["SQLite", "PostgreSQL", "MySQL", "文件（CSV / Excel）"])
+    assert.deepEqual(await engine.locator("option").allTextContents(), [
+        "SQLite", "PostgreSQL", "MySQL", "文件（CSV / Excel）", "REST API", "GraphQL",
+    ])
     assert.ok(await dialog.getByLabel("服务器上的数据库文件路径").getAttribute("placeholder"))
     await engine.selectOption("postgresql")
     assert.equal(await schema.inputValue(), "public")
@@ -183,12 +185,7 @@ export default async function createEntry(page, origin) {
     assert.ok(loggedIn.ok())
     const info = await (await page.request.get(origin + "/test-info")).json()
     const providersUrl = origin + "/api/settings/ai/providers"
-    const configured = await (await page.request.get(providersUrl)).json()
-    const empty = {
-        activeProvider: null,
-        activeServiceId: null,
-        providers: configured.providers.map(({ provider }) => ({ provider, configured: false })),
-    }
+    const empty = { activeServiceId: null, providers: [] }
     // Simulate first-run setup without changing the fixture's local model endpoint.
     await page.route(origin + "/api/datasources", (route) => route.fulfill({ json: [] }), { times: 1 })
     const saving = Promise.withResolvers()
@@ -270,8 +267,9 @@ export default async function createEntry(page, origin) {
     await prompt.press("Control+Enter")
     await page.getByRole("heading", { name: "记录工作台", exact: true }).waitFor()
     assert.equal(requests.length, 1)
-    const profile = (await (await page.request.get(providersUrl)).json()).providers.find((profile) => profile.serviceId === "custom")
-    assert.deepEqual(requests[0].aiModel, { serviceRevision: profile.revision, provider: "custom", serviceId: "custom", modelId: "test-model" })
+    const directory = await (await page.request.get(providersUrl)).json()
+    const profile = directory.providers.find((profile) => profile.serviceId === directory.activeServiceId)
+    assert.deepEqual(requests[0].aiModel, { serviceRevision: profile.revision, provider: "custom", serviceId: profile.serviceId, modelId: "test-model" })
     const sources = await (await page.request.get(origin + "/api/datasources")).json()
     assert.deepEqual(requests[0].datasourceIds, [sources.find((item) => item.name === "临时记录库").id])
     assert.equal(requests[0].instruction, instruction)

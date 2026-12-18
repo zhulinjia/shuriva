@@ -10,7 +10,7 @@ import { fileDatasourcePath } from "../files/snapshot.js"
 
 export type SqliteJob =
     | { path: string; operation: "schema"; detailed: boolean }
-    | { path: string; operation: "query"; sql: string; parameters: (string | number | null)[] }
+    | { path: string; operation: "query"; sql: string; parameters: (string | number | null)[]; resultBudget?: CompiledQuery["resultBudget"] }
 
 type WorkerReply<T> = { result: T } | { error: true; reason?: string }
 
@@ -26,7 +26,7 @@ export function sameSqliteFile(left: FileIdentity, right: FileIdentity) {
 /** Keep application metadata and imported snapshots outside user-supplied SQLite connections. */
 export function resolveDatasourcePath(source: SqliteSource, storage: Pick<Storage, "dataDir">): string {
     const path = source.engine === "file" ? fileDatasourcePath(storage, source.id) : source.config.path
-    if (!isAbsolute(path)) throw new ServiceError("conflict", "此历史连接使用相对路径，请重新绑定原数据库的绝对路径。", "sqlite_path_requires_rebind")
+    if (!isAbsolute(path)) throw new ServiceError("conflict", "SQLite 连接配置无效，已登记的文件路径必须为绝对路径。", "sqlite_invalid_path")
     const file = realpathSync(path)
     const fileStat = statSync(file, { bigint: true })
     const { dbPath, keyPath, snapshotsDir: managedDir } = storagePaths(realpathSync(storage.dataDir))
@@ -94,6 +94,7 @@ export function executeSqlite(source: SqliteSource, query: CompiledQuery, storag
         operation: "query",
         path: resolveDatasourcePath(source, storage),
         sql: query.sql,
+        resultBudget: query.resultBudget,
         parameters: query.parameters.map((value) => (typeof value === "boolean" ? Number(value) : value)),
     }, signal)
 }

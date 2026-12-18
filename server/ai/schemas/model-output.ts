@@ -55,3 +55,8 @@ export const stepEnvelopeSchema = z.strictObject({
 export const structuredStepSchema = stepEnvelopeSchema.omit({ args: true }).extend({
     argsJson: z.string().max(100_000).optional().describe("仅调用工具时填写，对象参数序列化后的 JSON 字符串。"),
 })
+
+export const requiredCallSchema = call
+export const requiredStructuredCallSchema = call.omit({ args: true }).extend({
+    argsJson: structuredStepSchema.shape.argsJson.unwrap().describe("所选工具的对象参数，序列化为 JSON 字符串。"),
+})

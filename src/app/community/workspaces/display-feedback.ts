@@ -10,7 +10,6 @@ export type DisplayEdit = SingleEdit | { action: "mixed" }
 type Saved = { id: string; revision: number; document: WorkspaceDocument }
 
 function tableFor(document: WorkspaceDocument, componentId: string) {
-    if (document.version !== 2) return
     const table = document.components.find((item) => item.id === componentId)
     return table?.type === "table" ? table : undefined
 }

@@ -72,10 +72,14 @@ function readSchema(db: Database.Database, detailed: boolean): SchemaRead {
         })
         if (columnCount > MAX_COLUMNS) break
     }
-    if (!detailed) return schema
+    if (detailed) readForeignKeys(db, schema)
+    return schema
+}
+
+function readForeignKeys(db: Database.Database, schema: SchemaRead) {
     if (schema.warnings.some((warning) => warning.code.endsWith("_truncated"))) {
         addWarning(schema.warnings, "keys_unavailable", "结构不完整，未展示数据库关系。")
-        return schema
+        return
     }
     let keyCount = 0
     const byName = new Map(schema.tables.map((table) => [identifierKey(table.name), {
@@ -123,7 +127,6 @@ function readSchema(db: Database.Database, detailed: boolean): SchemaRead {
             table.relations?.push(relation)
         }
     }
-    return schema
 }
 
 try {
@@ -133,7 +136,7 @@ try {
         if (job.operation === "schema") result = readSchema(db, job.detailed)
         else {
             const rows = db.prepare(job.sql).safeIntegers().iterate(...job.parameters) as Iterable<Record<string, unknown>>
-            result = readResultRows(rows)
+            result = readResultRows(rows, job.resultBudget)
         }
     } finally {
         db.close()

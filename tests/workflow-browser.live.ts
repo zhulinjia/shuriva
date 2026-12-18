@@ -23,7 +23,7 @@ async function openSaved(fixture: WorkflowFixture) {
     return { page, origin, scenario }
 }
 
-test("Chrome exports only the saved, authorized page and never dispatches from preview", async (t) => {
+test("Chrome exports only the saved, authorized page and can cancel with AI open", async (t) => {
     const fixture = await workflowFixture(t)
     const { page, origin, scenario } = await openSaved(fixture)
     await scenario.testExport(page, origin)

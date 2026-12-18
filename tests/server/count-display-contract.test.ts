@@ -12,7 +12,7 @@ function countDocument(datasourceId: string, type: string, props: Record<string,
     const base = documentFor(datasourceId)
     const table = {
         ...base.components[0]!,
-        controls: [{ id: "status", label: "状态", field: "status", operator: "eq", valueType: "text", defaultValue: initialStatus }],
+        pageFilters: [{ id: "status", label: "状态", field: "status", operator: "eq", valueType: "text", defaultValue: initialStatus }],
     }
     return {
         ...base,
@@ -20,7 +20,7 @@ function countDocument(datasourceId: string, type: string, props: Record<string,
         queries: [{ ...base.queries[0]!, filters: [{ field: "status", operator: "ne", value: fixedStatus }] }],
         components: [table, {
             id: "total", type: "count", title: "记录数", queryId: table.queryId,
-            filtersFrom: { tableId: table.id, controlIds: ["status"] }, display: { type, props },
+            pageFilters: table.pageFilters, display: { type, props },
         }],
     }
 }
@@ -41,9 +41,20 @@ test("workspace writes validate display props and preserve saved configuration w
 
     // Simulate a workspace saved by a build that included the now-uninstalled display.
     const { id, revision } = saved.json()
-    storage.db.prepare("UPDATE workspaces SET document = ? WHERE id = ?").run(JSON.stringify(missing), id)
     const url = `/api/workspaces/${id}`
     const get = () => app.inject({ method: "GET", url, headers })
+    const replace = storage.db.prepare("UPDATE workspaces SET document = ? WHERE id = ?")
+    for (const props of [{ threshold: "10" }, { threshold: 10, retired: true }]) {
+        const raw = JSON.stringify(countDocument(sourceId, "threshold-alert", props))
+        replace.run(raw, id)
+        for (const result of [await get(), await app.inject({ method: "PUT", url, headers, payload: { revision, document: installed } })]) {
+            assert.equal(result.statusCode, 409, result.body)
+            assert.equal(result.json().code, "workspace_document_unavailable")
+        }
+        assert.deepEqual(storage.db.prepare("SELECT document, revision FROM workspaces WHERE id=?").get(id), { document: raw, revision })
+        assert.equal(storage.db.prepare("SELECT 1 FROM workspace_history WHERE workspace_id=?").get(id), undefined)
+    }
+    replace.run(JSON.stringify(missing), id)
     const snapshot = await get()
     assert.equal(snapshot.statusCode, 200, snapshot.body)
     assert.deepEqual(snapshot.json().document.components, missing.components)
@@ -63,7 +74,7 @@ test("default and fixed filter values are hidden from AI and restored only on th
     assert.deepEqual(restoreFilters(current, values), document)
 
     const table = current.components.find((component) => component.type === "table")
-    assert.ok(table?.controls?.[0])
-    table.controls[0].id = "different-control"
+    assert.ok(table?.pageFilters?.[0])
+    table.pageFilters[0].id = "different-control"
     assert.throws(() => restoreFilters(current, values), /Invalid protected value/)
 })

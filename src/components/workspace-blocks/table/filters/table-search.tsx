@@ -2,7 +2,7 @@ import { Fragment, useState } from "react"
 import { X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { FilterDialog } from "./filter-dialog"
-import { removeRule, ruleLabel, updateQuery, type SearchProps } from "./rules"
+import { removeRule, ruleLabel, updateQuery, type SearchProps, type Where } from "./rules"
 import { SearchInput } from "./search-input"
 
 function FilterChip({ label, remove }: { label: string; remove: () => void }) {
@@ -11,6 +11,29 @@ function FilterChip({ label, remove }: { label: string; remove: () => void }) {
             type="button" size="xs" variant="secondary" className="max-w-full"
             title={label} aria-label={"移除 " + label} onClick={remove}
         ><span className="truncate">{label}</span><X /></Button>
+    )
+}
+
+function AppliedGroups({ where, ...props }: SearchProps & { where: Where }) {
+    return (
+        <>
+            {where.groups.map((group, i) => (
+                <Fragment key={i}>
+                    {i > 0 && (where.join === "and" ? "且" : "或")}
+                    <div className="flex max-w-full flex-wrap items-center gap-1 rounded-md border px-1 py-0.5">
+                        {group.rules.map((rule, j) => (
+                            <Fragment key={j}>
+                                {j > 0 && (group.join === "and" ? "且" : "或")}
+                                <FilterChip
+                                    label={ruleLabel(rule, props.columns?.find((item) => item.field === rule.field))}
+                                    remove={() => updateQuery(props, { where: removeRule(where, i, j) })}
+                                />
+                            </Fragment>
+                        ))}
+                    </div>
+                </Fragment>
+            ))}
+        </>
     )
 }
 
@@ -76,22 +99,7 @@ export function TableSearch(props: SearchProps) {
                         label={(single ? label(single) : search.fields.length + " 列") + " 搜索 " + search.value}
                         remove={removeAppliedSearch}
                     />}
-                    {where?.groups.map((group, i) => (
-                        <Fragment key={i}>
-                            {i > 0 && (where.join === "and" ? "且" : "或")}
-                            <div className="flex max-w-full flex-wrap items-center gap-1 rounded-md border px-1 py-0.5">
-                                {group.rules.map((rule, j) => (
-                                    <Fragment key={j}>
-                                        {j > 0 && (group.join === "and" ? "且" : "或")}
-                                        <FilterChip
-                                            label={ruleLabel(rule, columns?.find((item) => item.field === rule.field))}
-                                            remove={() => updateQuery(props, { where: removeRule(where, i, j) })}
-                                        />
-                                    </Fragment>
-                                ))}
-                            </div>
-                        </Fragment>
-                    ))}
+                    {where && <AppliedGroups {...props} where={where} />}
                 </div>
             )}
         </div>

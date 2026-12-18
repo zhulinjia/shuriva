@@ -3,7 +3,7 @@ import { test } from "node:test"
 import { randomUUID } from "node:crypto"
 import { DatasourceService } from "../../server/datasources/service.js"
 import { ServiceError } from "../../server/errors.js"
-import { saveAiConfig } from "../../server/ai/config-store.js"
+import { seedModelService } from "../fixtures/model-service.js"
 import { assistantErrorSchema, assistantResponseSchema, evidenceResponseSchema } from "../../shared/schemas/assistant-turn.js"
 import { assistantInput, toolCall } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
@@ -11,12 +11,57 @@ import { createApplication } from "../../server/application.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
+test("saved targeted edits keep sibling sources, private settings and shared queries outside the model request", async t => {
+    const { app, storage, login, createSqliteFile, createSource } = await createFixture(t)
+    const cookie = await login()
+    const headers = { ...WRITE_HEADERS, cookie }
+    const id = await createSource(cookie, "本次来源", createSqliteFile("example", ["private-record"]))
+    const other = await createSource(cookie, "private-source", createSqliteFile("other", ["private-other"]))
+    const original = documentFor(id)
+    const current = workspaceDocumentSchema.parse({
+        ...original, title: "private-page", description: "private-description",
+        queries: [{ ...original.queries[0], filters: [{ field: "status", operator: "eq", value: "private-filter" }] },
+            { ...original.queries[0], datasourceId: other, id: "private-second" }],
+        components: [
+            { ...original.components[0], layout: { hidden: true } },
+            { ...original.components[0], id: "private-sibling", title: "private-title", queryId: "private-second" },
+            { type: "detail", id: "private-detail", queryId: "records", title: "private-row", rowFrom: { componentId: "table", keyField: "id" } },
+        ],
+    })
+    const created = await app.inject({ method: "POST", url: "/api/workspaces", headers, payload: current })
+    assert.equal(created.statusCode, 201, created.body)
+    const { id: workspaceId, revision } = created.json()
+    const input = assistantInput({ instruction: "把选中的表标题改成订单", datasourceIds: [id, other], current, targetComponentId: "table" })
+    seedModelService(storage, { provider: "custom", baseUrl: "https://example.test", apiKey: "fixture", model: input.aiModel.modelId })
+    const messages: string[] = []
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+        messages.push(String(init.body))
+        return Response.json(chatToolReply(toolCall("plan_workspace", { actions: [
+            { kind: "rename", targetId: "table", title: "订单" },
+        ] }), "assistant_step"))
+    })
+    const editor = { ...input.editor, kind: "saved", workspaceId, revision }
+    const ask = (datasourceIds: string[]) => app.inject({
+        method: "POST", url: "/api/assistant/turns", headers, payload: { ...input, editor, datasourceIds },
+    })
+    const response = await ask([id, other])
+    assert.equal(response.statusCode, 200, response.body)
+    const [block] = assistantResponseSchema.parse(response.json()).blocks
+    assert.ok(block?.kind === "draft", response.body)
+    assert.deepEqual(block.document, { ...current, components: current.components.map(c => c.id === "table" ? { ...c, title: "订单" } : c) })
+    assert.equal(messages.length, 1)
+    assert.doesNotMatch(messages[0]!, /private-/)
+    assert.ok(!messages[0]!.includes(other))
+    assert.equal((await ask([other])).statusCode, 409)
+    assert.equal(messages.length, 1)
+})
+
 test("HTTP evidence pages do not rerun the model, while a natural-language continuation invokes the selected service", async (t) => {
     const { app, storage, login, createSqliteFile, createSource } = await createFixture(t)
     const cookie = await login()
     const id = await createSource(cookie, "示例库", createSqliteFile("sample", ["private-business-value"]))
     const input = assistantInput({ instruction: "有哪些表？", datasourceIds: [id] })
-    saveAiConfig(storage, { provider: "custom", baseUrl: "https://example.test", apiKey: "fixture", model: input.aiModel.modelId })
+    seedModelService(storage, { provider: "custom", baseUrl: "https://example.test", apiKey: "fixture", model: input.aiModel.modelId })
     const post = (operation: string, payload: object) => app.inject({
         method: "POST", url: "/api/assistant/" + operation, headers: { ...WRITE_HEADERS, cookie }, payload,
     })
@@ -86,7 +131,7 @@ for (const change of ["logout", "profile", "revision"] as const) {
         const saved = await workspaces.create(workspaceDocumentSchema.parse(documentFor(id)))
         const input = assistantInput({ instruction: "帮我看看可以怎么改", datasourceIds: [id], current: saved.document })
         const config = { provider: "custom" as const, baseUrl: "https://example.test", apiKey: "fixture", model: input.aiModel.modelId }
-        saveAiConfig(storage, config)
+        seedModelService(storage, config)
         let sends = 0
         t.mock.method(globalThis, "fetch", async () => {
             sends++
@@ -94,7 +139,7 @@ for (const change of ["logout", "profile", "revision"] as const) {
                 const logout = await app.inject({ method: "POST", url: "/api/auth/logout", headers })
                 assert.ok(logout.statusCode < 300)
             } else if (change === "profile") {
-                saveAiConfig(storage, { ...config, apiKey: "replaced-fixture", revision: 1 })
+                seedModelService(storage, { ...config, apiKey: "replaced-fixture", revision: 1 })
             } else {
                 await workspaces.update(saved.id, saved.revision, { ...saved.document, title: "已修改" })
             }

@@ -14,7 +14,7 @@ export const WRITE_HEADERS = { "x-shuriva-request": "1", origin: "http://localho
 
 export function documentFor(datasourceId: string) {
   return {
-    version: 1,
+    version: 2,
     title: "Records",
     description: "",
     queries: [{
@@ -27,6 +27,12 @@ export function documentFor(datasourceId: string) {
     }],
     components: [{ id: "table", type: "table", title: "Records", queryId: "records" }],
   }
+}
+
+export function tablePreview<T extends { id: string; datasourceId: string }>(query: T) {
+  const template = documentFor(query.datasourceId)
+  const table = { ...template.components[0]!, queryId: query.id }
+  return { document: { ...template, queries: [query], components: [table] }, componentId: table.id }
 }
 
 export async function createFixture(t: TestContext, tempRoot = tmpdir()) {

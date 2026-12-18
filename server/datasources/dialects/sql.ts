@@ -1,4 +1,5 @@
-import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
+import { isApiEngine, type DatasourceEngine } from "../../../shared/schemas/datasource.js"
+import { ServiceError } from "../../errors.js"
 import type { ChartTimeUnit } from "../../../shared/schemas/workspace-query.js"
 import type { Datasource } from "../contracts.js"
 
@@ -72,18 +73,19 @@ const dialects = {
             }
         },
     },
-} satisfies Record<DatasourceEngine, SqlDialect>
+} satisfies Record<Datasource["engine"], SqlDialect>
 
 export function queryDialect(engine: DatasourceEngine) {
+    if (isApiEngine(engine)) throw new ServiceError("forbidden", "此数据源不支持 SQL。")
     return dialects[engine]
 }
 
 export function quoteIdentifier(name: string, engine: DatasourceEngine) {
-    return dialects[engine].quote(name)
+    return queryDialect(engine).quote(name)
 }
 
 export function sqlDialect(source: Datasource) {
-    const dialect = dialects[source.engine]
+    const dialect = queryDialect(source.engine)
     const qualifier = source.engine === "postgresql" ? dialect.quote(source.config.schema) + "." : ""
     return { ...dialect, qualifier, day: (field: string) => dialect.timeBucket(field, "day") }
 }

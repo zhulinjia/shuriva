@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { listWorkspaceCapabilities } from "../../server/ai/tools/list-workspace-capabilities.js"
-import { storedWorkspaceDocumentSchema } from "../../server/workspaces/schemas/stored-document.js"
+import { storedWorkspaceDocumentSchema } from "../../shared/schemas/workspace-response.js"
 import { countDisplayDefinitions } from "../../shared/count-displays/registry.js"
 import { workspaceBlockCapabilities } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { tableColumnFormats } from "../../shared/schemas/workspace-blocks/table.js"
@@ -24,11 +24,13 @@ test("component discovery describes exactly the block types supported by proposa
     )
 })
 
-test("legacy tables stay readable and only interactive tables can configure their projected columns", () => {
+test("only the current workspace format can be submitted or read from storage", () => {
     const query = { id: "q", datasourceId: randomUUID(), table: "records", fields: ["id"] }
     const table = { type: "table", title: "记录", id: "t", queryId: query.id }
     const legacy = { title: table.title, version: 1, queries: [query], components: [table] }
-    assert.deepEqual(storedWorkspaceDocumentSchema.parse(legacy), workspaceDocumentSchema.parse(legacy))
+    for (const schema of [storedWorkspaceDocumentSchema, workspaceDocumentSchema, workspaceProposalSchema]) {
+        assert.equal(schema.safeParse(legacy).success, false)
+    }
     const components = [{ ...table, columns: [{ field: "id", label: "编号" }] }]
     assert.equal(workspaceDocumentSchema.safeParse({ ...legacy, components }).success, false)
     const current = { ...legacy, version: 2, components }

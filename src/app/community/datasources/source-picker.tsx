@@ -1,5 +1,5 @@
 import { labelSources } from "@shared/datasource-labels"
-import type { PublicDatasource } from "@shared/schemas/datasource"
+import { isApiEngine, type PublicDatasource } from "@shared/schemas/datasource"
 import { useState } from "react"
 import { Database, Plus, Search } from "lucide-react"
 import { EngineMark } from "@/components/datasources/engine-mark"
@@ -7,12 +7,70 @@ import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
-import { useQuery } from "@tanstack/react-query"
+import { useQuery, type UseQueryResult } from "@tanstack/react-query"
 import { datasourceListQuery } from "../queries"
 import { MAX_ASSISTANT_DATASOURCES } from "@shared/assistant-limits"
 import { useSourceDescriptions } from "./use-source-descriptions"
 import { DescriptionStatus } from "./source-descriptions"
 import { engineName } from "./source-display"
+
+function SourceAvailability({ directory, missing, removeMissing }: {
+    directory: UseQueryResult
+    missing: number
+    removeMissing: () => void
+}) {
+    return directory.fetchStatus === "paused" ? (
+        <p role="status" className="text-label text-muted-foreground">
+            当前离线，恢复网络后会重新核对数据源。
+        </p>
+    ) : directory.isFetching ? (
+        <p role="status" className="text-label text-muted-foreground">
+            正在核对数据源…
+        </p>
+    ) : directory.isError ? (
+        <div role="alert" className="flex items-center gap-2 text-label text-destructive">
+            数据源读取失败，已保留原选择。
+            <Button type="button" size="xs" variant="outline" onClick={() => void directory.refetch()}>
+                重试
+            </Button>
+        </div>
+    ) : missing > 0 ? (
+        <div role="alert" className="flex items-center gap-2 text-label">
+            已选的 {missing} 个来源不在当前列表中。
+            <Button type="button" size="xs" variant="outline" onClick={removeMissing}>
+                移除失效选择
+            </Button>
+        </div>
+    ) : null
+}
+
+function SourceSearch({ search, onSearch, onAdd }: {
+    search: string
+    onSearch: (term: string) => void
+    onAdd: () => void
+}) {
+    return (
+        <div className="flex min-w-0 items-center gap-2">
+            <div className="relative min-w-0 flex-1">
+                <Search
+                    className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
+                    aria-hidden="true"
+                />
+                <Input
+                    value={search}
+                    onChange={(event) => onSearch(event.target.value)}
+                    placeholder="搜索名称或数据源类型…"
+                    aria-label="搜索数据源"
+                    className="bg-card pl-8"
+                />
+            </div>
+            <Button type="button" variant="outline" className="shrink-0 bg-card" onClick={onAdd}>
+                <Plus aria-hidden="true" />
+                添加数据源
+            </Button>
+        </div>
+    )
+}
 
 export function LiveSourcePicker({
     selectedIds,
@@ -60,48 +118,8 @@ export function LiveSourcePicker({
                         每次请求最多选择 {MAX_ASSISTANT_DATASOURCES} 个来源。各模块独立查询，不会自动跨库关联。
                     </DialogDescription>
                 </DialogHeader>
-                <div className="flex min-w-0 items-center gap-2">
-                    <div className="relative min-w-0 flex-1">
-                        <Search
-                            className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground"
-                            aria-hidden="true"
-                        />
-                        <Input
-                            value={search}
-                            onChange={(event) => setSearch(event.target.value)}
-                            placeholder="搜索名称或数据源类型…"
-                            aria-label="搜索数据源"
-                            className="bg-card pl-8"
-                        />
-                    </div>
-                    <Button type="button" variant="outline" className="shrink-0 bg-card" onClick={() => onAdd(selected)}>
-                        <Plus aria-hidden="true" />
-                        添加数据源
-                    </Button>
-                </div>
-                {directory.fetchStatus === "paused" ? (
-                    <p role="status" className="text-label text-muted-foreground">
-                        当前离线，恢复网络后会重新核对数据源。
-                    </p>
-                ) : directory.isFetching ? (
-                    <p role="status" className="text-label text-muted-foreground">
-                        正在核对数据源…
-                    </p>
-                ) : directory.isError ? (
-                    <div role="alert" className="flex items-center gap-2 text-label text-destructive">
-                        数据源读取失败，已保留原选择。
-                        <Button type="button" size="xs" variant="outline" onClick={() => void directory.refetch()}>
-                            重试
-                        </Button>
-                    </div>
-                ) : missing > 0 ? (
-                    <div role="alert" className="flex items-center gap-2 text-label">
-                        已选的 {missing} 个来源不在当前列表中。
-                        <Button type="button" size="xs" variant="outline" onClick={() => setSelected(retained)}>
-                            移除失效选择
-                        </Button>
-                    </div>
-                ) : null}
+                <SourceSearch search={search} onSearch={setSearch} onAdd={() => onAdd(selected)} />
+                <SourceAvailability directory={directory} missing={missing} removeMissing={() => setSelected(retained)} />
                 <SourceOptions
                     sources={sources}
                     search={search}
@@ -158,7 +176,7 @@ function SourceOptions({
                     <Database className="mx-auto size-5 text-muted-foreground" aria-hidden="true" />
                     <p className="mt-2 text-label font-medium">{sources.length ? "没有找到匹配的数据源" : "还没有数据源"}</p>
                     <p className="mt-1 text-caption text-muted-foreground">
-                        {sources.length ? "调整搜索词后再试。" : "连接数据库或导入文件后即可创建工作台。"}
+                        {sources.length ? "调整搜索词后再试。" : "连接数据库、API 或导入文件后即可创建工作台。"}
                     </p>
                 </div>
             ) : (
@@ -180,11 +198,11 @@ function SourceOptions({
                                 <span className="min-w-0 flex-1">
                                     <strong className="block truncate text-label font-medium">{source.name}</strong>
                                     <small className="block truncate text-caption text-muted-foreground">
-                                        {engineName[source.engine]} · 只读
+                                        {engineName[source.engine]}{!isApiEngine(source.engine) && " · 只读"}
                                     </small>
                                 </span>
                             </label>
-                            <DescriptionStatus id={source.id} />
+                            {!isApiEngine(source.engine) && <DescriptionStatus id={source.id} />}
                         </div>
                     )
                 })

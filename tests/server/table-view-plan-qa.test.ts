@@ -6,7 +6,7 @@ import { matchesPlan } from "../../server/ai/edit-result.js"
 import { editPlanSchema } from "../../server/ai/schemas/edit-plan.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
@@ -24,7 +24,7 @@ const sql = "SELECT day AS period, SUM(amount) AS total FROM orders GROUP BY day
 const query = { id: "q", datasourceId: id, table: "orders", fields: ["period", "total"], sql }
 const table = { id: "main", type: "table", title: "每日统计", queryId: "q", columns: [{ field: "total", label: "总金额", width: 130 }] }
 const chart = { id: "extra", type: "chart", title: "每日趋势", queryId: "q", chartType: "line", xField: "period", yField: "total" }
-const current = workspaceV2DocumentSchema.parse({ version: 2, title: "日报", queries: [query], components: [table] })
+const current = workspaceDocumentSchema.parse({ version: 2, title: "日报", queries: [query], components: [table] })
 const action = { kind: "addView", targetId: table.id, position: "before", chartType: "line", title: chart.title }
 const plan = editPlanSchema.parse({ actions: [action] })
 
@@ -52,7 +52,7 @@ test("table addView keeps the original SQL, title and table configuration and in
     assert.equal(preflightEdit(current, plan), undefined)
     const [result] = await run(chart)
     assert.ok(result?.kind === "draft", JSON.stringify(result))
-    assert.deepEqual(result.document, workspaceV2DocumentSchema.parse({ ...current, components: [chart, table] }))
+    assert.deepEqual(result.document, workspaceDocumentSchema.parse({ ...current, components: [chart, table] }))
     assert.ok(matchesPlan(current, result.document, plan))
 })
 
@@ -60,7 +60,7 @@ test("a second view cannot replace the table, alter its query or bind a copied q
     const change = editPlanSchema.parse({ actions: [{ kind: "changeView", targetId: table.id, chartType: "line" }] })
     assert.equal(preflightEdit(current, change)?.kind, "question")
     const accept = (components: object[], queries: object[] = current.queries) =>
-        matchesPlan(current, workspaceV2DocumentSchema.parse({ ...current, components, queries }), plan)
+        matchesPlan(current, workspaceDocumentSchema.parse({ ...current, components, queries }), plan)
     assert.ok(accept([chart, table]))
     for (const components of [
         [table, chart], [chart], [{ ...chart, title: "错误标题" }, table], [chart, { ...table, title: "错误标题" }],
@@ -68,7 +68,7 @@ test("a second view cannot replace the table, alter its query or bind a copied q
     ]) assert.ok(!accept(components))
     assert.ok(!accept([chart, table], [{ ...query, sql: sql + " DESC" }]))
     assert.ok(!accept([{ ...chart, queryId: "other" }, table], [query, { ...query, id: "other" }]))
-    const nested = workspaceV2DocumentSchema.parse({
+    const nested = workspaceDocumentSchema.parse({
         version: 2, title: "关联表", queries: [
             { id: "parent", datasourceId: id, table: "customers", fields: ["id"] },
             { id: "child", datasourceId: id, table: "orders", fields: ["customer_id", "amount"] },

@@ -1,4 +1,4 @@
-import { datasourceInputSchema, type ListedDatasource, type PublicDatasource } from "../../shared/schemas/datasource.js"
+import { datasourceInputSchema, isApiEngine, type ListedDatasource, type PublicDatasource } from "../../shared/schemas/datasource.js"
 import { ServiceError } from "../errors.js"
 import type { Storage } from "../storage.js"
 import type { Datasource } from "./contracts.js"
@@ -19,6 +19,7 @@ export class DatasourceCatalog {
             "SELECT id, name, engine, encrypted_config FROM datasources WHERE id = ?",
         ).get(id)
         if (!row) throw new ServiceError("not_found", "Datasource not found")
+        if (isApiEngine(row.engine)) throw new ServiceError("forbidden", "请使用 API 接口执行此操作。")
         if (row.engine === "file") return { id, name: row.name, engine: "file", config: {} }
         const input = datasourceInputSchema.parse({ name: row.name, engine: row.engine, config: this.#storage.open(row.encrypted_config) })
         return { id, ...input }
@@ -39,19 +40,21 @@ export class DatasourceCatalog {
             .run(source.id, source.name, source.engine, this.#storage.seal(source.config), new Date().toISOString())
     }
 
+    updateConnection(source: Exclude<Datasource, { engine: "file" }>): void {
+        const result = this.#storage.db.prepare("UPDATE datasources SET name=?, encrypted_config=? WHERE id=? AND engine=?")
+            .run(source.name, this.#storage.seal(source.config), source.id, source.engine)
+        if (!result.changes) throw new ServiceError("conflict", "连接已变化，请重新读取。")
+    }
+
     remove(id: string): void {
         if (!this.#storage.db.prepare("DELETE FROM datasources WHERE id = ?").run(id).changes) throw new ServiceError("not_found", "Datasource not found")
     }
 
     getScope(id: string) {
-        return this.#storage.db.prepare<[string], { engine: Datasource["engine"]; revision: number }>(
+        return this.#storage.db.prepare<[string], { engine: PublicDatasource["engine"]; revision: number }>(
             `SELECT d.engine, COALESCE(m.revision, 0) AS revision FROM datasources AS d
              LEFT JOIN datasource_metadata AS m ON m.datasource_id = d.id WHERE d.id = ?`,
         ).get(id)
-    }
-
-    setConfig(id: string, config: Datasource["config"]) {
-        this.#storage.db.prepare("UPDATE datasources SET encrypted_config = ? WHERE id = ?").run(this.#storage.seal(config), id)
     }
 
     queueCleanup(id: string) {

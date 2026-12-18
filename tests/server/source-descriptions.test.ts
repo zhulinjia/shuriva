@@ -29,6 +29,22 @@ async function setup(t: TestContext, wide = false) {
     return { app, headers: { ...WRITE_HEADERS, cookie }, id, sources, use, read }
 }
 
+test("API operation descriptions never enter the database description generator", async t => {
+    const { sources, id } = await setup(t)
+    const original = sources.getPublic(id)!
+    let requests = 0
+    for (const engine of ["rest", "graphql"] as const) {
+        const model = new SourceDescriptions({
+            getPublic: () => ({ ...original, engine }),
+            describe: () => assert.fail("unexpected metadata request"),
+            updateMetadata: () => assert.fail("unexpected update"),
+            isScopeCurrent: () => true,
+        }, () => { requests++; return assert.fail("unexpected model request") })
+        await assert.rejects(model.fill(id, undefined, () => {}, signal), /接口说明/)
+    }
+    assert.equal(requests, 0)
+})
+
 test("only authorized identifiers and normalized types leave the source; human notes and settings survive", async t => {
     const { sources, use, id, read } = await setup(t)
     const { preferences } = await read()

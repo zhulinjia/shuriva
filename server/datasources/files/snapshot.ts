@@ -4,15 +4,14 @@ import { SnapshotStaging } from "./snapshot-staging.js"
 import type { DatasourceCatalog } from "../catalog.js"
 import { join } from "node:path"
 import { Worker } from "node:worker_threads"
-import { uuidSchema } from "../../../shared/schemas/identifiers.js"
 import { ServiceError, type ServiceErrorCode } from "../../errors.js"
-import { storagePaths } from "../../storage-paths.js"
+import { snapshotFilename, storagePaths } from "../../storage-paths.js"
 import type { Storage } from "../../storage.js"
 import type { FileRelationMapping, FileRelationStats, FileSelection } from "../../../shared/schemas/file-import.js"
 import type { ImportTable } from "./parser.js"
 
 export function fileDatasourcePath(storage: Pick<Storage, "dataDir">, id: string): string {
-    return join(storagePaths(storage.dataDir).snapshotsDir, uuidSchema.parse(id) + ".sqlite")
+    return join(storagePaths(storage.dataDir).snapshotsDir, snapshotFilename(id))
 }
 
 export type SnapshotJob =

@@ -19,7 +19,7 @@ export function describeCompiledQuery(engine: DatasourceEngine, query: Workspace
     if (query.distinct) features.push("distinct")
     if (query.filters.length || query.having?.length || table?.search || table?.where || options.chart?.from) features.push("filters")
     if (page && (query.orderBy || table?.sorts?.length)) features.push("sort")
-    if (options.link || options.parent?.link) features.push("link")
+    if (options.link) features.push("link")
     if (options.parent) features.push("related")
     if (options.rowIdentity) features.push("selection")
     if (query.lookup) features.push("lookup")

@@ -3,6 +3,7 @@ import type { ReactNode } from "react"
 import { Database } from "lucide-react"
 import { QueryInspector } from "./query-inspector"
 import { WorkspaceRefresh } from "./auto-refresh"
+import { EditTargetButton } from "./edit-target"
 import { Button } from "@/components/ui/button"
 import type { WorkspaceQuery } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
@@ -19,11 +20,13 @@ export function WorkspaceSource({ source }: { source?: string }) {
     )
 }
 
-export function WorkspaceQueryActions({ title, result, paused, leading, children }: {
+export function WorkspaceQueryActions({ id, title, result, paused, leading, children, count }: {
+    id: string; count?: boolean
     title: string; result: BlockResult; paused?: boolean; leading?: ReactNode; children?: ReactNode
 }) {
     return (
         <div className="ml-auto flex max-w-full flex-wrap items-center justify-end empty:hidden">
+            <EditTargetButton id={id} title={title} count={count} />
             {leading}
             <QueryInspector title={title} result={result} />
             <WorkspaceRefresh result={result} paused={paused} />
@@ -66,7 +69,7 @@ export function WorkspaceReadError({ result, retained }: { result: BlockResult; 
 
 export function WorkspaceQueryContent({
     result,
-    emptyMessage = "没有符合条件的数据。",
+    emptyMessage = result.emptyMessage ?? "没有符合条件的数据。",
     retained = false,
     loading,
     children,
@@ -87,7 +90,9 @@ export function WorkspaceQueryContent({
     return result.rows.length > 0 ? children(result.rows) : <p className="p-5 text-sm text-muted-foreground">{emptyMessage}</p>
 }
 
-export function QueryBlock({ title, source, query, result, children, fieldLabels }: {
+export function QueryBlock({ id, title, source, query, result, children, fieldLabels, actions }: {
+    id: string
+    actions?: ReactNode
     fieldLabels?: StatisticLabels
     title: string
     source?: string
@@ -99,9 +104,10 @@ export function QueryBlock({ title, source, query, result, children, fieldLabels
         <section aria-label={title} className="min-w-0 rounded-lg border bg-card">
             <div className="flex flex-wrap items-center gap-x-2 border-b px-4 py-2 max-[880px]:px-3">
                 <WorkspaceComponentTitle title={title} source={source} />
-                <WorkspaceQueryActions title={title} result={result} leading={result.transformControl} />
+                <WorkspaceQueryActions id={id} title={title} result={result} leading={actions ?? result.transformControl} />
                 <WorkspaceQueryDescription query={query} fieldLabels={fieldLabels} />
             </div>
+            {result.queryControls}
             <WorkspaceQueryContent result={result}>{children}</WorkspaceQueryContent>
         </section>
     )

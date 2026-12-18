@@ -7,7 +7,7 @@ import { unavailableWrite } from "../datasources/sql/write-plan.js"
 // The browser supplies keys and values only. Rebuild the same proposal on preview and execution.
 export function formMutation(input: FormInput, saved: StoredWorkspace): { mutation: Mutation; key: string } {
     const { document } = saved
-    if (document.version !== 2 || saved.id !== input.workspace.id || saved.revision !== input.workspace.revision) unavailableWrite()
+    if (saved.id !== input.workspace.id || saved.revision !== input.workspace.revision) unavailableWrite()
     const component = document.components.find(c => c.id === input.componentId)
     if (component?.type !== "table" || !component.form || component.rowsFrom) unavailableWrite()
     const query = document.queries.find(q => q.id === component.queryId)

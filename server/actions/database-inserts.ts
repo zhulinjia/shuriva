@@ -41,11 +41,11 @@ export class DatabaseInserts {
     }
 
     private conflict(target: string, rows: string[]) {
-        // Old interrupted approvals have no retained input. Protect their table until explicitly reconciled by ID.
+        // Incomplete evidence cannot establish that a new batch is disjoint. Block the entire target.
         return this.store.db.prepare<[string, string], Conflict>(`
             SELECT id, state, count, created FROM database_approvals a
             WHERE a.target=? AND a.operation='insert' AND a.state IN ('executing','unknown')
-                AND (NOT EXISTS (SELECT 1 FROM database_insert_rows WHERE approval=a.id)
+                AND (a.count <> (SELECT count(*) FROM database_insert_rows WHERE approval=a.id)
                     OR EXISTS (SELECT 1 FROM database_insert_rows WHERE approval=a.id
                         AND fingerprint IN (SELECT value FROM json_each(?))))
             ORDER BY created, id LIMIT 1
@@ -89,10 +89,11 @@ export class DatabaseInserts {
         if (!hit || hit.state !== "unknown") stale()
         const prior = this.store.db.prepare<[string], { fingerprint: string }>(
             "SELECT fingerprint FROM database_insert_rows WHERE approval=? ORDER BY position").all(hit.id)
-        if (prior.length && (hit.count !== rows.length || prior.length !== rows.length || prior.some((entry, i) => entry.fingerprint !== rows[i]))) {
+        if (prior.length !== hit.count) stale()
+        if (hit.count !== rows.length || prior.some((entry, i) => entry.fingerprint !== rows[i])) {
             throw new ServiceError("conflict", "与结果未知的批次存在重复记录，请按上次完整批次核对。", "insert_batch_overlap")
         }
-        return { executionId: hit.id, createdAt: hit.created, count: hit.count, legacy: !prior.length }
+        return { executionId: hit.id, createdAt: hit.created, count: hit.count }
     }
 
     private token(context: ReviewContext, executionId: string, expiresAt: number) {
@@ -110,7 +111,7 @@ export class DatabaseInserts {
         const item = this.unresolved(context)
         const expected = this.token(context, executionId, expiresAt)
         if (!receipt.confirmed || receipt.tableConfirmation !== context.table ||
-            item.executionId !== executionId || item.legacy && receipt.legacyConfirmation !== executionId ||
+            item.executionId !== executionId ||
             Date.now() >= expiresAt || reviewToken.length !== expected.length ||
             !timingSafeEqual(Buffer.from(expected), Buffer.from(reviewToken))) stale()
         const now = Date.now()

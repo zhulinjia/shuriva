@@ -10,8 +10,7 @@ import { sameSeriesFields } from "./chart-series.js"
 import { confirmedThreshold, confirmedWarning } from "./chart-thresholds.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 
-type Document = Extract<WorkspaceDocument, { version: 2 }>
-type Component = Document["components"][number]
+type Component = WorkspaceDocument["components"][number]
 type Chart = Extract<Component, { type: "chart" }>
 
 function sameTime(before?: ChartTime, after?: ChartTime) {
@@ -45,7 +44,7 @@ export function publicAnalysis(analysis: Chart["analysis"]) {
 
 // A mixed plan may need a model proposal for new metrics and a second view of
 // an existing chart in one batch. Only an unambiguous view can inherit settings.
-export function retainViewConfig(current: Document, operations: WorkspaceOperation[], plan: EditPlan) {
+export function retainViewConfig(current: WorkspaceDocument, operations: WorkspaceOperation[], plan: EditPlan) {
     const views = plan.actions.filter((a) => a.kind === "copy" || a.kind === "addView")
     if (!views.length) return
     const local = new Set(operations.flatMap((op) => op.type === "query.add" ? [op.query.id] : []))
@@ -77,11 +76,9 @@ function sameMeasure(before: WorkspaceQuery | undefined, after: WorkspaceQuery, 
 // A replacement may echo a projected time setting or omit it. Restore the private
 // bounds before validating the entire document, only on the original time field.
 export function retainChartConfig(current: WorkspaceDocument, candidate: Proposal["candidate"]) {
-    if (current.version !== 2 || !current.components.some((item) => item.type === "chart" || "kpi" in item && item.kpi || item.type === "table" && item.recordView?.kind === "alert") ||
+    if (!current.components.some((item) => item.type === "chart" || "kpi" in item && item.kpi || item.type === "table" && item.recordView?.kind === "alert") ||
         !Array.isArray(candidate.components) || !Array.isArray(candidate.queries)) return candidate
     const queries = candidate.queries.map((value: unknown) => querySchema.safeParse(value).data)
-    const ids = new Set(candidate.components.flatMap((value: unknown) =>
-        value && typeof value === "object" && "id" in value ? [value.id] : []))
     const components = candidate.components.map((value: unknown) => {
         if (value && typeof value === "object" && "id" in value && "type" in value && "queryId" in value) {
             const previous = current.components.find(c => c.id === value.id)
@@ -106,10 +103,6 @@ export function retainChartConfig(current: WorkspaceDocument, candidate: Proposa
         const before = current.queries.find((q) => q.id === prior.queryId)
         if (!query || !sameBucket(before, query)) return value
         const config = { ...value }
-        if (prior.links && !item.links) {
-            const links = prior.links.filter((id) => ids.has(id))
-            if (links.length) Object.assign(config, { links })
-        }
         if (prior.time && (!item.time || item.time.range === prior.time.range)) {
             Object.assign(config, { time: { ...prior.time, ...item.time } })
         }
@@ -135,14 +128,12 @@ export function retainChartConfig(current: WorkspaceDocument, candidate: Proposa
 /** Only an existing binding or a user-supplied literal can justify private dates and thresholds. */
 export function unconfirmedChartValues(document: WorkspaceDocument, current: WorkspaceDocument | null,
     request: DraftRequest, plan?: EditPlan): WorkspaceDraftIssue | undefined {
-    if (document.version !== 2) return
-    const prior = current?.version === 2 ? current : undefined
     let dates: Set<string> | undefined
     for (const [index, item] of document.components.entries()) {
         if (item.type === "table" && item.recordView?.kind === "alert") {
-            const source = prior?.components.find(c => c.id === item.id)
+            const source = current?.components.find(c => c.id === item.id)
             const retained = source?.type === "table" && source.queryId === item.queryId && isDeepStrictEqual(source.recordView, item.recordView) &&
-                isDeepStrictEqual(document.queries.find(q => q.id === item.queryId), prior?.queries.find(q => q.id === item.queryId))
+                isDeepStrictEqual(document.queries.find(q => q.id === item.queryId), current?.queries.find(q => q.id === item.queryId))
             if (!retained && !confirmedWarning(request, item.recordView.operator, item.recordView.threshold, undefined,
                 [item.title, item.recordView.valueField])) {
                 return { code: "unconfirmed_query_value", path: ["components", index, "recordView", "threshold"],
@@ -150,11 +141,11 @@ export function unconfirmedChartValues(document: WorkspaceDocument, current: Wor
             }
         }
         if ((item.type === "metric" || item.type === "count") && item.kpi) {
-            const original = prior?.components.find(c => c.id === item.id)
+            const original = current?.components.find(c => c.id === item.id)
             const same = original && original.type === item.type && original.queryId === item.queryId &&
                 (original.type === "metric" && item.type === "metric" ? original.field === item.field :
                     original.type === "count" && item.type === "count" && isDeepStrictEqual(original.filters, item.filters)) &&
-                isDeepStrictEqual(document.queries.find(q => q.id === item.queryId), prior?.queries.find(q => q.id === item.queryId))
+                isDeepStrictEqual(document.queries.find(q => q.id === item.queryId), current?.queries.find(q => q.id === item.queryId))
             for (const key of ["target", "baseline", "warning"] as const) {
                 const value = key === "warning" ? item.kpi.warning?.value : item.kpi[key]
                 if (value === undefined || same && isDeepStrictEqual(original.kpi?.[key], item.kpi[key])) continue
@@ -168,9 +159,9 @@ export function unconfirmedChartValues(document: WorkspaceDocument, current: Wor
         if (item.type !== "chart" || (item.time?.range !== "custom" &&
             item.analysis?.target === undefined && item.analysis?.warning === undefined)) continue
         const query = document.queries.find((q) => q.id === item.queryId)
-        const before = prior?.queries.find((q) => q.id === item.queryId)
-        const original = prior?.components.find((c) => c.id === item.id)
-        const copied = !original && prior?.components.find((c) => sameChartData(c, item) &&
+        const before = current?.queries.find((q) => q.id === item.queryId)
+        const original = current?.components.find((c) => c.id === item.id)
+        const copied = !original && current?.components.find((c) => sameChartData(c, item) &&
             plan?.actions.some((a) => (a.kind === "copy" || a.kind === "addView") && a.targetId === c.id))
         const source = original || copied
         const retained = source && source.type === "chart" && source.queryId === item.queryId && source.xField === item.xField &&

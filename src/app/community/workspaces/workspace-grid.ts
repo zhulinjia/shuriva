@@ -18,12 +18,12 @@ function canShareRow(component?: Component) {
 }
 
 export function workspaceCells(document: WorkspaceDocument) {
-    const components = panelOrder(document.components.filter(occupiesCell))
+    const components = panelOrder(document.components.filter(item => !item.layout?.hidden && occupiesCell(item)))
     const scope = (item: Component) => "panel" in item && item.panel ? JSON.stringify([item.panel.id, item.panel.tab]) : ""
     return components.map((component, index) => {
         const neighbor = (item?: Component) => item && scope(item) === scope(component) && canShareRow(item)
         const explicit = "layout" in component && component.layout?.width
-        const paired = document.version === 2 && canShareRow(component) &&
+        const paired = canShareRow(component) &&
             (neighbor(components[index - 1]) || neighbor(components[index + 1]))
         const width = explicit || (paired ? "half" : "full")
         const card = component.type === "metric" || component.type === "count"

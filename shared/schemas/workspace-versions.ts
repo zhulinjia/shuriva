@@ -26,7 +26,6 @@ export const workspaceVersionsSchema = z.strictObject({
 export type WorkspaceVersions = z.infer<typeof workspaceVersionsSchema>
 export type WorkspaceVersion = z.infer<typeof version>
 
-export const VERSION_DISPLAY_HEADER = "x-shuriva-version-display"
 export const VERSION_READ_HEADER = "x-shuriva-version-read"
 const displayColumn = z.strictObject({ componentId: identifier, field: identifier })
 export type VersionDisplayColumn = z.infer<typeof displayColumn>
@@ -35,11 +34,11 @@ export const versionPreviewSchema = z.strictObject({
     document: workspaceDocumentSchema,
     hasDefaults: z.boolean(),
     filterCounts: z.array(z.strictObject({ id: z.string().min(1).max(255), count: z.int().min(0).max(20) })).max(20),
-    displayColumns: z.array(displayColumn).max(1024).optional(),
+    displayColumns: z.array(displayColumn).max(1024),
 }).refine(({ document, displayColumns: columns }) => {
     if (displayColumns(document).size) return false
     const seen = new Set<string>()
-    return (columns ?? []).every(({ componentId, field }) => {
+    return columns.every(({ componentId, field }) => {
         const key = JSON.stringify([componentId, field])
         if (seen.has(key)) return false
         seen.add(key)
@@ -47,8 +46,6 @@ export const versionPreviewSchema = z.strictObject({
         return table?.type === "table" && document.queries.some((q) => q.id === table.queryId && q.fields.includes(field))
     })
 })
-
-export const versionDisplayPreviewSchema = versionPreviewSchema.refine(({ displayColumns }) => displayColumns !== undefined)
 
 const versionMarks = z.array(z.strictObject({
     field: identifier,

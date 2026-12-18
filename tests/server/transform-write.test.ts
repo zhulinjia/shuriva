@@ -4,8 +4,8 @@ import test, { type TestContext } from "node:test"
 import { displayChanges } from "../../shared/display-plan/document.js"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL, type TransformSpec } from "../../shared/schemas/browser-transform.js"
 import { TRANSFORM_READ_HEADER, transformRunResponseSchema, transformTrialResponseSchema } from "../../shared/schemas/transform-access.js"
-import { VERSION_DISPLAY_HEADER, VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { DatasourceService } from "../../server/datasources/service.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { TransformStore } from "../../server/workspaces/transform-store.js"
@@ -27,7 +27,7 @@ async function fixture(t: TestContext) {
     const { app, storage, createSqliteFile, createSource, login } = await createFixture(t)
     const cookie = await login()
     const sourceId = await createSource(cookie, "Local", createSqliteFile("Test", ["a", "b"]))
-    const document = workspaceV2DocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
+    const document = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
     const store = new WorkspaceStore(storage)
     const scripts = new TransformStore(storage)
     const { id } = store.create(document)
@@ -299,7 +299,7 @@ test("undo, redo and history restore never inherit activation from old snapshots
     assert.equal((await put({ ...redo, transformMode: "pause" })).statusCode, 200)
     const input = { revision: 5, targetRevision: 2 }
     const page = await post(url + "/versions/query", { ...input, componentId },
-        { [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: randomUUID() })
+        { [VERSION_READ_HEADER]: randomUUID() })
     assert.equal(page.statusCode, 200, page.body)
     const preview = await access("run", { ...key, read: page.json().transformRead, confirmed: true })
     assert.equal(preview.json().source, source)

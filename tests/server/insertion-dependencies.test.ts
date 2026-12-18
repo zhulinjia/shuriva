@@ -4,7 +4,7 @@ import test from "node:test"
 import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { mergeInsertion } from "../../server/workspaces/editing/insertion.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const datasourceId = randomUUID()
 const query = { id: "q", datasourceId, table: "orders", fields: ["id", "state", "name"] }
@@ -18,10 +18,10 @@ const page = { ...control, id: "region", label: "地区" }
 const panel = { id: "review", title: "核对订单", mode: "drawer", tab: "当前" }
 const count = {
     id: "count", type: "count", title: "订单数量", queryId: query.id,
-    filtersFrom: { tableId: table.id, controlIds: [control.id] }, kpi: { openPanel: panel.id },
+    pageFilters: [page], kpi: { target: 25 },
 }
-const metric = { id: "metric", type: "metric", title: "订单编号", field: "id", queryId: query.id, kpi: { openPanel: panel.id } }
-const document = (components: object[]) => workspaceV2DocumentSchema.parse({
+const metric = { id: "metric", type: "metric", title: "订单编号", field: "id", queryId: query.id, kpi: { target: 15 } }
+const document = (components: object[]) => workspaceDocumentSchema.parse({
     version: 2, title: "订单", queries: [query], components,
 })
 const add = (component: object) => ({ type: "component.add", component })
@@ -56,7 +56,7 @@ test("self-contained start and end insertions remap row details even when all sa
     }
 })
 
-test("inserted panels, shared filters, count bindings and KPI buttons stay local without changing unrelated IDs", () => {
+test("inserted panels, shared page filters and KPI settings stay local without changing unrelated IDs", () => {
     const first = { ...table, panel, controls: [control], pageFilters: [page] }
     const second = { ...table, id: "archive", panel: { ...panel, tab: "历史" }, pageFilters: [{ ...page, field: "name" }] }
     const batch = document([first, second, count, metric])
@@ -77,15 +77,15 @@ test("inserted panels, shared filters, count bindings and KPI buttons stay local
         assert.equal(archive.panel?.id, panelId)
         assert.equal(archive.panel?.tab, "历史")
         assert.deepEqual(archive.pageFilters, [{ ...page, id: filterId, field: "name" }])
-        assert.equal(total.kpi?.openPanel, panelId)
-        assert.equal(indicator.kpi?.openPanel, panelId)
-        assert.deepEqual(total.filtersFrom, { tableId: list.id, controlIds: [control.id] })
+        assert.deepEqual(total.kpi, count.kpi)
+        assert.deepEqual(indicator.kpi, metric.kpi)
+        assert.deepEqual(total.pageFilters, list.pageFilters)
         assert.deepEqual(list.controls, [control])
     }
 })
 
-test("external references cannot capture existing tables, panels or queries even when the union would validate", () => {
-    const original = workspaceV2DocumentSchema.parse({
+test("external references cannot capture existing tables or queries even when the union would validate", () => {
+    const original = workspaceDocumentSchema.parse({
         version: 2, title: "原工作台", queries: [{ ...query, id: "outsideQuery" }],
         components: [{ ...table, id: "outside", queryId: "outsideQuery", controls: [control], panel: { ...panel, id: "outsidePanel" } }],
     })
@@ -94,9 +94,7 @@ test("external references cannot capture existing tables, panels or queries even
         const malicious = structuredClone(local)
         const item = malicious.components.find(component => component.type === target)!
         if (item.type === "detail") item.rowFrom!.componentId = "outside"
-        if (item.type === "count") item.filtersFrom!.tableId = "outside"
-        if (item.type === "metric") item.kpi = { target: 10, openPanel: "outsidePanel" }
-        if (item.type === "table") item.queryId = "outsideQuery"
+        if (item.type === "table" || item.type === "count" || item.type === "metric") item.queryId = "outsideQuery"
         assert.equal(mergeInsertion(original, malicious, "end"), undefined)
     }
     const externalDetail = { ...detail, rowFrom: { ...detail.rowFrom, componentId: "outside" } }
@@ -106,28 +104,32 @@ test("external references cannot capture existing tables, panels or queries even
     }
 })
 
-test("a linked chart resolves only the newly inserted table and its own row drawer", () => {
+test("inserting a chart with a sibling table keeps its row drawer private to the new table", () => {
     const grouped = {
         ...query, id: "grouped", fields: ["state", "n"], groupBy: ["state"],
         aggregates: [{ fn: "count", field: "id", as: "n" }],
     }
     const chart = { id: "chart", title: "按状态统计", type: "chart", queryId: grouped.id,
-        chartType: "bar", xField: "state", yField: "n", links: [table.id] }
-    const batch = workspaceV2DocumentSchema.parse({
-        version: 2, title: "联动", queries: [query, grouped], components: [chart, table, detail],
+        chartType: "bar", xField: "state", yField: "n" }
+    const batch = workspaceDocumentSchema.parse({
+        version: 2, title: "统计与列表", queries: [query, grouped], components: [chart, table, detail],
     })
     const merged = mergeInsertion(batch, batch, "start")
     assert.equal(merged?.version, 2)
     const [added, list, drawer] = merged.components
     assert.ok(added?.type === "chart" && list?.type === "table" && drawer?.type === "detail")
     assert.notEqual(list.id, table.id)
-    assert.deepEqual(added.links, [list.id])
+    assert.notEqual(added.queryId, grouped.id)
     assert.equal(drawer.rowFrom?.componentId, list.id)
-    const original = document([{ ...table, id: "outside" }])
-    const source = batch.components[0]!
-    assert.equal(source.type, "chart")
-    source.links = ["outside"]
-    assert.equal(mergeInsertion(original, batch, "end"), undefined)
+    for (const retired of [
+        { ...chart, links: [table.id] },
+        { ...count, filtersFrom: { tableId: table.id, controlIds: [control.id] } },
+        { ...metric, kpi: { target: 15, openPanel: panel.id } },
+    ]) {
+        const components: object[] = [retired, { ...table, controls: [control], panel }]
+        if (retired.type !== "chart") components.push(chart)
+        assert.equal(workspaceDocumentSchema.safeParse({ ...batch, components }).success, false)
+    }
 })
 
 test("remapping shared IDs never bypasses combined page-control limits", () => {

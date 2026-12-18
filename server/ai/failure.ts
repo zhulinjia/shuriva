@@ -4,7 +4,6 @@ import type { ServiceErrorCode } from "../errors.js"
 const FAILURES = {
     ai_not_configured: ["invalid_input", "请先在「AI 设置」中配置模型服务。"],
     ai_key_required: ["invalid_input", "请填写 API 密钥。"],
-    ai_key_provider_changed: ["invalid_input", "AI 提供商已变更，请重新输入该提供商的 API 密钥。"],
     ai_provider_not_configured: ["invalid_input", "请先保存该提供商的配置，再设为当前使用。"],
     ai_model_not_enabled: ["invalid_input", "所选模型未配置或已停用，请重新选择已启用的模型。"],
     ai_key_endpoint_changed: ["invalid_input", "服务地址已变更，请重新输入该服务的 API 密钥。"],

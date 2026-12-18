@@ -36,6 +36,11 @@ export const listCapabilitiesInputSchema = z
     .strict()
 
 export const workspaceDescriptionSchema = z.strictObject({})
+export const listApiActionsInputSchema = z.strictObject({
+    sourceId: uuidSchema.optional(),
+    search: z.string().trim().min(1).max(120).optional(),
+    cursor: z.int().nonnegative().max(10000).default(0),
+})
 const queryControlSchema = z.strictObject({
     field: querySchema.shape.fields.element,
     operator: z.enum(["eq", "contains", "range"]),
@@ -68,7 +73,6 @@ export const queryDatasetInputSchema = describeDatasetInputSchema.pick({ sourceI
 
 export const chartReferenceSchema = chartSchema.pick({
     type: true, id: true, queryId: true, xField: true, yField: true, time: true, series: true, splitBy: true, appearance: true, analysis: true,
-    links: true,
 }).strip()
 
 export const proposalSchema = z.strictObject({

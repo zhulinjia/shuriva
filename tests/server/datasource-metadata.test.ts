@@ -7,7 +7,7 @@ import Database from "better-sqlite3"
 import { buildAiMetadata } from "../../server/datasources/ai-metadata.js"
 import { applyKeys, groupColumns } from "../../server/datasources/metadata.js"
 import { describeMysql } from "../../server/datasources/adapters/mysql.js"
-import { saveAiConfig } from "../../server/ai/config-store.js"
+import { seedModelService } from "../fixtures/model-service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import type { DatasourcePreferences, DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import type { Storage } from "../../server/storage.js"
@@ -230,7 +230,7 @@ async function serveSteps(t: TestContext, storage: Storage, nextStep: (context: 
     )
     const address = provider.address()
     assert.ok(address && typeof address === "object")
-    saveAiConfig(storage, { provider: "custom", baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "test-model", apiKey: "private-key" })
+    seedModelService(storage, { provider: "custom", baseUrl: `http://127.0.0.1:${address.port}/v1`, model: "test-model", apiKey: "private-key" })
 }
 
 test("SQLite table limit permits partial evidence but never a draft bound to an incomplete source", async (t) => {

@@ -7,6 +7,14 @@ import {
 import { matchingRule } from "../../src/components/workspace-blocks/table/cells/conditions.js"
 import { formatCellText, rowHighlightClass, safeCellHref } from "../../src/components/workspace-blocks/table/cells/format-value.js"
 
+test("minute and phone formats only change rendered text", () => {
+    assert.equal(formatCellText("2026-01-03T04:05:33Z", { format: "datetimeMinute", timeZone: "Asia/Shanghai" }), "2026-01-03 12:05 北京时间")
+    assert.equal(formatCellText("13812345678", { format: "maskedPhone" }), "138****5678")
+    assert.equal(formatCellText("+86 138-1234-5678", { format: "maskedPhone" }), "+86138****5678")
+    assert.equal(formatCellText("abc", { format: "maskedPhone" }), "****")
+    assert.equal(safeCellHref("13812345678", "maskedPhone"), undefined)
+})
+
 test("format contracts close arbitrary style, URL and script inputs, incomplete conditions and unprojected references", () => {
     for (const format of tableColumnFormats) {
         assert.ok(tableFormatLabels[format])

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import { join } from "node:path"
 import { test } from "node:test"
 import Database from "better-sqlite3"
-import { saveAiConfig } from "../../server/ai/config-store.js"
+import { seedModelService } from "../fixtures/model-service.js"
 import { DatasourceService } from "../../server/datasources/service.js"
 import { redactFilters, restoreFilters } from "../../server/ai/workspace-filter-values.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
@@ -27,7 +27,7 @@ test("HTTP schema then people: records are filtered, distinct, private and paged
     db.close()
     const id = await createSource(cookie, "账本", path)
     const input = assistantInput({ instruction: "查下数据表结构", datasourceIds: [id] })
-    saveAiConfig(storage, { provider: "custom", baseUrl: "https://example.test", apiKey: "fixture", model: input.aiModel.modelId })
+    seedModelService(storage, { provider: "custom", baseUrl: "https://example.test", apiKey: "fixture", model: input.aiModel.modelId })
     const saveScope = (revision: number, columns: string[]) => app.inject({
         method: "PUT", url: "/api/datasources/" + id + "/metadata", headers: { ...WRITE_HEADERS, cookie },
         payload: {

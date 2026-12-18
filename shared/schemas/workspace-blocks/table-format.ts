@@ -2,11 +2,13 @@ import { z } from "zod"
 import { identifier } from "./common.js"
 
 export const tableColumnFormats = [
-    "plain", "badge", "date", "datetime", "number", "currency", "percent", "relativeTime", "duration", "boolean",
+    "plain", "badge", "date", "datetime", "datetimeMinute", "number", "currency", "percent", "relativeTime", "duration", "boolean",
+    "maskedPhone",
     "tags", "progress", "rating", "json", "longText", "color", "email", "phone", "link", "image", "avatar", "file", "dictionary",
 ] as const
 
 export const tableFormatLabels = {
+    maskedPhone: "手机号隐藏中间四位（仅展示）", datetimeMinute: "日期时间（分钟）",
     plain: "原值", badge: "彩色标签", date: "日期", datetime: "日期时间", number: "数字", currency: "金额", percent: "百分比",
     relativeTime: "相对时间", duration: "时长（秒）", boolean: "是或否", tags: "多标签", progress: "进度", rating: "评分",
     json: "结构化数据", longText: "长文本", color: "颜色", email: "邮箱", phone: "电话", link: "链接", image: "图片",

@@ -18,22 +18,53 @@ function replaceTableNote(
     return { ...preferences, tables: setNote(preferences.tables, update(existing)) }
 }
 
+function FieldStructure({ columns, allowed, descriptions }: {
+    columns: DatasourceColumn[]
+    allowed: (column: DatasourceColumn) => boolean
+    descriptions: ReadonlyMap<string, string>
+}) {
+    return (
+        <table aria-label="字段结构" className="w-full table-fixed text-left text-label">
+            <thead className="sticky top-0 z-10 border-y bg-muted text-xs text-muted-foreground">
+                <tr>
+                    <th scope="col" className="w-[39%] px-3 sm:w-[35%] py-2 font-medium">字段</th>
+                    <th scope="col" className="w-[31%] px-2 sm:w-[30%] py-2 font-medium">类型</th>
+                    <th scope="col" className="px-3 py-2 font-medium">说明</th>
+                </tr>
+            </thead>
+            <tbody className="divide-y align-top wrap-anywhere">
+                {columns.map((column) => (
+                    <tr key={column.name}>
+                        <th scope="row" className="px-3 py-2 font-medium">
+                            {column.name}
+                            {!!column.primaryKeyPosition && <span className="ml-1 text-xs text-muted-foreground">主键</span>}
+                            {!allowed(column) && <span className="block text-xs text-muted-foreground">未向 AI 开放</span>}
+                            {sensitiveName(column.name) && <span className="ml-1 inline-block rounded bg-warning-soft px-1 text-xs text-warning">疑似敏感</span>}
+                        </th>
+                        <td className="px-2 py-2">
+                            {column.type || "未声明"}
+                            <span className="ml-1 inline-block text-xs text-muted-foreground">{[column.unique ? "唯一" : column.indexed && "索引",
+                                column.generated && "生成列", column.hasDefault && "有默认值"].filter(Boolean).join(" · ")}</span>
+                            {column.nullable !== undefined && (
+                                <span className="ml-1 inline-block text-xs text-muted-foreground">{column.nullable ? "可空" : "非空"}</span>
+                            )}
+                        </td>
+                        <td className="px-3 py-2 text-muted-foreground">{descriptions.get(column.name) || column.comment || (column.commentOmitted ? "原注释过长，已保留" : "—")}</td>
+                    </tr>
+                ))}
+            </tbody>
+        </table>
+    )
+}
+
 export function SourceMetadataFields({
     table: active,
     preferences,
     editing,
     allowed,
     onChange: change,
-}: {
-    table: DatasourceTable
-    preferences: DatasourcePreferences
-    editing: boolean
-    allowed: (column: DatasourceColumn) => boolean
-    onChange: (update: (previous: DatasourcePreferences) => DatasourcePreferences) => void
-}) {
-    const [search, setSearch] = useState<{ text: string; names?: Set<string> }>({ text: "" })
-    const notes = preferences.tables.find((table) => table.name === active.name)
-    const descriptions = new Map(notes?.columns.map((column) => [column.name, column.description]))
+}: MetadataFieldProps) {
+    const { columns, descriptions, notes, filter, empty } = useFieldSearch(active, preferences)
     const changeColumnNote = (name: string, description: string) =>
         change((previous) =>
             replaceTableNote(previous, active.name, (note) => ({
@@ -43,19 +74,6 @@ export function SourceMetadataFields({
         )
     const changeTableNote = (description: string) =>
         change((previous) => replaceTableNote(previous, active.name, (note) => ({ ...note, description })))
-    // Recompute on a search change only. Editing a matching description must not unmount its own input.
-    function findColumns(text: string) {
-        const term = text.trim().toLowerCase()
-        const matches = active.columns.filter(column => column.name.toLowerCase().includes(term) ||
-            (descriptions.get(column.name) || column.comment)?.toLowerCase().includes(term))
-        setSearch({ text, names: term ? new Set(matches.map(column => column.name)) : undefined })
-    }
-    const columns = search.names ? active.columns.filter(column => search.names?.has(column.name)) : active.columns
-    const filter = active.columns.length > 8 || search.text ? (
-        <Input type="search" className="w-full max-w-56" placeholder="搜索字段或说明" aria-label="搜索字段或说明"
-            value={search.text} onChange={e => findColumns(e.target.value)} />
-    ) : null
-    const empty = !columns.length && <p className="p-4 text-center text-sm text-muted-foreground">{search.names ? "没有匹配的字段" : "没有读取到字段"}</p>
     if (!editing) {
         const description = notes?.description || active.comment || (active.commentOmitted ? "原注释过长，已保留" : "")
         return (
@@ -66,36 +84,7 @@ export function SourceMetadataFields({
                         <span className="mr-2 font-medium text-foreground">表说明</span>{description}
                     </p>}
                 </div>}
-                <table aria-label="字段结构" className="w-full table-fixed text-left text-label">
-                    <thead className="sticky top-0 z-10 border-y bg-muted text-xs text-muted-foreground">
-                        <tr>
-                            <th scope="col" className="w-[39%] px-3 sm:w-[35%] py-2 font-medium">字段</th>
-                            <th scope="col" className="w-[31%] px-2 sm:w-[30%] py-2 font-medium">类型</th>
-                            <th scope="col" className="px-3 py-2 font-medium">说明</th>
-                        </tr>
-                    </thead>
-                    <tbody className="divide-y align-top wrap-anywhere">
-                        {columns.map((column) => (
-                            <tr key={column.name}>
-                                <th scope="row" className="px-3 py-2 font-medium">
-                                    {column.name}
-                                    {!!column.primaryKeyPosition && <span className="ml-1 text-xs text-muted-foreground">主键</span>}
-                                    {!allowed(column) && <span className="block text-xs text-muted-foreground">未向 AI 开放</span>}
-                                    {sensitiveName(column.name) && <span className="ml-1 inline-block rounded bg-warning-soft px-1 text-xs text-warning">疑似敏感</span>}
-                                </th>
-                                <td className="px-2 py-2">
-                                    {column.type || "未声明"}
-                                    <span className="ml-1 inline-block text-xs text-muted-foreground">{[column.unique ? "唯一" : column.indexed && "索引",
-                                        column.generated && "生成列", column.hasDefault && "有默认值"].filter(Boolean).join(" · ")}</span>
-                                    {column.nullable !== undefined && (
-                                        <span className="ml-1 inline-block text-xs text-muted-foreground">{column.nullable ? "可空" : "非空"}</span>
-                                    )}
-                                </td>
-                                <td className="px-3 py-2 text-muted-foreground">{descriptions.get(column.name) || column.comment || (column.commentOmitted ? "原注释过长，已保留" : "—")}</td>
-                            </tr>
-                        ))}
-                    </tbody>
-                </table>
+                <FieldStructure columns={columns} allowed={allowed} descriptions={descriptions} />
                 {empty}
             </section>
         )
@@ -136,6 +125,34 @@ export function SourceMetadataFields({
             </section>
         </>
     )
+}
+
+type MetadataFieldProps = {
+    table: DatasourceTable
+    preferences: DatasourcePreferences
+    editing: boolean
+    allowed: (column: DatasourceColumn) => boolean
+    onChange: (update: (previous: DatasourcePreferences) => DatasourcePreferences) => void
+}
+
+function useFieldSearch(active: DatasourceTable, preferences: DatasourcePreferences) {
+    const [search, setSearch] = useState<{ text: string; names?: Set<string> }>({ text: "" })
+    const notes = preferences.tables.find((table) => table.name === active.name)
+    const descriptions = new Map(notes?.columns.map((column) => [column.name, column.description]))
+    // Recompute on a search change only. Editing a matching description must not unmount its own input.
+    function findColumns(text: string) {
+        const term = text.trim().toLowerCase()
+        const matches = active.columns.filter(column => column.name.toLowerCase().includes(term) ||
+            (descriptions.get(column.name) || column.comment)?.toLowerCase().includes(term))
+        setSearch({ text, names: term ? new Set(matches.map(column => column.name)) : undefined })
+    }
+    const columns = search.names ? active.columns.filter(column => search.names?.has(column.name)) : active.columns
+    const filter = active.columns.length > 8 || search.text ? (
+        <Input type="search" className="w-full max-w-56" placeholder="搜索字段或说明" aria-label="搜索字段或说明"
+            value={search.text} onChange={e => findColumns(e.target.value)} />
+    ) : null
+    const empty = !columns.length && <p className="p-4 text-center text-sm text-muted-foreground">{search.names ? "没有匹配的字段" : "没有读取到字段"}</p>
+    return { columns, descriptions, notes, filter, empty }
 }
 
 const ColumnField = memo(function ColumnField({ column, description, onDescription }: {

@@ -11,9 +11,50 @@ import { addedPermissions, changeFieldAi, changeFields, chooseMode, fieldMode, p
 import { FieldSettings, PresetOptions, type EditingField } from "./field-settings"
 import { selectStyle, type TableSettings } from "./source-settings-types"
 
+function FieldPermissionRow({ column, context, select, setAi, setEditing }: {
+    column: DatasourceColumn
+    context: FieldContext
+    select: (column: DatasourceColumn, mode: Mode) => void
+    setAi: (names: string[], allow: boolean) => void
+    setEditing: (editing: EditingField) => void
+}) {
+    const { columns, inspect } = context
+    const { name } = column
+    const raw = columns.get(name)
+    const { aiEligible, ai } = inspect(column)
+    const mode = fieldMode(raw)
+    return <tr className="hover:bg-muted/30">
+        <th scope="row" className="px-3 py-2 text-label font-medium wrap-anywhere">
+            {name}
+            {sensitiveName(name) && <span className="ml-1 inline-block rounded bg-warning-soft px-1 text-xs text-warning">疑似敏感</span>}
+            {column.generated && <span className="ml-1 inline-block text-xs text-muted-foreground">生成列</span>}
+            {raw?.write === false && mode === "inherit" && <span className="ml-1 inline-block text-xs text-muted-foreground">禁写</span>}
+        </th>
+        <td className="px-1 py-1.5">
+            <select aria-label={name + " 访问策略"} className={selectStyle + " w-full max-w-44 text-label " +
+                (mode === "inherit" ? "border-transparent bg-transparent text-muted-foreground hover:border-input" : "")}
+                value={mode} onChange={e => select(column, e.target.value as Mode)}>
+                <PresetOptions inherit="继承默认" />
+                <option value="custom">自定义</option>
+            </select>
+        </td>
+        <td className="text-center">
+            <label className="flex min-h-9 items-center justify-center" title={aiEligible ? "允许 AI 使用字段结构" : "受表或字段权限限制"}>
+                <input type="checkbox" className="size-4 accent-primary" aria-label={name + " AI"}
+                    disabled={!aiEligible} checked={ai}
+                    onChange={e => setAi([name], e.target.checked)} />
+            </label>
+        </td>
+        <td className="text-center">
+            <Button size="icon-sm" variant="ghost" title="字段设置" aria-label={name + " 字段设置"}
+                onClick={() => setEditing({ column, initial: raw })}><Ellipsis /></Button>
+        </td>
+    </tr>
+}
+
 export function FieldPermissions({ context, version, ...settings }: TableSettings & { context: FieldContext; version: string }) {
     const { table, change } = settings
-    const { columns, rule, inspect } = context
+    const { columns, rule } = context
     const [search, setSearch] = useState("")
     const [filter, setFilter] = useState("全部")
     const [editing, setEditing] = useState<EditingField>()
@@ -75,39 +116,8 @@ export function FieldPermissions({ context, version, ...settings }: TableSetting
                 <th className="w-10 text-center font-medium @min-[520px]:w-16">操作</th>
             </tr></thead>
             <tbody className="divide-y">
-                {fields.map(column => {
-                    const { name } = column
-                    const raw = columns.get(name)
-                    const { aiEligible, ai } = inspect(column)
-                    const mode = fieldMode(raw)
-                    return <tr key={name} className="hover:bg-muted/30">
-                        <th scope="row" className="px-3 py-2 text-label font-medium wrap-anywhere">
-                            {name}
-                            {sensitiveName(name) && <span className="ml-1 inline-block rounded bg-warning-soft px-1 text-xs text-warning">疑似敏感</span>}
-                            {column.generated && <span className="ml-1 inline-block text-xs text-muted-foreground">生成列</span>}
-                            {raw?.write === false && mode === "inherit" && <span className="ml-1 inline-block text-xs text-muted-foreground">禁写</span>}
-                        </th>
-                        <td className="px-1 py-1.5">
-                            <select aria-label={name + " 访问策略"} className={selectStyle + " w-full max-w-44 text-label " +
-                                (mode === "inherit" ? "border-transparent bg-transparent text-muted-foreground hover:border-input" : "")}
-                                value={mode} onChange={e => select(column, e.target.value as Mode)}>
-                                <PresetOptions inherit="继承默认" />
-                                <option value="custom">自定义</option>
-                            </select>
-                        </td>
-                        <td className="text-center">
-                            <label className="flex min-h-9 items-center justify-center" title={aiEligible ? "允许 AI 使用字段结构" : "受表或字段权限限制"}>
-                                <input type="checkbox" className="size-4 accent-primary" aria-label={name + " AI"}
-                                    disabled={!aiEligible} checked={ai}
-                                    onChange={e => setAi([name], e.target.checked)} />
-                            </label>
-                        </td>
-                        <td className="text-center">
-                            <Button size="icon-sm" variant="ghost" title="字段设置" aria-label={name + " 字段设置"}
-                                onClick={() => setEditing({ column, initial: raw })}><Ellipsis /></Button>
-                        </td>
-                    </tr>
-                })}
+                {fields.map(column => <FieldPermissionRow key={column.name} column={column} context={context}
+                    select={select} setAi={setAi} setEditing={setEditing} />)}
             </tbody>
         </table>
         {!fields.length && <p className="p-4 text-center text-sm text-muted-foreground">没有匹配的字段</p>}

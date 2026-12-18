@@ -4,8 +4,8 @@ import { join } from "node:path"
 import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
 import { changedBindingQueries } from "../../server/workspaces/bindings.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
-import { VERSION_DISPLAY_HEADER, VERSION_READ_HEADER, versionDisplayPreviewSchema } from "../../shared/schemas/workspace-versions.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { VERSION_READ_HEADER, versionPreviewSchema } from "../../shared/schemas/workspace-versions.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
 const root = "/api/workspaces"
@@ -78,7 +78,7 @@ test("series resolve numeric outputs, while split charts retain one row per cale
         documentFor(text, { series: [...series, { field: "last", format: { format: "number" } }] }),
         documentFor(text, { yField: "last", series }), split("attachment"),
     ]) {
-        assert.ok(workspaceV2DocumentSchema.safeParse(invalid).success)
+        assert.ok(workspaceDocumentSchema.safeParse(invalid).success)
         for (const response of [await preview(invalid), await post(root, invalid)]) {
             assert.equal(response.statusCode, 400, response.body)
             assert.equal(response.json().code, "workspace_invalid_chart_binding")
@@ -96,11 +96,11 @@ test("historical layout redacts series names and date literals, and the server e
     const { id, revision } = saved.json()
     const url = root + "/" + id + "/versions/"
     const target = { revision, targetRevision: 0 }
-    const protocol = { [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: randomUUID() }
+    const protocol = { [VERSION_READ_HEADER]: randomUUID() }
     const layout = await post(url + "preview", target, protocol)
     assert.equal(layout.statusCode, 200, layout.body)
     assert.doesNotMatch(layout.body, /secret-key|2026-01-08|2026-01-21/)
-    const component = versionDisplayPreviewSchema.parse(layout.json()).document.components[0]
+    const component = versionPreviewSchema.parse(layout.json()).document.components[0]
     assert.ok(component?.type === "chart")
     assert.deepEqual(component.time, { range: "all", unit: "month", fill: "zero" })
     assert.deepEqual(component.series?.map((item) => item.label), ["人数", "已隐藏名称"])
@@ -145,13 +145,13 @@ test("additional measures never bypass source scope or reuse an old numeric type
 
 test("presentation-only series edits retain bindings and any change of measure or split field rechecks the query", () => {
     const query = daily(randomUUID())
-    const doc = (changes: object) => workspaceV2DocumentSchema.parse(documentFor(query, changes))
+    const doc = (changes: object) => workspaceDocumentSchema.parse(documentFor(query, changes))
     const original = doc({ series: [series[0]] })
     const styled = doc({ series: [{ field: "buyers", label: "购买人数", format: { format: "number", precision: 0 }, mark: "bar" }] })
     assert.deepEqual(changedBindingQueries(styled, original), new Set())
     assert.deepEqual(changedBindingQueries(doc({ series: [series[1]] }), original), new Set([query.id]))
     const grouped = { ...query, fields: [...query.fields, "region"], groupBy: ["period", "region"] }
-    const before = workspaceV2DocumentSchema.parse(documentFor(grouped, {}))
-    const split = workspaceV2DocumentSchema.parse(documentFor(grouped, { splitBy: "region" }))
+    const before = workspaceDocumentSchema.parse(documentFor(grouped, {}))
+    const split = workspaceDocumentSchema.parse(documentFor(grouped, { splitBy: "region" }))
     assert.deepEqual(changedBindingQueries(split, before), new Set([query.id]))
 })

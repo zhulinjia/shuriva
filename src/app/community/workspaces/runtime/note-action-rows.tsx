@@ -26,7 +26,7 @@ export function NoteActionRows({ binding, context, table, page, keyTransformed, 
         return (
             <>
                 <p className="px-4 py-2 text-caption text-muted-foreground">
-                    {enabledActionIds ? "当前未开放客服备注修改，仍可查看表格。" : "预览期间不可修改客服备注。请确认工作台已保存，收起 AI 后再操作。"}
+                    {enabledActionIds ? "当前未开放客服备注修改，仍可查看表格。" : "预览期间不可修改客服备注，请等工作台保存完成后再操作。"}
                 </p>
                 {children(() => <Button type="button" variant="outline" size="sm" disabled>修改客服备注</Button>)}
             </>

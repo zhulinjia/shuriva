@@ -9,7 +9,7 @@ import { TableViews } from "./views"
 import type { TableBlockProps } from "./table-block"
 
 type HeaderProps = Pick<TableBlockProps, "component" | "query" | "source" | "state" | "commitTable" | "result" | "parent" |
-    "parentTitle" | "parentKeyTransformed" | "relatedRows" | "toolbar" | "formula"> & {
+    "parentTitle" | "parentKeyTransformed" | "relatedRows" | "toolbar" | "exportControl" | "formula"> & {
     layout: TableLayout
     decisions: ReadonlyMap<string, DisplayDecision[]>
     selection: { selected: number[] }
@@ -18,12 +18,13 @@ type HeaderProps = Pick<TableBlockProps, "component" | "query" | "source" | "sta
 }
 
 export function TableHeaderTools({
-    component, query, source, result, state, relatedRows, parent, parentTitle, toolbar, commitTable,
+    component, query, source, result, state, relatedRows, parent, parentTitle, toolbar, exportControl, commitTable,
     layout, selection, fullPage, fullscreen, decisions, formula, parentKeyTransformed,
 }: HeaderProps) {
     const view = state.activeView
     const { fixedCount } = state
     const visible = layout.visible
+    const page = { fullPage, rows: fullPage ? result.rows : [], selected: selection.selected, visibleFields: visible.map(column => column.field) }
     const searchable = visible.map(c => c.field).filter(field => !result.disabledFields?.filter.includes(field))
     return (
         <div className="@container/table-header flex flex-wrap items-center gap-1.5 border-b px-3 py-2 max-[540px]:px-2">
@@ -48,7 +49,7 @@ export function TableHeaderTools({
                     })} />
                 {!!searchable.length && <TableSearch key={view?.name ?? ""} fields={searchable} columns={layout.columns}
                     fixedCount={fixedCount} value={state.options} onChange={state.apply} />}
-                {toolbar?.({ fullPage, rows: fullPage ? result.rows : [], selected: selection.selected, visibleFields: visible.map((column) => column.field) })}
+                {toolbar?.(page)}
                 {state.options?.sorts && (
                     <Button size="xs" variant="ghost" onClick={() => state.apply({ ...state.options, sorts: undefined })}>恢复默认排序</Button>
                 )}
@@ -66,8 +67,9 @@ export function TableHeaderTools({
                     commitTable({ ...component, columns })
                 })} />
             </div>
-            <WorkspaceQueryActions title={component.title} result={result} leading={result.transformControl}
+            <WorkspaceQueryActions id={component.id} title={component.title} result={result} leading={result.transformControl}
                 paused={selection.selected.length > 0 || relatedRows?.selected !== undefined}>
+                {exportControl?.(page)}
                 {fullscreen}
             </WorkspaceQueryActions>
         </div>

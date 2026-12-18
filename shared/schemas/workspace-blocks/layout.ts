@@ -32,5 +32,8 @@ export const layoutShape = {
     subview: subviewSchema.optional().describe("组件私有子视图，独占查询，仅由所属业务块打开。"),
     pageFilters: z.array(workspaceControlSchema).min(1).max(8).optional().describe("跨组件共享筛选。同 id 共用一个输入，各自绑定真实字段。"),
     panel: panelSchema.optional().describe("同组共用 id、标题、模式和说明。配置 tab 可按名称分成标签页。"),
-    layout: z.strictObject({ width: workspaceWidthSchema }).optional(),
+    layout: z.strictObject({
+        width: workspaceWidthSchema.optional(),
+        hidden: z.literal(true).optional(),
+    }).refine(layout => layout.width || layout.hidden, "请选择组件宽度或隐藏组件。").optional(),
 }

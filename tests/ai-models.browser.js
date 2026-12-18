@@ -39,7 +39,7 @@ export default async function aiModelsRegression(page, origin) {
         await view.getByRole("button", { name: "登录", exact: true }).click()
         await view.getByRole("heading", { name: "我的工作台", exact: true }).waitFor()
         const snapshot = await (await view.request.get(origin + "/api/settings/ai/providers")).json()
-        activeProvider = snapshot.activeProvider
+        activeProvider = snapshot.providers.find((item) => item.serviceId === snapshot.activeServiceId)
         original = snapshot.providers.find((profile) => profile.provider === "custom")
         await view.getByRole("button", { name: "模型服务", exact: true }).first().click()
         const custom = () => view.getByRole("button", { name: "编辑 自定义（OpenAI 兼容） 配置", exact: true }).click()
@@ -63,6 +63,10 @@ export default async function aiModelsRegression(page, origin) {
         await view.getByRole("heading", { name: "我的工作台", exact: true }).waitFor()
         await view.clock.setFixedTime(new Date(Date.now() + 90_000))
         const directory = origin + "/api/settings/ai/providers"
+        const readActive = async () => {
+            const state = await (await view.request.get(directory)).json()
+            return state.providers.find((item) => item.serviceId === state.activeServiceId)
+        }
         const stale = await (await view.request.get(directory)).json()
         const release = Promise.withResolvers()
         await view.route(directory, async (route) => {
@@ -83,10 +87,10 @@ export default async function aiModelsRegression(page, origin) {
         await view.getByRole("dialog").getByRole("button", { name: "继续编辑", exact: true }).click()
         assert((await labels.first().inputValue()) === "本地未保存的名称", "Cancelling navigation must preserve the draft")
 
-        const { baseUrl, defaultModel, models, revision } = stale.providers.find((profile) => profile.provider === "custom")
+        const { serviceId, serviceName, baseUrl, defaultModel, models, revision } = stale.providers.find((profile) => profile.provider === "custom")
         const externalSave = await view.request.put(origin + "/api/settings/ai/providers", {
             headers,
-            data: { provider: "custom", baseUrl, defaultModel, models, revision },
+            data: { provider: "custom", serviceId, serviceName, baseUrl, defaultModel, models, revision },
         })
         assert(externalSave.ok(), "The second settings client must save its revision")
         const conflict = view.waitForResponse((response) => response.request().method() === "PUT" && response.url().endsWith("/api/settings/ai/providers"))
@@ -190,7 +194,7 @@ export default async function aiModelsRegression(page, origin) {
         await view.getByRole("button", { name: "保存配置", exact: true }).click()
         await view.getByText("配置已保存。", { exact: true }).waitFor()
         assert(
-            (await (await view.request.get(origin + "/api/settings/ai")).json()).model === "test-alt-model",
+            (await readActive()).defaultModel === "test-alt-model",
             "The default model must be persisted",
         )
         await view.screenshot({ path: ".playwright-cli/ai-models-desktop.png", fullPage: true })
@@ -222,7 +226,7 @@ export default async function aiModelsRegression(page, origin) {
         await view.getByRole("button", { name: "创建工作台", exact: true }).first().click()
         await view.getByRole("textbox", { name: "描述你想完成的业务任务", exact: true }).fill("查看记录")
         const chooser = view.getByLabel("生成模型", { exact: true })
-        await chooser.selectOption(JSON.stringify({ provider: "custom", serviceId: "custom", modelId: "test-model" }))
+        await chooser.selectOption(JSON.stringify({ provider: "custom", serviceId, modelId: "test-model" }))
         await view.getByRole("button", { name: "选择数据源", exact: true }).click()
         await view.getByLabel("选择 验收测试库", { exact: true }).check()
         await view.getByRole("button", { name: "确认选择", exact: true }).click()
@@ -235,10 +239,10 @@ export default async function aiModelsRegression(page, origin) {
         )
         assert(JSON.parse(await chooser.inputValue()).modelId === "test-model", "The chosen model must carry into the editor")
         assert(
-            (await (await view.request.get(origin + "/api/settings/ai")).json()).model === "test-alt-model",
+            (await readActive()).defaultModel === "test-alt-model",
             "Per-request selection must not change the global default",
         )
-        await chooser.selectOption(JSON.stringify({ provider: "custom", serviceId: "custom", modelId: "test-alt-model" }))
+        await chooser.selectOption(JSON.stringify({ provider: "custom", serviceId, modelId: "test-alt-model" }))
         await view.getByLabel("描述工作台需求", { exact: true }).fill("增加图表")
         const savedResponse = view.waitForResponse(
             (response) => response.url() === origin + "/api/workspaces" && response.request().method() === "POST",
@@ -256,8 +260,8 @@ export default async function aiModelsRegression(page, origin) {
         await view.getByRole("switch", { name: "启用 备用本地模型", exact: true }).uncheck()
         await view.getByRole("button", { name: "保存配置", exact: true }).click()
         await view.getByText("配置已保存。", { exact: true }).waitFor()
-        const changed = await (await view.request.get(origin + "/api/settings/ai")).json()
-        assert(changed.model === "test-model", "Disabling the default must choose another enabled model")
+        const changed = await readActive()
+        assert(changed.defaultModel === "test-model", "Disabling the default must choose another enabled model")
         await view.getByRole("button", { name: "创建工作台", exact: true }).first().click()
         await chooser.waitFor()
         assert(
@@ -321,6 +325,8 @@ export default async function aiModelsRegression(page, origin) {
                 headers,
                 data: {
                     provider: "custom",
+                    serviceId: original.serviceId,
+                    serviceName: original.serviceName,
                     revision: current.revision,
                     baseUrl: original.baseUrl,
                     models: original.models,
@@ -330,7 +336,7 @@ export default async function aiModelsRegression(page, origin) {
             })
             assert(restored.ok(), "Provider cleanup failed")
         }
-        if (activeProvider) await view.request.post(origin + "/api/settings/ai/active", { headers, data: { provider: activeProvider } })
+        if (activeProvider) await view.request.post(origin + "/api/settings/ai/active", { headers, data: { provider: activeProvider.provider, serviceId: activeProvider.serviceId } })
         await context.close()
     }
 }

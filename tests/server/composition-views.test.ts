@@ -8,7 +8,7 @@ import { getWorkspaceComponentBinding } from "../../server/workspaces/runtime-va
 import { chartTypeNames, type ChartType } from "../../shared/schemas/workspace-blocks/chart-types.js"
 import { needsTableDisplay, viewLabels, type RecordView } from "../../shared/schemas/workspace-blocks/record-view.js"
 import { availableEdits } from "../../shared/schemas/workspace-blocks/capabilities.js"
-import { chartLinkTargets, workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const datasourceId = randomUUID()
 const column = (name: string, type = "TEXT") => ({ name, type })
@@ -30,7 +30,7 @@ const grouped = (id: string, ...groupBy: string[]) => ({ ...base, id, groupBy, f
 const control = { id: "state", field: "state", label: "状态", valueType: "text", operator: "eq" }
 const shared = { pageFilters: [{ ...control, id: "page" }], panel: { id: "report", title: "分析", mode: "collapse" } }
 const form = { keyField: "id", fields: [{ field: "state" }], operations: ["insert", "update"] }
-const count = { id: "count", type: "count", title: "人数", queryId: "rows", filtersFrom: { tableId: "list", controlIds: ["state"] } }
+const count = { id: "count", type: "count", title: "人数", queryId: "rows", pageFilters: shared.pageFilters }
 const detail = { id: "detail", type: "detail", title: "资料", queryId: "rows", rowFrom: { componentId: "list", keyField: "id" } }
 const configs = {
     list: { titleField: "region" }, cards: { titleField: "region" },
@@ -49,7 +49,7 @@ function pair(chartType: ChartType, kind: RecordView["kind"]) {
         ? [{ field: "sum", ...(chartType === "combo" && { mark: "line" }) }] : undefined
     const chart = {
         ...shared, type: "chart", chartType, id: "chart", title: "人数", queryId: query.id, xField: field, yField: "n",
-        ...(heat ? { splitBy: "state" } : { links: ["list"] }), ...(series && { series }),
+        ...(heat && { splitBy: "state" }), ...(series && { series }),
     }
     const table = {
         ...shared, id: "list", title: "记录", type: "table", queryId: "rows", recordView: { kind, ...configs[kind] },
@@ -66,22 +66,18 @@ for (const chartType of Object.keys(chartTypeNames) as ChartType[]) {
     for (const kind of Object.keys(viewLabels) as RecordView["kind"][]) {
         test(`component combination ${chartType} × ${kind}`, async () => {
             const raw = pair(chartType, kind)
-            const document = workspaceV2DocumentSchema.parse(raw)
+            const document = workspaceDocumentSchema.parse(raw)
             const [chart, table] = document.components
             assert.ok(chart?.type === "chart" && table?.type === "table")
             const checked = await validateWorkspaceForSave(sources, document, catalog)
             assert.deepEqual(checked.datasourceIds, [datasourceId])
-            assert.deepEqual(chartLinkTargets(document, chart).map(t => t.id), chartType === "heatmap" ? [] : ["list"])
-            if (chartType === "heatmap") {
-                // A two-axis cell cannot use the single-axis link protocol.
-                assert.equal(workspaceV2DocumentSchema.safeParse({ ...document,
-                    components: [{ ...chart, links: ["list"] }, ...document.components.slice(1)] }).success, false)
-            }
+            assert.equal(workspaceDocumentSchema.safeParse({ ...document,
+                components: [{ ...chart, links: ["list"] }, ...document.components.slice(1)] }).success, false)
             if (kind === "pivot") {
                 assert.equal(availableEdits([table], document)[table.id]!.includes("form"), false)
-                assert.equal(workspaceV2DocumentSchema.safeParse({ ...document, components: [chart, { ...table, form }] }).success, false)
+                assert.equal(workspaceDocumentSchema.safeParse({ ...document, components: [chart, { ...table, form }] }).success, false)
             } else {
-                assert.deepEqual(getWorkspaceComponentBinding(document, "count").controls?.map(c => c.id), ["state"])
+                assert.deepEqual(getWorkspaceComponentBinding(document, "count").controls?.map(c => c.id), ["page"])
                 assert.equal(getWorkspaceComponentBinding(document, "detail").row?.keyField, "id")
                 assert.ok(availableEdits([table], document)[table.id]!.includes("form"))
             }

@@ -2,30 +2,22 @@ import type { ComponentType } from "react"
 import type { WorkspaceQuery, WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import { blockRegistry, queryViews, type QueryViewType } from "@/components/workspace-blocks/registry"
 import type { BlockConfig, QueryBlockProps } from "@/components/workspace-blocks/shared/types"
-import type { Controls } from "@/components/workspace-blocks/shared/control-values"
 import { getCountDisplayView } from "@/components/workspace-blocks/count/count-display-registry"
 import { useWorkspaceComponent, type QueryContext } from "./use-workspace-component"
 
-export function BoundCount({ context, component, controls, source, selected, editDisabled, onEdit, link }: {
+export function BoundCount({ context, component, source, link }: {
     context: QueryContext
     link?: WorkspaceRuntimeParams["link"]
     component: BlockConfig<"count">
-    controls: Controls
     source?: string
-    selected: boolean
-    editDisabled: boolean
-    onEdit?: () => void
 }) {
     const enabled = !component.display || Boolean(getCountDisplayView(component.display.type))
-    const result = useWorkspaceComponent(context, component.id, { controls, link }, { enabled })
+    const result = useWorkspaceComponent(context, component.id, { link }, { enabled })
     return (
         <blockRegistry.count
             component={component}
             result={result}
             source={source}
-            selected={selected}
-            editDisabled={editDisabled}
-            onEdit={context.scope.kind === "version" ? undefined : onEdit}
         />
     )
 }

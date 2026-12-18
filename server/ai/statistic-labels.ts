@@ -1,12 +1,12 @@
 import { isDeepStrictEqual as equal } from "node:util"
 import { WORKSPACE_QUERY_FILTER_LIMIT, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { statisticFields } from "../../shared/schemas/workspace-blocks/statistic-labels.js"
+import { containingSubview } from "../../shared/workspace-subviews.js"
 import type { EditPlan } from "./schemas/edit-plan.js"
 import { MAX_LABEL_REFS, nameFieldsSchema } from "./schemas/statistic-labels.js"
 import { withinToolInputLimit } from "./workspace-tools.js"
 
-type Document = Extract<WorkspaceDocument, { version: 2 }>
-type Statistic = Extract<Document["components"][number], { type: "chart" | "metric" }>
+type Statistic = Extract<WorkspaceDocument["components"][number], { type: "chart" | "metric" }>
 type Action = Extract<EditPlan["actions"][number], { kind: "labelFields" }>
 const chinese = /\p{Script=Han}/u
 
@@ -18,10 +18,10 @@ function statisticNames(item: Statistic) {
     return names
 }
 
-function targets(document: Document, { scope, targetIds }: Action) {
+function targets(document: WorkspaceDocument, { scope, targetIds }: Action) {
     if (scope === "selected" && !targetIds?.length) return []
     const selected = document.components.filter((item): item is Statistic =>
-        (item.type === "metric" || item.type === "chart") &&
+        (item.type === "metric" || item.type === "chart") && !containingSubview(document, item) &&
         (scope !== "charts" || item.type === "chart") && (scope !== "metrics" || item.type === "metric") &&
         (scope !== "selected" || targetIds?.includes(item.id) === true))
     // Never narrow "all" to a partial list, or widen a list to an entire workspace.
@@ -39,7 +39,7 @@ function unchanged() {
 
 // Field references are local to one request and one query. No filters, sample values,
 // database connection identifiers or executable changes are supplied to the naming model.
-export function prepareStatisticLabels(document: Document, action: Action, instruction: string) {
+export function prepareStatisticLabels(document: WorkspaceDocument, action: Action, instruction: string) {
     const selected = targets(document, action)
     if (!selected.length) return clarify("请指定要修改字段显示名的图表或指标卡。")
     const slots = new Map<string, Map<string, string>>()
@@ -86,16 +86,22 @@ export function prepareStatisticLabels(document: Document, action: Action, instr
 
 export type LabelTask = Extract<ReturnType<typeof prepareStatisticLabels>, { kind: "labels" }>
 
-export function compileStatisticLabels({ prompt, selected, slots }: LabelTask, raw: unknown) {
+export function checkedNames(refs: Iterable<string>, language: "zh" | "custom", raw: unknown) {
     const parsed = nameFieldsSchema.safeParse(raw)
     if (!parsed.success) return
-    const pending = new Set(prompt.groups.flatMap((group) => group.fields.map(({ ref }) => ref)))
+    const pending = new Set(refs)
     const names = new Map<string, string>()
     for (const { ref, label } of parsed.data.labels) {
-        if (!pending.delete(ref) || (prompt.language === "zh" && !chinese.test(label))) return
+        if (!pending.delete(ref) || (language === "zh" && !chinese.test(label))) return
         names.set(ref, label)
     }
-    if (prompt.language === "zh" && pending.size) return
+    if (language === "zh" && pending.size) return
+    return names
+}
+
+export function compileStatisticLabels({ prompt, selected, slots }: LabelTask, raw: unknown) {
+    const names = checkedNames(prompt.groups.flatMap(group => group.fields.map(({ ref }) => ref)), prompt.language, raw)
+    if (!names) return
     const operations = selected.flatMap((item) => {
         const fieldLabels = []
         const previous = statisticNames(item)
@@ -113,10 +119,10 @@ export function compileStatisticLabels({ prompt, selected, slots }: LabelTask, r
 }
 
 /** Compare the entire restored document. Only display labels on the selected statistics may differ. */
-export function matchesStatisticLabels(before: Document, result: Document, action: Action) {
+export function matchesStatisticLabels(before: WorkspaceDocument, result: WorkspaceDocument, action: Action) {
     const ids = new Set(targets(before, action).map((item) => item.id))
     if (!ids.size || equal(before, result)) return false
-    const strip = (document: Document) => ({
+    const strip = (document: WorkspaceDocument) => ({
         ...document,
         components: document.components.map((item) => {
             if (!ids.has(item.id) || (item.type !== "metric" && item.type !== "chart")) return item

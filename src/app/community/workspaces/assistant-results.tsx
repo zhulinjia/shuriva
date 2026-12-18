@@ -10,12 +10,13 @@ type Interactions = {
     context: AssistantContext
     onFill: (label: string) => void
     hasTableTarget?: boolean
+    hasComponentTarget?: boolean
     inputEmpty: boolean
     onSelect: () => void
     disabled: boolean
 }
 
-function EvidenceTable({ initial, controls }: { initial: EvidenceBlock; controls?: Interactions }) {
+function useEvidencePages(initial: EvidenceBlock, controls?: Interactions) {
     const [pages, setPages] = useState([initial])
     const [pending, setPending] = useState(false)
     const [failure, setFailure] = useState("")
@@ -65,15 +66,22 @@ function EvidenceTable({ initial, controls }: { initial: EvidenceBlock; controls
         if (pending && controls?.inputEmpty && context?.next?.goal) controls.onFill(context.next.goal)
         else controls?.onSelect()
     }
-    const showActions = context && block.rows.some((row) => row.objectRef || row.pageRef)
+    return { context, block, pending, busy, failure, active, canGoBack: pages.length > 1, select, showPage, goBack }
+}
+
+function EvidenceTable({ initial, controls }: { initial: EvidenceBlock; controls?: Interactions }) {
+    const { context, block, pending, busy, failure, active, canGoBack, select, showPage, goBack } = useEvidencePages(initial, controls)
+    const showActions = context && block.rows.some((row) => (!controls?.hasComponentTarget && row.objectRef) || row.pageRef)
     return (
         <section className="min-w-0">
             <div className="mb-2 flex flex-wrap items-center gap-2">
                 <h3 className="font-medium wrap-anywhere">{block.title}</h3>
-                {context && !controls?.hasTableTarget && block.objectRef && (
+                {context && !controls?.hasTableTarget && !controls?.hasComponentTarget && block.objectRef && (
                     <Button size="xs" variant="outline" disabled={busy} aria-pressed={context.selected?.ref === block.objectRef}
                         onClick={() => select(block.title, block.objectRef!)}>
-                        {context.selected?.ref === block.objectRef ? "已选此表" : "选择此表"}
+                        {context.selected?.ref === block.objectRef
+                            ? block.isApi ? "已选此接口" : "已选此表"
+                            : block.isApi ? "选择此接口" : "选择此表"}
                     </Button>
                 )}
             </div>
@@ -99,7 +107,7 @@ function EvidenceTable({ initial, controls }: { initial: EvidenceBlock; controls
                                                     <Button size="xs" variant="ghost" disabled={busy} aria-label={`展开 ${label}`}
                                                         onClick={() => void showPage(row.pageRef!)}>字段</Button>
                                                 )}
-                                                {row.objectRef && (
+                                                {!controls?.hasComponentTarget && row.objectRef && (
                                                     <Button size="xs" variant="outline" disabled={busy} aria-label={`选择 ${label}`}
                                                         aria-pressed={context.selected?.ref === row.objectRef}
                                                         onClick={() => select(label, row.objectRef!)}>
@@ -116,7 +124,7 @@ function EvidenceTable({ initial, controls }: { initial: EvidenceBlock; controls
                 </div>
             ) : <p className="text-muted-foreground">当前范围内没有可展示的结果。</p>}
             <div className="mt-1 flex flex-wrap gap-2">
-                {context && pages.length > 1 && <Button size="xs" variant="outline" disabled={busy} onClick={goBack}>返回上一页</Button>}
+                {context && canGoBack && <Button size="xs" variant="outline" disabled={busy} onClick={goBack}>返回上一页</Button>}
                 {context && block.pageRef && (
                     <Button variant="outline" size="xs" disabled={busy} onClick={() => void showPage(block.pageRef!)}>下一页</Button>
                 )}

@@ -1,6 +1,7 @@
 import { parseSync, types } from "@babel/core"
 import { readdirSync, readFileSync } from "node:fs"
 import { posix } from "node:path"
+import { reportReview, reviewSource } from "./source-review.mjs"
 
 function localPath(file, specifier) {
     if (specifier.startsWith("@/")) return posix.join("src", specifier.slice(2))
@@ -46,6 +47,8 @@ function violation(file, target, node) {
         return "共享协议只能依赖共享代码和 Zod"
     if (file.startsWith("src/") && target.startsWith("server/")) return "浏览器不能依赖服务端实现"
     if (file.startsWith("server/") && target.startsWith("src/")) return "服务端不能依赖浏览器代码"
+    if (file.startsWith("server/") && !file.startsWith("server/datasources/") && target.startsWith("server/datasources/api/"))
+        return "接口凭证与传输实现仅由数据源模块持有，跨模块通过服务或装配的写入接口访问"
     if (file.startsWith("server/routes/")) {
         if (file !== "server/routes/index.ts" && target === "fastify" &&
             node.specifiers?.some((item) => item.imported?.name === "FastifyInstance"))
@@ -86,9 +89,7 @@ function violation(file, target, node) {
 const graph = new Map()
 const moduleId = (path) => path.replace(/\.[cm]?[jt]sx?$/, "")
 // Count callbacks as well as declarations. Size is a review signal, not a layer violation.
-let clientFunctions = 0
-let longFunctions = 0
-const reviewSpan = 120
+const review = []
 let errors = 0
 for (const root of ["src", "server", "shared"]) {
     for (const entry of readdirSync(root, { recursive: true })) {
@@ -96,19 +97,13 @@ for (const root of ["src", "server", "shared"]) {
         const file = posix.join(root, entry.replaceAll("\\", "/"))
         const imports = new Set()
         graph.set(moduleId(file), imports)
-        const ast = parseSync(readFileSync(file, "utf8"), {
+        const sourceText = readFileSync(file, "utf8")
+        const ast = parseSync(sourceText, {
             configFile: false, babelrc: false, filename: file,
             parserOpts: { plugins: ["typescript", "jsx"], createImportExpressions: true },
         })
+        review.push(reviewSource(file, sourceText, ast))
         types.traverseFast(ast, (node) => {
-            if (root === "src" && types.isFunction(node)) {
-                clientFunctions++
-                const span = node.loc.end.line - node.loc.start.line
-                if (span > reviewSpan) {
-                    longFunctions++
-                    console.log(`${file}:${node.loc.start.line}  函数跨度 ${span} 行，建议复核职责。`)
-                }
-            }
             const source = node.type === "TSImportType" ? node.argument : node.source
             const target = source?.type === "StringLiteral" ? source.value : undefined
             let message
@@ -147,6 +142,6 @@ function checkCycles(id) {
     visited.add(id)
 }
 for (const id of graph.keys()) checkCycles(id)
-console.log(`前端共 ${clientFunctions} 个函数，起止行跨度超过 ${reviewSpan} 行的有 ${longFunctions} 个。`)
+reportReview(review, process.argv.includes("--details"))
 if (errors) process.exitCode = 1
 else console.log(`已检查 ${graph.size} 个源码模块的依赖边界和静态运行时循环依赖。`)

@@ -120,7 +120,7 @@ export async function describeMysql(source: MysqlDatasource, pool?: Pool, detail
 
 export function executeMysql(pool: Pool, query: CompiledQuery, signal?: AbortSignal): Promise<QueryRow[]> {
     return withConnection(pool, signal, async (connection) => {
-        const buffer = new ResultBuffer()
+        const buffer = new ResultBuffer(query.resultBudget)
         const statement = connection.execute<RowDataPacket[]>({ sql: query.sql, timeout: 7000 }, query.parameters)
         const stream = statement.stream({ highWaterMark: 1 })
         for await (const row of stream) buffer.append(row as QueryRow)

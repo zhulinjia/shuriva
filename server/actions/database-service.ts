@@ -1,12 +1,14 @@
 import { datasourceFieldType } from "../datasources/field-capabilities.js"
 import { formMutation } from "./record-form.js"
 import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
+import { workspaceSourceIds } from "../../shared/workspace-sources.js"
 import { insertFingerprints } from "./database-inserts.js"
 import { grantResultSchema, insertReviewSchema, type ReconcileInsert } from "../../shared/schemas/database.js"
 import { databasePreviewSchema, statementResultSchema, type DatabaseApproval, type GrantInput, type DatabaseInput, type SqlInput, type WriteGrant } from "../../shared/schemas/database.js"
 import type { TableAccess } from "../../shared/schemas/source-access.js"
 import { buildAiMetadata } from "../datasources/ai-metadata.js"
 import type { Datasource } from "../datasources/contracts.js"
+import { isApiEngine } from "../../shared/schemas/datasource.js"
 import type { DatasourceService } from "../datasources/service.js"
 import { compileDataset } from "../datasources/sql/select.js"
 import { parseStatement } from "../datasources/sql/syntax.js"
@@ -43,15 +45,21 @@ export class DatabaseService {
     private preparing = 0
 
     constructor(private readonly storage: Storage, private readonly sources: DatasourceService,
-        private readonly source: (id: string) => Datasource, private readonly revision: (id: string) => number | undefined,
+        private readonly requireSource: (id: string) => Datasource, private readonly revision: (id: string) => number | undefined,
         private readonly workspace: (id: string) => StoredWorkspace) {
         this.ledger = new DatabaseLedger(storage)
     }
 
+    private source(id: string) {
+        const source = this.requireSource(id)
+        if (isApiEngine(source.engine)) unavailableWrite()
+        return source
+    }
+
     recover() { this.ledger.recover() }
-    assertRemovable(id: string) {
-        if (this.active.has(id) || this.ledger.usesDatasource(id)) {
-            throw new ServiceError("conflict", "此数据源仍有写入正在执行或新增结果待核对。请先查询执行状态并核对结果，再删除连接。", "database_operation_pending")
+    assertConnectionMutable(id: string, passwordOnly: boolean) {
+        if (this.active.has(id) || this.ledger.usesDatasource(id, passwordOnly)) {
+            throw new ServiceError("conflict", "仍有写入正在执行或新增结果待核对。请先核对结果。如密码已失效，请在写入结束后仅更新原账号的密码。", "database_operation_pending")
         }
     }
 
@@ -161,6 +169,7 @@ export class DatabaseService {
         const form = "keys" in input ? formMutation(input, this.workspace(input.workspace.id)) : undefined
         const mutation = "sql" in input ? planMutation(input.sql) : form!.mutation
         const { datasourceId: id, workspace } = input
+        if (!form && workspace && !workspaceSourceIds(this.workspace(workspace.id).document).includes(id)) unavailableWrite()
         const { source, binding, target, identity, rule, metadata } = await this.resource({ datasourceId: id, table: mutation.table })
         const allowed = this.ledger.grant(id, mutation.table)
         if (!allowed.grant) unavailableWrite()
@@ -187,7 +196,7 @@ export class DatabaseService {
         }
         check()
         const insertRows = insertFingerprints(this.storage, id, mutation, plan)
-        return { mutation, source, plan, visible, stamp, check, insertRows }
+        return { mutation, source, plan, visible, stamp, check, insertRows, metadata }
     }
 
     async reviewInsert(input: DatabaseInput, caller: ActionCaller) {
@@ -211,7 +220,7 @@ export class DatabaseService {
     }
 
     private async preview(input: DatabaseInput, caller: ActionCaller) {
-        const { mutation, source, plan, visible, stamp, check, insertRows } = await this.preparePlan(input, caller)
+        const { mutation, source, plan, visible, stamp, check, insertRows, metadata } = await this.preparePlan(input, caller)
         const { operation, table, columns } = mutation
         const { rows, digest } = await runMutation(source, this.storage.dataDir, { plan, visible }, check)
         check()
@@ -233,13 +242,23 @@ export class DatabaseService {
             throw new ServiceError("invalid_input", "记录过大或包含无法预览的值，不能授权本次写入。")
         }
         const highRisk = count > 1 || (operation !== "insert" && !mutation.conditions.length)
-        const ticket = this.ledger.issue({ input, stamp, table, operation, digest, count, highRisk, insertRows }, caller.session, check)
+        const ticket = this.ledger.issue({ input, stamp, table, operation, digest, count, highRisk, insertRows }, caller.session, check, metadata)
         return databasePreviewSchema.parse({ ...ticket, datasourceId: source.id, source: source.name, table, operation, changes, count })
     }
 
     status(executionId: string, caller: ActionCaller) {
         caller.assertCurrent()
         return this.ledger.status(executionId, caller.session)
+    }
+
+    history(id: string, caller: ActionCaller) {
+        caller.assertCurrent()
+        const saved = this.workspace(id)
+        const bound = new Set(workspaceSourceIds(saved.document))
+        const records = this.ledger.history(id, (source, revision) => bound.has(source) && this.sources.isScopeCurrent(source, revision))
+        caller.assertCurrent()
+        if (this.revision(id) !== saved.revision) throw new ServiceError("conflict", "工作台已变化，请重新查看操作记录。")
+        return records
     }
 
     cancel(input: Pick<DatabaseApproval, "executionId" | "token">, caller: ActionCaller) {

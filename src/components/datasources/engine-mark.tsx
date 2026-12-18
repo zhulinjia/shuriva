@@ -6,6 +6,8 @@ const ENGINE_MARKS = {
   ClickHouse: { letter: "C", className: "bg-warning-soft text-warning" },
   SQLite: { letter: "S", className: "bg-info-soft text-info" },
   文件: { letter: "F", className: "bg-success-soft text-success" },
+  "REST API": { letter: "R", className: "bg-primary/10 text-primary" },
+  GraphQL: { letter: "G", className: "bg-warning-soft text-warning" },
 }
 
 export type EngineMarkEngine = keyof typeof ENGINE_MARKS

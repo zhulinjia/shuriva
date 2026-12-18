@@ -12,7 +12,7 @@ import {
 } from "../../server/workspaces/runtime-validation.js"
 import { versionLayout } from "../../server/workspaces/version-preview.js"
 import type { FieldAccess } from "../../shared/schemas/source-access.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const datasourceId = randomUUID()
 const columns = [
@@ -27,7 +27,7 @@ const alert = { kind: "alert", valueField: "amount", operator: "gt", threshold: 
 const insight = { kind: "insight", valueField: "amount" }
 
 function document(recordView?: object, data = query) {
-    return workspaceV2DocumentSchema.parse({
+    return workspaceDocumentSchema.parse({
         version: 2, title: "记录", queries: [data], components: [{ ...table, ...(recordView && { recordView }) }],
     })
 }
@@ -82,26 +82,28 @@ test("record view checks resolve aggregation and related-table aliases to their 
     assert.throws(() => validate(related, rule, metadata, relation.toTable), { code: "forbidden" })
 })
 
-test("version previews strip historical alert and KPI literals while retaining safe drill-down structure", () => {
+test("version previews strip historical alert and KPI literals while preserving panel structure", () => {
     const kpi = { target: 845672, baseline: 712394, warning: { operator: "lt", value: 641259 } }
-    const input = workspaceV2DocumentSchema.parse({
+    const input = workspaceDocumentSchema.parse({
         ...document(alert), components: [
             { ...table, recordView: alert, panel: { id: "rows", mode: "dialog", title: "明细" } },
             { id: "metric", type: "metric", queryId: query.id, title: "金额", field: "amount", kpi },
-            { id: "count", type: "count", queryId: query.id, title: "笔数", kpi: { ...kpi, openPanel: "rows" } },
+            { id: "count", type: "count", queryId: query.id, title: "笔数", kpi },
         ],
     })
     const original = structuredClone(input)
-    for (const negotiated of [false, true]) {
-        const preview = versionLayout(input, negotiated)
-        assert.doesNotMatch(JSON.stringify(preview), /946753|845672|712394|641259/)
-        const projected = workspaceV2DocumentSchema.parse(preview.document)
-        const [list, metric, count] = projected.components
-        assert.ok(list?.type === "table" && !list.recordView)
-        assert.ok(metric?.type === "metric" && !metric.kpi)
-        assert.ok(count?.type === "count")
-        assert.deepEqual(count.kpi, { openPanel: "rows" })
-    }
+    const preview = versionLayout(input)
+    assert.doesNotMatch(JSON.stringify(preview), /946753|845672|712394|641259/)
+    const projected = workspaceDocumentSchema.parse(preview.document)
+    const [list, metric, count] = projected.components
+    assert.ok(list?.type === "table" && !list.recordView)
+    assert.ok(metric?.type === "metric" && !metric.kpi)
+    assert.ok(count?.type === "count")
+    assert.equal(count.kpi, undefined)
+    assert.equal(list.panel?.id, "rows")
+    assert.equal(workspaceDocumentSchema.safeParse({
+        ...input, components: [list, metric, { ...count, kpi: { ...kpi, openPanel: "rows" } }],
+    }).success, false)
     assert.deepEqual(input, original)
 })
 
@@ -111,7 +113,7 @@ test("AI sees an alert's shape but not its stored threshold and can retain it on
     assert.doesNotMatch(JSON.stringify(visible), /946753|threshold/)
     assert.deepEqual(visible.components[0], { ...table, recordView: { kind: "alert", valueField: "amount", operator: "gt" } })
     assert.equal(displayScope(input).project("预警值 946,753"), undefined)
-    const restored = workspaceV2DocumentSchema.parse(retainChartConfig(input, visible))
+    const restored = workspaceDocumentSchema.parse(retainChartConfig(input, visible))
     assert.deepEqual(restored, input)
     const edit = prepareWorkspaceEdit(input, { operations: [{ type: "component.rename", componentId: table.id, title: "新名称" }] })
     assert.ok(edit)
@@ -150,11 +152,11 @@ test("strict alert evidence accepts business nouns without guessing amounts, ine
 
 test("an alert cannot silently reuse a private threshold on a different existing query", () => {
     const other = { ...query, id: "other", table: "archive" }
-    const original = workspaceV2DocumentSchema.parse({
+    const original = workspaceDocumentSchema.parse({
         version: 2, title: "双查询", queries: [query, other],
         components: [{ ...table, recordView: alert }, { ...table, id: "a" }, { ...table, id: "b", queryId: other.id }],
     })
-    const next = workspaceV2DocumentSchema.parse({
+    const next = workspaceDocumentSchema.parse({
         ...original, components: original.components.map(c => c.id === table.id ? { ...c, queryId: other.id } : c),
     })
     const issue = unconfirmedChartValues(next, original, { instruction: "把预警绑定到归档表" })

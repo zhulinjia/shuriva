@@ -7,7 +7,7 @@ import { defaultControlValues, retainControlValues, type Controls } from "../sha
 // Applied query state lives alongside the page offset, even when a panel unmounts.
 export type TableQueryState = { local?: Controls; options?: TableQueryParams; viewName?: string }
 
-export function useTableState(localControls: WorkspaceControl[], shared: Controls, offset: number, onPage: (offset: number) => void,
+export function useTableState(localControls: WorkspaceControl[], pageFilters: Controls | undefined, offset: number, onPage: (offset: number) => void,
     current: TableQueryState | undefined, onQuery: (next: TableQueryState) => void,
     initialOrder?: WorkspaceQuery["orderBy"], views?: TableView[], fixedCount = 0,
 ) {
@@ -31,7 +31,7 @@ export function useTableState(localControls: WorkspaceControl[], shared: Control
             setWarning("")
             onQuery({ ...current, viewName: view?.name, options: view?.options })
         },
-        params: { controls: { ...shared, ...local }, offset, orderBy: single, ...(table && { table }) },
+        params: { controls: { ...pageFilters, ...local }, offset, orderBy: single, ...(table && { table }) },
         onPage,
         onSort(order: NonNullable<WorkspaceQuery["orderBy"]>, additive = false) {
             const previous = sorts ?? (initialOrder ? [initialOrder] : [])

@@ -2,9 +2,10 @@ import { isDeepStrictEqual } from "node:util"
 import type { ActionBinding, ActionReference } from "../../shared/schemas/action-binding.js"
 import { isPlainRowsQuery, type WorkspaceDocument, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
+import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
 
 export type ActionCaller = { session: string; assertCurrent(): void }
-type Document = Pick<Extract<WorkspaceDocument, { version: 2 }>, "queries" | "components">
+type Document = Pick<WorkspaceDocument, "queries" | "components">
 
 export function unavailable(): never {
     throw new ServiceError("forbidden", "当前无权执行此操作或核对结果。", "action_unavailable")
@@ -26,15 +27,28 @@ function controls(document: Document, action: ActionBinding) {
 }
 
 function sameTarget(previous: WorkspaceDocument | undefined, document: Document, action: ActionBinding, query: WorkspaceQuery) {
-    if (previous?.version !== 2 || !previous.actions?.some((item) => isDeepStrictEqual(item, action))) return false
+    if (!previous || !previous.actions?.some((item) => isDeepStrictEqual(item, action))) return false
     return isDeepStrictEqual(triggerQuery(previous, action), query) && isDeepStrictEqual(controls(previous, action), controls(document, action))
 }
 
 // Unchanged bindings stay readable when a grant is disabled. Changed triggers need new evidence.
 export function changedActionBindings(document: WorkspaceDocument, previous?: WorkspaceDocument) {
-    if (document.version !== 2) return []
     return (document.actions ?? []).flatMap((action) => {
         const query = triggerQuery(document, action)
         return sameTarget(previous, document, action, query) ? [] : [{ action, query }]
     })
+}
+
+export function withAvailableActions(saved: StoredWorkspace, authorize: (query: WorkspaceQuery, action: ActionBinding) => void) {
+    const { document } = saved
+    if (!document.actions?.length) return saved
+    const enabledActionIds = document.actions.flatMap(action => {
+        try {
+            authorize(triggerQuery(document, action), action)
+            return [action.id]
+        } catch {
+            return []
+        }
+    })
+    return { ...saved, enabledActionIds }
 }

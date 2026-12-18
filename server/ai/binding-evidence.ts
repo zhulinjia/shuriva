@@ -3,10 +3,28 @@ import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/wor
 import type { ReadAction } from "../actions/read-catalog.js"
 import { getWorkspaceComponentBinding, type WorkspaceBindingSource, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
 import type { WorkspaceToolDataset } from "./tools/types.js"
+import { containingSubview } from "../../shared/workspace-subviews.js"
+
+// The public workspace description and reusable binding evidence must cover the same surface.
+export function rootBindings(document: WorkspaceDocument) {
+    const components = document.components.filter(item => !containingSubview(document, item))
+    const used = new Set(components.flatMap(item => item.type === "placeholder" ? [] : [item.queryId]))
+    return { components, queries: document.queries.filter(q => used.has(q.id)) }
+}
 
 /** Only previously validated bindings and metadata pages actually delivered to the model
  * can justify fields. Runtime validation still runs against the complete authorized schema. */
 export class BindingEvidence {
+    readonly #apiActions = new Map<string, string>()
+
+    recordApiAction(datasourceId: string, operationId: string, revision: string) {
+        this.#apiActions.set(JSON.stringify([datasourceId, operationId]), revision)
+    }
+
+    observedApiRevision(datasourceId: string, operationId: string) {
+        return this.#apiActions.get(JSON.stringify([datasourceId, operationId]))
+    }
+
     readonly #columns = new Map<string, Set<string>>()
     readonly #relations = new Set<string>()
 
@@ -97,20 +115,18 @@ export class BindingEvidence {
             if (!source) continue
             const fields = [...query.fields, ...query.filters.map(({ field }) => field)]
             if (query.orderBy) fields.push(query.orderBy.field)
-            if (current.version === 2) {
-                for (const component of current.components) {
-                    if (component.type === "placeholder" || component.queryId !== query.id) continue
-                    for (const control of component.pageFilters ?? []) fields.push(control.field)
-                    if (component.type === "count") {
-                        for (const filter of component.filters ?? []) fields.push(filter.field)
+            for (const component of current.components) {
+                if (component.type === "placeholder" || component.queryId !== query.id) continue
+                for (const control of component.pageFilters ?? []) fields.push(control.field)
+                if (component.type === "count") {
+                    for (const filter of component.filters ?? []) fields.push(filter.field)
+                }
+                if (component.type === "table") {
+                    if (component.rowsFrom) {
+                        this.#relations.add(JSON.stringify([query.datasourceId, component.rowsFrom.relationId]))
+                        fields.push(component.rowsFrom.childField)
                     }
-                    if (component.type === "table") {
-                        if (component.rowsFrom) {
-                            this.#relations.add(JSON.stringify([query.datasourceId, component.rowsFrom.relationId]))
-                            fields.push(component.rowsFrom.childField)
-                        }
-                        for (const control of component.controls ?? []) fields.push(control.field)
-                    }
+                    for (const control of component.controls ?? []) fields.push(control.field)
                 }
             }
             this.retainQuery(query, source, fields)
@@ -120,7 +136,7 @@ export class BindingEvidence {
     project(sources: WorkspaceBindingSources, current?: WorkspaceDocument, targetId?: string) {
         // Failed attempts and presentation probes must not grant evidence to later proposals.
         const retained = new BindingEvidence()
-        if (current) retained.retain(current, sources, targetId)
+        if (current) retained.retain({ ...current, ...rootBindings(current) }, sources, targetId)
         const result = new Map<string, WorkspaceBindingSource>()
         for (const [id, source] of sources) {
             const tables = source.tables.flatMap((table) => {

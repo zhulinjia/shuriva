@@ -8,6 +8,7 @@ import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import { ApiError } from "@/services/api/http"
 import { createWorkspace, getWorkspace, restoreWorkspace, updateWorkspace } from "@/services/api/workspaces"
 import { useCreateOperation } from "../use-create-operation"
+import { workspaceCreateBody } from "./workspace-create-body"
 import { workspaceListQuery } from "../queries"
 
 export type OnEditSaved = (workspace: StoredWorkspace) => void
@@ -16,6 +17,10 @@ type SaveInput = { document: WorkspaceDocument; automatic: boolean; onEditSaved?
     | (TransformRestore & { history: HistoryDirection; confirmBindings?: true })
     | (TransformRestore & { history: "restore"; targetRevision: number; confirmBindings?: true })
 export type OnWorkspaceRestored = (document: WorkspaceDocument, direction?: HistoryAction) => void
+
+function bindingRefused(error: Error | null) {
+    return error instanceof ApiError && (error.code === "workspace_source_changed" || error.code === "workspace_field_unavailable")
+}
 
 function saveFailure(error: Error | null, hasSavedVersion: boolean, direction?: HistoryAction) {
     const review = direction && error instanceof ApiError && (error.code === "workspace_history_review" || error.code === "workspace_transform_review")
@@ -31,7 +36,7 @@ function saveFailure(error: Error | null, hasSavedVersion: boolean, direction?: 
     return { conflict, review, saveError }
 }
 
-export function useWorkspaceDraft(
+function useDraftState(
     stored: StoredWorkspace | null,
     initialDocument: WorkspaceDocument | undefined,
     onSaved: (workspace: StoredWorkspace) => void,
@@ -53,6 +58,8 @@ export function useWorkspaceDraft(
     const dirty = draft !== null && draft !== saved?.document && JSON.stringify(draft) !== JSON.stringify(saved?.document ?? null)
 
     const creation = useCreateOperation()
+    // Keep the same body and idempotency key on retry even if the subsequent response is lost.
+    const initialBindingRejected = useRef(false)
     const scriptLock = useRef(false)
     const [writing, setWriting] = useState(false)
     const [writeError, setWriteError] = useState<Error | null>(null)
@@ -66,10 +73,15 @@ export function useWorkspaceDraft(
             }
             const { document } = input
             if (saved) return updateWorkspace(saved, document)
-            const body = initialDocument && initialDocument !== document ? { document, initialDocument } : document
+            const body = workspaceCreateBody(initialDocument, document, initialBindingRejected.current)
             return createWorkspace(body, creation.key(body))
         },
-        onError: (error) => { if (!saved) creation.failed(error) },
+        onError: (error) => {
+            if (!saved) {
+                creation.failed(error)
+                if (bindingRefused(error)) initialBindingRejected.current = true
+            }
+        },
         onSuccess: () => { void client.invalidateQueries({ queryKey: workspaceListQuery.queryKey }) },
     })
     const refresh = useMutation({
@@ -79,6 +91,7 @@ export function useWorkspaceDraft(
     })
     const direction = save.variables && "history" in save.variables ? save.variables.history : undefined
     const createUncertain = !saved && !!writeError
+    const correctableBinding = !saved && !writeError && bindingRefused(save.error)
     const { conflict, review, saveError } = saveFailure(writeError ?? save.error, !!saved, direction)
 
     function replaceDraft(document: WorkspaceDocument) {
@@ -87,78 +100,86 @@ export function useWorkspaceDraft(
         setPreviewDocument(document)
     }
 
-    // Submit the exact document accepted by this event. A render or remount must never initiate a write.
-    function persist(input: SaveInput, onRestored?: OnWorkspaceRestored) {
-        if (createUncertain || scriptLock.current || save.isPending || refresh.isPending || conflict) return
-        setWriteError(null)
-        if ("history" in input) {
-            if (dirty || requiresOverwrite || !saved) return
-            if (input.history !== "restore" && !saved.history?.[input.history]) return
-        } else if (input.automatic && requiresOverwrite) return
-        save.mutate(input, {
-            onSuccess(workspace) {
-                if ("history" in input && input.transformMode === "enable" && workspace.document.version === 2) {
-                    for (const c of workspace.document.components) {
-                        if ("transforms" in c) for (const binding of c.transforms ?? []) {
-                            transformScheduler().resume(privateKey(workspace.id, c.id, binding.digest))
-                        }
+    return {
+        draft, dirty, saved, setCreated, initialDocument, previewDocument, localRevision,
+        requiresOverwrite, setRequiresOverwrite, replaceDraft, bumpRevision, setTitleOverride,
+        creation, client, scriptLock, writing, setWriting, writeError, setWriteError, onSaved,
+        save, refresh, createUncertain, correctableBinding, conflict, review, saveError, direction,
+    }
+}
+
+type DraftState = ReturnType<typeof useDraftState>
+
+function persist(state: DraftState, input: SaveInput, onRestored?: OnWorkspaceRestored) {
+    const {
+        createUncertain, scriptLock, save, refresh, conflict, setWriteError, dirty, requiresOverwrite, saved,
+        creation, setCreated, replaceDraft, setRequiresOverwrite, onSaved,
+    } = state
+    if (createUncertain || scriptLock.current || save.isPending || refresh.isPending || conflict) return
+    setWriteError(null)
+    if ("history" in input) {
+        if (dirty || requiresOverwrite || !saved) return
+        if (input.history !== "restore" && !saved.history?.[input.history]) return
+    } else if (input.automatic && requiresOverwrite) return
+    save.mutate(input, {
+        onSuccess(workspace) {
+            if ("history" in input && input.transformMode === "enable") {
+                for (const c of workspace.document.components) {
+                    if ("transforms" in c) for (const binding of c.transforms ?? []) {
+                        transformScheduler().resume(privateKey(workspace.id, c.id, binding.digest))
                     }
                 }
-                creation.complete()
-                if (!saved && "onEditSaved" in input && input.onEditSaved) setCreated(workspace)
-                replaceDraft(workspace.document)
-                setRequiresOverwrite(false)
-                onSaved(workspace)
-                if ("history" in input) onRestored?.(workspace.document, input.history)
-                else input.onEditSaved?.(workspace)
-            },
-        })
-    }
-
-    return {
-        draft,
-        // An automatic save advances the baseline. Keep displaying the last
-        // committed bindings until it settles instead of racing a draft read
-        // against that same revision. A failed save still exposes the draft.
-        previewDocument: saved && dirty && save.isPending && "document" in save.variables && save.variables.automatic
-            ? saved.document : previewDocument,
-        localRevision,
-        dirty,
-        requiresOverwrite,
-        conflict,
-        // Resolve a stale revision or an uncertain create before accepting another document.
-        editingLocked: !!review || conflict || requiresOverwrite || (!saved && !!saveError),
-        createUncertain,
-        saveError: createUncertain ? "未能核对首次保存的回执。请返回工作台列表确认保存结果，避免重复创建。" : saveError,
-        saving: save.isPending || writing,
-        async commitScript(write: ScriptWrite) {
-            if (createUncertain || !draft || scriptLock.current || save.isPending || refresh.isPending || conflict || requiresOverwrite || !!review) {
-                throw new Error("请先完成当前修改。")
             }
-            scriptLock.current = true
-            setWriting(true)
-            setWriteError(null)
-            try {
-                // Keep source and trial tokens out of mutation caches and operation identities.
-                const key = creation.key({ document: draft, digest: write.digest, componentId: write.change.componentId })
-                const result = await saveTransform(saved, draft, initialDocument, write, key)
-                creation.complete()
-                if (!saved) setCreated(result)
-                replaceDraft(result.document)
-                save.reset()
-                onSaved(result)
-                void client.invalidateQueries({ queryKey: workspaceListQuery.queryKey })
-            } catch (error) {
-                if (error instanceof ApiError && error.code === "workspace_revision_conflict") {
-                    setWriteError(error)
-                    void client.invalidateQueries({ queryKey: workspaceListQuery.queryKey })
-                }
-                throw error
-            } finally {
-                setWriting(false)
-                scriptLock.current = false
-            }
+            creation.complete()
+            if (!saved && "onEditSaved" in input && input.onEditSaved) setCreated(workspace)
+            replaceDraft(workspace.document)
+            setRequiresOverwrite(false)
+            onSaved(workspace)
+            if ("history" in input) onRestored?.(workspace.document, input.history)
+            else input.onEditSaved?.(workspace)
         },
+    })
+}
+
+async function commitScript(state: DraftState, write: ScriptWrite) {
+    const {
+        createUncertain, draft, saved, scriptLock, save, refresh, conflict, requiresOverwrite, review, setWriting,
+        setWriteError, creation, initialDocument, setCreated, replaceDraft, onSaved, client,
+    } = state
+    if (createUncertain || !draft || scriptLock.current || save.isPending || refresh.isPending || conflict || requiresOverwrite || !!review) {
+        throw new Error("请先完成当前修改。")
+    }
+    scriptLock.current = true
+    setWriting(true)
+    setWriteError(null)
+    try {
+        // Keep source and trial tokens out of mutation caches and operation identities.
+        const key = creation.key({ document: draft, digest: write.digest, componentId: write.change.componentId })
+        const result = await saveTransform(saved, draft, initialDocument, write, key)
+        creation.complete()
+        if (!saved) setCreated(result)
+        replaceDraft(result.document)
+        save.reset()
+        onSaved(result)
+        void client.invalidateQueries({ queryKey: workspaceListQuery.queryKey })
+    } catch (error) {
+        if (error instanceof ApiError && error.code === "workspace_revision_conflict") {
+            setWriteError(error)
+            void client.invalidateQueries({ queryKey: workspaceListQuery.queryKey })
+        }
+        throw error
+    } finally {
+        setWriting(false)
+        scriptLock.current = false
+    }
+}
+
+function historyCommands(state: DraftState) {
+    const {
+        save, refresh, dirty, saved, review, direction, conflict, writeError, setWriteError,
+        draft, replaceDraft, setRequiresOverwrite, onSaved,
+    } = state
+    return {
         autoSaved: save.isSuccess && ("history" in save.variables || save.variables.automatic) && !dirty,
         savedId: saved?.id,
         revision: saved?.revision,
@@ -167,34 +188,18 @@ export function useWorkspaceDraft(
         review,
         cancelReview: save.reset,
         moveHistory(history: HistoryDirection, onRestored: OnWorkspaceRestored) {
-            persist({ history }, onRestored)
+            persist(state, { history }, onRestored)
         },
         restoreVersion(targetRevision: number, onRestored: OnWorkspaceRestored, options?: TransformRestore) {
-            persist({ history: "restore", targetRevision, ...options }, onRestored)
+            persist(state, { history: "restore", targetRevision, ...options }, onRestored)
         },
         confirmHistory(onRestored: OnWorkspaceRestored) {
             if (review && save.variables && "history" in save.variables) {
-                persist({ ...save.variables, ...(review.script ? { transformMode: "pause" as const } : { confirmBindings: true as const }) }, onRestored)
+                persist(state, { ...save.variables, ...(review.script ? { transformMode: "pause" as const } : { confirmBindings: true as const }) }, onRestored)
             }
         },
         refreshing: refresh.isPending,
         refreshFailed: refresh.isError,
-        rename(title: string) {
-            if (!draft || title === draft.title || save.isPending || refresh.isPending) return
-            bumpRevision((revision) => revision + 1)
-            setTitleOverride(title)
-            persist({ document: { ...draft, title }, automatic: true })
-        },
-        applyGenerated(document: WorkspaceDocument, onEditSaved?: OnEditSaved) {
-            const next = replaceEqualDeep(draft, document)
-            if (next === draft) return false
-            replaceDraft(next)
-            persist({ document: next, automatic: true, onEditSaved })
-            return true
-        },
-        saveDraft() {
-            if (draft && dirty) persist({ document: draft, automatic: false })
-        },
         readLatest(onRestored: OnWorkspaceRestored, staleHistory = false) {
             if (!saved || refresh.isPending || save.isPending || (!conflict && !staleHistory) || (staleHistory && dirty)) return
             const syncHistory = !!direction || staleHistory || !!writeError
@@ -209,6 +214,55 @@ export function useWorkspaceDraft(
                     onSaved(workspace)
                 },
             })
+        },
+    }
+}
+
+export function useWorkspaceDraft(
+    stored: StoredWorkspace | null,
+    initialDocument: WorkspaceDocument | undefined,
+    onSaved: (workspace: StoredWorkspace) => void,
+) {
+    const state = useDraftState(stored, initialDocument, onSaved)
+    const {
+        draft, dirty, saved, previewDocument, localRevision, requiresOverwrite, setRequiresOverwrite,
+        conflict, review, createUncertain, saveError, correctableBinding, save, refresh, writing,
+        bumpRevision, setTitleOverride, replaceDraft,
+    } = state
+    return {
+        draft,
+        previewSaved: saved,
+        // An automatic save advances the baseline. Keep displaying the last
+        // committed bindings until it settles instead of racing a draft read
+        // against that same revision. A failed save still exposes the draft.
+        previewDocument: saved && (!dirty || save.isPending && "document" in save.variables && save.variables.automatic)
+            ? saved.document : previewDocument,
+        localRevision,
+        dirty,
+        requiresOverwrite,
+        conflict,
+        // Resolve a stale revision or an uncertain create before accepting another document.
+        editingLocked: !!review || conflict || requiresOverwrite || (!saved && !!saveError && !correctableBinding),
+        createUncertain,
+        saveError: createUncertain ? "未能核对首次保存的回执。请返回工作台列表确认保存结果，避免重复创建。" : saveError,
+        saving: save.isPending || writing,
+        commitScript: (write: ScriptWrite) => commitScript(state, write),
+        ...historyCommands(state),
+        rename(title: string) {
+            if (!draft || title === draft.title || save.isPending || refresh.isPending) return
+            bumpRevision((revision) => revision + 1)
+            setTitleOverride(title)
+            persist(state, { document: { ...draft, title }, automatic: true })
+        },
+        applyEdit(document: WorkspaceDocument, onEditSaved?: OnEditSaved) {
+            const next = replaceEqualDeep(draft, document)
+            if (next === draft) return false
+            replaceDraft(next)
+            persist(state, { document: next, automatic: true, onEditSaved })
+            return true
+        },
+        saveDraft() {
+            if (draft && dirty) persist(state, { document: draft, automatic: false })
         },
         restore() {
             if (!saved || conflict) return

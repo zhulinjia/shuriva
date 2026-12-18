@@ -1,4 +1,5 @@
 import { createClientId } from "@/lib/client-id"
+import { assistantDiagnosticsSchema } from "@shared/schemas/assistant-diagnostics"
 import {
     assistantErrorSchema,
     assistantResponseSchema,
@@ -33,4 +34,14 @@ export async function fetchEvidencePage(pageRef: string, signal: AbortSignal) {
         response: { schema: evidenceResponseSchema, message: "无法读取结果，请重新提问。" },
     })
     return verifyRequest(result, requestId).block
+}
+
+export async function readTurnDiagnostics(requestId: string, traceId: string | undefined, signal: AbortSignal) {
+    const query = traceId ? `?traceId=${encodeURIComponent(traceId)}` : ""
+    const result = await api(`/assistant/turns/${encodeURIComponent(requestId)}/diagnostics${query}`, {
+        signal,
+        response: { schema: assistantDiagnosticsSchema, message: "无法读取本轮处理详情。" },
+    })
+    if (traceId && result.traceId !== traceId) throw new ApiError(502, "请求已变化。", "invalid_response")
+    return verifyRequest(result, requestId)
 }

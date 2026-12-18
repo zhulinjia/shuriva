@@ -1,7 +1,8 @@
 import { labelSources } from "@shared/datasource-labels"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import { SqlButton } from "./database/button"
-import { SqlHost } from "./database/host"
+import { ApiActionLauncher } from "./api-actions/launcher"
+import { SqlHost, sqlTargets } from "./database/host"
 import { useLayoutEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { useLocation } from "react-router"
@@ -9,7 +10,7 @@ import { useQuery } from "@tanstack/react-query"
 import { CreateEntry, type CreateFeedback } from "@/components/create/create-entry"
 import { useAssistantContext } from "./use-assistant-context"
 import { MobileNavigation } from "../layout/community-sidebar"
-import { AssistantDiagnostic } from "./assistant-diagnostic"
+import { AssistantDiagnostic, AssistantRunDetails, PendingAssistantRun } from "./assistant-diagnostic"
 import { AssistantResults, AssistantSelection } from "./assistant-results"
 import type { AssistantBlock, AssistantTurn } from "@shared/schemas/assistant-turn"
 import { AiModelSelect } from "../ai/ai-model-select"
@@ -24,7 +25,7 @@ type Props = {
     onPendingChange: (pending: boolean) => void
     onCreated: (draft: Extract<AssistantBlock, { kind: "draft" }>, answer: AssistantReply, ids: string[], model: AssistantTurn["aiModel"]) => void
     onDirtyChange: (dirty: boolean) => void
-    onSqlCreated: (document: WorkspaceDocument) => void
+    onManualCreated: (document: WorkspaceDocument) => void
 }
 
 function useSourceSelection(initial: string[]) {
@@ -48,12 +49,13 @@ function modelIssue({ providers, options, current }: ReturnType<typeof useAiMode
     return null
 }
 
-export function CreateWorkspace({ inputs, onCreated, onSqlCreated, onDirtyChange, onPendingChange }: Props) {
+function useCreation(inputs: WorkspaceInputs) {
     const location = useLocation()
     const [start] = useState(() => inputs.readCreation(location.state?.request))
     const aiModel = useAiModelSelection(undefined, true, start.choice)
     const modelRef = useRef<HTMLSelectElement>(null)
     const sources = useSourceSelection(start.sourceIds)
+    const sql = sqlTargets(sources.entries, sources.selectedIds)
     const turn = useAssistantTurn(JSON.stringify([sources.selectedIds, aiModel.current?.value]))
     // The saved selection remains valid while the model directory is loading. Submission still requires a current match.
     const chosenModel = aiModel.choice && aiModel.choice !== "reselect" ? aiModel.choice.model : null
@@ -92,49 +94,125 @@ export function CreateWorkspace({ inputs, onCreated, onSqlCreated, onDirtyChange
         details: <AssistantDiagnostic diagnostic={turn.diagnostic} />,
     } : null
 
-    function submit(prompt: string) {
-        const instruction = prompt.trim()
-        setFeedback(null)
-        if (!instruction) {
-            setFeedback({ action: "prompt", message: "先描述你想完成的业务任务，再发送。" })
-        } else if (!sources.ready) {
-            openSources()
-        } else if (issue) {
-            setFeedback("model")
-            modelRef.current?.focus()
-        } else if (!aiModel.current) {
-            setSetup("model")
-        } else {
-            const model = aiModel.current.value
-            const input = {
-                instruction,
-                // Signed page references already bind the source and table selected in the structure browser.
-                tableTarget: subject && !context.next?.pageRef && !context.next?.objectRef && sources.selectedIds[0] ? { sourceId: sources.selectedIds[0], tableName: subject } : undefined,
-                datasourceIds: sources.selectedIds, aiModel: model, continuation: context.next,
-            }
-            void turn.submit({ surface: "create", ...input }, (response) => {
-                const draft = response.blocks.find((block) => block.kind === "draft")
-                if (draft) {
-                    inputs.rememberCreation({ prompt: "", sourceIds: [] })
-                    onCreated(draft, response, sources.selectedIds, model)
-                } else {
-                    context.remember(response)
-                    if (response.blocks.some((block) => block.kind === "evidence") || sources.selectedIds.length) {
-                        updatePrompt("")
-                    }
-                }
-            }, context.invalidate)
-        }
+    return {
+        sources, sql, aiModel, modelRef, turn, context, prompt, subject, setSubject, inputRef, resultsRef,
+        updatePrompt, setup, setSetup, openSources, feedback, setFeedback, issue, turnError,
     }
+}
+
+type Creation = ReturnType<typeof useCreation>
+
+function submitCreation(prompt: string, creation: Creation, { inputs, onCreated }: Props) {
+    const { turn, context, aiModel, subject, sources, modelRef, setFeedback, setSetup, openSources, issue, updatePrompt } = creation
+    const instruction = prompt.trim()
+    setFeedback(null)
+    if (!instruction) {
+        setFeedback({ action: "prompt", message: "先描述你想完成的业务任务，再发送。" })
+    } else if (!sources.ready) {
+        openSources()
+    } else if (issue) {
+        setFeedback("model")
+        modelRef.current?.focus()
+    } else if (!aiModel.current) {
+        setSetup("model")
+    } else {
+        const model = aiModel.current.value
+        const input = {
+            instruction,
+            // Signed page references already bind the source and table selected in the structure browser.
+            tableTarget: subject && !context.next?.pageRef && !context.next?.objectRef && sources.selectedIds[0] ? { sourceId: sources.selectedIds[0], tableName: subject } : undefined,
+            datasourceIds: sources.selectedIds, aiModel: model, continuation: context.next,
+        }
+        void turn.submit({ surface: "create", ...input }, (response) => {
+            const draft = response.blocks.find((block) => block.kind === "draft")
+            if (draft) {
+                inputs.rememberCreation({ prompt: "", sourceIds: [] })
+                onCreated(draft, response, sources.selectedIds, model)
+            } else {
+                context.remember(response)
+                if (response.blocks.some((block) => block.kind === "evidence") || sources.selectedIds.length) {
+                    updatePrompt("")
+                }
+            }
+        }, context.invalidate)
+    }
+}
+
+
+function CreationReply({ context, turn, resultsRef, subject, prompt, inputRef, updatePrompt }: Creation) {
+    if (!context.reply) return null
     return (
-        <SqlHost value={{ sources: new Map(sources.entries.map(item => [item.id, item.name])), selected: sources.selectedIds[0],
-            disabled: turn.processing, apply: onSqlCreated }}>
+        <div className="rounded-lg border border-border bg-card p-4" key={context.reply.requestId}>
+            <div className="mb-2 flex items-center gap-2">
+                <MobileNavigation />
+                <p className="min-w-0 text-caption text-muted-foreground wrap-anywhere">
+                    {turn.error || turn.processing ? "上一轮回复" : "回复"} · {context.reply.instruction}
+                </p>
+                <AssistantRunDetails requestId={context.reply.requestId} traceId={context.reply.traceId} />
+            </div>
+            <div ref={resultsRef} className="scroll-mt-10 scroll-mb-6">
+                <AssistantResults
+                    blocks={context.reply.blocks}
+                    controls={{
+                        context, disabled: turn.processing, hasTableTarget: !!subject, inputEmpty: !prompt,
+                        onSelect() { inputRef.current?.focus() },
+                        onFill(label) {
+                            // A suggested answer is provisional. Editing it must restore the original table scope.
+                            updatePrompt(label)
+                            inputRef.current?.focus()
+                        },
+                    }}
+                />
+            </div>
+        </div>
+    )
+}
+
+function SourceSetup({ creation, onDirtyChange, onPendingChange }: {
+    creation: Creation
+} & Pick<Props, "onDirtyChange" | "onPendingChange">) {
+    const { setup, sources, aiModel, setSetup, setSubject, context, turn } = creation
+    if (!setup) return null
+    return (
+        <CreateSetupDialog
+            initial={setup}
+            selectedIds={sources.selectedIds}
+            providers={aiModel.providers.data}
+            onDirtyChange={onDirtyChange}
+            onPendingChange={onPendingChange}
+            onClose={() => setSetup(null)}
+            onConfirm={(ids) => {
+                if (JSON.stringify(ids) === JSON.stringify(sources.selectedIds)) return
+                setSubject(undefined)
+                sources.setSelectedIds(ids)
+                context.clear()
+                turn.reset()
+            }}
+        />
+    )
+}
+
+export function CreateWorkspace(props: Props) {
+    const { inputs, onManualCreated, onDirtyChange, onPendingChange } = props
+    const creation = useCreation(inputs)
+    const {
+        sources, sql, aiModel, modelRef, turn, context, prompt, subject, setSubject, inputRef,
+        updatePrompt, setSetup, openSources, feedback, setFeedback, issue, turnError,
+    } = creation
+    return (
+        <SqlHost value={{ ...sql,
+            disabled: turn.processing, apply: onManualCreated }}>
             <CreateEntry
                 navigation={<MobileNavigation />}
-                databaseControl={<SqlButton />}
+                databaseControl={<>
+                    {(!sources.selectedIds.length || sql.selected) && <SqlButton />}
+                    <ApiActionLauncher sources={sources.selectedIds.length ? sources.selected : sources.entries}
+                        disabled={turn.processing} apply={onManualCreated} />
+                </>}
                 promptValue={prompt}
                 inputRef={inputRef}
                 selection={<>
+                    {turn.pendingRequestId && <PendingAssistantRun key={turn.pendingRequestId} requestId={turn.pendingRequestId} />}
                     {subject && !context.selected && (
                         <div className="flex items-center gap-2 py-1 text-label">
                             <span className="truncate">目标表 · {subject}</span>
@@ -176,54 +254,15 @@ export function CreateWorkspace({ inputs, onCreated, onSqlCreated, onDirtyChange
                 }
                 onOpenSources={openSources}
                 onAddSource={() => setSetup("source")}
-                onSubmit={submit}
+                onSubmit={value => submitCreation(value, creation, props)}
                 submitLabel="发送"
                 retry={!!turn.diagnostic?.retryable}
                 submitDisabled={!!context.warning?.expiredLabel || (!!subject && sources.selectedIds.length !== 1)}
                 onCancel={turn.cancel}
-                reply={context.reply && (
-                    <div className="rounded-lg border border-border bg-card p-4" key={context.reply.requestId}>
-                        <div className="mb-2 flex items-center gap-2">
-                            <MobileNavigation />
-                            <p className="min-w-0 text-caption text-muted-foreground wrap-anywhere">
-                                {turn.error || turn.processing ? "上一轮回复" : "回复"} · {context.reply.instruction}
-                            </p>
-                        </div>
-                        <div ref={resultsRef} className="scroll-mt-10 scroll-mb-6">
-                            <AssistantResults
-                                blocks={context.reply.blocks}
-                                controls={{
-                                    context, disabled: turn.processing, hasTableTarget: !!subject, inputEmpty: !prompt,
-                                    onSelect() { inputRef.current?.focus() },
-                                    onFill(label) {
-                                        // A suggested answer is provisional. Editing it must restore the original table scope.
-                                        updatePrompt(label)
-                                        inputRef.current?.focus()
-                                    },
-                                }}
-                            />
-                        </div>
-                    </div>
-                )}
-                contextNote="AI 会收到你的需求和按需提供的已授权表结构。查询记录仅向你展示，不发送给 AI。"
+                reply={context.reply && <CreationReply {...creation} />}
+                contextNote="AI 会收到你的需求和按需提供的已授权表或接口结构。查询记录仅向你展示，不发送给 AI。"
             />
-            {setup && (
-                <CreateSetupDialog
-                    initial={setup}
-                    selectedIds={sources.selectedIds}
-                    providers={aiModel.providers.data}
-                    onDirtyChange={onDirtyChange}
-                    onPendingChange={onPendingChange}
-                    onClose={() => setSetup(null)}
-                    onConfirm={(ids) => {
-                        if (JSON.stringify(ids) === JSON.stringify(sources.selectedIds)) return
-                        setSubject(undefined)
-                        sources.setSelectedIds(ids)
-                        context.clear()
-                        turn.reset()
-                    }}
-                />
-            )}
+            <SourceSetup creation={creation} onDirtyChange={onDirtyChange} onPendingChange={onPendingChange} />
         </SqlHost>
     )
 }

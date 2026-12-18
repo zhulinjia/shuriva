@@ -1,0 +1,63 @@
+import type { AssistantBlock } from "../../shared/schemas/assistant-turn.js"
+import { WORKSPACE_DOCUMENT_VERSION } from "../../shared/schemas/workspace.js"
+import { aiFailure } from "./failure.js"
+import type { ModelStep } from "./schemas/model-output.js"
+import { proposeSqlSchema, ruleProposalSchema } from "./schemas/workspace-tool-input.js"
+import type { SqlDescription } from "./tools/propose-sql.js"
+import type { WorkspaceToolResult } from "./tools/types.js"
+import type { Turn } from "./turn-loop.js"
+
+type Outcome =
+    | { kind: "finish"; block: AssistantBlock }
+    | { kind: "retry"; review: AssistantBlock; message: string }
+    | { kind: "observe"; review?: AssistantBlock }
+
+export async function reviewProposal(
+    turn: Pick<Turn, "context" | "scope" | "usage" | "candidates" | "signal" | "check" | "options">,
+    { tool, args }: Extract<ModelStep, { kind: "call" }>,
+    result: WorkspaceToolResult<unknown>,
+    canEdit: boolean,
+): Promise<Outcome> {
+    const { context, scope, usage, candidates, signal, check, options: { onStage } } = turn
+    if ((tool === "propose_sql" || tool === "validate_query") && !result.ok && !candidates.accepted &&
+        result.code !== "budget_exhausted" && result.code !== "output_limit") {
+        const review: AssistantBlock = { kind: "question", text: result.message, options: [] }
+        if (usage.repair !== "none") return { kind: "finish", block: review }
+        return { kind: "retry", review, message: result.message }
+    }
+    if (tool === "propose_business_rule" && result.ok) {
+        if (candidates.accepted) throw aiFailure("ai_invalid_reference")
+        const rule = ruleProposalSchema.parse(args)
+        await scope.assertStructureCurrent(signal)
+        check()
+        return { kind: "finish", block: { kind: "text", refs: [], text: `建议将 ${[rule.tableName, rule.field].filter(Boolean).join(".")} 的「${rule.label}」定义为${rule.description}。尚未保存，请在数据源的业务规则中核对后确认。` } }
+    }
+    if (tool === "validate_query" && result.ok) {
+        const { sourceId, sql } = proposeSqlSchema.parse(args)
+        const { operation, table } = result.data as SqlDescription
+        const review: AssistantBlock = operation === "select"
+            ? { kind: "sql", sourceId, sql, table, operation, text: "查询已校验。请核对条件后预览。" }
+            : { kind: "text", refs: [], text: "已检查写入语句的结构，尚未预检、授权或执行。" }
+        return { kind: "observe", review }
+    }
+    if (tool === "propose_sql" && result.ok) {
+        if (candidates.accepted) throw aiFailure("ai_invalid_reference")
+        onStage?.("validation")
+        await scope.assertStructureCurrent(signal)
+        check()
+        const { sourceId, sql, title } = proposeSqlSchema.parse(args)
+        const { table, fields, operation } = result.data as SqlDescription
+        if (operation === "select" && fields && !canEdit && !("insertion" in context)) {
+            const candidate = {
+                version: WORKSPACE_DOCUMENT_VERSION, title: title ?? table,
+                queries: [{ id: "sql", datasourceId: sourceId, table, fields, sql }],
+                components: [{ type: "table", id: "result", queryId: "sql", title: title ?? table }],
+            }
+            const issues = candidates.propose({ mode: "create", presentation: "live", candidate })
+            if (!issues.length && candidates.accepted) return { kind: "finish", block: candidates.accepted }
+        }
+        return { kind: "finish", block: { kind: "sql", sourceId, sql, table, operation, text: operation === "select"
+            ? "查询已生成，请核对条件后预览。" : "已生成写入提案。请核对影响范围，确认前不会修改数据。" } }
+    }
+    return { kind: "observe" }
+}

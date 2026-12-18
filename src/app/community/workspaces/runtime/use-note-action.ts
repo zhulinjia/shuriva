@@ -30,18 +30,11 @@ function failure(error: unknown) {
 
 const expired = "确认已过期，请重新核对。"
 
-// One form per saved table. Only its explicit confirmation event can dispatch a write.
-export function useNoteAction(target: NoteTarget, page: ActionPage, onUpdated: () => void) {
+function useNoteReview(target: NoteTarget, page: ActionPage, onUpdated: () => void) {
     const client = useQueryClient()
     const storageKey = `shuriva:note:${target.workspaceId}:${target.revision}:${target.actionId}`
     const [view, setView] = useState<View>(() => restoreExecution(storageKey, "checking"))
     const [busy, setBusy] = useState(false)
-    const running = useRef(false)
-    const mounted = useRef(true)
-    useEffect(() => {
-        mounted.current = true
-        return () => { mounted.current = false }
-    }, [])
 
     if ("draft" in view && view.draft && !includesRows(page, view.draft.pageId, [view.draft.row], target.keyField)) {
         if (view.step === "input" || view.step === "review") setView({ step: "idle", message: "记录或查询已变化，请重新选择记录。" })
@@ -88,6 +81,20 @@ export function useNoteAction(target: NoteTarget, page: ActionPage, onUpdated: (
         )
         return () => controller.abort()
     }, [view])
+
+    return { view, setView, busy, setBusy, settle, storageKey }
+}
+
+// One form per saved table. Only its explicit confirmation event can dispatch a write.
+export function useNoteAction(target: NoteTarget, page: ActionPage, onUpdated: () => void) {
+    const running = useRef(false)
+    const mounted = useRef(true)
+    useEffect(() => {
+        mounted.current = true
+        return () => { mounted.current = false }
+    }, [])
+
+    const { view, setView, busy, setBusy, settle, storageKey } = useNoteReview(target, page, onUpdated)
 
     async function prepare() {
         if (!page?.ready || view.step !== "input" || running.current) return

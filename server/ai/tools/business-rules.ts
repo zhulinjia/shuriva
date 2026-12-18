@@ -5,7 +5,7 @@ const outside = { ok: false, code: "scope_restricted", message: "请核对已授
 
 export const getBusinessRules = {
     name: "get_business_rules",
-    description: "查阅授权表或字段的已确认业务术语、统计口径、单位及枚举字典。没有字典不代表没有数据。绝不读取业务记录。",
+    description: "分页查阅授权表或字段的已确认业务术语、可引用的指标、统计口径、单位及枚举字典。没有字典不代表没有数据。绝不读取业务记录。",
     inputSchema: ruleLookupSchema,
     execute({ sourceId, tableName, field, cursor = 0 }, { getDataset }) {
         const dataset = getDataset(sourceId, tableName)

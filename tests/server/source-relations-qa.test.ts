@@ -6,7 +6,7 @@ import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { datasourceSchemaResponse } from "../../shared/schemas/datasource-metadata.js"
 import type { TableAccess } from "../../shared/schemas/source-access.js"
 import { relationCheckSchema } from "../../shared/schemas/source-insights.js"
-import { createFixture, WRITE_HEADERS } from "./fixture.js"
+import { createFixture, tablePreview, WRITE_HEADERS } from "./fixture.js"
 
 const fromOrders = { fromTable: "orders", toTable: "users", mappings: [{ from: "user_id", to: "id" }] }
 const fromInvoices = { fromTable: "invoices", toTable: "users", mappings: [{ from: "userId", to: "id" }] }
@@ -62,10 +62,10 @@ async function setup(t: TestContext) {
     }
     const lookup = () => app.inject({
         method: "POST", url: "/api/workspaces/preview", headers,
-        payload: {
+        payload: tablePreview({
             datasourceId, id: "orders", table: "orders", fields: ["id", "joined_name"],
             lookup: { relationId, fields: [{ field: "nickname", as: "joined_name" }] },
-        },
+        }),
     })
     return { save, schema, validate, change, lookup }
 }

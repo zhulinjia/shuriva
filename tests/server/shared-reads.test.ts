@@ -7,7 +7,7 @@ import { SharedReads } from "../../server/workspaces/shared-reads.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { createFixture, documentFor } from "./fixture.js"
+import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 test("36 simultaneous saved counts share one full document read, schema read and SQLite execution", async (t) => {
     const { storage, createSource, login, createSqliteFile } = await createFixture(t)
@@ -42,14 +42,15 @@ test("36 simultaneous saved counts share one full document read, schema read and
     }
 })
 
-test("legacy GET drops rows if the workspace is updated or removed during the SQLite read", async (t) => {
+test("component query drops rows if the workspace is updated or removed during the SQLite read", async (t) => {
     const { app, storage, createSource, createSqliteFile, login } = await createFixture(t)
     const cookie = await login()
     const id = await createSource(cookie, "History", createSqliteFile("open", ["historical value"]))
     const store = new WorkspaceStore(storage)
     const saved = store.create(workspaceDocumentSchema.parse(documentFor(id)))
-    const url = `/api/workspaces/${saved.id}/queries/records`
-    const get = () => app.inject({ method: "GET", url, headers: { cookie } })
+    const url = `/api/workspaces/${saved.id}/query`
+    let revision = saved.revision
+    const get = () => app.inject({ method: "POST", url, headers: { ...WRITE_HEADERS, cookie }, payload: { revision, componentId: "table" } })
     async function changeDuringRead(change: () => void) {
         // The schema worker starts after the document has been read, before the rows are available.
         let changed = false
@@ -70,6 +71,7 @@ test("legacy GET drops rows if the workspace is updated or removed during the SQ
         }
     }
     await changeDuringRead(() => store.update(saved.id, 1, { ...saved.document, title: "Updated" }))
+    revision++
     const current = await get()
     assert.equal(current.statusCode, 200)
     assert.deepEqual(current.json(), { rows: [{ id: 1, name: "historical value", status: "open" }] })

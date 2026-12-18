@@ -4,6 +4,7 @@ import type { ActionReference, WorkflowBinding } from "../../shared/schemas/acti
 import type { DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import type { ExportRequest, RefundRequest } from "../../shared/schemas/workflow.js"
 import { WORKSPACE_QUERY_FILTER_LIMIT, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import { isApiEngine } from "../../shared/schemas/datasource.js"
 import type { Datasource } from "../datasources/contracts.js"
 import type { Storage } from "../storage.js"
 import { unavailable, type ActionCaller } from "./bindings.js"
@@ -79,7 +80,7 @@ export class WorkflowPolicy {
             endpoint = [service.serviceId, service.port]
         }
         const source = this.requireSource(id)
-        if (source.id !== id || (operation === "refund.request" && source.engine === "file")) unavailable()
+        if (source.id !== id || isApiEngine(source.engine) || (operation === "refund.request" && source.engine === "file")) unavailable()
         const stamp = this.storage.fingerprint(JSON.stringify([operation, 1, grant, source.id, source.engine, source.config, endpoint]))
         return { grant, source, stamp }
     }

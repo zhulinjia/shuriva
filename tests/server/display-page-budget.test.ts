@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { QueryClient, QueryObserver } from "@tanstack/react-query"
 import { versionMarks } from "../../server/workspaces/version-preview.js"
-import { workspaceV2DocumentSchema, type WorkspaceTableColumn } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema, type WorkspaceTableColumn } from "../../shared/schemas/workspace.js"
 import { displayLimits, type DisplayRule } from "../../shared/schemas/workspace-blocks/display-plan.js"
 import { currentPageError } from "../../src/app/community/workspaces/display-feedback.js"
 import { displayPage } from "../../src/components/workspace-blocks/table/cells/display-page.js"
@@ -20,7 +20,7 @@ const phone: WorkspaceTableColumn = {
     field: "phone", label: "号码", displayPlan: { version: 1, rules: [rule("text.startsWith")] },
 }
 const columns = [phone, email]
-const document = workspaceV2DocumentSchema.parse({
+const document = workspaceDocumentSchema.parse({
     version: 2, title: "业务", queries: [{ id: "q", datasourceId, table: "people", fields: ["phone", "email"] }],
     components: [{ id: "people", title: "会员", type: "table", queryId: "q", columns }],
 })

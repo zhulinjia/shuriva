@@ -206,6 +206,24 @@ function QuestionnaireActions({
   )
 }
 
+type ActionStyle = Pick<React.ComponentProps<typeof Button>, "size" | "variant">
+
+const placement = {
+  previous: "col-start-1 justify-self-start",
+  skip: "col-start-2 justify-self-end",
+  next: "col-start-3 justify-self-end",
+  submit: "col-start-3 justify-self-end",
+}
+
+function actionProps(action: keyof typeof placement, { size, variant }: ActionStyle, className?: string) {
+  return {
+    "data-slot": "questionnaire-" + action,
+    "data-size": size,
+    "data-variant": variant,
+    className: cn(buttonVariants({ size, variant }), placement[action], "row-start-1 min-h-11 sm:min-h-0", className),
+  }
+}
+
 function QuestionnairePrevious({
   children,
   className,
@@ -213,17 +231,10 @@ function QuestionnairePrevious({
   variant = "outline",
   ...props
 }: React.ComponentProps<typeof QuestionnairePrimitive.Previous> &
-  Pick<React.ComponentProps<typeof Button>, "size" | "variant">) {
+  ActionStyle) {
   return (
     <QuestionnairePrimitive.Previous
-      data-slot="questionnaire-previous"
-      data-size={size}
-      data-variant={variant}
-      className={cn(
-        buttonVariants({ size, variant }),
-        "col-start-1 row-start-1 min-h-11 justify-self-start sm:min-h-0",
-        className
-      )}
+      {...actionProps("previous", { size, variant }, className)}
       {...props}
     >
       {children ?? "Previous"}
@@ -238,17 +249,10 @@ function QuestionnaireSkip({
   variant = "outline",
   ...props
 }: React.ComponentProps<typeof QuestionnairePrimitive.Skip> &
-  Pick<React.ComponentProps<typeof Button>, "size" | "variant">) {
+  ActionStyle) {
   return (
     <QuestionnairePrimitive.Skip
-      data-slot="questionnaire-skip"
-      data-size={size}
-      data-variant={variant}
-      className={cn(
-        buttonVariants({ size, variant }),
-        "col-start-2 row-start-1 min-h-11 justify-self-end sm:min-h-0",
-        className
-      )}
+      {...actionProps("skip", { size, variant }, className)}
       {...props}
     >
       {children ?? "Skip"}
@@ -263,17 +267,10 @@ function QuestionnaireNext({
   variant = "default",
   ...props
 }: React.ComponentProps<typeof QuestionnairePrimitive.Next> &
-  Pick<React.ComponentProps<typeof Button>, "size" | "variant">) {
+  ActionStyle) {
   return (
     <QuestionnairePrimitive.Next
-      data-slot="questionnaire-next"
-      data-size={size}
-      data-variant={variant}
-      className={cn(
-        buttonVariants({ size, variant }),
-        "col-start-3 row-start-1 min-h-11 justify-self-end sm:min-h-0",
-        className
-      )}
+      {...actionProps("next", { size, variant }, className)}
       {...props}
     >
       {children ?? "Next"}
@@ -288,17 +285,10 @@ function QuestionnaireSubmit({
   variant = "default",
   ...props
 }: React.ComponentProps<typeof QuestionnairePrimitive.Submit> &
-  Pick<React.ComponentProps<typeof Button>, "size" | "variant">) {
+  ActionStyle) {
   return (
     <QuestionnairePrimitive.Submit
-      data-slot="questionnaire-submit"
-      data-size={size}
-      data-variant={variant}
-      className={cn(
-        buttonVariants({ size, variant }),
-        "col-start-3 row-start-1 min-h-11 justify-self-end sm:min-h-0",
-        className
-      )}
+      {...actionProps("submit", { size, variant }, className)}
       {...props}
     >
       {children ?? "Submit"}

@@ -4,7 +4,7 @@ import Database from "better-sqlite3"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import type { TableAccess } from "../../shared/schemas/source-access.js"
 import { profileResponseSchema } from "../../shared/schemas/source-insights.js"
-import { createFixture, WRITE_HEADERS } from "./fixture.js"
+import { createFixture, tablePreview, WRITE_HEADERS } from "./fixture.js"
 
 const scope = { field: "tenant", value: "east" }
 const privateText = /foreign|unlisted|private@example|13912345678|private-row/
@@ -51,7 +51,7 @@ async function setup(t: TestContext) {
     }
     const preview = (field: string, sql?: string, table = "records") => app.inject({
         method: "POST", url: "/api/workspaces/preview", headers,
-        payload: { id: "details", datasourceId, table, fields: [field], sql },
+        payload: tablePreview({ id: "details", datasourceId, table, fields: [field], sql }),
     })
     const describe = () => app.inject({ method: "GET", url: url + "/schema", headers })
     return { request, policy, profile, change, preview, describe }

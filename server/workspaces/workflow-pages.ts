@@ -35,7 +35,6 @@ export class WorkflowPages {
         if (params !== undefined && !workflowPageParamsSchema.safeParse(params).success) unavailable()
         this.workspaces.assertRevision(id, revision)
         const { document } = this.workspaces.requireWorkspace(id)
-        if (document.version !== 2) unavailable()
         const binding = document.actions?.find((action) => action.id === actionId)
         if (!binding || binding.operation !== operation) unavailable()
         const query = triggerQuery(document, binding)

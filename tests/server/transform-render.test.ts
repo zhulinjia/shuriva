@@ -106,7 +106,7 @@ test("ordinary charts preserve decimal tooltip text and distinguish invalid valu
     assert.deepEqual(series.map(({ value }) => value), [Number(exact), null, undefined])
 })
 
-test("metric and detail display only the bound first-row result, numeric scales apply once, and unbound values keep legacy handling", () => {
+test("metric and detail display only the bound first-row result, numeric scales apply once, and unbound values use their configured format", () => {
     for (const [output, value, expected] of [["text", "1234", "1234"], ["number", 1234, "¥12.34"]] as const) {
         const config = { transforms: [binding("amount", output)] }
         const values = new Map([["amount", ready(value)]])

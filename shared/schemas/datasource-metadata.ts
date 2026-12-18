@@ -1,4 +1,6 @@
 import { uuidSchema } from "./identifiers.js"
+import { apiCapabilitySchema } from "./api-source.js"
+import { apiActionDefinitionSchema } from "./api-action.js"
 import { z } from "zod"
 import { fingerprintSchema as fingerprint, ruleHistorySchema, ruleSummarySchema, semanticsSchema } from "./source-semantics.js"
 import { suggestedRelationSchema } from "./source-insights.js"
@@ -83,6 +85,7 @@ const datasourceColumnSchema = z.object({
     comment: z.string().nullish(), commentOmitted: z.literal(true).optional(), description: z.string().optional(),
 })
 const datasourceTableSchema = z.object({
+        api: apiCapabilitySchema.optional(),
         businessRules: z.array(ruleSummarySchema).optional(),
         fingerprint: fingerprint.optional(), partitioned: z.boolean().optional(),
         name: z.string(), kind: z.enum(["table", "view", "unknown"]).optional(), rowidAlias: z.enum(["_rowid_", "rowid", "oid"]).optional(),
@@ -95,6 +98,7 @@ export const catalogDiffSchema = z.object({
     added: z.array(z.string()), removed: z.array(z.string()), changed: z.array(z.string()),
 })
 export const datasourceSchemaResponse = z.object({
+    apiActions: z.array(apiActionDefinitionSchema).max(100).optional(),
     catalog: catalogDiffSchema.optional(),
     ruleHistory: ruleHistorySchema.optional(),
     suggestions: z.array(suggestedRelationSchema).max(100).optional(),

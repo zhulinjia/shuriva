@@ -86,7 +86,9 @@ export default async function communityResponse(page, origin) {
     await page.waitForURL((url) => url.searchParams.has("workspace") && url.searchParams.get("workspace") !== "new")
     await button("收起 AI").waitFor()
     assert.deepEqual(operationKeys.slice(3), [operationKeys[2], operationKeys[2]], "Unknown outcomes must retain their operation key")
-    const stored = (await (await page.request.get(origin + "/api/workspaces")).json()).filter((item) => item.document.title === document.title)
+    const catalog = await (await page.request.get(origin + "/api/workspaces")).json()
+    assert.ok(catalog.every((item) => !("document" in item)))
+    const stored = catalog.filter((item) => item.title === document.title)
     assert.equal(stored.length, 1)
     const { metadataPath } = await (await page.request.get(origin + "/test-info")).json()
     const additional = await page.request.post(origin + "/api/datasources", {

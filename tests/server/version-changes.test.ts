@@ -2,9 +2,10 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { describeVersions } from "../../server/workspaces/versions.js"
 import { describeVersionChanges, versionLabel } from "../../server/workspaces/version-changes.js"
 
-type Document = Extract<WorkspaceDocument, { version: 2 }>
+type Document = WorkspaceDocument
 
 function document(): Document {
     return {
@@ -109,4 +110,51 @@ test("version summaries have a bounded size and account for omitted changes", ()
     assert.equal(changes.length, 40)
     assert.equal(changes.at(-1), "另有 11 项修改")
     assert.ok(changes.every((line) => line.length <= 240))
+})
+
+test("query rebindings are distinguished without exposing revisions or SQL", () => {
+    const before = document()
+    const original = query(before)
+    delete original.orderBy
+    original.api = { revision: "a".repeat(64) }
+    const next = structuredClone(before)
+    assert.deepEqual(describeVersionChanges(before, next), [])
+    query(next).api = { revision: "b".repeat(64) }
+    assert.deepEqual(describeVersionChanges(before, next), ["「明细」重新绑定了接口查询"])
+    delete query(next).api
+    assert.deepEqual(describeVersionChanges(before, next), ["「明细」改用结构化查询"])
+    assert.deepEqual(describeVersionChanges(next, before), ["「明细」改用接口查询"])
+    query(next).sql = "SELECT id, day FROM records WHERE id = 928"
+    assert.deepEqual(describeVersionChanges(before, next), ["「明细」修改了 SQL 查询"])
+})
+
+test("action changes compare binding identity, never serialize template bodies into history", () => {
+    const before = document()
+    const datasourceId = query(before).datasourceId
+    const op = { id: "send", datasourceId, operationId: "sendAlert", revision: "c".repeat(64) }
+    before.apiActions = [op]
+    const next = structuredClone(before)
+    next.apiActions = [{ revision: op.revision, operationId: op.operationId, datasourceId, id: op.id }]
+    assert.deepEqual(describeVersionChanges(before, next), [])
+    next.apiActions = [{ ...op, revision: "d".repeat(64) }]
+    next.sqlActions = [{ id: randomUUID(), title: "private", datasourceId, sql: "DELETE FROM records WHERE id = 982" }]
+    assert.deepEqual(describeVersionChanges(before, next), ["调整接口操作绑定，执行前仍须逐次确认", "修改了数据库操作模板，未执行写入"])
+})
+
+test("an unavailable action-only source hides the old title and both sides of its change summary", () => {
+    const current = { id: randomUUID(), revision: 2, updatedAt: new Date().toISOString(), document: document() }
+    const older = structuredClone(current.document)
+    const datasourceId = randomUUID()
+    older.title = "旧接口操作"
+    older.apiActions = [{ id: "notify", datasourceId, operationId: "publish", revision: "a".repeat(64) }]
+    const snapshots = [{ revision: 1, document: older }]
+    const available = describeVersions(current, snapshots, () => true)
+    assert.equal(available.versions[1]?.title, older.title)
+    assert.ok(available.versions[1]?.restoreChanges.length)
+    const hidden = describeVersions(current, snapshots, id => id !== datasourceId)
+    assert.equal(hidden.versions[1]?.available, false)
+    assert.equal(hidden.versions[1]?.title, "版本不可用")
+    assert.deepEqual(hidden.versions[1]?.restoreChanges, [])
+    assert.deepEqual(hidden.versions[0]?.changes, [])
+    assert.ok(!JSON.stringify(hidden).includes(older.title))
 })

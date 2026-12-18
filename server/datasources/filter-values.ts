@@ -1,11 +1,33 @@
 import type { WorkspaceControl, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
-import { supportsExactIntegerText } from "./field-capabilities.js"
+import { datasourceFieldType, supportsExactIntegerText } from "./field-capabilities.js"
+import type { DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import { ServiceError } from "../errors.js"
 
 type Filter = WorkspaceQuery["filters"][number]
 type Scalar = Exclude<Filter["value"], null>
 type Numeric = { digits: bigint; exponent: number }
+
+export function validateFixedFilters(filters: Filter[], table: DatasourceTable, engine: DatasourceEngine, countFilters?: Filter[]): void {
+    if (!filters.length) return
+    const columns = new Map(table.columns.map((column) => [column.name, column]))
+    for (const filter of filters) {
+        const { field, operator, value } = filter
+        const reason = countFilters?.includes(filter) ? "workspace_invalid_count_filter" : "workspace_invalid_filter_operand"
+        if (value === null) continue // Operand validation already restricts this to IS [NOT] NULL.
+        const column = columns.get(field)
+        const type = column && datasourceFieldType(column.type, engine)
+        if (!type) throw new ServiceError("invalid_input", "此字段类型的固定筛选暂时只支持判断空值。", reason)
+        if (operator === "contains" && type !== "text") throw new ServiceError("invalid_input", "包含条件需要文本字段。", reason)
+        if (type === "text" && value === "") continue
+        try {
+            parseFilterValue(value, type, engine)
+        } catch (error) {
+            if (!(error instanceof ServiceError)) throw error
+            throw new ServiceError("invalid_input", `固定条件的值与字段类型不符。${error.message}`, reason)
+        }
+    }
+}
 
 export function invalidParams(message: string): never {
     throw new ServiceError("invalid_input", message, "workspace_invalid_params")

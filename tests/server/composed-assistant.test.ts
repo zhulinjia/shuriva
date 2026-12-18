@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const datasourceId = randomUUID()
@@ -13,7 +13,7 @@ const rows = {
 }
 const people = { type: "table", id: "people", title: "名单", queryId: rows.id }
 const orders = { type: "table", id: "orders", title: "订单", queryId: "sales" }
-const current = workspaceV2DocumentSchema.parse({
+const current = workspaceDocumentSchema.parse({
     version: 2, title: "业务", queries: [rows, { ...rows, id: "sales", table: "orders" }], components: [people, orders],
 })
 const rename = { kind: "rename", targetId: people.id, title: "会员名单" }
@@ -149,7 +149,7 @@ test("a reply targeting the wrong table or skipping a requested update cannot co
 
 test("the assistant keeps the private query when renaming a count and applying its own filter", async () => {
     const total = { type: "count", title: "总数", id: "total", queryId: rows.id }
-    const doc = workspaceV2DocumentSchema.parse({ ...current, queries: [rows], components: [people, total] })
+    const doc = workspaceDocumentSchema.parse({ ...current, queries: [rows], components: [people, total] })
     const title = "高额会员"
     const filters = [{ field: "amount", operator: "gt", value: 100 }]
     const source = {

@@ -8,12 +8,11 @@ import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import {
     componentReadKey,
-    sharedFilterGroups,
     tableInteractionKey,
 } from "../../src/app/community/workspaces/runtime/workspace-filter-state.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
-test("raw and component previews reject the same invalid integer filter as a new save", async (t) => {
+test("preview requires component context and applies the same type checks as a new save", async (t) => {
     const { app, createSqliteFile, createSource, login } = await createFixture(t)
     const cookie = await login()
     const id = await createSource(cookie, "Orders", createSqliteFile("open", ["one"]))
@@ -21,16 +20,17 @@ test("raw and component previews reject the same invalid integer filter as a new
     const query = document.queries[0]!
     query.filters.push({ field: "id", operator: "eq", value: "abc" })
     const post = (url: string, payload: object) => app.inject({ method: "POST", url, headers: { ...WRITE_HEADERS, cookie }, payload })
+    const raw = await post("/api/workspaces/preview", documentFor(id).queries[0]!)
+    assert.equal(raw.statusCode, 400)
     const results = [
-        await post("/api/workspaces/preview", query),
         await post("/api/workspaces/preview", { document, componentId: "table" }),
         await post("/api/workspaces", document),
     ]
-    assert.deepEqual(results.map((result) => result.statusCode), [400, 400, 400])
+    assert.deepEqual(results.map((result) => result.statusCode), [400, 400])
     for (const result of results) assert.equal(result.json().code, "workspace_invalid_filter_operand")
 })
 
-test("draft previews preserve legacy filters only against the server's current revision and original binding", async (t) => {
+test("a saved revision cannot exempt fixed filters from current type checks on read, preview or update", async (t) => {
     const { app, storage, createSqliteFile, createSource, login } = await createFixture(t)
     const cookie = await login()
     const headers = { ...WRITE_HEADERS, cookie }
@@ -48,9 +48,14 @@ test("draft previews preserve legacy filters only against the server's current r
         method: "POST", url: "/api/workspaces/preview", headers, payload: { document, componentId: "table", baseline },
     })
     const baseline = { id, revision }
-    const accepted = await preview(draft, baseline)
-    assert.equal(accepted.statusCode, 200, accepted.body)
-    assert.deepEqual(accepted.json().rows, [{ name: "one" }])
+    const url = "/api/workspaces/" + id
+    const read = (current: number) => app.inject({ method: "POST", url: url + "/query", headers,
+        payload: { componentId: "table", revision: current } })
+    const update = () => app.inject({ method: "PUT", url, headers, payload: { document: draft, revision } })
+    for (const result of [await preview(draft, baseline), await read(revision), await update()]) {
+        assert.equal(result.statusCode, 400, result.body)
+        assert.equal(result.json().code, "workspace_invalid_filter_operand")
+    }
     assert.equal((await preview(draft)).json().code, "workspace_invalid_filter_operand")
     assert.equal((await preview(draft, { ...baseline, document: draft })).statusCode, 400)
     for (const change of ["value", "duplicate", "source"]) {
@@ -61,11 +66,14 @@ test("draft previews preserve legacy filters only against the server's current r
         if (change === "duplicate") current.filters.push(current.filters[0]!)
         assert.equal((await preview(changed, baseline)).json().code, "workspace_invalid_filter_operand")
     }
-    const updated = await app.inject({ method: "PUT", url: "/api/workspaces/" + id, headers, payload: { revision, document: draft } })
+    draft.queries[0]!.filters = [{ field: "id", operator: "eq", value: 1 }]
+    const accepted = await preview(draft, baseline)
+    assert.equal(accepted.statusCode, 200, accepted.body)
+    assert.deepEqual(accepted.json().rows, [{ name: "one" }])
+    const updated = await update()
     assert.equal(updated.statusCode, 200, updated.body)
     assert.equal((await preview(draft, baseline)).json().code, "workspace_revision_conflict")
-    const saved = await app.inject({ method: "POST", url: "/api/workspaces/" + id + "/query", headers,
-        payload: { componentId: "table", revision: revision + 1 } })
+    const saved = await read(revision + 1)
     assert.deepEqual(saved.json().rows, accepted.json().rows)
 })
 
@@ -163,37 +171,29 @@ test("a title-only model edit cannot silently change query semantics", async () 
     await assert.rejects(edit(`${title}，筛选保持不变`), invalid)
 })
 
-test("control labels preserve table and linked count reads and table interaction state", () => {
+test("control labels preserve table and count reads and table interaction state", () => {
     const base = documentFor(randomUUID())
-    const build = ({ label = "Status", field = "status", localValue = "A", sharedValue = "open", shareLocal = false } = {}) =>
-        workspaceDocumentSchema.parse({
-            ...base,
-            version: 2,
-            components: [
+    const build = ({ label = "Status", field = "status", localValue = "A", pageValue = "open", receiveName = false } = {}) => {
+        const status = { id: "filter", label, field, operator: "eq", valueType: "text", defaultValue: pageValue }
+        const name = { id: "name", label: "Name", field: "name", operator: "eq", valueType: "text" }
+        return workspaceDocumentSchema.parse({
+            ...base, components: [
                 {
-                    ...base.components[0],
-                    controls: [
-                        { id: "filter", label, field, operator: "eq", valueType: "text", defaultValue: sharedValue },
-                        { id: "local", label: "Name", field: "name", operator: "eq", valueType: "text", defaultValue: localValue },
-                    ],
+                    ...base.components[0], pageFilters: [status, name],
+                    controls: [{ ...name, id: "local", label: "Match", defaultValue: localValue }],
                 },
-                {
-                    id: "count", type: "count", title: "Total", queryId: "records",
-                    filtersFrom: { tableId: "table", controlIds: shareLocal ? ["filter", "local"] : ["filter"] },
-                },
+                { id: "count", type: "count", title: "Total", queryId: "records", pageFilters: receiveName ? [status, name] : [status] },
             ],
         })
-    const keys = (document: ReturnType<typeof build>) => {
-        const shared = sharedFilterGroups(document).get("table")!.controls
-        return {
-            table: componentReadKey(document, "table"),
-            count: componentReadKey(document, "count"),
-            interaction: tableInteractionKey(document, "table", shared),
-        }
     }
+    const keys = (document: ReturnType<typeof build>) => ({
+        table: componentReadKey(document, "table"),
+        count: componentReadKey(document, "count"),
+        interaction: tableInteractionKey(document, "table"),
+    })
     const before = keys(build())
     assert.deepEqual(keys(build({ label: "Payment state" })), before)
-    for (const updated of [build({ field: "name" }), build({ sharedValue: "closed" })]) {
+    for (const updated of [build({ field: "name" }), build({ pageValue: "closed" })]) {
         const changed = keys(updated)
         assert.notEqual(changed.table, before.table)
         assert.notEqual(changed.count, before.count)
@@ -203,7 +203,7 @@ test("control labels preserve table and linked count reads and table interaction
     assert.notEqual(local.table, before.table)
     assert.equal(local.count, before.count)
     assert.notEqual(local.interaction, before.interaction)
-    const promoted = keys(build({ shareLocal: true }))
+    const promoted = keys(build({ receiveName: true }))
     assert.equal(promoted.table, before.table)
     assert.notEqual(promoted.count, before.count)
     assert.notEqual(promoted.interaction, before.interaction)

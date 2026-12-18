@@ -65,8 +65,7 @@ test("one daily aggregation powers the chart, paged table and filtered group cou
     const { app, storage, path, headers, daily, draft, preview, save, post } = await setup(t)
     const control = { id: "buyer", label: "客户", field: "customer", operator: "eq", valueType: "integer" }
     const document = draft(daily, [
-        { ...table, controls: [control] }, chart,
-        { ...count, filtersFrom: { tableId: table.id, controlIds: [control.id] } },
+        { ...table, pageFilters: [control] }, chart, { ...count, pageFilters: [control] },
     ])
     const first = await preview(document)
     assert.equal(first.statusCode, 200, first.body)
@@ -199,7 +198,7 @@ test("a metadata revision change between validation and execution or commit inva
     try {
         await assert.rejects(workspaces.preview({ document, componentId: table.id }), { code: "conflict" })
         await assert.rejects(workspaces.create(document), { code: "conflict" })
-        assert.deepEqual(workspaces.list(), [])
+        assert.deepEqual(workspaces.summaries(), [])
     } finally {
         await sources.close()
     }

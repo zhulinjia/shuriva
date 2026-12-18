@@ -1,6 +1,6 @@
 import { identifier } from "./table-query.js"
 import { z } from "zod"
-import { aiModelSelectionSchema, aiServiceIdSchema } from "./ai-settings.js"
+import { aiModelSelectionSchema } from "./ai-settings.js"
 import { uuidSchema } from "./identifiers.js"
 import { workspaceDocumentSchema } from "./workspace.js"
 import { transformProposalSchema } from "./transform-access.js"
@@ -26,7 +26,9 @@ const continuation = z.strictObject({
     && (!item.pageRef || (!item.objectRef && !item.choices && !item.previousInstruction)))
 export type AssistantContinuation = z.infer<typeof continuation>
 
-const recentChange = z.strictObject({ id: identifier, change: z.enum(["added", "updated", "moved"]) })
+const recentChange = z.strictObject({
+    id: identifier, change: z.enum(["added", "updated", "moved"]), subviewId: identifier.optional(),
+})
 const recentEdits = z.strictObject({
     workspaceId: uuidSchema, revision,
     turns: z.array(z.array(recentChange).max(40)).min(1).max(3),
@@ -43,7 +45,7 @@ export const assistantTurnSchema = z.strictObject({
     surface: z.enum(["create", "edit"]),
     instruction,
     datasourceIds: z.array(uuidSchema).max(MAX_ASSISTANT_DATASOURCES),
-    aiModel: aiModelSelectionSchema.extend({ serviceId: aiServiceIdSchema, serviceRevision: revision }),
+    aiModel: aiModelSelectionSchema,
     editor: z.discriminatedUnion("kind", [
         z.strictObject({ ...editor, kind: z.literal("newDraft") }),
         z.strictObject({ ...editor, kind: z.literal("saved"), workspaceId: uuidSchema, revision, recent: recentEdits.optional() }),
@@ -61,6 +63,7 @@ const trace = { requestId: uuidSchema, traceId: uuidSchema }
 const refs = { objectRef: reference.optional(), pageRef: reference.optional() }
 const evidence = z.strictObject({
     kind: z.literal("evidence"),
+    isApi: z.literal(true).optional(),
     ref: label,
     title: z.string().min(1),
     columns: z.array(z.string()),
@@ -79,7 +82,8 @@ export const sqlProposalBlockSchema = z.strictObject({
 const resultBlock = z.discriminatedUnion("kind", [
     sqlProposalBlockSchema,
     evidence,
-    z.strictObject({ kind: z.literal("text"), text: instruction, refs: z.array(label).max(8), privateContext: z.literal(true).optional() }),
+    z.strictObject({ kind: z.literal("text"), text: instruction, refs: z.array(label).max(8),
+        privateContext: z.literal(true).optional(), subviewOwnerId: identifier.optional() }),
     z.strictObject({ kind: z.literal("question"), text: instruction, options: z.array(choice).max(20),
         choicesRef: reference.optional(), privateContext: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal("draft"), mode: z.enum(["create", "edit"]), document: workspaceDocumentSchema,

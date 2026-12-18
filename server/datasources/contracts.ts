@@ -8,7 +8,15 @@ import type { DatasourceTable, SchemaRead } from "../../shared/schemas/datasourc
 export type Datasource = (DatasourceInput | { name: string; engine: "file"; config: Record<string, never> }) & { id: string }
 export type TableInfo = DatasourceTable
 export type QueryParameter = string | number | boolean | null
-export type CompiledQuery = { sql: string; parameters: QueryParameter[]; masks?: ReadonlyMap<string, "partial" | "full"> }
+export type CompiledQuery = {
+    sql: string
+    parameters: QueryParameter[]
+    masks?: ReadonlyMap<string, "partial" | "full">
+    resultBudget?: "tableExport"
+}
+// Only the saved-table export service can request a full read. A JSON request cannot supply this key.
+export const allExportFields = Symbol("allExportFields")
+export type ExportRead = { [allExportFields]?: readonly string[] }
 export type QueryResultMode = "rows" | "count" | "tableTotal"
 export type RowIdentity = { field: string; value: string | number }
 /** Built by the workspace runtime, never part of an incoming query document. */
@@ -17,7 +25,6 @@ export type ParentConstraint = {
     key: string | number
     relationId: string
     mappingFingerprint: string
-    link?: ChartLinkConstraint
 }
 // The workspace layer has already resolved source controls into query predicates.
 export type ChartLinkConstraint = { query: WorkspaceQuery; params: Omit<ChartLinkParams, "controls"> }

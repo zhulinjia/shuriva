@@ -1,16 +1,17 @@
 import { useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
-import type { PublicDatasource } from "@shared/schemas/datasource"
+import { isApiEngine, type PublicDatasource } from "@shared/schemas/datasource"
 import { ConfirmDialog } from "@/components/common/confirm-dialog"
 import { deleteDatasource } from "@/services/api/datasources"
 import { ApiError } from "@/services/api/http"
-import { datasourceListQuery, notifySourceChange, resetWorkspaceResults, schemaQueryKey, workspaceListQuery } from "../queries"
+import { datasourceListQuery, notifySourceChange, resetWorkspaceResults, schemaQueryKey, workspaceListQuery, workspaceTrashQuery } from "../queries"
 
 type Removal = { source: PublicDatasource; label: string; draft: boolean; linked: number }
 
 function removalMessage(target: Removal) {
     const effect = target.source.engine === "file"
         ? "将永久删除 Shuriva 内的导入副本和配置，不影响原始文件。"
+        : isApiEngine(target.source.engine) ? "将移除本地保存的服务连接和接口配置，外部服务中的数据不受影响。"
         : "将移除 Shuriva 内的连接和配置，不会删除原数据库或其中的数据。"
     return effect + (target.draft ? "该来源未保存的修改也会丢失。" : "") +
         (target.linked ? `仍有关联的工作台（${target.linked} 个），解除引用后才能删除。` : "")
@@ -39,6 +40,7 @@ export function useSourceRemoval(onRemoved: (id: string) => void) {
                 setNotice({ failed: true, message: specific ? error.message :
                     `「${label}」仍被工作台或操作任务引用，请先解除引用再删除。` })
                 void client.invalidateQueries({ queryKey: workspaceListQuery.queryKey })
+                void client.invalidateQueries({ queryKey: workspaceTrashQuery.queryKey })
             } else if (error && !missing) {
                 setNotice({ failed: true, message: cleanupFailed ? error.message : `无法确认「${label}」的删除结果，请刷新列表核对。` })
             } else {

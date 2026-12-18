@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto"
+import { isApiEngine } from "../../shared/schemas/datasource.js"
 import { datasourcePreferencesSchema, type DatasourcePreferences } from "../../shared/schemas/datasource-metadata.js"
 import type { DescriptionBatchResult, DescriptionTable } from "../../shared/schemas/source-descriptions.js"
 import { missingDescriptions } from "../datasources/ai-metadata.js"
@@ -67,6 +68,7 @@ export class SourceDescriptions {
         assertSession()
         const source = this.sources.getPublic(id)
         if (!source) throw new ServiceError("not_found", "数据源不存在，请刷新列表。")
+        if (isApiEngine(source.engine)) throw new ServiceError("invalid_input", "接口说明请在数据源的接口配置中编辑。")
         const schema = await this.sources.describe(id, signal)
         const { preferences, fileRevision, warnings } = schema
         if (warnings.some(w => w.code === "details_unavailable"))

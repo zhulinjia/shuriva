@@ -9,7 +9,7 @@ import type { BlockConfig, BlockResult, QueryBlockProps } from "../shared/types"
 
 export function DetailBlock({ component, query, source, result }: QueryBlockProps<"detail">) {
     return (
-        <QueryBlock title={component.title} source={source} query={query} result={result}>
+        <QueryBlock id={component.id} title={component.title} source={source} query={query} result={result}>
             {(rows) => <WorkspaceDetailValues component={component} result={result} lookup={query.lookup} fields={query.fields} row={rows[0]!} />}
         </QueryBlock>
     )

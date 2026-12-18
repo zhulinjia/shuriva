@@ -3,6 +3,7 @@ import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { TableQueryParams } from "../../shared/schemas/table-query.js"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import type { QueryParameter, QueryRow, TableInfo } from "./contracts.js"
+import type { QueryRelation } from "./query-relations.js"
 import { queryDialect } from "./dialects/sql.js"
 import { datasourceFieldType } from "./field-capabilities.js"
 import { ServiceError } from "../errors.js"
@@ -100,7 +101,17 @@ export function allowField(table: TableAccess | undefined, name: string, use: Us
     return field
 }
 
-export function guardRead(access: SourceAccess, query: WorkspaceQuery, lookup?: string, options?: TableQueryParams) {
+export function guardJoin(access: SourceAccess, fromTable: string, from: string, toTable: string, to: string) {
+    allowField(policyTable(access, fromTable), from, "join")
+    allowField(policyTable(access, toTable), to, "join")
+}
+
+export function guardRead(access: SourceAccess, query: WorkspaceQuery, relation?: QueryRelation, options?: TableQueryParams) {
+    const lookup = relation?.toTable
+    if (relation) for (const key of relation.mappings) {
+        if (!key.to) restricted()
+        guardJoin(access, query.table, key.from, relation.toTable, key.to)
+    }
     const base = policyTable(access, query.table)
     const target = lookup ? policyTable(access, lookup) : undefined
     const masks = new Map<string, "partial" | "full">()

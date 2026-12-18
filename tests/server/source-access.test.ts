@@ -22,6 +22,24 @@ function latch() {
 
 const emptyClient = { query: async () => ({ rows: [] }), release() {} }
 
+test("a connection edited by another application cannot silently reuse the previous pool", async t => {
+    const connections: Pool[] = []
+    t.mock.method(Pool.prototype, "connect", async function (this: Pool) {
+        connections.push(this)
+        return emptyClient
+    })
+    const access = new SourceAccess({ dataDir: "" })
+    const source = postgres("same")
+    const changed = { ...source, config: { ...source.config, database: "new" } }
+    await access.describe(source, false)
+    await assert.rejects(access.describe(changed, false), { code: "conflict" })
+    assert.equal(connections.length, 1)
+    await access.release(source.id)
+    await access.describe(changed, false)
+    assert.notEqual(connections[0], connections[1])
+    await access.close()
+})
+
 test("each application owns its pools and shutdown joins in-progress releases", async (t) => {
     const connections: Pool[] = []
     t.mock.method(Pool.prototype, "connect", async function (this: Pool) {

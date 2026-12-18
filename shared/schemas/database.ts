@@ -13,6 +13,7 @@ export const sqlInputSchema = z.strictObject({
 export type SqlInput = z.infer<typeof sqlInputSchema>
 
 export const recordFormSchema = z.strictObject({
+    standalone: z.enum(["form", "button"]).optional(),
     keyField: identifier,
     operations: z.array(databaseOperation).min(1).max(3),
     fields: z.array(z.strictObject({
@@ -90,12 +91,12 @@ const insertReviewReceipt = z.strictObject({
 })
 export const insertReviewSchema = insertReviewReceipt.extend({
     datasourceId: uuidSchema, source: z.string(), table: identifier, createdAt: z.number().int(),
-    count: z.number().int().min(1).max(100), legacy: z.boolean(),
+    count: z.number().int().min(1).max(100),
 })
 export const insertReviewResultSchema = z.strictObject({ executionId: uuidSchema, outcome: z.enum(["present", "absent"]) })
 export const reconcileInsertSchema = insertReviewReceipt.extend({
     input: databaseInputSchema, confirmed: z.literal(true), tableConfirmation: identifier,
-    legacyConfirmation: uuidSchema.optional(), outcome: insertReviewResultSchema.shape.outcome,
+    outcome: insertReviewResultSchema.shape.outcome,
 })
 export type InsertReview = z.infer<typeof insertReviewSchema>
 export type ReconcileInsert = z.infer<typeof reconcileInsertSchema>

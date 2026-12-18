@@ -1,5 +1,6 @@
-import { useId, useState } from "react"
-import type { PublicDatasource } from "@shared/schemas/datasource"
+import { useId, useImperativeHandle, useState, type ReactNode, type Ref } from "react"
+import { isApiEngine, type ApiEngine, type PublicDatasource } from "@shared/schemas/datasource"
+import { ApiSourceEditor } from "./api-source-editor"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
 import { useSourceDescriptions } from "./use-source-descriptions"
@@ -15,6 +16,7 @@ import { useFileImport } from "./use-file-import"
 
 type Props = {
     inDialog?: boolean
+    dialogClose?: { request: Ref<() => void>; close: () => void }
     drawer?: { open: boolean; close: () => void }
     onDirtyChange: (dirty: boolean) => void
     onPendingChange?: (pending: boolean) => void
@@ -22,7 +24,7 @@ type Props = {
     onImported: (source: PublicDatasource, count: number, hasConnectionDraft: boolean) => void
 }
 
-export function AddSourceForm({ drawer, inDialog = !!drawer, onDirtyChange, onPendingChange, onCreated, onImported }: Props) {
+function useSourceSetup({ drawer, dialogClose, inDialog = !!drawer, onDirtyChange, onPendingChange, onCreated, onImported }: Props) {
     const connection = useDatabaseConnection()
     const autoFillHint = useId()
     const descriptions = useSourceDescriptions()
@@ -32,18 +34,38 @@ export function AddSourceForm({ drawer, inDialog = !!drawer, onDirtyChange, onPe
         setAutoFill(true)
     }
     const [isFile, setIsFile] = useState(false)
+    const [apiEngine, setApiEngine] = useState<ApiEngine>()
+    const [apiPending, setApiPending] = useState(false)
+    const [apiDirty, setApiDirty] = useState(false)
+    const [discardFor, setDiscardFor] = useState<string>()
     const files = useFileImport(undefined, (source, count) => {
         setIsFile(false)
         added(source)
         onImported(source, count, connection.edited)
     })
     const { add } = connection
-    const pending = add.isPending || !!files.busy
+    const pending = add.isPending || !!files.busy || apiPending
     const fileDraft = isFile && (!!files.files.length || !!files.name.trim())
-    useReportDirty(connection.edited || (fileDraft && (!!drawer || !inDialog)), onDirtyChange)
-    useReportPending(add.isPending || files.busy === "import", onPendingChange)
+    useReportDirty(apiDirty || connection.edited || (fileDraft && (!!drawer || !inDialog)), onDirtyChange)
+    useReportPending(apiPending || add.isPending || files.busy === "import", onPendingChange)
+
+    const close = drawer?.close ?? dialogClose?.close
+    function requestClose() {
+        if (pending) return
+        if (apiDirty) setDiscardFor("close")
+        else close?.()
+    }
+    useImperativeHandle(dialogClose?.request, () => requestClose)
+
+    function leaveApi(next: string) {
+        setDiscardFor(undefined)
+        setApiDirty(false)
+        if (next === "close") close?.()
+        else changeType(next)
+    }
 
     function changeType(value: string) {
+        setApiEngine(isApiEngine(value) ? value : undefined)
         if (value === "file") {
             setIsFile(true)
         } else if (value === "sqlite" || value === "mysql" || value === "postgresql") {
@@ -54,8 +76,102 @@ export function AddSourceForm({ drawer, inDialog = !!drawer, onDirtyChange, onPe
         }
     }
 
+    function savedApi(source: PublicDatasource) {
+        setDiscardFor(undefined)
+        setApiEngine(undefined)
+        onCreated(source)
+    }
+
+    return {
+        inDialog, pending, requestClose,
+        apiEngine, api: { onDirty: setApiDirty, onPending: setApiPending, onSaved: savedApi },
+        selector: {
+            value: apiEngine ?? (isFile ? "file" : connection.engine),
+            discardFor: apiDirty ? discardFor : undefined,
+            onChange: (value: string) => apiDirty ? setDiscardFor(value) : changeType(value),
+            keepEditing: () => setDiscardFor(undefined),
+            leaveApi,
+        },
+        connectionForm: { connection, files, isFile, inDialog, pending, added, changeType, autoFillHint, autoFill, setAutoFill },
+    }
+}
+
+type Setup = ReturnType<typeof useSourceSetup>["connectionForm"]
+type Selector = ReturnType<typeof useSourceSetup>["selector"]
+
+function SourceType({ value, discardFor, onChange, keepEditing, leaveApi, pending }: Selector & { pending: boolean }) {
+    return <><label className="grid min-w-0 gap-1.5 text-sm">
+        类型
+        <NativeSelect className="w-full min-w-0" value={value}
+            disabled={pending} onChange={event => onChange(event.target.value)}>
+            <option value="sqlite">SQLite</option>
+            <option value="postgresql">PostgreSQL</option>
+            <option value="mysql">MySQL</option>
+            <option value="file">文件（CSV / Excel）</option>
+            <option value="rest">REST API</option>
+            <option value="graphql">GraphQL</option>
+        </NativeSelect>
+    </label>
+    {discardFor && <div role="status" className="flex flex-wrap items-center gap-2 text-sm">
+        <span>{discardFor === "close" ? "关闭" : "切换类型"}会丢失当前接口草稿。</span>
+        <Button type="button" size="sm" variant="outline" onClick={keepEditing}>继续编辑</Button>
+        <Button type="button" size="sm" variant="ghost" disabled={pending} onClick={() => leaveApi(discardFor)}>
+            {discardFor === "close" ? "放弃并关闭" : "放弃并切换"}
+        </Button>
+    </div>}</>
+}
+
+function SourceActions({ setup, drawer }: { setup: Setup; drawer: Props["drawer"] }) {
+    const { files, connection, pending, changeType, autoFillHint, autoFill, setAutoFill, inDialog, isFile } = setup
+    const { add } = connection
     const error = isFile ? files.error : add.isError && apiErrorMessage(add.error, "连接失败，请检查配置和数据库的只读权限。")
-    const form = (
+    return (
+        <div className={inDialog ? "grid gap-2 border-t px-4 py-3 sm:px-5" : "mt-3 grid gap-2"}>
+            <div className="space-y-0.5">
+                <label className="flex cursor-pointer items-center gap-2 text-sm">
+                    <Checkbox checked={autoFill} disabled={pending} onCheckedChange={setAutoFill}
+                        aria-describedby={autoFillHint} aria-label="AI 自动补全表和字段说明" />
+                    AI 自动补全表和字段说明
+                </label>
+                <p id={autoFillHint} className="pl-6 text-xs leading-relaxed text-muted-foreground">
+                    仅向默认模型发送已授权的表名、字段名和类型。按批保存，可能消耗模型额度。
+                </p>
+            </div>
+            {error && (
+                <p role="alert" className="max-h-[20dvh] overflow-y-auto text-sm wrap-anywhere text-destructive">
+                    {error}
+                </p>
+            )}
+            {inDialog && !drawer && !isFile && add.isSuccess && (
+                <p role="status" className="text-sm text-green-700">
+                    连接已添加。
+                </p>
+            )}
+            {isFile ? (
+                <div className="flex gap-2">
+                    <Button type="button" variant="outline" disabled={pending} onClick={() => changeType(connection.engine)}>
+                        取消
+                    </Button>
+                    <Button type="button" className="flex-1" disabled={pending} onClick={files.submit}>
+                        {files.busy === "preview" ? "正在读取预览…" : files.busy === "import" ? "正在导入…" : "确认导入"}
+                    </Button>
+                </div>
+            ) : (
+                <Button type="submit" disabled={pending}>
+                    {add.isPending ? "正在连接…" : "测试并添加"}
+                </Button>
+            )}
+        </div>
+    )
+}
+
+function ConnectionForm({ setup, drawer, onCreated, selector }: Pick<Props, "drawer" | "onCreated"> & {
+    setup: Setup
+    selector: ReactNode
+}) {
+    const { files, connection, pending, added, inDialog, isFile } = setup
+    const { add } = connection
+    return (
         <form
             aria-label="添加数据源"
             className={
@@ -92,19 +208,7 @@ export function AddSourceForm({ drawer, inDialog = !!drawer, onDirtyChange, onPe
                             required={!isFile}
                         />
                     </label>
-                    <label className="grid min-w-0 gap-1.5 text-sm">
-                        类型
-                        <NativeSelect
-                            className="w-full min-w-0"
-                            value={isFile ? "file" : connection.engine}
-                            onChange={(event) => changeType(event.target.value)}
-                        >
-                            <option value="sqlite">SQLite</option>
-                            <option value="postgresql">PostgreSQL</option>
-                            <option value="mysql">MySQL</option>
-                            <option value="file">文件（CSV / Excel）</option>
-                        </NativeSelect>
-                    </label>
+                    {selector}
                     {isFile ? (
                         <div className="col-span-full min-w-0 space-y-3">
                             <p className="text-xs leading-relaxed text-muted-foreground">
@@ -117,50 +221,24 @@ export function AddSourceForm({ drawer, inDialog = !!drawer, onDirtyChange, onPe
                     )}
                 </fieldset>
             </div>
-            <div className={inDialog ? "grid gap-2 border-t px-4 py-3 sm:px-5" : "mt-3 grid gap-2"}>
-                <div className="space-y-0.5">
-                    <label className="flex cursor-pointer items-center gap-2 text-sm">
-                        <Checkbox checked={autoFill} disabled={pending} onCheckedChange={setAutoFill}
-                            aria-describedby={autoFillHint} aria-label="AI 自动补全表和字段说明" />
-                        AI 自动补全表和字段说明
-                    </label>
-                    <p id={autoFillHint} className="pl-6 text-xs leading-relaxed text-muted-foreground">
-                        仅向默认模型发送已授权的表名、字段名和类型。按批保存，可能消耗模型额度。
-                    </p>
-                </div>
-                {error && (
-                    <p role="alert" className="max-h-[20dvh] overflow-y-auto text-sm wrap-anywhere text-destructive">
-                        {error}
-                    </p>
-                )}
-                {inDialog && !drawer && !isFile && add.isSuccess && (
-                    <p role="status" className="text-sm text-green-700">
-                        连接已添加。
-                    </p>
-                )}
-                {isFile ? (
-                    <div className="flex gap-2">
-                        <Button type="button" variant="outline" disabled={pending} onClick={() => changeType(connection.engine)}>
-                            取消
-                        </Button>
-                        <Button type="button" className="flex-1" disabled={pending} onClick={files.submit}>
-                            {files.busy === "preview" ? "正在读取预览…" : files.busy === "import" ? "正在导入…" : "确认导入"}
-                        </Button>
-                    </div>
-                ) : (
-                    <Button type="submit" disabled={pending}>
-                        {add.isPending ? "正在连接…" : "测试并添加"}
-                    </Button>
-                )}
-            </div>
+            <SourceActions setup={setup} drawer={drawer} />
         </form>
     )
+}
+
+export function AddSourceForm(props: Props) {
+    const { drawer, onCreated } = props
+    const { inDialog, pending, requestClose, connectionForm, apiEngine, api, selector } = useSourceSetup(props)
+    const typeSelector = <SourceType {...selector} pending={pending} />
+    const form = apiEngine ? (
+        <ApiSourceEditor key={apiEngine} {...api} engine={apiEngine} selector={typeSelector} />
+    ) : <ConnectionForm setup={connectionForm} selector={typeSelector} drawer={drawer} onCreated={onCreated} />
     // Keep connection and file state in this component even when the drawer is closed.
-    if (drawer) return <Sheet open={drawer.open} onOpenChange={open => { if (!open && !pending) drawer.close() }}>
+    if (drawer) return <Sheet open={drawer.open} onOpenChange={open => { if (!open) requestClose() }}>
         <SheetContent showCloseButton={!pending} className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
             <SheetHeader className="border-b pr-12">
                 <SheetTitle>添加数据源</SheetTitle>
-                <SheetDescription className="text-xs">连接数据库或导入 CSV、Excel 文件。添加后可在列表中查看结构。</SheetDescription>
+                <SheetDescription className="text-xs">连接数据库或 API，或导入 CSV、Excel 文件。</SheetDescription>
             </SheetHeader>
             {form}
         </SheetContent>

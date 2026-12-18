@@ -13,7 +13,7 @@ type Props = {
 }
 
 export function AiServiceList({ state, drafts, onAdd, onEdit, onReturn }: Props) {
-    const saved = state.providers.filter((profile) => profile.configured)
+    const saved = state.providers
     const unsaved = Object.values(drafts).filter((draft) => !saved.some((item) => item.serviceId === draft.serviceId))
     const services = [...saved, ...unsaved]
     return (

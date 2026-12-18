@@ -95,28 +95,30 @@ async function check() {
         "const inc = (x) => x + 1; // end",
         "let inc = function plus(x) { return x + 1 }",
         "function inc(x){ const add = n => n + 1; return add(x) }",
-        "function helper(x){return x+1} function transform(x){return helper(x)}",
+        "function helper(x){return x+1} function transform(x){return helper(x)} transform",
         "function helper(x){return x+2} const adjust = n => helper(n) - 1; adjust",
         "const helper = x => x + 2; x => helper(x) - 1",
-        "function transform(x){return x + 1} function helper(x){return x * 10} helper",
-        "function transform(x){return x + 1}; x => x * 10",
+        "function transform(x){return x * 10} function helper(x){return x + 1} helper",
+        "function transform(x){return x * 10}; x => x + 1",
         "let transform; transform = x => x + 1",
         "let add; add = x => x + 1",
-        "globalThis['transform'] = x => x + 1",
-        "globalThis.transform = x => x + 1",
+        "globalThis.transform = x => x * 10; x => x + 1",
         "const note='function transform() {}'; function f(x){return x+1}",
     ]) {
         matches(await run(source, syntaxOnly), [], "entry compile")
         matches(await run(source, number), [4], "entry run")
     }
     for (const source of [
-        "function mask(prefix,v){return prefix} const transform=mask.bind(null,'***')",
-        "function raw(v){return v} const transform = (() => v => '***')()",
-        "function raw(v){return v} globalThis['transform'] = v => '***'",
-        "const key = 'transform'; globalThis[key] = () => '***'; v => v",
-    ]) matches(await run(source), ["***"], "never substitute a helper for an existing transform")
+        "function mask(prefix,v){return prefix} const format=mask.bind(null,'***'); format",
+        "function raw(v){return v} const transform = (() => v => '***')(); transform",
+        "const key = 'transform'; globalThis[key] = v => v; () => '***'",
+    ]) matches(await run(source), ["***"], "only invoke the explicitly selected function")
     for (const [source, code] of [
-        ["function raw(v){ return v } const transform = 42", "entry_missing"],
+        ["function raw(v){ return v } const transform = 42; transform", "entry_missing"],
+        ["function helper(v){ return v } function transform(v){return '***'}", "entry_ambiguous"],
+        ["function raw(v){return v} const transform = (() => v => '***')()", "entry_ambiguous"],
+        ["function raw(v){return v} globalThis['transform'] = v => '***'", "entry_ambiguous"],
+        ["globalThis.transform = v => '***'", "entry_missing"],
         ["const a = 1", "entry_missing"],
         ["'function transform(x){}'", "entry_missing"],
         ["(x => x)(3)", "entry_missing"],

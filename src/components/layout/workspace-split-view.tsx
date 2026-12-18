@@ -15,29 +15,10 @@ function initialWidth() {
   return 400
 }
 
-/** Shared full-height workspace and AI panel; width is a device preference. */
-export function WorkspaceSplitView({
-  children,
-  sidebar,
-  sidebarCollapsed = false,
-  minCanvasWidth = 360,
-}: {
-  children: ReactNode
-  sidebar: ReactNode
-  sidebarCollapsed?: boolean
-  minCanvasWidth?: number
-}) {
-  const [preferredWidth, setPreferredWidth] = useState(initialWidth)
+function useSplitContainer(minCanvasWidth: number) {
   const [containerWidth, setContainerWidth] = useState(1200)
   const [availableHeight, setAvailableHeight] = useState<number | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
-  const dragRef = useRef<{ x: number; width: number } | null>(null)
-  const frameRef = useRef(0)
-  const latestWidthRef = useRef(preferredWidth)
-  const panelSpace = containerWidth - minCanvasWidth - DIVIDER_WIDTH
-  const stacked = useMediaQuery("(max-width: 880px)") || panelSpace < MIN_WIDTH
-  const maxWidth = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, panelSpace))
-  const width = Math.min(maxWidth, Math.max(MIN_WIDTH, preferredWidth))
 
   useEffect(() => {
     const element = containerRef.current
@@ -50,8 +31,26 @@ export function WorkspaceSplitView({
     observer.observe(element)
     window.addEventListener("resize", updateHeight)
     updateHeight()
-    return () => { observer.disconnect(); window.removeEventListener("resize", updateHeight); cancelAnimationFrame(frameRef.current) }
+    return () => {
+      observer.disconnect()
+      window.removeEventListener("resize", updateHeight)
+    }
   }, [])
+
+  const panelSpace = containerWidth - minCanvasWidth - DIVIDER_WIDTH
+  const stacked = useMediaQuery("(max-width: 880px)") || panelSpace < MIN_WIDTH
+  const maxWidth = Math.max(MIN_WIDTH, Math.min(MAX_WIDTH, panelSpace))
+  return { containerRef, stacked, maxWidth, availableHeight }
+}
+
+function useDivider(maxWidth: number) {
+  const [preferredWidth, setPreferredWidth] = useState(initialWidth)
+  const dragRef = useRef<{ x: number; width: number } | null>(null)
+  const frameRef = useRef(0)
+  const latestWidthRef = useRef(preferredWidth)
+  const width = Math.min(maxWidth, Math.max(MIN_WIDTH, preferredWidth))
+
+  useEffect(() => () => cancelAnimationFrame(frameRef.current), [])
 
   const changeWidth = (value: number) => {
     const next = Math.min(maxWidth, Math.max(MIN_WIDTH, value))
@@ -76,6 +75,24 @@ export function WorkspaceSplitView({
     if (event.currentTarget.hasPointerCapture(event.pointerId)) event.currentTarget.releasePointerCapture(event.pointerId)
     rememberWidth()
   }
+
+  return { width, start, move, stop, changeWidth, rememberWidth }
+}
+
+/** Shared full-height workspace and AI panel; width is a device preference. */
+export function WorkspaceSplitView({
+  children,
+  sidebar,
+  sidebarCollapsed = false,
+  minCanvasWidth = 360,
+}: {
+  children: ReactNode
+  sidebar: ReactNode
+  sidebarCollapsed?: boolean
+  minCanvasWidth?: number
+}) {
+  const { containerRef, stacked, maxWidth, availableHeight } = useSplitContainer(minCanvasWidth)
+  const { width, start, move, stop, changeWidth, rememberWidth } = useDivider(maxWidth)
 
   return (
     <div ref={containerRef} className="workspace-split" data-stacked={stacked} style={{

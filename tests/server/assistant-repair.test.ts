@@ -18,7 +18,7 @@ const incomplete = { version: 2, queries: [query], components: [component], desc
 const complete = { ...incomplete, title: "列表", description: "" }
 const propose = (candidate: object, mode = "create") => toolCall("propose_workspace", { mode, candidate })
 
-function fixture(steps: unknown[], options: { drift?: boolean; size?: number; task?: typeof input } = {}) {
+function fixture(steps: unknown[], options: { otherTable?: string; drift?: boolean; size?: number; task?: typeof input } = {}) {
     const sent: string[] = []
     const log: unknown[] = []
     let reads = 0
@@ -27,10 +27,15 @@ function fixture(steps: unknown[], options: { drift?: boolean; size?: number; ta
         isScopeCurrent: () => true,
         describe: async () => ({
             preferences: emptyDatasourcePreferences(), warnings: [],
-            tables: [{ name: table, columns: [{ name: field, type: options.drift && reads++ ? "INTEGER" : "TEXT" }] }],
+            tables: [{ name: table, columns: [{ name: field, type: options.drift && reads++ ? "INTEGER" : "TEXT" }] },
+                ...(options.otherTable ? [{ name: options.otherTable, columns: [{ name: field, type: "TEXT" }] }] : [])],
         }),
     }, () => ({
-        async request(context, { beforeSend }) {
+        async request(context, { beforeSend, tools, requireCall }) {
+            if (context && typeof context === "object" && "repair" in context && context.repair) {
+                assert.equal(requireCall, true)
+                assert.deepEqual(Object.keys(tools), ["propose_workspace"])
+            }
             const wire = JSON.stringify(context)
             beforeSend(options.size ?? Buffer.byteLength(wire))
             sent.push(wire)
@@ -70,6 +75,22 @@ test("a second failure, switching mode or redirecting a correction never trigger
         await assert.rejects(run(), { reason: "ai_invalid_workspace" })
         assert.equal(sent.length, 3)
     }
+})
+
+test("an explicit unsupported document version cannot trigger a correction or become a draft", async () => {
+    for (const version of [1, 3, "2", null]) {
+        const { run, sent } = fixture([describe, propose({ ...complete, version }), propose(complete)])
+        await assert.rejects(run(), { reason: "ai_invalid_workspace" })
+        assert.equal(sent.length, 2)
+    }
+})
+
+test("a missing version needs a fresh proposal with the current version", async () => {
+    const { version, ...unversioned } = complete
+    const { run, sent } = fixture([describe, propose(unversioned), propose(complete), finishDraft("r3")])
+    const [draft] = await run()
+    assert.ok(draft?.kind === "draft" && draft.document.version === version)
+    assert.deepEqual(JSON.parse(sent[2]!).repair, { mode: "create", issues: [{ code: "invalid_document", path: ["version"] }] })
 })
 
 test("no correction on a forbidden binding, including when a required title is also missing", async () => {
@@ -364,4 +385,25 @@ test("an invalid edit decision gets a single reminder without forwarding the rej
     assert.equal(last.results.length, 1)
     assert.ok(!retry.sent[2]!.includes(marker))
     await assert.rejects(fixture([...steps, malformed], { task }).run(), { reason: "ai_invalid_response" })
+})
+
+test("a presentation repair cannot replace an observed dataset or change a query", async () => {
+    const otherTable = "other_" + randomUUID()
+    const other = toolCall("describe_dataset", { sourceId: id, tableName: otherTable })
+    for (const changed of [{ ...query, table: otherTable }, { ...query, limit: 10 }]) {
+        const { run } = fixture([describe, other, propose(incomplete), propose({ ...complete, queries: [changed] }), finishDraft("r4")], { otherTable })
+        await assert.rejects(run(), { reason: "ai_invalid_workspace" })
+    }
+})
+
+test("a presentation probe authorizes only the rejected property and never becomes the accepted result", async () => {
+    const initial = { ...complete, components: [{ ...component, title: "" }] }
+    const valid = fixture([describe, propose(initial), propose(complete), finishDraft("r3")])
+    const [draft] = await valid.run()
+    assert.ok(draft?.kind === "draft" && draft.document.components[0]?.title === component.title)
+    const changed = { ...complete, components: [{ ...component, controls: [
+        { id: "search", field, valueType: "text", operator: "eq", label: "检索" },
+    ] }] }
+    await assert.rejects(fixture([describe, propose(initial), propose(changed), finishDraft("r3")]).run(),
+        { reason: "ai_invalid_workspace" })
 })

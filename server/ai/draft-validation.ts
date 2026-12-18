@@ -1,8 +1,8 @@
 import { workspaceDocumentSchema, type WorkspaceDocument, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
-import { resolveQueryTable } from "../datasources/query.js"
 import { ServiceError } from "../errors.js"
+import { lostMetric } from "../workspaces/metric-reference.js"
 import { matchesEdit, type EditTarget } from "../workspaces/editing/operations.js"
-import { getWorkspaceComponentBinding, validateWorkspaceComponentBinding, validateWorkspaceBindings, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
+import { getWorkspaceComponentBinding, resolveBindingTable, validateWorkspaceComponentBinding, validateWorkspaceBindings, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
 import { confirmsControlDefault, mentionsCountFilterValue, nullFilterDecision } from "./count-filter-evidence.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 import { replayPageDefaults, restoreFilters, type redactFilters } from "./workspace-filter-values.js"
@@ -11,14 +11,14 @@ const TEMPLATE_VARIABLE = /^\{\{\s*[\p{L}_][\p{L}\p{N}_.-]*\s*\}\}$/u
 const DRAFT_SCHEMA_PROPERTIES = new Set([
     "editPlan", "fieldLabels", "layout", "width", "order", "pin", "hidden", "wrap", "align", "group", "hint",
     "precision", "currency", "scale", "timeZone", "dictionary", "rules", "color", "when", "scope", "join", "compareField", "values", "bold", "icon",
-    "version", "title", "description", "queries", "components", "id", "datasourceId", "table", "fields",
+    "version", "title", "description", "queries", "components", "id", "datasourceId", "table", "fields", "metricId",
     "filters", "field", "operator", "value", "orderBy", "direction", "limit", "offset", "type", "queryId",
-    "columns", "format", "controls", "label", "valueType", "rowsFrom", "operation", "rowFrom", "componentId", "keyField", "filtersFrom", "tableId", "controlIds",
-    "display", "props", "defaultValue", "lookup", "relationId", "as", "operations", "actions", "trigger", "event",
+    "columns", "format", "controls", "label", "valueType", "rowsFrom", "operation", "rowFrom", "componentId", "keyField",
+    "display", "props", "defaultValue", "lookup", "relationId", "as", "operations", "actions", "apiActions", "trigger", "event",
     "groupBy", "having", "timeBucket", "unit", "aggregates", "fn", "distinct", "chartType", "xField", "yField",
     "time", "range", "from", "to", "fill", "series", "splitBy", "axis", "mark",
     "appearance", "legend", "grid", "labels", "smooth", "height", "palette", "xTitle", "yTitle",
-    "analysis", "comparison", "cumulative", "movingAverage", "summary", "top", "share", "target", "warning", "anomaly", "links",
+    "analysis", "comparison", "cumulative", "movingAverage", "summary", "top", "share", "target", "warning", "anomaly",
 ])
 const BINDING_PROBLEM_PATHS: Record<string, readonly string[]> = {
     workspace_invalid_params: ["queries"],
@@ -50,7 +50,6 @@ export function checkDraft(
     sources: WorkspaceBindingSources,
     { instruction }: DraftRequest,
     targetComponentId?: string,
-    previousQueries?: ReadonlyMap<string, WorkspaceQuery>,
     target?: EditTarget,
     plannedCountId?: string,
 ): { document: WorkspaceDocument; proposed: WorkspaceDocument } | { issues: WorkspaceDraftIssue[] } {
@@ -63,6 +62,9 @@ export function checkDraft(
                 message: "检查该位置的属性、值类型及引用。",
             })),
         }
+    }
+    if (lostMetric(redacted.current, parsed.data)) {
+        return { issues: [{ code: "invalid_binding", path: ["queries", "metricId"], message: "已有指标需保留指标引用。使用其他统计口径请另建查询和组件。" }] }
     }
     if (target && (!redacted.current || !matchesEdit(redacted.current, parsed.data, target))) {
         return { issues: [{ code: "invalid_document", path: ["operations"], message: "草稿包含本次编辑目标以外的修改。" }] }
@@ -96,15 +98,13 @@ export function checkDraft(
     }
     try {
         if (targetComponentId) validateWorkspaceComponentBinding(getWorkspaceComponentBinding(document, targetComponentId), sources)
-        else validateWorkspaceBindings(document, sources, previousQueries)
+        else validateWorkspaceBindings(document, sources)
     } catch (error) {
         const message = error instanceof ServiceError ? error.message : "检查查询、组件和数据字段的绑定。"
         const reason = error instanceof ServiceError && error.reason
         const path = reason && Object.hasOwn(BINDING_PROBLEM_PATHS, reason) ? BINDING_PROBLEM_PATHS[reason]! : []
         return { issues: [{ code: "invalid_binding", path, message }] }
     }
-    const issues = checkRangeControls(parsed.data, redacted.current, targetComponentId)
-    if (issues.length) return { issues }
     return { document, proposed: parsed.data }
 }
 
@@ -142,42 +142,40 @@ export function unconfirmedQueryValue(
         const token = query.sql && protectedValues.get(query.sql)
         return token && token.kind === "sql" ? { ...query, sql: String(token.value) } : query
     }
-    if (proposed.version === 2) {
-        for (const [index, component] of proposed.components.entries()) {
-            if (targetComponentId && component.id !== targetComponentId) continue
-            if (component.type === "count" && component.filters?.length) {
-                const query = proposed.queries.find((item) => item.id === component.queryId)!
-                const source = sources.get(query.datasourceId)!
-                const { table } = resolveQueryTable(originalSql(query), source.tables, source.engine, source.relations)
-                for (const [position, filter] of component.filters.entries()) {
-                    if (typeof filter.value === "string" && protectedValues.has(filter.value)) continue
-                    const path = ["components", index, "filters", position, "value"]
-                    if (typeof filter.value === "string" && TEMPLATE_VARIABLE.test(filter.value.trim())) {
-                        return { code: "invalid_filter", path, message: "计数卡专属筛选需要具体值。" }
-                    }
-                    const note = table.columns.find(({ name }) => name === filter.field)?.description
-                    if (confirmedFilter(statements, filter, note)) continue
-                    if (filter.value === null) return nullQuestion(query.table, filter, path)
-                    return { code: "unconfirmed_filter_value", path, message: "请根据用户原文或该字段的授权说明确认实际存储值。" }
+    for (const [index, component] of proposed.components.entries()) {
+        if (targetComponentId && component.id !== targetComponentId) continue
+        if (component.type === "count" && component.filters?.length) {
+            const query = proposed.queries.find((item) => item.id === component.queryId)!
+            const source = sources.get(query.datasourceId)!
+            const { table } = resolveBindingTable(originalSql(query), source)
+            for (const [position, filter] of component.filters.entries()) {
+                if (typeof filter.value === "string" && protectedValues.has(filter.value)) continue
+                const path = ["components", index, "filters", position, "value"]
+                if (typeof filter.value === "string" && TEMPLATE_VARIABLE.test(filter.value.trim())) {
+                    return { code: "invalid_filter", path, message: "计数卡专属筛选需要具体值。" }
                 }
+                const note = table.columns.find(({ name }) => name === filter.field)?.description
+                if (confirmedFilter(statements, filter, note)) continue
+                if (filter.value === null) return nullQuestion(query.table, filter, path)
+                return { code: "unconfirmed_filter_value", path, message: "请根据用户原文或该字段的授权说明确认实际存储值。" }
             }
-            if (component.type === "placeholder") continue
-            const local = component.type === "table" ? component.controls ?? [] : []
-            for (const [position, control] of [...local, ...(component.pageFilters ?? [])].entries()) {
-                const { defaultValue: value, field } = control
-                if (value === undefined || protectedValues.has(value)) continue
-                if (confirmsControlDefault(statements, field, control.label, value)) continue
-                return {
-                    code: "unconfirmed_query_value", path: ["components", index, position < local.length ? "controls" : "pageFilters", position < local.length ? position : position - local.length, "defaultValue"],
-                    message: `请确认字段「${field}」的初始筛选值，或指定不设置初始筛选。`,
-                }
+        }
+        if (component.type === "placeholder") continue
+        const local = component.type === "table" ? component.controls ?? [] : []
+        for (const [position, control] of [...local, ...(component.pageFilters ?? [])].entries()) {
+            const { defaultValue: value, field } = control
+            if (value === undefined || protectedValues.has(value)) continue
+            if (confirmsControlDefault(statements, field, control.label, value)) continue
+            return {
+                code: "unconfirmed_query_value", path: ["components", index, position < local.length ? "controls" : "pageFilters", position < local.length ? position : position - local.length, "defaultValue"],
+                message: `请确认字段「${field}」的初始筛选值，或指定不设置初始筛选。`,
             }
         }
     }
     if (targetComponentId) return
     for (const [index, query] of proposed.queries.entries()) {
         const source = sources.get(query.datasourceId)!
-        const { table, dataset } = resolveQueryTable(originalSql(query), source.tables, source.engine, source.relations)
+        const { table, dataset } = resolveBindingTable(originalSql(query), source)
         if (query.sql && !protectedValues.has(query.sql) && dataset && (dataset.parameters.length || /\bnull\b/i.test(query.sql)) &&
             !statements.some(s => s.trim() === query.sql)) {
             return { code: "unconfirmed_query_value", path: ["queries", index, "sql"], message: "请先确认 SQL 中使用的常量和筛选值。" }
@@ -198,35 +196,4 @@ export function unconfirmedQueryValue(
             }
         }
     }
-}
-
-function checkRangeControls(
-    candidate: WorkspaceDocument, current: WorkspaceDocument | null, targetComponentId?: string,
-): WorkspaceDraftIssue[] {
-    const issues: WorkspaceDraftIssue[] = []
-    if (candidate.version !== 2) return issues.slice(0, 10)
-
-    for (const [index, component] of candidate.components.entries()) {
-        if (targetComponentId && component.id !== targetComponentId) continue
-        if (component.type !== "table" || !component.controls?.some(({ operator }) => operator === "range")) continue
-        const previous = current?.version === 2 && current.components.find(({ id }) => id === component.id)
-        const previousQuery = previous && previous.type === "table" && current?.queries.find(({ id }) => id === previous.queryId)
-        const query = candidate.queries.find(({ id }) => id === component.queryId)
-        const sameBinding = query && previousQuery && query.datasourceId === previousQuery.datasourceId && query.table === previousQuery.table
-        const previousControls = sameBinding && previous && previous.type === "table" ? previous.controls ?? [] : []
-        const rangeCounts = new Map<string, number>()
-        for (const [controlIndex, control] of component.controls.entries()) {
-            if (control.operator !== "range") continue
-            const count = (rangeCounts.get(control.field) ?? 0) + 1
-            rangeCounts.set(control.field, count)
-            const previousCount = previousControls.filter(({ field, operator }) => field === control.field && operator === "range").length
-            if (count <= Math.max(1, previousCount)) continue
-            issues.push({
-                code: "invalid_binding",
-                path: ["components", index, "controls", controlIndex],
-                message: "同一字段的范围控件已包含起始值和结束值，请合并为一个控件。",
-            })
-        }
-    }
-    return issues.slice(0, 10)
 }

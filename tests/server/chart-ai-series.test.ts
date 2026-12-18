@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
 import { additionScope, matchesAddition, prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
@@ -34,9 +34,9 @@ const chart = {
     time: { range: "custom", from: "2025-02-01", to: "2025-02-28" }, fieldLabels: [{ field: "total", label: "人数" }],
 }
 const series = [{ field: "gross", label: "Revenue", axis: "right", mark: "bar", format: { format: "currency", currency: "CNY" } }]
-const base = workspaceV2DocumentSchema.parse({ version: 2, title: "统计", queries: [query], components: [chart] })
+const base = workspaceDocumentSchema.parse({ version: 2, title: "统计", queries: [query], components: [chart] })
 const withMeasure = { ...query, fields: [...query.fields, "gross"], aggregates: [...query.aggregates, sum] }
-const multiple = workspaceV2DocumentSchema.parse({ ...base, queries: [withMeasure], components: [{ ...chart, series }] })
+const multiple = workspaceDocumentSchema.parse({ ...base, queries: [withMeasure], components: [{ ...chart, series }] })
 const extra = { id: "also", type: "metric", title: "人数", field: "total", queryId: query.id }
 const plan = { actions: [{ kind: "update", targetId: chart.id, aspect: "series" }] } as const
 const patch = (changes: object) => ({ operations: [{ type: "component.update", componentId: chart.id, changes }] })
@@ -47,12 +47,12 @@ test("series additions compose with style and time while retaining query ownersh
     const actions = [...plan.actions, { ...plan.actions[0], aspect: "appearance" } as const,
         { ...plan.actions[0], aspect: "time" } as const]
     const component = { ...chart, series, appearance: { grid: false }, time: { ...chart.time, unit: "month" } }
-    const result = workspaceV2DocumentSchema.parse({ ...multiple, components: [component] })
+    const result = workspaceDocumentSchema.parse({ ...multiple, components: [component] })
     assert.ok(matchesPlan(base, result, { actions }))
-    const widened = workspaceV2DocumentSchema.parse({ ...result, queries: [{ ...withMeasure, filters: [] }] })
+    const widened = workspaceDocumentSchema.parse({ ...result, queries: [{ ...withMeasure, filters: [] }] })
     assert.ok(!matchesPlan(base, widened, { actions }))
-    const shared = workspaceV2DocumentSchema.parse({ ...base, components: [chart, extra] })
-    const changed = workspaceV2DocumentSchema.parse({ ...result, components: [component, extra] })
+    const shared = workspaceDocumentSchema.parse({ ...base, components: [chart, extra] })
+    const changed = workspaceDocumentSchema.parse({ ...result, components: [component, extra] })
     assert.ok(!matchesPlan(shared, changed, { actions }))
 })
 
@@ -123,12 +123,12 @@ test("a series plan cannot change existing measures, filters, time, limits, sour
         { aggregates: [{ ...query.aggregates[0], fn: "count" }, sum] },
         { fields: [...withMeasure.fields, "unused"], aggregates: [...withMeasure.aggregates, { ...sum, as: "unused" }] },
     ]) {
-        const altered = workspaceV2DocumentSchema.parse({ ...multiple, queries: [{ ...withMeasure, ...changed }] })
+        const altered = workspaceDocumentSchema.parse({ ...multiple, queries: [{ ...withMeasure, ...changed }] })
         assert.ok(!matches(base, altered))
     }
-    const addOther = (doc: typeof base) => workspaceV2DocumentSchema.parse({ ...doc, components: [...doc.components, extra] })
+    const addOther = (doc: typeof base) => workspaceDocumentSchema.parse({ ...doc, components: [...doc.components, extra] })
     assert.ok(!matches(addOther(base), addOther(multiple)))
-    const altered = workspaceV2DocumentSchema.parse({ ...multiple, components: [{ ...chart, series, time: { range: "all" } }] })
+    const altered = workspaceDocumentSchema.parse({ ...multiple, components: [{ ...chart, series, time: { range: "all" } }] })
     assert.ok(!matches(base, altered))
     assert.ok(!matchesPlan(base, multiple, { actions: [{ ...plan.actions[0], aspect: "presentation" }] }))
 })
@@ -141,9 +141,9 @@ test("dimension splitting checks evidence and ownership, and removing it restore
     assert.deepEqual(await update(split, { splitBy: null }, false), base)
     assert.match(describeVersionChanges(split, base).join(" "), /取消按维度拆分系列/)
     await assert.rejects(update(base, { splitBy: "region" }, false), { reason: "ai_invalid_workspace" })
-    const shared = workspaceV2DocumentSchema.parse({ ...split, components: [...split.components, extra] })
+    const shared = workspaceDocumentSchema.parse({ ...split, components: [...split.components, extra] })
     assert.equal(prepareWorkspaceEdit(shared, patch({ splitBy: null })), undefined)
-    const retainedGroup = workspaceV2DocumentSchema.parse({ ...split, components: [chart] })
+    const retainedGroup = workspaceDocumentSchema.parse({ ...split, components: [chart] })
     assert.ok(!matchesPlan(split, retainedGroup, { actions: [...plan.actions] }))
     await assert.rejects(update(multiple, { splitBy: "region" }), { reason: "ai_invalid_workspace" })
 })
@@ -176,8 +176,8 @@ test("an additional series has its own numeric display, and label edits change t
 })
 
 test("duplicate detection and repair preserve all series even on a shared query", () => {
-    const single = workspaceV2DocumentSchema.parse({ ...multiple, components: [chart] })
-    const added = workspaceV2DocumentSchema.parse({ ...multiple, components: [chart, { ...chart, series, id: "other" }] })
+    const single = workspaceDocumentSchema.parse({ ...multiple, components: [chart] })
+    const added = workspaceDocumentSchema.parse({ ...multiple, components: [chart, { ...chart, series, id: "other" }] })
     assert.ok(matchesPlan(single, added, { actions: [{ kind: "add", outputs: ["line"] }] }))
     assert.ok(!matchesPlan(single, added, { actions: [{ kind: "addView", targetId: "trend", chartType: "line" }] }))
     const addition = (component: object) => ({ operations: [

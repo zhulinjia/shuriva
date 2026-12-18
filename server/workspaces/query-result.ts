@@ -2,7 +2,7 @@ import type { WorkspaceDocument, WorkspaceRuntimeParams } from "../../shared/sch
 import type { QueryRow } from "../datasources/contracts.js"
 import { executeWorkspaceComponent, type ComponentOrigin, type ComponentReadOptions, type WorkspaceSources } from "./runtime.js"
 
-export function pageResult(rows: QueryRow[], limit?: number) {
+function pageResult(rows: QueryRow[], limit?: number) {
     if (limit === undefined) return { rows }
     return { rows: rows.slice(0, limit), hasMore: rows.length > limit }
 }

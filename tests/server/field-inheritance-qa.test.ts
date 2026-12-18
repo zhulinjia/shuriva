@@ -5,7 +5,7 @@ import { buildAiMetadata } from "../../server/datasources/ai-metadata.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { datasourceSchemaResponse } from "../../shared/schemas/datasource-metadata.js"
 import type { SourceAccess } from "../../shared/schemas/source-access.js"
-import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
+import { createFixture, documentFor, tablePreview, WRITE_HEADERS } from "./fixture.js"
 
 const rawValues = /private-one|private-two|confidential|hidden-dynamic/
 
@@ -23,7 +23,7 @@ async function setup(t: TestContext) {
     const url = "/api/datasources/" + datasourceId
     const post = (url: string, payload: object) => app.inject({ method: "POST", url, payload, headers })
     const read = (fields: string[], patch: object = {}) =>
-        post("/api/workspaces/preview", { id: "records", datasourceId, table: "records", fields, ...patch })
+        post("/api/workspaces/preview", tablePreview({ id: "records", datasourceId, table: "records", fields, ...patch }))
     let revision = 0
     const put = (access?: object, aiScope = emptyDatasourcePreferences().aiScope) => app.inject({
         method: "PUT", url: url + "/metadata", headers,
@@ -131,7 +131,7 @@ test("an inherited aggregate permits sums without granting raw values, extrema, 
     denied(await read(["id"], { sql: "SELECT id FROM records" }))
 })
 
-test("saved pages resolve defaults and legacy restrictions at each read without mutating the workspace", async (t) => {
+test("saved pages resolve defaults and explicit column restrictions at each read without mutating the workspace", async (t) => {
     const { datasourceId, post, save, read } = await setup(t)
     const saved = await post("/api/workspaces", documentFor(datasourceId))
     assert.equal(saved.statusCode, 201, saved.body)
@@ -156,7 +156,7 @@ test("saved pages resolve defaults and legacy restrictions at each read without 
     denied(await load())
     await save({ tables: [{ name: "records", columns: [{ name: "name", visible: false }, { name: "status", mask: "full" }] }] })
     denied(await load())
-    const legacy = await read(["id", "status"])
-    assert.equal(legacy.statusCode, 200, legacy.body)
-    assert.deepEqual(legacy.json().rows[0], { id: 1, status: "***" })
+    const restricted = await read(["id", "status"])
+    assert.equal(restricted.statusCode, 200, restricted.body)
+    assert.deepEqual(restricted.json().rows[0], { id: 1, status: "***" })
 })

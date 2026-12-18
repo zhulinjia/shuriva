@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
 import { buildAiMetadata } from "../../server/datasources/ai-metadata.js"
@@ -6,7 +7,8 @@ import { foreignKeyId } from "../../server/datasources/query-relations.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { datasourceSchemaResponse } from "../../shared/schemas/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
+import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
+import { createFixture, documentFor, tablePreview, WRITE_HEADERS } from "./fixture.js"
 
 const preview = "/api/workspaces/preview"
 const scope = { field: "tenant", value: "east" }
@@ -49,10 +51,13 @@ async function setup(t: TestContext) {
         assert.equal(result.json().revision, ++revision)
     }
     const post = (url: string, payload: object, total = false) => app.inject({
-        method: "POST", url, payload, headers: { ...headers, ...(total && { "x-shuriva-page-info": "total" }) },
+        method: "POST", url, payload, headers: {
+            ...headers, ...(total && { "x-shuriva-page-info": "total" }),
+            ...(url.endsWith("/versions/query") && { [VERSION_READ_HEADER]: randomUUID() }),
+        },
     })
     const query = { datasourceId, table: "records", id: "records", fields: ["id", "status"] }
-    const read = (patch: object = {}) => post(preview, { ...query, ...patch })
+    const read = (patch: object = {}) => post(preview, tablePreview({ ...query, ...patch }))
     const document = workspaceDocumentSchema.parse({ ...documentFor(datasourceId), version: 2, queries: [query] })
     return { app, path, headers, url, datasourceId, query, document, read, post, setAccess, metadata }
 }
@@ -125,6 +130,7 @@ test("saved pages, totals, runtime options and historical results recheck curren
     await setAccess({ read: false })
     denied(await load({ pageSize: 2 }))
     denied(await post(url + "/versions/query", versions))
+    denied(await post(url + "/duplicate", { revision, title: "权限已撤回" }))
 })
 
 test("aggregate-only permission applies after the mandatory row restriction", async (t) => {

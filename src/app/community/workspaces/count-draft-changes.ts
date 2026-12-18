@@ -30,11 +30,7 @@ export function selectedCountFeedback(previous: WorkspaceDocument, draft: Worksp
     if (before?.type !== "count" || after?.type !== "count") return "请检查工作台预览。"
     const changes = countDraftChanges(before, after)
     if (!changes.length) return `「${after.title}」的设置与修改前相同。`
-    const binding = after.filtersFrom
-    const table = draft.components.find((component) => component.id === binding?.tableId)
-    const shared = table?.type === "table" && "controls" in table
-        ? table.controls?.filter(({ id }) => binding?.controlIds.includes(id)).map(({ label }) => label)
-        : undefined
-    const scope = shared?.length ? `本卡继续跟随共享筛选「${shared.join("、")}」。` : ""
+    const page = after.pageFilters?.map(({ label }) => label) ?? []
+    const scope = page.length ? `本卡继续使用页面筛选「${page.join("、")}」。` : ""
     return `「${after.title}」预览已更新。\n${changes.join("。\n")}。\n此次修改只应用到本卡。${scope}`
 }

@@ -7,7 +7,7 @@ import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { additionScope, matchesAddition, prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput, finishDraft, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
@@ -32,12 +32,12 @@ const chart = {
     id: "trend", type: "chart", title: "趋势", chartType: "line", queryId: "q", xField: "day", yField: "total",
     time: custom, fieldLabels: [{ field: "total", label: "人数" }], valueFormat: { format: "number" },
 }
-const original = workspaceV2DocumentSchema.parse({
+const original = workspaceDocumentSchema.parse({
     version: 2, title: "统计", queries: [{ ...query, filters: [{ field: "state", operator: "eq", value: "private-value" }] }],
     components: [chart, { ...chart, id: "bars", chartType: "bar", time: { range: "last7" } }],
 })
 test("previous instructions and goals cannot echo saved unit or alternate date spellings", () => {
-    const full = workspaceV2DocumentSchema.parse({ ...original, components: [{ ...chart, appearance: { unit: "内部单位" } }] })
+    const full = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, appearance: { unit: "内部单位" } }] })
     const { project } = displayScope(undefined, undefined, full)
     for (const text of ["原图从 2025年2月1日 开始", "到2025/2/28", "起点２０２５－２－１", "沿用内部单位"]) {
         assert.equal(project(text), undefined)
@@ -172,7 +172,7 @@ test("a mixed metric and chart addition can reuse a custom range without exposin
 })
 
 test("time plans cannot switch queries, change formats, or silently widen a retry", () => {
-    const after = workspaceV2DocumentSchema.parse({ ...original, components: [
+    const after = workspaceDocumentSchema.parse({ ...original, components: [
         { ...chart, time: { ...custom, to: "2025-03-01" } }, original.components[1],
     ] })
     assert.deepEqual(describeVersionChanges(original, after), ["「趋势」调整了自定义时间范围"])
@@ -184,7 +184,7 @@ test("time plans cannot switch queries, change formats, or silently widen a retr
     }
     for (const patch of [{}, { unit: "minute" }, { from: "2025-02-30" }, { range: "today", from: "2025-02-14" }]) {
         const result = prepareWorkspaceEdit(original, { operations: [change(patch)] })
-        assert.ok(!result || !workspaceV2DocumentSchema.safeParse(result.document).success)
+        assert.ok(!result || !workspaceDocumentSchema.safeParse(result.document).success)
     }
     const addition = (time: object) => ({ operations: [
         { type: "query.add", query }, { type: "component.add", component: { ...chart, time } },

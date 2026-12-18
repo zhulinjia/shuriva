@@ -3,8 +3,7 @@ import { randomUUID } from "node:crypto"
 import { getWorkspacePrimaryKey, type WorkspaceBindingSource } from "../workspaces/runtime-validation.js"
 import { supportsEdit } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { fieldMeaning, supportsValueFormat } from "../../shared/schemas/workspace-blocks/value-format.js"
-import { chartLinkTargets, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { chartSchema } from "../../shared/schemas/workspace-blocks/chart.js"
+import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { panelOrder, occupiesCell } from "../../shared/workspace-layout.js"
 import { applyStructure } from "../workspaces/editing/structure.js"
 import type { StructureOperation } from "../workspaces/editing/schemas/operations.js"
@@ -13,12 +12,11 @@ import { compileViewPlan } from "./view-plan.js"
 import { sameChartData } from "./chart-config.js"
 import { withinToolInputLimit } from "./workspace-tools.js"
 
-type Document = Extract<WorkspaceDocument, { version: 2 }>
 type Action = EditPlan["actions"][number]
-type Component = Document["components"][number]
+type Component = WorkspaceDocument["components"][number]
 
 // Only projected keys of already authorized components. Never send column rules, lookup values or row data.
-export function formatTargets(document: Document) {
+export function formatTargets(document: WorkspaceDocument) {
     const entries = document.components.flatMap((item) => {
         if (item.type !== "metric" && item.type !== "chart" && item.type !== "table") return []
         const query = document.queries.find((q) => q.id === item.queryId)
@@ -46,7 +44,7 @@ function question(text: string) {
     return { kind: "question" as const, text, options: [] }
 }
 
-function formatOperation(doc: Document, item: Component, action: Extract<Action, { kind: "formatField" }>): StructureOperation | undefined {
+function formatOperation(doc: WorkspaceDocument, item: Component, action: Extract<Action, { kind: "formatField" }>): StructureOperation | undefined {
     if (!supportsEdit(item, "formatField") || (item.type !== "table" && item.type !== "chart" && item.type !== "metric")) return
     const { role, display } = action
     const query = doc.queries.find((q) => q.id === item.queryId)
@@ -68,7 +66,7 @@ function formatOperation(doc: Document, item: Component, action: Extract<Action,
     return { type: "component.update", componentId: item.id, changes: role === "x" ? { xFormat: display } : { valueFormat: display } }
 }
 
-function operation(doc: Document, item: Component, action: Action, actions: EditPlan["actions"]): StructureOperation | undefined {
+function operation(doc: WorkspaceDocument, item: Component, action: Action, actions: EditPlan["actions"]): StructureOperation | undefined {
     const componentId = item.id
     switch (action.kind) {
         case "rename":
@@ -104,12 +102,9 @@ function operation(doc: Document, item: Component, action: Action, actions: Edit
 }
 
 // Reuse the exact projection and constraints. The model never needs to invent a key or re-list columns.
-export function compileRowDetail(document: Document, { actions }: EditPlan, sources: ReadonlyMap<string, WorkspaceBindingSource>) {
+export function compileRowDetail(document: WorkspaceDocument, { actions }: EditPlan, sources: ReadonlyMap<string, WorkspaceBindingSource>) {
     const action = actions.find(item => item.kind === "addRowDetail")
-    // A planner can express the same edge twice. Only coalesce the explicitly named source.
-    const duplicate = actions.length === 2 && actions.some(item => item.kind === "update" &&
-        item.aspect === "links" && item.targetId === action?.linkFromId)
-    if (!action || (actions.length !== 1 && !duplicate)) return question("请确认要添加行详情的表格和需要联动它的图表。")
+    if (!action || actions.length !== 1) return question("请确认要添加行详情的表格。")
     const parent = document.components.find(c => c.id === action.targetId)
     if (parent?.type !== "table" || parent.rowsFrom) return question("请选择普通明细表添加行详情。")
     const query = document.queries.find(q => q.id === parent.queryId)
@@ -118,34 +113,35 @@ export function compileRowDetail(document: Document, { actions }: EditPlan, sour
     if (!query || query.sql || query.groupBy || query.aggregates || query.distinct || !key || !query.fields.includes(key.name)) {
         return question("行详情需要表格查询返回已授权的单列主键。请先确认表格和主键字段。")
     }
-    const operations: StructureOperation[] = []
-    if (action.linkFromId) {
-        const chart = document.components.find(item => item.id === action.linkFromId)
-        if (chart?.type !== "chart" || !supportsEdit(chart, "links") ||
-            !chartLinkTargets(document, chart).some(item => item.id === parent.id)) {
-            return question("这张图无法筛选所选表格，请确认图表和表格使用同一数据源的同一张表。")
-        }
-        if (!chart.links?.includes(parent.id)) {
-            const links = chartSchema.shape.links.unwrap().safeParse([...(chart.links ?? []), parent.id])
-            if (!links.success) return question("该图表的联动目标已满，请先移除不需要的联动。")
-            operations.push({ type: "component.update", componentId: chart.id, changes: { links: links.data } })
-        }
-    }
-    if (!document.components.some(c => c.type === "detail" && c.rowFrom?.componentId === parent.id)) {
-        operations.push({ type: "component.add", component: {
-            id: randomUUID(), type: "detail", title: action.title ?? "记录详情", queryId: parent.queryId,
-            rowFrom: { componentId: parent.id, keyField: key.name },
-        } })
-    }
-    if (!operations.length) {
+    if (document.components.some(c => c.type === "detail" && c.rowFrom?.componentId === parent.id)) {
         return { kind: "text" as const, refs: [], text: "这张表已有行详情，可以点击行内的查看详情。" }
     }
+    const operations: StructureOperation[] = [{ type: "component.add", component: {
+        id: randomUUID(), type: "detail", title: action.title ?? "记录详情", queryId: parent.queryId,
+        rowFrom: { componentId: parent.id, keyField: key.name },
+    } }]
     return { kind: "call" as const, tool: "propose_workspace", args: {
         mode: "operations", presentation: "live", candidate: { operations },
     } }
 }
 
-export function compilePresentation(document: Document, { actions }: EditPlan) {
+function placementIssue(draft: WorkspaceDocument, actions: EditPlan["actions"]) {
+    // A later move may invalidate an earlier relative position even with distinct anchors.
+    const order = panelOrder(draft.components.filter(occupiesCell)).map((item) => item.id)
+    for (const action of actions) {
+        if (action.kind !== "place") continue
+        const index = order.indexOf(action.targetId)
+        const anchor = action.anchorId ? order.indexOf(action.anchorId) : -1
+        const satisfied = action.position === "start" ? index === 0 : action.position === "end" ? index === order.length - 1
+            : action.position === "before" ? index < anchor : index > anchor
+        if (!satisfied && draft.components.some(c => "panel" in c && c.panel)) {
+            return question("该位置会拆开分组或标签页。请说明要整体移动哪一组，或先将组件移出分组。")
+        }
+        if (!satisfied) return question("这些位置要求无法同时满足，请确认最终的组件顺序。")
+    }
+}
+
+export function compilePresentation(document: WorkspaceDocument, { actions }: EditPlan) {
     const explicit = ["rename", "resize", "formatField", "place", "columnWidth"]
     if (!actions.some((action) => explicit.includes(action.kind))) return
     const destinations = new Set<string>()
@@ -177,19 +173,8 @@ export function compilePresentation(document: Document, { actions }: EditPlan) {
         // A step can be a no-op. Replay the full prefix to preserve anchors after preceding moves.
         draft = applyStructure(document, operations) ?? document
     }
-    // A later move may invalidate an earlier relative position even with distinct anchors.
-    const order = panelOrder(draft.components.filter(occupiesCell)).map((item) => item.id)
-    for (const action of actions) {
-        if (action.kind !== "place") continue
-        const index = order.indexOf(action.targetId)
-        const anchor = action.anchorId ? order.indexOf(action.anchorId) : -1
-        const satisfied = action.position === "start" ? index === 0 : action.position === "end" ? index === order.length - 1
-            : action.position === "before" ? index < anchor : index > anchor
-        if (!satisfied && draft.components.some(c => "panel" in c && c.panel)) {
-            return question("该位置会拆开分组或标签页。请说明要整体移动哪一组，或先将组件移出分组。")
-        }
-        if (!satisfied) return question("这些位置要求无法同时满足，请确认最终的组件顺序。")
-    }
+    const issue = placementIssue(draft, actions)
+    if (issue) return issue
     if (isDeepStrictEqual(draft, document)) return { kind: "text" as const, refs: [], text: "当前展示已符合要求，未重复保存。" }
     const args = { mode: "operations", presentation: "live", candidate: { operations } }
     if (!withinToolInputLimit(args)) return question("本轮变更过多，请缩小组件范围。")
@@ -197,12 +182,11 @@ export function compilePresentation(document: Document, { actions }: EditPlan) {
 }
 
 // Resolve deterministic edits locally. Only the remaining configuration is delegated to the model.
-export function compileComposition(document: Document, plan: EditPlan, sources: ReadonlyMap<string, WorkspaceBindingSource>) {
+export function compileComposition(document: WorkspaceDocument, plan: EditPlan, sources: ReadonlyMap<string, WorkspaceBindingSource>) {
     const detail = plan.actions.find(a => a.kind === "addRowDetail")
     const concrete = plan.actions.filter(a => ["rename", "resize", "formatField", "place", "columnWidth"].includes(a.kind))
     if (!detail && !concrete.length) return
-    const pending = plan.actions.filter(a => a !== detail && !concrete.includes(a) &&
-        !(a.kind === "update" && a.aspect === "links" && a.targetId === detail?.linkFromId))
+    const pending = plan.actions.filter(a => a !== detail && !concrete.includes(a))
     const tableView = pending.some(a => a.kind === "addView" &&
         document.components.some(item => item.id === a.targetId && item.type === "table"))
     if (!tableView && (pending.some(a => a.kind !== "update") || (!detail && !pending.length))) return

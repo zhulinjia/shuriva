@@ -3,13 +3,15 @@ import type {
     CreateWorkspaceRequest, PreviewWorkspaceRequest, QueryWorkspaceRequest,
     UpdateWorkspaceRequest, VersionPreviewRequest, VersionQueryRequest, WorkspaceHistoryRequest,
 } from "@shared/schemas/workspace-requests"
+import { deleteWorkspaceSchema } from "@shared/schemas/workspace-requests"
 import type { WorkspaceDocument, WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import {
-    matchesVersionRead, VERSION_DISPLAY_HEADER, VERSION_READ_HEADER, versionDisplayPreviewSchema,
+    matchesVersionRead, VERSION_READ_HEADER, versionPreviewSchema,
     versionQueryPageSchema, versionQueryResultSchema, workspaceVersionsSchema, type VersionDisplayColumn,
 } from "@shared/schemas/workspace-versions"
 import { createClientId } from "@/lib/client-id"
-import { workspaceSummaryListSchema } from "@shared/schemas/workspace-summary"
+import { workspaceSummaryListSchema, workspaceManagedSchema, workspaceManageSchema, type WorkspaceManage } from "@shared/schemas/workspace-summary"
+import { duplicateWorkspaceSchema, type DuplicateWorkspace } from "@shared/schemas/workspace-duplicate"
 import { queryDetailsSchema, workspaceQueryPageSchema, workspaceQueryResultSchema, workspaceQueryTotalSchema } from "@shared/schemas/workspace-results"
 import { workspaceResponseSchema, type StoredWorkspace } from "@shared/schemas/workspace-response"
 import { api, ApiError } from "./http"
@@ -18,7 +20,17 @@ import { comparableDisplayDocument, displayChanges } from "@shared/display-plan/
 const workspaceResponse = { schema: workspaceResponseSchema, message: "服务端返回了无法读取的工作台文档。" }
 const summaryListResponse = { schema: workspaceSummaryListSchema, message: "无法读取工作台目录。" }
 
-export const getWorkspaces = () => api("/workspaces?view=summary", { response: summaryListResponse })
+export const getWorkspaces = () => api("/workspaces", { response: summaryListResponse })
+export const getTrashedWorkspaces = () => api("/workspaces/trash", { response: summaryListResponse })
+const managementResponse = { schema: workspaceManagedSchema, message: "无法确认工作台更新结果，请刷新列表核对。" }
+export const manageWorkspace = (id: string, body: WorkspaceManage) =>
+    api(`/workspaces/${encodeURIComponent(id)}/manage`, { method: "POST", body: workspaceManageSchema.parse(body), response: managementResponse })
+export const deleteWorkspace = (id: string, revision: number) =>
+    api(`/workspaces/${encodeURIComponent(id)}`, { method: "DELETE", body: deleteWorkspaceSchema.parse({ revision }), response: managementResponse })
+export const duplicateWorkspace = (id: string, body: DuplicateWorkspace, key: string) =>
+    api(`/workspaces/${encodeURIComponent(id)}/duplicate`, {
+        method: "POST", body: duplicateWorkspaceSchema.parse(body), headers: { "Idempotency-Key": key }, response: workspaceResponse,
+    })
 export const getWorkspace = (id: string) => api(`/workspaces/${encodeURIComponent(id)}`, { response: workspaceResponse })
 export const getWorkspaceVersions = (id: string, signal: AbortSignal) =>
     api(`/workspaces/${encodeURIComponent(id)}/versions`, {
@@ -29,8 +41,7 @@ export type VersionPreviewTarget = { id: string } & VersionPreviewRequest
 export function getVersionPreview({ id, revision, targetRevision }: VersionPreviewTarget, signal: AbortSignal) {
     return api(`/workspaces/${encodeURIComponent(id)}/versions/preview`, {
         method: "POST", body: { revision, targetRevision }, signal,
-        headers: { [VERSION_DISPLAY_HEADER]: "1" },
-        response: { schema: versionDisplayPreviewSchema, message: "无法读取此版本的工作台布局。" },
+        response: { schema: versionPreviewSchema, message: "无法读取此版本的工作台布局。" },
     })
 }
 
@@ -63,7 +74,7 @@ type SavedVersion = Pick<StoredWorkspace, "id" | "revision">
 type ComponentTarget = {
     document: WorkspaceDocument
     scope: { kind: "saved"; version: SavedVersion } | { kind: "draft"; baseline?: SavedVersion }
-        | { kind: "version"; version: VersionPreviewTarget; displayColumns?: readonly VersionDisplayColumn[] }
+        | { kind: "version"; version: VersionPreviewTarget; displayColumns: readonly VersionDisplayColumn[] }
 }
 
 function componentRequest({ document, scope }: ComponentTarget, componentId: string, params: WorkspaceRuntimeParams) {
@@ -95,7 +106,7 @@ export async function readQueryDetails(
 }
 
 export async function readWorkspaceRows(
-    target: ComponentTarget, componentId: string, params: WorkspaceRuntimeParams, signal: AbortSignal, pageInfo = false, transformRead = false,
+    target: ComponentTarget, componentId: string, params: WorkspaceRuntimeParams, signal?: AbortSignal, pageInfo = false, transformRead = false,
 ) {
     const { path, body } = componentRequest(target, componentId, params)
     const headers: Record<string, string> = pageInfo ? { "x-shuriva-page-info": "1" } : {}
@@ -104,10 +115,10 @@ export async function readWorkspaceRows(
         const { version, displayColumns } = target.scope
         const readId = createClientId()
         const result = await api(path, {
-            method: "POST", body, signal, headers: { ...headers, [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: readId },
+            method: "POST", body, signal, headers: { ...headers, [VERSION_READ_HEADER]: readId },
         })
         const parsed = (pageInfo ? versionQueryPageSchema : versionQueryResultSchema).safeParse(result)
-        if (!parsed.success || !displayColumns || !matchesVersionRead(parsed.data.versionDisplay,
+        if (!parsed.success || !matchesVersionRead(parsed.data.versionDisplay,
             { ...version, componentId, readId }, displayColumns)) {
             throw new ApiError(502, "历史显示标记不完整或已过期，此模块不可预览。", "invalid_query_result")
         }
@@ -132,7 +143,7 @@ export async function readWorkspaceTotal(
     const result = await api(path, {
         method: "POST", body, signal, headers: {
             "x-shuriva-page-info": "total",
-            ...(target.scope.kind === "version" && { [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: createClientId() }),
+            ...(target.scope.kind === "version" && { [VERSION_READ_HEADER]: createClientId() }),
         },
         response: { schema: workspaceQueryTotalSchema, message: "服务端返回了无效的总条数。" },
     })

@@ -1,8 +1,11 @@
+import { WORKSPACE_DOCUMENT_VERSION } from "../../../shared/schemas/workspace.js"
+import { proposalParameters } from "../schemas/proposal-parameters.js"
 import { proposalSchema, workspaceDescriptionSchema } from "../schemas/workspace-tool-input.js"
 import type { WorkspaceToolDefinition } from "./types.js"
 
 export const describeWorkspace = {
     name: "describe_workspace",
+    provides: "workspace",
     description: "了解工作台内当前可见的组件及绑定。选表后只返回该表的组件，空列表仍可追加新内容。筛选值已遮蔽，不含业务记录。",
     inputSchema: workspaceDescriptionSchema,
     execute(_, { describeWorkspace }) {
@@ -13,8 +16,22 @@ export const describeWorkspace = {
 
 export const proposeWorkspace = {
     name: "propose_workspace",
-    description: "提出绑定查询和组件并校验。查数或继续查数时设 presentation=live，普通设计预览省略。create 新建 v2，在已有工作台上添加统计和图表优先用 operations 组合 query.add 及 component.add、update、move、remove 和 layout.update，存在 insertion 时只新增本批内容，用 candidate.placement=start 或 end，不写 beforeId。其他编辑可按显示顺序指定 beforeId。operations 也支持单独改名、同一查询添加筛选或 table.columns 列展示（普通明细表可用 appendFields 增加已核实的列）。replace 仅用于需要提交完整文档的变更，count 仅修改选中计数卡。工具不保存，模型不接收查询行。",
+    description: `提出工作台候选。create 新建、replace 完整替换，两者的 candidate.version 必须为 ${WORKSPACE_DOCUMENT_VERSION}。operations 为已有页面提交增量，count 仅编辑选中计数卡。新增查询必须有组件引用，同源关联和操作绑定须先核实能力及字段。只读接口使用来源、接口标识 table 和已核实的输出字段，绑定由服务端补齐。沿用已有输出时复用查询。数据库独立新增使用专属普通查询，table.form.standalone 取 form（直接录入）或 button（点击录入），operations 仅 insert，写入须用户逐次确认。统计字段按分组键和聚合别名绑定。查询结果用 live。遵守 editPlan，remainingOperationsOnly 仅补齐剩余部分。insertion 只追加新查询及组件，placement 取 start 或 end。repair 只修正反馈项，保持原模式与目标。`,
     inputSchema: proposalSchema,
+    // Preserved document bindings and owner-compiled details are never generic proposal inputs.
+    rawInput: { omitOptional: ["subview", "api"] },
+    parametersForStep({ target, evidence, repairMode }) {
+        const { operations, replacement, count, initial, editing } = proposalParameters
+        const creation = evidence.has("apiAction") ? proposalParameters.withApiActions : proposalParameters.creation
+        if (repairMode === "operations") return operations
+        if (repairMode === "create") return creation
+        if (repairMode === "replace") return replacement
+        if (target === "count" || repairMode === "count") return count
+        if (!evidence.size) return initial[target]
+        if (target === "new") return creation
+        if (target === "insert") return operations
+        return editing
+    },
     execute(input, { propose }) {
         if (!propose) return { ok: false, code: "scope_restricted", message: "没有可用的工作台数据源。" }
         const issues = propose(input)

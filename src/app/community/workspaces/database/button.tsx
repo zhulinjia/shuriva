@@ -9,7 +9,7 @@ const Editor = lazy(() => import("./editor"))
 export function SqlButton({ proposal }: { proposal?: Proposal }) {
     const host = useContext(SqlHost)
     const [open, setOpen] = useState(false)
-    if (!host || !host.sources.size) return null
+    if (!host || !host.sources.size || proposal && !host.sources.has(proposal.sourceId)) return null
     const templates = !proposal && host.document
     if (templates && !templates.sqlActions?.length && !templates.queries.some(query => query.sql)) return null
     const stale = proposal?.workspace && (proposal.workspace.id !== host.workspace?.id || proposal.workspace.revision !== host.workspace?.revision)

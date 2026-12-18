@@ -105,7 +105,7 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
     })
 
     const current = workspaceDocumentSchema.parse({
-        version: 1,
+        version: 2,
         title: "现有订单表",
         description: "按订单号跟踪指定订单的状态和金额。",
         queries: [
@@ -122,7 +122,47 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
         components: [{ id: "orders-table", type: "table", title: "已选订单", queryId: "selected-order" }],
     })
 
+    const shipping = workspaceDocumentSchema.parse({
+        version: 2, title: "订单进度",
+        queries: [
+            { id: "trend", datasourceId: orders, table: "sales_orders", fields: ["status", "amount"],
+                groupBy: ["status"], aggregates: [{ fn: "sum", field: "total_amount", as: "amount" }] },
+            { id: "raw", datasourceId: orders, table: "sales_orders", fields: ["order_number", "status"] },
+            { id: "items", datasourceId: orders, table: "sales_orders", fields: ["order_number", "total_amount"] },
+        ],
+        components: [
+            { type: "chart", id: "states", title: "各状态金额", queryId: "trend", chartType: "bar", xField: "status", yField: "amount" },
+            { type: "table", id: "orders", title: "全部订单", queryId: "raw" },
+            { type: "table", id: "inside", title: "状态明细", queryId: "items",
+                subview: { ownerId: "states", mode: "drawer", title: "状态明细", event: "point" } },
+        ],
+    })
+    const phrasings: WorkspacePromptEvalCase[] = [
+        "点开某个状态后弹出的那份清单，列名都换成中文。",
+        "各状态金额右边滑出的明细里，表头别用英文，麻烦整张汉化。外面的保持原样。",
+        "Translate only the column headings of the bar chart's drill-down table into Chinese.",
+    ].map((instruction, index) => ({
+        id: "owned-table-phrasing-" + (index + 1), input: { current: shipping, datasourceIds: [orders], instruction },
+        verify(document: WorkspaceDocument) {
+            assert.equal(document.version, 2)
+            assert.deepEqual(document.queries, shipping.queries)
+            assert.deepEqual(document.components.slice(0, 2), shipping.components.slice(0, 2))
+            assert.equal(document.components.length, 3)
+            const child = document.components[2]
+            assert.ok(child?.type === "table" && "columns" in child)
+            const { columns, ...unchanged } = child
+            assert.deepEqual(unchanged, shipping.components[2])
+            assert.deepEqual({ ...document, components: [...document.components.slice(0, 2), unchanged] }, shipping)
+            assert.equal(columns?.length, 2)
+            for (const column of columns ?? []) {
+                assert.deepEqual(Object.keys(column).sort(), ["field", "label"])
+            }
+            assert.match(columns?.find(c => c.field === "order_number")?.label ?? "", /单号|编号|订单号|订单编码/)
+            assert.match(columns?.find(c => c.field === "total_amount")?.label ?? "", /额|价|总计|合计/)
+        },
+    }))
     return [
+        ...phrasings,
         {
             id: "distinct-people",
             input: { datasourceIds: [ledger], instruction: "我想查查有哪些充值的人" },

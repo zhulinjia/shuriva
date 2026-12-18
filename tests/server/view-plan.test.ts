@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
@@ -16,7 +16,7 @@ const source = {
         tables: [{ name: "data", columns: [{ name: "day", type: "TEXT" }, { name: "total", type: "INTEGER" }] }],
     }),
 }
-const current = workspaceV2DocumentSchema.parse({
+const current = workspaceDocumentSchema.parse({
     version: 2, title: "趋势",
     queries: [{ id: "daily", datasourceId: id, table: "data", fields: ["day", "total"],
         filters: [{ field: "day", operator: "eq", value: "private-guard" }] }],
@@ -43,7 +43,7 @@ test("record titles survive replanning without renaming the table or disclosing 
     const rows = { ...current.components[1], recordView: { kind: "cards", titleField: "day" },
         panel: { id: "summary", title: "概览", mode: "group", text: "private-note" } }
     const view = { kind: "list", titleField: "day" }
-    const document = workspaceV2DocumentSchema.parse({ ...current, components: [rows] })
+    const document = workspaceDocumentSchema.parse({ ...current, components: [rows] })
     let plans = 0
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(input) {
@@ -68,7 +68,7 @@ test("record titles survive replanning without renaming the table or disclosing 
 })
 
 test("a retry cannot silently replace a requested record view with a table rename", async () => {
-    const document = workspaceV2DocumentSchema.parse({ ...current, components: [
+    const document = workspaceDocumentSchema.parse({ ...current, components: [
         { ...current.components[1], recordView: { kind: "cards", titleField: "day" } },
     ] })
     const rename = { kind: "rename", targetId: "rows", title: "day" }
@@ -235,7 +235,7 @@ test("a legal edit that replaces a chart instead of adding one is repaired once,
 
 test("adding a chart and removing the original keeps the protected page default on the same query", async () => {
     const filter = { id: "selected", label: "日期", field: "day", operator: "eq", valueType: "text", defaultValue: "private-guard" }
-    const filtered = workspaceV2DocumentSchema.parse({ ...current, components: [
+    const filtered = workspaceDocumentSchema.parse({ ...current, components: [
         { ...current.components[0], pageFilters: [filter] }, current.components[1],
     ] })
     const added = await run(add, filtered)
@@ -259,7 +259,7 @@ test("verified simultaneous removal and chart duplication never rebind a shared 
     const original = { ...current.components[0]!, pageFilters: [
         { id: "control", field: "day", valueType: "text", operator: "eq", label: "日期", defaultValue: "private-guard" },
     ] }
-    const before = workspaceV2DocumentSchema.parse({ ...current, components: [original, { ...original, id: "other" }] })
+    const before = workspaceDocumentSchema.parse({ ...current, components: [original, { ...original, id: "other" }] })
     const redacted = redactFilters(before)
     const doc = redacted.current!
     assert.equal(doc.version, 2)

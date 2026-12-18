@@ -20,9 +20,11 @@ test("workspace counts use shared filters and fixed conditions across all pages 
         type: "table",
         title: "订单",
         queryId: "orders",
-        controls: [
+        pageFilters: [
             { id: "state", label: "状态", field: "fulfillment_state", operator: "eq", valueType: "text" },
             { id: "date", label: "下单日期", field: "placed_day", operator: "range", valueType: "date" },
+        ],
+        controls: [
             { id: "search", label: "订单号", field: "reference_code", operator: "contains", valueType: "text" },
         ],
     }
@@ -31,7 +33,7 @@ test("workspace counts use shared filters and fixed conditions across all pages 
         type: "count",
         title: "订单数",
         queryId: "orders",
-        filtersFrom: { tableId: table.id, controlIds: ["date", "state"] },
+        pageFilters: table.pageFilters,
     }
     const stock = { id: "stock", type: "count", title: "库存记录数", queryId: "inventory" }
     const document = {
@@ -117,9 +119,9 @@ test("a count card intersects its own conditions with the query and shared contr
     }
     const table = {
         id: "orders", type: "table", title: "订单", queryId: query.id,
-        controls: [{ id: "store", label: "门店", field: "store", operator: "eq", valueType: "text" }],
+        pageFilters: [{ id: "store", label: "门店", field: "store", operator: "eq", valueType: "text" }],
     }
-    const total = { id: "all", type: "count", title: "全部", queryId: query.id, filtersFrom: { tableId: table.id, controlIds: ["store"] } }
+    const total = { id: "all", type: "count", title: "全部", queryId: query.id, pageFilters: table.pageFilters }
     const filter = { field: "payment", operator: "eq", value: "pending" }
     const pending = { ...total, id: "pending", title: "待付款", filters: [filter], display: { type: "threshold-alert", props: { threshold: 20 } } }
     const document = { version: 2, title: "门店订单", queries: [query], components: [table, total, pending] }

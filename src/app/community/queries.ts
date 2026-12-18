@@ -3,9 +3,37 @@ import type { DatasourcePreferences, DatasourceSchema } from "@shared/schemas/da
 import { queryOptions, type QueryClient } from "@tanstack/react-query"
 import { getAiProviders } from "@/services/api/ai-settings"
 import { getSources } from "@/services/api/datasources"
-import { getWorkspaces } from "@/services/api/workspaces"
+import { getTrashedWorkspaces, getWorkspaces } from "@/services/api/workspaces"
 
 export const workspaceListQuery = queryOptions({ queryKey: ["live-workspaces"], queryFn: getWorkspaces })
+export const workspaceTrashQuery = queryOptions({ queryKey: ["trashed-workspaces"], queryFn: getTrashedWorkspaces })
+export const workspaceDetailKey = (id: string | null) => ["live-workspace", id] as const
+
+const workspaceChannel = "shuriva.workspace-catalog"
+function refreshWorkspaceLists(client: QueryClient) {
+    return Promise.all([workspaceListQuery, workspaceTrashQuery].map(({ queryKey }) => client.invalidateQueries({ queryKey })))
+}
+
+export function subscribeToWorkspaceChanges(client: QueryClient) {
+    if (typeof BroadcastChannel === "undefined") return
+    const channel = new BroadcastChannel(workspaceChannel)
+    channel.onmessage = event => {
+        const message = event.data
+        if (typeof message?.sender !== "string" || message.sender === sender) return
+        if (typeof message.removedId === "string") void client.resetQueries({ queryKey: workspaceDetailKey(message.removedId) })
+        void refreshWorkspaceLists(client)
+    }
+    return () => channel.close()
+}
+
+export function notifyWorkspaceChanges(client: QueryClient, removedId?: string) {
+    if (typeof BroadcastChannel !== "undefined") {
+        const channel = new BroadcastChannel(workspaceChannel)
+        channel.postMessage({ sender, removedId })
+        channel.close()
+    }
+    return refreshWorkspaceLists(client)
+}
 export const datasourceListQuery = queryOptions({ queryKey: ["live-sources"], queryFn: getSources })
 export const providerListQuery = queryOptions({ queryKey: ["live-ai-providers"], queryFn: getAiProviders, retry: false })
 export const workspaceResultsKey = (datasourceId: string) => ["live-workspace-query", datasourceId] as const
@@ -30,6 +58,7 @@ export function clearWorkspaceSelections(client: QueryClient, id: string) {
 }
 
 export const schemaQueryKey = (id: string) => ["datasource-schema", id] as const
+export const connectionCheckKey = (id: string) => ["source-connection-check", id] as const
 export const grantQueryKey = (id: string, table?: string) => table ? ["sql-grant", id, table] : ["sql-grant", id]
 const sender = Math.random().toString(36)
 
@@ -41,7 +70,8 @@ export function subscribeToSourceChanges(client: QueryClient) {
         if (typeof message?.id !== "string" || message.sender === sender) return
         void client.resetQueries({ queryKey: grantQueryKey(message.id, message.kind === "grant" ? message.table : undefined) })
         if (message.kind === "grant") return
-        if (message.kind === "removed") {
+        if (message.kind === "removed" || message.kind === "connection") {
+            void client.resetQueries({ queryKey: connectionCheckKey(message.id) })
             void client.invalidateQueries({ queryKey: datasourceListQuery.queryKey })
             void client.resetQueries({ queryKey: schemaQueryKey(message.id) })
             resetWorkspaceResults(client, message.id)
@@ -68,7 +98,7 @@ export function updateSourcePreferencesCache(client: QueryClient, source: Public
     notifySourceChange(client, source.id)
 }
 
-type Change = "preferences" | "removed" | "descriptions" | "grant"
+type Change = "preferences" | "removed" | "connection" | "descriptions" | "grant"
 
 export function notifySourceChange(client: QueryClient, id: string, kind: Change = "preferences") {
     // Metadata revisions affect write grants even when a description edit leaves query results valid.
@@ -88,9 +118,13 @@ function broadcast(id: string, kind: Change, table?: string) {
     }
 }
 
-export function refreshSourceContent(client: QueryClient, id: string) {
+export function refreshSourceContent(client: QueryClient, id: string, kind: "preferences" | "connection" = "preferences") {
     // After a replacement or rebind, the previous table list and revision cannot be reused.
     void client.resetQueries({ queryKey: schemaQueryKey(id) })
     resetWorkspaceResults(client, id)
-    notifySourceChange(client, id)
+    if (kind === "connection") {
+        void client.resetQueries({ queryKey: connectionCheckKey(id) })
+        void client.invalidateQueries({ queryKey: datasourceListQuery.queryKey })
+    }
+    notifySourceChange(client, id, kind)
 }

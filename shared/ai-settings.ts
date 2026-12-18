@@ -49,13 +49,6 @@ export function aiModelLabel(id: string): string {
     return Object.hasOwn(MODEL_LABELS, id) ? MODEL_LABELS[id]! : id.slice(0, 80).replace(/[\uD800-\uDBFF]$/, "")
 }
 
-/** Legacy configurations retain their selected model. Additional presets start disabled. */
-export function initialAiModels(provider: AiProvider, savedModel?: string): AiModel[] {
-    const ids: string[] = [...AI_PROVIDER_PRESETS[provider].models]
-    if (savedModel && !ids.includes(savedModel)) ids.push(savedModel)
-    return ids.map((id) => ({
-        id,
-        label: aiModelLabel(id),
-        enabled: savedModel === undefined || id === savedModel,
-    }))
+export function initialAiModels(provider: AiProvider): AiModel[] {
+    return AI_PROVIDER_PRESETS[provider].models.map((id) => ({ id, label: aiModelLabel(id), enabled: true }))
 }

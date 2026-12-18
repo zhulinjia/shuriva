@@ -12,9 +12,19 @@ export default async function tableHistory(page, origin) {
     assert.equal(update.status(), 200, await update.text())
     await page.reload()
     await page.getByRole("cell", { name: "Alpha" }).waitFor()
+    const layout = page.waitForResponse(endpoint + "/versions/preview")
+    const query = page.waitForResponse((response) => response.url() === endpoint + "/versions/query"
+        && response.request().headers()["x-shuriva-page-info"] === "1")
     await button("版本历史").click()
     const history = page.getByRole("dialog", { name: "版本历史" })
     await history.getByRole("cell", { name: "Alpha" }).waitFor()
+    assert.deepEqual((await (await layout).json()).displayColumns, [])
+    const response = await query
+    const readId = response.request().headers()["x-shuriva-version-read"]
+    assert.ok(readId)
+    const { versionDisplay } = await response.json()
+    assert.equal(versionDisplay.readId, readId)
+    assert.deepEqual(versionDisplay.columns, [])
     assert.equal(await history.getByRole("button", { name: "自动刷新" }).count(), 0)
     assert.equal(await history.getByRole("button", { name: "立即刷新" }).count(), 0)
     const reads = []

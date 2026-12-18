@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { matchesPlan, redundantViews } from "../../server/ai/edit-result.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
-const before = workspaceV2DocumentSchema.parse({
+const before = workspaceDocumentSchema.parse({
     version: 2, title: "图表",
     queries: [{ id: "q", datasourceId: randomUUID(), table: "data", fields: ["date", "n"] }],
     components: [
@@ -14,7 +14,7 @@ const before = workspaceV2DocumentSchema.parse({
 })
 const line = before.components[0]!
 const table = before.components[1]!
-const after = workspaceV2DocumentSchema.parse({ ...before, components: [line, { ...line, id: "bar", chartType: "bar" }, table] })
+const after = workspaceDocumentSchema.parse({ ...before, components: [line, { ...line, id: "bar", chartType: "bar" }, table] })
 const plan = { actions: [{ kind: "addView" as const, targetId: "line", chartType: "bar" as const }] }
 test("a repeated view cannot hide omitted work in a multi-action plan", () => {
     const duplicate = { ...before, components: [...before.components, { ...line, id: "duplicate" }] }
@@ -25,9 +25,21 @@ test("a repeated view cannot hide omitted work in a multi-action plan", () => {
 
 test("a detail drawer does not create an extra position in a planned move", () => {
     const drawer = { id: "details", type: "detail" as const, title: "详情", queryId: "q", rowFrom: { componentId: "table", keyField: "date" } }
-    const current = workspaceV2DocumentSchema.parse({ ...before, components: [line, drawer, table] })
-    const moved = workspaceV2DocumentSchema.parse({ ...before, components: [table, drawer, line] })
+    const current = workspaceDocumentSchema.parse({ ...before, components: [line, drawer, table] })
+    const moved = workspaceDocumentSchema.parse({ ...before, components: [table, drawer, line] })
     assert.ok(matchesPlan(current, moved, { actions: [{ kind: "move", targetId: "line" }] }))
+})
+
+test("an independent detail cannot become a drawer of an existing table", () => {
+    const detail = { id: "single", type: "detail", title: "详情", queryId: "q" }
+    const attached = { ...detail, rowFrom: { componentId: "table", keyField: "date" } }
+    const standalone = workspaceDocumentSchema.parse({ ...before, components: [line, table, detail] })
+    const drawer = workspaceDocumentSchema.parse({ ...before, components: [line, table, attached] })
+    const add = { kind: "add" as const, outputs: ["detail" as const] }
+    assert.ok(matchesPlan(before, standalone, { actions: [add] }))
+    assert.ok(!matchesPlan(before, drawer, { actions: [add] }))
+    const chartOnly = workspaceDocumentSchema.parse({ ...before, components: [line] })
+    assert.ok(matchesPlan(chartOnly, drawer, { actions: [{ kind: "add", outputs: ["table", "detail"] }] }))
 })
 
 test("the final graph must preserve the original display, data and unrelated settings", () => {
@@ -35,10 +47,10 @@ test("the final graph must preserve the original display, data and unrelated set
     const bar = after.components[1]!
     for (const components of [[bar, table], [line, bar], [table, line, bar], [line, { ...bar, chartType: "line" }, table],
         [line, bar, { ...table, title: "changed" }], [line, bar, table, { ...bar, id: "another" }]]) {
-        assert.ok(!matchesPlan(before, workspaceV2DocumentSchema.parse({ ...after, components }), plan))
+        assert.ok(!matchesPlan(before, workspaceDocumentSchema.parse({ ...after, components }), plan))
     }
     const other = { ...before.queries[0]!, id: "other" }
-    const duplicate = workspaceV2DocumentSchema.parse({ ...after, queries: [...after.queries, other],
+    const duplicate = workspaceDocumentSchema.parse({ ...after, queries: [...after.queries, other],
         components: [line, table, { ...bar, queryId: other.id }] })
     assert.ok(!matchesPlan(before, duplicate, plan))
     assert.ok(!matchesPlan(before, duplicate, { actions: [{ kind: "add", outputs: ["bar"] }] }))
@@ -81,7 +93,7 @@ test("a layout change cannot substitute for an update or change another target, 
         [{ kind: "layout" as const, targetIds: ["line"] }]]) assert.ok(!matchesPlan(before, resize, { actions }))
     assert.ok(matchesPlan(before, resize, { actions: [{ kind: "layout", targetIds: ["table"] }] }))
     assert.ok(!matchesPlan(before, after, { actions: [{ kind: "update", targetId: "table", aspect: "presentation" }, { kind: "add", outputs: ["bar"] }] }))
-    const extra = workspaceV2DocumentSchema.parse({ ...after,
+    const extra = workspaceDocumentSchema.parse({ ...after,
         components: [...after.components, { id: "metric", type: "metric", title: "数量", queryId: "q", field: "n" }] })
     assert.ok(!matchesPlan(before, extra, { actions: [{ kind: "add", outputs: ["bar"] }] }))
     assert.ok(matchesPlan(before, extra, { actions: [{ kind: "add", count: 2, outputs: ["bar", "metric"] }] }))
@@ -107,7 +119,7 @@ test("layout, presentation, query and rebinding each require their own effect an
     assert.ok(!matchesPlan(before, width, { actions: [
         { kind: "layout", targetIds: ["line"] }, { kind: "layout", targetIds: ["table"] },
     ] }))
-    const solo = workspaceV2DocumentSchema.parse({ ...before, components: [table] })
+    const solo = workspaceDocumentSchema.parse({ ...before, components: [table] })
     const limited = { ...solo, queries: [{ ...solo.queries[0]!, limit: 7 }] }
     const binding = { kind: "update" as const, targetId: "table", aspect: "binding" as const }
     assert.ok(!matchesPlan(solo, limited, { actions: [binding] }))
@@ -115,7 +127,7 @@ test("layout, presentation, query and rebinding each require their own effect an
     assert.ok(matchesPlan(solo, limited, { actions: [query] }))
     assert.ok(!matchesPlan(solo, { ...limited, components: [{ ...table, title: "changed" }] }, { actions: [query] }))
     const count = { type: "count" as const, id: "total", queryId: "q", title: "总数" }
-    const card = workspaceV2DocumentSchema.parse({ ...solo, components: [count] })
+    const card = workspaceDocumentSchema.parse({ ...solo, components: [count] })
     const filtered = { ...card, components: [{ ...count, filters: [{ field: "date", operator: "eq" as const, value: "changed" }] }] }
     assert.ok(matchesPlan(card, filtered, { actions: [{ kind: "update", targetId: "total", aspect: "countFilters" }] }))
     assert.ok(!matchesPlan(card, filtered, { actions: [{ kind: "update", targetId: "total", aspect: "presentation" }] }))
@@ -124,8 +136,8 @@ test("layout, presentation, query and rebinding each require their own effect an
 test("mixed additions must preserve the original chart units, dates and labels", () => {
     const display = { valueFormat: { format: "currency", scale: "cents", currency: "CNY" }, xFormat: { format: "date" },
         fieldLabels: [{ field: "n", label: "金额" }] }
-    const original = workspaceV2DocumentSchema.parse({ ...before, components: [{ ...line, ...display }, table] })
-    const mixed = (patch: object) => workspaceV2DocumentSchema.parse({ ...original, components: [
+    const original = workspaceDocumentSchema.parse({ ...before, components: [{ ...line, ...display }, table] })
+    const mixed = (patch: object) => workspaceDocumentSchema.parse({ ...original, components: [
         ...original.components, { ...after.components[1], ...display, ...patch },
         { type: "metric", id: "sum", title: "总量", queryId: "q", field: "n" },
     ] })
@@ -145,4 +157,36 @@ test("a workspace rename cannot rewrite other metadata, data or components", () 
     assert.ok(!matches({ ...title, description: "超出范围" }))
     assert.ok(!matches({ ...title, queries: [{ ...before.queries[0]!, limit: 2 }] }))
     assert.ok(!matches({ ...title, components: [line, { ...table, title: "额外改动" }] }))
+})
+
+test("generic document matching requires a verifier for every planned action", () => {
+    const add = { kind: "add" as const, outputs: ["bar" as const] }
+    assert.ok(matchesPlan(before, after, { actions: [add] }))
+    assert.ok(!matchesPlan(before, after, { actions: [{ ...add, count: 2 }] }))
+    for (const action of [
+        { kind: "subview", targetId: "line", mode: "dialog" },
+        { kind: "tableColumns", targetId: "table", language: "zh" },
+        { kind: "removeAction", targetId: "table", actionId: "unknown" },
+        { kind: "update", targetId: "unknown", aspect: "presentation" },
+    ] as const) assert.ok(!matchesPlan(before, after, { actions: [action, add] }))
+})
+
+test("appending fields preserves sibling counts independently for each query in either plan order", () => {
+    function document(append: boolean) {
+        const queries = ["one", "two"].map(id => ({ ...before.queries[0]!, id, table: id, fields: append ? ["date", "n"] : ["date"] }))
+        const components = queries.flatMap(({ id }) => [
+            { type: "table", id, queryId: id, title: id, ...(append ? { columns: [{ field: "n", label: "数量" }] } : {}),
+                controls: [{ id: "day", label: "日期", field: "date", operator: "eq", valueType: "text" }] },
+            { type: "count", id: id + "Count", queryId: id + "Source", title: "总数" },
+        ])
+        const counts = queries.map(q => ({ ...q, id: q.id + "Source", fields: ["date"] }))
+        return workspaceDocumentSchema.parse({ ...before, queries: [...queries, ...counts], components })
+    }
+    const base = document(false)
+    const result = document(true)
+    const actions = base.queries.slice(0, 2).map(({ id }) => ({ kind: "update" as const, aspect: "appendFields" as const, targetId: id }))
+    assert.ok(matchesPlan(base, result, { actions }))
+    assert.ok(matchesPlan(base, result, { actions: [...actions].reverse() }))
+    assert.ok(!matchesPlan(base, result, { actions: actions.slice(0, 1) }))
+    assert.ok(!matchesPlan(base, { ...result, queries: result.queries.map(q => ({ ...q, limit: 7 })) }, { actions }))
 })

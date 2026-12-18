@@ -22,7 +22,7 @@ export function useTransformDisplay(
     const register = useContext(PreviewLeases)
     const workspace = scope.kind === "draft" ? scope.baseline?.id : scope.version.id
     const history = scope.kind === "version"
-    const component = document.version === 2 ? document.components.find((item) => item.id === componentId) : undefined
+    const component = document.components.find((item) => item.id === componentId)
     const bindings = component && "transforms" in component ? component.transforms : undefined
     const query = bindings && component && "queryId" in component ? document.queries.find((item) => item.id === component.queryId) : undefined
     const confirmed = history && !!read && permission === read

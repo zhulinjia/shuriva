@@ -8,11 +8,7 @@ export const countSchema = z.strictObject({
     type: z.literal("count"),
     title: componentTitle,
     queryId: identifier,
-    filters: fixedFiltersSchema.optional().describe("仅此计数卡使用的固定条件，与查询固定条件及共享控件同时生效。"),
-    filtersFrom: z.strictObject({
-        tableId: identifier,
-        controlIds: z.array(identifier).min(1).max(8),
-    }).optional().describe("引用同一查询的表格 ID 和要共同应用的筛选控件 ID。"),
+    filters: fixedFiltersSchema.optional().describe("仅此计数卡使用的固定条件，与查询固定条件及页面筛选同时生效。"),
 })
 
 export function makeCountBlockSchema(display: z.ZodType<CountDisplayConfig>) {

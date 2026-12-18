@@ -1,7 +1,7 @@
 import type Database from "better-sqlite3"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
-import { storedWorkspaceDocumentSchema } from "./schemas/stored-document.js"
+import { storedWorkspaceDocumentSchema } from "../../shared/schemas/workspace-response.js"
 
 /** Called inside the storage migration transaction, including for pre-index backups. */
 export function installWorkspaceReferences(db: Database.Database): void {
@@ -51,6 +51,9 @@ export class WorkspaceReferenceIndex {
 
     record(id: string, document: WorkspaceDocument) {
         this.#clear.run(id)
+        for (const action of document.apiActions ?? []) {
+            this.#insert.run(id, action.datasourceId, action.operationId, null)
+        }
         for (const query of document.queries) {
             const aliases = [...(query.lookup?.fields ?? []), ...(query.aggregates ?? [])]
             if (query.timeBucket) aliases.push(query.timeBucket)
@@ -90,6 +93,26 @@ export class WorkspaceReferenceIndex {
 
     usesDatasource(datasourceId: string): boolean {
         return this.read(() => Boolean(this.#db.prepare("SELECT 1 FROM workspace_references WHERE datasource_id = ? LIMIT 1").get(datasourceId)))
+    }
+
+    // Include recycled workspaces. A restored document may have a stale directory summary.
+    connectionImpact(datasourceId: string) {
+        type Reference = { id: string; title: string; revision: number; trashedAt: string | null }
+        return this.read(() => this.#db.prepare<[string], Reference>(`
+            SELECT w.id, json_extract(w.document,'$.title') AS title, w.revision, o.trashed_at AS trashedAt
+            FROM workspaces w LEFT JOIN workspace_organization o ON o.id=w.id
+            WHERE w.id IN (SELECT workspace_id FROM workspace_references WHERE datasource_id=?)
+            ORDER BY o.trashed_at IS NOT NULL, w.id
+        `).all(datasourceId).map(({ trashedAt, ...entry }) => trashedAt ? { ...entry, trashedAt } : entry))
+    }
+
+    activePage(datasourceId: string, cursor: number, limit: number) {
+        return this.read(() => this.#db.prepare<[number, string, number], { id: string; cursor: number }>(`
+            SELECT w.id, w.rowid AS cursor FROM workspaces w LEFT JOIN workspace_organization o ON o.id=w.id
+            WHERE w.rowid>? AND o.trashed_at IS NULL AND EXISTS (
+                SELECT 1 FROM workspace_references r WHERE r.workspace_id=w.id AND r.datasource_id=?
+            ) ORDER BY w.rowid LIMIT ?
+        `).all(cursor, datasourceId, limit))
     }
 
     lookupAliases(datasourceId: string) {

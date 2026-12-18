@@ -1,6 +1,7 @@
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { Maximize2, Minimize2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { CloseOnEdit } from "./edit-target"
 
 // Expand in place so a resize preserves selection, column overrides and keyboard focus.
 // Keep body-level portals available for the filter, detail and settings dialogs.
@@ -55,12 +56,12 @@ export function BlockViewport({ title, kind, children }: { title: string; kind: 
                 ? "fixed inset-0 z-40 flex min-w-0 flex-col overflow-auto bg-card [&>.isolate]:min-h-48 [&>.isolate]:flex-1 [&>.isolate>[data-slot=table-container]]:h-full [&>.isolate>[data-slot=table-container]]:max-h-full"
                 : "min-w-0 rounded-lg border bg-card"}
         >
-            {children(
+            <CloseOnEdit close={() => setExpanded(false)}>{children(
                 <Button ref={trigger} type="button" size="icon-sm" variant="ghost" title={label} aria-label={label}
                     aria-pressed={expanded} onClick={toggle}>
                     {expanded ? <Minimize2 /> : <Maximize2 />}
                 </Button>, expanded,
-            )}
+            )}</CloseOnEdit>
         </section>
     )
 }

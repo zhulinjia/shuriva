@@ -5,9 +5,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
+import { DatabaseLedger } from "../../server/actions/database-ledger.js"
 import { CreateOperations } from "../../server/create-operation.js"
 import { SecretCodec } from "../../server/secrets.js"
 import { createStorage } from "../../server/storage.js"
+import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { WorkspaceHistory } from "../../server/workspaces/history.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
@@ -42,11 +44,116 @@ test("unversioned instances compact old responses and preserve legitimate replay
     for (let iteration = 0; iteration < 2; iteration++) {
         const storage = createStorage(dir)
         try {
-            assert.equal(storage.db.pragma("user_version", { simple: true }), 7)
+            assert.equal(storage.db.pragma("user_version", { simple: true }), 10)
             const operations = new CreateOperations(storage)
             assert.deepEqual(operations.begin("workspace", key, document).replay(), saved)
             assert.throws(() => operations.begin("workspace", gone, document).replay(), { reason: "creation_removed" })
             assert.equal(storage.db.prepare("SELECT 1 FROM create_receipts WHERE response LIKE '%Records%'").get(), undefined)
+        } finally { storage.close() }
+    }
+})
+
+test("v7 instances install the API dispatch ledger without touching existing workspace rows", t => {
+    const { dir } = archive(t)
+    const id = randomUUID()
+    const original = createStorage(dir)
+    const document = JSON.stringify(documentFor(randomUUID()))
+    try {
+        original.db.exec("DROP TABLE api_dispatch; PRAGMA user_version = 7;")
+        original.db.prepare("INSERT INTO workspaces VALUES(?, ?, 2, ?)").run(id, document, new Date().toISOString())
+    } finally { original.close() }
+    const storage = createStorage(dir)
+    try {
+        assert.equal(storage.db.pragma("user_version", { simple: true }), 10)
+        assert.deepEqual(storage.db.prepare("SELECT document, revision FROM workspaces WHERE id=?").get(id),
+            { document, revision: 2 })
+        assert.equal(storage.db.prepare("SELECT 1 FROM api_dispatch").get(), undefined)
+    } finally { storage.close() }
+})
+
+test("v9 installs the directory without rewriting workspaces and preserves trash across restarts", t => {
+    const { dir } = archive(t)
+    const original = createStorage(dir)
+    const document = workspaceDocumentSchema.parse(documentFor(randomUUID()))
+    const saved = new WorkspaceStore(original).create(document)
+    try {
+        original.db.exec("DROP TABLE workspace_organization; PRAGMA user_version = 9;")
+    } finally { original.close() }
+    const migrated = createStorage(dir)
+    try {
+        const store = new WorkspaceStore(migrated)
+        const [row] = store.summaries()
+        assert.equal(row?.favorite, false)
+        assert.equal(row?.organizationRevision, 0)
+        assert.deepEqual(store.requireWorkspace(saved.id).document, document)
+        store.write(() => store.manage(saved.id, { revision: 1, organizationRevision: 0, action: "trash" }))
+    } finally { migrated.close() }
+    const reopened = createStorage(dir)
+    try {
+        const store = new WorkspaceStore(reopened)
+        assert.deepEqual(store.summaries(), [])
+        assert.equal(store.summaries(true)[0]?.revision, 2)
+        store.write(() => store.manage(saved.id, { revision: 2, organizationRevision: 1, action: "restore" }))
+        assert.deepEqual(store.requireWorkspace(saved.id).document, document)
+    } finally { reopened.close() }
+})
+
+test("the executor table is upgraded once without guessing an active receipt owner", t => {
+    const { dir } = archive(t)
+    const original = createStorage(dir)
+    try {
+        new DatabaseLedger(original).recover()
+        original.db.exec(`
+            ALTER TABLE database_executors DROP COLUMN instance;
+            INSERT INTO database_approvals(id,actor,secret,source,operation,target,signature,count,state,created,expires,updated)
+                VALUES ('job','a','b','source','insert','target','signature',1,'executing',0,0,0);
+            INSERT INTO database_executors(approval,pid) VALUES ('job', 2147483647);
+            PRAGMA user_version = 8;
+        `)
+    } finally { original.close() }
+    for (let n = 0; n < 2; n++) {
+        const storage = createStorage(dir)
+        try {
+            const ledger = new DatabaseLedger(storage)
+            ledger.recover()
+            assert.equal(ledger.usesDatasource("source"), true)
+            const task = storage.db.prepare("SELECT state, instance, pid FROM database_approvals JOIN database_executors ON approval=id").get()
+            assert.deepEqual(task, { state: "executing", instance: null, pid: 2147483647 })
+        } finally { storage.close() }
+    }
+})
+
+test("a restored catalog rechecks cached availability and references without changing any document", t => {
+    const { dir } = archive(t)
+    const source = randomUUID()
+    const current = documentFor(source)
+    const cases = [
+        { id: randomUUID(), document: current, unavailable: false },
+        { id: randomUUID(), document: { ...current, version: 1 }, unavailable: true },
+        { id: randomUUID(), document: { ...current, components: [{ ...current.components[0], computed: [] }] }, unavailable: true },
+    ]
+    const original = createStorage(dir)
+    try {
+        for (const { id, document, unavailable } of cases) {
+            original.db.prepare("INSERT INTO workspaces VALUES(?, ?, 3, ?)").run(id, JSON.stringify(document), new Date().toISOString())
+            original.db.prepare("INSERT INTO workspace_summaries VALUES(?, ?)").run(id, JSON.stringify({ unavailable: !unavailable }))
+        }
+        original.db.exec("DELETE FROM pending_workspace_references; PRAGMA user_version = 8;")
+    } finally { original.close() }
+    for (let open = 0; open < 2; open++) {
+        const storage = createStorage(dir)
+        try {
+            const store = new WorkspaceStore(storage)
+            const entries = store.summaries()
+            assert.equal(entries.length, cases.length)
+            for (const { id, document, unavailable } of cases) {
+                assert.equal(entries.find(item => item.id === id)?.unavailable, unavailable)
+                if (unavailable) assert.throws(() => store.requireWorkspace(id), { reason: "workspace_document_unavailable" })
+                else assert.equal(store.requireWorkspace(id).document.title, current.title)
+                assert.deepEqual(storage.db.prepare("SELECT document, revision FROM workspaces WHERE id=?").get(id),
+                    { document: JSON.stringify(document), revision: 3 })
+            }
+            assert.throws(() => store.usesDatasource(source), { reason: "workspace_document_unavailable" })
         } finally { storage.close() }
     }
 })

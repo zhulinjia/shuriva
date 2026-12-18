@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../../shared/schemas/workspace.js"
 
-type Document = Extract<WorkspaceDocument, { version: 2 }>
-
 // Batch-local names may overlap names the model could not see. Rebind only
 // references within the validated addition, never an existing component.
 function allocate(existing: { id: string }[], added: { id: string }[]) {
@@ -19,22 +17,22 @@ function allocate(existing: { id: string }[], added: { id: string }[]) {
     return ids
 }
 
-function panels(document: Document) {
+function panels(document: WorkspaceDocument) {
     return document.components.flatMap(item => item.type !== "placeholder" && item.panel ? [item.panel] : [])
 }
 
-function pageFilters(document: Document) {
+function pageFilters(document: WorkspaceDocument) {
     return document.components.flatMap(item => item.type === "placeholder" ? [] : item.pageFilters ?? [])
 }
 
 /** Both documents have already passed their own scope checks. Keep the saved
  * graph intact and validate the combined limits and references before delivery. */
 export function mergeInsertion(original: WorkspaceDocument | undefined, batch: WorkspaceDocument, placement: "start" | "end") {
-    if (original?.version !== 2 || batch.version !== 2 || batch.actions?.length || batch.sqlActions?.length) return
+    if (!original || batch.actions?.length || batch.sqlActions?.length) return
     // Check closure before looking up IDs. A reference that only exists in the original
     // must fail even if the final combined document could otherwise resolve it.
     const parsed = workspaceDocumentSchema.safeParse(batch)
-    if (!parsed.success || parsed.data.version !== 2) return
+    if (!parsed.success) return
     const added = parsed.data
     const queryIds = allocate(original.queries, added.queries)
     const componentIds = allocate(original.components, added.components)
@@ -53,11 +51,6 @@ export function mergeInsertion(original: WorkspaceDocument | undefined, batch: W
         item.queryId = queryIds.get(item.queryId)!
         if (item.panel) item.panel.id = panelIds.get(item.panel.id)!
         for (const control of item.pageFilters ?? []) control.id = filterIds.get(control.id)!
-        if ((item.type === "count" || item.type === "metric") && item.kpi?.openPanel) {
-            item.kpi.openPanel = panelIds.get(item.kpi.openPanel)!
-        }
-        if (item.type === "count" && item.filtersFrom) item.filtersFrom.tableId = componentIds.get(item.filtersFrom.tableId)!
-        if (item.type === "chart" && item.links) item.links = item.links.map((id) => componentIds.get(id)!)
     }
     const merged = workspaceDocumentSchema.safeParse({
         ...original, queries: [...original.queries, ...added.queries],

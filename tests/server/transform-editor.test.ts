@@ -5,7 +5,7 @@ import { resolveQueryTable } from "../../server/datasources/query-binding.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { transformFingerprint } from "../../server/workspaces/transform-policy.js"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL, type TransformSpec } from "../../shared/schemas/browser-transform.js"
-import { workspaceV2DocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { assistantInput } from "../fixtures/assistant-input.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
@@ -13,7 +13,7 @@ test("assistant verifies editor descriptors against the saved revision before mo
     const { app, storage, login, createSource, createSqliteFile } = await createFixture(t)
     const cookie = await login()
     const datasourceId = await createSource(cookie, "空表", createSqliteFile("empty", []))
-    const plain = workspaceV2DocumentSchema.parse({ ...documentFor(datasourceId), version: 2 })
+    const plain = workspaceDocumentSchema.parse({ ...documentFor(datasourceId), version: 2 })
     const component = plain.components[0]
     const query = plain.queries[0]!
     assert.ok(component?.type === "table")
@@ -25,7 +25,7 @@ test("assistant verifies editor descriptors against the saved revision before mo
     const bindingFingerprint = transformFingerprint(component, query, spec, "sqlite", projection)
     const digest = createHash("sha256").update("editor-test").digest("base64url")
     const binding = { ...spec, id: randomUUID(), bindingFingerprint, digest }
-    const bound = workspaceV2DocumentSchema.parse({ ...plain, components: [{ ...component, transforms: [binding] }] })
+    const bound = workspaceDocumentSchema.parse({ ...plain, components: [{ ...component, transforms: [binding] }] })
     const store = new WorkspaceStore(storage)
     const saved = store.create(bound)
     const unbound = store.create(plain)
@@ -48,12 +48,12 @@ test("assistant verifies editor descriptors against the saved revision before mo
     await check("ai_provider_not_configured", plain, unbound, "")
     await check("ai_provider_not_configured", { ...bound, title: "本地改名" }, saved)
     await check("workspace_transform_change", bound)
-    for (const version of ["", "1", "2", "3"]) await check("workspace_transform_protocol", bound, saved, version)
+    for (const version of ["", "1", "2", "3", "4"]) await check("workspace_transform_protocol", bound, saved, version)
     await check("workspace_transform_change", bound, unbound)
     await check("workspace_transform_change", plain, saved)
     await check("workspace_revision_conflict", bound, { ...saved, revision: saved.revision + 1 })
     for (const patch of [{ id: randomUUID() }, { digest: "A".repeat(43) }, { bindingFingerprint: "B".repeat(43) }]) {
-        const forged = workspaceV2DocumentSchema.parse({
+        const forged = workspaceDocumentSchema.parse({
             ...plain, components: [{ ...component, transforms: [{ ...binding, ...patch }] }],
         })
         await check("workspace_transform_change", forged, saved)

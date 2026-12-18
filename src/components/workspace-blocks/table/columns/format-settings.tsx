@@ -48,7 +48,7 @@ function FormatControls({ column, query, update }: { column: Column; query: Work
                     </NativeSelect>
                 </div>
             )}
-            {["date", "datetime"].includes(format) && (
+            {["date", "datetime", "datetimeMinute"].includes(format) && (
                 <NativeSelect aria-label="时区" size="sm" value={options.timeZone ?? "UTC"}
                     onChange={(e) => update({ timeZone: e.target.value as Column["timeZone"] })}>
                     {tableTimeZones.map((zone) => <option key={zone} value={zone}>{zone === "local" ? "本机时区" : zone}</option>)}
@@ -58,19 +58,22 @@ function FormatControls({ column, query, update }: { column: Column; query: Work
     )
 }
 
-export function FormatSettings({ column, columns, query, result, formula, onSave, scripted }: {
-    column: Column; query: WorkspaceQuery; result: BlockResult; onSave: (patch: Patch) => void
-    columns: readonly Column[]
-    formula?: DisplayFormulaTools
-    scripted?: boolean
-}) {
+type FormatEntry = {
+    value: string
+    label: string
+    color: TableTone
+    op: Operator
+    row: boolean
+    mode: "rule" | "map"
+}
+
+function useFormatDraft(column: Column, query: WorkspaceQuery, scripted: boolean | undefined, onSave: (patch: Patch) => void) {
     const [patch, setPatch] = useState<Patch>({})
-    const [value, setValue] = useState("")
-    const [label, setLabel] = useState("")
-    const [color, setColor] = useState<TableTone>("blue")
-    const [op, setOp] = useState<Operator>("eq")
-    const [row, setRow] = useState(false)
-    const [mode, setMode] = useState<"rule" | "map">("map")
+    const [entry, setEntry] = useState<FormatEntry>({ value: "", label: "", color: "blue", op: "eq", row: false, mode: "map" })
+    const { value, label, color, op, row, mode } = entry
+    function change(changes: Partial<FormatEntry>) {
+        setEntry(previous => ({ ...previous, ...changes }))
+    }
     const [message, setMessage] = useState("")
     const current = { ...column, ...patch }
     const { format = "plain", dictionary = [], rules = [], ...options } = current
@@ -92,9 +95,73 @@ export function FormatSettings({ column, columns, query, result, formula, onSave
             const condition = noValue ? { operator: op } : { operator: op, value: op === "withinDays" ? Number(value) : value }
             update({ rules: [...rules, { when: [condition], color, scope: row ? "row" : "cell" }] })
         }
-        setValue("")
-        setLabel("")
+        change({ value: "", label: "" })
     }
+    function save() {
+        if (value || label) return setMessage("还有未添加的内容，请先添加或清空。")
+        if (patch.label !== undefined && !patch.label.trim()) return setMessage("标题不能只包含空格。")
+        if (!compatibleScale(current) || !supportsColumnFormat(query, current)) {
+            return setMessage("请为当前统计字段选择适用的显示格式和单位。")
+        }
+        onSave(scripted ? patch : { format, ...patch })
+        setPatch({})
+    }
+    return {
+        current, options, message, dirty: !!Object.keys(patch).length, update, save,
+        entries: { entry, change, add, rules, dictionary, update },
+    }
+}
+
+function FormatEntries({ entry, change, add, rules, dictionary, update }: ReturnType<typeof useFormatDraft>["entries"]) {
+    const { value, label, color, op, row, mode } = entry
+    return (
+        <>
+            <div className="flex gap-2">
+                <Button size="sm" variant={mode === "map" ? "secondary" : "ghost"} onClick={() => change({ mode: "map" })}>字典映射</Button>
+                <Button size="sm" variant={mode === "rule" ? "secondary" : "ghost"} onClick={() => change({ mode: "rule" })}>条件格式</Button>
+            </div>
+            {mode === "map" ? dictionary.map((item, index) => (
+                <div key={index} className="flex items-center justify-between gap-2">
+                    <span className="min-w-0 wrap-anywhere">{String(item.value)} → {item.label} {item.color && colors[item.color]}</span>
+                    <Button size="xs" variant="ghost" onClick={() => update({ dictionary: dictionary.filter((_, i) => i !== index) })}>移除</Button>
+                </div>
+            )) : rules.map((item, index) => (
+                <div key={index} className="flex items-center justify-between gap-2">
+                    <span className="min-w-0 wrap-anywhere">{item.when.map((c) =>
+                        [c.field, operators[c.operator as Operator] ?? c.operator, c.compareField ?? c.value ?? c.values?.join("、")]
+                            .join(" ")).join(item.join === "or" ? " 或 " : " 且 ")} · {item.scope === "row" && "整行"}{colors[item.color]}</span>
+                    <Button size="xs" variant="ghost" onClick={() => update({ rules: rules.filter((_, i) => i !== index) })}>移除</Button>
+                </div>
+            ))}
+            {mode === "rule" && <div className="flex items-center justify-between">
+                <NativeSelect aria-label="规则条件" size="sm" value={op} onChange={(e) => change({ op: e.target.value as Operator })}>
+                    {Object.entries(operators).map(([id, text]) => <option value={id} key={id}>{text}</option>)}
+                </NativeSelect>
+                <label className="flex items-center gap-1"><input type="checkbox" checked={row} onChange={(e) => change({ row: e.target.checked })} />整行高亮</label>
+            </div>}
+            {(mode === "map" || !["isEmpty", "expired"].includes(op)) && (
+                <Input aria-label="匹配原值" placeholder={mode === "map" ? "原值" : "条件值"} value={value} maxLength={400}
+                    onChange={(e) => change({ value: e.target.value })} />
+            )}
+            {mode === "map" && <Input aria-label="显示文字" placeholder="显示文字" maxLength={120} value={label}
+                onChange={(e) => change({ label: e.target.value })} />}
+            <div className="flex items-center justify-between">
+                <NativeSelect size="sm" aria-label="颜色" value={color} onChange={(e) => change({ color: e.target.value as TableTone })}>
+                    {tableTones.map((tone) => <option key={tone} value={tone}>{colors[tone]}</option>)}
+                </NativeSelect>
+                <Button size="sm" variant="outline" onClick={add}>{mode === "map" ? "添加映射" : "添加规则"}</Button>
+            </div>
+        </>
+    )
+}
+
+export function FormatSettings({ column, columns, query, result, formula, onSave, scripted }: {
+    column: Column; query: WorkspaceQuery; result: BlockResult; onSave: (patch: Patch) => void
+    columns: readonly Column[]
+    formula?: DisplayFormulaTools
+    scripted?: boolean
+}) {
+    const { current, options, message, dirty, update, save, entries } = useFormatDraft(column, query, scripted, onSave)
     return (
         <details className="col-span-2 min-w-0 border-t pt-2">
             <summary className="cursor-pointer py-1 font-medium">表头与格式</summary>
@@ -113,52 +180,10 @@ export function FormatSettings({ column, columns, query, result, formula, onSave
                     <FormatControls column={current} query={query} update={update} />
                     {!result.versionDisplay && <DisplayRuleSettings column={column} columns={columns} query={query} result={result} formula={formula}
                         onApply={(displayPlan) => onSave({ displayPlan })} />}
-                    <div className="flex gap-2">
-                        <Button size="sm" variant={mode === "map" ? "secondary" : "ghost"} onClick={() => setMode("map")}>字典映射</Button>
-                        <Button size="sm" variant={mode === "rule" ? "secondary" : "ghost"} onClick={() => setMode("rule")}>条件格式</Button>
-                    </div>
-                    {mode === "map" ? dictionary.map((item, index) => (
-                        <div key={index} className="flex items-center justify-between gap-2">
-                            <span className="min-w-0 wrap-anywhere">{String(item.value)} → {item.label} {item.color && colors[item.color]}</span>
-                            <Button size="xs" variant="ghost" onClick={() => update({ dictionary: dictionary.filter((_, i) => i !== index) })}>移除</Button>
-                        </div>
-                    )) : rules.map((item, index) => (
-                        <div key={index} className="flex items-center justify-between gap-2">
-                            <span className="min-w-0 wrap-anywhere">{item.when.map((c) =>
-                                [c.field, operators[c.operator as Operator] ?? c.operator, c.compareField ?? c.value ?? c.values?.join("、")]
-                                    .join(" ")).join(item.join === "or" ? " 或 " : " 且 ")} · {item.scope === "row" && "整行"}{colors[item.color]}</span>
-                            <Button size="xs" variant="ghost" onClick={() => update({ rules: rules.filter((_, i) => i !== index) })}>移除</Button>
-                        </div>
-                    ))}
-                    {mode === "rule" && <div className="flex items-center justify-between">
-                        <NativeSelect aria-label="规则条件" size="sm" value={op} onChange={(e) => setOp(e.target.value as Operator)}>
-                            {Object.entries(operators).map(([id, text]) => <option value={id} key={id}>{text}</option>)}
-                        </NativeSelect>
-                        <label className="flex items-center gap-1"><input type="checkbox" checked={row} onChange={(e) => setRow(e.target.checked)} />整行高亮</label>
-                    </div>}
-                    {(mode === "map" || !["isEmpty", "expired"].includes(op)) && (
-                        <Input aria-label="匹配原值" placeholder={mode === "map" ? "原值" : "条件值"} value={value} maxLength={400}
-                            onChange={(e) => setValue(e.target.value)} />
-                    )}
-                    {mode === "map" && <Input aria-label="显示文字" placeholder="显示文字" maxLength={120} value={label}
-                        onChange={(e) => setLabel(e.target.value)} />}
-                    <div className="flex items-center justify-between">
-                        <NativeSelect size="sm" aria-label="颜色" value={color} onChange={(e) => setColor(e.target.value as TableTone)}>
-                            {tableTones.map((tone) => <option key={tone} value={tone}>{colors[tone]}</option>)}
-                        </NativeSelect>
-                        <Button size="sm" variant="outline" onClick={add}>{mode === "map" ? "添加映射" : "添加规则"}</Button>
-                    </div>
+                    <FormatEntries {...entries} />
                 </>}
                 {message && <p role="alert" className="text-destructive">{message}</p>}
-                <Button size="sm" disabled={!Object.keys(patch).length} onClick={() => {
-                    if (value || label) return setMessage("还有未添加的内容，请先添加或清空。")
-                    if (patch.label !== undefined && !patch.label.trim()) return setMessage("标题不能只包含空格。")
-                    if (!compatibleScale(current) || !supportsColumnFormat(query, current)) {
-                        return setMessage("请为当前统计字段选择适用的显示格式和单位。")
-                    }
-                    onSave(scripted ? patch : { format, ...patch })
-                    setPatch({})
-                }}>保存列格式到工作台</Button>
+                <Button size="sm" disabled={!dirty} onClick={save}>保存列格式到工作台</Button>
             </div>
         </details>
     )

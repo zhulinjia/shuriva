@@ -1,18 +1,19 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { workspaceV2DocumentSchema, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { versionLayout } from "../../server/workspaces/version-preview.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
+import { compileStatisticLabels, prepareStatisticLabels } from "../../server/ai/statistic-labels.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 
 const chart = { id: "trend", type: "chart", title: "趋势", chartType: "line", queryId: "q", xField: "day", yField: "total" }
-const original = workspaceV2DocumentSchema.parse({
+const original = workspaceDocumentSchema.parse({
     version: 2, title: "统计",
     queries: [{ id: "q", datasourceId: randomUUID(), table: "data", fields: ["day", "total"],
         filters: [{ field: "state", operator: "eq", value: "private-value" }],
@@ -63,6 +64,32 @@ const source = {
 }
 const all = { kind: "labelFields", scope: "statistics", language: "zh" } as const
 const selected = { ...all, scope: "selected" as const, targetIds: ["trend"] }
+
+test("batch labeling and explicit selections cannot inspect or rename private statistics", () => {
+    const subview = { event: "point", ownerId: "trend", title: "私有", mode: "drawer" }
+    const privateItems = [chart, original.components[2]!].map((item, index) => ({
+        ...item, id: "private" + index, queryId: "hidden" + index, title: "私有", subview,
+    }))
+    const document = workspaceDocumentSchema.parse({
+        ...original, components: [...original.components, ...privateItems],
+        queries: [...original.queries, ...privateItems.map(({ queryId }) => ({
+            ...original.queries[0], id: queryId, filters: [{ field: "private_filter", operator: "eq", value: "secret" }],
+        }))],
+    })
+    for (const scope of ["metrics", "charts", "statistics"] as const) {
+        const task = prepareStatisticLabels(document, { ...all, scope }, "")
+        assert.equal(task.kind, "labels")
+        assert.doesNotMatch(JSON.stringify(task.prompt), /私有|private_filter|secret/)
+        const labels = task.prompt.groups.flatMap(group => group.fields.map(({ ref }) => ({ ref, label: "显示" + ref })))
+        const result = compileStatisticLabels(task, { labels })
+        assert.ok(result?.kind === "call")
+        const ids = result.args.candidate.operations.map(o => o.componentId)
+        assert.deepEqual(ids, scope === "metrics" ? ["metric"] : scope === "charts" ? ["trend", "bars"] : ["trend", "bars", "metric"])
+    }
+    for (const targetIds of [["private0"], ["metric", "private1"]]) {
+        assert.equal(prepareStatisticLabels(document, { ...selected, targetIds }, "").kind, "question")
+    }
+})
 
 async function labelTurn(action: object, current = original, failures = 0, revoke = false) {
     let naming = 0

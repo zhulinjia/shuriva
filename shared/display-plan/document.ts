@@ -4,7 +4,7 @@ import { conditionKey } from "../schemas/workspace-blocks/display-plan.js"
 
 export function displayColumns(document: WorkspaceDocument) {
     const entries = new Map<string, { componentId: string; field: string; plan: DisplayPlan }>()
-    if (document.version === 2) for (const table of document.components) {
+    for (const table of document.components) {
         if (table.type !== "table") continue
         for (const { field, displayPlan } of table.columns ?? []) {
             if (displayPlan) entries.set(JSON.stringify([table.id, field]), { componentId: table.id, field, plan: displayPlan })

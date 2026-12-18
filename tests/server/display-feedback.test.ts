@@ -4,7 +4,7 @@ import test from "node:test"
 import { QueryClient, QueryObserver } from "@tanstack/react-query"
 import { currentPageError, displayEdit, savedDisplayFeedback } from "../../src/app/community/workspaces/display-feedback.js"
 import { losesTableSettings, styleChanges } from "../../src/app/community/workspaces/table-edit-review.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import type { DisplayRule } from "../../shared/schemas/workspace-blocks/display-plan.js"
 
 const datasourceId = randomUUID()
@@ -14,7 +14,7 @@ const table = { id: "people", title: "会员", queryId: "q", type: "table" }
 const rule = (id: string = randomUUID(), expected = "private-condition", value = "private-result"): DisplayRule => ({
     id, when: { op: "text.eq", input: { op: "cell" }, expected }, then: { op: "literal", value },
 })
-const documentFor = (columns?: object[]) => workspaceV2DocumentSchema.parse({
+const documentFor = (columns?: object[]) => workspaceDocumentSchema.parse({
     version: 2, title: "业务", queries: [query], components: [{ ...table, columns }],
 })
 function withRules(...rules: DisplayRule[]) {

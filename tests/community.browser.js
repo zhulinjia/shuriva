@@ -113,7 +113,19 @@ export default async function runScenario(page, origin) {
     const initialWidth = (await aiSidebar.boundingBox()).width
     await resizeHandle.press("ArrowLeft")
     await testPage.waitForFunction((width) => document.getElementById("workspace-ai-panel").offsetWidth > width, initialWidth)
-    const resizedWidth = (await aiSidebar.boundingBox()).width
+    const keyboardWidth = (await aiSidebar.boundingBox()).width
+    const handle = await resizeHandle.boundingBox()
+    const x = handle.x + handle.width / 2
+    const y = handle.y + handle.height / 2
+    await testPage.mouse.move(x, y)
+    await testPage.mouse.down()
+    await testPage.mouse.move(x + 32, y)
+    await testPage.mouse.up()
+    const resizedWidth = keyboardWidth - 32
+    await testPage.waitForFunction(width => {
+      const panel = document.getElementById("workspace-ai-panel")
+      return panel.offsetWidth === width && Number(localStorage.getItem("shuriva-ai-sidebar-width")) === width
+    }, resizedWidth)
     await instruction.fill("未发送的工作台修改")
     await testPage.getByRole("button", { name: "收起 AI" }).press("Enter")
     await aiSidebar.waitFor({ state: "hidden" })

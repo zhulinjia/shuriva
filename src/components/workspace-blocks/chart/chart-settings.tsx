@@ -4,7 +4,7 @@ import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
-import { workspaceV2DocumentSchema } from "@shared/schemas/workspace"
+import { workspaceDocumentSchema } from "@shared/schemas/workspace"
 import { chartTypeIssue, chartTypeNames, type ChartAppearance, type ChartTime, type ChartType } from "@shared/schemas/workspace-blocks/chart"
 import { ranges, units } from "./calendar"
 import type { ChartProps } from "./chart-block"
@@ -136,7 +136,7 @@ export default function ChartSettings({ component, query, commitChart, document,
             return setError("请填写完整日期，开始日期不能晚于结束日期。")
         }
         const nextChart = { ...draft, title: draft.title.trim() }
-        const result = workspaceV2DocumentSchema.safeParse(document ? {
+        const result = workspaceDocumentSchema.safeParse(document ? {
             ...document, components: document.components.map((c) => c.id === draft.id ? nextChart : c),
         } : { version: 2, title: "图表设置", queries: [query], components: [nextChart] })
         if (!result.success) {

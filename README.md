@@ -2,6 +2,10 @@
 
 连接后，在「数据源 → 查看结构」选择表，打开「权限与分析」设置访问范围，或在「业务规则」中登记术语、单位和字典。字段分析默认关闭。参见[数据源权限与业务规则](docs/architecture/workspace-generation-architecture.md#数据源权限与业务规则)。
 
+要更新数据库密码、测试连接或切换到同结构的新库，请在数据源列表打开[连接设置](docs/acceptance/2026-12-17-community-workflows.md#1-连接维护)。
+
+在「我的工作台」中可以[整理工作台和恢复误删项](docs/acceptance/2026-12-17-community-workflows.md#2-工作台管理)。打开工作台后通过「调整布局」[管理组件或指定 AI 修改对象](docs/acceptance/2026-12-17-community-workflows.md#3-组件管理和定向编辑)，已保存的数据库表格支持[导出 CSV 和 Excel](docs/acceptance/2026-12-17-community-workflows.md#4-表格导出)。
+
 Shuriva Community 支持登录、连接多个数据源、通过自然语言探索结构、查询业务记录、创建与修改工作台、预览和保存。SQLite、PostgreSQL 和 MySQL 的只读场景已经过隔离测试，CSV 和 Excel 可导入为只读数据源。查询可以使用结构化配置或受控 SQL。数据库默认只读，新增、更新和删除需要配置表权限、预检和逐次确认。查看[操作方法和适用范围](docs/architecture/workspace-generation-architecture.md#数据库查询与逐次写入授权)及[工作台助手验收](docs/acceptance/2026-12-13-assistant-turns.md)。
 
 本机隔离验收方法、具体操作和已知限制见 [第一阶段验收说明](docs/acceptance/phase-1-acceptance.md)和 [AI 配置与连接测试](docs/acceptance/phase-2-ai-connection-acceptance.md)。数据源结构的操作方法与边界见 [数据源结构验收说明](docs/acceptance/phase-2-datasource-metadata-acceptance.md)。自动化测试使用真实 SQLite 和模拟 AI，不能代表真实模型已经验证；手工操作会使用所选择的模型配置。
@@ -9,6 +13,8 @@ Shuriva Community 支持登录、连接多个数据源、通过自然语言探�
 项目文档按用途归档，入口见[文档目录](docs/README.md)。
 
 ## 正式自部署
+
+容器方式见 [Docker Compose 与健康检查](docs/operations/deployment.md)。维护实例可使用[离线备份、校验和恢复](docs/operations/backup.md)。日常操作包括[业务表单、共享指标和字段修复](docs/acceptance/2026-12-17-community-workflows.md#5-业务操作)。
 
 首次安装依赖、构建应用并创建管理员：
 
@@ -32,6 +38,12 @@ pnpm server:start
 
 开发时可分别用 `pnpm dev` 和 `pnpm server:dev` 启动前端和后端热更新。开发服务器只用于本机开发。建议在初始化之前将 `SHURIVA_DATA_DIR` 和备份位置设在项目目录之外，管理命令与服务端使用同一数据目录。Vite 拒绝读取默认实例、常见数据库文件与备份目录。不要将实例数据、凭据或备份放进公开静态资源目录 `public/`。
 
+## 使用 REST API 和 GraphQL
+
+在「数据源 → 添加数据源」选择 REST API 或 GraphQL。可以手动定义 REST 接口、粘贴 cURL、导入 OpenAPI，或用 GraphQL SDL 和经确认的结构读取生成草稿。请单独填写认证信息，检查字段、用途和服务地址，再启用所需接口。只读接口可以用于表格、详情、指标和图表。允许 AI 发现的接口才进入生成范围。
+
+修改类接口使用独立的操作表单。每次发送前检查真实目标和参数，确认后才会调用。提交后结果未知时请先在外部系统核对，避免重复提交。连接限制、权限和已支持的结构见[接口数据源指南](docs/architecture/api-datasource-plan.md)。
+
 ## 使用 CSV 和 Excel 创建工作台
 
 1. 在「数据源」页或创建工作台时打开「添加数据源」，在「类型」中选择「文件（CSV / Excel）」。可同时选择 UTF-8 CSV 和 `.xlsx` 文件，系统会自动识别格式，每批最多 8 个文件，共 8 MiB。选取文件后会上传到自己的 Community 实例进行预览。
@@ -48,7 +60,7 @@ pnpm server:start
 
 Community 默认开启“显示脚本”和 AI 脚本提案。可在表格、图表、指标和详情的标题栏打开“显示脚本”。未配置脚本的组件无需加载引擎。
 
-开发和生产服务启动时读取项目根目录 `.env` 中的以下两项，系统环境变量优先。未配置时均默认为 `1`。可参考 [.env.example](.env.example)，修改后重启后端并刷新页面。
+开发和生产服务启动时从当前工作目录的 `.env` 读取两个脚本开关和接口内网来源清单 `SHURIVA_API_ALLOWED_ORIGINS`。系统环境变量优先，两个脚本开关默认值均为 `1`，内网来源清单默认为空。内网来源按协议、主机和端口逐项填写，用逗号分隔。可参考 [.env.example](.env.example)，修改后重启后端并刷新页面。
 
 - `SHURIVA_BROWSER_TRANSFORMS=0` 关闭脚本运行和 AI 提案，已有配置仍可暂停或移除。
 - `SHURIVA_BROWSER_TRANSFORMS_AI=0` 仅关闭 AI 提案，保留手写脚本能力。
@@ -72,12 +84,12 @@ Community 页面位于 `src/app/community/`，按数据源、工作台、AI 设�
 - `server/auth/` 负责单用户登录和会话。管理员命令与登录服务共用账号存储。请求来源和 Cookie 校验位于 `server/http/request-access.ts`。
 - `server/datasources/` 负责查询编译和数据源服务。`adapters/` 收纳数据库驱动和 SQLite 查询 Worker，`files/` 收纳文件解析 Worker、导入服务、快照写入及关系校验。
 - `server/workspaces/` 负责工作台持久化、版本冲突及数据源引用检查。工作台保存时在 SQLite 写锁内复核数据源绑定。反向操作通过工作台存储提供的引用查询检查删除限制和已保存的文件字段别名。
-- `server/ai/` 使用 AI SDK 对应的 DeepSeek、OpenAI、Anthropic 原生 Provider，并保留自定义 OpenAI 兼容 Provider。OpenAI 通过原生工具或 `finish_turn` 提交下一步，Claude 使用单步结构化对象，DeepSeek 和自定义兼容服务通过 `assistant_step` 选择工具或结束。自定义模型需支持 Chat Completions 的指定工具调用。服务端继续独立校验工作台 Schema 和数据源字段，并限制响应大小与请求时间。
+- `server/ai/` 使用 AI SDK 对应的 DeepSeek、OpenAI、Anthropic 原生 Provider，并保留自定义 OpenAI 兼容 Provider。OpenAI 和 DeepSeek 通过原生工具或 `finish_turn` 提交下一步，Claude 使用单步结构化对象，自定义兼容服务通过 `assistant_step` 选择工具或结束。自定义模型需支持 Chat Completions 的指定工具调用。服务端继续独立校验工作台 Schema 和数据源字段，并限制响应大小与请求时间。
 - 应用数据库和加密密钥的读取在 `server/storage.ts`、`server/secrets.ts` 中集中处理；数据库凭证和模型密钥不返回浏览器或写入普通请求日志。
 
 每个应用实例拥有独立的 MySQL 和 PostgreSQL 连接池，按数据源 ID 复用。删除数据源会等待相应池释放。如果目录删除已经提交、驱动却未能正常关闭，`DELETE /api/datasources/:id` 返回 HTTP 503 和 `datasource_pool_close_failed`，重新获取目录即可确认删除结果。关闭应用会等待该实例的连接池释放。[连接池管理](server/datasources/adapters/source-access.ts)
 
-`pnpm lint` 同时检查前后端依赖、共享协议、路由和数据源的模块边界，禁止应用代码引用测试文件，并列出起止行跨度超过 120 行的前端函数供审查。浏览器的共享缓存键在 `src/app/community/queries.ts` 定义。工作台草稿的保存、冲突刷新和放弃由 `use-workspace-draft.ts` 处理，AI 消息、编辑目标与预览确认归入 `use-workspace-assistant.ts`。
+`pnpm lint` 同时检查前后端依赖、共享协议、路由和数据源的模块边界，禁止应用代码引用测试文件，并列出起止行跨度超过 120 行的函数供审查。使用 `pnpm check:architecture` 可展开三个源码目录中超过 300 个非空行的文件、跨度超过 80 行或至少包含 20 个分支节点的函数。统计 if、三元表达式、switch、case 和 catch，嵌套函数单独计算。规模提示供审查职责和共同变化原因，不按行数强制拆分。浏览器的共享缓存键在 `src/app/community/queries.ts` 定义。工作台草稿的保存、冲突刷新和放弃由 `use-workspace-draft.ts` 处理，AI 消息、编辑目标与预览确认归入 `use-workspace-assistant.ts`。
 
 助手会把用户的要求、所选来源的摘要和必要的授权信息发给选定的模型服务。模型可按需读取表、字段、关系、业务说明、工作台能力及当前草稿。已有固定筛选值会替换为绑定到原查询、数据源、表和字段的标记。用户自己填写在需求或说明中的内容仍会发送。可在数据源结构页限制默认开放的表和字段。当你要求查数据时，助手会根据授权结构生成查询和组件。服务端核对字段、关系和条件后，生成参数化 SQL 并只读执行。查询结果直接显示在工作台草稿里，可以继续追问、筛选、增加图表，确认后再保存。模型收不到查询结果，也不能代为保存。该范围限制不覆盖完整的字段和行级权限。
 
@@ -95,33 +107,32 @@ Community 页面位于 `src/app/community/`，按数据源、工作台、AI 设�
 
 首次保存会自动启用该服务。之后可编辑服务并点击「设为当前使用」。创建页和 AI 修改面板会按服务名称区分同名模型，单次选择不改变全局默认，也不写入工作台业务 Schema。在创建页的「生成模型」下拉框中选择「管理模型服务…」也可以添加或编辑服务。
 
-- `GET /api/settings/ai/providers` 返回不含密钥的目录、`activeServiceId` 和兼容字段 `activeProvider`。展示列表时筛选 `configured: true`，用 `serviceId` 标识每项，`provider` 只表示协议类型。
+- `GET /api/settings/ai/providers` 返回已配置服务的公开目录及 `activeServiceId`。目录不含密钥，用 `serviceId` 标识每项，`provider` 只表示协议类型。
 - `PUT /api/settings/ai/providers` 保存 `{ serviceId, serviceName, provider, revision, baseUrl, apiKey?, models: [{ id, label, enabled }], defaultModel }`。新服务使用独立 UUID，默认模型必须已启用。`POST /api/settings/ai/active` 接受 `{ provider, serviceId }`。
 - `POST /api/settings/ai/test` 用 `{ provider, serviceId, baseUrl, apiKey?, model }` 测试连接，不读取业务数据，也不保存表单。只有同一服务且地址未改变时才能留空复用其密钥。首次配置或更换地址需填写密钥。
 - `POST /api/assistant/turns` 接收用户原话、来源、入口、模型选择 `aiModel: { provider, serviceId, serviceRevision, modelId }` 和可选的继续任务或编辑上下文。模型按当前证据选择工具，回复可组合说明、结构、澄清和已校验的候选。结构翻页使用 `POST /api/assistant/evidence-page`。实时查数返回带 `presentation: "live"` 的候选，组件使用 `POST /api/workspaces/preview` 读取草稿数据，保存后使用 `POST /api/workspaces/:id/query`。排序、翻页与筛选无需再次请求模型。独立的助手记录接口已移除，升级时请同时更新前后端并刷新已打开的页面。
-- 旧单模型接口 `GET /api/settings/ai` 和 `PUT /api/settings/ai` 仍可读写已有配置。某类型存在 UUID 服务时，针对这一类型的显式测试、保存、激活和选模请求必须携带 `serviceId`，否则返回 409 和 `ai_service_id_required`。升级后请刷新旧网页。
 
-模型配置加密保存，旧单配置和版本 2、3 可直接读取。旧服务沿用协议名作为 ID，保留模型、密钥、默认项和修订号。首次保存或切换服务时在 SQLite 事务中写入版本 4，无需手动迁移。旧程序无法读取新版配置，如需回退应还原升级前的实例备份。模型错误返回经过清理的中文说明和稳定的 `code`，不会返回服务商原始错误或密钥。
+模型配置按版本 4 加密保存。仅支持以 UUID 标识服务的当前格式。模型错误返回经过清理的中文说明和稳定的 `code`，不会返回服务商原始错误或密钥。
 
 登录限速目前保存在单个服务进程的内存中，进程重启后会重置，也不会在多个进程之间共享；上线前需要根据实际部署方案补齐保护。本地验收使用的简单账号密码不适用于生产环境。
 
-工作台目录可用 `GET /api/workspaces?view=summary` 读取摘要，详情按 ID 单独读取。恢复时含有不支持版本的工作台仍会在目录中单独标记。删除工作台须提交 JSON `{ revision }`，陈旧版本返回 409。已保存工作台在服务端按版本和组件运行；v1 表格也接受已投影字段上的运行时搜索。需要判断尾页的表格请求发送 `x-shuriva-page-info: 1`，读取响应的 `hasMore`。
+工作台目录 `GET /api/workspaces` 只返回摘要，详情按 ID 单独读取。草稿预览须提供当前文档和组件 ID。恢复时含有不支持版本的工作台仍会在目录中单独标记。删除工作台须提交 JSON `{ revision }`，陈旧版本返回 409。已保存工作台按修订号和组件 ID 运行。搜索条件通过 `params.table.search` 传入。需要判断尾页的表格请求发送 `x-shuriva-page-info: 1`，读取响应的 `hasMore`。
 
 创建工作台、数据库连接和文件数据源时，客户端为同一次操作生成 UUID，使用 `Idempotency-Key` 请求头在重试时复用。服务端在同一个事务内创建资源并写入精简回执。相同请求可在 7 天内重放首次结果。工作台文档从指纹匹配的请求还原。相同标识不同内容、原资源已删除和回执过期分别返回 HTTP 409 及 `idempotency_conflict`、`creation_removed`、`receipt_expired`。遇到过期错误先核对列表，再决定是否发起新操作。
 
-每个模型服务使用独立的 revision 校验保存，旧资料从 0 开始。冲突时服务端返回 `ai_provider_revision_conflict`。兼容的单模型接口 `GET /api/settings/ai` 同样返回当前配置版本。通过任一写入接口修改已有服务，都须携带读取时的 revision。首次创建可省略。
+每个模型服务独立校验 `revision`。创建时传 0，修改时传读取的修订号。冲突时服务端返回 `ai_provider_revision_conflict`。
 
-旧版 v1 客户端仍可通过 `GET /api/workspaces/:id/queries/:queryId` 读取查询，成功响应保持 `{ rows }`。服务端以本次读取开始时的工作台版本为准。查询期间发生更新或删除时，丢弃结果并返回 409 和 `workspace_revision_conflict`，客户端应重新读取工作台。请求开始前已经删除的工作台仍返回 404。
+查询要求当前修订号和有效的组件绑定。查询期间发生更新或删除时，丢弃结果并返回 409 和 `workspace_revision_conflict`，客户端应重新读取工作台。请求开始前已经删除的工作台仍返回 404。
 
 ### 升级与回退
 
-升级前停服并完整备份实例数据目录，包含元数据库、主密钥和文件快照。首次以可写方式打开实例时，[迁移入口](server/storage-migrations.ts) 会在事务内校验密钥、建立工作台引用索引并升级回执，完成后建立组件脚本密封存储和启用状态表，写入 SQLite `user_version = 6`。工作台文档的 v1、v2 版本保持独立。无法识别的更高存储版本会阻止启动，迁移失败会回滚当前事务。回退时停服并成套恢复备份与原程序，避免混用新旧写入端。
+升级前停服并完整备份实例数据目录，包含元数据库、主密钥和文件快照。首次以可写方式打开实例时，[迁移入口](server/storage-migrations.ts) 会在事务内校验密钥、建立工作台引用索引并升级回执，完成后建立组件脚本密封存储和启用状态表，写入 SQLite `user_version = 9`。第 9 次迁移让目录摘要与引用索引按当前规则重新核验，保留工作台文档、历史记录及修订号。执行回执表缺少进程实例列时只补建列，无法核实执行者的操作继续阻止重复派发。仅支持当前工作台文档格式（版本 2）。无法识别的更高存储版本会阻止启动，迁移失败会回滚当前事务。回退时停服并成套恢复备份与原程序，避免混用新旧写入端。
 
-**恢复旧备份时先保持实例离线。** 备份也保存了当时的管理员密码哈希和会话。备份之后的改密、退出或撤销记录不会随旧副本恢复。确认 `SHURIVA_DATA_DIR` 指向还原目录，使用与备份匹配的程序执行 `pnpm admin reset-password`，设置新密码并清除旧会话。确认原会话和旧密码已失效、新密码可登录，再开放访问。另需核对数据源和模型配置是否仍有效。
+**恢复备份时先保持实例离线。** `pnpm ops:restore` 自动清除恢复目录的旧会话，手工还原整目录会保留备份时的会话。两种方式都会恢复当时的管理员密码哈希。确认 `SHURIVA_DATA_DIR` 指向还原目录，使用与备份匹配的程序执行 `pnpm admin reset-password` 设置新密码。确认原会话和旧密码已失效、新密码可登录，再开放访问。另需核对数据源和模型配置是否仍有效。
 
 旧回执从升级时起计算重放期限。删除资源时同步清空其回执响应。到期立即禁止重放，下次启动或成功记录新回执时清空过期响应。操作类型、标识、指纹和状态保留以拒绝迟到的重复创建。索引回填时无法解析的工作台原文会保留，修复前会阻止数据源删除和文件表替换。
 
-SQLite 外部连接保存登记时的绝对路径。升级后，历史相对路径连接须由管理员在该来源的结构页将其重新绑定到原库的绝对路径，接口为 `PUT /api/datasources/:id/sqlite-path`（JSON 含 `path`）。备份恢复时需保留同一实例的元数据库和主密钥，服务在允许写操作前验证两者配对。
+SQLite 外部连接保存登记时的绝对路径。读取时拒绝非绝对路径，不会随运行目录变化切换数据库。备份恢复时需保留同一实例的元数据库和主密钥，服务在允许写操作前验证两者配对。
 
 ### 自动化验收
 

@@ -185,6 +185,7 @@ test("a stale grant cannot review or clear an unknown insert and renewal does no
     const { executionId } = databasePreviewSchema.parse(prepared.json())
     const lost = storage.db.prepare("UPDATE database_approvals SET state='executing', proposal=NULL WHERE id=? AND state='pending'")
     assert.equal(lost.run(executionId).changes, 1)
+    storage.db.prepare("INSERT INTO database_executors VALUES (?,?,?)").run(executionId, process.pid, "departed")
     new DatabaseLedger(storage).recover()
     const review = async () => {
         const response = await post("insert-review", input)

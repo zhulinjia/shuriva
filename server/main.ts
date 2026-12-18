@@ -1,5 +1,5 @@
 import { existsSync, readFileSync } from "node:fs"
-import { parseEnv } from "node:util"
+import { applyLocalEnvironment } from "./environment.js"
 import { createApp } from "./app.js"
 import { createStorage } from "./storage.js"
 
@@ -12,10 +12,7 @@ function configuredPort(value: string | undefined): number {
 }
 
 async function main() {
-  // 只读取显示脚本开关。部署环境优先于 .env，未配置时默认开启。
-  const local = existsSync(".env") ? parseEnv(readFileSync(".env", "utf8")) : {}
-  process.env.SHURIVA_BROWSER_TRANSFORMS ??= local.SHURIVA_BROWSER_TRANSFORMS ?? "1"
-  process.env.SHURIVA_BROWSER_TRANSFORMS_AI ??= local.SHURIVA_BROWSER_TRANSFORMS_AI ?? "1"
+  applyLocalEnvironment(process.env, existsSync(".env") ? readFileSync(".env", "utf8") : "")
 
   const host = process.env.SHURIVA_HOST || "127.0.0.1"
   const port = configuredPort(process.env.SHURIVA_PORT)

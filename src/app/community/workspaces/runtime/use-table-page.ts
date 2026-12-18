@@ -10,15 +10,19 @@ import { useDisplayedPage } from "./use-displayed-page"
 import { inspectionReader, useScopeFailure, useWorkspaceComponent, type QueryContext } from "./use-workspace-component"
 
 // Page size and order change which rows are shown, never which rows match.
-function matchingParams({ controls, search, parent, link, table }: WorkspaceRuntimeParams): WorkspaceRuntimeParams {
+function matchingParams({ controls, parent, link, table }: WorkspaceRuntimeParams): WorkspaceRuntimeParams {
     const filters = table?.search || table?.where ? { search: table.search, where: table.where } : undefined
-    return { controls, search, parent, link, table: filters }
+    return { controls, parent, link, table: filters }
 }
 
-export function useTablePage(context: QueryContext, componentId: string, params: WorkspaceRuntimeParams,
-    onPage: (offset: number) => void, enabled = true,
+function usePageTotal(
+    context: QueryContext,
+    componentId: string,
+    params: WorkspaceRuntimeParams,
+    read: ReturnType<typeof useWorkspaceComponent>,
+    enabled: boolean,
+    onPage: (offset: number) => void,
 ) {
-    const read = useWorkspaceComponent(context, componentId, params, { enabled, pageInfo: true })
     const client = useQueryClient()
     const { datasourceId, scope } = context
     const generation = browserSession.generation
@@ -57,15 +61,23 @@ export function useTablePage(context: QueryContext, componentId: string, params:
         }
     }, [client, key, known, count.data, count.isFetching, emptyPage, onPage, denied])
 
+    function resetCount() {
+        // A count started before this refresh must not settle the new page.
+        const target = { queryKey: key, exact: true }
+        if (denied) void client.resetQueries(target)
+        else {
+            void client.cancelQueries(target)
+            void client.invalidateQueries(target)
+        }
+    }
+
     const blank = { rows: [], hasMore: false, versionDisplay: scope.kind === "version" ? [] : undefined }
     const result = denied ? { ...read, ...blank, status: "error" as const, pending: false, failure: denied } : read
     const inconsistent = ready && result.hasMore && count.data !== undefined && count.data <= end
     const failed = result.status === "error" || result.status === "paused"
     const total = failed || inconsistent || emptyPage ? undefined : known ?? (count.isError ? undefined : count.data)
     const totalFailed = known === undefined && !count.isFetching && (count.isError || inconsistent)
-    const previous = useDisplayedPage(context, componentId, params, result, { enabled, emptyPage, total, totalFailed })
 
-    const initial = !previous && !failed && (result.pending || emptyPage)
     return {
         result: {
             ...result,
@@ -75,6 +87,24 @@ export function useTablePage(context: QueryContext, componentId: string, params:
                     ? { label: "总条数", note: "已到最后一页，总条数由当前偏移量和返回行数计算，无需再执行计数查询。" }
                     : { label: "总条数", read: inspectionReader(client, context, componentId, filters, "total") },
             },
+        },
+        blank, failed, emptyPage, total, totalFailed, resetCount,
+        onRetryTotal: () => { void count.refetch() },
+    }
+}
+
+export function useTablePage(context: QueryContext, componentId: string, params: WorkspaceRuntimeParams,
+    onPage: (offset: number) => void, enabled = true,
+) {
+    const read = useWorkspaceComponent(context, componentId, params, { enabled, pageInfo: true })
+    const { result, blank, failed, emptyPage, total, totalFailed, resetCount, onRetryTotal } =
+        usePageTotal(context, componentId, params, read, enabled, onPage)
+    const previous = useDisplayedPage(context, componentId, params, result, { enabled, emptyPage, total, totalFailed })
+
+    const initial = !previous && !failed && (result.pending || emptyPage)
+    return {
+        result: {
+            ...result,
             ...(initial && { ...blank, status: "loading" as const, pending: true }),
             retained: Boolean(previous),
             ...(previous && {
@@ -84,13 +114,7 @@ export function useTablePage(context: QueryContext, componentId: string, params:
                 failure: result.pending ? undefined : result.failure,
             }),
             refresh() {
-                // A count started before this refresh must not settle the new page.
-                const target = { queryKey: key, exact: true }
-                if (denied) void client.resetQueries(target)
-                else {
-                    void client.cancelQueries(target)
-                    void client.invalidateQueries(target)
-                }
+                resetCount()
                 result.refresh()
             },
         },
@@ -99,7 +123,7 @@ export function useTablePage(context: QueryContext, componentId: string, params:
             failed: failed && !previous,
             total: previous ? previous.total : total,
             totalFailed: previous ? previous.totalFailed : totalFailed,
-            onRetryTotal: () => { void count.refetch() },
+            onRetryTotal,
         },
     }
 }

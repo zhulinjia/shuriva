@@ -151,6 +151,6 @@ export function runMutation(source: Datasource, dataDir: string, request: Reques
         case "sqlite": return sqlite(resolveDatasourcePath(source, { dataDir }), request, check)
         case "postgresql": return postgres(source, request, check)
         case "mysql": return mysql(source, request, check)
-        case "file": return conflict()
+        default: return conflict()
     }
 }

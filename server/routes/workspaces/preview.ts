@@ -11,5 +11,5 @@ export async function previewWorkspace(request: FastifyRequest, reply: FastifyRe
     const input = parseInput(previewWorkspaceSchema, request.body, "Invalid query")
     return readWorkspacePage(request, reply, sessions, (options) =>
         workspaces.previewResult(input, options, request.headers[TRANSFORM_HEADER] === TRANSFORM_PROTOCOL),
-    transforms, "document" in input ? { kind: "draft", baseline: input.baseline } : undefined)
+    transforms, { kind: "draft", baseline: input.baseline })
 }

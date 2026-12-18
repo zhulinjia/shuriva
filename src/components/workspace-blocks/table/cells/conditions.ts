@@ -35,6 +35,20 @@ function compare(left: unknown, right: unknown) {
     if (a && b) return a.date.getTime() - b.date.getTime()
 }
 
+function matchesScalar(operator: TableFormatCondition["operator"], actual: unknown, expected: unknown) {
+    if (expected == null || typeof expected === "object") return false
+    if (operator === "eq" || operator === "ne") return (String(actual) === String(expected)) === (operator === "eq")
+    if (operator === "contains" || operator === "notContains") return String(actual).includes(String(expected)) === (operator === "contains")
+    const order = compare(actual, expected)
+    if (order === undefined) return false
+    switch (operator) {
+        case "gt": return order > 0
+        case "gte": return order >= 0
+        case "lt": return order < 0
+        case "lte": return order <= 0
+    }
+}
+
 function matches(condition: TableFormatCondition, value: unknown, row: WorkspaceQueryRow | undefined, now: number) {
     const { field, operator, values, compareField } = condition
     const actual = field ? fieldValue(row, field) : value
@@ -58,17 +72,7 @@ function matches(condition: TableFormatCondition, value: unknown, row: Workspace
         const high = compare(actual, values?.[1])
         return low !== undefined && high !== undefined && low >= 0 && high <= 0
     }
-    if (expected == null || typeof expected === "object") return false
-    if (operator === "eq" || operator === "ne") return (String(actual) === String(expected)) === (operator === "eq")
-    if (operator === "contains" || operator === "notContains") return String(actual).includes(String(expected)) === (operator === "contains")
-    const order = compare(actual, expected)
-    if (order === undefined) return false
-    switch (operator) {
-        case "gt": return order > 0
-        case "gte": return order >= 0
-        case "lt": return order < 0
-        case "lte": return order <= 0
-    }
+    return matchesScalar(operator, actual, expected)
 }
 
 export function matchingRule(value: unknown, options: TableFormatOptions, row?: WorkspaceQueryRow, now = Date.now()) {

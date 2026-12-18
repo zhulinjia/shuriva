@@ -12,12 +12,11 @@ export function InsertReviewPanel({ pending, busy, onBusy, onClose, ready = true
     pending: Review; busy: boolean; onBusy: (busy: boolean) => void; onClose: (message?: string) => void; ready?: boolean
 }) {
     const { review, input } = pending
-    const { executionId, source, table, count, createdAt, expiresAt, reviewToken, legacy } = review
+    const { executionId, source, table, count, createdAt, expiresAt, reviewToken } = review
     const [outcome, setOutcome] = useState("")
     const [name, setName] = useState("")
-    const [priorId, setPriorId] = useState("")
     const [error, setError] = useState("")
-    const valid = (outcome === "present" || outcome === "absent") && name === table && (!legacy || priorId === executionId)
+    const valid = (outcome === "present" || outcome === "absent") && name === table
 
     async function record() {
         if (!valid || busy || !ready) return
@@ -25,7 +24,7 @@ export function InsertReviewPanel({ pending, busy, onBusy, onClose, ready = true
         try {
             const receipt: ReconcileInsert = {
                 executionId, reviewToken, expiresAt, input, confirmed: true, tableConfirmation: name,
-                outcome: outcome === "present" ? "present" : "absent", ...(legacy && { legacyConfirmation: priorId }),
+                outcome: outcome === "present" ? "present" : "absent",
             }
             const result = await databaseApi.reconcile(receipt)
             if (result.executionId !== executionId || result.outcome !== outcome) throw new Error()
@@ -39,12 +38,11 @@ export function InsertReviewPanel({ pending, busy, onBusy, onClose, ready = true
         <h3 className="font-medium">核对上次新增</h3>
         <p>{source} · {table} · {count} 条记录<br />{new Date(createdAt).toLocaleString()} · 执行编号 {executionId}</p>
         <p className="text-caption text-muted-foreground">数据源 ID {review.datasourceId}</p>
-        <p>{legacy ? "旧记录没有可比对的字段信息，已暂停此表新增。请按执行编号核对整批记录。" :
-            "上次新增结果未知，已暂停重复提交。请在原数据库核对整批记录，无法确定时请暂不登记。"}</p>
-        {!legacy && <details>
+        <p>上次新增结果未知，已暂停重复提交。请在原数据库核对整批记录，无法确定时请暂不登记。</p>
+        <details>
             <summary className="cursor-pointer">查看本次提交的内容</summary>
             <pre className="max-h-36 overflow-auto whitespace-pre-wrap wrap-anywhere">{("sql" in input ? input.sql : JSON.stringify(input.values, null, 2))}</pre>
-        </details>}
+        </details>
         <p>登记只更新工作台的核对记录，不会写入业务数据库。</p>
         <label className="grid gap-1">核对结果
             <NativeSelect value={outcome} disabled={busy} onChange={e => setOutcome(e.target.value)}>
@@ -56,9 +54,6 @@ export function InsertReviewPanel({ pending, busy, onBusy, onClose, ready = true
         <label className="grid gap-1">确认表名
             <Input autoComplete="off" placeholder={table} disabled={busy} value={name} onChange={e => setName(e.target.value)} />
         </label>
-        {legacy && <label className="grid gap-1">确认上次执行编号
-            <Input autoComplete="off" disabled={busy} value={priorId} onChange={e => setPriorId(e.target.value)} />
-        </label>}
         {error && <p role="alert" className="text-destructive">{error}</p>}
         <div className="flex flex-wrap justify-end gap-2">
             <Button variant="outline" disabled={busy} onClick={() => onClose()}>暂不登记</Button>

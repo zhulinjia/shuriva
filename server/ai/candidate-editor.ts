@@ -1,0 +1,161 @@
+import type { RecordView } from "../../shared/schemas/workspace-blocks/record-view.js"
+import { triggerQuery } from "../actions/bindings.js"
+import { publicColumns } from "./table-presentation.js"
+import { publicAnalysis, publicAppearance, publicChartTime } from "./chart-config.js"
+import { resolveRowsRelation } from "../datasources/related-rows.js"
+import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import type { AssistantTurn } from "../../shared/schemas/assistant-turn.js"
+import { ServiceError } from "../errors.js"
+import { getWorkspaceComponentBinding, validateWorkspaceBindings, validateWorkspaceComponentBinding } from "../workspaces/runtime-validation.js"
+import { rootBindings } from "./binding-evidence.js"
+import type { GenerationScope, GenerationTarget } from "./generation-sources.js"
+import { prepareCountEdit } from "./workspace-count-edit.js"
+import { redactFilters } from "./workspace-filter-values.js"
+import { projectTarget } from "./targeted-edit.js"
+
+export function publicRecordView(view: RecordView) {
+    return view.kind === "alert" ? { kind: view.kind, valueField: view.valueField, operator: view.operator } : view
+}
+
+/** Expose references, never the server's mapping snapshot. */
+export function describeForModel(document: WorkspaceDocument) {
+    const { version, title, description } = document
+    const { components, queries: bindings } = rootBindings(document)
+    const queries = bindings.map(({ api: _api, ...query }) => query)
+    const actions = document.actions?.map(({ id, operation, version, trigger }) => ({ id, operation, version, trigger }))
+    return { version, title, description, queries, ...(actions && { actions }), components: components.map((component) => {
+        if (component.type === "chart") {
+            const { transforms: _private, time, appearance, analysis, ...visible } = component
+            const style = publicAppearance(appearance)
+            const stats = publicAnalysis(analysis)
+            return { ...visible, ...(time && { time: publicChartTime(time) }), ...(style && { appearance: style }),
+                ...(stats && { analysis: stats }) }
+        }
+        if (component.type !== "table") {
+            const visible = { ...component }
+            if ("transforms" in visible) delete visible.transforms
+            if ("kpi" in visible) delete visible.kpi
+            return visible
+        }
+        const { columns, views: _views, rowsFrom, transforms: _transforms, recordView, ...base } = component
+        const projected = publicColumns(columns)
+        return {
+            ...base,
+            ...(recordView && { recordView: publicRecordView(recordView) }),
+            ...(projected?.length && { columns: projected }),
+            ...(rowsFrom && { rowsFrom: { componentId: rowsFrom.componentId, relationId: rowsFrom.relationId } }),
+        }
+    }) }
+}
+
+export function prepareEditor(editor: AssistantTurn["editor"], selection?: GenerationTarget) {
+    const full = editor?.document
+    const projection = full && editor?.targetComponentId ? projectTarget(full, editor.targetComponentId) : undefined
+    let original = projection?.document ?? full
+    if (full && selection && !editor?.targetComponentId) {
+        const queries = full.queries.filter((query) => query.datasourceId === selection.sourceId && query.table === selection.tableName)
+        const ids = new Set(queries.map(({ id }) => id))
+        // The selected table cannot authorize either side of an otherwise hidden dependency.
+        const selected = new Set(full.components.flatMap((item) =>
+            item.type !== "placeholder" && ids.has(item.queryId) ? [item.id] : []))
+        if (full.actions?.some((action) => selected.has(action.trigger.componentId))) {
+            throw new ServiceError("invalid_input", "修改已绑定操作的表格时，请取消单表限制。", "ai_binding_unavailable")
+        }
+        if (full.components.some((item) => item.type === "table" && item.rowsFrom &&
+            selected.has(item.id) !== selected.has(item.rowsFrom.componentId))) {
+            throw new ServiceError("invalid_input", "关联列表需要同时核实父表和子表。请取消单表限制后重试。", "ai_binding_unavailable")
+        }
+        const components = full.components.filter((component) => component.type !== "placeholder" && ids.has(component.queryId))
+        if (queries.length !== full.queries.length || components.length !== full.components.length) {
+            original = queries.length ? workspaceDocumentSchema.parse({
+                version: full.version, title: full.title, queries, components,
+            }) : undefined
+        }
+    }
+    const protectedDraft = redactFilters(original)
+    const count = projection?.component.type === "count" ? prepareCountEdit(protectedDraft.current, projection.component.id) : undefined
+    const previous = new Map(original?.queries.map((query) => [query.id, query]))
+    return { protectedDraft, count, previous, original, projection, remainder: !projection && full !== original ? full : undefined }
+}
+
+export function mergeSubviewScope(full: WorkspaceDocument, before: WorkspaceDocument, after: WorkspaceDocument) {
+    function merge<T extends { id: string }>(all: T[], initial: T[], updated: T[]) {
+        const ids = new Set(initial.map(c => c.id))
+        return [...all.flatMap(c => !ids.has(c.id) ? [c] : updated.filter(v => v.id === c.id)), ...updated.filter(c => !ids.has(c.id))]
+    }
+    return workspaceDocumentSchema.safeParse({ ...full, queries: merge(full.queries, before.queries, after.queries),
+        components: merge(full.components, before.components, after.components) }).data
+}
+
+export function restoreUntouched(full: WorkspaceDocument, edited: WorkspaceDocument) {
+    // A restricted edit is a server-applied operation, so it cannot add or remove IDs.
+    return workspaceDocumentSchema.parse({
+        ...full,
+        title: edited.title,
+        queries: full.queries.map((item) => edited.queries.find(({ id }) => id === item.id) ?? item),
+        components: full.components.map((item) => edited.components.find(({ id }) => id === item.id) ?? item),
+    })
+}
+
+export type Editor = ReturnType<typeof prepareEditor>
+
+export function validateEditor(editor: Editor, scope: GenerationScope) {
+    const { original: current, count, previous } = editor
+    if (!current) return []
+    try {
+        // Binding validation uses the original operands, never the masked tokens.
+        if (count) validateWorkspaceComponentBinding(getWorkspaceComponentBinding(current, count.component.id), scope.bindings)
+        else {
+            const changed = new Set<string>()
+            // Validate a disposable copy only. Never refresh an old binding in the editor or on read.
+            for (const action of current.actions ?? []) {
+                const next = resolveAction(scope, current, action)
+                if (!next) throw new Error("Unavailable action binding")
+                // A renewed grant can be proposed only with fresh evidence. Keep the original fingerprint
+                // until a replacement is explicitly reviewed and saved.
+                if (next.bindingFingerprint !== action.bindingFingerprint) changed.add(action.trigger.componentId)
+            }
+            const probe = structuredClone(current)
+            for (const component of probe.components) {
+                if (component.type !== "table" || !component.rowsFrom) continue
+                const query = previous.get(component.queryId)!
+                const old = component.rowsFrom
+                const next = resolveMapping(scope, query.datasourceId, query.table, old.relationId)
+                const table = scope.bindings.get(query.datasourceId)?.tables.find((item) => item.name === query.table)
+                if (!next || !table?.columns.some(({ name }) => name === old.childField) || next.keyField !== old.keyField) {
+                    throw new Error("Unavailable binding")
+                }
+                if (next.mappingFingerprint !== old.mappingFingerprint) {
+                    changed.add(component.id)
+                    component.rowsFrom = { ...old, ...next }
+                }
+            }
+            validateWorkspaceBindings(probe, scope.bindings)
+            return [...changed]
+        }
+        return []
+    } catch {
+        throw new ServiceError("invalid_input", "当前工作台包含不可用的数据绑定，请确认数据源和 AI 可见范围。", "ai_binding_unavailable")
+    }
+}
+
+export function resolveMapping(scope: GenerationScope, sourceId: string, table: string, relationId: string) {
+    const source = scope.bindings.get(sourceId)
+    if (!source || !scope.supports(sourceId, "data.relatedRows")) return
+    const mapping = resolveRowsRelation(source.id, source.engine, source.primaryKeyTables, source.relations, relationId)
+    if (!mapping || mapping.childTable !== table) return
+    const { keyField, childField, keyType, mappingFingerprint } = mapping
+    return { keyField, childField, keyType, mappingFingerprint }
+}
+
+export function resolveAction(scope: GenerationScope, document: WorkspaceDocument,
+    action: NonNullable<typeof document.actions>[number]) {
+    try {
+        const binding = scope.actionBinding(action, triggerQuery(document, action))
+        if (!binding || binding.operation !== action.operation) return
+        if ("keyField" in action && (!("keyField" in binding) || binding.keyField !== action.keyField)) return
+        return binding
+    } catch {
+        return
+    }
+}

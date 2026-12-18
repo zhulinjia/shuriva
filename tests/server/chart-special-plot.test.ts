@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { changedBindingQueries } from "../../server/workspaces/bindings.js"
 import { transformAllowed, type TransformSpec } from "../../shared/schemas/browser-transform.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { projectSeries, type Chart } from "../../src/components/workspace-blocks/chart/series.js"
 import { extent, navigatePoint, portions, sector } from "../../src/components/workspace-blocks/chart/special-geometry.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
@@ -51,7 +51,7 @@ test("switching a saved chart to scatter rechecks X against the database, and do
     const datasourceId = await createSource(cookie, "Records", createSqliteFile("active", ["1", "2"]))
     const headers = { ...WRITE_HEADERS, cookie }
     const root = "/api/workspaces"
-    const document = (chartType: string) => workspaceV2DocumentSchema.parse({
+    const document = (chartType: string) => workspaceDocumentSchema.parse({
         version: 2, title: "统计", components: [{ id: "chart", queryId: "q", type: "chart", chartType, title: "分布", xField: "name", yField: "id" }],
         queries: [{ id: "q", datasourceId, table: "records", fields: ["name", "id"] }],
     })

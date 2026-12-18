@@ -28,7 +28,7 @@ export default async function chartLinks(page, origin) {
     const details = { ...base, id: "details", fields: ["payment_id", "user_id", "state", "amount"] }
     const states = {
         id: "status", title: "状态分布", type: "chart", chartType: "bar", queryId: "states",
-        xField: "state", yField: "attempts", links: ["list", "trend"], layout: { width: "half" },
+        xField: "state", yField: "attempts", layout: { width: "half" },
     }
     const trend = {
         id: "trend", title: "申请趋势", type: "chart", chartType: "bar", queryId: "amounts",
@@ -39,8 +39,12 @@ export default async function chartLinks(page, origin) {
         id: "selected", title: "申请详情", type: "detail", queryId: details.id,
         rowFrom: { componentId: table.id, keyField: "payment_id" },
     }
+    const subset = { ...rows, id: "stateRows" }
+    const child = { ...table, id: "stateList", title: "分组记录", queryId: subset.id,
+        subview: { ownerId: states.id, title: "状态明细", event: "point", mode: "drawer" } }
+    const childDetail = { ...detail, id: "stateDetail", queryId: subset.id, rowFrom: { ...detail.rowFrom, componentId: child.id } }
     const initial = {
-        version: 2, title: "状态联动", queries: [groups, amounts, rows, details], components: [states, trend, table, detail],
+        version: 2, title: "状态明细", queries: [groups, amounts, rows, details, subset], components: [states, trend, table, detail, child, childDetail],
     }
     const saved = await post("/api/workspaces", initial)
     const workspace = origin + "/api/workspaces/" + saved.id
@@ -48,10 +52,11 @@ export default async function chartLinks(page, origin) {
 
     // Both isolated databases contain payments(state, amount). Identical column names never grant a cross-source link.
     for (const invalid of [
-        { queries: [groups, amounts, { ...rows, datasourceId: other.id, fields: ["state", "amount"] }], components: [states, trend, table] },
-        { components: [{ ...states, links: ["status"] }, trend, table, detail] },
-        { components: [{ ...states, links: ["trend"] }, { ...trend, links: ["list"] }, table, detail] },
-        { components: [{ ...states, links: ["list", "list"] }, trend, table, detail] },
+        { queries: [groups, amounts, rows, details, { ...subset, datasourceId: other.id }] },
+        { queries: [groups, amounts, rows, details], components: [{ ...states, links: ["list"] }, trend, table, detail] },
+        { components: [{ ...states, links: ["status"] }, trend, table, detail, child, childDetail] },
+        { components: [{ ...states, links: ["trend"] }, { ...trend, links: ["list"] }, table, detail, child, childDetail] },
+        { components: [{ ...states, links: ["list", "list"] }, trend, table, detail, child, childDetail] },
     ]) {
         const response = await page.request.put(workspace, {
             headers, data: { revision: saved.revision, document: { ...initial, ...invalid } },
@@ -59,6 +64,7 @@ export default async function chartLinks(page, origin) {
         assert.equal(response.status(), 400, "An invalid chart link must not be saved")
     }
     for (const link of [
+        { componentId: states.id, value: "PAID" },
         { componentId: "trend", value: "2026-05-01", chart: { unit: "month" } },
         { componentId: "status", value: "PAID", field: "amount" },
     ]) {
@@ -68,11 +74,16 @@ export default async function chartLinks(page, origin) {
         assert.equal(response.status(), 400)
         assert.equal((await response.json()).rows, undefined)
     }
+    const peer = await page.request.post(endpoint, {
+        headers, data: { revision: saved.revision, componentId: detail.id,
+            params: { rowKey: 3, link: { componentId: states.id, value: "PAID" } } },
+    })
+    assert.equal(peer.status(), 400)
     // A selected key cannot bypass either the chart condition (3) or the table's fixed threshold (4).
     for (const rowKey of [3, 4]) {
         const params = { rowKey, link: { componentId: states.id, value: "PAID" } }
         const result = await post("/api/workspaces/" + saved.id + "/query", {
-            revision: saved.revision, componentId: detail.id, params,
+            revision: saved.revision, componentId: childDetail.id, params,
         })
         assert.deepEqual(result.rows, [])
     }
@@ -100,14 +111,23 @@ export default async function chartLinks(page, origin) {
     await bars(targetChart).first().waitFor()
     await pager.getByRole("button", { name: "末页" }).click()
     await cell(9000).waitFor()
-    // Legacy documents are readable but a click cannot mutate another public block.
-    const before = reads.length
-    for (const bar of [bars(sourceChart).first(), bars(sourceChart).nth(1)]) {
-        await bar.click()
+    // The owned drawer reads its own group without changing the public list or trend.
+    const drawer = page.getByRole("dialog", { name: /状态明细/ })
+    for (const [index, state, first] of [[0, "PAID", 600], [1, "FAILED", 9000]]) {
+        const before = reads.length
+        await bars(sourceChart).nth(index).click()
+        await drawer.getByRole("cell", { name: String(first), exact: true }).waitFor()
+        await page.keyboard.press("Escape")
+        await drawer.waitFor({ state: "hidden" })
         await cell(9000).waitFor()
         await count(4)
         assert.equal(await clear.count(), 0)
-        assert.equal(reads.length, before)
+        const requests = reads.slice(before)
+        assert.ok(requests.length > 0)
+        for (const request of requests) {
+            assert.equal(request.componentId, child.id)
+            assert.deepEqual(request.params.link, { componentId: states.id, value: state })
+        }
     }
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])

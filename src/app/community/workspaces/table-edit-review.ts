@@ -1,3 +1,4 @@
+import { columnChanges, tableFormatLabels as columnFormats } from "@shared/table-presentation"
 import { displayChanges } from "@shared/display-plan/document"
 import type { TableTone } from "@shared/schemas/workspace-blocks/table-format"
 import type { WorkspaceDocument, WorkspaceTableColumn } from "@shared/schemas/workspace"
@@ -19,10 +20,31 @@ export function describeColumnStyle(previous?: WorkspaceTableColumn, column?: Wo
     return changes
 }
 
+export function reviewColumns(title: string, previous: WorkspaceTableColumn[] = [], current: WorkspaceTableColumn[] = []) {
+    const before = new Map(previous.map((column) => [column.field, column]))
+    const after = new Map(current.map((column) => [column.field, column]))
+    const changes: string[] = []
+    for (const field of new Set([...before.keys(), ...after.keys()])) {
+        const prior = before.get(field)
+        const next = after.get(field)
+        const label = prior?.label ?? field
+        const newLabel = next?.label ?? field
+        const format = columnFormats[prior?.format ?? "plain"]
+        const newFormat = columnFormats[next?.format ?? "plain"]
+        const details = []
+        if (label !== newLabel) details.push(`标题从「${label}」改为「${newLabel}」`)
+        if (format !== newFormat) details.push(`格式从${format}改为${newFormat}`)
+        details.push(...describeColumnStyle(prior, next))
+        details.push(...columnChanges(prior && { ...prior, rules: undefined, dictionary: undefined },
+            next && { ...next, rules: undefined, dictionary: undefined }))
+        if (details.length) changes.push(`「${title}」的列「${field}」${details.join("，")}`)
+    }
+    return changes
+}
+
 // Describe the visual effect without replaying private rule conditions or dictionary entries.
 export function styleChanges(before: WorkspaceDocument, after: WorkspaceDocument) {
     const changes: string[] = []
-    if (before.version !== 2 || after.version !== 2) return changes
     for (const table of after.components) {
         if (table.type !== "table") continue
         const original = before.components.find((item) => item.id === table.id)

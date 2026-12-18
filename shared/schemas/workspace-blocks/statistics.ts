@@ -11,6 +11,5 @@ export const kpiSchema = z.strictObject({
     target: z.number().positive().optional(),
     baseline: z.number().optional(),
     warning: z.strictObject({ operator: z.enum(["lt", "gt"]), value: z.number() }).optional(),
-    openPanel: identifier.optional(),
 }).refine(item => Object.values(item).some(value => value !== undefined))
 export type Kpi = z.infer<typeof kpiSchema>

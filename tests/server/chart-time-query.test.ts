@@ -8,7 +8,7 @@ import { compileQuery } from "../../server/datasources/query.js"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "../../shared/schemas/browser-transform.js"
 import { TRANSFORM_READ_HEADER } from "../../shared/schemas/transform-access.js"
 import { chartQueryParamsSchema, chartTimeUnits, querySchema, type ChartQueryParams } from "../../shared/schemas/workspace-query.js"
-import { VERSION_DISPLAY_HEADER, VERSION_READ_HEADER, versionQueryPageSchema } from "../../shared/schemas/workspace-versions.js"
+import { VERSION_READ_HEADER, versionQueryPageSchema } from "../../shared/schemas/workspace-versions.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
 const root = "/api/workspaces"
@@ -103,7 +103,7 @@ test("SQLite recomputes chart groups over the filtered source rows before HAVING
     assert.deepEqual((await post(url + "/query", request, { "x-shuriva-page-info": "0" })).json(), { rows: original.rows })
     const historical = await post(url + "/versions/query", {
         ...request, targetRevision: 0, params: { chart: { ...range, unit: "quarter" } },
-    }, { [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: randomUUID() })
+    }, { [VERSION_READ_HEADER]: randomUUID() })
     const prior = versionQueryPageSchema.parse(historical.json())
     assert.deepEqual(prior.rows, [row("2026-01-01", 1, 60), row("2026-04-01", 1, 80)])
     assert.equal(prior.hasMore, false)

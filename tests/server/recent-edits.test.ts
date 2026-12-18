@@ -3,12 +3,12 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { recordEdit, visibleEdits } from "../../shared/recent-edits.js"
 import { assistantTurnSchema } from "../../shared/schemas/assistant-turn.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const source = randomUUID()
-const document = workspaceV2DocumentSchema.parse({
+const document = workspaceDocumentSchema.parse({
     version: 2, title: "统计",
     queries: [{ id: "q", datasourceId: source, table: "private-table", fields: ["day", "total"],
         filters: [{ field: "day", operator: "eq", value: "private-value" }] }],

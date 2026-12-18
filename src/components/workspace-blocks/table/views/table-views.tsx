@@ -34,14 +34,11 @@ function ViewChoice({ name, current, select }: { name: string; current: boolean;
     )
 }
 
-export function TableViews({ fields, columns, value, views = [], fixedCount, active, onSelect, onCommit }: ViewProps) {
+function useViewMenu({ fields, columns, value, views = [], fixedCount, onSelect, onCommit }: ViewProps) {
     const [open, setOpen] = useState(false)
     const [name, setName] = useState("")
     const [pending, setPending] = useState<Pending>()
     const [error, setError] = useState("")
-    const selected = views.find((item) => item.name === active)
-    if (!onCommit && !views.length) return null
-    const label = selected?.name ?? (views.length ? "切换视图" : "保存视图")
 
     function select(view?: TableView) {
         setOpen(false)
@@ -78,11 +75,28 @@ export function TableViews({ fields, columns, value, views = [], fixedCount, act
         setError("")
     }
 
+    function toggle(next: boolean) {
+        setOpen(next)
+        if (next) { setName(""); confirm() }
+    }
+
+    function rename(value: string) {
+        setName(value)
+        setError("")
+    }
+
+    return { open, toggle, name, rename, pending, confirm, error, select, commit }
+}
+
+export function TableViews(props: ViewProps) {
+    const { views = [], active, onCommit } = props
+    const { open, toggle, name, rename, pending, confirm, error, select, commit } = useViewMenu(props)
+    const selected = views.find((item) => item.name === active)
+    if (!onCommit && !views.length) return null
+    const label = selected?.name ?? (views.length ? "切换视图" : "保存视图")
+
     return (
-        <Popover open={open} onOpenChange={(next) => {
-            setOpen(next)
-            if (next) { setName(""); confirm() }
-        }}>
+        <Popover open={open} onOpenChange={toggle}>
             <PopoverTrigger render={<Button type="button" variant="ghost" size="sm" aria-label={label + "（表格视图）"}
                 title={views.length ? "切换已保存的表格视图" : "保存列布局、搜索、高级筛选、排序和每页条数"} />}>
                 <span className="max-w-28 truncate">{label}</span><ChevronDown aria-hidden />
@@ -132,7 +146,7 @@ export function TableViews({ fields, columns, value, views = [], fixedCount, act
                     <form onSubmit={(e) => { e.preventDefault(); commit() }} className="flex items-center gap-2 border-t pt-2">
                         <Input
                             aria-label="视图名称" placeholder="输入视图名称" className="h-7 min-w-0" value={name}
-                            onChange={(event) => { setName(event.target.value); setError("") }}
+                            onChange={(event) => rename(event.target.value)}
                         />
                         <Button type="submit" size="sm">保存视图</Button>
                     </form>

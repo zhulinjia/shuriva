@@ -101,6 +101,8 @@ export default async function tableTransition(page, origin) {
     await transition(() => button("下一页").click(), "SO-06")
     await transition(async () => {
         await button("立即刷新").click()
+        // Observe the committed busy state while the query is still held by the route.
+        await updating.waitFor()
         assert.ok(await button("立即刷新").isDisabled())
     }, "SO-06")
     await total(10)

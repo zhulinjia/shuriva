@@ -12,10 +12,11 @@ export default async function sourceDirectory(page, origin) {
     const waiting = new Promise(resolve => { release = resolve })
     let state = "empty"
     const duplicate = { ...source, id: "second-source" }
+    const apiSources = ["rest", "graphql"].map(engine => ({ ...source, id: engine, name: engine + " route", engine }))
     await page.route("**/api/datasources", async route => {
         await waiting
         if (state === "offline") return route.abort()
-        return route.fulfill({ json: state === "empty" ? [] : [source, duplicate] })
+        return route.fulfill({ json: state === "empty" ? [] : [source, duplicate, ...(state === "api" ? apiSources : [])] })
     })
     const schemas = []
     page.on("request", request => {
@@ -40,13 +41,25 @@ export default async function sourceDirectory(page, origin) {
     await page.getByRole("searchbox", { name: "搜索数据源" }).fill("[second-")
     assert.equal(await rows.count(), 1)
     await page.getByRole("searchbox", { name: "搜索数据源" }).clear()
+    state = "api"
+    await button("刷新列表").click()
+    await rows.getByText("graphql route").waitFor()
+    const filter = page.getByLabel("筛选数据源类型")
+    for (const engine of ["rest", "graphql"]) {
+        await filter.selectOption(engine)
+        assert.equal(await rows.count(), 1)
+        assert.ok(await rows.getByText(engine + " route").isVisible())
+        assert.equal(await rows.getByRole("button", { name: /AI 补全/ }).count(), 0)
+        assert.equal(await rows.getByRole("button", { name: "查看接口" }).count(), 1)
+    }
+    await filter.selectOption("")
     const fail = route => route.abort()
-    await page.route("**/api/workspaces?view=summary", fail)
+    await page.route("**/api/workspaces", fail)
     await button("刷新列表").click()
     const error = page.getByText("无法获取关联工作台，请刷新列表重试。")
     await error.waitFor()
     assert.equal(await rows.getByText("未关联").count(), 0)
-    await page.unroute("**/api/workspaces?view=summary", fail)
+    await page.unroute("**/api/workspaces", fail)
     await button("刷新列表").click()
     await error.waitFor({ state: "hidden" })
     assert.deepEqual(schemas, [])

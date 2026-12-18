@@ -9,7 +9,6 @@ export type ScriptWrite = { change: TransformChange; digest: string; fingerprint
 const unclear = () => new ApiError(409, "无法核对脚本保存结果，请先读取当前版本。", "workspace_revision_conflict")
 
 function matches(document: WorkspaceDocument, actual: StoredWorkspace, { change, digest, fingerprint }: ScriptWrite) {
-    if (document.version !== 2 || actual.document.version !== 2) return false
     const expected = structuredClone(document)
     const component = expected.components.find((c) => c.id === change.componentId)
     const current = actual.document.components.find((c) => c.id === change.componentId)

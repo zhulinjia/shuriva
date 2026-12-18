@@ -20,7 +20,7 @@ export type AiProviderDraft = {
     defaultModel: string
 }
 
-export function initialProviderDraft(serviceId: string, saved: PublicAiProviderSettings): AiProviderDraft {
+export function initialProviderDraft(serviceId: string, saved: PublicAiProviderSettings | { provider: AiProvider; configured: false }): AiProviderDraft {
     const provider = saved.provider
     const models = saved.configured ? saved.models : initialAiModels(provider)
     return {

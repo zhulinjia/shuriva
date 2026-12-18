@@ -3,9 +3,9 @@ import { randomUUID } from "node:crypto"
 import test, { type TestContext } from "node:test"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL, type TransformSpec } from "../../shared/schemas/browser-transform.js"
 import { TRANSFORM_READ_HEADER, TRANSFORM_TTL_MS, transformRunResponseSchema, transformTrialResponseSchema } from "../../shared/schemas/transform-access.js"
-import { VERSION_DISPLAY_HEADER, VERSION_READ_HEADER, versionQueryResultSchema } from "../../shared/schemas/workspace-versions.js"
+import { VERSION_READ_HEADER, versionQueryResultSchema } from "../../shared/schemas/workspace-versions.js"
 import { workspaceQueryResultSchema } from "../../shared/schemas/workspace-results.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { DatasourceService } from "../../server/datasources/service.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { TransformStore, transformDigest } from "../../server/workspaces/transform-store.js"
@@ -27,7 +27,7 @@ async function fixture(t: TestContext) {
     const { app, storage, createSqliteFile, createSource, login } = await createFixture(t)
     const cookie = await login()
     const sourceId = await createSource(cookie, "Local", createSqliteFile("Test", ["private row", "two", "probe"]))
-    const document = workspaceV2DocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
+    const document = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
     const store = new WorkspaceStore(storage)
     const scripts = new TransformStore(storage)
     const { id } = store.create(document)
@@ -49,7 +49,7 @@ async function fixture(t: TestContext) {
         const { digest, bindingFingerprint } = transformTrialResponseSchema.parse(response.json())
         assert.equal(digest, transformDigest(input, source))
         const binding = { ...input, id: randomUUID(), digest, bindingFingerprint }
-        const bound = workspaceV2DocumentSchema.parse({ ...document, components: [{ ...document.components[0], transforms: [binding] }] })
+        const bound = workspaceDocumentSchema.parse({ ...document, components: [{ ...document.components[0], transforms: [binding] }] })
         store.write(() => {
             store.update(id, 1, bound)
             scripts.put(id, binding, source)
@@ -59,6 +59,23 @@ async function fixture(t: TestContext) {
     }
     return { app, storage, sourceId, store, scripts, login, cookie, document, id, url, post, access, request, read, activate }
 }
+
+test("a workspace copy has its own paused encrypted scripts and no original tickets", async t => {
+    const { post, activate, store, scripts, id, url } = await fixture(t)
+    const { binding } = await activate()
+    const payload = { revision: 2, title: "副本" }
+    assert.equal((await post(url + "/duplicate", payload, {})).statusCode, 409)
+    const result = await post(url + "/duplicate", payload)
+    assert.equal(result.statusCode, 201, result.body)
+    assert.ok(!result.body.includes(source))
+    const copy = result.json()
+    assert.equal(copy.revision, 1)
+    assert.equal(scripts.state(copy.id, binding.id)?.paused, 1)
+    assert.equal(scripts.state(id, binding.id)?.paused, 0)
+    assert.notEqual(scripts.state(id, binding.id)?.epoch, scripts.state(copy.id, binding.id)?.epoch)
+    store.remove(id, 2)
+    assert.equal(scripts.source(copy.id, binding), source)
+})
 
 test("only opted-in non-empty component row responses can attest a checked batch", async (t) => {
     const { url, request, document, post, read, access, store, id } = await fixture(t)
@@ -91,7 +108,8 @@ test("only opted-in non-empty component row responses can attest a checked batch
         assert.deepEqual(transformTrialResponseSchema.parse(trial.json()).fields, fields)
     }
     const raw = await post(root + "/preview", document.queries[0]!)
-    assert.ok(!("transformRead" in raw.json()))
+    assert.equal(raw.statusCode, 400)
+    assert.ok(!("rows" in raw.json()) && !("transformRead" in raw.json()))
     assert.equal((await post(root + "/preview", { document, componentId: "table" })).statusCode, 200)
     const hidden = { ...document, components: [{ ...document.components[0], columns: [{ field: "status", hidden: true }] }] }
     const draft = await post(root + "/preview", { document: hidden, componentId: "table" })
@@ -229,7 +247,7 @@ test("one paused column cannot invalidate a different script in the same batch",
     assert.deepEqual(response.json().fields, ["id", "status"])
     const { digest, bindingFingerprint } = transformTrialResponseSchema.parse(response.json())
     const other = { ...next, id: randomUUID(), digest, bindingFingerprint }
-    const document = workspaceV2DocumentSchema.parse({ ...bound, components: [{ ...bound.components[0], transforms: [binding, other] }] })
+    const document = workspaceDocumentSchema.parse({ ...bound, components: [{ ...bound.components[0], transforms: [binding, other] }] })
     store.write(() => {
         store.update(id, 2, document)
         scripts.put(id, other, source)
@@ -253,7 +271,7 @@ test("historical access requires explicit consent and cannot grant current execu
     store.update(id, 2, { ...bound, title: "New title" })
     const input = { componentId: "table", revision: 3, targetRevision: 2 }
     const readId = randomUUID()
-    const response = await post(url + "/versions/query", input, { ...ask, [VERSION_DISPLAY_HEADER]: "1", [VERSION_READ_HEADER]: readId })
+    const response = await post(url + "/versions/query", input, { ...ask, [VERSION_READ_HEADER]: readId })
     assert.equal(response.statusCode, 200, response.body)
     const prior = versionQueryResultSchema.parse(response.json())
     assert.equal(prior.versionDisplay.readId, readId)

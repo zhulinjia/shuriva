@@ -21,7 +21,9 @@ function DenseBars({ slots, metric }: { slots: Slot[]; metric: Metric }) {
 
 // Tooltip state is throttled. Resolve the actual click against the current axes,
 // including the first tap on a touch screen, without intercepting hover events.
-function ClickSeries({ horizontal, count, choose }: { horizontal: boolean; count: number; choose: (i: number) => void }) {
+function ClickSeries({ horizontal, bands, count, choose }: {
+    horizontal: boolean; bands: boolean; count: number; choose: (i: number) => void
+}) {
     const anchor = useRef<SVGGElement>(null)
     const area = usePlotArea()
     const x = useXAxisTicks()
@@ -31,13 +33,20 @@ function ClickSeries({ horizontal, count, choose }: { horizontal: boolean; count
         const svg = anchor.current?.ownerSVGElement
         if (!svg || !area || !count) return
         const click = (event: MouseEvent) => {
+            // Calendar gaps can be narrower than the marker or even one device pixel.
+            // A click on a rendered dot belongs to that slot, including the outer half of end dots.
+            const marker = event.target instanceof SVGElement ? event.target.getAttribute("data-point-index") : null
+            if (marker !== null && Number.isInteger(+marker) && +marker >= 0 && +marker < count) {
+                choose(+marker)
+                return
+            }
             const matrix = svg.getScreenCTM()
             if (!matrix) return
             const p = new DOMPoint(event.clientX, event.clientY).matrixTransform(matrix.inverse())
             if (p.x < area.x || p.y < area.y || p.x > area.x + area.width || p.y > area.y + area.height) return
             const value = horizontal ? p.y : p.x
             const ratio = horizontal ? (p.y - area.y) / area.height : (p.x - area.x) / area.width
-            let index = Math.min(count - 1, Math.floor(ratio * count))
+            let index = bands ? Math.min(count - 1, Math.floor(ratio * count)) : Math.round(ratio * (count - 1))
             if (ticks?.length === count) {
                 for (let i = 0; i < count; i++) {
                     if (Math.abs(ticks[i]!.coordinate - value) < Math.abs(ticks[index]!.coordinate - value)) index = i
@@ -47,7 +56,7 @@ function ClickSeries({ horizontal, count, choose }: { horizontal: boolean; count
         }
         svg.addEventListener("click", click)
         return () => svg.removeEventListener("click", click)
-    }, [area, ticks, horizontal, count, choose])
+    }, [area, ticks, horizontal, bands, count, choose])
     return <g ref={anchor} />
 }
 
@@ -70,12 +79,11 @@ function ValueTag({ viewBox, index = 0, slots, metric, horizontal, widthHint }: 
 
 // Dense curves only need persistent markers for observations with no adjacent segment.
 function persistentDots(slots: Slot[], metric: Metric) {
-    if (slots.length <= 80) return { r: 3 }
-    const isolated = (i: number) => slots[i]?.values[metric.index] != null &&
-        slots[i - 1]?.values[metric.index] == null && slots[i + 1]?.values[metric.index] == null
-    if (!slots.some((_, i) => isolated(i))) return false
-    return ({ index, cx, cy }: DotItemDotProps) => isolated(index) && cx != null && cy != null
-        ? <circle key={index} className="recharts-line-dot" cx={cx} cy={cy} r={3} fill={metric.color} />
+    const visible = (i: number) => slots[i]?.values[metric.index] != null && (slots.length <= 80 ||
+        slots[i - 1]?.values[metric.index] == null && slots[i + 1]?.values[metric.index] == null)
+    if (!slots.some((_, i) => visible(i))) return false
+    return ({ index, cx, cy }: DotItemDotProps) => visible(index) && cx != null && cy != null
+        ? <circle key={index} data-point-index={index} className="recharts-line-dot" cx={cx} cy={cy} r={3} fill={metric.color} />
         : null
 }
 
@@ -99,13 +107,14 @@ export function SeriesPlot({ component, slots, metrics, lines, selectPoint }: Pl
     const horizontal = type === "horizontalBar"
     const stacked = type === "stackedBar" || type === "stackedArea"
     const dense = slots.length > 80
+    const bands = horizontal || type === "bar" || type === "stackedBar" || type === "combo" || metrics.some(m => m.mark === "bar")
     const first = metrics[0]!
     const denseBars = dense && metrics.length === 1 && (first.mark ?? component.chartType) === "bar" && first.axis !== "right"
     const widthHint = style?.labels && !dense
         ? Math.max(...slots.map((s) => formattedValue(s.values[first.index], first.format).length)) * 8 + 10 : 0
     const axes = [...new Set(metrics.map((m) => m.axis ?? "left"))]
     return (
-        <ChartContainer config={{}} className="aspect-auto h-[var(--plot-height,15rem)] w-full min-w-0 focus-within:ring-2 focus-within:ring-ring max-[880px]:h-[var(--plot-height,12rem)]">
+        <ChartContainer config={{}} className="aspect-auto h-[var(--plot-height,15rem)] w-full min-w-0 focus-within:ring-2 focus-within:ring-ring max-[880px]:h-[var(--plot-height,12rem)] [&_.recharts-active-dot]:pointer-events-none">
             <ComposedChart className={selectPoint ? "cursor-pointer" : undefined} layout={horizontal ? "vertical" : "horizontal"} stackOffset={stacked ? "sign" : "none"} data={slots} accessibilityLayer title={component.title} margin={{ top: style?.labels ? 20 : 8, right: horizontal && style?.labels ? Math.min(widthHint, 100) : 12, left: 0, bottom: 0 }}>
                 {style?.grid !== false && <CartesianGrid horizontal={!horizontal} vertical={horizontal} />}
                 {horizontal ? <YAxis type="category" dataKey="label" tickFormatter={shortLabel} width={90} axisLine={false} tickLine={false} /> :
@@ -140,7 +149,7 @@ export function SeriesPlot({ component, slots, metrics, lines, selectPoint }: Pl
                     if (mark === "line") return <Line label={label} type={curve} key={m.index} {...props} stroke={m.color} strokeWidth={2} dot={persistentDots(slots, m)} />
                     return <Bar label={label} key={m.index} {...props} hide={denseBars} fill={m.color} maxBarSize={56} radius={stacked ? 0 : horizontal ? [0, 3, 3, 0] : [3, 3, 0, 0]} />
                 })}
-                {selectPoint && <ClickSeries horizontal={horizontal} count={slots.length} choose={selectPoint} />}
+                {selectPoint && <ClickSeries horizontal={horizontal} bands={bands} count={slots.length} choose={selectPoint} />}
                 {denseBars && <DenseBars slots={slots} metric={first} />}
             </ComposedChart>
         </ChartContainer>

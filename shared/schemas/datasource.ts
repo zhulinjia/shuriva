@@ -8,7 +8,7 @@ const connectionFields = {
     password: z.string().max(4096),
 }
 
-export const sqlitePathSchema = z.strictObject({ path: z.string().min(1).max(4096) })
+const sqlitePathSchema = z.strictObject({ path: z.string().min(1).max(4096) })
 
 export const datasourceInputSchema = z.discriminatedUnion("engine", [
     z
@@ -42,8 +42,13 @@ export const datasourceInputSchema = z.discriminatedUnion("engine", [
 
 export type CreateDatasourceInput = z.input<typeof datasourceInputSchema>
 export type DatasourceInput = z.output<typeof datasourceInputSchema>
-export type DatasourceEngine = DatasourceInput["engine"] | "file"
-export const publicDatasourceSchema = z.object({ id: z.string().min(1), name: z.string(), engine: z.enum(["file", "sqlite", "mysql", "postgresql"]) })
+export const apiEngineSchema = z.enum(["rest", "graphql"])
+export type ApiEngine = z.infer<typeof apiEngineSchema>
+export function isApiEngine(engine: string): engine is ApiEngine {
+    return engine === "rest" || engine === "graphql"
+}
+export type DatasourceEngine = DatasourceInput["engine"] | "file" | ApiEngine
+export const publicDatasourceSchema = z.object({ id: z.string().min(1), name: z.string(), engine: z.enum(["file", "sqlite", "mysql", "postgresql", ...apiEngineSchema.options]) })
 export const listedDatasourceSchema = publicDatasourceSchema.extend({ createdAt: z.string() })
 export const datasourceDeletionSchema = z.strictObject({ ok: z.literal(true) })
 export const datasourceListSchema = z.array(listedDatasourceSchema)

@@ -1,5 +1,5 @@
 import { ChevronFirst, ChevronLast, ChevronLeft, ChevronRight } from "lucide-react"
-import { useId, useState } from "react"
+import { useId, useState, type KeyboardEvent } from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
@@ -21,11 +21,28 @@ type PaginationProps = {
     onLimit?: (size: number) => void
 }
 
-function PageControls({ offset, limit, hasMore, pending, failed, onPage, current, pages, maxPage }:
-    PaginationProps & ReturnType<typeof tablePages>) {
+function usePageInput(last: number, goTo: (page: number) => void) {
     const [invalid, setInvalid] = useState(false)
     const errorId = useId()
+    function onPageInput(event: KeyboardEvent<HTMLInputElement>) {
+        if (event.key !== "Enter" || event.nativeEvent.isComposing) return
+        event.preventDefault()
+        const input = event.currentTarget
+        const page = parsePageNumber(input.value, last)
+        setInvalid(page === undefined)
+        if (page !== undefined) {
+            input.value = String(page)
+            goTo(page)
+        }
+        input.select()
+    }
+    return { invalid, errorId, clearInvalid: () => setInvalid(false), onPageInput }
+}
+
+function PageControls({ offset, limit, hasMore, pending, failed, onPage, current, pages, maxPage }:
+    PaginationProps & ReturnType<typeof tablePages>) {
     const last = Math.min(pages ?? maxPage, maxPage)
+    const { invalid, errorId, clearInvalid, onPageInput } = usePageInput(last, goTo)
     const atLimit = current >= maxPage
     const canAdvance = !failed && (pages === undefined ? hasMore : current < pages)
     const capped = pages !== undefined ? pages > maxPage : hasMore && atLimit
@@ -70,23 +87,12 @@ function PageControls({ offset, limit, hasMore, pending, failed, onPage, current
                             inputMode="numeric" enterKeyHint="go" autoComplete="off" defaultValue={current}
                             aria-invalid={invalid} aria-describedby={invalid ? errorId : undefined}
                             disabled={pending} onFocus={(event) => event.currentTarget.select()}
-                            onChange={() => setInvalid(false)}
+                            onChange={clearInvalid}
                             onBlur={(event) => {
                                 event.currentTarget.value = String(current)
-                                setInvalid(false)
+                                clearInvalid()
                             }}
-                            onKeyDown={(event) => {
-                                if (event.key !== "Enter" || event.nativeEvent.isComposing) return
-                                event.preventDefault()
-                                const input = event.currentTarget
-                                const page = parsePageNumber(input.value, last)
-                                setInvalid(page === undefined)
-                                if (page !== undefined) {
-                                    input.value = String(page)
-                                    goTo(page)
-                                }
-                                input.select()
-                            }}
+                            onKeyDown={onPageInput}
                         />
                         <span className="hidden @3xl:inline">页</span>
                         <span className="whitespace-nowrap @3xl:hidden">/ {pages}</span>

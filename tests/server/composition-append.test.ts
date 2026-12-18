@@ -8,7 +8,7 @@ import { resolveRowsRelation } from "../../server/datasources/related-rows.js"
 import { validateWorkspaceForSave } from "../../server/workspaces/runtime.js"
 import { getFixedRowFilters, getWorkspaceComponentBinding } from "../../server/workspaces/runtime-validation.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const datasourceId = randomUUID()
@@ -42,7 +42,6 @@ const list = {
 }
 const count = {
     id: "count", type: "count", title: "订单数", queryId: query.id, pageFilters,
-    filtersFrom: { tableId: list.id, controlIds: ["state"] },
     filters: [{ field: "status", operator: "ne", value: "private-count" }],
 }
 const sibling = { id: "other", type: "table", title: "同一查询的另一张表", queryId: query.id, pageFilters }
@@ -52,10 +51,10 @@ const detail = {
 }
 const columns = [{ field: cost.name, label: "单价" }]
 const append = { type: "table.columns", componentId: list.id, appendFields: [cost.name], columns }
-type Document = ReturnType<typeof workspaceV2DocumentSchema.parse>
+type Document = ReturnType<typeof workspaceDocumentSchema.parse>
 
 function workspace(dependents: object[], queries: object[] = []) {
-    return workspaceV2DocumentSchema.parse({
+    return workspaceDocumentSchema.parse({
         version: 2, title: "订单管理", queries: [query, ...queries], components: [list, ...dependents],
     })
 }
@@ -97,26 +96,21 @@ async function verify(current: Document) {
         const original = getWorkspaceComponentBinding(current, item.id)
         const next = getWorkspaceComponentBinding(after, item.id)
         assert.deepEqual(next.component, { ...item, queryId: next.query.id })
-        if (item.type === "count") {
-            assert.equal(next.query.id, target.query.id)
-            assert.deepEqual(next.controls, original.controls)
-            assert.deepEqual(next.query.filters, original.query.filters)
-        } else {
-            assert.deepEqual(next.query, { ...original.query, id: next.query.id })
-            if (item.type === "detail") {
-                assert.ok(original.row && next.row)
-                assert.equal(next.row.tableQuery.id, target.query.id)
-                assert.deepEqual(getFixedRowFilters(next.query, next.row), getFixedRowFilters(original.query, original.row))
-            }
-            if (item.type === "table" && item.rowsFrom) assert.equal(next.parent?.query.id, target.query.id)
+        assert.deepEqual(next.query, { ...original.query, id: next.query.id })
+        assert.deepEqual(next.controls, original.controls)
+        if (item.type === "detail") {
+            assert.ok(original.row && next.row)
+            assert.equal(next.row.tableQuery.id, target.query.id)
+            assert.deepEqual(getFixedRowFilters(next.query, next.row), getFixedRowFilters(original.query, original.row))
         }
+        if (item.type === "table" && item.rowsFrom) assert.equal(next.parent?.query.id, target.query.id)
     }
 }
 
-test("a count sharing the table controls retains its fixed filters and private defaults", () => verify(workspace([count])))
+test("a count sharing a page filter retains its fixed filters and private defaults", () => verify(workspace([count])))
 test("a row detail sharing the table query keeps its original projection", () => verify(workspace([detail])))
 test("a second table sharing the query does not acquire the requested column", () => verify(workspace([sibling])))
-test("a count follows the target table while other row consumers keep their own fields", () =>
+test("counts and other row consumers keep their own projections", () =>
     verify(workspace([sibling, count, detail])))
 
 test("splitting a shared detail query does not charge the same fixed filters twice", () => {

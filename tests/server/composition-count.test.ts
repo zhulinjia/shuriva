@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const datasourceId = randomUUID()
@@ -15,7 +15,7 @@ const table = { type: "table", id: "list", title: "订单明细", queryId: rows.
 const card = { type: "count", id: "total", title: "订单数", queryId: rows.id }
 const original = { ...card, filters: [{ field: "amount", operator: "gt", value: 732851 }] }
 const peer = { ...card, id: "peer", title: "特价订单", filters: [{ field: "amount", operator: "lt", value: 852137 }] }
-const current = workspaceV2DocumentSchema.parse({ version: 2, title: "订单", queries: [rows], components: [original, peer, table] })
+const current = workspaceDocumentSchema.parse({ version: 2, title: "订单", queries: [rows], components: [original, peer, table] })
 const source = {
     getPublic: () => ({ id: datasourceId, name: "test", engine: "sqlite" as const }),
     isScopeCurrent: () => true,
@@ -89,7 +89,7 @@ test("echoing a count title cannot masquerade as an already cleared private filt
 const view = { kind: "cards", titleField: "name" }
 const showCards = { kind: "update", targetId: table.id, aspect: "recordView" }
 const setView = { type: "component.update", componentId: table.id, changes: { recordView: view } }
-const asCards = workspaceV2DocumentSchema.parse({ ...current, components: [original, peer, { ...table, recordView: view }] })
+const asCards = workspaceDocumentSchema.parse({ ...current, components: [original, peer, { ...table, recordView: view }] })
 
 test("an unrelated no-op on the planned table must not suppress its requested view change", async () => {
     const unrelated = { type: "component.update", componentId: table.id, changes: { form: null } }

@@ -48,6 +48,45 @@ function RuleEditor({ fields, columns, rule, change, remove }: Pick<SearchProps,
     )
 }
 
+function FilterGroup({ group, index, fields, columns, full, updateGroup, remove }: Pick<SearchProps, "fields" | "columns"> & {
+    group: TableFilterGroup
+    index: number
+    full: boolean
+    updateGroup: (next: TableFilterGroup) => void
+    remove?: () => void
+}) {
+    const change = (rules: TableFilterRule[]) => updateGroup({ ...group, rules })
+    return (
+        <fieldset className="grid min-w-0 gap-2 rounded-lg border p-2">
+            <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-medium">条件组 {index + 1}</span>
+                {group.rules.length > 1 && <JoinControl
+                    label={`组 ${index + 1} 匹配方式`} join={group.join}
+                    change={(join) => updateGroup({ ...group, join })}
+                />}
+                <Button
+                    type="button" size="xs" variant="ghost" className="ml-auto" disabled={full}
+                    onClick={() => change([...group.rules, makeRule(fields[0])])}
+                ><Plus />添加条件</Button>
+                {remove && <Button
+                    type="button" size="icon-xs" variant="ghost" aria-label={`移除条件组 ${index + 1}`}
+                    onClick={remove}
+                ><X /></Button>}
+            </div>
+            {group.rules.map((rule, r) => (
+                <RuleEditor
+                    key={r}
+                    fields={fields}
+                    columns={columns}
+                    rule={rule}
+                    remove={() => change(group.rules.filter((_, j) => j !== r))}
+                    change={(next) => change(group.rules.map((item, j) => j === r ? next : item))}
+                />
+            ))}
+        </fieldset>
+    )
+}
+
 function newGroup(field: string): TableFilterGroup {
     return { join: "and", rules: [makeRule(field)] }
 }
@@ -102,38 +141,13 @@ export function FilterDialog(props: SearchProps) {
                             <JoinControl label="条件组之间" join={draft.join} change={(join) => update({ ...draft, join })} />
                         </div>
                     )}
-                    {draft.groups.map((group, index) => {
-                        const change = (rules: TableFilterRule[]) => changeGroup(index, { ...group, rules })
-                        return (
-                            <fieldset key={index} className="grid min-w-0 gap-2 rounded-lg border p-2">
-                                <div className="flex flex-wrap items-center gap-2">
-                                    <span className="text-xs font-medium">条件组 {index + 1}</span>
-                                    {group.rules.length > 1 && <JoinControl
-                                        label={`组 ${index + 1} 匹配方式`} join={group.join}
-                                        change={(join) => changeGroup(index, { ...group, join })}
-                                    />}
-                                    <Button
-                                        type="button" size="xs" variant="ghost" className="ml-auto" disabled={full}
-                                        onClick={() => change([...group.rules, makeRule(fields[0])])}
-                                    ><Plus />添加条件</Button>
-                                    {draft.groups.length > 1 && <Button
-                                        type="button" size="icon-xs" variant="ghost" aria-label={`移除条件组 ${index + 1}`}
-                                        onClick={() => update({ ...draft, groups: draft.groups.filter((_, i) => i !== index) })}
-                                    ><X /></Button>}
-                                </div>
-                                {group.rules.map((rule, r) => (
-                                    <RuleEditor
-                                        key={r}
-                                        fields={fields}
-                                        columns={props.columns}
-                                        rule={rule}
-                                        remove={() => change(group.rules.filter((_, j) => j !== r))}
-                                        change={(next) => change(group.rules.map((item, j) => j === r ? next : item))}
-                                    />
-                                ))}
-                            </fieldset>
-                        )
-                    })}
+                    {draft.groups.map((group, index) => (
+                        <FilterGroup key={index} index={index} fields={fields} columns={props.columns} group={group} full={full}
+                            updateGroup={(next) => changeGroup(index, next)}
+                            remove={draft.groups.length > 1
+                                ? () => update({ ...draft, groups: draft.groups.filter((_, i) => i !== index) })
+                                : undefined} />
+                    ))}
                 </div>
                 {problem && <p role="alert" className="text-xs text-destructive">{problem}</p>}
                 {full && <p role="status" className="text-xs text-muted-foreground">固定条件、搜索和筛选合计最多 20 项。</p>}

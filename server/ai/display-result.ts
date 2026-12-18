@@ -9,7 +9,7 @@ type Action = Extract<EditPlan["actions"][number], { kind: "displayRule" }>
 
 function withoutPlan(doc: WorkspaceDocument, action: Action) {
     const copy = structuredClone(doc)
-    const item = copy.version === 2 && copy.components.find((c) => c.id === action.targetId)
+    const item = copy.components.find((c) => c.id === action.targetId)
     if (!item || item.type !== "table") return
     const column = item.columns?.find((c) => c.field === action.field)
     if (column) {
@@ -45,7 +45,7 @@ export function matchesDisplayEdit(before: WorkspaceDocument, after: WorkspaceDo
     if (changes?.length !== 1 || !target || target.componentId !== action.targetId || target.field !== action.field ||
         !isDeepStrictEqual(withoutPlan(before, action), withoutPlan(after, action))) return false
     function rules(doc: WorkspaceDocument) {
-        const table = doc.version === 2 && doc.components.find((c) => c.id === action.targetId)
+        const table = doc.components.find((c) => c.id === action.targetId)
         return table && table.type === "table" ? table.columns?.find((c) => c.field === action.field)?.displayPlan?.rules ?? [] : []
     }
     const old = rules(before)

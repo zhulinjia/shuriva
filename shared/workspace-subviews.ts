@@ -2,8 +2,7 @@ import type { WorkspaceDocument } from "./schemas/workspace.js"
 import type { Subview } from "./schemas/workspace-blocks/layout.js"
 
 type Component = WorkspaceDocument["components"][number]
-type Interactive = Extract<WorkspaceDocument, { version: 2 }>
-type Scope = Pick<Interactive, "queries" | "components" | "actions">
+type Scope = Pick<WorkspaceDocument, "queries" | "components" | "actions">
 
 export function subviewOf(component?: Component): Subview | undefined {
     return component && "subview" in component ? component.subview : undefined
@@ -22,8 +21,22 @@ export function blockOwner(component: Component) {
     return subviewOf(component)?.ownerId
 }
 
-export function ownedBlocks(document: Pick<WorkspaceDocument, "components">, ownerId: string) {
+export function ownedBlocks<T extends Component>(document: { components: readonly T[] }, ownerId: string) {
     return document.components.filter(item => subviewOf(item)?.ownerId === ownerId)
+}
+
+export function ownedTable<T extends Component>(document: { components: readonly T[] }, ownerId: string) {
+    const tables = ownedBlocks(document, ownerId).filter((c): c is Extract<T, { type: "table" }> => c.type === "table")
+    return tables.length === 1 ? tables[0] : undefined
+}
+
+export function canInspect(item: Component, document: Scope) {
+    if (item.type !== "chart" && item.type !== "count" && item.type !== "metric" || blockOwner(item)) return false
+    const base = document.queries.find(q => q.id === item.queryId)
+    if (!base || base.api || base.sql || base.lookup || base.having?.length) return false
+    if (item.type === "chart") return base.groupBy?.length === 1 && base.groupBy[0] === item.xField &&
+        !("splitBy" in item && item.splitBy) && !("transforms" in item && item.transforms?.length)
+    return true
 }
 
 // Private tables may themselves own a row detail. Neither can outlive the entry point.
@@ -60,17 +73,14 @@ export function subviewIssue(document: Scope, id: string) {
         document.components.some(c => c.type !== "placeholder" && c.id !== child.id && c.queryId === child.queryId &&
             !(c.type === "detail" && c.rowFrom?.componentId === child.id))) return "子视图需要同源同表的独立查询。"
     if (owner.type === "chart" && (base.groupBy?.length !== 1 || base.groupBy[0] !== owner.xField ||
-        owner.splitBy || owner.transforms?.length || owner.links?.length)) return "只有单一分组且未转换的图表可打开分组明细。"
-    if (owner.type === "count" && owner.filtersFrom || "kpi" in owner && owner.kpi?.openPanel) return "明细入口必须归属于独立卡片。"
+        owner.splitBy || owner.transforms?.length)) return "只有单一分组且未转换的图表可打开分组明细。"
     if (document.components.some(c => c.type === "detail" && c.rowFrom?.componentId === id &&
         (event === "inspect" || c.queryId !== child.queryId || c.transforms?.length))) return "行详情需要沿用分组明细的原查询。"
     if (child.panel || child.pageFilters || child.type === "table" && (child.form || child.rowsFrom) ||
-        child.type === "detail" && child.rowFrom || child.type === "chart" && child.links?.length ||
-        child.type === "count" && child.filtersFrom || "kpi" in child && child.kpi?.openPanel ||
+        child.type === "detail" && child.rowFrom ||
         "transforms" in child && child.transforms?.length ||
         document.actions?.some(a => a.trigger.componentId === id) ||
-        document.components.some(c => c.type === "chart" && c.links?.some(target => target === id || target === ownerId) ||
-            c.type === "count" && c.filtersFrom?.tableId === id || c.type === "table" && c.rowsFrom?.componentId === id)) {
+        document.components.some(c => c.type === "table" && c.rowsFrom?.componentId === id)) {
         return "子视图不能控制其他业务块、绑定写入或接收外部联动。"
     }
 }

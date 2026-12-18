@@ -1,3 +1,4 @@
+import { isApiEngine } from "../../../shared/schemas/datasource.js"
 import { compileDataset } from "../../datasources/sql/select.js"
 import { allowField, policyTable } from "../../datasources/access-policy.js"
 import { parseStatement } from "../../datasources/sql/syntax.js"
@@ -13,7 +14,7 @@ export type SqlDescription = { table: string; operation: "select" | "insert" | "
 export function describeStatement(known: WorkspaceBindingSources, id: string, sql: string): WorkspaceToolResult<SqlDescription> {
     const source = known.get(id)
     const denied = { ok: false, code: "scope_restricted", message: "请先核实本轮可用表、字段及关联。" } as const
-    if (!source) return denied
+    if (!source || isApiEngine(source.engine)) return denied
     try {
         if (parseStatement(sql).type === "select") {
             const { table } = compileDataset(sql, source.tables, source.engine, source.relations, "", source.access)
@@ -38,7 +39,7 @@ export function describeStatement(known: WorkspaceBindingSources, id: string, sq
 
 export const proposeSql = {
     name: "propose_sql",
-    description: "提交一条受控 SQL 提案。复杂独立查询用 SELECT。用户明确要求新增、更新或删除数据库记录时用 INSERT、UPDATE、DELETE。仅生成待核对的提案，绝不执行写入。先 describe_dataset 核实所有表和字段。",
+    description: "提交一条受控 SQL 提案。复杂独立查询用 SELECT，显式列名和唯一输出别名。仅使用本轮已核实的同源表、字段和允许的关联。用户明确要求新增、更新或删除数据库记录时用 INSERT、UPDATE、DELETE。只生成待核对的提案，不能执行写入。",
     inputSchema: proposeSqlSchema,
     execute(input, { describeSql }) {
         if (!describeSql) return { ok: false, code: "scope_restricted", message: "未选择数据源。" }

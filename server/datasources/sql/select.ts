@@ -59,19 +59,12 @@ function matchRelation(context: Context, pairs: { left: Reference; right: Refere
     context.mappings.add(relation.id)
 }
 
-function select(input: unknown, context: Context, inherited: Map<string, Dataset>, depth: number): Dataset & { order: Order[] } {
-    if (depth > 5 || ++context.cost > 16) reject("查询复杂度过高。")
-    const statement = node(input, "type with distinct columns into from where groupby having orderby limit _next set_op")
-    if (statement.type !== "select" || (statement.distinct && statement.distinct !== "DISTINCT")) reject("查询只允许单条只读 SELECT。")
-    if (statement.into && Object.values(node(statement.into)).some(v => v != null)) reject()
+// Each SELECT owns its aliases. Nested statements share the parameter list, cost and authorization evidence.
+function bindSources(refs: unknown, context: Context, ctes: Map<string, Dataset>, nested: (value: unknown) => Dataset) {
     const { quote } = queryDialect(context.engine)
-    const ctes = new Map(inherited)
-    const nested = (value: unknown) => select(node(value, "ast tableList columnList parentheses").ast, context, ctes, depth + 1)
-    for (const item of statement.with ? list(statement.with, 5) : []) {
-        const definition = node(item, "name stmt")
-        const name = identifier(node(definition.name).value)
-        if (ctes.has(name) || context.tables.some(t => t.name.toLowerCase() === name.toLowerCase())) reject("临时结果名称不能与已有表名重复。")
-        ctes.set(name, nested(definition.stmt))
+    const bind = (value: QueryParameter) => {
+        context.parameters.push(value)
+        return "\0" + (context.parameters.length - 1) + "\0"
     }
     const bindings: Binding[] = []
     let base = ""
@@ -88,10 +81,7 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
     }
     const expr = (item: unknown) => expression(item, {
         resolve,
-        bind(value) {
-            context.parameters.push(value)
-            return "\0" + (context.parameters.length - 1) + "\0"
-        },
+        bind,
         subquery(value, operand) {
             const result = nested(value)
             const left = operand.origin
@@ -101,7 +91,7 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
             return { sql: result.sql, type: result.fields[0]!.type }
         },
     })
-    const from = list(statement.from, 5).map((input, index) => {
+    const from = list(refs, 5).map((input, index) => {
         const ref = node(input, "table as expr join on")
         const alias = identifier(ref.as ?? ref.table)
         if (bindings.some(b => b.alias.toLowerCase() === alias.toLowerCase())) reject("表别名重复。")
@@ -118,10 +108,7 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
             base ||= table.name
             if (!context.used.has(table.name)) context.used.set(table.name, new Set())
             sql = physicalTable(context.engine, context.qualifier, table, context.access)
-            const condition = rowPredicate(context.access, table, context.engine, value => {
-                context.parameters.push(value)
-                return "\0" + (context.parameters.length - 1) + "\0"
-            })
+            const condition = rowPredicate(context.access, table, context.engine, bind)
             if (condition) sql = "(SELECT * FROM " + sql + " WHERE " + condition + ")"
             bindings.push({ alias, fields: table.columns.map(({ name, type }) => ({ name, type, origin: { table: table.name, field: name } })) })
         }
@@ -130,6 +117,24 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
         if (ref.join !== "LEFT JOIN" && ref.join !== "INNER JOIN") reject("请使用有明确关联条件的 INNER JOIN 或 LEFT JOIN。")
         return ref.join + " " + sql + " ON " + mappedJoin(ref.on, resolve, alias, context)
     }).join(" ")
+    return { base, from, resolve, expr }
+}
+
+function select(input: unknown, context: Context, inherited: Map<string, Dataset>, depth: number): Dataset & { order: Order[] } {
+    if (depth > 5 || ++context.cost > 16) reject("查询复杂度过高。")
+    const statement = node(input, "type with distinct columns into from where groupby having orderby limit _next set_op")
+    if (statement.type !== "select" || (statement.distinct && statement.distinct !== "DISTINCT")) reject("查询只允许单条只读 SELECT。")
+    if (statement.into && Object.values(node(statement.into)).some(v => v != null)) reject()
+    const { quote } = queryDialect(context.engine)
+    const ctes = new Map(inherited)
+    const nested = (value: unknown) => select(node(value, "ast tableList columnList parentheses").ast, context, ctes, depth + 1)
+    for (const item of statement.with ? list(statement.with, 5) : []) {
+        const definition = node(item, "name stmt")
+        const name = identifier(node(definition.name).value)
+        if (ctes.has(name) || context.tables.some(t => t.name.toLowerCase() === name.toLowerCase())) reject("临时结果名称不能与已有表名重复。")
+        ctes.set(name, nested(definition.stmt))
+    }
+    const { base, from, resolve, expr } = bindSources(statement.from, context, ctes, nested)
     const fields: Field[] = []
     const columns = list(statement.columns).map(input => {
         const column = node(input, "expr as")
@@ -180,6 +185,7 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
 
 export function compileDataset(text: string, tables: readonly TableInfo[], engine: DatasourceEngine,
     relations: readonly QueryRelation[] = [], qualifier = "", access?: SourceAccess) {
+    const dialect = queryDialect(engine)
     const context: Context = { engine, tables, relations, qualifier, access, parameters: [], used: new Map(), mappings: new Set(), cost: 0 }
     const result = select(parseStatement(text), context, new Map(), 0)
     if (access) for (const [name, fields] of context.used) {
@@ -187,7 +193,6 @@ export function compileDataset(text: string, tables: readonly TableInfo[], engin
         for (const field of fields) allowField(rule, field, "sql")
     }
     const parameters: QueryParameter[] = []
-    const dialect = queryDialect(engine)
     // Inline derived tables in SQL order, including CTEs used more than once.
     const sql = result.sql.split("\0").map((fragment, index) => {
         if (index % 2 === 0) return fragment

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import test, { type TestContext } from "node:test"
 import { DatasourceService } from "../../server/datasources/service.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 const componentId = "table"
@@ -32,7 +34,9 @@ async function setup(t: TestContext) {
     const url = `${endpoint}/${id}/query`
     const versions = `${endpoint}/${id}/versions/query`
     const post = (url: string, payload: object, mode = "total") => app.inject({
-        method: "POST", url, headers: { ...headers, "x-shuriva-page-info": mode }, payload,
+        method: "POST", url, headers: {
+            ...headers, "x-shuriva-page-info": mode, ...(url === versions && { [VERSION_READ_HEADER]: randomUUID() }),
+        }, payload,
     })
     const total = async (url: string, body: object, expected: number) => {
         const result = await post(url, body)
@@ -43,7 +47,7 @@ async function setup(t: TestContext) {
     return { app, source, query, table, document, revision, url, versions, post, total }
 }
 
-test("table totals use the same fixed, live, historical and legacy filters without counting only the page", async (t) => {
+test("table totals use fixed, live and historical filters without counting only the page", async (t) => {
     const { source, query, table, document, revision, url, versions, post, total } = await setup(t)
     const body = { revision, componentId }
     const search = { fields: ["name"], value: "A" }
@@ -56,7 +60,7 @@ test("table totals use the same fixed, live, historical and legacy filters witho
     await total(versions, { ...body, targetRevision: 0 }, 2)
     await total(versions, { ...body, targetRevision: 0, params }, 1)
     await total(versions, { ...body, targetRevision: revision, params }, 2)
-    await total(preview, { componentId, document: documentFor(source), params: { search: { field: "name", value: "Ana" } } }, 3)
+    await total(preview, { componentId, document: documentFor(source), params: { table: { search: { fields: ["name"], value: "Ana" } } } }, 3)
     const [page, size] = await Promise.all([post(url, body, "1"), post(url, body)])
     assert.deepEqual(page.json(), { rows: [{ id: 3, name: "Ana" }], hasMore: true })
     assert.deepEqual(size.json(), { total: 4 })

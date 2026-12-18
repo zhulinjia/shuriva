@@ -21,10 +21,19 @@ export function orderVisibleComponents<T extends Component>(components: T[], ord
     return components.map((component) => occupiesCell(component) ? ordered[index++]! : component)
 }
 
-export function describeWidthChange(before: Component, after: Component) {
+export function setComponentWidth(item: Component, width: WorkspaceWidth | "auto") {
+    if (width !== "auto") item.layout = { ...item.layout, width }
+    else if (item.layout?.hidden) item.layout = { hidden: true }
+    else delete item.layout
+}
+
+export function describeLayoutChange(before: Component, after: Component) {
+    const changes: string[] = []
+    if (before.layout?.hidden !== after.layout?.hidden) changes.push(after.layout?.hidden ? "隐藏组件" : "显示组件")
     const prior = "layout" in before ? before.layout?.width : undefined
     const next = "layout" in after ? after.layout?.width : undefined
-    if (next !== prior) return next ? "宽度改为" + workspaceWidthLabels[next] : "恢复自动宽度"
+    if (next !== prior) changes.push(next ? "宽度改为" + workspaceWidthLabels[next] : "恢复自动宽度")
+    return changes.join("，") || undefined
 }
 
 function panelOf(item: Component) {

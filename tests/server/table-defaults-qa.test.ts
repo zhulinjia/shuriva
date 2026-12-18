@@ -8,7 +8,7 @@ import { databasePreviewSchema, type WriteGrant } from "../../shared/schemas/dat
 import { datasourceSchemaResponse } from "../../shared/schemas/datasource-metadata.js"
 import type { SourceAccess } from "../../shared/schemas/source-access.js"
 import { workflowFixture, workflowHttp } from "../fixtures/workflow-pilot.js"
-import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
+import { createFixture, documentFor, tablePreview, WRITE_HEADERS } from "./fixture.js"
 
 const update = "UPDATE records SET status='changed' WHERE id=1"
 
@@ -25,9 +25,9 @@ async function setup(t: TestContext) {
     const datasourceId = await createSource(cookie, "first", path)
     const url = "/api/datasources/" + datasourceId
     const post = (url: string, payload: object) => app.inject({ method: "POST", url, headers, payload })
-    const read = (patch: object = {}) => post("/api/workspaces/preview", {
+    const read = (patch: object = {}) => post("/api/workspaces/preview", tablePreview({
         datasourceId, table: "records", id: "records", fields: ["id", "name"], ...patch,
-    })
+    }))
     const table = { datasourceId, table: "records" }
     const snapshot = async () => (await post("/api/database/grant", table)).json().snapshot
     const grant = async (operations: WriteGrant["operations"], revision: string | null = null) => post("/api/database/authorize", {

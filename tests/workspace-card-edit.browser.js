@@ -72,7 +72,7 @@ export default async function runScenario(page, origin) {
     }
     async function chooseStore(name) {
         await store.fill(name)
-        await button("应用共享筛选").click()
+        await button("应用页面筛选").click()
         await table.getByRole("cell", { name, exact: true }).first().waitFor()
     }
     try {
@@ -139,7 +139,10 @@ export default async function runScenario(page, origin) {
         const narrowed = await edit("这张卡只统计待付款订单，仍然跟随门店筛选", true)
         assert(narrowed.filters?.[0]?.value === "待付款" && narrowed.display.props.threshold === 20, "Second edit lost the first")
         await view.getByText(/卡片专属筛选从「无」.*待付款/).filter({ visible: true }).first().waitFor()
+        await view.getByText(/卡片专属筛选从.*本卡继续使用页面筛选「门店」/s).filter({ visible: true }).first().waitFor()
+        assert(await store.inputValue() === "江南", "A card-only filter must preserve the selected store")
         await counts(26, 20, false)
+        await table.getByRole("cell", { name: "江南", exact: true }).first().waitFor()
         await chooseStore("江北")
         await counts(26, 21, true)
         await button("下一页").click()
@@ -162,7 +165,7 @@ export default async function runScenario(page, origin) {
         await chooseStore("江南")
         await counts(26, 20, false)
         await store.fill("不存在的门店")
-        await button("应用共享筛选").click()
+        await button("应用页面筛选").click()
         await counts(0, 0, false)
         await main.getByText("没有符合条件的数据。", { exact: true }).waitFor()
         const after = await (await view.request.get(origin + "/test-info")).json()

@@ -3,13 +3,14 @@ import type { Storage } from "../storage.js"
 import { WorkspaceHistory, type HistoryStep } from "./history.js"
 import { WorkspaceCatalog } from "./catalog.js"
 import { WorkspaceReferenceIndex } from "./references.js"
-import { storedWorkspaceDocumentSchema } from "./schemas/stored-document.js"
-import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
+import { storedWorkspaceDocumentSchema, type StoredWorkspace } from "../../shared/schemas/workspace-response.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import type { WorkspaceManage } from "../../shared/schemas/workspace-summary.js"
 import { ServiceError } from "../errors.js"
 import type Database from "better-sqlite3"
 
 type WorkspaceRow = Omit<StoredWorkspace, "document"> & { document: string }
+const active = "FROM workspaces LEFT JOIN workspace_organization USING(id) WHERE id=? AND trashed_at IS NULL"
 
 function decodeWorkspace(row: WorkspaceRow): StoredWorkspace {
     try { return { ...row, document: storedWorkspaceDocumentSchema.parse(JSON.parse(row.document)) } }
@@ -31,7 +32,10 @@ export class WorkspaceStore {
         this.#references = new WorkspaceReferenceIndex(db)
     }
 
-    summaries() { return this.#catalog.list() }
+    summaries(trash = false) { return this.#catalog.list(trash) }
+    connectionImpact(id: string) { return this.#references.connectionImpact(id) }
+    activePage(source: string, cursor: number, limit: number) { return this.#references.activePage(source, cursor, limit) }
+    manage(id: string, input: WorkspaceManage) { this.#catalog.manage(id, input) }
 
     usesDatasource(datasourceId: string): boolean {
         return this.#references.usesDatasource(datasourceId)
@@ -41,22 +45,9 @@ export class WorkspaceStore {
         return this.#references.lookupAliases(datasourceId)
     }
 
-    list(): StoredWorkspace[] {
-        const rows = this.#db.prepare<[], WorkspaceRow>(
-            "SELECT id, document, revision, updated_at AS updatedAt FROM workspaces ORDER BY updated_at DESC",
-        ).all()
-        return rows.flatMap((row) => {
-            try { return [decodeWorkspace(row)] }
-            catch (error) {
-                if (error instanceof ServiceError && error.reason === "workspace_document_unavailable") return []
-                throw error
-            }
-        })
-    }
-
     get(id: string): StoredWorkspace | null {
         const row = this.#db.prepare<[string], WorkspaceRow>(
-            "SELECT id, document, revision, updated_at AS updatedAt FROM workspaces WHERE id = ?",
+            `SELECT id, document, revision, updated_at AS updatedAt ${active}`,
         ).get(id)
         return row ? decodeWorkspace(row) : null
     }
@@ -68,7 +59,7 @@ export class WorkspaceStore {
     }
 
     revision(id: string): number | undefined {
-        return this.#db.prepare<[string], { revision: number }>("SELECT revision FROM workspaces WHERE id = ?").get(id)?.revision
+        return this.#db.prepare<[string], { revision: number }>(`SELECT revision ${active}`).get(id)?.revision
     }
 
     create(document: WorkspaceDocument, initialDocument?: WorkspaceDocument): StoredWorkspace {
@@ -105,7 +96,9 @@ export class WorkspaceStore {
     }
 
     private throwWriteConflict(id: string): never {
-        if (this.revision(id) === undefined) throw new ServiceError("not_found", "工作台不存在或已删除。", "workspace_deleted")
+        if (!this.#db.prepare("SELECT 1 FROM workspaces WHERE id=?").get(id)) {
+            throw new ServiceError("not_found", "工作台不存在或已删除。", "workspace_deleted")
+        }
         throw new ServiceError("conflict", "工作台版本已更新，操作未生效。", "workspace_revision_conflict")
     }
 

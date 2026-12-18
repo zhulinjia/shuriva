@@ -1,12 +1,13 @@
 import { useState, type SetStateAction } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import type { PublicDatasource } from "@shared/schemas/datasource"
+import { isApiEngine, type PublicDatasource } from "@shared/schemas/datasource"
 import type { DatasourcePreferences } from "@shared/schemas/datasource-metadata"
 import { datasourceListQuery } from "../queries"
 import { useReportDirty, useReportPending } from "../use-report-dirty"
 import { AddSourceForm } from "./add-source-form"
 import { SourceMetadata } from "./source-metadata"
 import { SourceDirectory } from "./source-directory"
+import { ApiSourcePage } from "./api-source-page"
 
 type Props = {
     onAskTable: (sourceId: string, table: string) => void
@@ -25,7 +26,8 @@ export function SourcePage({ onDirtyChange, onPendingChange, onAskTable }: Props
     const [adding, setAdding] = useState(false)
     const [removing, setRemoving] = useState(false)
     const [saving, setSaving] = useState(false)
-    useReportDirty(connectionDirty || Object.keys(drafts).length > 0, onDirtyChange)
+    const [editingApi, setEditingApi] = useState(false)
+    useReportDirty(editingApi || connectionDirty || Object.keys(drafts).length > 0, onDirtyChange)
     useReportPending(adding || saving || removing, onPendingChange)
 
     const updateDraft = (id: string, update: SetStateAction<DatasourcePreferences | null>) => {
@@ -55,9 +57,11 @@ export function SourcePage({ onDirtyChange, onPendingChange, onAskTable }: Props
             onDirtyChange={setConnectionDirty} onPendingChange={setAdding}
             onCreated={source => added(source, "连接已添加。")}
             onImported={(source, count) => added(source, `已导入 ${count} 张表。`)} />
-        {selected && <SourceMetadata key={selected.id} source={selected}
+        {selected && (isApiEngine(selected.engine) ?
+            <ApiSourcePage key={selected.id} id={selected.id} onBack={() => setSelected(null)} onPending={setSaving} onDirty={setEditingApi} />
+            : <SourceMetadata key={selected.id} source={selected}
             onAskTable={table => onAskTable(selected.id, table)}
             draft={drafts[selected.id]} onDraft={value => updateDraft(selected.id, value)}
-            onPendingChange={setSaving} onBack={() => setSelected(null)} />}
+            onPendingChange={setSaving} onBack={() => setSelected(null)} />)}
     </>
 }

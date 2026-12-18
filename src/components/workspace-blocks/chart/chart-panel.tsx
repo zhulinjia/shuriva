@@ -73,7 +73,7 @@ export default function ChartPanel(props: ChartProps) {
                             <TimeControls time={time} change={explore.change} fixed={!!component.transforms?.length} />
                         </div>
                     )}
-                    <WorkspaceQueryActions title={component.title} result={result} paused={props.comparison?.unavailable}
+                    <WorkspaceQueryActions id={component.id} title={component.title} result={result} paused={props.comparison?.unavailable}
                         leading={!props.onPoint && chartSupportsTransforms(component) && (
                             !window || window.unit === "day" ? result.transformControl
                                 : props.pendingScript && time && changeTime && <Button type="button" size="sm" variant="outline"
@@ -84,6 +84,7 @@ export default function ChartPanel(props: ChartProps) {
                     </WorkspaceQueryActions>
                     <WorkspaceQueryDescription query={query} fieldLabels={component.fieldLabels} unit={window && units[window.unit]} />
                 </div>
+                {result.queryControls}
                 {window?.from && <p className="px-4 pt-2 text-caption text-muted-foreground">{window.from} 至 {window.to} · 按数据源日历分组</p>}
                 {explore.bar}
                 {result.status === "ready" && props.comparison?.retry && (

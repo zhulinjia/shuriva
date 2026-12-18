@@ -8,7 +8,8 @@ import {
     automaticTransformInputs, browserTransformsEnabled, transformFingerprint, transformProjection, validateTransformBindings,
 } from "../../server/workspaces/transform-policy.js"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL, type TransformSpec } from "../../shared/schemas/browser-transform.js"
-import { workspaceV2DocumentSchema } from "../../shared/schemas/workspace.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 const records = { name: "records", columns: [
@@ -20,7 +21,7 @@ const spec: TransformSpec = {
 const root = "/api/workspaces"
 
 function documents(sourceId: string) {
-    const base = workspaceV2DocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
+    const base = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
     const table = base.components[0]!
     assert.ok(table.type === "table")
     const query = base.queries[0]!
@@ -28,7 +29,7 @@ function documents(sourceId: string) {
     const binding = { ...spec, id: randomUUID(), digest: "d".repeat(43),
         bindingFingerprint: transformFingerprint(table, query, spec, "sqlite", projection) }
     const component = { ...table, transforms: [binding] }
-    const bound = workspaceV2DocumentSchema.parse({ ...base, components: [component] })
+    const bound = workspaceDocumentSchema.parse({ ...base, components: [component] })
     return { base, table, query, binding, bound, component, projection }
 }
 
@@ -51,7 +52,11 @@ async function fixture(t: TestContext) {
     const headers = { ...WRITE_HEADERS, cookie }
     const current = { ...headers, [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL }
     function send(method: "GET" | "POST" | "PUT", url: string, payload?: object, negotiated = true) {
-        return app.inject({ method, url, headers: negotiated ? current : headers, payload })
+        const selected = negotiated ? current : headers
+        return app.inject({
+            method, url, payload,
+            headers: url.endsWith("/versions/query") ? { ...selected, [VERSION_READ_HEADER]: randomUUID() } : selected,
+        })
     }
     return { ...documents(sourceId), app, headers: current, store, send,
         anotherSource: () => createSource(cookie, "Another", createSqliteFile("other", [])) }
@@ -76,7 +81,7 @@ test("browser transforms require exact instance opt-in and cannot be supplied to
         assert.equal(response.json().code, "workspace_transform_change")
     }
     assert.equal((await send("POST", root + "/preview", { document: bound, componentId: "table" })).statusCode, 400)
-    assert.deepEqual(store.list(), [])
+    assert.deepEqual(store.summaries(), [])
     const ordinary = await send("POST", root, base, false)
     assert.equal(ordinary.statusCode, 201)
     assert.deepEqual(ordinary.json().document, base)
@@ -93,7 +98,7 @@ test("descriptor negotiation protects full reads, saved and draft queries, versi
     const preview = { document: bound, baseline: { id, revision }, componentId: "table" }
     const version = { revision, targetRevision: revision }
     const requests = [
-        ["GET", root], ["GET", url], ["POST", url + "/query", params], ["POST", root + "/preview", preview],
+        ["GET", url], ["POST", url + "/query", params], ["POST", root + "/preview", preview],
         ["POST", url + "/versions/preview", version], ["POST", url + "/versions/query", { ...version, ...params }],
     ] as const
     for (const [method, path, body] of requests) {
@@ -102,7 +107,12 @@ test("descriptor negotiation protects full reads, saved and draft queries, versi
         const accepted = await send(method, path, body)
         assert.equal(accepted.statusCode, 200, path + accepted.body)
     }
-    assert.equal((await send("GET", root + "?view=summary", undefined, false)).statusCode, 200)
+    for (const negotiated of [false, true]) {
+        const list = await send("GET", root, undefined, negotiated)
+        assert.equal(list.statusCode, 200, list.body)
+        assert.deepEqual(list.json(), store.summaries())
+        assert.doesNotMatch(list.body, /"document"|"transforms"|"bindingFingerprint"/)
+    }
     const renamed = { ...bound, title: "改标题" }
     assert.equal((await send("PUT", url, { revision, document: renamed }, false)).statusCode, 409)
     for (const document of [base, { ...bound, components: [{ ...component, id: "sibling" }] },

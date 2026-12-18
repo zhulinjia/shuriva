@@ -4,7 +4,7 @@ import type { WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspac
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import { inputSize, type SandboxJob } from "./protocol"
 
-export type ScriptComponent = Extract<WorkspaceDocument, { version: 2 }>["components"][number]
+export type ScriptComponent = WorkspaceDocument["components"][number]
 export type DisplayValue = string | number | null | undefined
 
 // Only the host knows the original positions. Undefined denotes an unmatched
