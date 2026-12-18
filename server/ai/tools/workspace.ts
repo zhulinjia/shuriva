@@ -36,6 +36,7 @@ export const proposeWorkspace = {
         if (!propose) return { ok: false, code: "scope_restricted", message: "没有可用的工作台数据源。" }
         const issues = propose(input)
         if (issues.length) return { ok: false, code: "invalid_draft", message: "候选校验未通过。", issues }
-        return { ok: true, data: { accepted: true, mode: input.mode === "create" ? "create" : "edit" } }
+        return { ok: true, data: { accepted: true, mode: input.mode === "create" ? "create" : "edit",
+            ...(input.mode === "create" && { delivery: "新工作台已通过校验。用 draft 引用本结果完成交付，无需询问是否查看或保存。若还需要解释，可在 draft 前另附有依据的 text。" }) } }
     },
 } satisfies WorkspaceToolDefinition<"propose_workspace", typeof proposalSchema, unknown>

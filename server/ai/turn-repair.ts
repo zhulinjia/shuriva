@@ -67,6 +67,7 @@ export async function reviewDraftFailure(
         if (batch.success && batch.data.operations.every((op) => op.type === "component.rename")) {
             await scope.assertStructureCurrent(signal)
             check()
+            options.record?.({ kind: "decision", reason: "validation" })
             return [{ kind: "question", text: "要改的是统计里的字段显示名，还是组件的标题？现有工作台已保留。", options: [] }]
         }
     }
@@ -79,6 +80,7 @@ export async function reviewDraftFailure(
         (repair || usage.repair !== "none" || !tools.remainingCalls || Math.max(index, usage.requests) + (terminalEdit ? 1 : 2) > MAX_SENDS)) {
         await scope.assertStructureCurrent(signal)
         check()
+        options.record?.({ kind: "decision", reason: "validation" })
         return [{ kind: "question", text: "生成的修改会影响计划以外的内容，已保留原工作台。请说明要保留哪些组件、对哪一项做什么调整。", options: [] }]
     }
     const clarification = issues.find(({ code }) => code === "unconfirmed_query_value")
@@ -90,6 +92,7 @@ export async function reviewDraftFailure(
             const preview = freshSelect(turn, args.candidate)
             if (preview) return preview
         }
+        options.record?.({ kind: "decision", reason: "validation" })
         return [{ kind: "question" as const, text: clarification.message, options: clarification.options ?? [] }]
     }
     if (issues.some(({ code }) => code === "unconfirmed_filter_value")) throw aiFailure("ai_unconfirmed_filter_value")

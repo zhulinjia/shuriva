@@ -3,6 +3,7 @@ import type { WorkspaceDocument } from "@shared/schemas/workspace"
 export type CommitComponents = (components: WorkspaceDocument["components"]) => void
 
 type State = {
+    using: boolean
     draft: WorkspaceDocument | null
     saved: boolean
     dirty: boolean
@@ -20,7 +21,7 @@ export function editorControls(
 ) {
     const { draft, saved, dirty, busy, editingLocked, editBlocked } = state
     const idle = !busy && !editingLocked
-    const editable = idle && !editBlocked
+    const editable = idle && !editBlocked && !state.using
     const canRun = idle && saved && !dirty
     const pending = saved && dirty
     function apply(document: WorkspaceDocument) {

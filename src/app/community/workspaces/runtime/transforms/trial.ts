@@ -1,4 +1,5 @@
 import { ApiError } from "@/services/api/http"
+import { reportRuntime } from "@/services/api/log-center"
 import { readWorkspaceRows } from "@/services/api/workspaces"
 import { authorizeTrial } from "@/services/api/transforms"
 import { transformCandidateSchema, type TransformCandidate } from "@shared/schemas/transform-edit"
@@ -87,6 +88,8 @@ export async function tryTransform({ context, params, component }: TrialTarget, 
     check()
     if (performance.now() >= deadline) throw new Error("试运行授权已过期，请重试。")
     if (!result.ok) {
+        const saved = scope.kind === "draft" ? scope.baseline : scope.version
+        if (saved) reportRuntime(saved, "script_trial_failure", component.id)
         if (result.code === "limit") throw new Error("执行超时或超出资源限制，已停止。")
         if (result.code === "contract_invalid") {
             const type = spec.output === "number" ? "有限数值" : "字符串"

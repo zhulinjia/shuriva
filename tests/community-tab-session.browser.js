@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { openWorkspaceCreation } from "./fixtures/workspace-navigation.js"
 
 export default async function communityTabSession(page, origin) {
     const context = await page.context().browser().newContext()
@@ -30,7 +31,7 @@ export default async function communityTabSession(page, origin) {
         await catalog.getByLabel("管理员账号").waitFor()
 
         await login()
-        await editor.getByRole("button", { name: "创建工作台", exact: true }).first().click()
+        await openWorkspaceCreation(editor)
         assert.equal(await prompt.inputValue(), "", "Signing in again in another tab must not restore the previous prompt")
     } finally {
         await context.close()

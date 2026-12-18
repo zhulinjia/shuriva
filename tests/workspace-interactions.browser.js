@@ -1,3 +1,5 @@
+import { openWorkspaceCreation } from "./fixtures/workspace-navigation.js"
+
 export default async function runScenario(page, origin) {
     const title = "可交互记录工作台"
     const context = await page.context().browser().newContext({ viewport: { width: 1440, height: 900 } })
@@ -79,7 +81,7 @@ export default async function runScenario(page, origin) {
         await testPage.getByLabel("管理员账号").fill("admin")
         await testPage.getByLabel("密码", { exact: true }).fill("shuriva")
         await button("登录").click()
-        await main.getByText("还没有工作台", { exact: true }).waitFor()
+        await main.getByRole("region", { name: "首次创建工作台" }).getByRole("heading", { name: "从一个问题开始" }).waitFor()
         const settingsResponse = await testPage.request.get(`${origin}/api/settings/ai/providers`)
         assert(settingsResponse.ok(), "Could not confirm fixture model configuration")
         const { activeServiceId, providers } = await settingsResponse.json()
@@ -131,7 +133,7 @@ export default async function runScenario(page, origin) {
         await button("收起 AI").waitFor()
         assert(await statusFilter.inputValue() === "done", "Saving should retain the current filter")
         await assertRows("Beta")
-        await button("创建工作台").click()
+        await openWorkspaceCreation(testPage)
         const newPrompt = main.getByRole("textbox", { name: "描述你想完成的业务任务" })
         await newPrompt.waitFor()
         assert(await newPrompt.inputValue() === "", "Create should open a fresh workspace")

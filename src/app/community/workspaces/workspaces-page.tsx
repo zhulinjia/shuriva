@@ -1,3 +1,6 @@
+import { useLocation } from "react-router"
+import { DraftLogContext } from "./draft-log"
+import { createClientId } from "@/lib/client-id"
 import { useEffect, useState, type ComponentProps } from "react"
 import { Button } from "@/components/ui/button"
 import { useReportDirty } from "../use-report-dirty"
@@ -64,30 +67,37 @@ export function LiveWorkspacesPage({
     const [generated, setGenerated] = useState<{ document: WorkspaceDocument; sourceIds: string[]; aiModel?: AiModelSelection; answer?: AssistantReply } | null>(
         null,
     )
+    const location = useLocation()
+    const [draftId, setDraftId] = useState(() => inputs.readCreation(location.state?.request).draftId ?? createClientId())
+    function restart() { setDraftId(createClientId()) }
     if (!selected) return <WorkspaceCatalog onCreate={() => onSelect("new")} onOpen={onSelect} onPendingChange={onPendingChange} />
     if (selected === "new" && !generated)
         return (
-            <CreateWorkspace
-                inputs={inputs}
-                onPendingChange={onPendingChange}
-                onCreated={({ document }, answer, sourceIds, aiModel) => setGenerated({ document, sourceIds, aiModel, answer })}
-                onManualCreated={document => setGenerated({ document, sourceIds: workspaceSourceIds(document) })}
-                onDirtyChange={onDirtyChange}
-            />
+            <DraftLogContext value={{ id: draftId, restart }}>
+                <CreateWorkspace
+                    inputs={inputs}
+                    onPendingChange={onPendingChange}
+                    onCreated={({ document }, answer, sourceIds, aiModel) => setGenerated({ document, sourceIds, aiModel, answer })}
+                    onManualCreated={document => { restart(); setGenerated({ document, sourceIds: workspaceSourceIds(document) }) }}
+                    onDirtyChange={onDirtyChange}
+                />
+            </DraftLogContext>
         )
     return (
-        <WorkspaceEditor
-            inputs={inputs}
-            onPendingChange={onPendingChange}
-            saved={selected === "new" ? null : selected}
-            initialDocument={generated?.document}
-            initialAnswer={generated?.answer}
-            initialSourceIds={generated?.sourceIds}
-            initialAiModel={generated?.aiModel}
-            onSaved={onSaved}
-            onBack={() => onSelect(null)}
-            onDiscardNew={() => setGenerated(null)}
-            onDirtyChange={onDirtyChange}
-        />
+        <DraftLogContext value={{ id: selected === "new" ? draftId : undefined }}>
+            <WorkspaceEditor
+                inputs={inputs}
+                onPendingChange={onPendingChange}
+                saved={selected === "new" ? null : selected}
+                initialDocument={generated?.document}
+                initialAnswer={generated?.answer}
+                initialSourceIds={generated?.sourceIds}
+                initialAiModel={generated?.aiModel}
+                onSaved={onSaved}
+                onBack={() => onSelect(null)}
+                onDiscardNew={() => { restart(); setGenerated(null) }}
+                onDirtyChange={onDirtyChange}
+            />
+        </DraftLogContext>
     )
 }

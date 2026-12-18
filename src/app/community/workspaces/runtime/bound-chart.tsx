@@ -40,7 +40,7 @@ export default function BoundChart({ component, query, source, context, commitCh
     const unavailable = !!plan && (prior.status === "error" || prior.status === "paused")
     const message = !plan ? context.scope.kind === "version" ? "历史预览不执行同期对比。" : undefined
         : unavailable ? "对比时段暂时无法查询。"
-        : prior.pending ? "正在查询对比时段…"
+        : result.pending || prior.pending || result.status !== "ready" || prior.status !== "ready" ? "正在查询对比时段…"
         : prior.hasMore || query.offset > 0 ? "对比时段数据不完整，已暂停对比。" : undefined
     const comparison = !compare ? undefined : {
         unavailable, retry: plan && prior.failure?.retryable ? prior.refresh : undefined,
@@ -53,7 +53,7 @@ export default function BoundChart({ component, query, source, context, commitCh
             secondary: { label: "对比时段", read: prior.inspection?.read },
         },
         pending: result.pending || prior.pending, refreshing: result.refreshing || prior.refreshing,
-        refresh: () => { result.refresh(); prior.refresh() },
+        refresh: (trigger?: "automatic") => { result.refresh(trigger); prior.refresh(trigger) },
     }
     return <blockRegistry.chart pendingScript={pendingScript} document={context.document}
         onPoint={onPoint} comparison={comparison} commitChart={commitChart} readOnly={context.scope.kind === "version"} component={component} query={query} source={source} result={combined}

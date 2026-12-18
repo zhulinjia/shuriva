@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
+import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput, finishDraft, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
@@ -22,6 +23,14 @@ const count = { id: "num", type: "count", title: "数量", queryId: "q" }
 const current = workspaceDocumentSchema.parse({ version: 2, title: "核对", queries: [query], components: [table, count] })
 const task = { current, instruction: "添加 unused 等于 open 的筛选", datasourceIds: [id] }
 const filter = { field: "unused", operator: "eq", value: "open" }
+
+test("a partial editor cannot filter a query shared with another component", () => {
+    const candidate = { operations: [{ type: "query.addFilter", queryId: query.id, filter }] }
+    assert.equal(prepareWorkspaceEdit(current, candidate, true), undefined)
+    const single = { ...current, components: current.components.slice(0, 1) }
+    assert.deepEqual(prepareWorkspaceEdit(single, candidate, true)?.document.queries[0]?.filters, [filter])
+    assert.deepEqual(current.queries[0]?.filters, [])
+})
 
 test("projection, sort, fixed filters, controls and card filters need actual field evidence even on the same table", async () => {
     const invalid = { reason: "ai_invalid_workspace" }

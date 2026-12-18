@@ -1,3 +1,4 @@
+import { logTarget } from "../../http/workspace-log.js"
 import type { FastifyReply, FastifyRequest } from "fastify"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "../../../shared/schemas/browser-transform.js"
 import { duplicateWorkspaceSchema } from "../../../shared/schemas/workspace-duplicate.js"
@@ -23,5 +24,6 @@ export async function duplicateWorkspace(
             return workspaces.requireWorkspace(copyId, transforms)
         })
     assertCurrent()
+    logTarget(request, result.id)
     return reply.code(201).send(workspaces.withActionAvailability(result))
 }

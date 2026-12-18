@@ -1,3 +1,4 @@
+import { toolLabel, outcome, stageLabel } from "../ai/diagnostic-labels"
 import { useQuery } from "@tanstack/react-query"
 import { Activity } from "lucide-react"
 import { useEffect, useState } from "react"
@@ -9,24 +10,7 @@ import type { AssistantDiagnostics } from "@shared/schemas/assistant-diagnostics
 import type { AssistantError } from "@shared/schemas/assistant-error"
 
 type Run = Pick<AssistantDiagnostics, "requestId" | "traceId">
-type Tool = AssistantDiagnostics["tools"][number]
 const stateLabel = { running: "处理中", succeeded: "已完成", failed: "未完成", cancelled: "已取消" }
-const toolLabel: Record<Tool["tool"], string> = {
-    list_datasets: "查看数据目录", describe_dataset: "读取表结构", list_workspace_capabilities: "查看组件能力",
-    list_api_actions: "查看 API 操作", get_business_rules: "读取业务规则", propose_business_rule: "建议业务规则",
-    describe_workspace: "读取工作台", propose_workspace: "生成工作台", query_dataset: "准备查询",
-    propose_sql: "生成查询方案", validate_query: "校验查询", unknown_tool: "未识别的工具",
-}
-const outcome: Record<Tool["code"], string> = {
-    ok: "成功", scope_restricted: "权限受限", invalid_input: "输入无效", output_limit: "输出超限",
-    budget_exhausted: "次数超限", unavailable: "不可用", invalid_draft: "方案无效",
-}
-
-const stageLabel: Record<AssistantError["stage"], string> = {
-    access: "访问检查", input: "检查请求", configuration: "读取配置", sources: "读取数据源",
-    model: "请求模型", tool: "调用工具", validation: "校验方案", delivery: "返回结果", internal: "应用服务",
-}
-
 function useRun(requestId: string, traceId?: string, enabled = true) {
     return useQuery({
         queryKey: ["assistant-diagnostics", browserSession.generation, requestId, traceId],
@@ -88,7 +72,7 @@ export function AssistantRunDetails(run: Run) {
             <PopoverContent className="max-h-[min(70dvh,var(--available-height))] max-w-[calc(100vw-2rem)] overflow-y-auto text-caption tabular-nums">
                 <PopoverTitle>AI 处理详情</PopoverTitle>
                 <Report {...run} />
-                <p className="select-all text-muted-foreground wrap-anywhere">请求编号 {run.traceId}</p>
+                <p className="select-all text-muted-foreground wrap-anywhere">链路编号 {run.traceId}</p>
             </PopoverContent>
         </Popover>
     )
@@ -100,7 +84,7 @@ export function AssistantDiagnostic({ diagnostic }: { diagnostic?: AssistantErro
         <details className="mt-1 min-w-0 text-caption wrap-anywhere">
             <summary className="w-fit cursor-pointer underline-offset-2 hover:underline">查看失败详情</summary>
             <p>{stageLabel[diagnostic.stage]} · {diagnostic.error}</p>
-            <p className="select-all">请求编号 {diagnostic.traceId}</p>
+            <p className="select-all">链路编号 {diagnostic.traceId}</p>
             {diagnostic.requestId && <AssistantRunDetails requestId={diagnostic.requestId} traceId={diagnostic.traceId} />}
         </details>
     )

@@ -1,6 +1,8 @@
 import { useState } from "react"
 import { Copy, Ellipsis, Eye, EyeOff, ListPlus, MousePointerClick, Pencil, Sparkles, Trash2 } from "lucide-react"
 import { isPlainRowsQuery, type WorkspaceDocument, type WorkspaceQuery } from "@shared/schemas/workspace"
+import { BusinessDisplayPicker } from "./business-display-picker"
+import { DetailSetup } from "./detail-setup"
 import { InsertSetup } from "./insert-setup"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -19,7 +21,11 @@ type Controls = {
     onChange: (id: string, change: ComponentChange) => boolean
 }
 
-export function ComponentMenu({ item, controls, query }: { item: Component; controls: Controls; query?: WorkspaceQuery }) {
+export function ComponentMenu({ item, controls, query, nested, hasDetail }: {
+    item: Component; controls: Controls; query?: WorkspaceQuery; nested: boolean; hasDetail: boolean
+}) {
+    const [detail, setDetail] = useState(false)
+    const [display, setDisplay] = useState(false)
     const [setup, setSetup] = useState<"form" | "button">()
     const { onSelect, disabled, changed, onChange } = controls
     const { id, title, layout } = item
@@ -33,12 +39,7 @@ export function ComponentMenu({ item, controls, query }: { item: Component; cont
         <Button type="submit" size="sm" disabled={disabled || !renaming.name.trim()}>确定</Button>
         <Button type="button" variant="ghost" size="sm" onClick={() => rename()}>取消改名</Button>
     </form>
-    const source = item.type === "table" && !item.form?.standalone && query && isPlainRowsQuery(query) ? item : undefined
-    function add(standalone: "form" | "button") {
-        const form = source?.form
-        if (form?.operations.includes("insert")) onChange(id, { action: "insert", form: { ...form, standalone } })
-        else setSetup(standalone)
-    }
+    const source = item.type === "table" && !item.rowsFrom && !item.form?.standalone && query && isPlainRowsQuery(query) ? item : undefined
     return <>
     <DropdownMenu>
         <DropdownMenuTrigger aria-label={"管理组件 " + title} disabled={disabled || !!renaming}
@@ -55,15 +56,25 @@ export function ComponentMenu({ item, controls, query }: { item: Component; cont
             </DropdownMenuItem>
             {!(item.type === "detail" && item.rowFrom) &&
                 <DropdownMenuItem onClick={() => onChange(id, { action: "duplicate" })}><Copy />复制组件</DropdownMenuItem>}
+            {item.type === "detail" && query && <DropdownMenuItem onClick={() => setDetail(true)}>设置详情分组</DropdownMenuItem>}
             {source && <>
                 <DropdownMenuSeparator />
-                <DropdownMenuItem onClick={() => add("form")}><ListPlus />添加独立表单</DropdownMenuItem>
-                <DropdownMenuItem onClick={() => add("button")}><MousePointerClick />添加新增按钮</DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setDisplay(true)}>应用业务规则</DropdownMenuItem>
+                {!hasDetail && source.subview?.event !== "inspect" &&
+                    <DropdownMenuItem onClick={() => setDetail(true)}>添加行详情</DropdownMenuItem>}
+            </>}
+            {source && !nested && <>
+                <DropdownMenuItem onClick={() => setSetup("form")}><ListPlus />添加独立表单</DropdownMenuItem>
+                <DropdownMenuItem onClick={() => setSetup("button")}><MousePointerClick />添加新增按钮</DropdownMenuItem>
             </>}
             <DropdownMenuSeparator />
             <DropdownMenuItem variant="destructive" onClick={() => onChange(id, { action: "remove" })}><Trash2 />删除组件</DropdownMenuItem>
         </DropdownMenuContent>
     </DropdownMenu>
+    {detail && query && (item.type === "detail" || item.type === "table") && <DetailSetup item={item} query={query}
+        done={change => { setDetail(false); if (change) onChange(id, change) }} />}
+    {display && query && source && <BusinessDisplayPicker block={source} query={query} close={() => setDisplay(false)}
+        apply={columns => { setDisplay(false); onChange(id, { action: "display", columns }) }} />}
     {setup && query && source && <InsertSetup standalone={setup} query={query} table={source}
         onDone={form => { setSetup(undefined); if (form) onChange(id, { action: "insert", form }) }} />}
     </>

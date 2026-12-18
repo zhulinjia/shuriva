@@ -13,6 +13,21 @@ import { SessionService } from "../dist-server/server/auth/session.js"
 import { AuthStore } from "../dist-server/server/auth/store.js"
 import { SecretCodec } from "../dist-server/server/secrets.js"
 import { createStorage, openStorageReadOnly } from "../dist-server/server/storage.js"
+import { releaseVersion } from "../dist-server/server/operations/readiness.js"
+import { storageVersion } from "../dist-server/server/storage-format.js"
+
+async function inspect(directory, expected) {
+    const result = await promisify(execFile)(process.execPath, ["dist-server/server/operations/inspect.js", directory], {
+        windowsHide: true, timeout: 10000,
+    }).catch(error => {
+        if (error.code !== 2 || expected === "ready") throw error
+        return error
+    })
+    const report = JSON.parse(result.stdout)
+    assert.equal(report.release, releaseVersion)
+    assert.equal(report.requiredStorage, storageVersion)
+    assert.equal(report.status, expected)
+}
 
 const credentials = { username: "admin", password: randomBytes(24).toString("hex") }
 const legacyId = randomUUID()
@@ -70,7 +85,7 @@ async function resetRestoredAccount(storage, previousCookie) {
 async function withServer(directory, check, previousCookie) {
     const storage = createStorage(directory)
     try {
-        assert.equal(storage.db.pragma("user_version", { simple: true }), 10)
+        assert.equal(storage.db.pragma("user_version", { simple: true }), storageVersion)
         assert.equal(storage.db.pragma("integrity_check", { simple: true }), "ok")
         assert.deepEqual(storage.db.pragma("foreign_key_check"), [])
         const account = previousCookie ? await resetRestoredAccount(storage, previousCookie) : credentials
@@ -153,6 +168,8 @@ function checkRollback(directory, path) {
 
 // This process uses a random local port and never takes a caller's application data directory.
 delete process.env.SHURIVA_ORIGIN
+delete process.env.SHURIVA_PRODUCTION
+delete process.env.SHURIVA_SECURE_COOKIE
 const root = mkdtempSync(join(tmpdir(), "shuriva-recovery-"))
 try {
     const path = join(root, "external.sqlite")
@@ -161,19 +178,23 @@ try {
     const restored = join(root, "restored")
     const rollback = join(root, "rollback")
     await seedLegacy(live, path)
+    await inspect(live, "upgrade-required")
     cpSync(live, backup, { recursive: true })
     const { saved, cookie } = await withServer(live, addSnapshot)
     // Make the previous working path unavailable, including its file snapshots.
-    const archive = join(root, "v3-backup")
+    await inspect(live, "ready")
+    const archive = join(root, "current-backup")
     renameSync(live, archive)
     cpSync(archive, restored, { recursive: true })
     await withServer(restored, (post) => checkSnapshot(post, saved), cookie)
+    await inspect(restored, "ready")
     const key = join(restored, "master.key")
     renameSync(key, key + ".saved")
     assert.throws(() => createStorage(restored), /Master key is missing/)
     writeFileSync(key, randomBytes(32), { mode: 0o600 })
     assert.throws(() => createStorage(restored), /authenticate|Master key does not match/)
     cpSync(backup, rollback, { recursive: true })
+    await inspect(rollback, "upgrade-required")
     checkRollback(rollback, path)
     console.log("Recovery passed: storage upgrade, compiled SPA/API, old session and password revoked, current workspace reads, snapshot, keys and rollback data.")
 } finally {

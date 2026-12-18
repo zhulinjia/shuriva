@@ -1,5 +1,6 @@
 import { CircleHelp, Database, Loader2, MessagesSquare, Send, Sparkles } from "lucide-react"
-import { useLayoutEffect, useRef, type ComponentProps, type KeyboardEvent, type RefObject } from "react"
+import { useLayoutEffect, useRef, type ComponentProps, type RefObject } from "react"
+import { handlePromptKey } from "@/components/common/prompt-keyboard"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { Popover, PopoverContent, PopoverDescription, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
@@ -166,7 +167,7 @@ function InstructionHelp({ targetTitle }: { targetTitle?: string }) {
                     已有筛选值会先遮蔽。请输入需求，勿粘贴密钥或记录。脚本源码请在组件内编辑，试运行结果不会发送给模型。
                 </PopoverDescription>
                 <p>修改会自动保存，可在标题栏撤销或重做最近 20 步。独立查询不会覆盖当前工作台。</p>
-                <p className="text-caption text-muted-foreground">Ctrl / ⌘ + Enter 发送，Esc 收起对话。</p>
+                <p className="text-caption text-muted-foreground">Enter 发送，Shift + Enter 换行，Esc 收起对话。</p>
             </PopoverContent>
         </Popover>
     )
@@ -195,18 +196,6 @@ function InstructionActions({ model, targetTitle, pending, onCancel, disabled }:
     )
 }
 
-function handleInstructionKey(event: KeyboardEvent<HTMLTextAreaElement>, onCollapse: () => void) {
-    if (event.nativeEvent.isComposing) return
-    if (event.key === "Escape") {
-        event.preventDefault()
-        onCollapse()
-    }
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
-        event.preventDefault()
-        event.currentTarget.form?.requestSubmit()
-    }
-}
-
 function InstructionForm({
     instruction,
     context,
@@ -224,12 +213,13 @@ function InstructionForm({
     onEditAfterError,
     onSubmit,
 }: InstructionFormProps) {
+    const sendDisabled = !instruction.trim() || disabled || pending || !!context.warning?.expiredLabel
     return (
         <form
             className="grid max-h-[calc(100%-6rem)] shrink-0 grid-cols-1 gap-2 overflow-y-auto px-3 py-2"
             onSubmit={(event) => {
                 event.preventDefault()
-                onSubmit(instruction, () => updateInstruction(""))
+                if (!sendDisabled) onSubmit(instruction, () => updateInstruction(""))
             }}
         >
             <div className="workspace-instruction-options grid min-w-0 grid-cols-1 gap-1.5 empty:hidden">
@@ -261,7 +251,9 @@ function InstructionForm({
                     aria-describedby={targetTitle ? "workspace-edit-target" : undefined}
                     value={instruction}
                     onFocus={promptOnly ? onExpand : undefined}
-                    onKeyDown={(event) => handleInstructionKey(event, onCollapse)}
+                    enterKeyHint="send"
+                    aria-keyshortcuts="Enter"
+                    onKeyDown={(event) => handlePromptKey(event, () => event.currentTarget.form?.requestSubmit(), onCollapse)}
                     onChange={(event) => {
                         context.edited()
                         updateInstruction(event.target.value)
@@ -273,7 +265,7 @@ function InstructionForm({
                 />
                 <InstructionActions
                     model={model} targetTitle={targetTitle} pending={pending} onCancel={onCancel}
-                    disabled={!instruction.trim() || disabled || !!context.warning?.expiredLabel}
+                    disabled={sendDisabled}
                 />
             </div>
         </form>

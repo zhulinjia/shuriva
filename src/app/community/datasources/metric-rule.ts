@@ -1,6 +1,6 @@
 import type { BusinessRule } from "@shared/schemas/source-semantics"
 import type { DatasourceTable } from "@shared/schemas/datasource-metadata"
-import { createClientId } from "@/lib/client-id"
+import { createClientId } from "@shared/client-id"
 
 type Metric = NonNullable<BusinessRule["metric"]>
 type Condition = Metric["filters"][number]

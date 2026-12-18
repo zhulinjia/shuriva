@@ -1,4 +1,4 @@
-import { Worker } from "node:worker_threads"
+import { sqliteProcess } from "../sqlite-process.js"
 import { statSync } from "node:fs"
 import type { ResultSetHeader, RowDataPacket } from "mysql2"
 import type { Datasource } from "../contracts.js"
@@ -16,23 +16,11 @@ function conflict(): never {
     throw new ServiceError("conflict", "记录、授权范围或数据库约束已变化，未写入。请重新预览。")
 }
 
-function sqlite(path: string, request: Request, check: Check) {
+async function sqlite(path: string, request: Request, check: Check) {
     const entry = new URL(import.meta.url.endsWith(".ts") ? "./write-worker.ts" : "./write-worker.js", import.meta.url)
-    return new Promise<Snapshot>((resolve, reject) => {
-        const worker = new Worker(entry, { workerData: { ...request, path } })
-        const timer = setTimeout(() => { void worker.terminate() }, 7500)
-        worker.on("message", (message: { check?: boolean; result?: Snapshot; refused?: boolean }) => {
-            if (message.check) {
-                try { check(); worker.postMessage(true) } catch { worker.postMessage(false) }
-            } else if (message.result) resolve(message.result)
-            else if (message.refused) reject(new ServiceError("conflict", "记录或授权已变化、行数超限，或表存在触发器、级联等约束。未写入。"))
-        })
-        worker.once("error", reject)
-        worker.once("exit", () => {
-            clearTimeout(timer)
-            reject(new Error("SQLite stopped without a receipt"))
-        })
-    })
+    const reply = await sqliteProcess<{ result: Snapshot } | { refused: true }>(entry, { ...request, path }, { check, timeout: 7500 })
+    if ("result" in reply) return reply.result
+    throw new ServiceError("conflict", "记录或授权已变化、行数超限，或表存在触发器、级联等约束。未写入。")
 }
 
 async function postgres(source: Extract<Datasource, { engine: "postgresql" }>, { plan, visible, approval }: Request, check: Check) {

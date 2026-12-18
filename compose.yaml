@@ -2,14 +2,23 @@ services:
   shuriva:
     build: .
     init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp]
     ports:
       - "127.0.0.1:${SHURIVA_PORT:-3000}:3000"
     environment:
-      SHURIVA_ORIGIN: "${SHURIVA_ORIGIN:-}"
-      SHURIVA_SECURE_COOKIE: "${SHURIVA_SECURE_COOKIE:-false}"
-      SHURIVA_BROWSER_TRANSFORMS: "${SHURIVA_BROWSER_TRANSFORMS:-1}"
-      SHURIVA_BROWSER_TRANSFORMS_AI: "${SHURIVA_BROWSER_TRANSFORMS_AI:-1}"
-      SHURIVA_API_ALLOWED_ORIGINS: "${SHURIVA_API_ALLOWED_ORIGINS:-}"
+      # 只传递明确设置的变量。模型来源未设置和显式为空有不同含义。
+      - SHURIVA_PRODUCTION
+      - SHURIVA_ORIGIN
+      - SHURIVA_SECURE_COOKIE
+      - SHURIVA_BROWSER_TRANSFORMS
+      - SHURIVA_BROWSER_TRANSFORMS_AI
+      - SHURIVA_API_ALLOWED_ORIGINS
+      - SHURIVA_AI_ALLOWED_ORIGINS
+      - SHURIVA_AI_DAILY_REQUESTS
+      - SHURIVA_AI_DAILY_TOKENS
     volumes:
       - shuriva-data:/data
     restart: unless-stopped

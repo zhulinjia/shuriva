@@ -1,3 +1,4 @@
+import { actionProgress, logTarget } from "../../http/workspace-log.js"
 import { exceedsWorkspaceLimit, runCreate, type CreateOperations } from "../../http/create-request.js"
 import type { SessionService } from "../../auth/session.js"
 import { assertSessionCurrent } from "../../http/request-access.js"
@@ -26,9 +27,23 @@ export async function createWorkspace(
     if (exceedsWorkspaceLimit(document) || (initialDocument && exceedsWorkspaceLimit(initialDocument))) {
         return reply.code(413).send({ error: "单个工作台文档不能超过 1 MiB。" })
     }
+    let created = false
     const result = await runCreate(request, operations, "workspace", parsed.data,
-        (operation) => workspaces.create(document, operation, assertCurrent, initialDocument, changes, actor),
+        (operation) => {
+            // An operation can still replay after schema checks, inside the write transaction.
+            created = !operation
+            return workspaces.create(document, operation && {
+                replay: <T>() => operation.replay<T>(),
+                complete(result) {
+                    const stored = operation.complete(result)
+                    created = true
+                    return stored
+                },
+            }, assertCurrent, initialDocument, changes, actor)
+        },
         workspaces.createReplayLoader(document, actor))
     assertCurrent()
+    logTarget(request, result.id)
+    actionProgress(request).created = created
     return reply.code(201).send(workspaces.withActionAvailability(result))
 }

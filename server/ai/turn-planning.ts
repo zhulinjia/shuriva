@@ -2,6 +2,7 @@ import type { AssistantBlock } from "../../shared/schemas/assistant-turn.js"
 import { ServiceError } from "../errors.js"
 import type { Candidates } from "./candidates.js"
 import { aiFailure, waitForGeneration } from "./failure.js"
+import { modelSpan } from "./trace-events.js"
 import { MAX_PROMPT_BYTES, reserveModelSend } from "./model-budget.js"
 import { editPlanSchema, type EditPlan } from "./schemas/edit-plan.js"
 import { metadataBatchSchema, modelStepSchema, type ModelStep } from "./schemas/model-output.js"
@@ -10,14 +11,30 @@ import { planningTools } from "./tools/planning.js"
 import type { Turn } from "./turn-loop.js"
 import { outsideTarget, targetQuestion } from "./targeted-edit.js"
 
-export async function nextStep({ model, tools, signal, check, usage, transformPlan }: Turn, prompt: object,
+export async function nextStep(turn: Turn, prompt: object,
+    planning?: "plan" | "labels", required?: { tool: string; mode?: string }) {
+    const span = modelSpan(turn.options.record, planning ?? "step", prompt)
+    try {
+        const step = await readStep(turn, prompt, span, planning, required)
+        if (step.kind === "finish") span.end(step.blocks.some(b => b.kind === "question") ? "question" : "finish")
+        else if (step.kind === "call") span.end("call", step.tool)
+        else span.end("metadata")
+        return step
+    } catch (error) {
+        span.end(malformedModelStep(error) ? "invalid" : "error")
+        throw error
+    }
+}
+
+async function readStep({ model, tools, signal, check, usage, transformPlan, candidates }: Turn, prompt: object, span: ReturnType<typeof modelSpan>,
     planning?: "plan" | "labels", required?: { tool: string; mode?: string }) {
     if (Buffer.byteLength(JSON.stringify(prompt)) > MAX_PROMPT_BYTES) throw aiFailure("ai_context_too_large")
     const send = planning && model.planEdit ? model.planEdit.bind(model) : model.request.bind(model)
     const raw = await waitForGeneration(() => send(structuredClone(prompt), {
         signal,
-        tools: planning ? planningTools(planning, !!transformPlan) : tools.forStep(required?.tool, required?.mode),
-        requireCall: !!required,
+        tools: planning ? planningTools(planning, !!transformPlan)
+            : candidates.accepted?.mode === "create" ? {} : tools.forStep(required?.tool, required?.mode),
+        requireCall: !!required, onTokens: span.onTokens, onDispatch: span.sent,
         beforeSend(bytes) {
             check()
             reserveModelSend(usage, bytes)
@@ -58,12 +75,20 @@ function resolvesConflict(plan: EditPlan, expected: NonNullable<ReturnType<Candi
         action.targetId === expected.targetId && action.aspect === expected.aspect)
 }
 
+function fallbackPlan(turn: Turn, wrongScope: boolean, slots: boolean): EditPlan {
+    turn.options.record?.({ kind: "decision", reason: wrongScope ? "target" : "missing_edit" })
+    if (wrongScope) return { actions: [{ kind: "clarify", question: "要继续修改刚才的明细表，还是切换到页面上的其他组件？" }] }
+    if (slots) turn.candidates.displayQuestion = {}
+    return { actions: [{ kind: "clarify", question: "未能确定可执行的修改，原工作台已保留。请确认希望调整的组件和效果。" }] }
+}
+
 async function resolvePlan(turn: Turn, prompt: object): Promise<EditPlan | { transform: unknown }> {
     let slots = false
     let wrongScope = false
     let conflict: ReturnType<Candidates["planConflict"]>
     for (const retry of [false, true]) {
         try {
+            if (retry) turn.options.record?.({ kind: "decision", reason: "retry" })
             const issue = wrongScope ? "subview_scope" : slots ? "display_slots" : conflict?.reason ?? true
             const step = await nextStep(turn, retry ? { ...prompt, invalidPlan: issue } : prompt, "plan")
             await turn.scope.assertStructureCurrent(turn.signal)
@@ -97,6 +122,7 @@ async function resolvePlan(turn: Turn, prompt: object): Promise<EditPlan | { tra
                 if (!retry) continue
                 turn.candidates.displayQuestion = {}
             }
+            if (kind === "clarify") turn.options.record?.({ kind: "decision", reason: "model_question" })
             return plan
         } catch (error) {
             if (!malformedModelStep(error)) throw error
@@ -104,14 +130,15 @@ async function resolvePlan(turn: Turn, prompt: object): Promise<EditPlan | { tra
             turn.check()
         }
     }
-    if (wrongScope) return { actions: [{ kind: "clarify", question: "要继续修改刚才的明细表，还是切换到页面上的其他组件？" }] }
-    if (slots) turn.candidates.displayQuestion = {}
-    return { actions: [{ kind: "clarify", question: "未能确定可执行的修改，原工作台已保留。请确认希望调整的组件和效果。" }] }
+    return fallbackPlan(turn, wrongScope, slots)
 }
 
 async function resolveLabels<T>(turn: Turn, prompt: object, compile: (raw: unknown) => T | undefined) {
     for (const retry of [false, true]) {
-        if (retry) turn.usage.repair = "attempted"
+        if (retry) {
+            turn.usage.repair = "attempted"
+            turn.options.record?.({ kind: "decision", reason: "repair" })
+        }
         try {
             const decision = await nextStep(turn, retry
                 ? { ...prompt, repair: "请核对引用，中文翻译必须覆盖每个 ref，不能遗漏、重复或增加其他引用。" }
@@ -143,7 +170,10 @@ export async function prepareTurn(turn: Turn): Promise<{ blocks: AssistantBlock[
         check()
         return { blocks: [result] }
     }
-    if (turn.targetId && outsideTarget(plan, turn.targetId)) return { blocks: [targetQuestion()] }
+    if (turn.targetId && outsideTarget(plan, turn.targetId)) {
+        turn.options.record?.({ kind: "decision", reason: "target" })
+        return { blocks: [targetQuestion()] }
+    }
     let editPlan = plan
     if (turn.pendingDisplay?.partial && editPlan.actions[0]?.kind === "clarify") {
         candidates.displayQuestion = { partial: turn.pendingDisplay.partial }

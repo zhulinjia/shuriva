@@ -38,12 +38,23 @@ const displayAction = z.strictObject({
 })
 
 const rowDetail = z.strictObject({ kind: z.literal("addRowDetail").describe("表格选中行的单条记录详情。"), targetId, title: chartSchema.shape.title.optional() })
+const changed = z.literal(true).optional()
+const queryChanges = z.strictObject({
+    filters: changed, having: changed, groupBy: z.array(querySchema.shape.groupBy.unwrap().element).max(16).optional().describe("变更后的全部分组字段，清空用空数组。"), timeBucket: changed,
+    fields: querySchema.shape.fields.optional().describe("调整输出时列出最终字段及顺序。整行去重按此字段组合执行。"),
+    orderBy: changed, limit: changed, offset: changed, lookup: changed, metricId: changed,
+    sql: changed.describe("仅在用户明确要求切换为高级只读 SQL 时标记，不填写语句。"),
+    distinct: z.boolean().optional().describe("普通查询去重的目标状态。"),
+    aggregates: z.array(querySchema.shape.aggregates.unwrap().element).max(16).optional()
+        .describe("修改聚合时按顺序列出变更后的全部函数、字段与输出名。count 统计非空值，countDistinct 统计去重后的非空值，清除聚合用空数组。"),
+}).refine(value => Object.keys(value).length > 0)
 const update = z.strictObject({
     kind: z.literal("update").describe("按目标及 aspect 指明已有组件要变动的部分，指定展示设置、记录视图、页面筛选、列、查询或其他已有能力。"), targetId,
     effect: z.enum(["style", "dictionary"]).optional(),
     aspect: z.enum(["query", "recordView", "form", "pageFilters", "columns", "presentation", "binding", "countFilters", "controls", "appendFields",
         ...chartAspects]),
-})
+    queryChanges: queryChanges.optional().describe("仅 aspect=query 时必填。逐项列出本轮实际要改的查询属性，包含随分组或聚合变化的输出字段。保留未列项。"),
+}).refine(action => !!action.queryChanges === (action.aspect === "query"))
 const action = z.discriminatedUnion("kind", [
     rowDetail, update,
     displayAction,

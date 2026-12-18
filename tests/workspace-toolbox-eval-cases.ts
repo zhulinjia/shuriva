@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert"
 import type { WorkspacePromptEvalCase } from "./workspace-prompt-eval-cases.js"
 import type { DatasourceService } from "../server/datasources/service.js"
 import { executeWorkspaceComponent } from "../server/workspaces/runtime.js"
-import type { WorkspaceControl, WorkspaceDocument, WorkspaceRuntimeParams } from "../shared/schemas/workspace.js"
+import { workspaceDocumentSchema, type WorkspaceControl, type WorkspaceDocument, type WorkspaceRuntimeParams } from "../shared/schemas/workspace.js"
 import { createWorkspaceScenarioData } from "./fixtures/workspace-scenario-data.js"
 
 function findTable(document: WorkspaceDocument, sourceId: string, table: string) {
@@ -24,7 +24,9 @@ function findControl(component: ReturnType<typeof findTable>, field: string, ope
     return control.id
 }
 
-export async function createWorkspaceToolboxCases(directory: string, sources: DatasourceService): Promise<WorkspacePromptEvalCase[]> {
+type ToolboxCase = Exclude<WorkspacePromptEvalCase, { verifyAnswer: unknown }>
+
+export async function createWorkspaceToolboxCases(directory: string, sources: DatasourceService) {
     const { ordersPath, servicesPath } = createWorkspaceScenarioData(directory)
     const sales = await sources.create({ name: "演示销售库", engine: "sqlite", config: { path: ordersPath } })
     const services = await sources.create({ name: "演示客户业务库", engine: "sqlite", config: { path: servicesPath } })
@@ -71,9 +73,21 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
                 display: { type: "threshold-alert", props: { threshold: 10 } } },
         ],
     }
-    return [
+    const statusFilter = { id: "state", field: "fulfillment_state", label: "状态", operator: "eq", valueType: "text" } as const
+    const pageFilters = [datesFilter, { ...statusFilter, defaultValue: "open" }]
+    const orders = currentCount.queries[0]!
+    const members = { id: "members", datasourceId: services.id, table: "member_cards", fields: ["card_no", "nickname", "membership_band"] }
+    const cases: (ToolboxCase & { reference: WorkspaceDocument })[] = [
         {
             id: "targeted-count-edit",
+            reference: workspaceDocumentSchema.parse({
+                ...currentCount,
+                components: [currentCount.components[0], {
+                    ...currentCount.components[1],
+                    filters: [{ field: "fulfillment_state", operator: "eq", value: "open" }],
+                    display: { type: "threshold-alert", props: { threshold: 20 } },
+                }],
+            }),
             input: {
                 datasourceIds: [sales.id], current: currentCount, targetComponentId: "alert",
                 instruction: "只统计待付款的订单，继续跟随下单日期筛选。超过 20 笔才提醒，其他设置照旧。",
@@ -94,6 +108,13 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
         },
         {
             id: "count-and-table-filters",
+            reference: workspaceDocumentSchema.parse({
+                ...currentCount,
+                components: [
+                    { ...currentCount.components[0], pageFilters },
+                    { ...currentCount.components[1], pageFilters, display: { type: "threshold-alert", props: { threshold: 2 } } },
+                ],
+            }),
             input: {
                 datasourceIds: [sales.id],
                 instruction: "做一个订单工作台，表格列出订单号、下单日期和状态。默认状态是 open，可以改成其他状态或清空。日期区间和状态要同时筛选表格和订单计数卡。订单计数超过 2 时在卡上显示「需要处理」。",
@@ -120,6 +141,15 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
         },
         {
             id: "member-lookup-and-detail",
+            reference: workspaceDocumentSchema.parse({
+                version: 2, title: "会员", queries: [members],
+                components: [
+                    { type: "table", id: "cards", title: "会员卡", queryId: members.id,
+                        controls: [{ id: "card", field: "card_no", label: "卡号", operator: "eq", valueType: "text" }] },
+                    { type: "detail", id: "detail", title: "会员详情", queryId: members.id,
+                        rowFrom: { componentId: "cards", keyField: "card_no" } },
+                ],
+            }),
             input: {
                 datasourceIds: [services.id],
                 instruction: "做一个会员工作台。表格里显示会员卡号、昵称和等级。加一个可以输入完整卡号做精确筛选的控件，点击一条记录可以查看该会员详情。",
@@ -139,6 +169,12 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
         },
         {
             id: "status-and-amount",
+            reference: workspaceDocumentSchema.parse({
+                version: 2, title: "销售订单", queries: [{ ...orders, fields: ["reference_code", "fulfillment_state", "gross_total"] }],
+                components: [{ type: "table", id: "table", title: "订单", queryId: orders.id, controls: [
+                    statusFilter, { id: "total", field: "gross_total", label: "金额", operator: "range", valueType: "number" },
+                ] }],
+            }),
             input: {
                 datasourceIds: [sales.id],
                 instruction: "做一张销售订单表，显示订单号、履约状态和订单金额。我要能同时输入完整状态值和选择金额区间来筛选，可以清空条件。",
@@ -157,6 +193,12 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
         },
         {
             id: "subscription-date-range",
+            reference: workspaceDocumentSchema.parse({
+                version: 2, title: "订阅到期",
+                queries: [{ id: "subs", datasourceId: services.id, table: "subscriptions", fields: ["subscription_code", "expires_on"] }],
+                components: [{ type: "table", id: "table", title: "订阅", queryId: "subs",
+                    controls: [{ id: "expires", field: "expires_on", label: "到期日期", operator: "range", valueType: "date" }] }],
+            }),
             input: {
                 datasourceIds: [services.id],
                 instruction: "生成一张订阅到期表，显示订阅编号和到期日期。我要能自行选择起止日期，包含开始和结束当天。",
@@ -174,6 +216,12 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
         },
         {
             id: "inventory-quantity-range",
+            reference: workspaceDocumentSchema.parse({
+                version: 2, title: "商品库存",
+                queries: [{ id: "stocks", datasourceId: services.id, table: "inventory", fields: ["sku_code", "label", "stock_count"] }],
+                components: [{ type: "table", id: "table", title: "库存", queryId: "stocks",
+                    controls: [{ id: "stock", field: "stock_count", label: "库存数", operator: "range", valueType: "integer" }] }],
+            }),
             input: {
                 datasourceIds: [services.id],
                 instruction: "列出商品编号、名称和库存数，用户可以输入库存的最小值和最大值，用于查看不同库存区间。",
@@ -191,6 +239,18 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
         },
         {
             id: "two-independent-sources",
+            reference: workspaceDocumentSchema.parse({
+                version: 2, title: "日常工作台",
+                queries: [
+                    { ...orders, fields: ["reference_code", "fulfillment_state"],
+                        filters: [{ field: "reference_code", operator: "eq", value: "SO-002" }] },
+                    { ...members, fields: ["card_no", "nickname"], filters: [{ field: "card_no", operator: "eq", value: "0012" }] },
+                ],
+                components: [
+                    { type: "table", id: "table", title: "订单", queryId: orders.id },
+                    { type: "table", id: "cards", title: "会员", queryId: members.id },
+                ],
+            }),
             input: {
                 datasourceIds: [sales.id, services.id],
                 instruction: "在同一个日常工作台显示两张各自独立查询的表。第一张显示订单号等于 SO-002 的订单号和状态。第二张显示卡号等于 0012 的会员卡号和昵称。",
@@ -203,4 +263,8 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
             },
         },
     ]
+    return cases.map(({ reference, ...sample }) => ({
+        ...sample,
+        async checkFixture() { await sample.verify(reference, []) },
+    }))
 }

@@ -13,6 +13,7 @@ import { datasourceFieldType } from "../datasources/field-capabilities.js"
 import { automaticTransformInputs, projectedFingerprint, transformProjection } from "../workspaces/transform-policy.js"
 import { aiFailure, cancellationFailure, waitForGeneration } from "./failure.js"
 import type { GenerationScope } from "./generation-sources.js"
+import { modelSpan } from "./trace-events.js"
 import { reserveModelSend } from "./model-budget.js"
 import { modelStepSchema } from "./schemas/model-output.js"
 import { planningTools } from "./tools/planning.js"
@@ -104,12 +105,26 @@ function targetsFor(document: WorkspaceDocument, scope: GenerationScope, targetI
     return { targets, resolve }
 }
 
-async function generate(model: WorkspaceModel, prompt: object, signal: AbortSignal, check: () => void, usage: TurnUsage) {
+async function generate(model: WorkspaceModel, prompt: object, signal: AbortSignal, check: () => void, usage: TurnUsage, record?: TurnOptions["record"]) {
+    const span = modelSpan(record, "script", prompt)
+    try {
+        const value = await requestScript(model, prompt, signal, check, usage, span)
+        span.end("script", "write_transform")
+        return value
+    } catch (error) {
+        span.end("error")
+        throw error
+    }
+}
+
+async function requestScript(model: WorkspaceModel, prompt: object, signal: AbortSignal, check: () => void, usage: TurnUsage,
+    span: ReturnType<typeof modelSpan>) {
     check()
     if (!model.planEdit) throw aiFailure("ai_invalid_tool_call")
     const raw = await waitForGeneration(() => model.planEdit!(structuredClone(prompt), {
         signal,
         tools: planningTools("source"),
+        onTokens: span.onTokens, onDispatch: span.sent,
         beforeSend(bytes) { check(); reserveModelSend(usage, bytes) },
     }), signal)
     check()
@@ -184,7 +199,7 @@ export function createTransformPlan(request: Request): TransformPlan | undefined
                 }
             }
             const prompt = { ...task.prompt, instruction: input.instruction }
-            const result = await generate(model, prompt, signal, check, usage)
+            const result = await generate(model, prompt, signal, check, usage, options.record)
             await scope.assertStructureCurrent(signal)
             check()
             if (!result.source) return { kind: "question", text: result.question!, options: [], privateContext: true }

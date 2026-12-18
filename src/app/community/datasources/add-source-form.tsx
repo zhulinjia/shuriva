@@ -128,7 +128,7 @@ function SourceActions({ setup, drawer }: { setup: Setup; drawer: Props["drawer"
     return (
         <div className={inDialog ? "grid gap-2 border-t px-4 py-3 sm:px-5" : "mt-3 grid gap-2"}>
             <div className="space-y-0.5">
-                <label className="flex cursor-pointer items-center gap-2 text-sm">
+                <label className="flex items-center gap-2 text-sm">
                     <Checkbox checked={autoFill} disabled={pending} onCheckedChange={setAutoFill}
                         aria-describedby={autoFillHint} aria-label="AI 自动补全表和字段说明" />
                     AI 自动补全表和字段说明

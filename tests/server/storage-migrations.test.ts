@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { randomBytes, randomUUID } from "node:crypto"
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import test, { type TestContext } from "node:test"
@@ -9,18 +9,80 @@ import { DatabaseLedger } from "../../server/actions/database-ledger.js"
 import { CreateOperations } from "../../server/create-operation.js"
 import { SecretCodec } from "../../server/secrets.js"
 import { createStorage } from "../../server/storage.js"
+import { storageVersion } from "../../server/storage-format.js"
+import { snapshotFilename, storagePaths } from "../../server/storage-paths.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { WorkspaceHistory } from "../../server/workspaces/history.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
-function archive(t: TestContext) {
+function emptyDirectory(t: TestContext) {
     const dir = mkdtempSync(join(tmpdir(), "shuriva-migration-"))
     t.after(() => rmSync(dir, { recursive: true, force: true }))
+    return dir
+}
+
+function archive(t: TestContext) {
+    const dir = emptyDirectory(t)
     const key = randomBytes(32)
     writeFileSync(join(dir, "master.key"), key)
     const path = join(dir, "shuriva.sqlite")
     return { dir, path, codec: new SecretCodec(key) }
+}
+
+test("a new instance initializes once and reopens with the original key", t => {
+    const dir = join(emptyDirectory(t), "new")
+    const storage = createStorage(dir)
+    let sealed: string
+    try {
+        assert.equal(storage.db.pragma("user_version", { simple: true }), storageVersion)
+        sealed = storage.seal("first boot")
+    } finally { storage.close() }
+    const reopened = createStorage(dir)
+    try { assert.equal(reopened.open(sealed), "first boot") } finally { reopened.close() }
+})
+
+test("a surviving key cannot initialize a missing or empty database", t => {
+    const { dir, path } = archive(t)
+    assert.throws(() => createStorage(dir).close(), /database is missing/)
+    assert.deepEqual(readdirSync(dir), ["master.key"])
+    const db = new Database(path)
+    try { db.exec("VACUUM") } finally { db.close() }
+    const before = readFileSync(path)
+    assert.ok(before.length)
+    assert.throws(() => createStorage(dir).close(), /database is incomplete/)
+    assert.deepEqual(readFileSync(path), before)
+})
+
+test("a surviving SQLite journal cannot initialize another instance", t => {
+    const other = emptyDirectory(t)
+    writeFileSync(storagePaths(other).dbPath + "-wal", "outstanding")
+    assert.throws(() => createStorage(other).close(), /Master key is missing/)
+    assert.deepEqual(readdirSync(other), ["shuriva.sqlite-wal"])
+})
+
+for (const state of ["database missing", "key missing", "both missing", "zero bytes", "empty schema", "missing catalog"]) {
+    test("incomplete storage leaves snapshots and instance files untouched: " + state, t => {
+        const dir = emptyDirectory(t)
+        const { snapshotsDir, dbPath, keyPath } = storagePaths(dir)
+        mkdirSync(snapshotsDir)
+        const snapshot = join(snapshotsDir, snapshotFilename(randomUUID()))
+        writeFileSync(snapshot, "preserve this snapshot")
+        if (state !== "both missing" && state !== "key missing") writeFileSync(keyPath, randomBytes(32))
+        if (state === "zero bytes") writeFileSync(dbPath, "")
+        if (state === "empty schema" || state === "missing catalog" || state === "key missing") {
+            const db = new Database(dbPath)
+            try {
+                db.exec(state === "empty schema" ? "VACUUM" :
+                    "CREATE TABLE workspaces(id TEXT PRIMARY KEY, document TEXT NOT NULL, revision INTEGER NOT NULL, updated_at TEXT NOT NULL)")
+            } finally { db.close() }
+        }
+        const contents = () => readdirSync(dir).sort().map(name => name === "file-sources"
+            ? [name, readdirSync(snapshotsDir), readFileSync(snapshot)] : [name, readFileSync(join(dir, name))])
+        const before = contents()
+        assert.throws(() => createStorage(dir).close(), /refusing to open/)
+        assert.deepEqual(contents(), before)
+    })
 }
 
 test("unversioned instances compact old responses and preserve legitimate replays across restarts", (t) => {
@@ -44,7 +106,7 @@ test("unversioned instances compact old responses and preserve legitimate replay
     for (let iteration = 0; iteration < 2; iteration++) {
         const storage = createStorage(dir)
         try {
-            assert.equal(storage.db.pragma("user_version", { simple: true }), 10)
+            assert.equal(storage.db.pragma("user_version", { simple: true }), 11)
             const operations = new CreateOperations(storage)
             assert.deepEqual(operations.begin("workspace", key, document).replay(), saved)
             assert.throws(() => operations.begin("workspace", gone, document).replay(), { reason: "creation_removed" })
@@ -54,7 +116,7 @@ test("unversioned instances compact old responses and preserve legitimate replay
 })
 
 test("v7 instances install the API dispatch ledger without touching existing workspace rows", t => {
-    const { dir } = archive(t)
+    const dir = emptyDirectory(t)
     const id = randomUUID()
     const original = createStorage(dir)
     const document = JSON.stringify(documentFor(randomUUID()))
@@ -64,7 +126,7 @@ test("v7 instances install the API dispatch ledger without touching existing wor
     } finally { original.close() }
     const storage = createStorage(dir)
     try {
-        assert.equal(storage.db.pragma("user_version", { simple: true }), 10)
+        assert.equal(storage.db.pragma("user_version", { simple: true }), 11)
         assert.deepEqual(storage.db.prepare("SELECT document, revision FROM workspaces WHERE id=?").get(id),
             { document, revision: 2 })
         assert.equal(storage.db.prepare("SELECT 1 FROM api_dispatch").get(), undefined)
@@ -72,7 +134,7 @@ test("v7 instances install the API dispatch ledger without touching existing wor
 })
 
 test("v9 installs the directory without rewriting workspaces and preserves trash across restarts", t => {
-    const { dir } = archive(t)
+    const dir = emptyDirectory(t)
     const original = createStorage(dir)
     const document = workspaceDocumentSchema.parse(documentFor(randomUUID()))
     const saved = new WorkspaceStore(original).create(document)
@@ -99,7 +161,7 @@ test("v9 installs the directory without rewriting workspaces and preserves trash
 })
 
 test("the executor table is upgraded once without guessing an active receipt owner", t => {
-    const { dir } = archive(t)
+    const dir = emptyDirectory(t)
     const original = createStorage(dir)
     try {
         new DatabaseLedger(original).recover()
@@ -124,7 +186,7 @@ test("the executor table is upgraded once without guessing an active receipt own
 })
 
 test("a restored catalog rechecks cached availability and references without changing any document", t => {
-    const { dir } = archive(t)
+    const dir = emptyDirectory(t)
     const source = randomUUID()
     const current = documentFor(source)
     const cases = [
@@ -159,7 +221,7 @@ test("a restored catalog rechecks cached availability and references without cha
 })
 
 test("v4 encrypted undo and redo entries survive upgrade without invented timestamps", (t) => {
-    const { dir, codec } = archive(t)
+    const dir = emptyDirectory(t)
     const id = randomUUID()
     const document = workspaceDocumentSchema.parse(documentFor(randomUUID()))
     const original = createStorage(dir)
@@ -174,7 +236,7 @@ test("v4 encrypted undo and redo entries survive upgrade without invented timest
         original.db.prepare("INSERT INTO workspaces VALUES(?, ?, 4, ?)").run(id, JSON.stringify(document), new Date().toISOString())
         const insert = original.db.prepare("INSERT INTO workspace_history VALUES (?, ?, ?, ?)")
         for (const [direction, revision] of [["undo", 1], ["redo", 3]] as const) {
-            const payload = codec.seal({ workspaceId: id, direction, revision, document })
+            const payload = original.seal({ workspaceId: id, direction, revision, document })
             insert.run(id, direction, revision, payload)
         }
     } finally { original.close() }
@@ -233,7 +295,7 @@ test("deleted workspaces, databases and file imports never replay stale 201 resp
 })
 
 test("expiry closes replay before cleanup and retains the key to prevent duplicates", (t) => {
-    const { dir } = archive(t)
+    const dir = emptyDirectory(t)
     const storage = createStorage(dir)
     const key = randomUUID()
     const request = { name: "A" }

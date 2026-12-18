@@ -51,17 +51,28 @@ test("one turn composes tool evidence, text and a validated v2 preview for an un
     assert.ok(blocks[2]?.kind === "draft" && blocks[2].document.queries[0]?.table === table)
 })
 
-test("the same input can end without a document, including when no sources are selected", async () => {
+test("empty scope stops all instructions before model selection or source access", async () => {
+    const assistant = new WorkspaceAssistant({
+        getPublic() { throw Error("unexpected source access") },
+        async describe() { throw Error("unexpected metadata access") },
+        isScopeCurrent: () => true,
+    }, () => { throw Error("unexpected model selection") })
+    for (const instruction of ["创建一个订单管理工作台", "介绍功能", "有哪些表？"]) {
+        const input = assistantInput({ instruction, datasourceIds: [] })
+        await assert.rejects(assistant.turn(input, turnOptions), { code: "invalid_input", message: "请至少选择一个数据源。" })
+    }
+})
+
+test("a scoped question can end without a document", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
-        async request(_context, { tools }) {
-            assert.deepEqual(Object.keys(tools), ["list_workspace_capabilities"])
-            return { kind: "finish", blocks: [{ kind: "question", text: "请选择数据源。" }] }
+        async request() {
+            return { kind: "finish", blocks: [{ kind: "question", text: "请选择统计范围。" }] }
         },
     }))
-    const result = await assistant.turn(assistantInput({ ...task, datasourceIds: [] }), turnOptions)
+    const result = await assistant.turn(assistantInput(task), turnOptions)
     const first = result[0]
     assert.ok(first?.kind === "question" && first.choicesRef)
-    assert.deepEqual(result, [{ kind: "question", text: "请选择数据源。", options: [], choicesRef: first.choicesRef }])
+    assert.deepEqual(result, [{ kind: "question", text: "请选择统计范围。", options: [], choicesRef: first.choicesRef }])
 })
 
 test("no client intent, tool result, or role injection and no forged or unobserved bindings", async () => {

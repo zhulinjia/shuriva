@@ -1,6 +1,8 @@
 import type { WorkspaceSummary } from "@shared/schemas/workspace-summary"
 import type { CommunitySection } from "../navigation"
-import { Database, LayoutGrid, LogOut, Plus, Settings, Table2 } from "lucide-react"
+import { Database, LayoutGrid, LogOut, Settings, ShieldCheck, Table2 } from "lucide-react"
+import { useState } from "react"
+import { InstanceActivity } from "./instance-activity"
 import { BrandGlyph } from "@/components/layout/brand-glyph"
 import { Button } from "@/components/ui/button"
 import { Avatar, AvatarFallback } from "@/components/ui/avatar"
@@ -25,23 +27,18 @@ export function CommunitySidebar({ section, selection, workspaces, workspacesLoa
   onLogout: () => void
 }) {
   const { isMobile, setOpenMobile } = useSidebar()
+  const [activity, setActivity] = useState(false)
   const closeMobile = () => { if (isMobile) setOpenMobile(false) }
   const sectionClick = (next: CommunitySection) => { onSection(next); closeMobile() }
   const selectClick = (next: string | null) => { onSelect(next); closeMobile() }
   const recent = workspaces.filter((workspace) => !workspace.unavailable).slice(0, 4)
   return (
+    <>
     <Sidebar collapsible="icon" aria-label="应用侧栏">
       <BrandHeader />
       <SidebarContent>
         <SidebarGroup>
           <SidebarMenu aria-label="主导航">
-            {(section !== "workspaces" || (selection && selection !== "new")) && (
-              <SidebarMenuItem>
-                <SidebarMenuButton variant="outline" tooltip="创建工作台" aria-label="创建工作台" onClick={() => selectClick("new")}>
-                  <Plus aria-hidden="true" />创建工作台
-                </SidebarMenuButton>
-              </SidebarMenuItem>
-            )}
             <SidebarMenuItem>
               <SidebarMenuButton tooltip="我的工作台" aria-label="我的工作台" isActive={section === "workspaces"}
                 onClick={() => selectClick(null)}>
@@ -79,9 +76,11 @@ export function CommunitySidebar({ section, selection, workspaces, workspacesLoa
           </SidebarGroup>
         )}
       </SidebarContent>
-      <SessionFooter username={username} onLogout={onLogout} />
+      <SessionFooter username={username} onLogout={onLogout} onActivity={() => { closeMobile(); setActivity(true) }} />
       <SidebarRail />
     </Sidebar>
+    {activity && <InstanceActivity close={() => setActivity(false)} />}
+    </>
   )
 }
 
@@ -104,15 +103,18 @@ function BrandHeader() {
   )
 }
 
-function SessionFooter({ username, onLogout }: { username: string; onLogout: () => void }) {
+function SessionFooter({ username, onLogout, onActivity }: { username: string; onLogout: () => void; onActivity: () => void }) {
   return (
     <SidebarFooter>
       <SidebarSeparator />
-      <div className="flex items-center gap-2 py-1">
+      <div className="flex items-center gap-1 py-1 group-data-[collapsible=icon]:flex-col">
         <Avatar size="sm" className="group-data-[collapsible=icon]:hidden">
           <AvatarFallback>{username.slice(0, 1).toUpperCase()}</AvatarFallback>
         </Avatar>
         <span className="min-w-0 flex-1 truncate text-sm group-data-[collapsible=icon]:hidden">{username}</span>
+        <Button variant="ghost" size="icon-sm" aria-label="实例与会话" title="实例与会话" aria-haspopup="dialog" onClick={onActivity}>
+          <ShieldCheck aria-hidden="true" />
+        </Button>
         <Button variant="ghost" size="icon-sm" aria-label="退出登录" title="退出登录" onClick={onLogout}>
           <LogOut aria-hidden="true" />
         </Button>

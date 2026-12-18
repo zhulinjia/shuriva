@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { readdirSync } from "node:fs"
 import { test, type TestContext } from "node:test"
-import type { Worker } from "node:worker_threads"
+import type { ChildProcess } from "node:child_process"
 import { createApplication } from "../../server/application.js"
 import { DatasourceCatalog } from "../../server/datasources/catalog.js"
 import { parseFiles } from "../../server/datasources/files/parser.js"
@@ -11,6 +11,7 @@ import { FileSnapshots, fileDatasourcePath } from "../../server/datasources/file
 import { ServiceError } from "../../server/errors.js"
 import { storagePaths } from "../../server/storage-paths.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
+import { hasExited, nextSqliteProcess, observeSqliteProcesses, onNextSqliteProcess } from "./fixtures/sqlite-process.js"
 
 const input = {
     name: "Sales",
@@ -25,15 +26,13 @@ const limited = (error: unknown) => error instanceof ServiceError && error.code 
 const unavailable = (error: unknown) => error instanceof ServiceError && error.code === "unavailable"
 
 function observeWorkers(t: TestContext) {
-    const state = { started: [] as Worker[], active: 0, peak: 0 }
-    function onWorker(worker: Worker) {
+    const state = { started: [] as ChildProcess[], active: 0, peak: 0 }
+    t.after(observeSqliteProcesses("snapshot", worker => {
         state.started.push(worker)
         state.active++
         state.peak = Math.max(state.peak, state.active)
         worker.once("exit", () => { state.active-- })
-    }
-    process.on("worker", onWorker)
-    t.after(() => { process.off("worker", onWorker) })
+    }))
     return state
 }
 
@@ -87,8 +86,10 @@ test("snapshot failures and timeouts wait for worker exit, discard staging and r
     assert.deepEqual(stages(), [])
     t.mock.timers.enable({ apis: ["setTimeout"] })
     try {
-        const started = new Promise<Worker>((resolve) => process.once("worker", resolve))
-        const timedOut = assert.rejects(snapshots.prepare(randomUUID(), tables, input.tables, 0, []), unavailable)
+        const started = nextSqliteProcess(t, "snapshot")
+        const timedOut = assert.rejects(snapshots.prepare(randomUUID(), tables, input.tables, 0, []), {
+            code: "unavailable", message: "文件处理超时，请稍后重试。",
+        })
         await started
         t.mock.timers.tick(30_000)
         await timedOut
@@ -118,9 +119,9 @@ test("application shutdown drains snapshot workers and leaves other instances in
     const running = Promise.all([preview(), preview()])
     const overflow = assert.rejects(preview(), limited)
     const independent = second.sources.previewRelation(id, relation)
-    const shutdown = first.sources.close().then(() => workers.started.slice(0, 2).map((worker) => worker.threadId))
-    const [threadIds, results, other] = await Promise.all([shutdown, running, independent, overflow, assert.rejects(preview(), unavailable)])
-    assert.deepEqual(threadIds, [-1, -1])
+    const shutdown = first.sources.close().then(() => workers.started.slice(0, 2).map(hasExited))
+    const [exited, results, other] = await Promise.all([shutdown, running, independent, overflow, assert.rejects(preview(), unavailable)])
+    assert.deepEqual(exited, [true, true])
     assert.equal(workers.peak, 3)
     assert.deepEqual(results.map((result) => result.matchedRows), [1, 1])
     assert.equal(other.matchedRows, 1)
@@ -131,18 +132,63 @@ test("application shutdown drains snapshot workers and leaves other instances in
     await second.sources.close()
 })
 
-test("relation previews never return statistics from a replaced or unregistered snapshot", async (t) => {
+async function relationPreview(t: TestContext) {
     const { app, storage, login } = await createFixture(t)
-    const application = createApplication(storage)
-    t.after(() => application.sources.close())
-    const { id } = await application.fileImports.create(input)
     const headers = { ...WRITE_HEADERS, cookie: await login() }
+    const created = await app.inject({ method: "POST", url: "/api/file-import", headers, payload: input })
+    assert.equal(created.statusCode, 201, created.body)
+    const { id } = created.json<{ id: string }>()
     const url = `/api/datasources/${id}/file-relations/preview`
     const preview = () => app.inject({ method: "POST", url, headers, payload: relation })
+    return { preview, storage, id }
+}
+
+test("a locked snapshot rejects a synchronous revision check without waiting for SQLite's busy timeout", async t => {
+    const { preview, storage, id } = await relationPreview(t)
+    const db = new Database(fileDatasourcePath(storage, id), { fileMustExist: true })
+    const workers = observeWorkers(t)
+    try {
+        db.exec("BEGIN EXCLUSIVE")
+        const start = performance.now()
+        const response = await preview()
+        const elapsed = performance.now() - start
+        assert.equal(response.statusCode, 503, response.body)
+        assert.equal(response.json().code, "unavailable")
+        assert.ok(elapsed < 2_000, `Waiting for the snapshot lock blocked the request for ${elapsed} ms`)
+        assert.equal(workers.started.length, 0)
+    } finally {
+        db.close()
+    }
+    assert.equal((await preview()).json().matchedRows, 1)
+})
+
+test("a snapshot process exit or IPC failure returns a retryable response without leaking file details", async t => {
+    const { preview } = await relationPreview(t)
+    const workers = observeWorkers(t)
+    for (const fault of ["exit", "disconnect"]) {
+        const stop = onNextSqliteProcess("snapshot", worker => {
+            if (fault === "exit") worker.kill("SIGKILL")
+            else worker.disconnect()
+        })
+        try {
+            const response = await preview()
+            assert.equal(response.statusCode, 503, response.body)
+            assert.equal(response.json().code, "unavailable")
+            assert.doesNotMatch(response.body, /sqlite|worker|\bipc\b|matchedRows|duplicateExamples/i)
+            assert.equal(workers.active, 0)
+        } finally {
+            stop()
+        }
+        assert.equal((await preview()).json().matchedRows, 1)
+    }
+    assert.equal(workers.started.length, 4)
+})
+
+test("relation previews never return statistics from a replaced or unregistered snapshot", async (t) => {
+    const { preview, storage, id } = await relationPreview(t)
     async function changeBeforeReply(change: () => void) {
         // Race the response after SQLite has released the old file, without sleeping.
-        const onWorker = (worker: Worker) => worker.prependOnceListener("exit", change)
-        process.once("worker", onWorker)
+        const stop = onNextSqliteProcess("snapshot", worker => worker.prependOnceListener("exit", change))
         try {
             const response = await preview()
             assert.equal(response.statusCode, 409, response.body)
@@ -150,7 +196,7 @@ test("relation previews never return statistics from a replaced or unregistered 
             assert.equal("matchedRows" in response.json(), false)
             assert.equal("duplicateExamples" in response.json(), false)
         } finally {
-            process.off("worker", onWorker)
+            stop()
         }
     }
     await changeBeforeReply(() => {

@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react"
 import { useBlocker } from "react-router"
 import { useWarnBeforeUnload } from "@/hooks/use-warn-before-unload"
 import { ApiError } from "@/services/api/http"
@@ -11,8 +11,14 @@ export function useCommunityLeave(onLogout: () => Promise<void>, safeDestination
     const [loggingOut, setLoggingOut] = useState(false)
     const [logoutError, setLogoutError] = useState(false)
     const pending = saving || loggingOut
+    // React Router replaces its blocker in a passive effect. Even the previous
+    // callback must read the leave state of the currently visible editor.
+    const protectedNavigation = useRef(false)
+    useLayoutEffect(() => {
+        protectedNavigation.current = dirty || pending
+    }, [dirty, pending])
     const blocker = useBlocker(({ currentLocation, nextLocation }) => {
-        if (!dirty && !pending) return false
+        if (!protectedNavigation.current) return false
         const destination = nextLocation.pathname + nextLocation.search
         if (destination === safeDestination.current) return false
         return (

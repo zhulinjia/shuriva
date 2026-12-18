@@ -73,6 +73,9 @@ export function prepareWorkspaceEdit(current: WorkspaceDocument | null, output: 
     if (!restricted && placement === "start") normalizePlacement(operations, current)
     const target = editTarget(operations)
     if (!target) return
+    // A partial workspace has no plan identifying which consumers of a shared query may change.
+    if (restricted && target.type === "query.addFilter" &&
+        current?.components.filter(c => c.type !== "placeholder" && c.queryId === target.queryId).length !== 1) return
     if (target.type === "structure" && (restricted || placement)) {
         if (!operations.every((op) => op.type === "query.add" || op.type === "component.add" || op.type === "layout.update")) return
         if (!restricted && current && placement) {

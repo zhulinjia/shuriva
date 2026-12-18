@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
+import { onNextSqliteProcess } from "./fixtures/sqlite-process.js"
 import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
 import {
@@ -86,6 +87,38 @@ async function isolatedDatabase(t: TestContext) {
     }
     return { app, headers, login, table, input, post, read, modify, authorize, prepare, execute, status, createSqliteFile, createSource }
 }
+
+test("disconnect before confirmation releases SQLite and leaves no pending execution", { timeout: 20000 }, async t => {
+    const { post, read, authorize, prepare, status, modify } = await isolatedDatabase(t)
+    await authorize(all)
+    const insert = await prepare("INSERT INTO records(name,status) VALUES ('four','active')")
+    t.after(onNextSqliteProcess("write", child => {
+        child.prependListener("message", message => {
+            if (message && typeof message === "object" && "check" in message) child.disconnect()
+        })
+    }))
+    await post("execute", approve(insert))
+    assert.equal((await status(insert)).state, "unknown")
+    assert.ok(!read().includes("four"))
+    modify("BEGIN EXCLUSIVE; ROLLBACK")
+})
+
+test("loss of a committed SQLite reply leaves the insert unknown and cannot replay the write", async t => {
+    const { post, read, authorize, prepare, status } = await isolatedDatabase(t)
+    await authorize(all)
+    const insert = await prepare("INSERT INTO records(name,status) VALUES ('four','active')")
+    t.after(onNextSqliteProcess("write", child => {
+        child.prependListener("message", message => {
+            if (message && typeof message === "object" && "result" in message) child.emit("error", new Error("Lost IPC"))
+        })
+    }))
+    const result = await post("execute", approve(insert))
+    assert.equal(result.statusCode, 200, result.body)
+    assert.equal((await status(insert)).state, "unknown")
+    await post("execute", approve(insert))
+    assert.equal((await status(insert)).state, "unknown")
+    assert.equal(read().filter(name => name === "four").length, 1)
+})
 
 test("database writes require an explicit source/table grant and cannot run through inspection or workspace reads", async (t) => {
     const { app, headers, table, input, post, read, authorize, createSqliteFile, createSource } = await isolatedDatabase(t)

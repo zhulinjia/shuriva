@@ -1,3 +1,4 @@
+import { REQUEST_LOG_HEADER } from "@shared/log-headers"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "@shared/schemas/browser-transform"
 import type { assistantErrorSchema, AssistantError } from "@shared/schemas/assistant-error"
 import { browserSession } from "./session-lifecycle.js"
@@ -6,6 +7,7 @@ export class ApiError extends Error {
     status: number
     code?: string
     readonly assistant?: AssistantError
+    logRequestId?: string
     constructor(status: number, message: string, code?: string, assistant?: ApiError["assistant"]) {
         super(message)
         this.name = "ApiError"
@@ -60,7 +62,9 @@ async function request<T>(path: string, options: RequestOptions<unknown>, read: 
     const message =
         typeof result === "object" && result && "error" in result && typeof result.error === "string" ? result.error : "请求失败"
     const code = typeof result === "object" && result && "code" in result && typeof result.code === "string" ? result.code : undefined
-    throw new ApiError(response.status, message, code)
+    const error = new ApiError(response.status, message, code)
+    error.logRequestId = response.headers.get(REQUEST_LOG_HEADER) ?? undefined
+    throw error
 }
 
 export function apiBlob(path: string, body: unknown, signal: AbortSignal) {

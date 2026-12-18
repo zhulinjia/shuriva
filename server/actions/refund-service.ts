@@ -42,6 +42,7 @@ export class RefundService {
         check()
         const { record, dispatch, status } = this.ledger.claim(location, body, caller.session, row, this.#endpoint.serviceId)
         if (!dispatch) return status
+        if (caller.progress) caller.progress.dispatched = true
         // After the durable claim only an authenticated response can establish acceptance or rejection.
         let outcome: "accepted" | "rejected" | "unknown" | "not_sent" = "unknown"
         let prevented = false

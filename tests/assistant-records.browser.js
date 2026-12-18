@@ -49,7 +49,7 @@ export default async function assistantRecords(page, origin) {
     async function send(field, text, keyboard = false) {
         await field.fill(text)
         const response = page.waitForResponse(origin + "/api/assistant/turns")
-        if (keyboard) await field.press("Control+Enter")
+        if (keyboard) await field.press("Enter")
         else await button("发送").click()
         const result = await response
         const body = await result.json()

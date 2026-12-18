@@ -10,6 +10,7 @@ export function storagePaths(directory: string) {
     return {
         dataDir,
         dbPath: resolve(dataDir, "shuriva.sqlite"),
+        tracePath: resolve(dataDir, "assistant-traces.sqlite"),
         keyPath: resolve(dataDir, "master.key"),
         snapshotsDir: resolve(dataDir, "file-sources"),
     }

@@ -24,9 +24,7 @@ export const describeDatasetInputSchema = z
 export const ruleLookupSchema = describeDatasetInputSchema.pick({ sourceId: true, tableName: true, cursor: true }).extend({
     field: z.string().min(1).max(255).optional(),
 })
-export const ruleProposalSchema = ruleLookupSchema.omit({ cursor: true }).extend({
-    label: z.string().trim().min(1).max(100), description: z.string().trim().min(1).max(600),
-})
+export { ruleProposalInputSchema as ruleProposalSchema } from "../../../shared/schemas/source-semantics.js"
 
 export const listCapabilitiesInputSchema = z
     .object({
@@ -65,7 +63,7 @@ export const queryDatasetInputSchema = describeDatasetInputSchema.pick({ sourceI
     orderBy: querySchema.shape.orderBy,
     limit: querySchema.shape.limit,
     controls: z.array(queryControlSchema).max(8).optional().describe("仅 rows，用户在查看表格时自行填写的筛选条件。"),
-    includeCount: z.boolean().optional().describe("仅 rows，是否同时展示记录总数。显式提供的 controls 将用作两个组件的页面筛选。"),
+    includeCount: z.boolean().optional().describe("仅 rows。表格已自带总条数，仅当用户明确要求另外增加总数卡片才设 true。此时 controls 为两个组件的页面筛选。"),
 }).refine(({ mode, fields, columns, groupBy, distinct, includeCount, controls, orderBy }) =>
     mode === "rows"
         ? !!fields && !groupBy && !(distinct && includeCount)

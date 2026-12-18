@@ -1,12 +1,10 @@
-import { labelSources } from "@shared/datasource-labels"
+import { useDraftLog } from "./draft-log"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
-import { SqlButton } from "./database/button"
 import { ApiActionLauncher } from "./api-actions/launcher"
 import { SqlHost, sqlTargets } from "./database/host"
 import { useLayoutEffect, useRef, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { useLocation } from "react-router"
-import { useQuery } from "@tanstack/react-query"
 import { CreateEntry, type CreateFeedback } from "@/components/create/create-entry"
 import { useAssistantContext } from "./use-assistant-context"
 import { MobileNavigation } from "../layout/community-sidebar"
@@ -15,7 +13,7 @@ import { AssistantResults, AssistantSelection } from "./assistant-results"
 import type { AssistantBlock, AssistantTurn } from "@shared/schemas/assistant-turn"
 import { AiModelSelect } from "../ai/ai-model-select"
 import { useAiModelSelection } from "../ai/use-ai-model-selection"
-import { datasourceListQuery } from "../queries"
+import { useConfirmedTask, useSourceSelection, type SourceRequest } from "./use-creation-sources"
 import type { WorkspaceInputs } from "./workspace-inputs"
 import { useAssistantTurn, type AssistantReply } from "./use-assistant-turn"
 import { CreateSetupDialog, type SetupAction } from "./create-setup-dialog"
@@ -28,19 +26,6 @@ type Props = {
     onManualCreated: (document: WorkspaceDocument) => void
 }
 
-function useSourceSelection(initial: string[]) {
-    const sources = useQuery(datasourceListQuery)
-    const [selectedIds, setSelectedIds] = useState(initial)
-    const entries = labelSources(sources.data ?? [])
-    const selected = entries.filter((source) => selectedIds.includes(source.id))
-    let status: string | undefined
-    if (sources.fetchStatus === "paused") status = "当前离线"
-    else if (sources.isError) status = "重试读取数据源"
-    else if (sources.isPending) status = "正在读取数据源…"
-    else if (selected.length !== selectedIds.length) status = "重新选择数据源"
-    return { entries, selected, selectedIds, setSelectedIds, status, ready: !selectedIds.length || !status }
-}
-
 function modelIssue({ providers, options, current }: ReturnType<typeof useAiModelSelection>): CreateFeedback | null {
     if (providers.fetchStatus === "paused") return { action: null, message: "当前离线，请在网络恢复后重试。" }
     if (providers.isError) return { action: null, message: "模型列表读取失败，请重试读取模型。" }
@@ -51,20 +36,20 @@ function modelIssue({ providers, options, current }: ReturnType<typeof useAiMode
 
 function useCreation(inputs: WorkspaceInputs) {
     const location = useLocation()
+    const { id: draftId } = useDraftLog()
     const [start] = useState(() => inputs.readCreation(location.state?.request))
     const aiModel = useAiModelSelection(undefined, true, start.choice)
     const modelRef = useRef<HTMLSelectElement>(null)
     const sources = useSourceSelection(start.sourceIds)
-    const sql = sqlTargets(sources.entries, sources.selectedIds)
-    const turn = useAssistantTurn(JSON.stringify([sources.selectedIds, aiModel.current?.value]))
+    const turn = useAssistantTurn(JSON.stringify([sources.selectedIds, aiModel.current?.value]), start.context?.reply?.conversationId)
     // The saved selection remains valid while the model directory is loading. Submission still requires a current match.
     const chosenModel = aiModel.choice && aiModel.choice !== "reselect" ? aiModel.choice.model : null
-    const context = useAssistantContext(JSON.stringify(sources.selectedIds), JSON.stringify(chosenModel), start.context)
+    const context = useAssistantContext(JSON.stringify(sources.selectedIds), JSON.stringify(chosenModel), start.context, "create", turn.newConversation)
     const [prompt, setPrompt] = useState(start.prompt)
     const [subject, setSubject] = useState(start.subject)
     useLayoutEffect(() => {
-        inputs.rememberCreation({ prompt, sourceIds: sources.selectedIds, choice: aiModel.choice, context: context.resume, subject })
-    }, [inputs, prompt, sources.selectedIds, aiModel.choice, context.resume, subject])
+        inputs.rememberCreation({ draftId, prompt, sourceIds: sources.selectedIds, choice: aiModel.choice, context: context.resume, subject })
+    }, [inputs, draftId, prompt, sources.selectedIds, aiModel.choice, context.resume, subject])
     const inputRef = useRef<HTMLTextAreaElement>(null)
     useLayoutEffect(() => {
         if (start.subject) inputRef.current?.focus()
@@ -82,7 +67,12 @@ function useCreation(inputs: WorkspaceInputs) {
         turn.reset()
         setFeedback(null)
     }
-    const [setup, setSetup] = useState<SetupAction | null>(null)
+    const [setup, setSetup] = useState<SetupAction | SourceRequest | null>(null)
+    const modelKey = JSON.stringify(aiModel.current?.value ?? null)
+    if (setup && typeof setup === "object" && (setup.instruction !== prompt.trim() || setup.modelKey !== modelKey)) {
+        // Keep the picker and any connection draft open, but do not send under a changed model.
+        setSetup("picker")
+    }
     function openSources() {
         setSetup(sources.status || sources.entries.length ? "picker" : "source")
     }
@@ -95,12 +85,26 @@ function useCreation(inputs: WorkspaceInputs) {
     } : null
 
     return {
-        sources, sql, aiModel, modelRef, turn, context, prompt, subject, setSubject, inputRef, resultsRef,
+        sources, aiModel, modelRef, modelKey, turn, context, prompt, subject, setSubject, inputRef, resultsRef,
         updatePrompt, setup, setSetup, openSources, feedback, setFeedback, issue, turnError,
     }
 }
 
 type Creation = ReturnType<typeof useCreation>
+
+function creationGuidance({ sources, aiModel, issue }: Creation) {
+    if (sources.offline || aiModel.providers.fetchStatus === "paused") return "当前离线，仍可填写需求。恢复连接后请核对数据源和模型。"
+    if (sources.changed) return "原选择已变化，请重新选择数据源。已填写的需求会保留。"
+    if (sources.status || issue) return "可以先写下需求，稍后再发送。"
+    if (!sources.entries.length) return aiModel.current
+        ? "请先添加数据源，再发送需求。"
+        : "添加数据源并配置模型后，就能用自然语言查询。"
+    if (!aiModel.current) return sources.selected.length
+        ? "请配置生成模型，已填写的需求会保留。"
+        : "请选择数据源并配置生成模型，已填写的需求会保留。"
+    if (!sources.selected.length) return "发送前请选择至少一个数据源。"
+    return "先预览结果，再决定是否保存为工作台。"
+}
 
 function submitCreation(prompt: string, creation: Creation, { inputs, onCreated }: Props) {
     const { turn, context, aiModel, subject, sources, modelRef, setFeedback, setSetup, openSources, issue, updatePrompt } = creation
@@ -108,7 +112,9 @@ function submitCreation(prompt: string, creation: Creation, { inputs, onCreated 
     setFeedback(null)
     if (!instruction) {
         setFeedback({ action: "prompt", message: "先描述你想完成的业务任务，再发送。" })
-    } else if (!sources.ready) {
+    } else if (!sources.selectedIds.length) {
+        setSetup({ instruction, modelKey: creation.modelKey })
+    } else if (sources.status) {
         openSources()
     } else if (issue) {
         setFeedback("model")
@@ -130,9 +136,7 @@ function submitCreation(prompt: string, creation: Creation, { inputs, onCreated 
                 onCreated(draft, response, sources.selectedIds, model)
             } else {
                 context.remember(response)
-                if (response.blocks.some((block) => block.kind === "evidence") || sources.selectedIds.length) {
-                    updatePrompt("")
-                }
+                updatePrompt("")
             }
         }, context.invalidate)
     }
@@ -168,26 +172,41 @@ function CreationReply({ context, turn, resultsRef, subject, prompt, inputRef, u
     )
 }
 
-function SourceSetup({ creation, onDirtyChange, onPendingChange }: {
+function useSourceConfirmation(creation: Creation, props: Props) {
+    const { sources, setup, setSubject, context, turn } = creation
+    const confirm = useConfirmedTask(sources.selectedIds, task => {
+        if (task.modelKey !== creation.modelKey || task.instruction !== creation.prompt.trim() || turn.processing) return
+        submitCreation(task.instruction, creation, props)
+    })
+
+    return (ids: string[]) => {
+        if (JSON.stringify(ids) === JSON.stringify(sources.selectedIds)) return
+        if (setup && typeof setup === "object" && ids.length && !sources.selectedIds.length) {
+            confirm(setup, ids)
+        }
+        context.clear()
+        setSubject(undefined)
+        sources.setSelectedIds(ids)
+        turn.reset()
+    }
+}
+
+function SourceSetup({ creation, onDirtyChange, onPendingChange, onConfirm }: {
     creation: Creation
+    onConfirm: (ids: string[]) => void
 } & Pick<Props, "onDirtyChange" | "onPendingChange">) {
-    const { setup, sources, aiModel, setSetup, setSubject, context, turn } = creation
+    const { setup, sources, aiModel, setSetup } = creation
     if (!setup) return null
     return (
         <CreateSetupDialog
-            initial={setup}
+            initial={typeof setup === "object" ? "picker" : setup}
+            continueTask={typeof setup === "object" ? setup.instruction : undefined}
             selectedIds={sources.selectedIds}
             providers={aiModel.providers.data}
             onDirtyChange={onDirtyChange}
             onPendingChange={onPendingChange}
             onClose={() => setSetup(null)}
-            onConfirm={(ids) => {
-                if (JSON.stringify(ids) === JSON.stringify(sources.selectedIds)) return
-                setSubject(undefined)
-                sources.setSelectedIds(ids)
-                context.clear()
-                turn.reset()
-            }}
+            onConfirm={onConfirm}
         />
     )
 }
@@ -195,20 +214,18 @@ function SourceSetup({ creation, onDirtyChange, onPendingChange }: {
 export function CreateWorkspace(props: Props) {
     const { inputs, onManualCreated, onDirtyChange, onPendingChange } = props
     const creation = useCreation(inputs)
+    const confirmSources = useSourceConfirmation(creation, props)
     const {
-        sources, sql, aiModel, modelRef, turn, context, prompt, subject, setSubject, inputRef,
+        sources, aiModel, modelRef, turn, context, prompt, subject, setSubject, inputRef,
         updatePrompt, setSetup, openSources, feedback, setFeedback, issue, turnError,
     } = creation
     return (
-        <SqlHost value={{ ...sql,
-            disabled: turn.processing, apply: onManualCreated }}>
+        <>
             <CreateEntry
                 navigation={<MobileNavigation />}
-                databaseControl={<>
-                    {(!sources.selectedIds.length || sql.selected) && <SqlButton />}
-                    <ApiActionLauncher sources={sources.selectedIds.length ? sources.selected : sources.entries}
-                        disabled={turn.processing} apply={onManualCreated} />
-                </>}
+                guidance={creationGuidance(creation)}
+                apiControl={<ApiActionLauncher sources={sources.selectedIds.length ? sources.selected : sources.entries}
+                    disabled={turn.processing} apply={onManualCreated} />}
                 promptValue={prompt}
                 inputRef={inputRef}
                 selection={<>
@@ -219,7 +236,7 @@ export function CreateWorkspace(props: Props) {
                             <Button type="button" variant="ghost" size="xs" disabled={turn.processing} onClick={() => {
                                 setSubject(undefined)
                                 context.clear()
-                                turn.reset()
+                                turn.newConversation()
                                 inputRef.current?.focus()
                             }}>移除目标表</Button>
                         </div>
@@ -255,14 +272,16 @@ export function CreateWorkspace(props: Props) {
                 onOpenSources={openSources}
                 onAddSource={() => setSetup("source")}
                 onSubmit={value => submitCreation(value, creation, props)}
-                submitLabel="发送"
                 retry={!!turn.diagnostic?.retryable}
                 submitDisabled={!!context.warning?.expiredLabel || (!!subject && sources.selectedIds.length !== 1)}
                 onCancel={turn.cancel}
-                reply={context.reply && <CreationReply {...creation} />}
-                contextNote="AI 会收到你的需求和按需提供的已授权表或接口结构。查询记录仅向你展示，不发送给 AI。"
+                reply={context.reply && <SqlHost value={{ ...sqlTargets(sources.entries, sources.selectedIds),
+                    disabled: turn.processing, apply: onManualCreated }}>
+                    <CreationReply {...creation} />
+                </SqlHost>}
+                contextNote="AI 接收需求和授权结构，不接收查询记录。"
             />
-            <SourceSetup creation={creation} onDirtyChange={onDirtyChange} onPendingChange={onPendingChange} />
-        </SqlHost>
+            <SourceSetup creation={creation} onConfirm={confirmSources} onDirtyChange={onDirtyChange} onPendingChange={onPendingChange} />
+        </>
     )
 }

@@ -511,11 +511,14 @@ test("AI count conditions require field-compatible values grounded in the instru
     }
 })
 
-test("the new count and table evaluation checks explicit page controls against the SQLite result", async t => {
+test("all toolbox references execute and the count requires both page filter recipients", async t => {
     const { storage, directory } = await createFixture(t)
     const { sources } = createApplication(storage)
     t.after(() => sources.close())
     const cases = await createWorkspaceToolboxCases(directory, sources)
+    assert.equal(cases.length, 7)
+    assert.equal(new Set(cases.map(item => item.id)).size, cases.length)
+    for (const item of cases) await item.checkFixture()
     const scenario = cases.find(item => item.id === "count-and-table-filters")
     assert.ok(scenario && "verify" in scenario)
     const pageFilters = [

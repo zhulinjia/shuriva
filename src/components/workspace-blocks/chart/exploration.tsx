@@ -52,7 +52,7 @@ export function useExploration(props: ChartProps, full: AnalysisPlot) {
         } else onPoint(params.data, slot.label)
     }
     const interactive = !!(canDrill || onPoint) && !props.readOnly
-    const controls = !!slots.length && <ZoomControls slots={slots} zoom={bounds} set={setZoom}
+    const controls = !!slots.length && <ZoomControls slots={slots} zoom={bounds} set={setZoom} pending={result.pending}
         select={interactive ? (i) => choose(slots[i]) : undefined} />
     const bar = (!!drill || history.length > 0 || notice || bounds === zoom) &&
         <div className="flex flex-wrap items-center gap-2 px-4 pt-2 text-caption">
@@ -64,5 +64,5 @@ export function useExploration(props: ChartProps, full: AnalysisPlot) {
             {drill?.unit && time && <Button size="xs" variant="outline"
                 onClick={() => change({ ...drill, fill: time.fill }, [...history, time])}>下钻到{units[drill.unit]}</Button>}
         </div>
-    return { plot, change, controls, bar, select: interactive ? (i: number) => choose(plot.slots[i % plot.slots.length]) : undefined }
+    return { plot, change, controls, bar, select: interactive && !result.pending ? (i: number) => choose(plot.slots[i % plot.slots.length]) : undefined }
 }

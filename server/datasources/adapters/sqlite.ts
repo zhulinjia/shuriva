@@ -2,7 +2,7 @@ import { existsSync, readdirSync, realpathSync, statSync, type BigIntStats } fro
 import { basename, isAbsolute, resolve, sep } from "node:path"
 import { storagePaths } from "../../storage-paths.js"
 import { ServiceError } from "../../errors.js"
-import { Worker } from "node:worker_threads"
+import { sqliteProcess } from "../sqlite-process.js"
 import type { Storage } from "../../storage.js"
 import type { SchemaRead } from "../../../shared/schemas/datasource-metadata.js"
 import type { CompiledQuery, Datasource, QueryRow } from "../contracts.js"
@@ -29,8 +29,8 @@ export function resolveDatasourcePath(source: SqliteSource, storage: Pick<Storag
     if (!isAbsolute(path)) throw new ServiceError("conflict", "SQLite 连接配置无效，已登记的文件路径必须为绝对路径。", "sqlite_invalid_path")
     const file = realpathSync(path)
     const fileStat = statSync(file, { bigint: true })
-    const { dbPath, keyPath, snapshotsDir: managedDir } = storagePaths(realpathSync(storage.dataDir))
-    const protectedPaths = [dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal", keyPath]
+    const { dbPath, tracePath, keyPath, snapshotsDir: managedDir } = storagePaths(realpathSync(storage.dataDir))
+    const protectedPaths = [keyPath, ...[dbPath, tracePath].flatMap(base => [base, base + "-wal", base + "-shm", base + "-journal"])]
     if (source.engine === "file") {
         const expected = resolve(managedDir, basename(path))
         if (file !== expected) throw new Error("Invalid file datasource path")
@@ -55,34 +55,14 @@ export function resolveDatasourcePath(source: SqliteSource, storage: Pick<Storag
     return file
 }
 
-function runWorker<T>(job: SqliteJob, signal?: AbortSignal): Promise<T> {
-    signal?.throwIfAborted()
-    const workerFile = import.meta.url.endsWith(".ts") ? "./sqlite-worker.ts" : "./sqlite-worker.js"
-    return new Promise((resolveJob, reject) => {
-        const worker = new Worker(new URL(workerFile, import.meta.url), { workerData: job })
-        let reply: WorkerReply<T> | undefined
-        let stopped = false
-        const stop = () => {
-            if (stopped) return
-            stopped = true
-            void worker.terminate()
-        }
-        const timeout = setTimeout(stop, 7000)
-        signal?.addEventListener("abort", stop, { once: true })
-
-        worker.once("message", (message: WorkerReply<T>) => { reply = message })
-        worker.once("error", stop)
-        // Both a reply and a request to terminate can precede actual thread and file cleanup.
-        worker.once("exit", (code) => {
-            clearTimeout(timeout)
-            signal?.removeEventListener("abort", stop)
-            if (stopped || code !== 0 || !reply) reject(new Error("SQLite operation failed"))
-            else if ("result" in reply) resolveJob(reply.result)
-            else if (reply.reason === "query_result_too_large") {
-                reject(new ServiceError("invalid_input", "查询结果过大，请减少行数或字段。", reply.reason))
-            } else reject(new Error("SQLite operation failed"))
-        })
-    })
+async function runWorker<T>(job: SqliteJob, signal?: AbortSignal): Promise<T> {
+    const file = import.meta.url.endsWith(".ts") ? "./sqlite-worker.ts" : "./sqlite-worker.js"
+    const reply = await sqliteProcess<WorkerReply<T>>(new URL(file, import.meta.url), job, { signal, timeout: 7000 })
+    if ("result" in reply) return reply.result
+    if (reply.reason === "query_result_too_large") {
+        throw new ServiceError("invalid_input", "查询结果过大，请减少行数或字段。", reply.reason)
+    }
+    throw new Error("SQLite operation failed")
 }
 
 export function describeSqlite(source: SqliteSource, storage: Pick<Storage, "dataDir">, detailed = true, signal?: AbortSignal): Promise<SchemaRead> {

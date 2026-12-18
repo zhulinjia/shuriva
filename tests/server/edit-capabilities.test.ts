@@ -49,7 +49,7 @@ test("editor discovery and enforcement use the same registry without granting a 
     const chart = { id: "c", type: "chart", title: "图表", queryId: "q", chartType: "line", xField: "x", yField: "y" } as const
     const detail = { type: "detail", id: "d", title: "详情", queryId: "q", rowFrom: { componentId: "t", keyField: "id" } } as const
     const doc = { version: 2, title: "列表", description: "", components: [detail], queries: [] } as WorkspaceDocument
-    assert.equal(compileViewPlan(doc, { actions: [{ kind: "update", targetId: "d", aspect: "query" }] }), undefined)
+    assert.equal(compileViewPlan(doc, { actions: [{ kind: "update", targetId: "d", aspect: "query", queryChanges: { filters: true } }] }), undefined)
     assert.equal(compileViewPlan(doc, { actions: [{ kind: "remove", targetId: "d" }] }), undefined)
     assert.equal(compileViewPlan(doc, { actions: [{ kind: "move", targetId: "d" }] })?.kind, "question")
     assert.equal(compileViewPlan(doc, { actions: [{ kind: "layout", targetIds: ["d"] }] })?.kind, "question")

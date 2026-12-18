@@ -5,6 +5,9 @@
 | 要查的内容 | 入口 |
 | --- | --- |
 | Community 日常操作与验收 | [八个阶段的使用范围和验收记录](acceptance/2026-12-17-community-workflows.md) |
+| 工作台日志 | [目录入口与日志控制台](design/APP-IA.md#运行日志) · [助手链路验收与真实多轮复测](acceptance/2026-12-18-assistant-traces.md) |
+| Community 业务工作台 | [业务语义与六阶段验收](acceptance/2026-12-18-business.md) |
+| Community 发布验收 | [分阶段门槛与 AI 结果评测](acceptance/2026-12-18-release.md) |
 | Community 运维 | [部署与健康检查](operations/deployment.md) · [离线备份和恢复](operations/backup.md) |
 | 工作台架构、查询协议与组件扩展 | [工作台生成架构](architecture/workspace-generation-architecture.md) |
 | 发布前协议清理 | [分阶段测试、独立架构审查和存储影响](acceptance/2026-12-17-pre-release-contracts.md) |

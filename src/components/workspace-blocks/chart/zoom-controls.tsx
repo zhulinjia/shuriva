@@ -4,8 +4,8 @@ import type { Slot } from "./series"
 
 export type Zoom = { start: number; end: number }
 
-export function ZoomControls({ slots, zoom, set, select }: {
-    slots: Slot[]; zoom: Zoom; set: (z?: Zoom) => void; select?: (index: number) => void
+export function ZoomControls({ slots, zoom, set, select, pending }: {
+    slots: Slot[]; zoom: Zoom; set: (z?: Zoom) => void; select?: (index: number) => void; pending: boolean
 }) {
     return <>
         {slots.length > 1 && <div className="grid min-w-0 gap-1 text-caption">
@@ -19,7 +19,7 @@ export function ZoomControls({ slots, zoom, set, select }: {
                 </option>)}
             </NativeSelect>)}
         </div>}
-        {select && <NativeSelect aria-label="选择数据点" className="w-full" value=""
+        {select && <NativeSelect aria-label="选择数据点" className="w-full" value="" disabled={pending}
             onChange={(e) => { if (e.target.value !== "") select(Number(e.target.value)) }}>
             <option value="">选择数据点</option>
             {slots.map((s, i) => <option key={i} value={i}>{s.label}</option>)}

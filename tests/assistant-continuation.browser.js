@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { openWorkspaceCreation } from "./fixtures/workspace-navigation.js"
 
 async function addAlternateModel(page, origin, headers) {
     const endpoint = origin + "/api/settings/ai/providers"
@@ -82,7 +83,7 @@ export default async function continuation(page, origin) {
     const revisit = async () => {
         await button("数据源").click()
         await page.getByRole("heading", { name: "数据源", exact: true }).waitFor()
-        await button("创建工作台").click()
+        await openWorkspaceCreation(page)
         await prompt.waitFor()
     }
     await page.goto(origin + "/community?workspace=new")
@@ -131,7 +132,7 @@ export default async function continuation(page, origin) {
     const count = requests.length
     await prompt.fill("继续查看列名")
     assert.ok(await button("发送").isDisabled())
-    await prompt.press("Control+Enter")
+    await prompt.press("Enter")
     assert.equal(requests.length, count)
     assert.equal((await info()).generationRequests, beforeExpired)
     await button("清除选择").click()
@@ -225,5 +226,26 @@ export default async function continuation(page, origin) {
     await button("打开实时预览").waitFor()
     assert.deepEqual(Object.keys(requests.at(-1).continuation), ["objectRef"])
     assert.ok(requests.at(-1).continuation.objectRef, "Use the selected table without replaying a completed schema request")
+    // A prose answer plus a signed catalog page must not combine incompatible continuation hints.
+    await page.goto(origin + "/community?workspace=new")
+    await button("选择数据源").click()
+    await page.getByLabel("选择 验收目录").check()
+    await button("确认选择").click()
+    await send("做一张订单表")
+    await button("付款日").waitFor()
+    await page.route(origin + "/api/assistant/turns", async route => {
+        const response = await route.fetch()
+        const body = await response.json()
+        body.blocks.push({ kind: "text", text: "目录已就绪", refs: [] })
+        await route.fulfill({ response, json: body })
+    }, { times: 1 })
+    await send("列出这些表")
+    await page.getByText("目录已就绪").waitFor()
+    await send("再看下一页")
+    await cell("records").waitFor()
+    const paged = requests.at(-1).continuation
+    assert.ok(paged.pageRef)
+    assert.equal(paged.goal, "做一张订单表")
+    assert.equal(paged.previousInstruction, undefined)
     return { turns: requests.length, pages: pages.length }
 }

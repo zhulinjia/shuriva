@@ -1,13 +1,14 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
+import { once } from "node:events"
 import { copyFileSync, mkdirSync } from "node:fs"
 import { dirname } from "node:path"
 import { test } from "node:test"
-import type { Worker } from "node:worker_threads"
 import { SourceAccess } from "../../server/datasources/adapters/source-access.js"
 import { SqliteQueue } from "../../server/datasources/adapters/sqlite-queue.js"
 import { fileDatasourcePath } from "../../server/datasources/files/snapshot.js"
 import { createFixture } from "./fixture.js"
+import { hasExited, nextSqliteProcess } from "./fixtures/sqlite-process.js"
 
 function occupySlots(queue: SqliteQueue) {
     let finish!: () => void
@@ -109,7 +110,7 @@ test("source release waits for actual SQLite worker exit on success, failure, ca
     for (const outcome of ["cancel", "timeout", "success", "failure"]) {
         if (outcome === "timeout") t.mock.timers.enable({ apis: ["setTimeout"] })
         const controller = new AbortController()
-        const launched = new Promise<Worker>((resolve) => process.once("worker", resolve))
+        const launched = nextSqliteProcess(t, "sqlite")
         const sql = outcome === "failure" ? "SELECT name FROM missing" : "SELECT name FROM records"
         const query = access.execute(source, { sql, parameters: [] }, controller.signal)
         const result = outcome === "success" ? query : assert.rejects(query, /SQLite operation failed/)
@@ -118,9 +119,13 @@ test("source release waits for actual SQLite worker exit on success, failure, ca
             if (outcome === "cancel") controller.abort()
             if (outcome === "timeout") t.mock.timers.tick(7_000)
             await Promise.all([result, access.release(source.id)])
-            assert.equal(worker.threadId, -1, outcome)
+            assert.ok(hasExited(worker), outcome)
         } finally {
-            if (worker.threadId !== -1) await worker.terminate()
+            if (!hasExited(worker)) {
+                const exited = once(worker, "exit")
+                worker.kill()
+                await exited
+            }
             if (outcome === "timeout") t.mock.timers.reset()
         }
     }

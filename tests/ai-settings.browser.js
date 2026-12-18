@@ -1,3 +1,5 @@
+import { openWorkspaceCreation } from "./fixtures/workspace-navigation.js"
+
 export default async function aiSettingsRegression(page, origin) {
     const context = await page
         .context()
@@ -223,14 +225,14 @@ export default async function aiSettingsRegression(page, origin) {
         const reopened = await (await testPage.request.get(origin + "/api/workspaces/" + saved.id)).json()
         assert(JSON.stringify(reopened) === JSON.stringify(saved), "A failed generation must preserve the saved document")
 
-        await testPage.getByRole("button", { name: "创建工作台", exact: true }).first().click()
+        await openWorkspaceCreation(testPage)
         const prompt = testPage.getByRole("textbox", { name: "描述你想完成的业务任务", exact: true })
         await prompt.waitFor()
         await testPage.getByRole("button", { name: "我的工作台", exact: true }).first().click()
         await testPage.locator("#main-content").getByRole("button", { name: "连接测试工作台", exact: true }).click()
         await testPage.getByRole("button", { name: "展开 AI", exact: true }).click()
         assert((await instruction.inputValue()) === "修改标题", "Leaving after a failed edit must preserve the instruction")
-        await testPage.getByRole("button", { name: "创建工作台", exact: true }).first().click()
+        await openWorkspaceCreation(testPage)
         await prompt.fill("查看记录")
         await testPage.getByRole("button", { name: "选择数据源", exact: true }).click()
         await testPage.getByLabel("选择 验收测试库", { exact: true }).check()

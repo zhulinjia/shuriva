@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { checkMainNavigation, openWorkspaceCreation } from "./fixtures/workspace-navigation.js"
 
 export default async function communityNavigation(page, origin) {
     const button = (name) => page.getByRole("button", { name, exact: true }).first()
@@ -27,7 +28,8 @@ export default async function communityNavigation(page, origin) {
         await button("数据源").click()
         await page.getByRole("heading", { name: "数据源", exact: true }).waitFor()
         assert.equal(await dialog.count(), 0)
-        await button("创建工作台").click()
+        assert.deepEqual(await checkMainNavigation(page, "数据源"), positions)
+        await openWorkspaceCreation(page)
         assert.equal(await prompt.inputValue(), text)
     }
     async function build(resumed = false) {
@@ -45,16 +47,23 @@ export default async function communityNavigation(page, origin) {
     await page.goto(origin + "/community?workspace=new")
     await login()
     await page.getByRole("button", { name: /订阅分析/ }).click()
+    const positions = await checkMainNavigation(page, "我的工作台")
     const example = await prompt.inputValue()
     assert.match(example, /订阅状态和到期日期区间/)
     await roundTrip(example)
     await prompt.fill("尚未生成的普通文字")
-    await page.getByRole("button", { name: /订单管理/ }).click()
-    assert.equal(await prompt.inputValue(), "尚未生成的普通文字")
-    await button("追加到末尾").click()
-    assert.match(await prompt.inputValue(), /^尚未生成的普通文字\n/)
-    await button("撤销示例").click()
-    assert.equal(await prompt.inputValue(), "尚未生成的普通文字")
+    const orders = "创建一个订单管理工作台，可以搜索订单号，按订单状态筛选。"
+    for (const [name, text] of [
+        ["订单管理", orders],
+        ["订单管理", orders],
+        ["客户管理", "创建一个客户管理工作台，可以按姓名搜索客户，点击一行查看客户详情。"],
+    ]) {
+        await button(name).click()
+        assert.equal(await prompt.inputValue(), text)
+        assert.ok(await prompt.evaluate(el => el === document.activeElement))
+        assert.equal(await page.getByRole("button", { name: /^(追加到末尾|替换原文|取消|撤销示例)$/ }).count(), 0)
+    }
+    await prompt.fill("尚未生成的普通文字")
     await roundTrip("尚未生成的普通文字")
     await page.route(
         "**/api/assistant/turns",
@@ -89,6 +98,8 @@ export default async function communityNavigation(page, origin) {
     await checkUnload(true)
     await button("重新加载编辑器").click()
     await button("保存工作台").waitFor()
+    await button("打开实时预览").click()
+    await page.getByRole("cell").first().waitFor()
     await checkUnload(true)
     await button("退出登录").click()
     await dialog.getByRole("button", { name: "放弃并退出" }).waitFor()
@@ -125,7 +136,15 @@ export default async function communityNavigation(page, origin) {
     assert.equal(await instruction.inputValue(), "保留未发送的指令")
     await checkUnload(false)
     assert.equal(saves, 1)
-    await button("创建工作台").click()
+    const createdId = new URL(page.url()).searchParams.get("workspace")
+    const createdLogs = await (await page.request.get(origin + "/api/workspaces/" + createdId + "/logs")).json()
+    assert.ok(createdLogs.items.every(item => item.workspaceId === createdId))
+    assert.ok(createdLogs.items.some(item => item.kind === "ai" && item.surface === "create"))
+    assert.ok(createdLogs.items.some(item => item.code === "preview"))
+    assert.ok(createdLogs.items.some(item => item.code === "create"))
+    assert.deepEqual(await checkMainNavigation(page, "我的工作台"), positions)
+    const originalEntry = await page.evaluate(() => history.length)
+    await openWorkspaceCreation(page)
     assert.equal(await prompt.inputValue(), "")
     await prompt.fill("退出后清空的文字")
     await button("我的工作台").click()
@@ -142,18 +161,21 @@ export default async function communityNavigation(page, origin) {
     await button("保存修改").waitFor()
     await checkUnload(true)
     // The first save and reopening from the list have the same URL but different editors.
-    await page.evaluate(() => history.go(-3))
+    await page.evaluate(entry => history.go(entry - history.length), originalEntry)
     await dialog.getByRole("button", { name: "继续编辑" }).click()
     await button("保存修改").waitFor()
-    await button("创建工作台").click()
+    await button("我的工作台").click()
     await dialog.getByRole("button", { name: "放弃并离开" }).click()
+    await page.locator("#main-content").getByRole("button", { name: "创建工作台", exact: true }).click()
     assert.equal(await prompt.inputValue(), "退出后清空的文字")
     await checkUnload(false)
     await button("退出登录").click()
     await login()
     assert.equal(await prompt.inputValue(), "")
+    assert.equal(await button("运行日志").count(), 0)
     await button("模型服务").click()
     await button("编辑 自定义（OpenAI 兼容） 配置").click()
+    assert.deepEqual(await checkMainNavigation(page, "模型服务"), positions)
     const name = page.getByLabel("服务名称", { exact: true })
     const originalName = await name.inputValue()
     await name.fill("临时模型服务")

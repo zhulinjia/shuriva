@@ -73,7 +73,7 @@ test("copy, update, move and removal cannot silently substitute for each other",
 
 test("shared query changes require all retained users, and every planned action must be satisfied", () => {
     const changed = { ...before, queries: [{ ...before.queries[0]!, limit: 1 }] }
-    const update = { kind: "update" as const, targetId: "table", aspect: "query" as const }
+    const update = { kind: "update" as const, targetId: "table", aspect: "query" as const, queryChanges: { limit: true as const } }
     assert.equal(matchesPlan(before, changed, { actions: [update] }), false)
     assert.ok(matchesPlan(before, changed, { actions: [update, { ...update, targetId: "line" }] }))
     const copy = { ...before, components: [line, table, { ...line, id: "copy" }] }
@@ -123,7 +123,7 @@ test("layout, presentation, query and rebinding each require their own effect an
     const limited = { ...solo, queries: [{ ...solo.queries[0]!, limit: 7 }] }
     const binding = { kind: "update" as const, targetId: "table", aspect: "binding" as const }
     assert.ok(!matchesPlan(solo, limited, { actions: [binding] }))
-    const query = { ...binding, aspect: "query" as const }
+    const query = { ...binding, aspect: "query" as const, queryChanges: { limit: true as const } }
     assert.ok(matchesPlan(solo, limited, { actions: [query] }))
     assert.ok(!matchesPlan(solo, { ...limited, components: [{ ...table, title: "changed" }] }, { actions: [query] }))
     const count = { type: "count" as const, id: "total", queryId: "q", title: "总数" }

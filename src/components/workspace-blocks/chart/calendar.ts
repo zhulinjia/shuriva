@@ -89,3 +89,15 @@ export function calendarSlots(keys: string[], window: CalendarWindow, partial: b
     }
     return slots
 }
+
+// Intersect a bucket with the requested range before describing partial weeks and months.
+export function coveredPeriod(key: string, window: CalendarWindow) {
+    const { unit, from, to } = window
+    if (unit === "hour" || unit === "day") return periodLabel(key, unit)
+    const first = from && from > key ? from : key
+    const end = key.startsWith("9999-") && step(key, unit).startsWith("+") ? "9999-12-31" : shiftDay(step(key, unit), -1)
+    const last = to && to < end ? to : end
+    if (first === last) return first
+    if (unit !== "week" && first === key && last === end) return periodLabel(key, unit)
+    return first + " 至 " + last
+}

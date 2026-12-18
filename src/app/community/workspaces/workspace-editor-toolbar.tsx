@@ -1,6 +1,6 @@
 import { workspaceSourceIds } from "@shared/workspace-sources"
 import { lazy, Suspense, useState, type ReactNode, type RefObject } from "react"
-import { ArrowLeft, Check, ClipboardList, Loader2, PanelRightClose, PanelRightOpen, RotateCcw } from "lucide-react"
+import { ArrowLeft, Check, ClipboardList, Eye, Loader2, PanelRightClose, PanelRightOpen, Pencil, RotateCcw } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { MobileNavigation } from "../layout/community-sidebar"
@@ -13,18 +13,22 @@ import type { EditTarget } from "@/components/workspace-blocks/container/panel-c
 
 const OperationHistory = lazy(() => import("./workspace-operation-history"))
 
-function OperationRecords({ id, disabled }: { id: string; disabled: boolean }) {
+function OperationHistoryButton({ id, disabled }: { id: string; disabled: boolean }) {
     const [open, setOpen] = useState(false)
     return <>
-        <Button type="button" variant="ghost" size="icon-sm" title="操作记录" aria-label="操作记录" aria-haspopup="dialog"
-            disabled={disabled} onClick={() => setOpen(true)}><ClipboardList aria-hidden /></Button>
-        {open && <Suspense fallback={<span role="status">正在打开操作记录…</span>}>
+        <Button variant="ghost" size="icon-sm" title="操作记录" aria-label="操作记录" disabled={disabled} onClick={() => setOpen(true)}>
+            <ClipboardList aria-hidden />
+        </Button>
+        {open && <Suspense fallback={<span role="status">正在打开…</span>}>
             <OperationHistory workspaceId={id} close={() => setOpen(false)} />
         </Suspense>}
     </>
 }
 
 type ToolbarProps = {
+    using: boolean
+    modeLocked: boolean
+    onToggleMode: () => void
     session: ReturnType<typeof useWorkspaceDraft>
     sourceNames: ReadonlyMap<string, string>
     apiEditor: ReactNode
@@ -44,7 +48,7 @@ type ToolbarProps = {
     onRestored: OnWorkspaceRestored
 }
 
-function ToolbarTitle({ session, titleEdit, onBack, editBlocked, busy, showAutoSaved }: ToolbarProps) {
+function ToolbarTitle({ session, titleEdit, onBack, editBlocked, busy, showAutoSaved, using }: ToolbarProps) {
     const { draft, dirty } = session
     const editingTitle = titleEdit.value !== null
     const boundSourceCount = draft ? workspaceSourceIds(draft).length : 0
@@ -57,12 +61,12 @@ function ToolbarTitle({ session, titleEdit, onBack, editBlocked, busy, showAutoS
             <Button type="button" variant="ghost" size="icon-sm" aria-label="返回工作台列表" onClick={onBack}>
                 <ArrowLeft aria-hidden="true" />
             </Button>
-            <WorkspaceTitle
+            {using ? <h1 className="truncate text-card-title font-medium" title={draft?.title}>{draft?.title}</h1> : <WorkspaceTitle
                 title={draft?.title ?? "创建工作台"}
                 disabled={!draft || editBlocked || busy || session.editingLocked}
                 edit={titleEdit}
                 onApply={session.rename}
-            />
+            />}
             {!editingTitle && (session.saving || showAutoSaved) && (
                 <span role="status" className="inline-flex shrink-0 items-center gap-1 text-caption text-muted-foreground @max-sm:sr-only">
                     {session.saving ? <Loader2 aria-hidden="true" className="size-3 animate-spin" /> : <Check aria-hidden="true" className="size-3" />}
@@ -138,10 +142,22 @@ function SaveFailure({ session, hasSavedVersion, busy, onRestored }: ToolbarProp
     )
 }
 
+function ModeSwitch({ using, modeLocked, onToggleMode }: ToolbarProps) {
+    const label = using ? "返回编辑模式" : "进入使用模式"
+    return (
+        <Button type="button" size="sm" variant={using ? "outline" : "ghost"} aria-label={label}
+            className="@max-sm:size-8 @max-sm:px-0" disabled={modeLocked} onClick={onToggleMode}
+            title={using ? label : "进入使用模式，收起编辑工具，保留当前筛选和分页"}>
+            {using ? <Pencil aria-hidden /> : <Eye aria-hidden />}
+            <span className="@max-sm:sr-only">{using ? "编辑" : "使用"}</span>
+        </Button>
+    )
+}
+
 export function WorkspaceEditorToolbar(props: ToolbarProps) {
     const {
         session, sourceNames, apiEditor, titleEdit, onLayoutChange, hasSavedVersion,
-        busy, editBlocked, sidebarCollapsed, toggleRef, onToggleSidebar, onRestored,
+        busy, editBlocked, sidebarCollapsed, toggleRef, onToggleSidebar, onRestored, using,
     } = props
     const { draft, dirty } = session
     const editingTitle = titleEdit.value !== null
@@ -149,18 +165,19 @@ export function WorkspaceEditorToolbar(props: ToolbarProps) {
         <>
             <div className="sticky top-0 z-10 -mx-2 flex flex-wrap items-center gap-x-2 gap-y-1 border-b bg-background px-2 py-2">
                 <ToolbarTitle {...props} />
-                {!editingTitle && apiEditor}
-                {draft && !!draft.components.length && !editingTitle && (
+                {!using && !editingTitle && apiEditor}
+                {!using && draft && !!draft.components.length && !editingTitle && (
                     <WorkspaceLayoutEditor document={draft} onApply={onLayoutChange} target={props.editTarget} sourceNames={sourceNames} />
                 )}
-                {hasSavedVersion && !dirty && !editingTitle && (
+                {!using && hasSavedVersion && !dirty && !editingTitle && (
                     <WorkspaceHistoryControls
                         session={session} sourceNames={sourceNames} disabled={busy || editBlocked} onRestored={onRestored}
                     />
                 )}
                 {session.savedId && !dirty && !editingTitle &&
-                    <OperationRecords key={session.savedId} id={session.savedId} disabled={busy || session.editingLocked} />}
-                <Button
+                    <OperationHistoryButton key={session.savedId} id={session.savedId} disabled={busy || session.editingLocked} />}
+                {hasSavedVersion && !dirty && !editingTitle && <ModeSwitch {...props} />}
+                {!using && <Button
                     ref={toggleRef}
                     className="ml-auto @max-sm:size-8 @max-sm:px-0"
                     type="button"
@@ -172,7 +189,7 @@ export function WorkspaceEditorToolbar(props: ToolbarProps) {
                 >
                     {sidebarCollapsed ? <PanelRightOpen aria-hidden="true" /> : <PanelRightClose aria-hidden="true" />}
                     <span className="@max-sm:sr-only">{sidebarCollapsed ? "展开 AI" : "收起 AI"}</span>
-                </Button>
+                </Button>}
                 {dirty && !session.saving && <DraftActions {...props} />}
             </div>
             <SaveFailure {...props} />

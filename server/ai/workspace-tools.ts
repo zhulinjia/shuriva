@@ -30,6 +30,7 @@ type WorkspaceToolOptions = WorkspaceToolContext & {
     target?: ToolStep["target"]
     signal: AbortSignal
     onEvent?(event: WorkspaceToolEvent): void
+    trace?(event: WorkspaceToolEvent, input: unknown, result?: WorkspaceToolResult<unknown>): void
 }
 
 export type RegisteredTool = WorkspaceToolDefinition<string, z.ZodType, unknown>
@@ -77,18 +78,28 @@ export class WorkspaceTools {
         this.#options.signal.throwIfAborted()
         const started = performance.now()
         const definition = this.#definitions.get(name)
-        const result = this.execute(definition, input)
-        this.#options.signal.throwIfAborted()
+        let result: WorkspaceToolResult<unknown> | undefined
         try {
-            this.#options.onEvent?.({
+            result = this.execute(definition, input)
+            this.#options.signal.throwIfAborted()
+            return result
+        } finally {
+            this.report(definition, input, started, result)
+        }
+    }
+
+    private report(definition: RegisteredTool | undefined, input: unknown, started: number, result?: WorkspaceToolResult<unknown>) {
+        try {
+            const event: WorkspaceToolEvent = {
                 tool: definition?.name ?? "unknown_tool",
-                code: result.ok ? "ok" : result.code,
+                code: result?.ok ? "ok" : result?.code ?? "unavailable",
                 elapsedMs: Math.round(performance.now() - started),
-            })
+            }
+            this.#options.trace?.(event, input, result)
+            this.#options.onEvent?.(event)
         } catch {
             // Diagnostics cannot affect the task.
         }
-        return result
     }
 
     private execute(definition: RegisteredTool | undefined, input: unknown): WorkspaceToolResult<unknown> {

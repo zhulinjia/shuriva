@@ -13,7 +13,7 @@ test("planning distinguishes display intent from structural operations and never
         const target = ["move", "copy", "remove"].includes(kind) ? { targetId: "trend" } : {}
         assert.ok(editPlanSchema.safeParse({ actions: [{ kind, ...target }] }).success)
     }
-    for (const action of [{ kind: "update", targetId: "trend", aspect: "query" }, { kind: "add", outputs: ["line"] },
+    for (const action of [{ kind: "update", targetId: "trend", aspect: "query", queryChanges: { orderBy: true } }, { kind: "add", outputs: ["line"] },
         { kind: "workspace", aspect: "title" }]) assert.ok(editPlanSchema.safeParse({ actions: [action] }).success)
     for (const actions of [[], [{ kind: "update" }], [{ kind: "update", targetId: "trend" }], [{ kind: "update", aspect: "query" }],
         [{ kind: "add", count: 1 }], [{ kind: "other" }, { kind: "add" }], [{ kind: "remove" }], [{ kind: "add", sql: "x" }]]) {

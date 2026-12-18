@@ -4,7 +4,9 @@ import { isPlainRowsQuery, type WorkspaceDocument, type WorkspaceQuery } from ".
 import { ServiceError } from "../errors.js"
 import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
 
-export type ActionCaller = { session: string; assertCurrent(): void }
+// Request-local diagnostics only. No receipt, token or business input may be attached.
+export type ActionProgress = { workspaceId?: string; dispatched?: boolean }
+export type ActionCaller = { session: string; assertCurrent(): void; progress?: ActionProgress }
 type Document = Pick<WorkspaceDocument, "queries" | "components">
 
 export function unavailable(): never {

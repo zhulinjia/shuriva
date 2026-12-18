@@ -23,5 +23,7 @@ export const deleteDatasource = (id: string) =>
     })
 export const getDatasourceSchema = (id: string, signal?: AbortSignal) =>
     api(`/datasources/${encodeURIComponent(id)}/schema`, { signal, response: schemaResponse })
-export const saveDatasourceMetadata = (id: string, input: DatasourcePreferences) =>
-    api(`/datasources/${encodeURIComponent(id)}/metadata`, { method: "PUT", body: input, response: preferencesResponse })
+export const saveDatasourceMetadata = (id: string, input: DatasourcePreferences, expectedFileRevision?: number) =>
+    api(`/datasources/${encodeURIComponent(id)}/metadata`, {
+        method: "PUT", body: { ...input, expectedFileRevision }, response: preferencesResponse,
+    })

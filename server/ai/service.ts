@@ -17,6 +17,7 @@ import { AssistantEvidence } from "./evidence.js"
 import { matchesSavedSql, restoreTarget, targetCapabilities } from "./targeted-edit.js"
 import { aiFailure, cancellationFailure } from "./failure.js"
 import { prepareSources, savedSqlKey, type GenerationSources } from "./generation-sources.js"
+import { toolRecorder, toolVersion } from "./trace-events.js"
 import { runTurn, type TurnOptions, type TurnUsage } from "./turn-loop.js"
 import { WORKSPACE_GENERATION_TIMEOUT_MS, type WorkspaceModel } from "./workspace-model.js"
 import { WorkspaceTools, type RegisteredTool } from "./workspace-tools.js"
@@ -75,6 +76,7 @@ export class WorkspaceAssistant {
     }
 
     async turn(input: AssistantTurn, options: TurnOptions): Promise<AssistantBlock[]> {
+        if (!input.datasourceIds.length) throw new ServiceError("invalid_input", "请至少选择一个数据源。")
         const key = taskKey(input, options.session, this.#evidence)
         if (this.#active.has(key)) throw aiFailure("ai_duplicate_turn")
         this.#active.add(key)
@@ -120,6 +122,14 @@ export class WorkspaceAssistant {
         const candidates = new Candidates(editor, scope, { instruction: input.instruction, goal: history?.goal, clarification: history?.clarification })
         const { tools, continuingEdit } = this.createTools(input, options, signal, candidates, prepared)
         const { context, planning, focusedOwner, displayRefs } = modelContext(input, prepared, model, continuingEdit())
+        options.record?.({
+            kind: "context", sources: context.sources.length,
+            tables: scope.toolSources().reduce((sum, source) => sum + source.tables.length, 0),
+            components: editor.protectedDraft.current?.components.length ?? 0,
+            recent: planning?.recentEdits?.length ?? 0,
+            goal: !!context.goal, previous: !!context.previousInstruction, clarification: !!(context.clarification || context.question),
+            selected: !!context.selection, toolsVersion: toolVersion(tools.tools),
+        })
         const tickets = this.#dependencies.transformTickets
         const candidatePlan = planning && tickets && !pendingDisplay && !rebind.length ? createTransformPlan({
             tickets, scope, model, signal, check, usage, input, options, deadline,
@@ -169,6 +179,7 @@ export class WorkspaceAssistant {
             } : undefined,
             signal,
             onEvent: options.onToolEvent,
+            trace: options.record && toolRecorder(options.record),
         }, this.#dependencies.extensions)
         return { tools, continuingEdit: () => continuingEdit }
     }

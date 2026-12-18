@@ -6,6 +6,7 @@ import { strToU8, zipSync } from "fflate"
 import { createApplication } from "../../server/application.js"
 import { ServiceError } from "../../server/errors.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { datasourceSchemaResponse } from "../../shared/schemas/datasource-metadata.js"
 import { fileDatasourcePath } from "../../server/datasources/files/snapshot.js"
 import { FileImportParser } from "../../server/datasources/files/file-import-parser.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
@@ -13,6 +14,40 @@ import { createFixture, WRITE_HEADERS } from "./fixture.js"
 const csv = (name: string, data: string) => ({ name, content: Buffer.from(data).toString("base64") })
 const orders = csv("orders.csv", '\uFEFF订单,客户编码,金额,备注\r\nA,001,25.5,"blue,green"\r\nB,002,12.5,"line1\nline2"\r\nC,099,3.5,\r\n')
 const selection = (fileIndex: number, sheet: string, mode: "add" | "replace" = "add") => ({ fileIndex, sheet, table: sheet, mode })
+
+test("rule confirmation cannot cross a CSV replacement that preserves the table fingerprint", async t => {
+    const { app, login } = await createFixture(t)
+    const headers = { ...WRITE_HEADERS, cookie: await login() }
+    const files = (value: string) => [csv("orders.csv", "status,price\n" + value + ",1")]
+    const created = await app.inject({ method: "POST", url: "/api/file-import", headers,
+        payload: { name: "销售", files: files("old"), tables: [selection(0, "orders")] } })
+    assert.equal(created.statusCode, 201, created.body)
+    const url = "/api/datasources/" + created.json<{ id: string }>().id
+    const read = async () => datasourceSchemaResponse.parse((await app.inject({ method: "GET", url: url + "/schema", headers })).json())
+    const before = await read()
+    const fingerprint = before.tables[0]?.fingerprint
+    assert.ok(fingerprint)
+    const rule = { id: randomUUID(), table: "orders", field: "status", label: "订单状态", aliases: ["销售状态"],
+        description: "订单当前所处的阶段", status: "confirmed", fingerprint }
+    const save = (expectedFileRevision?: number) => app.inject({ method: "PUT", url: url + "/metadata", headers,
+        payload: { ...before.preferences, expectedFileRevision, semantics: [rule] } })
+
+    const replaced = await app.inject({ method: "POST", url: url + "/file-import", headers,
+        payload: { revision: before.fileRevision, files: files("new"), tables: [selection(0, "orders", "replace")] } })
+    assert.equal(replaced.statusCode, 200, replaced.body)
+    const after = await read()
+    assert.equal(before.fileRevision, 1)
+    assert.equal(after.fileRevision, 2)
+    assert.equal(after.tables[0]?.fingerprint, fingerprint)
+    assert.equal(after.preferences.revision, before.preferences.revision)
+    assert.equal((await save()).statusCode, 409)
+    const stale = await save(before.fileRevision)
+    assert.equal(stale.statusCode, 409, stale.body)
+    assert.equal(stale.json().code, "file_revision_conflict")
+    assert.deepEqual((await read()).preferences, after.preferences)
+    assert.equal((await save(after.fileRevision)).statusCode, 200)
+    assert.deepEqual((await read()).preferences.semantics, [rule])
+})
 
 test("file parser slots belong to one instance and are reusable after failed jobs", async () => {
     const parser = new FileImportParser()
@@ -85,8 +120,9 @@ test("file import previews real CSV/XLSX, selects sheets, preserves identifiers,
     assert.equal(rollback.statusCode, 409, rollback.body)
     assert.deepEqual(names(), ["王五", "李四"])
     const relation = { id: randomUUID(), fromTable: "orders", toTable: "customers", description: "", mappings: [{ from: "客户编码", to: "编码" }] }
+    const latest = (await fixture.app.inject({ method: "GET", url: `/api/datasources/${id}/schema`, headers })).json()
     const prefs = await fixture.app.inject({ method: "PUT", url: `/api/datasources/${id}/metadata`, headers,
-        payload: { ...schema.json().preferences, relations: [relation] } })
+        payload: { ...latest.preferences, expectedFileRevision: latest.fileRevision, relations: [relation] } })
     assert.equal(prefs.statusCode, 200, prefs.body)
     const query = {
         id: "orders", datasourceId: id, table: "orders", fields: ["订单", "CustomerName"],

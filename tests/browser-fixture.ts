@@ -1,5 +1,6 @@
 // Disposable, loopback-only fixture for browser integration tests; never use in deployment.
 import { channel } from "node:diagnostics_channel"
+import { once } from "node:events"
 import { existsSync } from "node:fs"
 import { join, resolve } from "node:path"
 import { createServer } from "node:http"
@@ -16,11 +17,12 @@ import { analyticsStep } from "./fixtures/analytics-assistant.js"
 import { chatToolReply } from "./fixtures/chat-tool-reply.js"
 import { seedStoreOrders, storeOrderWorkspace } from "./fixtures/store-orders.js"
 import { browserApiResponse, browserApiStep } from "./fixtures/api-browser.js"
+import { listenForBrowser } from "./fixtures/browser-port.js"
 
 if (!process.send || !process.env.SHURIVA_BROWSER_FIXTURE_DIR) throw new Error("Run browser fixtures with pnpm test:browser")
 // Explicitly isolate the opt-in, including when the developer's shell already enables it.
 const transformAI = process.env.SHURIVA_BROWSER_SCENARIO === "transform-ai.browser.js"
-if (transformAI || ["transform-components.browser.js", "chart-types.browser.js"].includes(process.env.SHURIVA_BROWSER_SCENARIO ?? "")) {
+if (transformAI || ["transform-components.browser.js", "chart-types.browser.js", "workspace-mode.browser.js"].includes(process.env.SHURIVA_BROWSER_SCENARIO ?? "")) {
     process.env.SHURIVA_BROWSER_TRANSFORMS = "1"
 } else delete process.env.SHURIVA_BROWSER_TRANSFORMS
 if (transformAI) process.env.SHURIVA_BROWSER_TRANSFORMS_AI = "1"
@@ -370,7 +372,7 @@ const provider = createServer((request, response) => {
                 case "用中文标题、状态标签和日期":
                 case "单号改名": return plan({ kind: "update", targetId: "list", aspect: "columns" })
                 case "按最新关系重新绑定到推荐人": return plan({ kind: "update", targetId: "payments", aspect: "binding" })
-                case "只看累计充值超过 1000 元的人": return plan({ kind: "update", targetId: "people", aspect: "query" })
+                case "只看累计充值超过 1000 元的人": return plan({ kind: "update", targetId: "people", aspect: "query", queryChanges: { having: true } })
                 case "修改工作台标题":
                 case "修改标题": return plan({ kind: "workspace", aspect: "title" })
                 case "增加图表": return plan({ kind: "add", outputs: ["bar"] })
@@ -675,7 +677,7 @@ const provider = createServer((request, response) => {
         propose(document)
     })
 })
-await new Promise<void>((resolveListen) => provider.listen(0, "127.0.0.1", resolveListen))
+await listenForBrowser(options => once(provider.listen(options), "listening"))
 const address = provider.address()
 if (!address || typeof address === "string") throw new Error("Provider failed to listen")
 if (!storage.db.prepare("SELECT id FROM datasources WHERE name = ?").get("验收测试库"))
@@ -734,7 +736,7 @@ for (const operation of ["revoke", "restore"]) {
 app.get("/test-info", async () => ({ path, metadataPath, catalogPath, paymentPath, relatedPath, unexpectedRequests,
     ...(localApi && { dispatched }),
     provider: `http://127.0.0.1:${address.port}/v1`, generationRequests, ...(transformAI && { transformSteps }) }))
-const url = await app.listen({ host: "127.0.0.1", port: 0 })
+const url = await listenForBrowser(options => app.listen(options))
 process.send({ origin: url })
 const close = async () => {
     await app.close()

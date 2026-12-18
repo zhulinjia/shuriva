@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button"
 import { fetchEvidencePage } from "@/services/api/ai"
 import { ApiError, apiErrorMessage } from "@/services/api/http"
 import type { AssistantContext } from "./use-assistant-context"
+import { RuleConfirmation } from "./rule-confirmation"
 
 type Interactions = {
     context: AssistantContext
@@ -154,6 +155,10 @@ export function AssistantResults({ blocks, controls }: { blocks: AssistantBlock[
         <section aria-label="助手回复" className="grid min-w-0 gap-3 text-body leading-relaxed wrap-anywhere" aria-live="polite">
             {visible.map((block, index) => {
                 if (block.kind === "evidence") return <EvidenceTable key={index} initial={block} controls={controls} />
+                if (block.kind === "text" && block.ruleProposal) {
+                    return <RuleConfirmation key={index} proposal={block.ruleProposal} active={!!controls}
+                        onSaved={controls?.context.selected ? controls.context.ruleSaved : undefined} disabled={!!controls?.disabled} />
+                }
                 if (block.kind === "sql") return <div key={index} className="grid justify-items-start gap-2">
                     <p>{block.text}</p>
                     <strong className="text-label">{block.operation.toUpperCase()} · {block.table}</strong>
@@ -201,7 +206,7 @@ export function AssistantSelection({ context, disabled }: { context: AssistantCo
                 <span>{context.selected ? `已选择 ${context.selected.label}` : hint}</span>
                 {context.next.clarification && <span className="block">已补充「{context.next.clarification}」</span>}
             </span>
-            <Button type="button" size="xs" variant="ghost" disabled={disabled} onClick={context.clear}>
+            <Button type="button" size="xs" variant="ghost" disabled={disabled} onClick={context.selected ? context.clear : context.startOver}>
                 {context.selected ? "清除选择" : "另起问题"}
             </Button>
         </div>

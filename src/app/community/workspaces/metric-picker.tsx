@@ -9,6 +9,7 @@ import { NativeSelect } from "@/components/ui/native-select"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { getDatasourceSchema } from "@/services/api/datasources"
 import { schemaQueryKey } from "../queries"
+import { metricSourceAvailable } from "./business-display"
 import { appendBusinessMetric } from "./component-management"
 
 type Props = {
@@ -32,9 +33,9 @@ function MetricOptions({ document, source, add, close }: {
         <p role="alert">数据源结构读取不完整，暂时无法使用指标。</p>
         <Button variant="outline" onClick={() => void schema.refetch()}>重新读取</Button>
     </div>
-    const { tables, preferences } = schema.data
+    const { preferences } = schema.data
     const rules = preferences.semantics?.filter(rule => isMetricAllowed(rule, preferences) &&
-        tables.some(table => table.name === rule.table && table.fingerprint === rule.fingerprint))
+        metricSourceAvailable(schema.data, rule))
     if (!rules?.length) return <p className="text-sm text-muted-foreground">
         暂无可用指标。请在数据源的「业务规则」中为字段设置聚合方式，确认并保存后再添加。
     </p>
@@ -55,6 +56,7 @@ function MetricOptions({ document, source, add, close }: {
         {rule && current && <div className="grid gap-2.5">
             <p className="text-xs text-muted-foreground wrap-anywhere">
                 {aggregateLabels[current.fn]}{rule.unit && " · 单位 " + rule.unit}
+                {rule.displayScale && (rule.displayScale === "cents" ? " · 分转元" : " · 元转万元")}
                 {!!current.filters.length && " · " + current.filters.length + " 项固定条件"}
                 {current.timeField && " · 时间字段 " + current.timeField}
             </p>

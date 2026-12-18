@@ -1,4 +1,5 @@
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import type { DatasourceColumn } from "../../shared/schemas/datasource-metadata.js"
 
 type Filter = WorkspaceQuery["filters"][number]
 
@@ -65,6 +66,24 @@ export function mentionsCountFilterValue(text: string, { value, operator, field 
         return ["'", '"', "`"].some((quote) => text.includes(quote + value + quote))
     }
     return mentionsLiteral(text, String(value))
+}
+
+/** Only an explicit predicate on an unambiguous field establishes a spelled-out zero. */
+export function confirmsZero(text: string, filter: Filter, columns: readonly Pick<DatasourceColumn, "name" | "description" | "businessRules">[]) {
+    if (filter.value !== 0 || filter.operator !== "eq" || text.split("零").length !== 2 ||
+        /不要|不必|无需|取消|忽略|保留|排除|移除|不限|不筛选|清除/.test(text)) return false
+    const clauses = text.split(/[，。！？；,;\n]/).flatMap(part => {
+        const match = part.match(/^(.*?)(?:等于|为|是|=)\s*零(?=$|的|时|\s)/u)
+        return match ? [match[1]!.trim()] : []
+    })
+    if (clauses.length !== 1) return false
+    const subject = clauses[0]!
+    const matched = columns.filter(column => {
+        const label = column.description?.split(/[，,。；;\n]/)[0]?.trim()
+        return subject === column.name || (!!label && label === subject) ||
+            column.businessRules?.some(rule => !rule.metric && (rule.label === subject || rule.aliases?.includes(subject)))
+    })
+    return matched.length === 1 && matched[0]!.name === filter.field
 }
 
 /** Defaults are applied automatically, so a negated instruction cannot establish their value. */

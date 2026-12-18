@@ -1,3 +1,4 @@
+import { getWorkspacePrimaryKey } from "../../shared/datasource-metadata.js"
 import type { ActionReference } from "../../shared/schemas/action-binding.js"
 import { isApiEngine } from "../../shared/schemas/datasource.js"
 import { validationAccess } from "../datasources/access-policy.js"
@@ -6,13 +7,13 @@ import { labelSources } from "../../shared/datasource-labels.js"
 import { createHash } from "node:crypto"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
-import { buildAiMetadata, completeKeyTables } from "../datasources/ai-metadata.js"
+import { aiTableGuards, buildAiMetadata, completeKeyTables } from "../datasources/ai-metadata.js"
 import { metricBinding } from "../datasources/business-metric.js"
 import type { DatasourceService } from "../datasources/service.js"
 import { ServiceError } from "../errors.js"
 import { datasourceFieldType } from "../datasources/field-capabilities.js"
 import { resolveQueryTable } from "../datasources/query.js"
-import { getWorkspacePrimaryKey, type WorkspaceBindingSource } from "../workspaces/runtime-validation.js"
+import { type WorkspaceBindingSource } from "../workspaces/runtime-validation.js"
 import { aiFailure, waitForGeneration } from "./failure.js"
 import type { WorkspaceToolDataset } from "./tools/types.js"
 
@@ -36,6 +37,7 @@ type GenerationSource = Omit<WorkspaceBindingSource, "relations"> & {
     id: string
     name: string
     metadataRevision: number
+    ruleTargets: Map<string, string>
     fileRevision?: number
     relations: ReturnType<typeof buildAiMetadata>["relations"]
     relationHash: string
@@ -127,16 +129,11 @@ export async function prepareSources(
         }
         const apiActions = !target && isApiEngine(source.engine) ? schema.apiActions?.filter(action => action.ai) : undefined
         if (!tables.length && !apiActions?.length) warnings.push({ name: source.name, message: "没有可供 AI 使用的表和字段，请检查所选范围。" })
-        // Output aliases share a namespace with every physical base column.
-        // Keep those names server-side even when the AI can only see a projection.
-        const visibleTables = new Set(tables.map(({ name }) => name))
-        const reservedLookupNames = new Map(schema.tables.filter((table) => visibleTables.has(table.name))
-            .map((table) => [table.name, new Set(table.columns.map(({ name }) => name.toLowerCase()))]))
         const access = validationAccess(schema.preferences.access, schema.tables, source.engine)
         metadata.set(id, {
             apiActions,
             validateMetric: metricBinding(schema, schema.preferences, source.engine),
-            reservedLookupNames,
+            ...aiTableGuards(schema.tables, tables),
             access,
             resolveSavedSql: target?.sqlKey ? savedSqlResolver(target.sqlKey, allowed, source.engine, access) : undefined,
             id,
@@ -275,6 +272,13 @@ export class GenerationScope {
     apiActions() {
         return Array.from(this.#metadata.values()).flatMap(({ id, apiActions }) =>
             apiActions?.map(action => ({ datasourceId: id, ...action })) ?? [])
+    }
+
+    ruleOrigin(id: string, table: string) {
+        const source = this.#metadata.get(id)
+        const fingerprint = source?.ruleTargets.get(table)
+        if (!source || !fingerprint || !this.getDataset(id, table)) throw aiFailure("ai_source_scope_changed")
+        return { sourceName: source.name, sourceRevision: source.metadataRevision, fileRevision: source.fileRevision, fingerprint }
     }
 
     scopeSummary() {

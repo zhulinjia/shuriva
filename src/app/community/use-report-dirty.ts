@@ -1,11 +1,12 @@
-import { useEffect } from "react"
+import { useLayoutEffect } from "react"
 
 function useReportFlag(value: boolean, report?: (value: boolean) => void) {
-    useEffect(() => {
+    // The shell must see the same leave state as the controls in the first painted frame.
+    useLayoutEffect(() => {
         report?.(value)
     }, [value, report])
 
-    useEffect(() => () => report?.(false), [report])
+    useLayoutEffect(() => () => report?.(false), [report])
 }
 
 export function useReportDirty(dirty: boolean, onDirtyChange: (dirty: boolean) => void) {

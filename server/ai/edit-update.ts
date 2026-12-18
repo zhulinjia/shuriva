@@ -1,5 +1,5 @@
 import { isDeepStrictEqual as equal } from "node:util"
-import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { updateProperties } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import type { WorkspaceOperation } from "../workspaces/editing/schemas/operations.js"
 import type { EditPlan } from "./schemas/edit-plan.js"
@@ -24,12 +24,26 @@ function repeated(operations: WorkspaceOperation[], item: Component, keys: reado
             equal(Reflect.get(op.changes, key), Reflect.get(item, key))))
 }
 
-function matchesDataUpdate(from: Bound, to: Bound, queryBefore: WorkspaceDocument["queries"][number],
-    queryAfter: WorkspaceDocument["queries"][number], update: Update) {
+// Compare only after private conditions have been restored. A new query ID may isolate
+// the selected component from its siblings, but does not represent a business change.
+function matchesQueryChange(before: WorkspaceQuery, after: WorkspaceQuery, changes: Update["queryChanges"]) {
+    if (!changes) return false
+    const keys = Object.keys({ ...before, ...after }) as (keyof WorkspaceQuery)[]
+    const changed = keys.filter(key => key === "distinct" ? !!before.distinct !== !!after.distinct :
+        key !== "id" && !equal(before[key], after[key]))
+    if (changed.length !== Object.keys(changes).length || !changed.every(key => Object.hasOwn(changes, key))) return false
+    if (changes.distinct !== undefined && changes.distinct !== !!after.distinct) return false
+    if (changes.fields && !equal(changes.fields, after.fields)) return false
+    if (changes.groupBy && !equal(changes.groupBy, after.groupBy ?? [])) return false
+    return !changes.aggregates || equal(changes.aggregates, after.aggregates ?? [])
+}
+
+function matchesDataUpdate(from: Bound, to: Bound, queryBefore: WorkspaceQuery, queryAfter: WorkspaceQuery, update: Update) {
     const sameQuery = equal({ ...queryBefore, id: queryAfter.id }, queryAfter)
     const rebound = queryBefore.datasourceId !== queryAfter.datasourceId || queryBefore.table !== queryAfter.table
     if (update.aspect === "query") {
-        if (rebound || sameQuery || !equal({ ...from, queryId: to.queryId, layout: to.layout }, { ...to, layout: to.layout })) return false
+        if (rebound || sameQuery || !matchesQueryChange(queryBefore, queryAfter, update.queryChanges) ||
+            !equal({ ...from, queryId: to.queryId, layout: to.layout }, { ...to, layout: to.layout })) return false
     } else if (update.aspect === "appendFields") {
         const fields = queryAfter.fields
         if (from.type !== "table" || to.type !== "table" || !onlyChanges(from, to, ["columns"]) ||

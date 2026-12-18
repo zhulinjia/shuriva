@@ -1,13 +1,13 @@
-import { parentPort, workerData } from "node:worker_threads"
+import { receiveJob, finishJob } from "../sqlite-ipc.js"
 import { once } from "node:events"
 import Database from "better-sqlite3"
-import { checkSizes, snapshot, type WritePlan } from "./write-plan.js"
+import { checkSizes, snapshot, type Snapshot, type WritePlan } from "./write-plan.js"
 
-const { path, plan, approval, visible } = workerData as {
+const { path, plan, approval, visible } = await receiveJob<{
     path: string; plan: WritePlan; approval?: { count: number; digest: string }; visible: string[]
-}
-const port = parentPort!
+}>()
 const db = new Database(path, { readonly: !approval, fileMustExist: true, timeout: 2500 })
+let outcome: { result: Snapshot } | { refused: true }
 try {
     db.pragma("trusted_schema = OFF")
     db.pragma("foreign_keys = ON")
@@ -27,15 +27,17 @@ try {
         if (current.digest !== approval.digest) throw new Error()
         const { changes } = db.prepare(plan.change.sql).run(...plan.change.parameters)
         if (changes !== approval.count) throw new Error()
-        const answer = once(port, "message")
-        port.postMessage({ check: true })
+        const answer = once(process, "message")
+        process.send!({ check: true })
         if ((await answer)[0] !== true) throw new Error()
         db.exec("COMMIT")
     } else db.exec("ROLLBACK")
-    port.postMessage({ result: current })
+    outcome = { result: current }
 } catch {
     if (db.inTransaction) db.exec("ROLLBACK")
-    port.postMessage({ refused: true })
+    outcome = { refused: true }
 } finally {
     db.close()
 }
+// An IPC failure after COMMIT must leave the receipt unknown.
+finishJob(outcome)

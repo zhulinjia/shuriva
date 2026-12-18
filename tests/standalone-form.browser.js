@@ -52,6 +52,11 @@ async function addComponents(page, endpoint) {
     await button(page, "调整布局").click()
     for (const [action, title] of [["添加独立表单", "快速登记"], ["添加新增按钮", "新增客户"]]) {
         await choose("记录表", action)
+        const setup = page.getByRole("dialog", { name: "选择新增字段" })
+        await setup.getByLabel("name标签").waitFor()
+        assert.equal(await setup.getByLabel("name标签").inputValue(), "姓名")
+        assert.ok(await setup.getByLabel("name必填").isChecked())
+        await button(setup, "添加到布局").click()
         await choose("新增 · 记录表", "重命名")
         await layout.getByLabel("组件名称").fill(title)
         await button(layout, "确定").click()
@@ -68,6 +73,11 @@ async function addComponents(page, endpoint) {
 }
 
 async function checkHistory(page, endpoint) {
+    const log = await (await page.request.get(endpoint + "/logs?kind=operation")).json()
+    assert.ok(log.items.some(item => item.code === "db_cancel" && item.outcome === "cancelled"))
+    assert.ok(log.items.some(item => item.code === "db_prepare" && item.outcome === "pending"))
+    assert.ok(log.items.some(item => item.code === "db_execute" && item.outcome === "succeeded"))
+    assert.doesNotMatch(JSON.stringify(log), /FirstDraft|ConfirmedName|records|token|password|values|executionId/)
     const response = page.waitForResponse(endpoint + "/database-history")
     await button(page, "操作记录").click()
     const dialog = page.getByRole("dialog", { name: "操作记录" })

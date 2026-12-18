@@ -1,5 +1,9 @@
 import { assistantToolEventSchema, type AssistantDiagnostics } from "../../shared/schemas/assistant-diagnostics.js"
 import { assistantErrorSchema } from "../../shared/schemas/assistant-error.js"
+import type { AssistantTurn, AssistantResponse } from "../../shared/schemas/assistant-turn.js"
+import { TurnTrace, type TraceSink } from "./turn-trace.js"
+import { traceFailure } from "./trace-events.js"
+import type { TurnUsage } from "./turn-loop.js"
 import type { WorkspaceToolEvent } from "./tools/types.js"
 
 type Stage = AssistantDiagnostics["stages"][number]["stage"]
@@ -24,7 +28,26 @@ export class TurnDiagnostics {
     readonly #entries = new Map<string, Entry>()
     readonly #cleanup = setInterval(() => this.expire(), 60_000).unref()
 
-    constructor(private readonly now = () => Math.round(performance.now())) {}
+    constructor(private readonly now = () => Math.round(performance.now()),
+        private readonly save: (report: Parameters<TraceSink>[0], draft?: string) => void = () => {}) {}
+
+    track(input: AssistantTurn, traceId: string, draft?: string) {
+        const save: TraceSink = report => this.save(report, draft)
+        const timeline = new TurnTrace(input, traceId, input.conversationId)
+        let counters: TurnUsage | undefined
+        return {
+            record: timeline.record,
+            usage(usage: TurnUsage) { counters = usage },
+            complete: ({ blocks, proposal }: AssistantResponse) => {
+                const outcome = blocks.some(b => b.kind === "question") ? "question" : blocks.some(b => b.kind === "draft") ? "draft"
+                    : proposal || blocks.some(b => b.kind === "sql" || (b.kind === "text" && b.ruleProposal)) ? "proposal" : "answer"
+                timeline.finish(save, outcome, counters)
+            },
+            fail: (state: "cancelled" | "failed", error: unknown) => {
+                timeline.finish(save, state, counters, state === "failed" ? traceFailure(error) : undefined)
+            },
+        }
+    }
 
     private expire() {
         const threshold = this.now() - lifetime

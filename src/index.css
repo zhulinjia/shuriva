@@ -253,6 +253,39 @@
     min-height: 100svh;
   }
 
+  /* Use control semantics, not focusability. Editors and resize handles have their own cursors. */
+  :where(
+    button, a[href], area[href], summary, select, option,
+    input:is([type="button"], [type="submit"], [type="reset"], [type="image"],
+      [type="checkbox"], [type="radio"], [type="file"], [type="color"], [type="range"]),
+    [role="button"], [role="link"], [role="tab"], [role="switch"],
+    [role="checkbox"], [role="radio"], [role="option"], [role="treeitem"],
+    [role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"],
+    [role="combobox"]:not(input, textarea, [contenteditable])
+  ):not(:disabled, [disabled], [aria-disabled="true"], [data-disabled]:not([data-disabled="false"]),
+    [readonly], [aria-readonly="true"]) {
+    cursor: pointer;
+  }
+
+  label:has(:where(
+    input[type="checkbox"], input[type="radio"], input[type="file"],
+    [role="checkbox"], [role="radio"], [role="switch"]
+  ):not(:disabled, [disabled], [aria-disabled="true"], [data-disabled]:not([data-disabled="false"]), [readonly], [aria-readonly="true"])) {
+    cursor: pointer;
+  }
+
+  input[type="file"]:enabled::file-selector-button {
+    cursor: pointer;
+  }
+
+  input:enabled:not([readonly])::-webkit-calendar-picker-indicator {
+    cursor: pointer;
+  }
+
+  :where(:disabled, [aria-disabled="true"], [data-disabled]:not([data-disabled="false"])) {
+    cursor: default;
+  }
+
   ::selection {
     background: color-mix(in oklab, var(--primary) 20%, transparent);
     color: var(--foreground);

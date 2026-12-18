@@ -39,20 +39,20 @@ export function AiModelSelect({
     }
     return (
         <div className={toolbar ? "flex min-w-0 flex-1 items-center gap-1"
-            : compact ? "relative w-full min-w-0 @sm:w-auto @sm:flex-1 @xl:max-w-72" : "grid min-w-0 gap-1.5"}>
+            : compact ? "relative min-w-24 flex-1 text-primary @sm:max-w-64" : "grid min-w-0 gap-1.5"}>
             <label htmlFor={id} className={compact ? "sr-only" : "text-xs font-medium"}>
                 生成模型
             </label>
-            {variant === "compact" && <Cpu className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2" aria-hidden="true" />}
+            {variant === "compact" && <Cpu className="pointer-events-none absolute top-2.5 left-2 z-10 hidden size-4 @sm:block" aria-hidden="true" />}
             <NativeSelect
                 ref={ref}
                 id={id}
                 size={toolbar ? "sm" : "default"}
                 className={
                     toolbar
-                        ? "min-w-0 max-w-full [&>select]:cursor-pointer [&>select]:truncate [&>select]:border-transparent [&>select]:pr-6 [&>select]:pl-1.5 [&>select]:text-xs [&>select]:hover:bg-muted [&>svg]:right-1"
+                        ? "min-w-0 max-w-full [&>select]:truncate [&>select]:border-transparent [&>select]:pr-6 [&>select]:pl-1.5 [&>select]:text-xs [&>select]:hover:bg-muted [&>svg]:right-1"
                         : compact
-                        ? "w-full min-w-0 [&>select]:h-9 [&>select]:truncate [&>select]:border-border [&>select]:pl-9"
+                        ? "min-w-0 max-w-full [&>select]:h-9 [&>select]:w-auto [&>select]:max-w-full [&>select]:truncate [&>select]:border-transparent [&>select]:pr-5 [&>select]:pl-1 [&>select]:field-sizing-content [&>select]:hover:bg-muted [&>svg]:right-1 @sm:[&>select]:pr-7 @sm:[&>select]:pl-7 @sm:[&>svg]:right-2"
                         : "w-full min-w-0"
                 }
                 value={reselect ? "reselect" : selection ? encode(selection) : ""}
@@ -103,9 +103,9 @@ function ModelSetupButton({
     return (
         <Button
             type="button"
-            variant={toolbar ? "ghost" : "outline"}
+            variant="ghost"
             size={toolbar ? "sm" : "lg"}
-            className={toolbar ? "min-w-0 flex-1 justify-start px-1.5" : "min-w-0 flex-1 bg-card @sm:flex-initial"}
+            className={toolbar ? "min-w-0 flex-1 justify-start px-1.5" : "min-w-0 max-w-[42%] gap-1 px-1 text-primary @sm:gap-1.5 @sm:px-2"}
             disabled={disabled || busy || offline}
             onClick={retry ? () => void providers.refetch() : onOpenSettings}
             aria-haspopup={retry ? undefined : "dialog"}

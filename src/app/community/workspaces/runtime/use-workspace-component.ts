@@ -1,11 +1,13 @@
 import { createElement, useEffect } from "react"
+import { readFailure } from "./read-guidance"
 import { TransformControl } from "./transforms/control"
 import { useRuntimeGeneration, useTransformDisplay } from "./transforms/use-display"
 import { useBlockStatus } from "@/components/workspace-blocks/shared/block-status"
 import type { BlockResult } from "@/components/workspace-blocks/shared/types"
-import { clearWorkspaceSelections, resetWorkspaceResults, workspaceListQuery, workspaceResultsKey } from "../../queries"
+import { clearWorkspaceSelections, rejectWorkspaceResults, resetWorkspaceResults, workspaceListQuery, workspaceResultsKey } from "../../queries"
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query"
 import { ApiError } from "@/services/api/http"
+import { reportRuntime } from "@/services/api/log-center"
 import { browserSession } from "@/services/api/session-lifecycle"
 import { readQueryDetails, readWorkspaceRows, type VersionPreviewTarget } from "@/services/api/workspaces"
 import type { StoredWorkspace } from "@shared/schemas/workspace-response"
@@ -20,7 +22,7 @@ export type VersionReadScope = { kind: "version"; version: VersionPreviewTarget;
 export type WorkspaceQueryScope =
     | VersionReadScope
     | { kind: "saved"; version: SavedVersion }
-    | { kind: "draft"; instance: string; binding: string; baseline?: SavedVersion }
+    | { kind: "draft"; instance: string; draftId?: string; binding: string; baseline?: SavedVersion }
 export type QueryContext = {
     datasourceId: string
     sourceName?: string
@@ -29,9 +31,19 @@ export type QueryContext = {
     document: WorkspaceDocument
 }
 
-function scopeRejected(error: unknown): error is ApiError {
-    return error instanceof ApiError && ([401, 403, 404, 409].includes(error.status) ||
-        error.code === "workspace_field_unavailable" || error.code === "workspace_source_unavailable")
+function invalidatesSource(error: ApiError) {
+    return error.status === 403 || error.code === "workspace_field_unavailable" || error.code === "workspace_source_unavailable" ||
+        error.code === "workspace_source_changed" || error.code === "file_source_changed"
+}
+
+export function scopeRejected(error: unknown): error is ApiError {
+    return error instanceof ApiError && ([401, 404, 409].includes(error.status) || invalidatesSource(error))
+}
+
+function localBindingFailure(error: unknown) {
+    return error instanceof ApiError && ["file_relation_unavailable", "workspace_relation_unavailable",
+        "workspace_invalid_rows_binding", "workspace_action_unavailable", "workspace_metric_unavailable",
+        "workspace_transform_denied"].includes(error.code ?? "")
 }
 
 export function inspectionReader(client: QueryClient, context: QueryContext, componentId: string,
@@ -41,7 +53,7 @@ export function inspectionReader(client: QueryClient, context: QueryContext, com
         try { return await readQueryDetails(context, componentId, params, mode, signal) }
         catch (error) {
             // Another device may revoke access without sending a local source notification.
-            if (!signal.aborted && generation === browserSession.generation && scopeRejected(error)) {
+            if (!signal.aborted && generation === browserSession.generation && scopeRejected(error) && !localBindingFailure(error)) {
                 resetWorkspaceResults(client, context.datasourceId)
             }
             throw error
@@ -53,10 +65,12 @@ export function useScopeFailure(datasourceId: string, error: unknown) {
     const client = useQueryClient()
     const denied = scopeRejected(error)
     // A local relation or action error invalidates this result. Keep its error visible so the user can rebind it.
-    const local = error instanceof ApiError && ["file_relation_unavailable", "workspace_relation_unavailable",
-        "workspace_invalid_rows_binding", "workspace_action_unavailable"].includes(error.code ?? "")
+    const local = localBindingFailure(error)
     useEffect(() => {
-        if (denied && !local) clearWorkspaceSelections(client, datasourceId)
+        if (!denied || local) return
+        if (invalidatesSource(error)) {
+            rejectWorkspaceResults(client, datasourceId)
+        } else clearWorkspaceSelections(client, datasourceId)
     }, [client, datasourceId, denied, error, local])
     if (denied || local) return getQueryFailure(error)
 }
@@ -91,7 +105,8 @@ function useComponentRows(
         staleTime: 0,
     })
     useScopeFailure(datasourceId, result.error)
-    return { params, scripted, epoch, active, result }
+    const query = component && component.type !== "placeholder" ? context.document.queries.find(q => q.id === component.queryId) : undefined
+    return { params, scripted, epoch, active, result, query }
 }
 
 export function useWorkspaceComponent(
@@ -102,7 +117,7 @@ export function useWorkspaceComponent(
 ): BlockResult {
     const { datasourceId, scope } = context
     const client = useQueryClient()
-    const { params, scripted, epoch, active, result } = useComponentRows(context, componentId, input, enabled, pageInfo, client)
+    const { params, scripted, epoch, active, result, query } = useComponentRows(context, componentId, input, enabled, pageInfo, client)
     const fresh = active && result.isSuccess && result.fetchStatus === "idle"
     const display = useTransformDisplay(context, componentId, epoch, fresh ? result.data.rows : undefined,
         fresh ? result.data.transformRead : undefined)
@@ -124,7 +139,7 @@ export function useWorkspaceComponent(
     return {
         status,
         inspection: enabled && scope.kind !== "version" ? {
-            sourceName: context.sourceName,
+            query, sourceName: context.sourceName,
             read: inspectionReader(client, context, componentId, params, pageInfo ? "page" : "rows"),
         } : undefined,
         transforms: display?.fields,
@@ -140,40 +155,19 @@ export function useWorkspaceComponent(
         updatedAt: result.dataUpdatedAt,
         autoRefreshKey: enabled && scope.kind === "saved"
             ? JSON.stringify([scope.version.id, datasourceId, componentId]) : undefined,
-        refresh: () => { void result.refetch() },
+        refresh: trigger => {
+            const generation = browserSession.generation
+            void result.refetch().then(next => {
+                if (trigger === "automatic" && scope.kind === "saved" && next.isError && next.error !== result.error &&
+                    generation === browserSession.generation) {
+                    reportRuntime(scope.version, "auto_refresh_failure", componentId, next.error instanceof ApiError ? next.error.logRequestId : undefined)
+                }
+            })
+        },
         failure: result.isError ? getQueryFailure(result.error) : undefined,
     }
 }
 
 export function getQueryFailure(error: unknown) {
-    const failed = { message: "此模块的数据读取失败，请检查数据源连接后重试。", retryable: true }
-    if (!(error instanceof ApiError)) return failed
-    if (error.code === "file_relation_unavailable" || error.code === "workspace_relation_unavailable"
-        || error.code === "workspace_invalid_rows_binding" || error.code === "workspace_action_unavailable") {
-        return { message: error.message, retryable: false }
-    }
-    if (error.code === "workspace_invalid_params") return { message: error.message, retryable: false }
-    if (error.code === "file_source_changed") return { message: error.message, retryable: true }
-    if (error.code === "invalid_query_result") return { message: error.message, retryable: true }
-    if (error.code === "workspace_revision_conflict") return { message: "工作台版本已更新，请返回列表重新打开。", retryable: false }
-    switch (error.status) {
-        case 0:
-            return { message: error.message, retryable: true, transient: true }
-        case 502:
-        case 503:
-        case 504:
-            return { ...failed, transient: !error.code || error.code === "query_interrupted" }
-        case 400:
-            return { message: "当前查询配置或筛选值不可用，请检查条件后再试。", retryable: false }
-        case 401:
-            return { message: "登录已过期，请重新登录。", retryable: false }
-        case 403:
-            return { message: "没有权限读取此模块的数据。", retryable: false }
-        case 404:
-            return { message: "此模块绑定的数据源或工作台已不存在。", retryable: false }
-        case 409:
-            return { message: error.message, retryable: false }
-        default:
-            return failed
-    }
+    return readFailure(error instanceof ApiError ? error : undefined)
 }

@@ -44,6 +44,8 @@ test("saved targeted edits keep sibling sources, private settings and shared que
     const ask = (datasourceIds: string[]) => app.inject({
         method: "POST", url: "/api/assistant/turns", headers, payload: { ...input, editor, datasourceIds },
     })
+    assert.equal((await ask([])).statusCode, 400)
+    assert.equal(messages.length, 0)
     const response = await ask([id, other])
     assert.equal(response.statusCode, 200, response.body)
     const [block] = assistantResponseSchema.parse(response.json()).blocks
@@ -76,6 +78,9 @@ test("HTTP evidence pages do not rerun the model, while a natural-language conti
             : context.page ? toolCall(context.page.tool, context.page.args) : toolCall("list_datasets", {})
         return Response.json(chatToolReply(step, "assistant_step"))
     })
+    const missingSource = await post("turns", { ...input, datasourceIds: [] })
+    assert.equal(missingSource.statusCode, 400)
+    assert.equal(sends, 0)
     const reply = await post("turns", input)
     assert.equal(reply.statusCode, 200, reply.body)
     const [catalog] = assistantResponseSchema.parse(reply.json()).blocks

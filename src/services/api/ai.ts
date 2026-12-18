@@ -1,3 +1,4 @@
+import { draftLogHeaders } from "./draft-log"
 import { createClientId } from "@/lib/client-id"
 import { assistantDiagnosticsSchema } from "@shared/schemas/assistant-diagnostics"
 import {
@@ -13,11 +14,11 @@ function verifyRequest<T extends { requestId: string }>(result: T, requestId: st
     return result
 }
 
-export async function submitAssistantTurn(input: AssistantTurn, signal: AbortSignal) {
+export async function submitAssistantTurn(input: AssistantTurn, signal: AbortSignal, draft?: string) {
     const result = await api("/assistant/turns", {
         method: "POST",
         body: input,
-        signal,
+        signal, headers: draftLogHeaders(draft),
         assistant: assistantErrorSchema,
         response: { schema: assistantResponseSchema, message: "助手返回的结果无效，请重新提交。" },
     })

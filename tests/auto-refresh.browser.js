@@ -100,4 +100,16 @@ export default async function autoRefresh(page, origin) {
     await page.waitForFunction(() => navigator.onLine)
     assert.equal((await (await page.request.get(workspace)).json()).revision, saved.revision)
     assert.deepEqual(unexpected, [])
+    const runtime = workspace + "/logs?kind=runtime"
+    assert.equal((await (await page.request.get(runtime)).json()).items.length, 0)
+    await page.route(workspace + "/query", route => route.fulfill({ status: 503, json: { error: "private-refresh-error" } }), { times: 1 })
+    const reported = page.waitForResponse(workspace + "/logs/runtime")
+    await page.clock.fastForward(31_000)
+    const failure = await reported
+    assert.ok(failure.ok())
+    assert.deepEqual(failure.request().postDataJSON(), { revision: saved.revision, code: "auto_refresh_failure", componentId: "metric" })
+    const events = await (await page.request.get(runtime)).json()
+    assert.deepEqual(events.items.map(item => item.code), ["auto_refresh_failure"])
+    assert.equal(events.components[events.items[0].componentRef], "首项编号")
+    assert.doesNotMatch(JSON.stringify(events.items), /private-refresh-error|records|首项编号/)
 }

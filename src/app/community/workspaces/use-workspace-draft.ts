@@ -1,3 +1,4 @@
+import { useDraftLog } from "./draft-log"
 import { privateKey, transformScheduler } from "./runtime/transforms/runtime"
 import { saveTransform, type ScriptWrite } from "@/services/api/transform-write"
 import { useRef, useState } from "react"
@@ -31,7 +32,7 @@ function saveFailure(error: Error | null, hasSavedVersion: boolean, direction?: 
         ? "工作台已在其他设备更新，请读取当前版本后再操作。"
         : "工作台已在其他设备更新。草稿已保留，读取当前版本后可以比较变更并重新保存。"
     else if (review) saveError = null
-    else if (error instanceof ApiError && error.status >= 400 && error.status < 500) saveError = error.message
+    else if (error instanceof ApiError && (error.code === "workspace_save_unknown" || error.status >= 400 && error.status < 500)) saveError = error.message
     else if (error) saveError = direction ? "无法确认恢复结果，请重试或刷新工作台。" : "保存失败，草稿已保留，请重试。"
     return { conflict, review, saveError }
 }
@@ -57,6 +58,7 @@ function useDraftState(
     const [requiresOverwrite, setRequiresOverwrite] = useState(false)
     const dirty = draft !== null && draft !== saved?.document && JSON.stringify(draft) !== JSON.stringify(saved?.document ?? null)
 
+    const { id: draftId } = useDraftLog()
     const creation = useCreateOperation()
     // Keep the same body and idempotency key on retry even if the subsequent response is lost.
     const initialBindingRejected = useRef(false)
@@ -74,7 +76,7 @@ function useDraftState(
             const { document } = input
             if (saved) return updateWorkspace(saved, document)
             const body = workspaceCreateBody(initialDocument, document, initialBindingRejected.current)
-            return createWorkspace(body, creation.key(body))
+            return createWorkspace(body, creation.key(body), draftId)
         },
         onError: (error) => {
             if (!saved) {
@@ -101,7 +103,7 @@ function useDraftState(
     }
 
     return {
-        draft, dirty, saved, setCreated, initialDocument, previewDocument, localRevision,
+        draftId, draft, dirty, saved, setCreated, initialDocument, previewDocument, localRevision,
         requiresOverwrite, setRequiresOverwrite, replaceDraft, bumpRevision, setTitleOverride,
         creation, client, scriptLock, writing, setWriting, writeError, setWriteError, onSaved,
         save, refresh, createUncertain, correctableBinding, conflict, review, saveError, direction,
@@ -131,7 +133,7 @@ function persist(state: DraftState, input: SaveInput, onRestored?: OnWorkspaceRe
                 }
             }
             creation.complete()
-            if (!saved && "onEditSaved" in input && input.onEditSaved) setCreated(workspace)
+            if (!saved) setCreated(workspace)
             replaceDraft(workspace.document)
             setRequiresOverwrite(false)
             onSaved(workspace)
@@ -155,7 +157,7 @@ async function commitScript(state: DraftState, write: ScriptWrite) {
     try {
         // Keep source and trial tokens out of mutation caches and operation identities.
         const key = creation.key({ document: draft, digest: write.digest, componentId: write.change.componentId })
-        const result = await saveTransform(saved, draft, initialDocument, write, key)
+        const result = await saveTransform(saved, draft, initialDocument, write, key, state.draftId)
         creation.complete()
         if (!saved) setCreated(result)
         replaceDraft(result.document)

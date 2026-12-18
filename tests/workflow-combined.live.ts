@@ -110,7 +110,7 @@ test("Chrome reviews and saves action changes, switches models and preserves ind
     await field.fill("查询结算清单，可以导出当前页和在沙箱申请退款")
     const turn = () => page.waitForResponse(origin + "/api/assistant/turns")
     const first = turn()
-    await field.press("Control+Enter")
+    await field.press("Enter")
     const response = await first
     assert.ok(response.ok(), await response.text())
     await cell("演示甲").waitFor()

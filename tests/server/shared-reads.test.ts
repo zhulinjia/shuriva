@@ -8,6 +8,7 @@ import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
+import { onNextSqliteProcess } from "./fixtures/sqlite-process.js"
 
 test("36 simultaneous saved counts share one full document read, schema read and SQLite execution", async (t) => {
     const { storage, createSource, login, createSqliteFile } = await createFixture(t)
@@ -58,7 +59,7 @@ test("component query drops rows if the workspace is updated or removed during t
             change()
             changed = true
         }
-        process.once("worker", onWorker)
+        const stop = onNextSqliteProcess("sqlite", onWorker)
         try {
             const response = await get()
             assert.ok(changed)
@@ -67,7 +68,7 @@ test("component query drops rows if the workspace is updated or removed during t
             assert.equal("rows" in response.json(), false)
             assert.ok(!response.body.includes("historical value"))
         } finally {
-            process.off("worker", onWorker)
+            stop()
         }
     }
     await changeDuringRead(() => store.update(saved.id, 1, { ...saved.document, title: "Updated" }))

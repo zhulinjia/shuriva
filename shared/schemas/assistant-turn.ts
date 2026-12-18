@@ -1,5 +1,6 @@
 import { identifier } from "./table-query.js"
 import { z } from "zod"
+import { businessRuleProposalSchema } from "./source-semantics.js"
 import { aiModelSelectionSchema } from "./ai-settings.js"
 import { uuidSchema } from "./identifiers.js"
 import { workspaceDocumentSchema } from "./workspace.js"
@@ -42,9 +43,10 @@ const editor = {
 }
 export const assistantTurnSchema = z.strictObject({
     requestId: uuidSchema,
+    conversationId: uuidSchema.optional(),
     surface: z.enum(["create", "edit"]),
     instruction,
-    datasourceIds: z.array(uuidSchema).max(MAX_ASSISTANT_DATASOURCES),
+    datasourceIds: z.array(uuidSchema).min(1, "请至少选择一个数据源。").max(MAX_ASSISTANT_DATASOURCES),
     aiModel: aiModelSelectionSchema,
     editor: z.discriminatedUnion("kind", [
         z.strictObject({ ...editor, kind: z.literal("newDraft") }),
@@ -53,7 +55,6 @@ export const assistantTurnSchema = z.strictObject({
     continuation: continuation.optional(),
     tableTarget: z.strictObject({ sourceId: uuidSchema, tableName: z.string().min(1).max(255) }).optional(),
 }).refine((turn) => turn.surface === "edit" ? !!turn.editor && !turn.tableTarget : !turn.editor)
-    .refine(({ surface, continuation }) => !continuation?.previousInstruction || surface === "edit" || !!continuation.objectRef)
     .refine(({ tableTarget, datasourceIds, continuation }) => !tableTarget || (
         datasourceIds.length === 1 && tableTarget.sourceId === datasourceIds[0] && !continuation?.objectRef && !continuation?.pageRef
     ))
@@ -83,7 +84,8 @@ const resultBlock = z.discriminatedUnion("kind", [
     sqlProposalBlockSchema,
     evidence,
     z.strictObject({ kind: z.literal("text"), text: instruction, refs: z.array(label).max(8),
-        privateContext: z.literal(true).optional(), subviewOwnerId: identifier.optional() }),
+        privateContext: z.literal(true).optional(), subviewOwnerId: identifier.optional(),
+        ruleProposal: businessRuleProposalSchema.optional() }),
     z.strictObject({ kind: z.literal("question"), text: instruction, options: z.array(choice).max(20),
         choicesRef: reference.optional(), privateContext: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal("draft"), mode: z.enum(["create", "edit"]), document: workspaceDocumentSchema,

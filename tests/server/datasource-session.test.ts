@@ -9,6 +9,7 @@ import { DatasourceCatalog } from "../../server/datasources/catalog.js"
 import { storagePaths } from "../../server/storage-paths.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
+import { onNextSqliteProcess } from "./fixtures/sqlite-process.js"
 
 const fileInput = {
     name: "Sales",
@@ -24,24 +25,31 @@ async function setup(t: TestContext) {
     const { app, login, storage } = fixture
     const sessions = new SessionService(new AuthStore(storage.db))
     const catalog = new DatasourceCatalog(storage)
-    // The second import worker builds the staged snapshot after the parser has finished.
-    async function revoke(method: "GET" | "PUT" | "POST", url: string, payload?: object, worker = 1) {
+    // File imports parse in a thread, then build the staged snapshot in a separate process.
+    async function revoke(method: "GET" | "PUT" | "POST", url: string, payload?: object, phase: "sqlite" | "snapshot" | "parser" | "import" = "sqlite") {
         const cookie = await login()
         const key = randomUUID()
-        let started = 0
-        function onWorker() {
-            if (++started === worker) sessions.logout(cookie.split("=")[1])
+        const started: string[] = []
+        function onParser() {
+            started.push("parser")
+            if (phase === "parser") sessions.logout(cookie.split("=")[1])
         }
-        process.on("worker", onWorker)
+        if (phase === "parser" || phase === "import") process.once("worker", onParser)
+        const kind = phase === "import" ? "snapshot" : phase
+        const stop = kind === "parser" ? undefined : onNextSqliteProcess(kind, () => {
+            started.push(kind)
+            sessions.logout(cookie.split("=")[1])
+        })
         try {
             const headers = { ...WRITE_HEADERS, cookie, "idempotency-key": key }
             const response = await app.inject({ method, url, headers, payload })
-            assert.ok(started >= worker, response.body)
+            assert.deepEqual(started, phase === "import" ? ["parser", "snapshot"] : [phase], response.body)
             assert.equal(response.statusCode, 401, response.body)
             assert.doesNotMatch(response.body, /"rows"|"tables"|"preferences"|"matchedRows"|"duplicateExamples"/)
             assert.equal(storage.db.prepare("SELECT 1 FROM create_receipts WHERE operation_key = ?").get(key), undefined)
         } finally {
-            process.off("worker", onWorker)
+            process.off("worker", onParser)
+            stop?.()
         }
     }
     return { ...fixture, catalog, revoke }
@@ -75,8 +83,8 @@ test("the retired SQLite path endpoint cannot replace a registered source", asyn
 test("logout withholds file previews and discards unpublished new and replacement snapshots", async (t) => {
     const { app, login, storage, catalog, revoke } = await setup(t)
     const { snapshotsDir } = storagePaths(storage.dataDir)
-    await revoke("POST", "/api/file-import/preview", { files: fileInput.files })
-    await revoke("POST", "/api/file-import", fileInput, 2)
+    await revoke("POST", "/api/file-import/preview", { files: fileInput.files }, "parser")
+    await revoke("POST", "/api/file-import", fileInput, "import")
     assert.deepEqual(catalog.list(), [])
     assert.deepEqual(readdirSync(snapshotsDir), [])
     const headers = { ...WRITE_HEADERS, cookie: await login() }
@@ -87,13 +95,13 @@ test("logout withholds file previews and discards unpublished new and replacemen
     for (const to of ["id", "missing"]) {
         await revoke("POST", base + "/file-relations/preview", {
             fromTable: "orders", toTable: "customers", mappings: [{ from: "customer", to }],
-        })
+        }, "snapshot")
     }
     const update = {
         revision: 1, files: [{ name: "orders.csv", content: Buffer.from("customer\n9\n").toString("base64") }],
         tables: [{ ...fileInput.tables[0], mode: "replace" }],
     }
-    await revoke("POST", base + "/file-import", update, 2)
+    await revoke("POST", base + "/file-import", update, "import")
     assert.deepEqual(readdirSync(snapshotsDir), [id + ".sqlite"])
     const valid = await app.inject({ method: "POST", url: base + "/file-import", headers, payload: update })
     assert.equal(valid.statusCode, 200, valid.body)

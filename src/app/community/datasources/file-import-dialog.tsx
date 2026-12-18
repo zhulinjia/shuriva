@@ -147,7 +147,7 @@ export function FileImportFields({ state }: { state: ImportState }) {
                 选择文件
                 <Input
                     type="file"
-                    className="cursor-pointer truncate file:mr-3 file:font-medium file:text-primary"
+                    className="truncate file:mr-3 file:font-medium file:text-primary"
                     multiple
                     accept=".csv,.xlsx"
                     onChange={(event) => void readPreview(Array.from(event.target.files ?? []))}

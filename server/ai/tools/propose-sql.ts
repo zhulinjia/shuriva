@@ -50,5 +50,5 @@ export const proposeSql = {
 export const validateQuery = {
     ...proposeSql,
     name: "validate_query",
-    description: "仅检查单条 SQL 及其输出列。不会查询记录、修改工作台、预检或执行写入。通过后再提交提案。",
+    description: "仅检查需要手写的单条复杂 SQL 及其输出列。普通查询、分组和统计优先使用结构化查询，无需先拼 SQL。不会查询记录、修改工作台、预检或执行写入。通过后再提交提案。",
 }

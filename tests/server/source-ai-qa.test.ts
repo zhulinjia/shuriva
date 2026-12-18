@@ -3,7 +3,10 @@ import { randomUUID } from "node:crypto"
 import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
 import { prepareSources } from "../../server/ai/generation-sources.js"
-import { checkDraft } from "../../server/ai/draft-validation.js"
+import { WorkspaceAssistant } from "../../server/ai/service.js"
+import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { ruleProposalInputSchema } from "../../shared/schemas/source-semantics.js"
+import { checkDraft, unconfirmedQueryValue } from "../../server/ai/draft-validation.js"
 import { redactFilters } from "../../server/ai/workspace-filter-values.js"
 import { describeStatement } from "../../server/ai/tools/propose-sql.js"
 import { WorkspaceTools } from "../../server/ai/workspace-tools.js"
@@ -66,8 +69,63 @@ async function setup(t: TestContext) {
         })
     }
     const post = (url: string, payload: object) => app.inject({ method: "POST", url, payload, headers })
-    return { sourceId, change, target, term, rule, save, tools, post, prepare }
+    return { sources, sourceId, change, target, term, rule, save, tools, post, prepare }
 }
+
+test("a business term can identify its field but only stored dictionary keys are filter evidence", async t => {
+    const { sourceId, rule, save, prepare } = await setup(t)
+    await save({ semantics: [
+        { ...rule("金额", "amount"), aliases: ["总额"] },
+        { ...rule("状态", "status"), aliases: ["closed"], unit: "status_unit", timeZone: "Asia/Shanghai",
+            dictionary: [{ value: "C", label: "finished" }] },
+    ] })
+    const { bindings } = await prepare()
+    function check(field: string, value: string | number, instruction: string, card = false) {
+        const filters = [{ field, operator: "eq", value }]
+        const doc = workspaceDocumentSchema.parse({
+            version: 2, title: "检查", queries: [{ id: "q", datasourceId: sourceId, table: "records", fields: ["id"],
+                filters: card ? [] : filters }],
+            components: [{ type: "count", id: "c", title: "计数", queryId: "q", filters: card ? filters : [] }],
+        })
+        return unconfirmedQueryValue(doc, new Map(), bindings, { instruction })
+    }
+    for (const card of [true, false]) {
+        for (const value of ["closed", "finished", "status_unit", "Shanghai"]) {
+            assert.ok(check("status", value, "查看已关闭的订单", card))
+        }
+        assert.equal(check("status", "C", "查看已关闭的订单", card), undefined)
+        for (const term of ["金额", "总额"]) assert.equal(check("amount", 0, term + "为零的订单", card), undefined)
+    }
+})
+
+test("only confirmed terms become searchable, proposals come from the server's current projection", async t => {
+    const { sources, sourceId, target, term, tools, save } = await setup(t)
+    const meaning = { label: "处理时间", aliases: ["结案日"], timeZone: "Asia/Shanghai", description: "按照业务时区统计" }
+    const input = { ...target, field: "status", ...meaning }
+    for (const invalid of [{ aliases: [meaning.label] }, { aliases: ["A", "a"] }, { aliases: ["a\nb"] },
+        { timeZone: "unknown" }, { field: undefined }, { sourceRevision: 1 }, { fingerprint: term.fingerprint }]) {
+        assert.equal(ruleProposalInputSchema.safeParse({ ...input, ...invalid }).success, false)
+    }
+    const assistant = new WorkspaceAssistant(sources, () => ({
+        async request(context) {
+            assert.doesNotMatch(JSON.stringify(context), forbidden)
+            return toolCall("propose_business_rule", input)
+        },
+    }))
+    const [block] = await assistant.turn(assistantInput({ instruction: "定义处理时间", datasourceIds: [sourceId] }), turnOptions)
+    assert.ok(block?.kind === "text" && block.privateContext)
+    assert.deepEqual(JSON.parse(JSON.stringify(block.ruleProposal)), { ...input, sourceName: "source",
+        sourceRevision: 0, fingerprint: term.fingerprint })
+    const search = async () => (await tools()).run("list_datasets", { search: "结案日" })
+    assert.deepEqual((await search() as { data: { datasets: unknown[] } }).data.datasets, [])
+    await save({ semantics: [{ ...term, ...meaning }] })
+    assert.match(JSON.stringify(await search()), /"datasets":\[\{"sourceId"/)
+    const rules = (await tools()).run("get_business_rules", target)
+    assert.match(JSON.stringify(rules), /Asia\/Shanghai/)
+    assert.doesNotMatch(JSON.stringify(rules), forbidden)
+    await save({ access: { tables: [{ name: "records", columns: [{ name: "status", mask: "full" }] }] } })
+    assert.equal((await tools()).run("propose_business_rule", input).ok, false)
+})
 
 test("tools find current field terms, return compact descriptions and disclose only confirmed business rules", async (t) => {
     const { sourceId, target, rule, term, save, tools, change, post } = await setup(t)

@@ -262,9 +262,20 @@ export default async function createEntry(page, origin) {
     assert.match(await entry.locator("option:checked").innerText(), /^默认 · test-model/)
     for (const width of [320, 390, 768, 1024, 1280]) {
         await checkWidth(width, entry)
+        const controls = [
+            entry.getByRole("button", { name: /已选择 1 个数据源/ }),
+            entry.getByRole("combobox", { name: "生成模型" }),
+            button("发送"),
+        ]
+        const [sourceBox, modelBox, sendBox] = await Promise.all(controls.map(control => control.boundingBox()))
+        const center = box => box.y + box.height / 2
+        assert.ok(Math.abs(center(sourceBox) - center(sendBox)) < 2 && Math.abs(center(modelBox) - center(sendBox)) < 2,
+            "Source, model and send should share a row at " + width)
+        assert.ok(sourceBox.x + sourceBox.width <= modelBox.x && modelBox.x + modelBox.width <= sendBox.x)
+        assert.equal(await button("SQL").count(), 0)
         if (width === 390 || width === 1280) await page.screenshot({ path: `.playwright-cli/create-entry-${width}.png`, fullPage: true })
     }
-    await prompt.press("Control+Enter")
+    await prompt.press("Enter")
     await page.getByRole("heading", { name: "记录工作台", exact: true }).waitFor()
     assert.equal(requests.length, 1)
     const directory = await (await page.request.get(providersUrl)).json()

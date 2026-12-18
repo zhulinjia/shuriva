@@ -26,6 +26,7 @@ import type { WorkspaceTools } from "./workspace-tools.js"
 
 export type TurnUsage = { requests: number; bytes: number; repair: "none" | "attempted" | "accepted"; readDecisions?: ReadDecision[] }
 export type TurnOptions = {
+    record?: import("./turn-trace.js").TraceWriter
     transformProtocol?: boolean
     onProposal?(value: TransformProposal): void
     session: string
@@ -108,6 +109,7 @@ async function selectStep(turn: Turn, progress: Progress, index: number): Promis
             !repair && !correction && (error instanceof MissingModelStep || malformedEdit)) {
             await scope.assertStructureCurrent(signal)
             check()
+            turn.options.record?.({ kind: "decision", reason: "missing_step" })
             return [{ kind: "question", text: "连续两次未收到有效的编辑方案，工作台未修改。请确认具体目标，或换个模型再试。", options: [] }]
         }
         if (!(error instanceof MissingModelStep || malformedEdit) || retryStepAt || candidates.accepted || repair || correction ||
@@ -115,6 +117,7 @@ async function selectStep(turn: Turn, progress: Progress, index: number): Promis
         check()
         await scope.assertStructureCurrent(signal)
         check()
+        turn.options.record?.({ kind: "decision", reason: "retry" })
         progress.retryStepAt = index + 1
     }
 }
@@ -127,10 +130,11 @@ async function finishTurn(turn: Turn, { editPlan, results }: Progress,
     check()
     if (editPlan && editPlan.actions[0]?.kind !== "other" && !candidates.accepted &&
         !step.blocks.some((block) => block.kind === "question")) {
+        turn.options.record?.({ kind: "decision", reason: "missing_edit" })
         return [{ kind: "question", text: "尚未生成可应用的修改，原工作台已保留。请确认需要调整的组件和效果。", options: [] }]
     }
-    const blocks = results.finish(step.blocks)
-    if (candidates.accepted && !blocks.some((block) => block.kind === "draft")) throw aiFailure("ai_invalid_reference")
+    const blocks = results.deliver(step.blocks, candidates.accepted)
+    if (blocks.some(block => block.kind === "question")) turn.options.record?.({ kind: "decision", reason: "model_question" })
     return blocks
 }
 
@@ -215,6 +219,7 @@ async function handleResult(turn: Turn, progress: Progress, index: number, step:
     }
     if (!result.ok && tool === "query_dataset" && !correction && (result.code === "invalid_input" || result.code === "scope_restricted")) {
         const missingEvidence = result.code === "scope_restricted"
+        turn.options.record?.({ kind: "decision", reason: "correction" })
         progress.correction = await prepareQueryCorrection(turn, args, index, results)
         if (!missingEvidence) return
         // The entire plan is valid. Only server-side evidence was missing, so never ask the model to rewrite it.
@@ -224,11 +229,15 @@ async function handleResult(turn: Turn, progress: Progress, index: number, step:
     if (!result.ok) {
         if (result.code === "invalid_draft") {
             if (turn.targetId && args.mode === "operations" && result.issues?.some(issue =>
-                issue.code === "invalid_document" && isDeepStrictEqual(issue.path, ["operations"]))) return [targetQuestion()]
+                issue.code === "invalid_document" && isDeepStrictEqual(issue.path, ["operations"]))) {
+                turn.options.record?.({ kind: "decision", reason: "target" })
+                return [targetQuestion()]
+            }
             const outcome = await reviewDraftFailure(turn, {
                 step, issues: result.issues ?? [], editPlan, repair, index, terminalEdit,
             })
             if (Array.isArray(outcome)) return outcome
+            turn.options.record?.({ kind: "decision", reason: "repair" })
             progress.repair = outcome
             usage.repair = "attempted"
             return
@@ -289,6 +298,7 @@ export async function runTurn(turn: Turn): Promise<AssistantBlock[]> {
             check()
             if (progress.redirectAt || usage.requests >= MAX_SENDS || index === MAX_SENDS) {
                 onStage?.("delivery")
+                turn.options.record?.({ kind: "decision", reason: "destination" })
                 return [{ kind: "question", text: "要在当前工作台中继续修改，还是另开一个独立查询？", options: [] }]
             }
             progress.redirectAt = index + 1

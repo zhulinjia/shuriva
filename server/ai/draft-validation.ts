@@ -3,7 +3,7 @@ import { ServiceError } from "../errors.js"
 import { lostMetric } from "../workspaces/metric-reference.js"
 import { matchesEdit, type EditTarget } from "../workspaces/editing/operations.js"
 import { getWorkspaceComponentBinding, resolveBindingTable, validateWorkspaceComponentBinding, validateWorkspaceBindings, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
-import { confirmsControlDefault, mentionsCountFilterValue, nullFilterDecision } from "./count-filter-evidence.js"
+import { confirmsControlDefault, confirmsZero, mentionsCountFilterValue, nullFilterDecision } from "./count-filter-evidence.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 import { replayPageDefaults, restoreFilters, type redactFilters } from "./workspace-filter-values.js"
 
@@ -108,7 +108,8 @@ export function checkDraft(
     return { document, proposed: parsed.data }
 }
 
-function confirmedFilter(statements: string[], filter: WorkspaceQuery["filters"][number], note?: string | false) {
+type FilterColumn = import("../../shared/schemas/datasource-metadata.js").DatasourceColumn
+function confirmedFilter(statements: string[], filter: WorkspaceQuery["filters"][number], column?: FilterColumn) {
     for (const text of statements) {
         if (filter.value !== null) {
             if (mentionsCountFilterValue(text, filter)) return true
@@ -117,7 +118,10 @@ function confirmedFilter(statements: string[], filter: WorkspaceQuery["filters"]
             if (decision !== undefined) return decision
         }
     }
-    return !!note && mentionsCountFilterValue(note.slice(0, 350), filter, true)
+    // Only actual dictionary keys and the authorized field note are evidence of a stored value.
+    if (filter.value !== null && column?.businessRules?.some(rule =>
+        rule.dictionary?.some(entry => entry.value === String(filter.value)))) return true
+    return !!column?.description && mentionsCountFilterValue(column.description.slice(0, 350), filter, true)
 }
 
 // SQL NULL is a predicate, not a scalar value for the user to supply.
@@ -154,8 +158,8 @@ export function unconfirmedQueryValue(
                 if (typeof filter.value === "string" && TEMPLATE_VARIABLE.test(filter.value.trim())) {
                     return { code: "invalid_filter", path, message: "计数卡专属筛选需要具体值。" }
                 }
-                const note = table.columns.find(({ name }) => name === filter.field)?.description
-                if (confirmedFilter(statements, filter, note)) continue
+                const column = table.columns.find(({ name }) => name === filter.field)
+                if (confirmedFilter(statements, filter, column) || confirmsZero(request.instruction, filter, table.columns)) continue
                 if (filter.value === null) return nullQuestion(query.table, filter, path)
                 return { code: "unconfirmed_filter_value", path, message: "请根据用户原文或该字段的授权说明确认实际存储值。" }
             }
@@ -183,8 +187,8 @@ export function unconfirmedQueryValue(
         for (const clause of ["filters", "having"] as const) {
             for (const [position, filter] of (query[clause] ?? []).entries()) {
                 if (typeof filter.value === "string" && protectedValues.has(filter.value)) continue
-                const note = clause === "filters" && table.columns.find(({ name }) => name === filter.field)?.description
-                if (confirmedFilter(statements, filter, note)) continue
+                const column = clause === "filters" ? table.columns.find(({ name }) => name === filter.field) : undefined
+                if (confirmedFilter(statements, filter, column) || (clause === "filters" && confirmsZero(request.instruction, filter, table.columns))) continue
                 const path = ["queries", index, clause, position, "value"]
                 if (filter.value === null) return nullQuestion(query.table, filter, path)
                 return {

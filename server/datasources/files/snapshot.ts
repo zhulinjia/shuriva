@@ -3,7 +3,7 @@ import { rmSync } from "node:fs"
 import { SnapshotStaging } from "./snapshot-staging.js"
 import type { DatasourceCatalog } from "../catalog.js"
 import { join } from "node:path"
-import { Worker } from "node:worker_threads"
+import { sqliteProcess } from "../sqlite-process.js"
 import { ServiceError, type ServiceErrorCode } from "../../errors.js"
 import { snapshotFilename, storagePaths } from "../../storage-paths.js"
 import type { Storage } from "../../storage.js"
@@ -30,29 +30,19 @@ export type SnapshotJob =
 const MAX_SNAPSHOT_WORKERS = 2
 type SnapshotReply<T> = { result: T } | { error: { code: ServiceErrorCode; message: string; reason?: string } }
 
-function runSnapshotJob<T>(job: SnapshotJob): Promise<T> {
+async function runSnapshotJob<T>(job: SnapshotJob): Promise<T> {
     const file = import.meta.url.endsWith(".ts") ? "./snapshot-worker.ts" : "./snapshot-worker.js"
-    return new Promise((resolve, reject) => {
-        const worker = new Worker(new URL(file, import.meta.url), { workerData: job })
-        let reply: SnapshotReply<T> | undefined
-        let failure: ServiceError | undefined
-        const stop = (message: string) => {
-            if (failure) return
-            failure = new ServiceError("unavailable", message)
-            void worker.terminate()
-        }
-        const timer = setTimeout(() => stop("文件处理超时，请稍后重试。"), 30_000)
-        worker.once("message", (message: SnapshotReply<T>) => { reply = message })
-        worker.once("error", () => stop("文件处理进程中断，请重试。"))
-        // A reply can precede thread exit. Keep the slot and staging lease until all file handles are closed.
-        worker.once("exit", (code) => {
-            clearTimeout(timer)
-            if (failure) reject(failure)
-            else if (code !== 0 || !reply) reject(new ServiceError("unavailable", "文件处理进程已退出，请重试。"))
-            else if ("result" in reply) resolve(reply.result)
-            else reject(new ServiceError(reply.error.code, reply.error.message, reply.error.reason))
+    let reply: SnapshotReply<T>
+    try {
+        reply = await sqliteProcess<SnapshotReply<T>>(new URL(file, import.meta.url), job, {
+            timeout: 30_000, timeoutError: () => new ServiceError("unavailable", "文件处理超时，请稍后重试。"),
         })
-    })
+    } catch (error) {
+        if (error instanceof ServiceError) throw error
+        throw new ServiceError("unavailable", "文件处理进程中断，请重试。")
+    }
+    if ("result" in reply) return reply.result
+    throw new ServiceError(reply.error.code, reply.error.message, reply.error.reason)
 }
 
 type PreparedSnapshot = {
@@ -118,11 +108,15 @@ export class FileSnapshots {
     remove(id: string) { rmSync(this.path(id), { force: true }) }
 
     revision(id: string) {
-        const db = new Database(this.path(id), { readonly: true, fileMustExist: true })
+        // This check runs on the HTTP thread, sometimes while holding a catalog write lock.
+        let db: Database.Database | undefined
         try {
+            db = new Database(this.path(id), { readonly: true, fileMustExist: true, timeout: 0 })
             return db.pragma("user_version", { simple: true }) as number
+        } catch {
+            throw new ServiceError("unavailable", "文件数据源暂时无法读取。")
         } finally {
-            db.close()
+            db?.close()
         }
     }
 

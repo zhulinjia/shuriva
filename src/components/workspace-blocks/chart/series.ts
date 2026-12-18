@@ -17,6 +17,7 @@ export type Slot = {
     x?: number
     raw?: number | string | null
     notes?: string[]
+    baseline?: { period: string; label: string; value: string; change: string }
 }
 export type Plot = {
     metrics: Metric[]

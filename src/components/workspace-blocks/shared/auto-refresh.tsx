@@ -28,7 +28,7 @@ function RefreshControl({ result, paused }: RefreshProps) {
         if (!seconds || unavailable || open || busy || document.hidden || !navigator.onLine) return
         if (trigger.current?.closest("section")?.querySelector("details[open]")) return
         if (document.querySelector('[role="dialog"], [role="alertdialog"], [data-slot="popover-content"], [data-slot="dropdown-menu-content"]')) return
-        result.refresh()
+        result.refresh("automatic")
     })
     useEffect(() => {
         if (!seconds) return

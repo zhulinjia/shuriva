@@ -1,4 +1,4 @@
-import { snapshot } from "./catalog-diff.js"
+import { snapshot, tableFingerprint } from "./catalog-diff.js"
 import { datasourceFieldType } from "./field-capabilities.js"
 import { aiFieldSelection } from "../../shared/datasource-metadata.js"
 import type { DatasourcePreferences, DatasourceTable, DatasourceSchema, SchemaRead } from "../../shared/schemas/datasource-metadata.js"
@@ -16,6 +16,16 @@ export function completeKeyTables(physical: readonly DatasourceTable[], visible:
     return visible.filter(({ name, columns }) => columns.filter((c) => c.primaryKeyPosition).length === keySizes.get(name))
 }
 
+/** Server-only validation state, separate from the model's projected tables. */
+export function aiTableGuards(physical: readonly DatasourceTable[], visible: readonly DatasourceTable[]) {
+    const names = new Set(visible.map(table => table.name))
+    const tables = physical.filter(table => names.has(table.name))
+    return {
+        reservedLookupNames: new Map(tables.map(table => [table.name, new Set(table.columns.map(c => c.name.toLowerCase()))])),
+        ruleTargets: new Map(tables.map(table => [table.name, tableFingerprint(table)])),
+    }
+}
+
 function ruleDirectory(schema: SchemaRead, preferences: DatasourcePreferences, engine: DatasourceEngine) {
     const rules = [
         ...currentRules({ ...schema, preferences }).filter(rule => !rule.metric),
@@ -23,12 +33,21 @@ function ruleDirectory(schema: SchemaRead, preferences: DatasourcePreferences, e
     ]
     return (table: string, field?: string, aggregateOnly = false): RuleSummary[] => {
         return rules.filter(r => r.table === table && r.field === field && (!aggregateOnly || r.metric))
-            .map(({ label, description, field, unit, dictionary, id, metric }) => {
-                if (!metric) return { label, description, field, unit, dictionary }
-                return { label, field, unit, description: aggregateOnly ? "" : description,
+            .map(({ label, description, field, unit, dictionary, id, metric, aliases, timeZone }) => {
+                const terms = aggregateOnly ? {} : { aliases, timeZone }
+                if (!metric) return { label, description, field, unit, dictionary, ...terms }
+                return { label, field, unit, ...terms, description: aggregateOnly ? "" : description,
                     metric: { metricId: id, fn: metric.fn, timeField: metric.timeField } }
             })
     }
+}
+
+export function describeRules(items: RuleSummary[], note?: string | null) {
+    if (!items.length) return note || undefined
+    return [...items.map(r => [r.label, r.aliases?.join("、"), r.unit && "单位 " + r.unit,
+        r.timeZone && "业务时区 " + r.timeZone, r.description,
+        r.dictionary?.map(entry => entry.value + "=" + entry.label).join("、")].filter(Boolean).join(" ")), note]
+        .filter(Boolean).join("。").slice(0, 1500)
 }
 
 /** Limit the model context on the server, including relation endpoints and their fields. */
@@ -40,12 +59,6 @@ export function buildAiMetadata(
 ) {
     const access = effectiveAccess(preferences.access, schema.tables, engine)
     const meaning = ruleDirectory(schema, preferences, engine)
-    function describe(items: RuleSummary[], note?: string | null) {
-        if (!items.length) return note || undefined
-        return [...items.map(r => [r.label, r.unit && "单位 " + r.unit, r.description,
-            r.dictionary?.map(entry => entry.value + "=" + entry.label).join("、")].filter(Boolean).join(" ")), note]
-            .filter(Boolean).join("。").slice(0, 1500)
-    }
     const selected = aiFieldSelection(preferences.aiScope)
     const notes = new Map(preferences.tables.map((table) => [table.name, table]))
     const tables = schema.tables.flatMap((table) => {
@@ -65,7 +78,7 @@ export function buildAiMetadata(
                 const field = fieldPolicy(policy, column.name)
                 const businessRules = field?.mask ? [] : meaning(table.name, column.name, !canRead(policy, field))
                 const label = table.api ? column.description : columnNotes.get(column.name) || column.comment
-                const description = field?.mask || !canRead(policy, field) ? undefined : describe(businessRules, label)
+                const description = field?.mask || !canRead(policy, field) ? undefined : label
                 return {
                     name: column.name,
                     type: column.type,
@@ -84,7 +97,7 @@ export function buildAiMetadata(
             })
         if (!columns.length) return []
         const businessRules = meaning(table.name)
-        const description = describe(businessRules, table.api ? table.description : note?.description || table.comment)
+        const description = describeRules(businessRules, table.api ? table.description : note?.description || table.comment)
         const api = table.api && {
             ...table.api,
             sort: table.api.sort.filter(key => columns.some(c => c.name === key)),

@@ -1,12 +1,12 @@
 import { readResultRows } from "../result-rows.js"
 import { ServiceError } from "../../errors.js"
 import Database from "better-sqlite3"
-import { parentPort, workerData } from "node:worker_threads"
+import { receiveJob, finishJob } from "../sqlite-ipc.js"
 import type { DatasourceRelation, SchemaRead } from "../../../shared/schemas/datasource-metadata.js"
 import { addWarning, MAX_COLUMNS, MAX_KEYS, MAX_TABLES } from "../metadata.js"
 import type { SqliteJob } from "./sqlite.js"
 
-const job = workerData as SqliteJob
+const job = await receiveJob<SqliteJob>()
 const quoteIdentifier = (value: string) => `"${value.replaceAll('"', '""')}"`
 type SqliteTable = { name: string; type: "table" | "view" | "unknown"; has_rowid: number }
 type SqliteColumn = { name: string; type: string; hidden: number; notnull: number; pk: number; dflt_value: string | null }
@@ -141,7 +141,7 @@ try {
     } finally {
         db.close()
     }
-    parentPort?.postMessage({ result })
+    finishJob({ result })
 } catch (error) {
-    parentPort?.postMessage({ error: true, reason: error instanceof ServiceError ? error.reason : undefined })
+    finishJob({ error: true, reason: error instanceof ServiceError ? error.reason : undefined })
 }

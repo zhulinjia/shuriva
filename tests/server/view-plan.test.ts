@@ -148,7 +148,7 @@ test("a request for both types only fills the gap, conflicting removal cannot de
     const both = await submit([{ ...add, chartType: "line" }, add])
     assert.ok(both?.kind === "draft")
     assert.deepEqual(both.document.components.map((item) => item.type === "chart" ? item.chartType : item.type), ["line", "bar", "table"])
-    for (const action of [add, { ...add, kind: "changeView" }, { kind: "update", targetId: "trend", aspect: "query" }]) {
+    for (const action of [add, { ...add, kind: "changeView" }, { kind: "update", targetId: "trend", aspect: "query", queryChanges: { filters: true } }]) {
         assert.equal((await submit([action, { kind: "remove", targetId: "trend" }]))?.kind, "question")
     }
 })

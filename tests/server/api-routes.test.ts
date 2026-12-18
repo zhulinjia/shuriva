@@ -6,6 +6,8 @@ import { createFixture, WRITE_HEADERS } from "./fixture.js"
 const endpoints: [string, HTTPMethods[]][] = [
     ["/auth/login", ["POST"]],
     ["/auth/logout", ["POST"]],
+    ["/auth/revoke-others", ["POST"]],
+    ["/instance/activity", ["GET"]],
     ["/auth/session", ["GET"]],
     ["/database/grant", ["POST"]],
     ["/database/authorize", ["POST"]],
@@ -75,6 +77,9 @@ const endpoints: [string, HTTPMethods[]][] = [
     ["/workspaces/preview", ["POST"]],
     ["/assistant/evidence-page", ["POST"]],
     ["/assistant/turns", ["POST"]],
+    ["/workspaces/:id/logs", ["GET"]],
+    ["/workspaces/:id/logs/runtime", ["POST"]],
+    ["/assistant/traces/:id", ["GET"]],
     ["/assistant/turns/:id/diagnostics", ["GET"]],
     ["/assistant/transform-repair", ["POST"]],
     ["/assistant/transform-cancel", ["POST"]],

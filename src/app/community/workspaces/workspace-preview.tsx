@@ -1,9 +1,12 @@
+import { DraftLogContext, type DraftLog } from "./draft-log"
+import { createClientId } from "@/lib/client-id"
 import { WorkspaceSections } from "@/components/workspace-blocks/container/workspace-sections"
 import { BlockIssue, useBlockStatus } from "@/components/workspace-blocks/shared/block-status"
 import { hiddenComponentIds } from "./component-management"
 import { viewLabels } from "@shared/schemas/workspace-blocks/record-view"
 import { lazy, Suspense, useState } from "react"
 import type { ComponentProps } from "react"
+import type { StoredWorkspace } from "@shared/schemas/workspace-response"
 import type { ActionBinding } from "@shared/schemas/action-binding"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import { Button } from "@/components/ui/button"
@@ -129,15 +132,27 @@ export function WorkspacePreview({ live, displayTitle, apiActionsEnabled, receip
     )
 }
 
-export function SeparatePreview({ document, live, sourceNames, onClose, onPendingChange }: {
+type SeparatePreviewProps = {
     document: WorkspaceDocument
     live: boolean
     sourceNames: ReadonlyMap<string, string>
     onClose: () => void
     onPendingChange: (pending: boolean) => void
+}
+
+export function SeparatePreview(props: SeparatePreviewProps) {
+    const [draft, setDraft] = useState<DraftLog>(() => ({ id: createClientId() }))
+    // Keep the preview read-only and manual after saving. Only its read baseline changes.
+    return <DraftLogContext value={draft}>
+        <IndependentPreview {...props} onSaved={({ id, revision }) => setDraft({ baseline: { id, revision } })} />
+    </DraftLogContext>
+}
+
+function IndependentPreview({ document, live, sourceNames, onClose, onPendingChange, onSaved }: SeparatePreviewProps & {
+    onSaved: (workspace: StoredWorkspace) => void
 }) {
-    const [saved, setSaved] = useState(false)
-    const session = useWorkspaceDraft(null, document, () => setSaved(true))
+    const session = useWorkspaceDraft(null, document, onSaved)
+    const saved = session.previewSaved
     useReportPending(session.saving, onPendingChange)
     return (
         <Dialog open onOpenChange={(open) => { if (!open && !session.saving) onClose() }}>

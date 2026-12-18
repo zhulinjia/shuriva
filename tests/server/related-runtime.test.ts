@@ -15,6 +15,7 @@ import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
 import { workspaceDocumentSchema, type WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
 import { createFixture, tablePreview, WRITE_HEADERS } from "./fixture.js"
+import { onNextSqliteProcess } from "./fixtures/sqlite-process.js"
 
 const selection = { parent: { key: 1 } }
 const first = { rows: [{ ref: 102, cost: 40 }], hasMore: true }
@@ -338,14 +339,13 @@ test("a concurrent workspace change or session revocation withholds each pending
     const { sessions, cookie, open, store, document } = await setup(t)
     const duringRead = async (change: (id: string, revision: number) => void, status: number) => {
         const { id, revision, query } = await open()
-        const onWorker = () => change(id, revision)
-        process.once("worker", onWorker)
+        const stop = onNextSqliteProcess("sqlite", () => change(id, revision))
         try {
             const result = await query()
             assert.equal(result.statusCode, status)
             assert.doesNotMatch(result.body, /"rows"|102/)
         } finally {
-            process.off("worker", onWorker)
+            stop()
         }
     }
     await duringRead((id, revision) => store.update(id, revision, document), 409)
@@ -361,13 +361,13 @@ test("logout during binding validation prevents both a create receipt and a work
             started = true
             sessions.logout(cookie.split("=")[1])
         }
-        process.once("worker", onWorker)
+        const stop = onNextSqliteProcess("sqlite", onWorker)
         try {
             const response = await app.inject({ method, url, headers: { ...headers, cookie, "idempotency-key": key }, payload })
             assert.ok(started)
             assert.equal(response.statusCode, 401, response.body)
         } finally {
-            process.off("worker", onWorker)
+            stop()
         }
     }
     await revoke(cookie, "POST", "/api/workspaces", document)

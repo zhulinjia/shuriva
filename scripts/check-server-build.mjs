@@ -2,16 +2,41 @@ import assert from "node:assert/strict"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import Database from "better-sqlite3"
+import { randomUUID } from "node:crypto"
 import { createApplication } from "../dist-server/server/application.js"
 import { createStorage } from "../dist-server/server/storage.js"
 import { workspaceDocumentSchema } from "../dist-server/shared/schemas/workspace.js"
 
-// Exercise the compiled parser, snapshot and query worker URLs without tsx or a live instance.
+// Exercise every SQLite worker entry in a disposable instance, including the grant and receipt path.
+async function verifyWrite({ sources, database }, directory) {
+    const path = join(directory, "worker-check.sqlite")
+    const fixture = new Database(path)
+    try {
+        fixture.exec("CREATE TABLE records(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO records VALUES(1,'initial')")
+        const { id: datasourceId } = await sources.create({ name: "Temporary", engine: "sqlite", config: { path } })
+        const target = { datasourceId, table: "records" }
+        const caller = { session: randomUUID(), assertCurrent() {} }
+        const { snapshot } = await database.grant(target, caller)
+        const grant = { operations: ["update"], columns: ["name"], maxRows: 1 }
+        await database.authorize({ ...target, grant, confirmed: true, revision: null, snapshot }, caller)
+        const preview = await database.prepare({ datasourceId, sql: "UPDATE records SET name='approved' WHERE id=1" }, caller)
+        const read = () => fixture.prepare("SELECT name FROM records WHERE id=1").pluck().get()
+        assert.equal(preview.count, 1)
+        assert.equal(read(), "initial")
+        const approval = { executionId: preview.executionId, token: preview.token, confirmed: true,
+            ...(preview.highRisk && { tableConfirmation: target.table }) }
+        assert.equal((await database.execute(approval, caller)).state, "succeeded")
+        assert.equal(read(), "approved")
+    } finally { fixture.close() }
+}
+
 const directory = mkdtempSync(join(tmpdir(), "shuriva-build-check-"))
 try {
     const storage = createStorage(directory)
     try {
-        const { sources, fileImports, workspaces } = createApplication(storage)
+        const app = createApplication(storage)
+        const { fileImports, workspaces } = app
         try {
             const { id } = await fileImports.create({
                 name: "Sample",
@@ -24,9 +49,10 @@ try {
                 components: [{ type: "count", id: "counter", title: "Total", queryId: "orders" }],
             }))
             assert.deepEqual(await workspaces.query(saved.id, saved.revision, "counter"), [{ count: 2 }])
-            console.log("Compiled server imported a CSV and counted both records.")
+            await verifyWrite(app, directory)
+            console.log("Compiled server imported a CSV, counted both records and verified an approved temporary SQLite update.")
         } finally {
-            await sources.close()
+            await app.close()
         }
     } finally {
         storage.close()

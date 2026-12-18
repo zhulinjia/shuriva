@@ -15,7 +15,7 @@ export const workspaceFilterOperators = ["eq", "ne", "gt", "gte", "lt", "lte", "
 export const filterSchema = z
     .object({
         field: identifier,
-        operator: z.enum(workspaceFilterOperators),
+        operator: z.enum(workspaceFilterOperators).describe("完整值匹配用 eq。仅明确要求匹配部分文本时用 contains，不可放宽精确查询。"),
         value: scalar,
     })
     .strict()

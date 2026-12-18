@@ -38,10 +38,10 @@ function matches(document: WorkspaceDocument, actual: StoredWorkspace, { change,
 
 export async function saveTransform(
     saved: StoredWorkspace | null, document: WorkspaceDocument, initial: WorkspaceDocument | undefined,
-    write: ScriptWrite, key: string,
+    write: ScriptWrite, key: string, draft?: string,
 ) {
     const transformChanges = [write.change]
-    const create = () => createWorkspace({ document, initialDocument: initial, transformChanges }, key)
+    const create = () => createWorkspace({ document, initialDocument: initial, transformChanges }, key, draft)
     const submit = () => saved ? api("/workspaces/" + encodeURIComponent(saved.id), {
         method: "PUT", body: { revision: saved.revision, document, displayChanges: displayChanges(saved.document, document), transformChanges },
         response: { schema: workspaceResponseSchema, message: "无法核对脚本保存结果。" },

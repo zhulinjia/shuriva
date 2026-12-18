@@ -1,7 +1,6 @@
-import { bucket, calendarSlots, shiftDay, step, type CalendarWindow } from "./calendar.js"
-import { colorAt, type Chart, type Plot } from "./series.js"
-import type { AnalysisPlot } from "./analysis.js"
-import { decimal } from "../shared/scalar.js"
+import { bucket, calendarSlots, coveredPeriod, shiftDay, step, type CalendarWindow } from "./calendar.js"
+import { colorAt, type Chart, type Plot, type Slot } from "./series.js"
+import { exact, type AnalysisPlot } from "./analysis.js"
 
 type Mode = "previous" | "year"
 const label = { previous: "上期", year: "上年同期" }
@@ -48,9 +47,9 @@ export function comparisonWindow(window?: CalendarWindow, mode?: Mode) {
 type Comparison = NonNullable<ReturnType<typeof comparisonWindow>>
 export type ComparisonResult = { plan?: Comparison; plot?: Plot; message?: string }
 
-function growth(current: unknown, previous: unknown) {
-    const a = decimal(current)
-    const b = decimal(previous)
+export function growth(current: Slot, previous: Slot) {
+    const a = exact(current)
+    const b = exact(previous)
     if (!a || !b) return "数据不完整"
     if (!b.units) return "基期为 0，无法计算增幅"
     const scale = Math.max(a.scale, b.scale)
@@ -63,10 +62,13 @@ function growth(current: unknown, previous: unknown) {
 }
 
 export function comparePeriod(base: AnalysisPlot, chart: Chart, result: ComparisonResult | undefined, partial: boolean): AnalysisPlot {
-    if (!chart.analysis?.comparison) return base
+    if (!chart.analysis?.comparison || chart.transforms?.length) return base
     const { plan, plot, message } = result ?? {}
     const note = (text: string) => ({ ...base, note: [base.note, text].filter(Boolean).join(" ") })
-    if (partial || plot?.warning || base.warning) return note("时间序列不完整，已暂停对比。")
+    if (partial || plot?.warning || base.warning || plot?.message || base.message) return note("时间序列不完整，已暂停对比。")
+    if (base.slots.some(s => exact(s) === undefined) || plot?.slots.some(s => exact(s) === undefined)) {
+        return note("存在无法精确读取的数值，已暂停对比。")
+    }
     if (!plan || !plot) return note(message || "对比已暂停，请选择明确日期范围和日或更大粒度。")
     const name = label[plan.mode]
     const index = base.metrics.length
@@ -76,9 +78,13 @@ export function comparePeriod(base: AnalysisPlot, chart: Chart, result: Comparis
         const leap = plan.mode === "year" && plan.other.unit === "day" && slot.key?.endsWith("-02-29")
         const key = slot.key && !leap ? bucket(plan.shift(slot.key), plan.other.unit) : undefined
         const prior = key ? byKey.get(key) : undefined
-        const notes = [...(slot.notes ?? []), "较" + name + " " + growth(slot.raw, prior?.raw)]
-        return { ...slot, notes, indices: [...slot.indices, undefined], values: [...slot.values, prior?.values[0] ?? null],
-            originals: [...slot.originals, prior ? prior.originals[0]! + "（" + prior.label + "）" : "无记录"] }
+        const measured = slot.indices[0] !== undefined && prior?.indices[0] !== undefined
+        const change = leap ? "闰日没有对应日期" : measured && prior ? growth(slot, prior) : "数据不完整"
+        const baseline = { period: key ? coveredPeriod(key, plan.other) : "", label: name,
+            value: prior?.originals[0] ?? "无记录", change }
+        const notes = [...(slot.notes ?? []), "较" + name + " " + change]
+        return { ...slot, notes, baseline, indices: [...slot.indices, undefined], values: [...slot.values, prior?.values[0] ?? null],
+            originals: [...slot.originals, prior ? prior.originals[0]! + "（" + baseline.period + "）" : "无记录"] }
     })
     return { ...base, slots, metrics: [...base.metrics, metric] }
 }

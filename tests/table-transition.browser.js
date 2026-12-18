@@ -2,6 +2,104 @@ import assert from "node:assert/strict"
 import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 import { openTable } from "./fixtures/table-page.js"
 
+async function revokedSource(page, origin, source) {
+    const headers = { origin, "x-shuriva-request": "1" }
+    const post = async (path, data) => {
+        const response = await page.request.post(origin + path, { headers, data })
+        assert.equal(response.status(), 201, await response.text())
+        return response.json()
+    }
+    const { paymentPath } = await (await page.request.get(origin + "/test-info")).json()
+    const payments = await post("/api/datasources", { name: "独立支付库", engine: "sqlite", config: { path: paymentPath } })
+    const saved = await post("/api/workspaces", {
+        version: 2, title: "读取授权变化",
+        queries: [
+            { id: "records", datasourceId: source.id, table: "records", fields: ["id", "name"] },
+            { id: "orders", datasourceId: source.id, table: "orders", fields: ["id", "reference"], limit: 4,
+                orderBy: { field: "id", direction: "asc" } },
+            { id: "payments", datasourceId: payments.id, table: "payments", fields: ["payment_id", "user_id"] },
+        ],
+        components: [
+            { id: "local", type: "table", title: "局部配置", queryId: "records" },
+            { id: "trigger", type: "table", title: "开始刷新", queryId: "records" },
+            { id: "cached", type: "table", title: "已读取", queryId: "records" },
+            { id: "paging", type: "table", title: "正在翻页", queryId: "orders" },
+            { id: "independent", type: "table", title: "独立查询", queryId: "payments" },
+        ],
+    })
+    const endpoint = origin + "/api/workspaces/" + saved.id + "/query"
+    const region = name => page.getByRole("region", { name, exact: true })
+    const refresh = block => block.getByRole("button", { name: "立即刷新" }).click()
+    const local = region("局部配置")
+    const trigger = region("开始刷新")
+    const cached = region("已读取")
+    const paging = region("正在翻页")
+    const independent = region("独立查询")
+    await page.goto(origin + "/community?workspace=" + saved.id)
+    for (const block of [local, trigger, cached]) await block.getByText("Alpha", { exact: true }).waitFor()
+    await paging.getByText("共 13 条", { exact: true }).waitFor()
+    await independent.getByText("member-only-102", { exact: true }).waitFor()
+    const requests = []
+    const resume = Promise.withResolvers()
+    // A draft can lose a field before authorization, resulting in a 400 rather than a 403.
+    const missing = async route => {
+        const { componentId } = route.request().postDataJSON()
+        if (componentId === "independent") requests.push(componentId)
+        if (componentId !== "trigger") return route.continue()
+        await route.fulfill({ status: 400, json: { code: "workspace_field_unavailable", error: "字段不可用" } })
+    }
+    await page.route(endpoint, missing)
+    const rechecked = page.waitForResponse(r => r.url() === endpoint && r.request().postDataJSON().componentId === "cached")
+    await refresh(trigger)
+    await trigger.getByRole("alert").getByText(/表或字段不可用/).waitFor()
+    assert.ok((await rechecked).ok())
+    await cached.getByText("Alpha", { exact: true }).waitFor()
+    await page.unroute(endpoint, missing)
+    await page.reload()
+    for (const block of [local, trigger, cached]) await block.getByText("Alpha", { exact: true }).waitFor()
+    await independent.getByText("member-only-102", { exact: true }).waitFor()
+    await paging.getByText("共 13 条", { exact: true }).waitFor()
+    await page.route(endpoint, async route => {
+        const { componentId } = route.request().postDataJSON()
+        requests.push(componentId)
+        if (componentId === "local") {
+            return route.fulfill({ status: 403, json: { code: "workspace_action_unavailable", error: "当前能力已停用。" } })
+        }
+        if (componentId === "paging" || componentId === "cached") await resume.promise
+        if (!route.request().failure()) return route.continue()
+    })
+    await refresh(local)
+    await local.getByText("当前能力已停用。").waitFor()
+    assert.deepEqual(requests, ["local"])
+
+    // No BroadcastChannel notification. Only the first failed read signals the change.
+    const resource = origin + "/api/datasources/" + source.id
+    const { preferences } = await (await page.request.get(resource + "/schema")).json()
+    const changed = await page.request.put(resource + "/metadata", {
+        headers, data: { ...preferences, access: { tables: [{ name: "records", read: false }, { name: "orders", read: false }] } },
+    })
+    assert.equal(changed.status(), 200, await changed.text())
+    const denied = block => block.getByRole("alert").getByText(/没有权限/).waitFor()
+    try {
+        await paging.getByRole("button", { name: "下一页" }).click()
+        await paging.locator("tbody[inert]").getByText("SO-01").waitFor()
+        await refresh(trigger)
+        await denied(trigger)
+        for (const block of [cached, paging]) {
+            await block.getByText("正在读取数据…").waitFor()
+            assert.doesNotMatch(await block.innerText(), /Alpha|SO-0|共 13 条/)
+        }
+        assert.ok(await independent.getByText("member-only-102", { exact: true }).isVisible())
+    } finally {
+        resume.resolve()
+    }
+    await Promise.all([denied(cached), denied(paging)])
+    assert.equal(requests.filter(id => id === "trigger").length, 1)
+    assert.equal(requests.filter(id => id === "local").length, 1)
+    assert.ok(!requests.includes("independent"))
+    assert.ok(await independent.getByText("member-only-102", { exact: true }).isVisible())
+}
+
 export default async function tableTransition(page, origin) {
     await page.clock.install()
     page.setDefaultTimeout(12_000)
@@ -34,9 +132,13 @@ export default async function tableTransition(page, origin) {
     const startedCount = Promise.withResolvers()
     let delayCount = false
     let denyCount = false
+    let deniedCounts = 0
     await page.route(endpoint, async (route) => {
         if (route.request().headers()["x-shuriva-page-info"] === "total") {
-            if (denyCount) return route.fulfill({ status: 403, json: { error: "denied" } })
+            if (denyCount) {
+                deniedCounts++
+                return route.fulfill({ status: 403, json: { error: "denied" } })
+            }
             if (delayCount) {
                 startedCount.resolve()
                 await slowCount.promise
@@ -147,6 +249,10 @@ export default async function tableTransition(page, origin) {
         slowCount.resolve()
     }
     assert.equal(await table.locator("tbody").count(), 0)
+    await tick()
+    await table.getByRole("alert").getByText(/没有权限/).waitFor()
+    assert.equal(deniedCounts, 1)
+    await revokedSource(page, origin, source)
     assert.deepEqual(errors, [])
     assert.deepEqual(writes, [])
 }

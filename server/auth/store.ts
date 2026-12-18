@@ -25,6 +25,15 @@ export class AuthStore {
 
     revoke(tokenHash: string) { this.#revoke.run(tokenHash) }
 
+    revokeOthers(tokenHash: string) {
+        return this.#db.transaction(() => {
+            // A competing logout or password reset may have completed since the HTTP access check.
+            const now = Date.now()
+            if ((this.expiresAt(tokenHash) ?? 0) <= now) throw new ServiceError("unauthorized", "Authentication required")
+            return this.#db.prepare("DELETE FROM sessions WHERE token_hash <> ? AND expires_at > ?").run(tokenHash, now).changes
+        }).immediate()
+    }
+
     issueSession(verified: AdminCredentials, tokenHash: string, now: number, expiresAt: number) {
         // Verify the credential version under the same lock as the session insert.
         return this.#db.transaction(() => {

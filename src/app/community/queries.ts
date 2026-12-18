@@ -52,7 +52,21 @@ export function resetWorkspaceResults(client: QueryClient, id: string) {
     clearWorkspaceSelections(client, id)
 }
 
-// A rejected read must also clear data-derived UI, without recursively refetching the rejected query.
+export function rejectWorkspaceResults(client: QueryClient, id: string) {
+    const queryKey = workspaceResultsKey(id)
+    // A failed refresh can still own its last successful result. Drop only that data
+    // so the original error remains visible and does not trigger a retry loop.
+    for (const query of client.getQueryCache().findAll({ queryKey })) {
+        if (query.state.status === "error" && query.state.data !== undefined) {
+            query.setState({ data: undefined, dataUpdatedAt: 0 })
+        }
+    }
+    // Cancel pre-revocation requests, including pending page transitions. Only
+    // mounted, enabled siblings are read again under the current permissions.
+    void client.resetQueries({ queryKey, predicate: query => query.state.status !== "error" })
+    clearWorkspaceSelections(client, id)
+}
+
 export function clearWorkspaceSelections(client: QueryClient, id: string) {
     for (const listener of resetListeners) listener(client, id)
 }

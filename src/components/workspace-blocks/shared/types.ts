@@ -12,6 +12,7 @@ export type TransformDisplay =
     | { state: "pending" | "paused" | "failed" | "confirmation" }
 
 export type QueryInspection = {
+    query?: WorkspaceQuery
     sourceName?: string
     read: (signal: AbortSignal) => Promise<QueryDetails>
     secondary?: { label: string; read?: QueryInspection["read"]; note?: string }
@@ -37,8 +38,8 @@ export type BlockResult = {
     updatedAt?: number
     /** Only an enabled, saved component can schedule reads. Not part of the workspace document. */
     autoRefreshKey?: string
-    refresh: () => void
-    failure?: { message: string; retryable: boolean; transient?: boolean }
+    refresh: (trigger?: "automatic") => void
+    failure?: { message: string; guidance?: string; retryable: boolean; transient?: boolean }
 }
 
 export type QueryBlockProps<T extends Exclude<BlockType, "placeholder">> = {

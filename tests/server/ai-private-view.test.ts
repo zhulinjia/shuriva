@@ -12,6 +12,7 @@ import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput, scriptedDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
+import { detailRequest, initialTemplate, templateRequest } from "../../src/components/create/business-template.js"
 
 const chart = { id: "trend", title: "每日注册人数", type: "chart", chartType: "line", xField: "day", yField: "users", queryId: "days" }
 const list = { id: "list", title: "原用户列表", type: "table", queryId: "people" }
@@ -147,6 +148,24 @@ function childOf(document: Document, ownerId: string) {
     assert.ok(query)
     return { child, query, view: child.subview }
 }
+
+test("the trend template creates a standalone chart before the next request compiles its point drawer", async t => {
+    const { source, initial, id, edit, read } = await setup(t)
+    const instruction = templateRequest({ ...initialTemplate, period: "thisYear" })
+    const trend = await scriptedDraft(source, { instruction, datasourceIds: [id] }, "create", () => ({
+        version: 2, title: "每日注册人数",
+        queries: [{ ...initial.queries[0], filters: [], aggregates: [{ fn: "countDistinct", field: "id", as: "users" }] }],
+        components: [{ ...chart, time: { range: "thisYear", unit: "day" } }],
+    }), "records")
+    assert.equal(trend.components.length, 1)
+    const next = draft(await edit(trend, detailRequest("users"), { ...point, fields: ["id"] }))
+    const { child, view } = childOf(next, chart.id)
+    assert.equal(view.mode, "drawer")
+    assert.deepEqual(next.components[0], trend.components[0])
+    const link = { componentId: chart.id, value: "2026-01-03", chart: { unit: "day" } }
+    const rows = await read(next, child.id, { link })
+    assert.deepEqual(rows.map((row: { id: number }) => row.id).sort(), [1, 3])
+})
 
 test("explicit child targeting exposes just the child and reattaches it without rewriting its chart or sibling list", async t => {
     const { initial, source, id, edit } = await setup(t)

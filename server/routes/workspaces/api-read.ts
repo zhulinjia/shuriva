@@ -1,3 +1,4 @@
+import { logTarget } from "../../http/workspace-log.js"
 import type { FastifyRequest, FastifyReply } from "fastify"
 import { apiComponentRequestSchema, apiPageResultSchema } from "../../../shared/schemas/api-workspace.js"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "../../../shared/schemas/browser-transform.js"
@@ -9,6 +10,7 @@ import type { WorkspaceService } from "../../workspaces/service.js"
 
 export async function readApiComponent(request: FastifyRequest, reply: FastifyReply, workspaces: WorkspaceService, sessions: SessionService) {
     const input = parseInput(apiComponentRequestSchema, request.body, "请检查接口查询参数。")
+    logTarget(request, input.scope.kind === "draft" ? input.scope.baseline?.id : input.scope.id, "api_read", input.componentId)
     const result = await withRequestSignal(reply, signal => workspaces.apiRead(input, readSessionScope(request), signal,
         request.headers[TRANSFORM_HEADER] === TRANSFORM_PROTOCOL))
     assertSessionCurrent(request, sessions)

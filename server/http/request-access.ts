@@ -11,8 +11,9 @@ export function readSessionScope(request: FastifyRequest) {
     return token ? createHash("sha256").update(token).digest("hex") : undefined
 }
 
-function isAllowedOrigin(request: FastifyRequest, configuredOrigin: string | undefined): boolean {
+function isAllowedOrigin(request: FastifyRequest, configuredOrigin: string | undefined, production: boolean): boolean {
     const origin = request.headers.origin
+    if (production) return !!configuredOrigin && origin === configuredOrigin
     if (!origin) return true
     if (configuredOrigin) return origin === configuredOrigin
     try {
@@ -32,7 +33,7 @@ export function assertSessionCurrent(request: FastifyRequest, sessions: SessionS
 export function registerApiAccess(
     app: FastifyInstance,
     sessions: SessionService,
-    { prefix, loginPath, allowedOrigin }: { prefix: string; loginPath: string; allowedOrigin?: string },
+    { prefix, loginPath, allowedOrigin, production = false }: { prefix: string; loginPath: string; allowedOrigin?: string; production?: boolean },
 ): void {
     const apiRoot = prefix + "/"
     app.addHook("onRequest", async (request, reply) => {
@@ -41,11 +42,18 @@ export function registerApiAccess(
         if (!route?.startsWith(apiRoot) && !request.url.startsWith(apiRoot)) return
         reply.header("Cache-Control", "no-store")
         if (!["GET", "HEAD", "OPTIONS"].includes(request.method)) {
-            if (request.headers["x-shuriva-request"] !== "1" || !isAllowedOrigin(request, allowedOrigin)) {
+            if (request.headers["x-shuriva-request"] !== "1" || !isAllowedOrigin(request, allowedOrigin, production)) {
                 throw new ServiceError("forbidden", "Request origin rejected")
             }
         }
         if (route === loginPath) return
         assertSessionCurrent(request, sessions)
+    })
+    // Body parsing can outlive a session. Recheck before a handler can consume the payload.
+    app.addHook("preHandler", async request => {
+        const route = request.routeOptions.url
+        if (request.body !== undefined && route?.startsWith(apiRoot) && route !== loginPath) {
+            assertSessionCurrent(request, sessions)
+        }
     })
 }

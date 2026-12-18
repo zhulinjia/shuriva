@@ -7,7 +7,7 @@ type Decimal = NonNullable<ReturnType<typeof decimal>>
 type Reading = { units: bigint; index: number }
 
 // Keep every source decimal at the same scale until the final division or rendering step.
-function exact(value: Slot) {
+export function exact(value: Slot) {
     const raw = value.raw ?? value.values[0]
     if (value.values[0] === null) return null
     if (!Number.isFinite(value.values[0])) return undefined

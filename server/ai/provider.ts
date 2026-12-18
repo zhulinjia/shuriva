@@ -1,7 +1,6 @@
-import { createAnthropic } from "@ai-sdk/anthropic"
-import { createDeepSeek } from "@ai-sdk/deepseek"
-import { createOpenAI } from "@ai-sdk/openai"
-import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
+import { finishTurn } from "./tools/finish-turn.js"
+import { createModelRequest, type UsageObserver } from "./model-transport.js"
+import type { ModelPolicy } from "./model-policy.js"
 import type { z } from "zod"
 import {
     APICallError, asSchema, generateText, InvalidToolInputError, JSONParseError, NoObjectGeneratedError, NoOutputGeneratedError, Output,
@@ -19,72 +18,7 @@ import {
 import { confirmModelConnection } from "./tools/confirm-model-connection.js"
 import type { WorkspaceModel, WorkspaceModelOptions } from "./workspace-model.js"
 
-type UsageObserver = (tokens: { inputTokens?: number; outputTokens?: number }) => void
-
-const MAX_RESPONSE_BYTES = 2_000_000
 const CONNECTION_TEST_TIMEOUT_MS = 15_000
-
-function createLanguageModel(config: AiConfig, beforeSend?: WorkspaceModelOptions["beforeSend"]) {
-    let sent = false
-    const settings = {
-        baseURL: config.baseUrl.replace(/\/+$/, ""),
-        apiKey: config.apiKey,
-        fetch(input: RequestInfo | URL, init?: RequestInit) {
-            if (sent || typeof init?.body !== "string") throw aiFailure("ai_invalid_response")
-            sent = true
-            init.signal?.throwIfAborted()
-            beforeSend?.(Buffer.byteLength(init.body, "utf8"))
-            return boundedFetch(input, init)
-        },
-    }
-    switch (config.provider) {
-        case "deepseek":
-            return createDeepSeek(settings).chat(config.model)
-        case "openai":
-            return createOpenAI(settings).chat(config.model)
-        case "anthropic":
-            return createAnthropic(settings).chat(config.model)
-        case "custom":
-            return createOpenAICompatible({ ...settings, name: "shuriva" }).chatModel(config.model)
-    }
-}
-
-/** Both AI operations share response limits and never follow redirects with a credential. */
-async function boundedFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-    const response = await fetch(input, { ...init, redirect: "manual" })
-    if (response.status >= 300 && response.status < 400) {
-        await response.body?.cancel()
-        throw aiFailure("ai_endpoint_redirect")
-    }
-    const reader = response.body?.getReader()
-    if (!reader) return response
-
-    const chunks: Uint8Array[] = []
-    let size = 0
-    try {
-        for (;;) {
-            const chunk = await reader.read()
-            if (chunk.done) break
-            size += chunk.value.length
-            if (size > MAX_RESPONSE_BYTES) {
-                await reader.cancel()
-                throw aiFailure("ai_response_too_large")
-            }
-            chunks.push(chunk.value)
-        }
-    } finally {
-        reader.releaseLock()
-    }
-
-    const headers = new Headers(response.headers)
-    headers.delete("content-length")
-    headers.delete("content-encoding")
-    return new Response(Buffer.concat(chunks).toString("utf8"), {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-    })
-}
 
 /** Inspect only error types and status codes; provider messages can contain secrets. */
 function classifyProviderFailure(error: unknown, signal: AbortSignal): ServiceError {
@@ -112,11 +46,6 @@ function classifyProviderFailure(error: unknown, signal: AbortSignal): ServiceEr
         return aiFailure("ai_invalid_response")
     }
     return aiFailure("ai_connection_failed")
-}
-
-const finishTurn = {
-    description: "结束本轮。text 的 refs 引用事实，evidence 展示已核实的结构，draft 必须引用已通过校验的候选。只使用本轮结果的 ref。question 最多一个，选项可用结果引用加冒号和从零开始的行号定位对象。问题和候选互斥。",
-    inputSchema: finishTurnSchema,
 }
 
 function withCatalog(context: unknown, tools: ToolSet, allowFinish: boolean) {
@@ -170,7 +99,7 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
     readonly #onUsage?: UsageObserver
     readonly modelId: string
 
-    constructor(config: AiConfig, prompt = WORKSPACE_SYSTEM_PROMPT, onUsage?: UsageObserver) {
+    constructor(config: AiConfig, prompt = WORKSPACE_SYSTEM_PROMPT, onUsage?: UsageObserver, private readonly policy?: ModelPolicy) {
         this.#onUsage = onUsage
         this.#config = config
         this.modelId = config.model
@@ -185,18 +114,21 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
         return this.send(context, options, !options.requireCall)
     }
 
-    private async send(context: unknown, { signal, beforeSend, tools }: WorkspaceModelOptions, allowFinish: boolean) {
+    private async send(context: unknown, { signal, beforeSend, tools, onTokens, onDispatch }: WorkspaceModelOptions, allowFinish: boolean) {
         const config = this.#config
         const native = config.provider === "openai" || config.provider === "deepseek"
         const description = allowFinish ? "从 toolCatalog 选择一个工具并提交参数，或用 finish 结束本轮。" : "从 toolCatalog 选择一个工具并提交参数。"
+        const { settleUsage, ...transport } = createModelRequest(config, {
+            policy: this.policy, beforeSend, onDispatch,
+            onUsage: usage => { this.#onUsage?.(usage); onTokens?.(usage) },
+        })
         const request = {
-            model: createLanguageModel(config, beforeSend),
+            ...transport,
             system: this.#prompt,
             prompt: JSON.stringify(native ? context : withCatalog(context, tools, allowFinish)),
             maxRetries: 0,
             abortSignal: signal,
             stopWhen: stepCountIs(1),
-            onStepEnd: ({ usage }: { usage: Parameters<UsageObserver>[0] }) => this.#onUsage?.(usage),
         }
         try {
             let proposal: unknown
@@ -247,20 +179,22 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
         } catch (error) {
             checkToolChoice(error, config.provider)
             throw classifyProviderFailure(error, signal)
+        } finally {
+            settleUsage()
         }
     }
 }
 
 /** The provider can return indexed text only. No query tools or tool executors are registered. */
-export function descriptionGenerator(config: AiConfig): DescriptionGenerator {
+export function descriptionGenerator(config: AiConfig, policy?: ModelPolicy): DescriptionGenerator {
     return async (targets, signal, beforeSend) => {
         const name = "fill_descriptions"
+        const { settleUsage, ...transport } = createModelRequest(config, { policy, beforeSend, maxOutputTokens: 4096 })
         try {
             const result = await generateText({
-                model: createLanguageModel(config, beforeSend),
+                ...transport,
                 system: SOURCE_DESCRIPTIONS_PROMPT,
                 prompt: JSON.stringify({ purpose: "source_descriptions", targets }),
-                maxOutputTokens: 4096,
                 maxRetries: 0,
                 abortSignal: signal,
                 tools: { [name]: { description: "按编号提交中文说明", inputSchema: generatedDescriptionsSchema } },
@@ -273,20 +207,22 @@ export function descriptionGenerator(config: AiConfig): DescriptionGenerator {
             return call.input
         } catch (error) {
             throw classifyProviderFailure(error, signal)
+        } finally {
+            settleUsage()
         }
     }
 }
 
 /** A connection test has no workspace, catalog, user instruction or tool results. */
-export async function testAiConnection(config: AiConfig, signal?: AbortSignal): Promise<AiConnectionResult> {
+export async function testAiConnection(config: AiConfig, signal?: AbortSignal, policy?: ModelPolicy): Promise<AiConnectionResult> {
     const started = performance.now()
     const deadline = AbortSignal.timeout(CONNECTION_TEST_TIMEOUT_MS)
     const abortSignal = signal ? AbortSignal.any([deadline, signal]) : deadline
+    const { settleUsage, ...transport } = createModelRequest(config, { policy, maxOutputTokens: config.provider === "custom" ? 256 : 2_048 })
     const request = {
-        model: createLanguageModel(config),
+        ...transport,
         system: CONNECTION_TEST_SYSTEM_PROMPT,
         prompt: JSON.stringify({ purpose: "connection_test" }),
-        maxOutputTokens: config.provider === "custom" ? 256 : 2_048,
         maxRetries: 0,
         abortSignal,
     }
@@ -312,6 +248,8 @@ export async function testAiConnection(config: AiConfig, signal?: AbortSignal): 
     } catch (error) {
         if (ToolChoiceViolationError.isInstance(error)) throw aiFailure("ai_invalid_response")
         throw classifyProviderFailure(error, abortSignal)
+    } finally {
+        settleUsage()
     }
     return { ok: true, provider: config.provider, model: config.model, elapsedMs: Math.round(performance.now() - started) }
 }

@@ -2,7 +2,7 @@ import { createClientId } from "@/lib/client-id"
 import type { ModelChoice } from "../ai/use-ai-model-selection"
 import type { ResumeContext } from "./use-assistant-context"
 
-export type CreationInput = { prompt: string; sourceIds: string[]; choice?: ModelChoice; context?: ResumeContext; subject?: string }
+export type CreationInput = { draftId?: string; prompt: string; sourceIds: string[]; choice?: ModelChoice; context?: ResumeContext; subject?: string }
 
 export type Instructions = ReadonlyMap<string | null, string>
 
@@ -23,6 +23,7 @@ export class WorkspaceInputs {
         const pending = this.pendingTable
         if (!pending || pending.key !== key) return this.creation
         return {
+            draftId: pending.key,
             prompt: this.creation.prompt,
             subject: pending.table,
             sourceIds: [pending.sourceId],

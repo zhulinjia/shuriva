@@ -1,4 +1,5 @@
 import { lazy, Suspense, useState, type CSSProperties } from "react"
+import { explainTrend } from "./trend"
 import { describeChart } from "../shared/query-description"
 import { BlockIssue } from "../shared/block-status"
 import type { ChartProps } from "./chart-block"
@@ -62,11 +63,16 @@ export default function WorkspaceChart({ component, time, window, today, partial
     count: number
     select?: (index: number) => void
 }) {
+    const trend = explainTrend(component, plot, window, partial)
     return (
         <figure style={plotStyle(component, expanded)} className="min-w-0 space-y-3 p-4 max-[880px]:p-3">
             <figcaption className="text-caption text-muted-foreground wrap-anywhere">{describeChart(component)}
                 {component.appearance?.unit && " · 单位 " + component.appearance.unit}</figcaption>
             <Visual select={select} partial={partial} key={JSON.stringify([plot.metrics, component.appearance?.legend])} plot={plot} component={component} />
+            {trend && <details className="text-caption tabular-nums wrap-anywhere" data-chart-trend="">
+                <summary className="cursor-pointer font-medium">{trend.headline}</summary>
+                <p className="mt-1 leading-5 text-muted-foreground">{trend.basis}</p>
+            </details>}
             {plot.summary && <p data-analysis-summary="" className="text-label tabular-nums wrap-anywhere">{plot.summary}</p>}
             {plot.note && <p role="status" className="text-caption text-muted-foreground">{plot.note}</p>}
             {component.appearance?.labels && plot.slots.length > 50 &&

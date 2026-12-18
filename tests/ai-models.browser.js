@@ -1,3 +1,5 @@
+import { openWorkspaceCreation } from "./fixtures/workspace-navigation.js"
+
 export default async function aiModelsRegression(page, origin) {
     const context = await page
         .context()
@@ -223,7 +225,7 @@ export default async function aiModelsRegression(page, origin) {
             generated.push(route.request().postDataJSON())
             await route.continue()
         })
-        await view.getByRole("button", { name: "创建工作台", exact: true }).first().click()
+        await openWorkspaceCreation(view)
         await view.getByRole("textbox", { name: "描述你想完成的业务任务", exact: true }).fill("查看记录")
         const chooser = view.getByLabel("生成模型", { exact: true })
         await chooser.selectOption(JSON.stringify({ provider: "custom", serviceId, modelId: "test-model" }))
@@ -262,7 +264,7 @@ export default async function aiModelsRegression(page, origin) {
         await view.getByText("配置已保存。", { exact: true }).waitFor()
         const changed = await readActive()
         assert(changed.defaultModel === "test-model", "Disabling the default must choose another enabled model")
-        await view.getByRole("button", { name: "创建工作台", exact: true }).first().click()
+        await openWorkspaceCreation(view)
         await chooser.waitFor()
         assert(
             !(await chooser.locator("option").allTextContents()).some((text) => text.includes("test-alt-model")),

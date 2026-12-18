@@ -1,3 +1,4 @@
+import { logTarget } from "../../http/workspace-log.js"
 import type { FastifyRequest } from "fastify"
 import { apiCancelSchema } from "../../../shared/schemas/api-action.js"
 import type { SessionService } from "../../auth/session.js"
@@ -11,6 +12,6 @@ export async function cancelApiAction(request: FastifyRequest, actions: Applicat
     assertSessionCurrent(request, sessions)
     const actor = readSessionScope(request)
     if (!actor) throw new ServiceError("unauthorized", "请重新登录。")
-    await actions.cancel(input, actor)
+    logTarget(request, actions.cancel(input, actor))
     return { ok: true }
 }

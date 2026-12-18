@@ -1,3 +1,4 @@
+import { useDraftLog } from "./draft-log"
 import type { TransformProposal } from "@shared/schemas/transform-access"
 import { createClientId } from "@/lib/client-id"
 import { useLayoutEffect, useRef, useState } from "react"
@@ -5,10 +6,12 @@ import type { AssistantBlock, AssistantTurn } from "@shared/schemas/assistant-tu
 import { submitAssistantTurn } from "@/services/api/ai"
 import { ApiError } from "@/services/api/http"
 
-export type SubmittedTurn = Omit<AssistantTurn, "requestId">
-export type AssistantReply = { requestId: string; traceId: string; instruction: string; blocks: AssistantBlock[] }
+export type SubmittedTurn = Omit<AssistantTurn, "requestId" | "conversationId">
+export type AssistantReply = { conversationId?: string; requestId: string; traceId: string; instruction: string; blocks: AssistantBlock[] }
 
-export function useAssistantTurn(scope: string) {
+export function useAssistantTurn(scope: string, initialConversation?: string) {
+    const draft = useDraftLog()
+    const thread = useRef(initialConversation)
     const pending = useRef<AbortController | null>(null)
     const [state, setState] = useState<{ scope: string; requestId: string; failure?: ApiError } | null>(null)
     if (state && state.scope !== scope) setState(null)
@@ -31,12 +34,13 @@ export function useAssistantTurn(scope: string) {
         const request = new AbortController()
         pending.current = request
         const requestId = createClientId()
+        const conversationId = thread.current ??= createClientId()
         setState({ scope, requestId })
         try {
-            const { blocks, traceId, proposal } = await submitAssistantTurn({ requestId, ...input }, request.signal)
+            const { blocks, traceId, proposal } = await submitAssistantTurn({ requestId, conversationId, ...input }, request.signal, draft.id)
             if (pending.current !== request) return
             setState(null)
-            onComplete({ requestId, traceId, instruction: input.instruction, blocks }, proposal)
+            onComplete({ requestId, traceId, conversationId, instruction: input.instruction, blocks }, proposal)
         } catch (error) {
             if (pending.current !== request || request.signal.aborted) return
             if (error instanceof ApiError && error.assistant?.action === "refresh") invalidate()
@@ -51,6 +55,7 @@ export function useAssistantTurn(scope: string) {
         processing, submit, cancel,
         pendingRequestId: processing ? state.requestId : undefined,
         reset: () => setState(null),
+        newConversation: () => { draft.restart?.(); thread.current = undefined; setState(null) },
         action: failure?.assistant?.action,
         diagnostic,
         error: failure ? (diagnostic && failureHints[diagnostic.code]) || failure.message : null,

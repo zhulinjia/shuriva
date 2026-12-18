@@ -24,7 +24,7 @@ export function QueryInspector({ title, result }: { title: string; result: Block
             </SheetHeader>
             <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 text-sm">
                 {open && ready && <Suspense fallback={<p role="status">正在读取查询详情…</p>}>
-                    <Statements inspection={inspection} key={result.updatedAt} />
+                    <Statements result={result} inspection={inspection} key={result.updatedAt} />
                 </Suspense>}
             </div>
         </SheetContent>

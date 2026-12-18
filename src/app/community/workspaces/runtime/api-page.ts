@@ -13,13 +13,17 @@ type Read = {
     cursors: string[]
 }
 
+function apiScope({ scope, document }: QueryContext): ApiComponentRequest["scope"] {
+    if (scope.kind === "draft") return { kind: "draft", baseline: scope.baseline, document }
+    return scope.kind === "version" ? { kind: "version", ...scope.version } : { kind: "saved", ...scope.version }
+}
+
 // Inputs, opaque cursors and results belong to a single mounted component. No URL, shared cache or persistent storage.
 export function useApiPage(context: QueryContext, componentId: string, capability: ApiCapability, maxSize: number, filled: boolean) {
     const client = useQueryClient()
     const { scope, datasourceId } = context
-    const target: ApiComponentRequest["scope"] = scope.kind === "draft"
-        ? { kind: "draft", baseline: scope.baseline, document: context.document }
-        : scope.kind === "version" ? { kind: "version", ...scope.version } : { kind: "saved", ...scope.version }
+    const draftId = scope.kind === "draft" && !scope.baseline ? scope.draftId : undefined
+    const target = apiScope(context)
     function first(params: ApiReadParams, automatic = false): Read {
         return { request: { scope: target, params, componentId, automatic }, index: 1, cursors: [] }
     }
@@ -43,7 +47,7 @@ export function useApiPage(context: QueryContext, componentId: string, capabilit
         // Defer the first dispatch so an immediately discarded render cannot issue an external request.
         const timer = window.setTimeout(async () => {
             try {
-                const data = await readApiComponent(pending.request, signal)
+                const data = await readApiComponent(pending.request, signal, draftId)
                 if (!signal.aborted) display({ read: pending, data })
             } catch (problem) {
                 if (signal.aborted) return
@@ -60,7 +64,7 @@ export function useApiPage(context: QueryContext, componentId: string, capabilit
             }
         }, 0)
         return () => { window.clearTimeout(timer); controller.abort() }
-    }, [pending, client, datasourceId])
+    }, [pending, client, datasourceId, draftId])
 
     const data = page?.data
     const current = page?.read

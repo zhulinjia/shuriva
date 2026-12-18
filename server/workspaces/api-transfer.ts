@@ -1,3 +1,4 @@
+import { getWorkspacePrimaryKey } from "../../shared/datasource-metadata.js"
 import {
     apiRecordRequestSchema, apiRecordsSchema, apiTransferSchema, type ApiPrepare, type ApiRecordRequest, type ApiRecords,
 } from "../../shared/schemas/api-action.js"
@@ -16,7 +17,7 @@ import type { DatasourceService } from "../datasources/service.js"
 import { ServiceError } from "../errors.js"
 import type { Storage } from "../storage.js"
 import { assertReadEnabled } from "./bindings.js"
-import { getWorkspaceComponentBinding, getWorkspacePrimaryKey, validateWorkspaceComponentBinding } from "./runtime-validation.js"
+import { getWorkspaceComponentBinding, validateWorkspaceComponentBinding } from "./runtime-validation.js"
 
 const lifetime = 5 * 60_000
 type FieldType = ApiInput["type"]

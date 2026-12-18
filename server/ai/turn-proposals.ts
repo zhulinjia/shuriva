@@ -30,7 +30,9 @@ export async function reviewProposal(
         const rule = ruleProposalSchema.parse(args)
         await scope.assertStructureCurrent(signal)
         check()
-        return { kind: "finish", block: { kind: "text", refs: [], text: `建议将 ${[rule.tableName, rule.field].filter(Boolean).join(".")} 的「${rule.label}」定义为${rule.description}。尚未保存，请在数据源的业务规则中核对后确认。` } }
+        return { kind: "finish", block: { kind: "text", refs: [], privateContext: true,
+            ruleProposal: { ...rule, ...scope.ruleOrigin(rule.sourceId, rule.tableName) },
+            text: "请核对这条业务规则，确认后才会保存到数据源。" } }
     }
     if (tool === "validate_query" && result.ok) {
         const { sourceId, sql } = proposeSqlSchema.parse(args)

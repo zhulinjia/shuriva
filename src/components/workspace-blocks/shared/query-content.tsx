@@ -53,10 +53,13 @@ export function WorkspaceQueryDescription({ query, fieldLabels, unit }: {
 
 export function WorkspaceReadError({ result, retained }: { result: BlockResult; retained?: boolean }) {
     if (!result.failure) return null
-    const { message, retryable } = result.failure
+    const { message, guidance, retryable } = result.failure
     return (
         <div className="flex flex-wrap items-center gap-2 p-5 text-sm text-destructive" role="alert">
-            <span>{message}</span>
+            <div className="min-w-0 wrap-anywhere">
+                <p>{message}</p>
+                {guidance && <p className="mt-1 text-muted-foreground">{guidance}</p>}
+            </div>
             {retained && <span>更新失败，仍显示上次结果，仅供查看。</span>}
             {retryable && (
                 <Button type="button" size="sm" variant="outline" disabled={result.refreshing} onClick={() => result.refresh()}>

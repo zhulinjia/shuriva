@@ -7,8 +7,11 @@ import Database from "better-sqlite3"
 import { createApplication } from "../dist-server/server/application.js"
 import { createStorage } from "../dist-server/server/storage.js"
 import { workspaceDocumentSchema } from "../dist-server/shared/schemas/workspace.js"
+import { capacityCheck, observeJobs } from "./workspace-capacity.mjs"
 
-const rowsPerSource = 100_000
+const mode = process.argv[2]
+assert.ok([undefined, "--capacity", "--soak"].includes(mode) && process.argv.length <= 3, "Unknown load scenario")
+const rowsPerSource = mode ? 1_000_000 : 100_000
 const pageSize = 50
 const cards = Array.from({ length: 36 }, (_, i) => ({ id: "c" + i, queryId: "a", type: "count", title: "Total" }))
 
@@ -54,7 +57,7 @@ async function checkPage(read, origin, state, direction, offset) {
     assert.deepEqual(result, { rows, hasMore: offset + pageSize < rowsPerSource / 2 })
 }
 
-// Only the compiled SQLite adapter starts workers in these batches. Count exits as well as starts.
+// Only the compiled SQLite adapter starts processes in these batches. Count exits as well as starts.
 async function measure(batch, run) {
     let started = 0
     let active = 0
@@ -65,11 +68,11 @@ async function measure(batch, run) {
         worker.once("exit", () => { active-- })
     }
     const start = performance.now()
-    process.on("worker", onWorker)
+    const stop = observeJobs(onWorker)
     try {
         await run()
     } finally {
-        process.off("worker", onWorker)
+        stop()
     }
     const elapsedMs = Math.round(performance.now() - start)
     assert.equal(active, 0, batch + " left workers running")
@@ -95,11 +98,13 @@ async function checkQueue(sources, a, b) {
     assert.equal(schema.tables[0].name, "records")
 }
 
-async function checkLoad(directory, { sources, workspaces }) {
+async function checkLoad(directory, application) {
+    const { sources, workspaces } = application
     const a = await seed(directory, sources, "a")
     const b = await seed(directory, sources, "b")
     const saved = await workspaces.create(documentFor([a, b]))
     const read = (id, params) => workspaces.queryResult(saved.id, saved.revision, id, params, { sessionScope: "load", pageInfo: true })
+    if (mode) return capacityCheck({ directory, application, saved, read, checkPage, rowsPerSource, soak: mode === "--soak" })
 
     const shared = await measure("36 shared counts", async () => {
         const results = await Promise.all(cards.map(({ id }) => read(id)))
@@ -142,7 +147,7 @@ try {
         try {
             await checkLoad(directory, application)
         } finally {
-            await application.sources.close()
+            await application.close()
         }
     } finally {
         storage.close()

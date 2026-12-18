@@ -1,4 +1,5 @@
-import type { DatasourceColumn, DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
+import { getWorkspacePrimaryKey } from "../../shared/datasource-metadata.js"
+import type { DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import { datasourceFieldType } from "../datasources/field-capabilities.js"
 import { isApiEngine } from "../../shared/schemas/datasource.js"
 import { supportsWorkspaceControl } from "../../shared/workspace-controls.js"
@@ -38,12 +39,6 @@ export type WorkspaceBindingSources = ReadonlyMap<string, WorkspaceBindingSource
 export function resolveBindingTable(query: WorkspaceQuery, source: WorkspaceBindingSource) {
     if (query.sql && source.resolveSavedSql) return source.resolveSavedSql(query)
     return resolveQueryTable(query, source.tables, source.engine, source.relations, source.reservedLookupNames?.get(query.table), "", source.access)
-}
-
-export function getWorkspacePrimaryKey(table: DatasourceTable): DatasourceColumn | undefined {
-    if (table.kind === "view") return undefined
-    const keys = table.columns.filter((column) => column.primaryKeyPosition)
-    return keys.length === 1 && keys[0]?.primaryKeyPosition === 1 && keys[0].nullable !== true ? keys[0] : undefined
 }
 
 export function validateQueryBinding(query: WorkspaceQuery, sources: WorkspaceBindingSources, countFilters?: WorkspaceQuery["filters"], binding?: ComponentBinding) {

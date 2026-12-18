@@ -43,6 +43,26 @@ function fixture(entries: Map<string, DatasourceSchema>) {
     return { sources, reads, evidence: new AssistantEvidence(sources) }
 }
 
+test("catalog lookup checks authorized database columns and descriptions, without promoting columns into evidence", () => {
+    const context = {
+        sources: [{ id, tables: [{ name: "ledger" }] }, { id: other, tables: [{ name: "other" }] }],
+        getDataset: (sourceId: string, name: string) => {
+            assert.equal(sourceId, id)
+            return { name, engine: "mysql" as const, relations: [], warnings: [], columns: [
+                { name: "receiptNo", type: "TEXT", description: "凭证号码" },
+                { name: "hiddenNote", type: "TEXT", description: "restricted-note",
+                    capabilities: { read: false, filter: false, sort: false, masked: true, aggregate: true } },
+            ] }
+        },
+    }
+    for (const [search, matches] of [["RECEIPTNO", 1], ["凭证", 1], ["restricted-note", 0], ["unavailable", 0]] as const) {
+        const result = listDatasets.execute({ sourceId: id, search }, context)
+        assert.ok(result.ok)
+        assert.equal(result.data.datasets.length, matches)
+        assert.doesNotMatch(JSON.stringify(result.data), /receiptNo|凭证号码|restricted-note|hiddenNote/)
+    }
+})
+
 test("the first page offers scoped name hints for later matches without adding any evidence rows", () => {
     const tables = Array.from({ length: 23 }, (_, i) => ({ name: "event" + i }))
     tables.push({ name: "entity" }, { name: "unrelated" })

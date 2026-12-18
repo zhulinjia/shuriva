@@ -1,5 +1,5 @@
 import Database from "better-sqlite3"
-import { parentPort, workerData } from "node:worker_threads"
+import { receiveJob, finishJob } from "../sqlite-ipc.js"
 import { ServiceError } from "../../errors.js"
 import { assertFileRelations, previewFileRelation } from "./relations.js"
 import type { SnapshotJob } from "./snapshot.js"
@@ -28,8 +28,8 @@ async function execute(job: SnapshotJob) {
 }
 
 try {
-    parentPort?.postMessage({ result: await execute(workerData as SnapshotJob) })
+    finishJob({ result: await execute(await receiveJob<SnapshotJob>()) })
 } catch (error) {
     const safe = error instanceof ServiceError ? error : new ServiceError("unavailable", "文件数据源暂时无法读取或更新。")
-    parentPort?.postMessage({ error: { code: safe.code, message: safe.message, reason: safe.reason } })
+    finishJob({ error: { code: safe.code, message: safe.message, reason: safe.reason } })
 }

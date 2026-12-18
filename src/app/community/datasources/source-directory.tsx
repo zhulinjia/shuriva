@@ -3,7 +3,7 @@ import { useQuery, type UseQueryResult } from "@tanstack/react-query"
 import { ArrowUpRight, Trash2, Database, LayoutDashboard, Plus, RefreshCw, Search, Settings2 } from "lucide-react"
 import { Link } from "react-router"
 import { labelSources } from "@shared/datasource-labels"
-import type { DatasourcePreferences } from "@shared/schemas/datasource-metadata"
+import type { MetadataDraft } from "./source-metadata"
 import { isApiEngine, type ListedDatasource, type PublicDatasource } from "@shared/schemas/datasource"
 import type { WorkspaceSummary } from "@shared/schemas/workspace-summary"
 import { EngineMark } from "@/components/datasources/engine-mark"
@@ -23,7 +23,7 @@ import { ConnectionSheet, ConnectionStatus } from "./connection-sheet"
 type Props = {
     sources: UseQueryResult<ListedDatasource[]>
     created?: { id: string; message: string }
-    drafts: Record<string, DatasourcePreferences>
+    drafts: Record<string, MetadataDraft>
     connectionDirty: boolean
     disabled: boolean
     onRemoved: (id: string) => void

@@ -7,7 +7,7 @@ import { browserSession } from "@/services/api/session-lifecycle"
 import { readWorkspaceTotal } from "@/services/api/workspaces"
 import { workspaceResultsKey } from "../../queries"
 import { useDisplayedPage } from "./use-displayed-page"
-import { inspectionReader, useScopeFailure, useWorkspaceComponent, type QueryContext } from "./use-workspace-component"
+import { inspectionReader, scopeRejected, useScopeFailure, useWorkspaceComponent, type QueryContext } from "./use-workspace-component"
 
 // Page size and order change which rows are shown, never which rows match.
 function matchingParams({ controls, parent, link, table }: WorkspaceRuntimeParams): WorkspaceRuntimeParams {
@@ -39,7 +39,8 @@ function usePageTotal(
     const count = useQuery({
         queryKey: key,
         queryFn: ({ signal }) => readWorkspaceTotal(context, componentId, filters, signal),
-        enabled: ready && read.hasMore,
+        // Reauthorizing the page after a denied total must not re-enable that same failed count.
+        enabled: query => ready && read.hasMore && !scopeRejected(query.state.error),
         staleTime: Infinity,
         gcTime: 0,
         retry: false,
@@ -113,9 +114,9 @@ export function useTablePage(context: QueryContext, componentId: string, params:
                 pending: result.pending || emptyPage, refreshing: result.refreshing || emptyPage,
                 failure: result.pending ? undefined : result.failure,
             }),
-            refresh() {
+            refresh(trigger?: "automatic") {
                 resetCount()
-                result.refresh()
+                result.refresh(trigger)
             },
         },
         displayed: previous?.params ?? params,

@@ -11,11 +11,11 @@ import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { workspaceQueryPageSchema, workspaceQueryResultSchema } from "../../shared/schemas/workspace-results.js"
 import { createFixture, documentFor, tablePreview, TEST_PASSWORD, TEST_USERNAME, WRITE_HEADERS } from "./fixture.js"
 
-test("assistant turns allow no source for questions and cap selections at ten", () => {
+test("every assistant turn requires one to ten selected sources", () => {
     const ids = Array.from({ length: 11 }, () => randomUUID())
     const accepts = (count: number) => assistantTurnSchema.safeParse(assistantInput({ instruction: "查看订单", datasourceIds: ids.slice(0, count) })).success
     assert.equal(MAX_ASSISTANT_DATASOURCES, 10)
-    assert.equal(accepts(0), true)
+    assert.equal(accepts(0), false)
     assert.equal(accepts(1), true)
     assert.equal(accepts(10), true)
     assert.equal(accepts(11), false)

@@ -1,3 +1,4 @@
+import { logTarget } from "../../http/workspace-log.js"
 import type { SessionService } from "../../auth/session.js"
 import { readSessionScope } from "../../http/request-access.js"
 import { readWorkspacePage } from "./read-page.js"
@@ -12,6 +13,7 @@ export async function runWorkspaceQuery(request: FastifyRequest, reply: FastifyR
     transforms: TransformAccess) {
     const { id } = parseInput(idParamsSchema, request.params, "Invalid workspace")
     const { componentId, revision, params } = parseInput(queryWorkspaceSchema, request.body, "无效的工作台运行参数。")
+    logTarget(request, id, request.headers["x-shuriva-page-info"] === "total" ? "total" : "rows", componentId)
     return readWorkspacePage(request, reply, sessions, (options) => workspaces.queryResult(id, revision, componentId, params, {
         ...options, sessionScope: readSessionScope(request), transformProtocol: request.headers[TRANSFORM_HEADER] === TRANSFORM_PROTOCOL,
     }), transforms, { kind: "saved", baseline: { id, revision } })

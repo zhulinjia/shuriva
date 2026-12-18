@@ -12,12 +12,21 @@ import { WorkspaceAssistant } from "../server/ai/service.js"
 import { selectConfig } from "../server/ai/settings-policy.js"
 import { createApplication, type Application } from "../server/application.js"
 import { ServiceError } from "../server/errors.js"
-import { createStorage, openStorageReadOnly } from "../server/storage.js"
+import { createStorage } from "../server/storage.js"
+import { readInstanceConfiguration } from "../server/operations/read-instance.js"
 import { AI_PROVIDER_PRESETS } from "../shared/ai-settings.js"
 import { assistantTurnSchema, type AssistantTurn } from "../shared/schemas/assistant-turn.js"
 import { assistantInput, turnOptions } from "./fixtures/assistant-input.js"
 import { createWorkspacePromptCases, type WorkspacePromptEvalCase } from "./workspace-prompt-eval-cases.js"
 import { createWorkspaceToolboxCases } from "./workspace-toolbox-eval-cases.js"
+import { createReleaseCases, type ReleaseCase } from "./release-cases.js"
+import { prepareRelease, type ReleaseObservation } from "./release-score.js"
+
+function requestFor(sample: WorkspacePromptEvalCase | ReleaseCase, model?: AssistantTurn["aiModel"]) {
+    const turn = assistantInput(sample.input, model)
+    if ("continuation" in sample) turn.continuation = sample.continuation
+    return assistantTurnSchema.parse(turn)
+}
 
 class EvaluationInputError extends Error {}
 
@@ -29,19 +38,15 @@ type Target = {
 
 function savedSettings(directory: string) {
     try {
-        const storage = openStorageReadOnly(directory)
-        try {
-            return readConfiguration(storage)
-        } finally {
-            storage.close()
-        }
+        return readInstanceConfiguration(directory, readConfiguration)
     } catch {
         throw new EvaluationInputError("无法只读打开指定的 Shuriva 验收配置目录。")
     }
 }
 
-function evaluationTarget(directory?: string, serviceId?: string, model?: string): Target {
+function evaluationTarget(directory?: string, serviceId?: string, model?: string, deepseek = false): Target {
     if (!directory) {
+        if (deepseek) throw new EvaluationInputError("请指定 DeepSeek 验收配置目录。")
         const preset = AI_PROVIDER_PRESETS.openai
         const apiKey = process.env.OPENAI_API_KEY?.trim()
         if (!apiKey || serviceId) throw new EvaluationInputError("请指定 --config-dir 选择验收实例，或配置 OPENAI_API_KEY。")
@@ -54,13 +59,17 @@ function evaluationTarget(directory?: string, serviceId?: string, model?: string
     }
 
     const state = savedSettings(directory)
-    const id = serviceId ?? state.activeServiceId
+    const matches = Object.keys(state.profiles).filter(key => state.profiles[key]?.provider === "deepseek")
+    const id = serviceId ?? (deepseek && matches.length === 1 ? matches[0] : state.activeServiceId)
     const profile = id && Object.hasOwn(state.profiles, id) && state.profiles[id]
     if (!id || !profile) throw new EvaluationInputError("验收实例没有指定的服务，请核对 --service-id。")
     const selection = {
         provider: profile.provider, serviceId: id, modelId: model ?? profile.defaultModel, serviceRevision: profile.revision,
     }
     const config = selectConfig(state, selection)
+    if (deepseek && (profile.provider !== "deepseek" || new URL(config.baseUrl).origin !== "https://api.deepseek.com")) {
+        throw new EvaluationInputError("未选中官方 DeepSeek 服务。")
+    }
     return {
         config,
         selection,
@@ -92,7 +101,7 @@ async function evaluateCase(
     { sources, workspaces }: Application,
     target: Target,
     prompt: ReturnType<typeof loadPrompt>,
-    sample: WorkspacePromptEvalCase,
+    sample: WorkspacePromptEvalCase | ReleaseCase,
     run: number,
 ) {
     const started = performance.now()
@@ -110,42 +119,72 @@ async function evaluateCase(
     let usage: import("../server/ai/turn-loop.js").TurnUsage | undefined
     let kinds: string[] = []
     let rejections = 0
+    const rejected = new Set<string>()
+    let check: string | undefined
+    let components: string[] | undefined
     let failure: string | undefined
     try {
-        const blocks = await assistant.turn(assistantInput(sample.input, target.selection), {
+        const blocks = await assistant.turn(requestFor(sample, target.selection), {
             ...turnOptions,
             assertCurrent: target.assertCurrent,
             onUsage(stats) { usage = stats },
             onToolEvent({ tool, code, elapsedMs }) { tools.push({ tool, code, elapsedMs }) },
-            onDraftRejected() { rejections++ },
+            onDraftRejected(issues) {
+                rejections++
+                for (const issue of issues) rejected.add(issue.code + "/" + issue.path.join("/"))
+            },
         })
         kinds = blocks.map(({ kind }) => kind)
         const draft = blocks.find((block) => block.kind === "draft")
         if ("verifyAnswer" in sample) {
-            assert.ok(!draft && !kinds.includes("question") && !tools.some(({ tool }) => tool === "propose_workspace"))
+            assert.ok(!draft && !tools.some(({ tool }) => tool === "propose_workspace"))
+            if (!("category" in sample)) assert.ok(!kinds.includes("question"))
             sample.verifyAnswer(blocks)
         } else {
             assert.ok(draft)
+            components = draft.document.components.map(b => b.type)
             assert.equal(draft.mode, sample.input.current ? "edit" : "create")
             const saved = await workspaces.create(draft.document)
             const reopened = workspaces.requireWorkspace(saved.id)
-            assert.deepEqual(reopened.document, draft.document)
+            // Persistence uses JSON, which omits optional object keys set to undefined.
+            assert.deepEqual(JSON.parse(JSON.stringify(reopened.document)), JSON.parse(JSON.stringify(draft.document)))
             await sample.verify(reopened.document, blocks)
         }
         prompt.passed++
     } catch (error) {
         // Only continue after an evaluable reply. Stop immediately on connection,
         // authentication or service changes instead of multiplying failed requests.
-        if (error instanceof AssertionError) failure = "unexpected_result"
-        else if (error instanceof ServiceError && error.reason && /^ai_(invalid_|unconfirmed_|tool_budget|no_progress)/.test(error.reason)) {
+        if (error instanceof AssertionError) {
+            failure = "unexpected_result"
+            check = error.stack?.match(/(?:release-[a-z-]+|workspace-prompt-eval)\.ts:\d+/)?.[0]
+        }
+        else if (error instanceof ServiceError && error.reason && /^ai_(invalid_|unconfirmed_|tool_budget|no_progress|query_|timeout)/.test(error.reason)) {
             failure = error.reason
         } else throw error
         prompt.failed++
     }
-    writeResult({
-        ...result, kinds, tools, usage, tokens, rejections, failure, passed: !failure,
-        elapsedMs: Math.round(performance.now() - started),
-    })
+    const elapsedMs = Math.round(performance.now() - started)
+    const observation = "category" in sample ? {
+        id: sample.id, category: sample.category, holdout: sample.holdout, passed: !failure, elapsedMs,
+        incorrectDraft: !!failure && kinds.includes("draft"),
+    } : undefined
+    writeResult({ ...result, ...observation, kinds, components, tools, usage, tokens, rejections, rejected: [...rejected], check, failure, passed: !failure, elapsedMs })
+    return observation
+}
+
+async function runBatch<T>(items: T[], jobs: number, evaluate: (item: T) => Promise<void>) {
+    let index = 0
+    let stopped = false
+    async function worker() {
+        while (!stopped && index < items.length) {
+            try { await evaluate(items[index++]!) }
+            catch (error) { stopped = true; throw error }
+        }
+    }
+    // All in-flight turns must settle before closing the sources and removing their directory.
+    const results = await Promise.allSettled(Array.from({ length: jobs }, worker))
+    const failed = results.find(result => result.status === "rejected")
+    if (failed) throw failed.reason
 }
 
 async function main() {
@@ -159,10 +198,18 @@ async function main() {
             runs: { type: "string", default: "1" },
             "check-fixtures": { type: "boolean", default: false },
             toolbox: { type: "boolean", default: false },
+            release: { type: "string" },
+            jobs: { type: "string", default: "1" },
+            deepseek: { type: "boolean" },
             case: { type: "string" },
         },
     })
     const runs = Number(values.runs)
+    const jobs = Number(values.jobs)
+    if (!Number.isInteger(jobs) || jobs < 1 || jobs > 8) throw new EvaluationInputError("--jobs 取值为 1 到 8。")
+    if (values.release !== undefined && (values.toolbox || !["all", "sample", "holdout"].includes(values.release))) {
+        throw new EvaluationInputError("--release 支持 all、sample、holdout，不能与 --toolbox 合用。")
+    }
     if (!Number.isSafeInteger(runs) || runs < 1) throw new EvaluationInputError("--runs 必须为正整数。")
     for (const key of ["model", "service-id", "config-dir", "case"] as const) {
         if (values[key] !== undefined && !values[key].trim()) throw new EvaluationInputError(`--${key} 不能为空。`)
@@ -178,35 +225,67 @@ async function main() {
         try {
             const app = createApplication(storage)
             try {
-                const suite = values.toolbox ? "toolbox" : "workflow"
+                const suite = values.release ?? (values.toolbox ? "toolbox" : "workflow")
                 const prepare = values.toolbox ? createWorkspaceToolboxCases : createWorkspacePromptCases
-                const available = await prepare(directory, app.sources)
-                const cases = available.filter(({ id }) => !values.case || id === values.case)
+                const release = values.release
+                    ? prepareRelease(await createReleaseCases(directory, app.sources), values.release)
+                    : undefined
+                const available: (WorkspacePromptEvalCase | ReleaseCase)[] = release?.cases ?? await prepare(directory, app.sources)
+                const requested = new Set(values.case?.split(","))
+                const cases = available.filter(({ id }) => !requested.size || requested.has(id))
+                if (requested.size && cases.length !== requested.size) throw new EvaluationInputError("存在未知用例。")
                 if (!cases.length) throw new EvaluationInputError("找不到指定的评测用例。")
-                for (const sample of cases) assistantTurnSchema.parse(assistantInput(sample.input))
+                let fixturesChecked = 0
+                await runBatch(cases, Math.min(jobs, 3), async sample => {
+                    try {
+                        requestFor(sample)
+                        if ("checkFixture" in sample) {
+                            await sample.checkFixture()
+                            fixturesChecked++
+                        }
+                    } catch {
+                        // Assertions can contain the full response or a diff of returned records.
+                        throw new EvaluationInputError("基准核验失败 " + sample.id)
+                    }
+                })
+                const inputOnly = cases.length - fixturesChecked
+                if (suite !== "workflow" && inputOnly) throw new EvaluationInputError("部分题目缺少基准结果核验。")
                 const code = createHash("sha256")
-                for (const folder of ["../server/ai/", "../shared/schemas/workspace-blocks/"]) {
+                for (const folder of ["../server/", "../shared/", "./"]) {
                     const root = fileURLToPath(new URL(folder, import.meta.url))
                     for (const path of readdirSync(root, { recursive: true, encoding: "utf8" }).sort()) {
-                        if (!/\.(ts|md)$/.test(path) || path.endsWith("workspace-prompt.md")) continue
-                        code.update(folder + path.replaceAll("\\", "/")).update(readFileSync(join(root, path)))
+                        const name = path.replaceAll("\\", "/")
+                        if (folder === "./" && !/^(?:fixtures\/(?:release-|assistant-input|workspace-scenario-data)|release-|workspace-(?:prompt|toolbox)-eval)/.test(name)) continue
+                        if (!/\.(ts|md)$/.test(name) || name.endsWith("workspace-prompt.md")) continue
+                        code.update(folder + name + "\0").update(readFileSync(join(root, path))).update("\0")
                     }
                 }
+                code.update(readFileSync(new URL("../pnpm-lock.yaml", import.meta.url)))
                 const codeSha256 = code.digest("hex")
                 writeResult({
-                    suite, runs, cases: cases.map(({ id }) => id), codeSha256,
+                    suite, runs, count: cases.length, fixturesChecked, inputOnly,
+                    offline: values["check-fixtures"], cases: cases.map(({ id }) => id), codeSha256,
                     prompts: prompts.map(({ variant, sha256 }) => ({ variant, sha256 })),
                 })
                 if (values["check-fixtures"]) return
-                const target = evaluationTarget(values["config-dir"]?.trim(), values["service-id"]?.trim(), values.model?.trim())
+                const target = evaluationTarget(values["config-dir"]?.trim(), values["service-id"]?.trim(), values.model?.trim(), values.deepseek)
                 writeResult({ target: target.selection })
+                const scores = prompts.map((): ReleaseObservation[] => [])
                 for (let run = 1; run <= runs; run++) {
-                    for (const sample of cases) {
-                        for (const prompt of prompts) await evaluateCase(app, target, prompt, sample, run)
-                    }
+                    await runBatch(cases, jobs, async sample => {
+                        for (const [index, prompt] of prompts.entries()) {
+                            const observed = await evaluateCase(app, target, prompt, sample, run)
+                            if (observed) scores[index]!.push(observed)
+                        }
+                    })
                 }
-                writeResult({ totals: prompts.map(({ variant, passed, failed }) => ({ variant, passed, failed })) })
-                if (prompts.some(({ variant, failed }) => variant === "candidate" && failed > 0)) process.exitCode = 1
+                const fullRelease = values.release === "all" && !values.case
+                const totals = prompts.map(({ variant, passed, failed }, i) => ({
+                    variant, passed, failed, release: release?.score(scores[i]!, fullRelease && runs === 1),
+                }))
+                writeResult({ totals })
+                if (totals.some(t => t.variant === "candidate" &&
+                    (fullRelease ? t.release?.status !== "pass" : t.failed > 0))) process.exitCode = 1
             } finally {
                 await app.sources.close()
             }
@@ -219,6 +298,10 @@ async function main() {
 }
 
 main().catch((error: unknown) => {
+    if (process.argv.includes("--check-fixtures") && error instanceof Error) {
+        const location = error.stack?.split("\n").filter(line => /^\s+at .*release-/.test(line)).slice(0, 2)
+        process.stderr.write([error.name, ...location ?? []].join("\n") + "\n")
+    }
     if (error instanceof ServiceError) {
         process.stderr.write(`评测中止（${error.reason ?? error.code}）。${error.message}\n`)
     } else if (error instanceof EvaluationInputError) {

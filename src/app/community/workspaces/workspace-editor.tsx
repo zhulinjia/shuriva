@@ -56,7 +56,8 @@ function useEditor(props: WorkspaceEditorProps) {
     const { saved, initialDocument, initialSourceIds, initialAiModel } = props
     const { onSaved, onDirtyChange } = props
     const [sidebarView, setSidebarView] = useState<"hidden" | "prompt" | "open">(saved ? "hidden" : "prompt")
-    const sidebarCollapsed = sidebarView === "hidden"
+    const [using, setUsing] = useState(false)
+    const sidebarCollapsed = using || sidebarView === "hidden"
     const toggleRef = useRef<HTMLButtonElement>(null)
     const aiModel = useAiModelSelection(initialAiModel, !sidebarCollapsed)
     const sources = useQuery(datasourceListQuery)
@@ -97,12 +98,12 @@ function useEditor(props: WorkspaceEditorProps) {
     useReportPending(session.saving || dialogPending, props.onPendingChange)
 
     const controls = editorControls({
-        draft, dirty, saved: !!saved, busy,
+        draft, dirty, saved: !!saved, busy, using,
         editBlocked: !!editBlocked, editingLocked: session.editingLocked,
     }, session.applyEdit, assistant.documentEdited)
 
     return {
-        session, controls, entries, sourceNames, assistant, scripts, aiModel, editBlocked,
+        session, controls, entries, sourceNames, assistant, scripts, aiModel, editBlocked, using, setUsing,
         sidebarCollapsed, sidebarView, setSidebarView, toggleRef, titleInput, setTitleInput,
         setup, setSetup, setDialogPending, setDialogDirty, discardOpen, setDiscardOpen, overwriteOpen, setOverwriteOpen,
     }
@@ -132,6 +133,9 @@ function EditorCanvas({ editor, saved, onBack, onToggleSidebar }: {
         <div className="@container mx-auto w-full max-w-(--spacing-page) px-4 pb-3 max-[880px]:px-3">
             <WorkspaceEditorToolbar
                 session={session}
+                using={editor.using}
+                onToggleMode={() => editor.setUsing(!editor.using)}
+                modeLocked={busy || session.saving || session.refreshing || session.editingLocked || !!assistant.proposal.current}
                 sourceNames={sourceNames}
                 onLayoutChange={controls.commitComponents && controls.apply}
                 editTarget={assistant.editTarget}
@@ -154,7 +158,7 @@ function EditorCanvas({ editor, saved, onBack, onToggleSidebar }: {
                 <WorkspaceDraftChanges previous={saved.document} draft={draft} sourceNames={sourceNames} />
             )}
             {session.previewDocument ? (
-                <TransformHost value={{ enabled: scripts, commit: session.commitScript,
+                <TransformHost value={editor.using ? null : { enabled: scripts, commit: session.commitScript,
                     candidate: assistant.proposal.current?.checking ? undefined : assistant.proposal.current?.value.candidate,
                     proposalRef: assistant.proposal.current?.value.ref, note: assistant.proposal.current?.note,
                     dismiss: (applied) => assistant.scriptFinished(!!applied),
@@ -171,7 +175,7 @@ function EditorCanvas({ editor, saved, onBack, onToggleSidebar }: {
                     fileSources={entries.filter(s => s.engine === "file").map(s => s.id)}
                     actionsEnabled={controls.actionsEnabled}
                     sourceNames={sourceNames}
-                    editTarget={assistant.editTarget}
+                    editTarget={editor.using ? undefined : assistant.editTarget}
                     commitBlock={controls.commitBlock}
                 />
                 </TransformHost>

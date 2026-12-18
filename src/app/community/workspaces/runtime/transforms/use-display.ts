@@ -1,4 +1,5 @@
 import { PreviewLeases } from "./host"
+import { reportRuntime } from "@/services/api/log-center"
 import { useContext, useLayoutEffect, useState, useSyncExternalStore } from "react"
 import type { TransformDisplay } from "@/components/workspace-blocks/shared/types"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
@@ -21,6 +22,7 @@ export function useTransformDisplay(
     const [permission, setPermission] = useState<string>()
     const register = useContext(PreviewLeases)
     const workspace = scope.kind === "draft" ? scope.baseline?.id : scope.version.id
+    const revision = scope.kind === "draft" ? scope.baseline?.revision : scope.version.revision
     const history = scope.kind === "version"
     const component = document.components.find((item) => item.id === componentId)
     const bindings = component && "transforms" in component ? component.transforms : undefined
@@ -39,6 +41,9 @@ export function useTransformDisplay(
             const target = binding.target
             const publish = (display: TransformDisplay) => {
                 if (controller.signal.aborted) return
+                if (display.state === "failed" && revision && fields.get(target)?.state !== "failed") {
+                    reportRuntime({ id: workspace, revision }, "script_failure", component.id)
+                }
                 fields.set(target, display)
                 setSnapshot({ read, epoch, fields: new Map(fields) })
             }
@@ -48,7 +53,7 @@ export function useTransformDisplay(
             }, controller.signal, publish).catch(() => publish({ state: "failed" }))
         }
         return () => controller.abort()
-    }, [workspace, bindings, component, query, read, rows, epoch, confirmed, history, register])
+    }, [workspace, revision, bindings, component, query, read, rows, epoch, confirmed, history, register])
 
     function confirm(token: string) { setPermission(token) }
 

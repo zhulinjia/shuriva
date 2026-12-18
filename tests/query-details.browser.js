@@ -107,6 +107,13 @@ async function verify(page, origin) {
             for (const param of result.parameters) assert.deepEqual(Object.keys(param), ["type"])
             await dialog.getByText(result.sql, { exact: true }).waitFor()
         }
+        const evidence = by(dialog, "region", "结果核对")
+        if (protectedQuery || mode === "total") assert.equal(await evidence.count(), 0)
+        else {
+            await evidence.waitFor()
+            if (key === "metric") assert.match(await evidence.innerText(), /按 id 求和/)
+
+        }
         assert.doesNotMatch(await dialog.innerText(), sensitive)
         assert.equal(inspections.length, prior + 1)
         assert.equal(reads.length, before, "Inspection must not run another business query")
@@ -165,6 +172,7 @@ async function verify(page, origin) {
     await button(table, "下一页").click()
     await cell("SO-05")
     const data = await inspect("list", "page")
+    assert.match(await by(dialog, "region", "结果核对").innerText(), /还有数据未展示/)
     assert.deepEqual(data.page, { limit: 4, offset: 4, extraRow: true })
     assert.match(data.sql, /ORDER BY .*LIMIT 5 OFFSET 4/i)
     assert.deepEqual(inspections.at(-1).postDataJSON().params.controls, { state: "open" })
@@ -315,6 +323,7 @@ async function verify(page, origin) {
     await closedWithoutSql()
     await table.getByRole("alert").waitFor()
     await block("first").getByRole("alert").waitFor()
+    await block("first").getByText(/核对所用表和字段的读取权限/).waitFor()
     assert.doesNotMatch(await table.innerText(), /SO-0|\bopen\b|\bpaid\b/i)
     assert.equal(await page.getByText("SO-01", { exact: true }).count(), 0)
     assert.equal(inspections.length, attempts + 1)

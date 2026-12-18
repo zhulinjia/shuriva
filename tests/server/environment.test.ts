@@ -20,3 +20,17 @@ test("internal API origins remain disabled without an explicit list", () => {
     applyLocalEnvironment(env, "")
     assert.equal(env.SHURIVA_API_ALLOWED_ORIGINS, "")
 })
+
+test("production and model controls are opt-in, with process settings taking precedence over .env", () => {
+    const env: NodeJS.ProcessEnv = { SHURIVA_AI_ALLOWED_ORIGINS: "", SHURIVA_ORIGIN: "https://app.example.com" }
+    applyLocalEnvironment(env, [
+        "SHURIVA_PRODUCTION=1", "SHURIVA_SECURE_COOKIE=true", "SHURIVA_ORIGIN=https://local.example.com",
+        "SHURIVA_AI_ALLOWED_ORIGINS=https://model.example.com", "SHURIVA_AI_DAILY_REQUESTS=20", "SHURIVA_AI_DAILY_TOKENS=0",
+    ].join("\n"))
+    assert.equal(env.SHURIVA_PRODUCTION, "1")
+    assert.equal(env.SHURIVA_SECURE_COOKIE, "true")
+    assert.equal(env.SHURIVA_ORIGIN, "https://app.example.com")
+    assert.equal(env.SHURIVA_AI_ALLOWED_ORIGINS, "")
+    assert.equal(env.SHURIVA_AI_DAILY_REQUESTS, "20")
+    assert.equal(env.SHURIVA_AI_DAILY_TOKENS, "0")
+})

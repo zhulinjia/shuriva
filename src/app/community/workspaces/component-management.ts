@@ -5,9 +5,14 @@ import { createClientId } from "../../../../shared/client-id.js"
 import { buildMetricQuery } from "../../../../shared/business-metric.js"
 import type { BusinessRule } from "../../../../shared/schemas/source-semantics.js"
 
+import type { WorkspaceTableColumn } from "../../../../shared/schemas/workspace-blocks/table.js"
+import type { Detail } from "./detail-settings.js"
+import { displayName, metricDisplay } from "./business-display.js"
+
 type Component = WorkspaceDocument["components"][number]
 export type ComponentChange = { action: "rename"; title: string } | { action: "duplicate" } | { action: "insert"; form: RecordForm } |
-    { action: "remove" } | { action: "visibility"; hidden: boolean }
+    { action: "sections"; sections: NonNullable<Detail["sections"]>; keyField?: string } |
+    { action: "display"; columns: WorkspaceTableColumn[] } | { action: "remove" } | { action: "visibility"; hidden: boolean }
 
 // Keep the ownership graph independent of component order. A table inside a drawer can own a row detail.
 function descendants(document: WorkspaceDocument, ids: Set<string>) {
@@ -104,6 +109,20 @@ export function manageComponent(input: WorkspaceDocument, id: string, change: Co
         case "remove": remove(document, target); break
         case "duplicate": duplicate(document, target); break
         case "insert": addInsert(document, target, change.form); break
+        case "sections":
+            if (target.type === "detail") target.sections = change.sections
+            else if (target.type === "table" && change.keyField && !target.form?.standalone && !target.rowsFrom) {
+                document.components.push({ id: createClientId(), type: "detail", title: "记录详情", queryId: target.queryId,
+                    rowFrom: { componentId: id, keyField: change.keyField }, sections: change.sections })
+            } else throw new Error("请选择普通表格或详情。")
+            break
+        case "display": {
+            if (target.type !== "table") throw new Error("请先选择表格。")
+            const columns = new Map(target.columns?.map(column => [column.field, column]))
+            for (const column of change.columns) columns.set(column.field, column)
+            target.columns = [...columns.values()]
+            break
+        }
         case "rename":
             target.title = change.title.trim()
             if (!target.title || target.title.length > 120) throw new Error("请填写 1 到 120 个字符的组件名称。")
@@ -122,10 +141,9 @@ export function appendBusinessMetric(document: WorkspaceDocument, rule: Business
         throw new Error("请选择工作台已绑定的数据源。")
     }
     const query = buildMetricQuery(rule, source, createClientId(), daily)
-    const unit = rule.unit ? "（" + rule.unit + "）" : ""
-    const name = rule.label.slice(0, 115 - unit.length) + unit
+    const name = displayName(rule)
     const field = { field: "metricValue", label: name }
-    const ref = { id: createClientId(), queryId: query.id }
+    const ref = { id: createClientId(), queryId: query.id, valueFormat: metricDisplay(rule) }
     const component: Component = daily ? {
         ...ref, type: "chart", title: name + "按日趋势", chartType: "line", xField: "metricDay", yField: field.field,
         fieldLabels: [{ field: "metricDay", label: "日期" }, field],

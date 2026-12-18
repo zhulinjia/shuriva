@@ -40,10 +40,15 @@ function ensureAbsent(path: string) {
     if (lstatSync(path, { throwIfNoEntry: false })) occupied()
 }
 
-/** Publish only a fully checked sibling directory. No deletion or move ever targets an input path. */
-export function withStage(input: string, output: string | undefined, run: (source: string, stage: string) => void) {
+export function existingDirectory(input: string) {
     const source = localPath(input)
     requireDirectory(source)
+    return source
+}
+
+/** Publish only a fully checked sibling directory. No deletion or move ever targets an input path. */
+export function withStage<T>(input: string, output: string | undefined, run: (source: string, stage: string) => T) {
+    const source = existingDirectory(input)
     const target = output === undefined ? undefined : localPath(output)
     const parent = target ? dirname(target) : realpathSync(tmpdir())
     if (nested(source, parent) || target && nested(target, source)) unsafe()
@@ -59,13 +64,14 @@ export function withStage(input: string, output: string | undefined, run: (sourc
         if (dirname(stage) !== parent || identity.dev !== current.dev || identity.ino !== current.ino) unsafe()
     }
     try {
-        run(source, stage)
+        const result = run(source, stage)
         if (target) {
             guard()
             ensureAbsent(target)
             renameSync(stage, target)
             published = true
         }
+        return result
     } finally {
         if (!published) {
             guard()

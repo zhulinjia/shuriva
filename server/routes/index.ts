@@ -1,8 +1,10 @@
+import { logRequests } from "../http/workspace-log.js"
 import type { FastifyInstance } from "fastify"
 import { MAX_IMPORT_REQUEST_BYTES } from "../../shared/file-import-limits.js"
 import { workspaceCreateBodyLimit } from "../http/create-request.js"
 import type { Application } from "../application.js"
 import { registerApiAccess } from "../http/request-access.js"
+import { health } from "./health.js"
 import { prepareRefund } from "./actions/refund-prepare.js"
 import { executeRefund } from "./actions/refund-execute.js"
 import { statusRefund } from "./actions/refund-status.js"
@@ -15,10 +17,16 @@ import { cancelNote } from "./actions/cancel.js"
 import { statusNote } from "./actions/status.js"
 import { readEvidencePage } from "./ai/evidence-page.js"
 import { submitTurn } from "./ai/turn.js"
+import { listLogs } from "./log-center/list.js"
+import { recordRuntime } from "./log-center/runtime.js"
+import { readTrace } from "./ai/read-trace.js"
 import { readTurnDiagnostics } from "./ai/diagnostics.js"
 import { cancelTransform, repairTransform } from "./ai/transform-repair.js"
 import { login } from "./auth/login.js"
 import { logout } from "./auth/logout.js"
+import { revokeOtherSessions } from "./auth/revoke-others.js"
+import { readActivity } from "./instance-activity.js"
+import { recordActivity } from "../http/instance-activity.js"
 import { getSession } from "./auth/session.js"
 import { createFileSource } from "./datasources/create-file-source.js"
 import { createDatasource } from "./datasources/create.js"
@@ -85,19 +93,25 @@ import { statusDatabase } from "./actions/database-status.js"
 import { historyDatabase } from "./actions/database-history.js"
 
 export const API_PREFIX = "/api"
+
+export function registerHealthRoutes(app: FastifyInstance, isReady: Application["isReady"]) {
+    app.get("/health/live", (_request, reply) => health(reply))
+    app.get("/health/ready", (_request, reply) => health(reply, isReady))
+}
 const loginPath = "/auth/login"
 const createWorkspaceOptions = { bodyLimit: workspaceCreateBodyLimit }
 const uploadOptions = { bodyLimit: MAX_IMPORT_REQUEST_BYTES }
 
-function registerDatabaseRoutes(api: FastifyInstance, { database, sessions }: Application) {
+function registerDatabaseRoutes(api: FastifyInstance, { database, sessions, logs }: Application) {
+    const log = logRequests(logs)
     api.post("/database/grant", (request) => grantDatabase(request, { database, sessions }))
-    api.post("/database/authorize", (request) => authorizeDatabase(request, { database, sessions }))
+    api.post("/database/authorize", log("authorize", (request) => authorizeDatabase(request, { database, sessions })))
     api.post("/database/inspect", (request) => inspectDatabase(request, { database, sessions }))
-    api.post("/database/prepare", (request) => prepareDatabase(request, { database, sessions }))
-    api.post("/database/insert-review", (request) => reviewInsert(request, { database, sessions }))
-    api.post("/database/reconcile", (request) => reconcileInsert(request, { database, sessions }))
-    api.post("/database/execute", (request) => executeDatabase(request, { database, sessions }))
-    api.post("/database/cancel", (request) => cancelDatabase(request, { database, sessions }))
+    api.post("/database/prepare", log("db_prepare", (request) => prepareDatabase(request, { database, sessions })))
+    api.post("/database/insert-review", log("db_review", (request) => reviewInsert(request, { database, sessions })))
+    api.post("/database/reconcile", log("db_reconcile", (request) => reconcileInsert(request, { database, sessions })))
+    api.post("/database/execute", log("db_execute", (request) => executeDatabase(request, { database, sessions })))
+    api.post("/database/cancel", log("db_cancel", (request) => cancelDatabase(request, { database, sessions })))
     api.post("/database/status", (request) => statusDatabase(request, { database, sessions }))
     api.get("/workspaces/:id/database-history", (request) => historyDatabase(request, { database, sessions }))
 }
@@ -129,7 +143,8 @@ function registerDatasourceRoutes(api: FastifyInstance, { sources, operations, s
     api.post("/datasources/:id/file-relations/preview", (request) => previewFileRelation(request, sources, sessions))
 }
 
-function registerWorkspaceRoutes(api: FastifyInstance, { workspaces, sessions, transforms, operations, apiTransfers, apiActions, tableExports }: Application) {
+function registerWorkspaceRoutes(api: FastifyInstance, { workspaces, sessions, transforms, operations, apiTransfers, apiActions, tableExports, logs }: Application) {
+    const log = logRequests(logs)
     api.post("/workspaces/display-formula", { bodyLimit: 16 * 1024 },
         (request) => checkDisplayFormula(request, workspaces, sessions))
     api.post("/workspaces/transforms/trial", { bodyLimit: 128 * 1024 },
@@ -144,48 +159,49 @@ function registerWorkspaceRoutes(api: FastifyInstance, { workspaces, sessions, t
         (request) => transformSource(request, transforms, sessions))
     api.get("/workspaces", (request) => listWorkspaces(request, workspaces))
     api.get("/workspaces/trash", (request) => listWorkspaces(request, workspaces, true))
-    api.post("/workspaces/:id/manage", (request) => manageWorkspace(request, workspaces, sessions))
+    api.post("/workspaces/:id/manage", log("manage", (request) => manageWorkspace(request, workspaces, sessions)))
     api.post("/workspaces/:id/duplicate", createWorkspaceOptions,
-        (request, reply) => duplicateWorkspace(request, reply, workspaces, operations, sessions))
+        log("duplicate", (request, reply) => duplicateWorkspace(request, reply, workspaces, operations, sessions)))
     api.get("/workspaces/:id", (request) => getWorkspace(request, workspaces))
     api.get("/workspaces/:id/versions", (request) => getWorkspaceVersions(request, workspaces))
     api.post("/workspaces/:id/versions/preview", (request) => previewVersion(request, workspaces))
-    api.post("/workspaces/:id/versions/query", (request, reply) => queryVersion(request, reply, workspaces, sessions, transforms))
-    api.post("/workspaces", createWorkspaceOptions, (request, reply) => createWorkspace(request, reply, workspaces, operations, sessions))
+    api.post("/workspaces/:id/versions/query", log("version", (request, reply) => queryVersion(request, reply, workspaces, sessions, transforms)))
+    api.post("/workspaces", createWorkspaceOptions, log("create", (request, reply) => createWorkspace(request, reply, workspaces, operations, sessions)))
     api.post("/workspaces/query-details", (request, reply) => getQueryDetails(request, reply, workspaces, sessions))
-    api.post("/workspaces/api/read", (request, reply) => readApiComponent(request, reply, workspaces, sessions))
-    api.post("/workspaces/api/actions/records", (request, reply) => readApiRecords(request, reply, apiTransfers, sessions))
-    api.post("/workspaces/api/actions/prepare", (request, reply) => prepareApiAction(request, reply, apiActions, apiTransfers, sessions))
-    api.post("/workspaces/api/actions/confirm", (request, reply) => confirmApiAction(request, reply, apiActions, apiTransfers, sessions))
-    api.post("/workspaces/api/actions/cancel", request => cancelApiAction(request, apiActions, sessions))
-    api.post("/workspaces/api/actions/resolve", request => resolveApiAction(request, apiActions, sessions))
+    api.post("/workspaces/api/read", log("api_read", (request, reply) => readApiComponent(request, reply, workspaces, sessions)))
+    api.post("/workspaces/api/actions/records", log("api_records", (request, reply) => readApiRecords(request, reply, apiTransfers, sessions)))
+    api.post("/workspaces/api/actions/prepare", log("api_prepare", (request, reply) => prepareApiAction(request, reply, apiActions, apiTransfers, sessions)))
+    api.post("/workspaces/api/actions/confirm", log("api_confirm", (request, reply) => confirmApiAction(request, reply, apiActions, apiTransfers, sessions)))
+    api.post("/workspaces/api/actions/cancel", log("api_cancel", request => cancelApiAction(request, apiActions, sessions)))
+    api.post("/workspaces/api/actions/resolve", log("api_resolve", request => resolveApiAction(request, apiActions, sessions)))
     api.get("/workspaces/:id/api-actions", request => historyApiAction(request, apiActions, sessions))
-    api.post("/workspaces/preview", (request, reply) => previewWorkspace(request, reply, workspaces, sessions, transforms))
-    api.put("/workspaces/:id", (request) => updateWorkspace(request, workspaces, sessions))
-    api.delete("/workspaces/:id", (request) => deleteWorkspace(request, workspaces, sessions))
-    api.post("/workspaces/:id/query", (request, reply) => runWorkspaceQuery(request, reply, workspaces, sessions, transforms))
+    api.post("/workspaces/preview", log("preview", (request, reply) => previewWorkspace(request, reply, workspaces, sessions, transforms)))
+    api.put("/workspaces/:id", log("save", (request) => updateWorkspace(request, workspaces, sessions)))
+    api.delete("/workspaces/:id", log("remove", (request) => deleteWorkspace(request, workspaces, sessions)))
+    api.post("/workspaces/:id/query", log("rows", (request, reply) => runWorkspaceQuery(request, reply, workspaces, sessions, transforms)))
     api.post("/workspaces/:id/export-options", (request, reply) => tableExport(request, reply, tableExports, sessions, "options"))
     // Selected-row downloads carry up to one 2 MiB page of values alongside the normal 1 MiB request.
     api.post("/workspaces/:id/export", { bodyLimit: 3 * 1024 * 1024 },
-        (request, reply) => tableExport(request, reply, tableExports, sessions, "download"))
+        log("export", (request, reply) => tableExport(request, reply, tableExports, sessions, "download")))
 }
 
-function registerActionRoutes(api: FastifyInstance, { notes, sessions, exports, refunds }: Application) {
-    api.post("/workspaces/:id/actions/:actionId/prepare", (request) => prepareNote(request, notes, sessions))
-    api.post("/workspaces/:id/actions/:actionId/execute", (request) => executeNote(request, notes, sessions))
-    api.post("/workspaces/:id/actions/:actionId/cancel", (request) => cancelNote(request, notes, sessions))
+function registerActionRoutes(api: FastifyInstance, { notes, sessions, exports, refunds, logs }: Application) {
+    const log = logRequests(logs)
+    api.post("/workspaces/:id/actions/:actionId/prepare", log("note_prepare", (request) => prepareNote(request, notes, sessions)))
+    api.post("/workspaces/:id/actions/:actionId/execute", log("note_execute", (request) => executeNote(request, notes, sessions)))
+    api.post("/workspaces/:id/actions/:actionId/cancel", log("note_cancel", (request) => cancelNote(request, notes, sessions)))
     api.get("/action-executions/:executionId", (request) => statusNote(request, notes, sessions))
 
-    api.post("/workspaces/:id/actions/:actionId/export/prepare", (request) => prepareExport(request, exports, sessions))
-    api.post("/workspaces/:id/actions/:actionId/export/execute", (request) => executeExport(request, exports, sessions))
+    api.post("/workspaces/:id/actions/:actionId/export/prepare", log("export_prepare", (request) => prepareExport(request, exports, sessions)))
+    api.post("/workspaces/:id/actions/:actionId/export/execute", log("export_execute", (request) => executeExport(request, exports, sessions)))
     api.post("/action-downloads", (request, reply) => downloadPage(request, reply, exports, sessions))
 
-    api.post("/workspaces/:id/actions/:actionId/refund/prepare", (request) => prepareRefund(request, refunds, sessions))
-    api.post("/workspaces/:id/actions/:actionId/refund/execute", (request) => executeRefund(request, refunds, sessions))
+    api.post("/workspaces/:id/actions/:actionId/refund/prepare", log("refund_prepare", (request) => prepareRefund(request, refunds, sessions)))
+    api.post("/workspaces/:id/actions/:actionId/refund/execute", log("refund_execute", (request) => executeRefund(request, refunds, sessions)))
     api.get("/refund-executions/:executionId", (request) => statusRefund(request, refunds, sessions))
 }
 
-function registerAssistantRoutes(api: FastifyInstance, { settings, sessions, assistant, transformTickets, diagnostics }: Application) {
+function registerAssistantRoutes(api: FastifyInstance, { settings, sessions, assistant, transformTickets, diagnostics, logs }: Application) {
     api.get("/settings/ai/providers", () => listAiProviders(settings))
     api.put("/settings/ai/providers", (request) => updateAiProviders(request, settings))
     api.post("/settings/ai/active", (request) => activateAiProvider(request, settings))
@@ -193,6 +209,7 @@ function registerAssistantRoutes(api: FastifyInstance, { settings, sessions, ass
 
     api.post("/assistant/evidence-page", (request, reply) => readEvidencePage(request, reply, { assistant, sessions }))
     api.post("/assistant/turns", (request, reply) => submitTurn(request, reply, { assistant, sessions, diagnostics }))
+    api.get("/assistant/traces/:id", request => readTrace(request, logs))
     api.get("/assistant/turns/:id/diagnostics", request => readTurnDiagnostics(request, diagnostics))
     api.post("/assistant/transform-repair", { bodyLimit: 1024 },
         (request, reply) => repairTransform(request, reply, { transformTickets, sessions }))
@@ -203,12 +220,17 @@ function registerAssistantRoutes(api: FastifyInstance, { settings, sessions, ass
 export function registerApiRoutes(
     app: FastifyInstance,
     services: Application,
-    access: { allowedOrigin?: string; secureCookie: boolean },
+    access: { allowedOrigin?: string; secureCookie: boolean; production: boolean },
 ): void {
     const { sessions, transforms } = services
-    registerApiAccess(app, sessions, { prefix: API_PREFIX, loginPath: API_PREFIX + loginPath, allowedOrigin: access.allowedOrigin })
+    registerApiAccess(app, sessions, { prefix: API_PREFIX, loginPath: API_PREFIX + loginPath, ...access })
     app.register(
         async (api) => {
+            recordActivity(api, services)
+            api.get("/workspaces/:id/logs", request => listLogs(request, services))
+            api.post("/workspaces/:id/logs/runtime", { bodyLimit: 2048 }, request => recordRuntime(request, services))
+            api.get("/instance/activity", request => readActivity(request, services, access.production))
+            api.post("/auth/revoke-others", request => revokeOtherSessions(request, sessions))
             api.post(loginPath, (request, reply) => login(request, reply, sessions, access.secureCookie, transforms.available))
             api.post("/auth/logout", (request, reply) => logout(request, reply, services))
             api.get("/auth/session", () => getSession(sessions, transforms.available))

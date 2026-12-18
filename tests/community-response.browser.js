@@ -1,4 +1,5 @@
 import { draftReply } from "./fixtures/browser-assistant-reply.js"
+import { openWorkspaceCreation } from "./fixtures/workspace-navigation.js"
 import assert from "node:assert/strict"
 
 export default async function communityResponse(page, origin) {
@@ -13,10 +14,12 @@ export default async function communityResponse(page, origin) {
     await button("重试").click()
     await page.getByLabel("管理员账号").fill("admin")
     await page.getByLabel("密码", { exact: true }).fill("shuriva")
+    // The first-run guide and the settings page share one cached provider directory.
+    // Intercept the first read so both views exercise their no-data error state.
+    await page.route("**/api/settings/ai/providers", malformed)
     await button("登录").click()
     await page.getByRole("heading", { name: "我的工作台" }).waitFor()
-
-    await page.route("**/api/settings/ai/providers", malformed)
+    await button("重试读取模型").waitFor()
     await button("模型服务").click()
     await page.getByText("服务端返回了无效的模型提供商目录。").waitFor()
     await page.unroute("**/api/settings/ai/providers", malformed)
@@ -39,7 +42,7 @@ export default async function communityResponse(page, origin) {
         queries: [{ id: "q", datasourceId: source.id, table: "records", fields: ["name"], limit: 1 }],
         components: [{ id: "t", type: "table", title: "记录列表", queryId: "q" }],
     }
-    await button("创建工作台").click()
+    await openWorkspaceCreation(page)
     await page.getByRole("textbox", { name: "描述你想完成的业务任务" }).fill("列出业务记录")
     await button("选择数据源").click()
     await page.getByLabel("选择 " + source.name).check()

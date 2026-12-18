@@ -19,9 +19,14 @@ import { AiSettingsStore } from "./ai/config-store.js"
 import { SourceDescriptions } from "./ai/source-descriptions.js"
 import { ConfiguredWorkspaceModel, descriptionGenerator, testAiConnection } from "./ai/provider.js"
 import { WorkspaceAssistant } from "./ai/service.js"
+import { LogCenter } from "./operations/log-center.js"
 import { TurnDiagnostics } from "./ai/turn-diagnostics.js"
 import { TransformTickets } from "./ai/transform-tickets.js"
 import { AiSettingsService } from "./ai/settings-service.js"
+import { ModelPolicy } from "./ai/model-policy.js"
+import { modelLimits } from "./config/model-limits.js"
+import { InstanceActivity } from "./operations/instance-activity.js"
+import { instanceState } from "./operations/readiness.js"
 import { SessionService } from "./auth/session.js"
 import { AuthStore } from "./auth/store.js"
 import { createDatasourceModule } from "./datasources/module.js"
@@ -37,6 +42,9 @@ import { TransformStore } from "./workspaces/transform-store.js"
 /** Wire the Community use cases and their persistence adapters once per instance. */
 export type PilotOptions = { pilot: NotePilot; driver?: NoteDriver }
 export function createApplication(storage: Storage, options?: PilotOptions, workflows?: WorkflowPilot) {
+    const limits = modelLimits(process.env)
+    const modelPolicy = new ModelPolicy(storage.db, limits)
+    const activity = new InstanceActivity(storage.db)
     const sessions = new SessionService(new AuthStore(storage.db))
     const workspaceStore = new WorkspaceStore(storage)
     const ledger = options || NoteLedger.exists(storage) ? new NoteLedger(storage) : undefined
@@ -86,19 +94,33 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
         ledger?.recoverPending()
         refundLedger?.recoverPending()
     }
-    const diagnostics = new TurnDiagnostics()
+    const logs = new LogCenter(storage.dataDir)
+    const diagnostics = new TurnDiagnostics(undefined, logs.save)
     const close = async () => {
         diagnostics.dispose()
+        logs.close()
         transformTickets.dispose()
         exports?.close()
         try { await Promise.all([driver?.close(), refunds?.close()]) } finally { await sources.close() }
     }
-    const settings = new AiSettingsService(new AiSettingsStore(storage), testAiConnection)
+    const { settings, assistant, descriptions } = createAssistant(storage, modelPolicy, sources,
+        catalog, transformTickets, workspaces, workspaceStore)
+    return { catalog, database, apiActions, apiTransfers, notes, exports, refunds, close, recover, operations: new CreateOperations(storage), sessions, sources,
+        connections, fileImports, workspaces, tableExports: new TableExports(workspaceStore, sources, catalog),
+        repairs: new SourceRepairs(workspaceStore, sources, catalog, workspaces),
+        activity, modelPolicy, restrictedOrigins: limits.allowedOrigins !== undefined,
+        isReady: () => instanceState(storage).status === "ready",
+        transforms, transformTickets, settings, assistant, descriptions, diagnostics, logs }
+}
+
+function createAssistant(storage: Storage, modelPolicy: ModelPolicy, sources: ReturnType<typeof createDatasourceModule>["sources"],
+    catalog: ReadActionCatalog, transformTickets: TransformTickets, workspaces: WorkspaceService, workspaceStore: WorkspaceStore) {
+    const settings = new AiSettingsService(new AiSettingsStore(storage), (config, signal) => testAiConnection(config, signal, modelPolicy))
     const descriptions = new SourceDescriptions(sources, () => {
         const { version, config } = settings.activeModel()
-        return { version, generate: descriptionGenerator(config) }
+        return { version, generate: descriptionGenerator(config, modelPolicy) }
     })
-    const assistant = new WorkspaceAssistant(sources, (selection) => new ConfiguredWorkspaceModel(settings.select(selection)), {
+    const assistant = new WorkspaceAssistant(sources, (selection) => new ConfiguredWorkspaceModel(settings.select(selection), undefined, undefined, modelPolicy), {
         catalog, transformTickets,
         assertTransformRevision(workspace) { if (workspace) workspaces.assertRevision(workspace.id, workspace.revision) },
         assertSavedEditor(editor, negotiated) {
@@ -112,10 +134,7 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
             settings.select(aiModel)
         },
     })
-    return { catalog, database, apiActions, apiTransfers, notes, exports, refunds, close, recover, operations: new CreateOperations(storage), sessions, sources,
-        connections, fileImports, workspaces, tableExports: new TableExports(workspaceStore, sources, catalog),
-        repairs: new SourceRepairs(workspaceStore, sources, catalog, workspaces),
-        transforms, transformTickets, settings, assistant, descriptions, diagnostics }
+    return { settings, assistant, descriptions }
 }
 
 export type Application = ReturnType<typeof createApplication>

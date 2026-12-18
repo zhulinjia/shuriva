@@ -1,3 +1,4 @@
+import { logTarget } from "../../http/workspace-log.js"
 import type { FastifyReply, FastifyRequest } from "fastify"
 import { apiRecordsSchema, apiRecordRequestSchema } from "../../../shared/schemas/api-action.js"
 import type { SessionService } from "../../auth/session.js"
@@ -10,6 +11,7 @@ import { ServiceError } from "../../errors.js"
 export async function readApiRecords(request: FastifyRequest, reply: FastifyReply,
     transfers: Application["apiTransfers"], sessions: SessionService) {
     const input = parseInput(apiRecordRequestSchema, request.body, "请核对工作台和来源记录。")
+    logTarget(request, input.workspaceId, "api_records", input.componentId)
     const actor = readSessionScope(request)
     if (!actor) throw new ServiceError("unauthorized", "请重新登录。")
     assertSessionCurrent(request, sessions)

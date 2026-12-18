@@ -39,6 +39,9 @@ function continuation(view: View | undefined, surface: "create" | "edit"): Assis
     const { reply, goal, selected, pageRef } = view
     const privateReply = reply?.blocks.find((block) => (block.kind === "question" || block.kind === "text") && block.privateContext)
     if (privateReply) {
+        if (privateReply.kind === "text" && privateReply.ruleProposal) {
+            return view.confirmed ? { objectRef: view.confirmed.ref } : undefined
+        }
         if (privateReply.kind === "question" && privateReply.choicesRef) {
             return { objectRef: view.confirmed?.ref, choices: privateReply.options, choicesRef: privateReply.choicesRef }
         }
@@ -63,16 +66,25 @@ function continuation(view: View | undefined, surface: "create" | "edit"): Assis
         return hint ? { objectRef, previousInstruction: hint } : { objectRef }
     }
     if (view.awaitingAnswer) return task
-    if (pageRef) return { ...task, pageRef }
+    // Signed paging and free-form hints are mutually exclusive in the turn contract.
+    if (pageRef) return { goal, clarification: view.clarification, pageRef }
     if (surface === "edit" && !reply && previousInstruction) return { previousInstruction }
-    if (surface === "edit" && reply?.blocks.length === 1 && reply.blocks[0]?.kind === "text") {
+    // A prose response may contain a follow-up. Preserve one user instruction as a hint,
+    // never the assistant's text, data values or a prior turn's authority.
+    if (reply?.blocks.some(block => block.kind === "text") &&
+        reply.blocks.every(block => block.kind === "text" || block.kind === "evidence")) {
         return { previousInstruction: view.previousInstruction ?? reply.instruction }
     }
 }
 
 export type AssistantContext = ReturnType<typeof useAssistantContext>
 
-export function useAssistantContext(scope: string, model: string, initial?: ResumeContext, surface: "create" | "edit" = "create") {
+function afterRuleSaved(current: View | undefined, requestId?: string) {
+    if (!current?.confirmed || current.reply?.requestId !== requestId) return current
+    return { ...current, selected: undefined, confirmed: undefined }
+}
+
+export function useAssistantContext(scope: string, model: string, initial?: ResumeContext, surface: "create" | "edit" = "create", newConversation?: () => void) {
     const [state, setState] = useState<View | undefined>(initial)
     if (state && state.scope !== scope) setState(undefined)
     else if (state && !state.warning && state.model !== model) {
@@ -90,6 +102,9 @@ export function useAssistantContext(scope: string, model: string, initial?: Resu
     }
     return {
         reply,
+        ruleSaved() {
+            setState(current => afterRuleSaved(current, reply?.requestId))
+        },
         warning: view?.warning,
         invalidate(reason = "") {
             setState((current) => {
@@ -114,7 +129,8 @@ export function useAssistantContext(scope: string, model: string, initial?: Resu
             const confirmed = view?.selected ?? view?.confirmed
             const awaitingAnswer = response.blocks.some((block) => block.kind === "question")
             if (response.blocks.some((block) => (block.kind === "text" || block.kind === "question") && block.privateContext)) {
-                const reference = !awaitingAnswer && view?.previousInstruction?.startsWith("display-rule:") ? view.previousInstruction : undefined
+                const proposal = response.blocks.some(block => block.kind === "text" && block.ruleProposal)
+                const reference = !proposal && !awaitingAnswer && view?.previousInstruction?.startsWith("display-rule:") ? view.previousInstruction : undefined
                 setState({ scope, model, reply: { ...response, instruction: "" }, goal: "", awaitingAnswer,
                     confirmed, recent: view?.recent, previousInstruction: reference })
                 return
@@ -138,6 +154,7 @@ export function useAssistantContext(scope: string, model: string, initial?: Resu
             setState({ scope, model, reply: response, recent: confirmed ? undefined : view?.recent, goal, previousInstruction, clarification, awaitingAnswer, confirmed, pageRef: firstPage(response) })
         },
         clear() { setState(undefined) },
+        startOver() { setState(undefined); newConversation?.() },
         select,
         edited() {
             // Editing a suggested answer turns it into free text, even if it later matches the label again.

@@ -170,10 +170,16 @@ test("a missing structured step gets one bounded reminder without replaying the 
         requests.push(String(init.body))
         return Response.json(replies.shift())
     })
+    const id = randomUUID()
     const assistant = new WorkspaceAssistant({
-        getPublic: () => null, describe: async () => { throw Error() }, isScopeCurrent: () => true,
+        getPublic: () => ({ id, engine: "sqlite", name: "测试来源" }),
+        describe: async () => ({
+            tables: [{ name: "records", columns: [{ name: "id", type: "INTEGER" }] }],
+            preferences: emptyDatasourcePreferences(), warnings: [],
+        }),
+        isScopeCurrent: () => true,
     }, () => new ConfiguredWorkspaceModel({ ...config, provider: "deepseek" }))
-    const input = assistantInput({ instruction: "介绍功能", datasourceIds: [] })
+    const input = assistantInput({ instruction: "介绍功能", datasourceIds: [id] })
     const [block] = await assistant.turn(input, turnOptions)
     assert.equal(block?.kind, "text")
     assert.equal(requests.length, 2)

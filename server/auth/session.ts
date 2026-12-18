@@ -9,6 +9,7 @@ type SessionStore = {
     issueSession(verified: AdminCredentials, tokenHash: string, now: number, expiresAt: number): boolean
     expiresAt(tokenHash: string): number | undefined
     revoke(tokenHash: string): void
+    revokeOthers(tokenHash: string): number
 }
 
 export const SESSION_DURATION_MS = 7 * 24 * 60 * 60 * 1000
@@ -65,6 +66,11 @@ export class SessionService {
 
     logout(token: string | undefined): void {
         if (token) this.#store.revoke(hashToken(token))
+    }
+
+    revokeOthers(token: string | undefined) {
+        if (!token || token.length > 128) throw new ServiceError("unauthorized", "Authentication required")
+        return this.#store.revokeOthers(hashToken(token))
     }
 
     private reserveAttempt(ip: string, now: number): void {

@@ -1,7 +1,9 @@
 import { existsSync, readFileSync } from "node:fs"
 import { applyLocalEnvironment } from "./environment.js"
-import { createApp } from "./app.js"
+import { createApp, frontendAssets, FrontendAssetsError } from "./app.js"
 import { createStorage } from "./storage.js"
+import { serverAccessSettings, ServerAccessError } from "./config/access.js"
+import { modelLimits, ModelConfigError } from "./config/model-limits.js"
 
 function configuredPort(value: string | undefined): number {
   const port = value === undefined ? 3000 : Number(value)
@@ -16,6 +18,10 @@ async function main() {
 
   const host = process.env.SHURIVA_HOST || "127.0.0.1"
   const port = configuredPort(process.env.SHURIVA_PORT)
+  // Opening storage can migrate an existing instance. Reject invalid deployment inputs first.
+  serverAccessSettings(process.env)
+  modelLimits(process.env)
+  frontendAssets()
   const storage = createStorage()
   let app: Awaited<ReturnType<typeof createApp>> | undefined
 
@@ -54,6 +60,7 @@ async function main() {
 main().catch((error: unknown) => {
   const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined
   if (code === "EADDRINUSE") console.error("Server failed to start: address is already in use")
+  else if (error instanceof ServerAccessError || error instanceof ModelConfigError || error instanceof FrontendAssetsError) console.error(error.message)
   else if (error instanceof Error && error.message.startsWith("SHURIVA_PORT")) console.error(error.message)
   else console.error("Server failed to start; check its configuration and data directory")
   process.exitCode = 1

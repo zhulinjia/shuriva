@@ -103,10 +103,12 @@ export class ApiActions {
         }).immediate()
     }
 
-    cancel(input: ApiCancel, session: string): void {
-        const result = this.storage.db.prepare("DELETE FROM api_dispatch WHERE state='prepared' AND ticket_hash=? AND session_hash=?")
-            .run(this.hash("ticket", input.ticket), this.caller(session))
-        if (!result.changes) invalidTicket()
+    cancel(input: ApiCancel, session: string) {
+        const result = this.storage.db.prepare<[string, string], { workspace_id: string }>(
+            "DELETE FROM api_dispatch WHERE state='prepared' AND ticket_hash=? AND session_hash=? RETURNING workspace_id")
+            .get(this.hash("ticket", input.ticket), this.caller(session))
+        if (!result) invalidTicket()
+        return result.workspace_id
     }
 
     private confirmation(input: ApiConfirm, session: string) {
@@ -141,11 +143,13 @@ export class ApiActions {
         }).immediate()
     }
 
-    async confirm(raw: ApiConfirm, session: string, assertCurrent: () => void, snapshot?: TransferSnapshot): Promise<ApiReceipt> {
+    async confirm(raw: ApiConfirm, session: string, assertCurrent: () => void, snapshot?: TransferSnapshot,
+        progress?: { dispatched?: boolean }): Promise<ApiReceipt> {
         const input = apiConfirmSchema.safeParse(raw)
         if (!input.success) invalidTicket()
         const claim = this.claim(input.data, session, assertCurrent, snapshot)
         if (claim.receipt) return claim.receipt
+        if (progress) progress.dispatched = true
         // Commit the claim before sending. Do not tie delivery to the browser connection or retry on exceptions.
         const state = await claim.dispatch(claim.id)
         const db = this.storage.db

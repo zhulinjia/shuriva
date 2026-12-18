@@ -72,6 +72,9 @@ export const datasourcePreferencesSchema = z
     })
 
 export type DatasourcePreferences = z.infer<typeof datasourcePreferencesSchema>
+export const metadataUpdateSchema = datasourcePreferencesSchema.safeExtend({
+    expectedFileRevision: z.int().positive().optional(),
+})
 const discoveredRelationSchema = z.object({
     name: z.string().nullable(), fromTable: z.string(), toSchema: z.string().nullable(), toTable: z.string(), sameDatasource: z.boolean(),
     mappings: z.array(z.object({ from: z.string(), to: z.string().nullable() })), source: z.literal("database"),

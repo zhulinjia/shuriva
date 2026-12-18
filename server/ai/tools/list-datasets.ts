@@ -8,7 +8,7 @@ const maxSuggestionBytes = 12_000
 
 export const listDatasets = {
     name: "list_datasets",
-    description: "分页列出获准的表、视图和只读接口。tableName 为表名、视图名或接口标识。search 可搜索名称、业务说明、字段术语和接口字段标签。",
+    description: "分页列出获准的表、视图和只读接口。tableName 为表名、视图名或接口标识。search 按表名、已授权字段名、业务说明和术语做字面匹配。未命中时可查阅候选目录或改用相关命名，不能仅凭名称认定业务含义。",
     inputSchema: listDatasetsInputSchema,
     execute({ sourceId, search, cursor = 0 }, { sources, getDataset }) {
         const scoped = sources.filter((source) => !sourceId || source.id === sourceId)
@@ -22,8 +22,10 @@ export const listDatasets = {
             return source.tables
                 .filter((table) => `${table.name} ${table.description ?? ""}`.toLowerCase().includes(keyword) ||
                     !!getDataset(source.id, table.name)?.columns.some(c =>
-                        protocol && (c.name.toLowerCase().includes(keyword) || c.description?.toLowerCase().includes(keyword)) ||
-                        c.businessRules?.some(rule => rule.label.toLowerCase().includes(keyword))))
+                        c.name.toLowerCase().includes(keyword) ||
+                        (c.capabilities?.read !== false && !c.capabilities?.masked && c.description?.toLowerCase().includes(keyword)) ||
+                        c.businessRules?.some(rule => [rule.label, ...rule.aliases ?? []].some(
+                            name => name.toLowerCase().includes(keyword)))))
                 .map((table) => ({
                     sourceId: source.id,
                     tableName: table.name,

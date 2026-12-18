@@ -136,6 +136,14 @@ export function migrateStorage(db: Database.Database, codec: SecretCodec) {
                 trashed_at TEXT
             );
         `)
+        if (version < 11) db.exec(`
+            CREATE INDEX IF NOT EXISTS audit_by_date ON audit(created_at);
+            CREATE TABLE IF NOT EXISTS ai_daily_usage (
+                day TEXT PRIMARY KEY, requests INTEGER NOT NULL DEFAULT 0,
+                tokens INTEGER NOT NULL DEFAULT 0, reserved INTEGER NOT NULL DEFAULT 0,
+                denied INTEGER NOT NULL DEFAULT 0
+            );
+        `)
         if (version < currentVersion) db.pragma(`user_version = ${currentVersion}`)
         expireReceipts(db)
     }).immediate()

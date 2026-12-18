@@ -66,6 +66,7 @@ test("only confirmed same-source file relationships execute and remain valid acr
         const path = fileDatasourcePath(storage, sourceId)
         mkdirSync(dirname(path), { recursive: true })
         const snapshot = new Database(path)
+        snapshot.pragma("user_version = 1")
         fill(snapshot)
         snapshot.close()
         storage.db.prepare("INSERT INTO datasources(id,name,engine,encrypted_config,created_at) VALUES (?,?,'file',?,?)")
@@ -79,10 +80,10 @@ test("only confirmed same-source file relationships execute and remain valid acr
     assert.equal((await app.inject({ ...preview, headers: WRITE_HEADERS })).statusCode, 401)
     assert.equal((await app.inject({ ...preview, headers: { ...headers, origin: "https://invalid.example" } })).statusCode, 403)
     assert.equal((await app.inject({ ...preview, headers })).json().matchedRows, 2)
-    const saveRelations = (payload: DatasourcePreferences) => app.inject({
-        method: "PUT", url: `/api/datasources/${id}/metadata`, headers, payload,
+    const saveRelations = (preferences: DatasourcePreferences, expectedFileRevision: number) => app.inject({
+        method: "PUT", url: `/api/datasources/${id}/metadata`, headers, payload: { ...preferences, expectedFileRevision },
     })
-    const saved = await saveRelations({ ...emptyDatasourcePreferences(), relations: [relation] })
+    const saved = await saveRelations({ ...emptyDatasourcePreferences(), relations: [relation] }, 1)
     assert.equal(saved.statusCode, 200, saved.body)
     const name = "__SHURIVA_LOOKUP_MATCHED"
     const query = querySchema.parse({
@@ -179,7 +180,7 @@ test("only confirmed same-source file relationships execute and remain valid acr
     }
     assert.deepEqual(await generate(false), [{ kind: "draft", mode: "create", document }])
     await assert.rejects(generate(true), (error) => error instanceof ServiceError && error.reason === "ai_source_scope_changed")
-    assert.equal((await saveRelations({ ...saved.json(), relations: [] })).statusCode, 200)
+    assert.equal((await saveRelations({ ...saved.json(), relations: [] }, 2)).statusCode, 200)
     const invalidRelation = await run(query)
     assert.equal(invalidRelation.statusCode, 400)
     assert.equal(invalidRelation.json().code, "file_relation_unavailable")

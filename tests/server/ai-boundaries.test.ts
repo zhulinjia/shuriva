@@ -6,7 +6,8 @@ import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { mentionsCountFilterValue } from "../../server/ai/count-filter-evidence.js"
+import { TurnResults } from "../../server/ai/turn-results.js"
+import { confirmsZero, mentionsCountFilterValue } from "../../server/ai/count-filter-evidence.js"
 import { providerInput } from "../fixtures/model-service.js"
 import { publicProviders, updateProvider } from "../../server/ai/settings-policy.js"
 import type { Configuration } from "../../server/ai/schemas/configuration.js"
@@ -26,6 +27,45 @@ const card = { type: "count", id: "first", title: "门店", queryId: "q" }
 const doc = workspaceDocumentSchema.parse({ version: 2, title: "门店", queries: [query], components: [card] })
 const source = { getPublic: (id: string) => ({ id, engine: "sqlite" as const, name: "样例" }),
     describe: async () => schema, isScopeCurrent: () => true }
+
+test("new previews use the sole checked document without delivering invalid citations or changing saved edits", () => {
+    const results = new TurnResults()
+    const draft = { kind: "draft" as const, mode: "create" as const, document: doc }
+    const edit = { ...draft, mode: "edit" as const }
+    results.add({ observation: { ref: "r1", tool: "propose_workspace", data: { accepted: true } }, draft })
+    const incorrect = { kind: "text" as const, refs: ["r1"], text: "unverified" }
+    assert.deepEqual(results.deliver([incorrect], draft), [draft])
+    const question = { kind: "question" as const, text: "请确认口径", options: [] }
+    assert.deepEqual(results.deliver([question], draft), [question])
+    const unverified = { ...question, options: [{ label: "不可用", ref: "r8:2" }] }
+    assert.deepEqual(results.deliver([unverified]), [question])
+    assert.deepEqual(results.deliver([unverified], draft), [question])
+    assert.deepEqual(results.deliver([{ kind: "draft", ref: "missing" }], draft), [draft])
+    assert.throws(() => results.deliver([incorrect]))
+    assert.throws(() => results.deliver([incorrect], edit))
+    const valid = { ...incorrect, refs: [], text: "已生成预览" }
+    assert.deepEqual(results.deliver([valid, { kind: "draft", ref: "r1" }], draft), [valid, draft])
+    const evidence = { kind: "evidence" as const, ref: "r2", title: "结构", columns: [], rows: [] }
+    results.add({ observation: { ref: "r2", tool: "describe_dataset", data: {} }, evidence })
+    const fact = { ...valid, text: "核实了字段", refs: ["r2"] }
+    assert.deepEqual(results.deliver([fact, question], draft), [evidence, fact, question])
+    assert.deepEqual(results.deliver([fact, incorrect, { kind: "draft", ref: "r8" }], draft), [evidence, fact, draft])
+    const cited = { kind: "evidence" as const, ref: "r2" }
+    assert.deepEqual(results.deliver([cited, cited], draft), [evidence, draft])
+})
+
+test("Chinese numeric zero is literal evidence, including neither parts of decimals nor status codes", () => {
+    const filter = { field: "amount", operator: "eq" as const, value: 0 }
+    const columns = [{ name: "amount", description: "金额，以原始值统计" }, { name: "status" }]
+    assert.equal(confirmsZero("金额为零的记录", filter, columns), true)
+    for (const text of ["金额为零点一", "status 为零", "amount大于零", "金额不等于零", "显示全部，金额为零的也保留，不要筛选",
+        "不统计金额为零的订单", "剔除金额为零的订单", "统计退款金额为零的订单", "统计金额为零的同时要求status为零"]) {
+        assert.equal(confirmsZero(text, filter, columns), false)
+    }
+    assert.equal(confirmsZero("金额为零", filter, [...columns, { name: "other", description: "金额" }]), false)
+    assert.equal(mentionsCountFilterValue("编号为零", { ...filter, value: "0" }), false)
+    assert.equal(mentionsCountFilterValue("金额为零", filter, true), false)
+})
 
 test("retained filters survive caption edits, new placeholders and unused queries are rejected", async () => {
     const changed = { ...doc, queries: [{ ...doc.queries[0]!, filters: [] }] }

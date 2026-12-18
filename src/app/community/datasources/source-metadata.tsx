@@ -21,11 +21,13 @@ import type { TableInputs } from "./source-table"
 import { engineName } from "./source-display"
 import { MetadataEditor } from "./source-metadata-editor"
 
+export type MetadataDraft = { preferences: DatasourcePreferences; fileRevision?: number }
+
 type Props = {
     source: PublicDatasource
     importMessage?: string
-    draft?: DatasourcePreferences
-    onDraft: (draft: SetStateAction<DatasourcePreferences | null>) => void
+    draft?: MetadataDraft
+    onDraft: (draft: SetStateAction<MetadataDraft | null>) => void
     onPendingChange: (pending: boolean) => void
     onBack: () => void
     onAskTable: (table: string) => void
@@ -74,7 +76,7 @@ function useMetadataDraft({ source, draft, onDraft, onPendingChange }: Props, up
     // Only committed suggestions/relationships belong in preferences. Keep incomplete inputs local to this source.
     const [forms, setForms] = useState(() => new Map<string, TableInputs>())
     const save = useMutation({
-        mutationFn: (value: DatasourcePreferences) => saveDatasourceMetadata(source.id, value),
+        mutationFn: (value: MetadataDraft) => saveDatasourceMetadata(source.id, value.preferences, value.fileRevision),
         onSuccess: (preferences) => {
             updateSourcePreferencesCache(client, source, preferences)
             onDraft(null)
@@ -84,16 +86,18 @@ function useMetadataDraft({ source, draft, onDraft, onPendingChange }: Props, up
     const pending = save.isPending || updatingSource || repairing
     useReportPending(pending, onPendingChange)
     const current = schema.data
-    const preferences = draft ?? current?.preferences
+    const preferences = draft?.preferences ?? current?.preferences
     const original = current?.preferences
     const { reset, isIdle } = save
     const change = (update: (previous: DatasourcePreferences) => DatasourcePreferences) => {
         if (!original) return
         if (!isIdle) reset()
         onDraft((previous) => {
-            const draft = update(previous ?? original)
-            const next = { ...draft, access: removeDraftShells(original.access, draft.access) }
-            return matchesSavedPreferences(original, next) ? null : next
+            const updated = update(previous?.preferences ?? original)
+            const next = { ...updated, access: removeDraftShells(original.access, updated.access) }
+            // A refetch may show an identically shaped replacement. Never rebase local changes on it.
+            const fileRevision = previous?.fileRevision ?? current?.fileRevision
+            return matchesSavedPreferences(original, next) ? null : { preferences: next, fileRevision }
         })
     }
     function updateForm(key: string, input: TableInputs) {
@@ -234,7 +238,7 @@ export function SourceMetadata(props: Props) {
                     />
                     {(editing || draft || save.isSuccess) && (
                         <MetadataSaveActions draft={draft} save={save} fileSource={fileSource} reloading={reloading}
-                            activatingPolicy={!hasAccessPolicy(current.preferences.access) && hasAccessPolicy(draft?.access)}
+                            activatingPolicy={!hasAccessPolicy(current.preferences.access) && hasAccessPolicy(draft?.preferences.access)}
                             onReload={reloadAfterConflict} />
                     )}
                 </>
@@ -251,8 +255,8 @@ function MetadataSaveActions({
     reloading,
     onReload,
 }: {
-    draft?: DatasourcePreferences
-    save: UseMutationResult<DatasourcePreferences, Error, DatasourcePreferences>
+    draft?: MetadataDraft
+    save: UseMutationResult<DatasourcePreferences, Error, MetadataDraft>
     activatingPolicy: boolean
     fileSource: boolean
     reloading: boolean

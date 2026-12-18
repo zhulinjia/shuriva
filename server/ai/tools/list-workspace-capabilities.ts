@@ -9,6 +9,7 @@ const capabilities = {
     query: {
         modes: ["rows", "distinct", "count", "grouped_aggregates"],
         operators: workspaceFilterOperators,
+        matching: "单个标识符或完整值用 eq。contains 会额外命中前后还有字符的记录，仅适合明确的子串检索。",
         features: [
             "field_projection", "fixed_filters", "sorting", "pagination", "groupBy", ...workspaceAggregateFunctions, "having", "timeBucket.day",
         ],
@@ -68,7 +69,12 @@ export const listWorkspaceCapabilities = {
         }
         return {
             ok: true,
-            data: { capabilities: category ? { [category]: available[category] } : available },
+            data: {
+                capabilities: category ? { [category]: available[category] } : available,
+                ...((!category || category === "action") && {
+                    writePolicy: "每次业务写入都要先启用目标的操作权限，核对目标、参数和影响范围，预检后由用户单独授权。AI 仅能提议。操作结果未知时先核对，不能盲目重试。询问流程可直接据此说明，无需读取记录或生成操作。",
+                }),
+            },
         }
     },
 } satisfies WorkspaceToolDefinition<"list_workspace_capabilities", typeof listCapabilitiesInputSchema, unknown>

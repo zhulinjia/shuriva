@@ -6,6 +6,9 @@ export type WorkspaceModelOptions = {
     signal: AbortSignal
     tools: ToolSet
     requireCall?: boolean
+    /** Only after policy authorization, immediately before the outbound HTTP call. */
+    onDispatch?(bytes: number): void
+    onTokens?(usage: { inputTokens?: number; outputTokens?: number }): void
     /** Check live permissions and reserve the serialized body immediately before the single fetch. */
     beforeSend(bytes: number): void
 }

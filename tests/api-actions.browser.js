@@ -105,6 +105,11 @@ export default async function apiActions(page, origin) {
     await resolve.waitFor({ state: "hidden" })
     await button(page, "操作记录（1）").click()
     await page.getByText(/已成功（人工核对）/).waitFor()
+    const log = await (await page.request.get(root + "/" + ws.id + "/logs?kind=operation")).json()
+    for (const [code, outcome] of [["api_prepare", "pending"], ["api_cancel", "cancelled"], ["api_confirm", "accepted"], ["api_resolve", "succeeded"]]) {
+        assert.ok(log.items.some(item => item.code === code && item.outcome === outcome), code)
+    }
+    assert.doesNotMatch(JSON.stringify(log), /local-ticket|fixture-api|创建工单|ticket|inputs/)
     const retry = updateResponse()
     await click(page, "保存修改")
     const retried = await retry

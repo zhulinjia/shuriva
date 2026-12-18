@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import Database from "better-sqlite3"
 import { openSqlEditor } from "./fixtures/sql-editor.js"
 
@@ -83,9 +84,25 @@ export default async function databaseEngine(page, origin) {
         return ticket.executionId
     }
     await page.goto(origin + "/community?workspace=new")
-    await button("SQL").click()
+    await button("选择数据源").click()
+    await dialog.getByLabel("选择 验收测试库").check()
+    await button("确认选择").click()
+    await button("已选择 1 个数据源，验收测试库，更改选择").waitFor()
+    assert.equal(await button("SQL").count(), 0)
+    assert.equal(await sql.count(), 0)
+    // The independent launch button is gone. Explicit assistant proposals still require review.
+    await page.route("**/api/assistant/turns", route => route.fulfill({ json: {
+        requestId: route.request().postDataJSON().requestId, traceId: randomUUID(),
+        blocks: [{ kind: "sql", sourceId: source.id, table: "records", operation: "select",
+            sql: "SELECT id FROM records", text: "请核对查询。" }],
+    } }), { times: 1 })
+    await page.getByRole("textbox", { name: "描述你想完成的业务任务" }).fill("准备查看记录编号的查询提案")
+    await button("发送").click()
+    await button("核对 SQL 提案").click()
     await sql.waitFor()
-    assert.equal(await sql.inputValue(), "")
+    assert.equal(await sql.inputValue(), "SELECT id FROM records")
+    assert.deepEqual(draftReads, [])
+    assert.deepEqual(executions, [])
     await page.keyboard.press("Escape")
     await dialog.waitFor({ state: "hidden" })
     await page.goto(origin + "/community?workspace=" + saved.id)
@@ -252,6 +269,18 @@ export default async function databaseEngine(page, origin) {
     await checkbox("更新").check()
     await checkbox("name").check()
     await click("确认表权限", database + "authorize")
+    // A grant alone cannot extend the saved workspace's source scope.
+    await click(preview, database + "prepare", 403)
+    verify(original, [approved, batch.executionId], twinPath)
+    await sql.fill(select)
+    await click(preview, origin + "/api/workspaces/preview")
+    await results.waitFor()
+    await dialog.getByLabel("组件标题").fill("副库记录")
+    const linked = await save("添加到工作台")
+    assert.equal(linked.queries.at(-1).datasourceId, twin.id)
+    await open()
+    await picker.selectOption({ label: label(twin) })
+    await sql.fill(update)
     const abandoned = await prepare(twin)
     await fits(dialog)
     await fits(dialog.getByRole("heading", { name: label(twin) + " · records · 更新 1 条记录", exact: true }))

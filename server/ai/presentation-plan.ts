@@ -1,6 +1,7 @@
+import { getWorkspacePrimaryKey } from "../../shared/datasource-metadata.js"
 import { isDeepStrictEqual } from "node:util"
 import { randomUUID } from "node:crypto"
-import { getWorkspacePrimaryKey, type WorkspaceBindingSource } from "../workspaces/runtime-validation.js"
+import { type WorkspaceBindingSource } from "../workspaces/runtime-validation.js"
 import { supportsEdit } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { fieldMeaning, supportsValueFormat } from "../../shared/schemas/workspace-blocks/value-format.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"

@@ -6,7 +6,8 @@ import { tmpdir } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { chromium, type Page } from "playwright-core"
 import { createApp } from "../server/app.js"
-import { createStorage, openStorageReadOnly, type Storage } from "../server/storage.js"
+import { createStorage, type Storage } from "../server/storage.js"
+import { readInstanceConfiguration } from "../server/operations/read-instance.js"
 import { AuthStore } from "../server/auth/store.js"
 import { AdminAccountChange } from "../server/auth/admin-account.js"
 import { AiSettingsStore, readConfiguration } from "../server/ai/config-store.js"
@@ -21,17 +22,16 @@ import { workspaceResponseSchema } from "../shared/schemas/workspace-response.js
 import { workspaceQueryPageSchema } from "../shared/schemas/workspace-results.js"
 import { assistantResponseSchema } from "../shared/schemas/assistant-turn.js"
 import type { WorkspaceDocument } from "../shared/schemas/workspace.js"
+import { exerciseTrace, orderScope } from "./fixtures/connected-traces.js"
 import { panelOrder, occupiesCell } from "../shared/workspace-layout.js"
 
 let step = "参数"
 const fields = ["id", "createdAt"]
 
-async function prepare(directory: string, scratch: Storage) {
+async function prepare(directory: string, scratch: Storage, traces: boolean) {
     step = "只读打开实例"
-    const original = openStorageReadOnly(directory)
-    const reader = { ...original, seal(): never { throw new Error() } }
-    const adapter = new SourceAccess(scratch)
-    try {
+    const { profile, id, source, preferences } = readInstanceConfiguration(directory, original => {
+        const reader = { ...original, seal(): never { throw new Error() } }
         step = "已配置的 DeepSeek"
         const settings = readConfiguration(reader)
         const profiles = Object.entries(settings.profiles).filter(([, p]) => p.provider === "deepseek")
@@ -47,37 +47,46 @@ async function prepare(directory: string, scratch: Storage) {
         const source = catalog.requireSource(matches[0]!.id)
         assert.equal(source.engine, "mysql")
         const preferences = new MetadataStore(reader).read(source.id)
+        return { profile, id, source, preferences }
+    })
+    const adapter = new SourceAccess(scratch)
+    try {
         step = "只读结构与当前授权"
         const schema = await adapter.describe(source)
         const current = buildAiMetadata(schema, preferences, source.engine, source.id)
-        const user = current.tables.find(t => t.name === "user")
-        assert.ok(user && fields.every(name => user.columns.some(c =>
-            c.name === name && c.capabilities?.read !== false && !c.capabilities?.masked)))
-        const policy = tablePolicy(preferences.access, "user")
+        const allowed = traces ? orderScope : [{ name: "user", columns: fields }]
+        const policies = allowed.map(({ name, columns }) => {
+            const table = current.tables.find(t => t.name === name)
+            assert.ok(table && columns.every(field => table.columns.some(c =>
+                c.name === field && c.capabilities?.read !== false && !c.capabilities?.masked)))
+            const policy = tablePolicy(preferences.access, name)
+            return {
+                name, read: true, row: policy?.row, insert: false, update: false, delete: false, fieldDefault: "blocked" as const,
+                columns: columns.map(field => ({
+                    ...fieldPolicy(policy, field), name: field, read: true, write: false, script: false, export: false,
+                })),
+            }
+        })
         const isolated = new MetadataStore(scratch)
         new DatasourceCatalog(scratch).insert(source)
         const local = isolated.save(source.id, {
             ...emptyDatasourcePreferences(),
-            aiScope: { mode: "selected", tables: [{ name: "user", columns: fields }] },
-            tables: [{ name: "user", description: "user", columns: fields.map(name => ({ name, description: name })) }],
-            access: { tableDefault: "blocked", exportDefault: false, tables: [{
-                name: "user", read: true, row: policy?.row, insert: false, update: false, delete: false,
-                fieldDefault: "blocked", columns: fields.map(name => ({
-                    ...fieldPolicy(policy, name), name, read: true, write: false, script: false, export: false,
-                })),
-            }] },
+            aiScope: { mode: "selected", tables: allowed },
+            tables: allowed.map(({ name, columns }) => ({ name, description: name, columns: columns.map(field => ({ name: field, description: field })) })),
+            access: { tableDefault: "blocked", exportDefault: false, tables: policies },
         })
         const exposed = buildAiMetadata(schema, local, source.engine, source.id)
-        assert.deepEqual(exposed.tables.map(t => t.name), ["user"])
-        assert.deepEqual(exposed.tables[0]!.columns.map(c => c.name).sort(), fields.toSorted())
+        assert.deepEqual(exposed.tables.map(t => t.name).sort(), allowed.map(t => t.name).sort())
+        for (const table of exposed.tables) {
+            assert.deepEqual(table.columns.map(c => c.name).sort(), allowed.find(t => t.name === table.name)!.columns.toSorted())
+        }
         assert.equal(exposed.relations.length, 0)
         new AiSettingsStore(scratch).change(state => {
             state.activeServiceId = id
             state.profiles = { [id]: profile }
         })
-        console.log("已确认 DeepSeek 和九头虫，测试只读范围 user.id、user.createdAt")
+        console.log(traces ? "已确认 DeepSeek 和九头虫，限订单相关授权结构，只读" : "已确认 DeepSeek 和九头虫，测试只读范围 user.id、user.createdAt")
     } finally {
-        original.close()
         await adapter.close()
     }
 }
@@ -90,7 +99,7 @@ function dialogue(page: Page, origin: string) {
             : page.getByLabel("描述工作台需求", { exact: true })
         await field.fill(instruction)
         const incoming = page.waitForResponse(origin + "/api/assistant/turns", { timeout: 180_000 })
-        if (round <= 2) await field.press("Control+Enter")
+        if (round <= 2) await field.press("Enter")
         else await page.getByRole("button", { name: "发送", exact: true }).click()
         step = "处理第 " + round + " 轮"
         const response = await incoming
@@ -129,7 +138,7 @@ function assertDailyTrend(doc: WorkspaceDocument, chartId: string, listId: strin
     assert.ok(!daily.filters.length && !daily.having?.length)
 }
 
-async function exercise(page: Page, origin: string, password: string) {
+async function exercise(page: Page, origin: string, password: string, traces: boolean) {
     step = "隔离服务登录"
     page.setDefaultTimeout(25_000)
     const login = await page.request.post(origin + "/api/auth/login", {
@@ -155,6 +164,7 @@ async function exercise(page: Page, origin: string, password: string) {
     await button("选择数据源").click()
     await page.getByLabel("选择 九头虫").check()
     await button("确认选择").click()
+    if (traces) return exerciseTrace(page, origin, value => { step = value })
     const turn = dialogue(page, origin)
     await turn("先看看用户表有哪些能用的字段，只说明结构。")
     const initial = await turn("把这里的用户列出来，表格只放用户编号和注册时间，按最新注册的排在前面。")
@@ -250,13 +260,13 @@ async function verifySubview(page: Page, doc: WorkspaceDocument, ownerId: string
 
 async function run() {
     const [, , flag, path] = process.argv
-    assert.ok((flag === "--live" || flag === "--preflight") && path)
+    assert.ok((flag === "--live" || flag === "--preflight" || flag === "--trace") && path)
     const parent = realpathSync(tmpdir())
     const directory = mkdtempSync(join(parent, "shuriva-connected-"))
     try {
         const scratch = createStorage(directory)
         try {
-            await prepare(resolve(path), scratch)
+            await prepare(resolve(path), scratch, flag === "--trace")
             if (flag === "--preflight") return
             const password = randomUUID()
             await new AdminAccountChange(new AuthStore(scratch.db), false).save("acceptance", password)
@@ -264,7 +274,7 @@ async function run() {
             try {
                 const origin = await app.listen({ host: "127.0.0.1", port: 0 })
                 const browser = await chromium.launch({ channel: "chrome" })
-                try { await exercise(await browser.newPage({ viewport: { width: 1440, height: 900 } }), origin, password) }
+                try { await exercise(await browser.newPage({ viewport: { width: 1440, height: 900 } }), origin, password, flag === "--trace") }
                 finally { await browser.close() }
             } finally { await app.close() }
         } finally { scratch.close() }

@@ -1,8 +1,8 @@
-import { ArrowRight, ChevronDown, Database, Loader2, Lock, TriangleAlert } from "lucide-react"
+import { ArrowUp, ChevronDown, Database, Lock, RotateCw, Square, TriangleAlert } from "lucide-react"
 import { ExampleScenarios } from "./example-scenarios"
-import { useState } from "react"
 import type { ReactNode, RefObject } from "react"
 import { cn } from "@/lib/utils"
+import { handlePromptKey } from "@/components/common/prompt-keyboard"
 import { Button } from "@/components/ui/button"
 
 export type CreateFeedback = {
@@ -17,7 +17,7 @@ type CreateEntryProps = {
     promptValue: string
     inputRef: RefObject<HTMLTextAreaElement | null>
     navigation?: ReactNode
-    databaseControl?: ReactNode
+    apiControl?: ReactNode
     selection?: ReactNode
     onPromptChange: (value: string, origin: "input" | "example") => void
     selectedSources: readonly CreateEntrySource[]
@@ -27,79 +27,77 @@ type CreateEntryProps = {
     onAddSource: () => void
     onSubmit: (prompt: string) => void
     contextNote: string
+    guidance: string
     generating?: boolean
     modelControl?: ReactNode
     sourceStatus?: string
-    submitLabel?: string
     submitDisabled?: boolean
-    onCancel?: () => void
+    onCancel: () => void
     retry?: boolean
     reply?: ReactNode
 }
 
-function useEntryPrompt({
-    inputRef: promptRef, onPromptChange, onSubmit, generating, submitDisabled,
-}: Pick<CreateEntryProps, "inputRef" | "onPromptChange" | "onSubmit" | "generating" | "submitDisabled">) {
-    const [preview, setPreview] = useState("")
-    const [previous, setPrevious] = useState<string>()
+function CreationHeading({ navigation, guidance }: Pick<CreateEntryProps, "navigation" | "guidance">) {
+    return <header className="mb-6 text-center sm:mb-8">
+        <div className="absolute top-4 left-4">{navigation}</div>
+        <svg viewBox="0 0 80 56" aria-hidden="true" className="mx-auto mb-4 w-16 text-primary sm:w-20" fill="none">
+            <path d="m15 38 25 13 25-13" stroke="currentColor" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="m15 28 25 13 25-13" stroke="var(--chart-3)" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round" />
+            <path d="M15 16 38 4q2-1 4 0l23 12q3 2 0 4L42 32q-2 1-4 0L15 20q-3-2 0-4Z" fill="currentColor" />
+            <path d="m32 18 8-4 8 4-8 4Z" fill="var(--primary-foreground)" />
+            <path d="M68 3v8m-4-4h8" stroke="var(--chart-3)" strokeWidth="2.5" strokeLinecap="round" />
+            <circle cx="6" cy="33" r="2.5" fill="var(--chart-2)" />
+        </svg>
+        <h1 className="text-display font-semibold text-primary sm:text-4xl">想看什么数据？</h1>
+        <p role="status" className="mt-3 text-body text-balance text-muted-foreground sm:text-card-title">{guidance}</p>
+    </header>
+}
 
-    function applyExample(prompt: string, undo = false) {
-        const input = promptRef.current
-        if (!input) return
-        setPreview("")
-        setPrevious(undo ? undefined : input.value)
-        input.focus()
-        onPromptChange(prompt, "example")
+export function CreateEntry({
+    inputRef: promptRef, promptValue, navigation, selection, onPromptChange, feedback,
+    onOpenSources, onAddSource, onSubmit, contextNote, guidance, generating = false, submitDisabled = false,
+    reply, ...controls
+}: CreateEntryProps) {
+    function applyExample(value: string) {
+        onPromptChange(value, "example")
+        promptRef.current?.focus()
     }
 
     function submit() {
         const input = promptRef.current
         if (!input || generating || submitDisabled) return
         if (!input.value.trim()) input.focus()
-        setPreview("")
-        setPrevious(undefined)
         onSubmit(input.value)
     }
 
-    function chooseExample(example: string) {
-        if (!promptRef.current?.value.trim()) return applyExample(example)
-        setPreview(example)
-        promptRef.current.focus()
-    }
-
-    function edit(value: string) {
-        setPreview("")
-        setPrevious(undefined)
-        onPromptChange(value, "input")
-    }
-
-    return { promptRef, preview, previous, cancel: () => setPreview(""), applyExample, chooseExample, edit, submit }
-}
-
-export function CreateEntry({
-    inputRef: promptRef, promptValue, navigation, selection, onPromptChange, feedback,
-    onOpenSources, onAddSource, onSubmit, contextNote, generating = false, submitDisabled = false,
-    reply, ...controls
-}: CreateEntryProps) {
-    const prompt = useEntryPrompt({ inputRef: promptRef, onPromptChange, onSubmit, generating, submitDisabled })
-
     return (
-        <div className="mx-auto w-full max-w-5xl px-4 pt-5 pb-6 sm:px-6 lg:pt-8">
-            {reply ?? (
-                <header className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                        {navigation}
-                        <h1 className="text-2xl font-semibold tracking-tight max-[360px]:text-xl">想了解什么业务数据？</h1>
-                    </div>
-                    <span className="text-label text-muted-foreground">可以先提问，看到结果后再保存为工作台。</span>
-                </header>
-            )}
+        <div className={cn("relative mx-auto w-full px-4 pb-8 sm:px-6", reply
+            ? "max-w-5xl pt-5 lg:pt-8"
+            : "max-w-[54rem] pt-[clamp(2.5rem,9svh,5rem)] md:pt-[clamp(2rem,14svh,10rem)]")}>
+            {reply ?? <CreationHeading navigation={navigation} guidance={guidance} />}
 
             <section
-                className={cn(reply && "sticky bottom-2 z-10 max-h-[calc(100dvh-5rem)] overflow-y-auto", "@container mt-4 rounded-xl border border-border bg-card px-4 pt-4 pb-3 shadow-raised has-[textarea:focus]:border-ring has-[textarea:focus]:ring-3 has-[textarea:focus]:ring-ring/20 sm:px-5 sm:pt-5 sm:pb-4")}
+                className={cn("@container rounded-2xl border bg-card px-3 pt-4 pb-3 shadow-raised transition-colors has-[textarea:focus]:border-primary/65 sm:px-4 sm:pt-5 sm:pb-4",
+                    reply && "sticky bottom-2 z-10 mt-4 max-h-[calc(100dvh-5rem)] overflow-y-auto")}
                 aria-labelledby="create-prompt-label"
             >
-                <EntryPrompt prompt={prompt} promptValue={promptValue} generating={generating} reply={reply} feedback={feedback} />
+                <label id="create-prompt-label" htmlFor="create-prompt" className="sr-only">描述你想完成的业务任务</label>
+                <textarea
+                    id="create-prompt"
+                    ref={promptRef}
+                    value={promptValue}
+                    readOnly={generating}
+                    onChange={(event) => onPromptChange(event.target.value, "input")}
+                    onKeyDown={(event) => handlePromptKey(event, submit)}
+                    rows={reply ? 1 : 3}
+                    placeholder={reply ? "继续提问，或说明想怎样使用这些数据…" : "例如，本周每天有多少人注册？"}
+                    aria-invalid={feedback?.action === "prompt"}
+                    aria-describedby={feedback?.action === "prompt" ? "create-prompt-feedback" : undefined}
+                    enterKeyHint="send"
+                    aria-keyshortcuts="Enter"
+                    className={cn("block w-full resize-none bg-transparent px-1.5 text-base leading-relaxed text-foreground caret-primary outline-none field-sizing-content placeholder:text-muted-foreground sm:px-2",
+                        reply ? "min-h-10 max-h-24" : "min-h-20 max-h-64 sm:min-h-24")}
+                />
                 {selection}
                 {feedback && <EntryFeedback feedback={feedback} onOpenSources={onOpenSources} onAddSource={onAddSource} />}
 
@@ -108,80 +106,29 @@ export function CreateEntry({
                     generating={generating}
                     onOpenSources={onOpenSources}
                     submitDisabled={submitDisabled}
-                    submit={prompt.submit}
+                    submit={submit}
                 />
             </section>
-            <p className="mt-2.5 flex items-start gap-1.5 text-label leading-relaxed text-muted-foreground">
+            {!reply && <ExampleScenarios generating={generating} applyExample={applyExample} />}
+            <p className="mx-auto mt-5 flex w-fit items-start justify-center gap-1.5 text-label leading-relaxed text-muted-foreground">
                 <Lock className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                {contextNote}
+                <span className="text-balance">{contextNote}</span>
             </p>
-
-            {!reply && <ExampleScenarios generating={generating} applyExample={prompt.chooseExample} />}
         </div>
     )
 }
 
-function EntryPrompt({
-    promptValue, generating, reply, feedback, prompt,
-}: Pick<CreateEntryProps, "promptValue" | "generating" | "reply" | "feedback"> & {
-    prompt: ReturnType<typeof useEntryPrompt>
-}) {
-    const { promptRef, preview, previous, cancel, applyExample, edit, submit } = prompt
-    const descriptionId = feedback?.action === "prompt" ? "create-prompt-feedback" : undefined
-
-    return (
-        <>
-            <div className="flex items-center justify-between gap-3">
-                <label id="create-prompt-label" htmlFor="create-prompt" className="text-base font-semibold text-foreground">
-                    描述你想完成的业务任务
-                </label>
-                <span className="hidden text-label text-muted-foreground @xl:block">Ctrl / ⌘ + Enter 提交</span>
-            </div>
-            <textarea
-                id="create-prompt"
-                ref={promptRef}
-                value={promptValue}
-                readOnly={generating}
-                onChange={(event) => edit(event.target.value)}
-                onKeyDown={(event) => {
-                    if ((event.ctrlKey || event.metaKey) && event.key === "Enter" && !event.nativeEvent.isComposing && !event.repeat) {
-                        event.preventDefault()
-                        submit()
-                    }
-                }}
-                rows={reply ? 1 : 3}
-                placeholder={reply ? "继续提问，或说明想怎样使用这些数据…" : "例如，介绍这个数据源的用途，或创建一个可按状态筛选订单的工作台。"}
-                aria-invalid={feedback?.action === "prompt"}
-                aria-describedby={descriptionId}
-                className={cn(reply ? "min-h-10 max-h-24" : "min-h-20 max-h-64", "mt-2 block w-full resize-none bg-transparent text-base leading-relaxed text-foreground outline-none field-sizing-content placeholder:text-muted-foreground sm:text-body")}
-            />
-
-            {preview && (
-                <div className="my-2 space-y-2 rounded-md bg-muted p-3 text-label">
-                    <p>{preview}</p>
-                    <div className="flex flex-wrap gap-2">
-                        <Button type="button" size="sm" onClick={() => applyExample(`${promptRef.current?.value ?? ""}\n${preview}`)}>追加到末尾</Button>
-                        <Button type="button" size="sm" variant="outline" onClick={() => applyExample(preview)}>替换原文</Button>
-                        <Button type="button" size="sm" variant="ghost" onClick={cancel}>取消</Button>
-                    </div>
-                </div>
-            )}
-            {!preview && previous !== undefined && (
-                <Button type="button" size="xs" variant="link" onClick={() => applyExample(previous, true)}>撤销示例</Button>
-            )}
-        </>
-    )
-}
-
 function EntryCommands({
-    generating, submitDisabled = false, submitLabel = "开始构建工作台", retry, submit, onCancel,
-    onOpenSources, selectedSources, allSources, sourceStatus, modelControl, databaseControl,
-}: Pick<CreateEntryProps, "generating" | "submitDisabled" | "submitLabel" | "retry" | "onCancel" | "onOpenSources" |
-    "selectedSources" | "allSources" | "sourceStatus" | "modelControl" | "databaseControl"> & {
+    generating, submitDisabled = false, retry, submit, onCancel,
+    onOpenSources, selectedSources, allSources, sourceStatus, modelControl, apiControl,
+}: Pick<CreateEntryProps, "generating" | "submitDisabled" | "retry" | "onCancel" | "onOpenSources" |
+    "selectedSources" | "allSources" | "sourceStatus" | "modelControl" | "apiControl"> & {
     submit: () => void
 }) {
+    const label = generating ? "取消请求" : retry ? "重试本次请求" : "发送"
+    const Icon = generating ? Square : retry ? RotateCw : ArrowUp
     return (
-        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-border pt-3 @xl:flex-nowrap">
+        <div className="mt-3 flex flex-wrap items-center gap-1 @sm:gap-2">
             <EntrySourceButton
                 selectedSources={selectedSources}
                 allSources={allSources}
@@ -189,12 +136,17 @@ function EntryCommands({
                 generating={generating}
                 sourceStatus={sourceStatus}
             />
+            <span aria-hidden className="hidden h-4 w-px bg-border @sm:block" />
             {modelControl}
-            {databaseControl}
-            {generating && onCancel && <Button type="button" variant="outline" onClick={onCancel}>取消请求</Button>}
-            <Button type="button" size="lg" className="w-full px-4 @xl:ml-auto @xl:w-auto" onClick={submit} disabled={generating || submitDisabled}>
-                {generating ? "正在处理…" : retry ? "重试本次请求" : submitLabel}
-                {generating ? <Loader2 className="animate-spin" aria-hidden="true" /> : <ArrowRight aria-hidden="true" />}
+            {apiControl}
+            <Button type="button" size="icon" className="ml-auto size-10 rounded-full"
+                onClick={generating ? onCancel : submit} disabled={!generating && submitDisabled}
+                onKeyDown={(event) => {
+                    // The focused button changes from send to stop while Enter may still be held.
+                    if (event.key === "Enter" && event.repeat) event.preventDefault()
+                }}
+                aria-label={label} title={label}>
+                <Icon className={generating ? "size-4 fill-current" : "size-5"} aria-hidden="true" />
             </Button>
         </div>
     )
@@ -212,9 +164,9 @@ function EntrySourceButton({
     return (
         <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             size="lg"
-            className="min-w-0 max-w-full flex-1 bg-card @sm:max-w-52 @sm:flex-initial"
+            className="min-w-0 max-w-[42%] gap-1 px-1 text-primary @sm:max-w-48 @sm:gap-1.5 @sm:px-2"
             onClick={onOpenSources}
             disabled={generating}
             aria-haspopup="dialog"
@@ -223,7 +175,7 @@ function EntrySourceButton({
         >
             <Database aria-hidden="true" />
             <span className="truncate">{sourceStatus ?? (names ? label : allSources.length ? "选择数据源" : "添加数据源")}</span>
-            {names && <ChevronDown className="ml-auto text-muted-foreground" aria-hidden="true" />}
+            {names && <ChevronDown className="ml-auto size-3.5 text-muted-foreground" aria-hidden="true" />}
         </Button>
     )
 }

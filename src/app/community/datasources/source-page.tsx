@@ -1,11 +1,10 @@
 import { useState, type SetStateAction } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
 import { isApiEngine, type PublicDatasource } from "@shared/schemas/datasource"
-import type { DatasourcePreferences } from "@shared/schemas/datasource-metadata"
 import { datasourceListQuery } from "../queries"
 import { useReportDirty, useReportPending } from "../use-report-dirty"
 import { AddSourceForm } from "./add-source-form"
-import { SourceMetadata } from "./source-metadata"
+import { SourceMetadata, type MetadataDraft } from "./source-metadata"
 import { SourceDirectory } from "./source-directory"
 import { ApiSourcePage } from "./api-source-page"
 
@@ -20,7 +19,7 @@ export function SourcePage({ onDirtyChange, onPendingChange, onAskTable }: Props
     const sources = useQuery(datasourceListQuery)
     const [selected, setSelected] = useState<PublicDatasource | null>(null)
     const [created, setCreated] = useState<{ id: string; message: string }>()
-    const [drafts, setDrafts] = useState<Record<string, DatasourcePreferences>>({})
+    const [drafts, setDrafts] = useState<Record<string, MetadataDraft>>({})
     const [connectionDirty, setConnectionDirty] = useState(false)
     const [expanded, setExpanded] = useState(false)
     const [adding, setAdding] = useState(false)
@@ -30,7 +29,7 @@ export function SourcePage({ onDirtyChange, onPendingChange, onAskTable }: Props
     useReportDirty(editingApi || connectionDirty || Object.keys(drafts).length > 0, onDirtyChange)
     useReportPending(adding || saving || removing, onPendingChange)
 
-    const updateDraft = (id: string, update: SetStateAction<DatasourcePreferences | null>) => {
+    const updateDraft = (id: string, update: SetStateAction<MetadataDraft | null>) => {
         setDrafts(current => {
             const previous = current[id] ?? null
             const value = typeof update === "function" ? update(previous) : update

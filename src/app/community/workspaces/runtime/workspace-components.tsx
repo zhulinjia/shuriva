@@ -1,3 +1,5 @@
+import { useDraftLog } from "../draft-log"
+import { BlockBoundary } from "./block-boundary"
 import { useQueryClient } from "@tanstack/react-query"
 import { onWorkspaceResultsReset } from "../../queries"
 import { WorkspaceSections } from "@/components/workspace-blocks/container/workspace-sections"
@@ -31,9 +33,10 @@ const noActions: string[] = []
 
 function useWorkspacePage(document: WorkspaceDocument, saved: StoredWorkspace | null, versionScope?: VersionReadScope) {
     const instance = useId()
+    const { id, baseline } = useDraftLog()
     const bindings = useMemo(
-        () => getWorkspaceBindings(document, saved, instance, versionScope),
-        [document, saved, instance, versionScope],
+        () => getWorkspaceBindings(document, saved, instance, versionScope, { id, baseline }),
+        [document, saved, instance, versionScope, id, baseline],
     )
     const [page, setPage] = useState<WorkspaceState<WorkspaceQueryScope>>(() => ({ tables: new Map() }))
     const client = useQueryClient()
@@ -92,24 +95,26 @@ export function LiveWorkspaceComponents({
         const selection = currentTableState(bindings.tables, tableStates, parentId)?.selection
         const selectedRow = selection && selection.scope === bindings.reads.get(parentId) ? selection.params : undefined
         return (
-            <WorkspaceBlock key={blockKey}
-                document={document}
-                component={component}
-                bindings={bindings}
-                standaloneSaved={!!standalone && !versionScope && saved?.document === document}
-                tableExportsEnabled={!versionScope && tableExportsEnabled && saved?.document === document}
-                enabledActionIds={!versionScope && actionsEnabled && component.type === "table"
-                    && (("form" in component && component.form) || document.actions?.some((action) => action.trigger.componentId === component.id))
-                    ? saved?.enabledActionIds ?? noActions : undefined}
-                sourceNames={sourceNames}
-                filters={"pageFilters" in component && component.pageFilters ?
-                    Object.fromEntries(component.pageFilters.flatMap(({ id }) => Object.hasOwn(applied, id) ? [[id, applied[id]]] : [])) : undefined}
-                tableQuery={component.type === "table" ? state?.query : undefined}
-                offset={component.type === "table" ? state?.offset : undefined}
-                rowSelection={selectedRow}
-                onTableChange={updateTableState}
-                commitBlock={!versionScope && (component.type === "table" || component.type === "chart") && commitBlock ? saveBlock : undefined}
-            />
+            <BlockBoundary key={blockKey} componentId={component.id} workspace={saved} document={document}>
+                <WorkspaceBlock
+                    document={document}
+                    component={component}
+                    bindings={bindings}
+                    standaloneSaved={!!standalone && !versionScope && saved?.document === document}
+                    tableExportsEnabled={!versionScope && tableExportsEnabled && saved?.document === document}
+                    enabledActionIds={!versionScope && actionsEnabled && component.type === "table"
+                        && (("form" in component && component.form) || document.actions?.some((action) => action.trigger.componentId === component.id))
+                        ? saved?.enabledActionIds ?? noActions : undefined}
+                    sourceNames={sourceNames}
+                    filters={"pageFilters" in component && component.pageFilters ?
+                        Object.fromEntries(component.pageFilters.flatMap(({ id }) => Object.hasOwn(applied, id) ? [[id, applied[id]]] : [])) : undefined}
+                    tableQuery={component.type === "table" ? state?.query : undefined}
+                    offset={component.type === "table" ? state?.offset : undefined}
+                    rowSelection={selectedRow}
+                    onTableChange={updateTableState}
+                    commitBlock={!versionScope && (component.type === "table" || component.type === "chart") && commitBlock ? saveBlock : undefined}
+                />
+            </BlockBoundary>
         )
     }
 

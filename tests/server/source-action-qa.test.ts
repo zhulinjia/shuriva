@@ -12,7 +12,10 @@ import type { SourceAccess } from "../../shared/schemas/source-access.js"
 import { querySchema } from "../../shared/schemas/workspace.js"
 import { workspaceResponseSchema } from "../../shared/schemas/workspace-response.js"
 import { workflowFixture, workflowHttp } from "../fixtures/workflow-pilot.js"
-import { WRITE_HEADERS } from "./fixture.js"
+import { createFixture, WRITE_HEADERS } from "./fixture.js"
+import { NoteLedger } from "../../server/actions/note-ledger.js"
+import { NoteService } from "../../server/actions/note-service.js"
+import type { ActionProgress } from "../../server/actions/bindings.js"
 
 const sourceId = randomUUID()
 const table = "tickets"
@@ -51,8 +54,38 @@ function catalogFixture(scoped = false) {
     const describe = (access?: SourceAccess) => catalog.describe({
         ...source, tables, primaryKeyTables: tables, warnings: [], relations: [], access,
     })
-    return { catalog, describe }
+    return { catalog, describe, notes }
 }
+
+test("a note denied on its second read has no dispatch marker or write", async t => {
+    const { storage } = await createFixture(t)
+    const { notes } = catalogFixture()
+    const ledger = new NoteLedger(storage)
+    const workspace = workspaceResponseSchema.parse({
+        id: randomUUID(), updatedAt: new Date().toISOString(), revision: 1,
+        document: { version: 2, title: "Support", queries: [query],
+            components: [{ type: "table", title: "Records", id: "list", queryId: query.id }],
+            actions: [notes.bind(note, query, tables)] },
+    })
+    let reads = 0
+    const progress: ActionProgress = {}
+    const caller = { progress, session: randomUUID(), assertCurrent() { if (reads >= 2) throw Error("revoked") } }
+    const service = new NoteService({
+        ledger, policy: notes, workspace: () => workspace,
+        driver: {
+            async inspect() { reads++; return { before: null, version: 1, fingerprint: "schema" } },
+            async commit() { assert.fail("must not dispatch") },
+            async verify() { return false },
+            async close() {},
+        },
+    })
+    const location = { id: workspace.id, actionId: note.id }
+    const body = { revision: 1, note: "new", key: 1, idempotencyKey: randomUUID() }
+    const { executionId, confirmation } = await service.prepare(location, body, caller)
+    await assert.rejects(service.execute(location, { ...body, confirmation }, caller), /revoked/)
+    assert.equal(progress.dispatched, undefined)
+    assert.equal(ledger.get(executionId).status.state, "failed")
+})
 
 test("source field defaults protect actions and script inputs without explicit table entries", () => {
     const { catalog, describe } = catalogFixture()

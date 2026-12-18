@@ -20,6 +20,7 @@ export function startAssistantRequest(request: FastifyRequest, sessions: Session
 
 function actionFor(stage: Trace["stage"], code: string): AssistantError["action"] {
     if (code === "unauthorized") return "login"
+    if (code === "ai_endpoint_blocked" || code === "ai_daily_budget_exhausted") return "none"
     if (["ai_not_configured", "ai_authentication_failed", "ai_provider_not_configured"].includes(code)) return "configure"
     if (code === "ai_source_scope_changed" || code === "workspace_revision_conflict" || code === "ai_binding_unavailable") return "refresh"
     if (stage === "configuration" || code === "ai_provider_revision_conflict" || code === "ai_model_not_enabled") return "reselect"

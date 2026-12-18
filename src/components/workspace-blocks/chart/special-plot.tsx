@@ -19,7 +19,8 @@ function Inspection({ component, count, columns = 1, describe, children }: {
     const choose = useContext(PointAction)
     return <div role="group" tabIndex={0} aria-label={component.title + "，使用方向键查看数据点"}
         data-special-plot={component.chartType}
-        className="min-w-0 space-y-2 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring"
+        className={"min-w-0 space-y-2 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-ring " +
+            (choose ? "[&_[data-plot-point]]:cursor-pointer [&_[data-plot-slice]]:cursor-pointer" : "")}
         onClick={(event) => {
             const target = event.target instanceof Element && event.target.closest("[data-plot-point],[data-plot-slice]")
             if (target) choose?.(Number(target.getAttribute("data-plot-point") ?? target.getAttribute("data-plot-slice")))

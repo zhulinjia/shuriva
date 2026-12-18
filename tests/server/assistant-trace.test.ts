@@ -1,0 +1,49 @@
+import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
+import test from "node:test"
+import { TurnTrace } from "../../server/ai/turn-trace.js"
+import { MAX_TRACE_EVENTS, type AssistantTrace } from "../../shared/schemas/assistant-trace.js"
+
+const input = { requestId: randomUUID(), surface: "create" as const,
+    aiModel: { provider: "custom" as const, serviceId: randomUUID(), modelId: "private-id", serviceRevision: 1 } }
+
+test("trace projects only bounded metadata and finalizes once per attempt", () => {
+    const reports: AssistantTrace[] = []
+    const id = randomUUID()
+    const run = new TurnTrace(input, id)
+    const extra = { kind: "stage" as const, stage: "tool" as const, prompt: "private-input" }
+    run.record(extra)
+    run.record({ kind: "model", purpose: "step", action: "question", bytes: 120, observations: 0,
+        elapsedMs: 2, inputTokens: 15, outputTokens: 8 })
+    run.record({ kind: "decision", reason: "model_question" })
+    run.finish(report => reports.push(report), "question", { repair: "none" })
+    run.finish(report => reports.push(report), "failed")
+    assert.equal(reports.length, 1)
+    assert.ok(reports[0])
+    assert.equal(reports[0].conversationId, id)
+    assert.equal(reports[0].events.length, 2)
+    assert.equal(reports[0].incomplete, true)
+    assert.equal(reports[0].inputTokens, 15)
+    assert.doesNotMatch(JSON.stringify(reports), /private-/)
+})
+
+test("an attempt blocked before dispatch does not count as traffic", () => {
+    const run = new TurnTrace(input, randomUUID())
+    run.record({ kind: "model", purpose: "step", action: "error", bytes: 0, observations: 0, elapsedMs: 1 })
+    let trace: AssistantTrace | undefined
+    run.finish(value => { trace = value }, "failed", { repair: "none" }, "budget")
+    assert.equal(trace?.calls, 0)
+    assert.equal(trace.bytes, 0)
+    assert.equal(trace.events.length, 1)
+})
+
+test("trace preserves missing usage, caps events and isolates sink failures", () => {
+    const run = new TurnTrace(input, randomUUID())
+    for (let i = 0; i <= MAX_TRACE_EVENTS; i++) run.record({ kind: "stage", stage: "model" })
+    let report: AssistantTrace | undefined
+    run.finish(value => { report = value; throw Error("storage unavailable") }, "cancelled")
+    assert.ok(report)
+    assert.equal(report.events.length, MAX_TRACE_EVENTS)
+    assert.equal(report.incomplete, true)
+    assert.equal(report.outputTokens, undefined)
+})

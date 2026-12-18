@@ -22,17 +22,19 @@ export type SetupAction = "picker" | "source" | "model"
 
 type SetupProps = Omit<Props, "setup" | "onSourceAdded"> & {
     initial: SetupAction
+    continueTask?: string
     selectedIds: string[]
     onConfirm: (ids: string[]) => void
 }
 
-export function CreateSetupDialog({ initial, selectedIds, onConfirm, ...props }: SetupProps) {
+export function CreateSetupDialog({ initial, selectedIds, continueTask, onConfirm, ...props }: SetupProps) {
     const client = useQueryClient()
     const [action, setAction] = useState(initial)
     const [pendingIds, setPendingIds] = useState<string[] | null>(null)
     if (action === "picker") {
         return (
             <LiveSourcePicker
+                continueTask={continueTask}
                 selectedIds={pendingIds ?? selectedIds}
                 onConfirm={onConfirm}
                 onClose={props.onClose}

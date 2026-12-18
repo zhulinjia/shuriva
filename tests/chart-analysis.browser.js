@@ -99,6 +99,12 @@ export default async function chartAnalysis(page, origin) {
     assert.deepEqual((await current.json()).rows, [{ period: "2026-05-02", total: 1900 }])
     assert.deepEqual((await previous.json()).rows, [{ period: "2026-05-01", total: 1100 }])
     assert.deepEqual((await year.json()).rows, [])
+    const headline = chart => chart.locator("[data-chart-trend] summary")
+    await headline(compare).waitFor()
+    assert.match(await headline(compare).innerText(), /2026-05-02 较上期 2026-05-01 · \+72.73%/)
+    await headline(compare).click()
+    assert.match(await compare.locator("[data-chart-trend] p").innerText(), /¥19.00.*¥11.00.*绝对值/)
+    await headline(compare).click()
     const details = page.getByRole("dialog", { name: "查询详情" })
     for (const [control, response] of [
         [compare.getByRole("button", { name: "SQL 查询详情" }), current],
@@ -135,6 +141,36 @@ export default async function chartAnalysis(page, origin) {
     await Promise.all([read("comparison", "2026-05-01"), retry.click()])
     await compare.getByRole("button", { name: "上期", exact: true }).waitFor()
     await setAutoRefresh(page, compare, 0)
+
+    // The baseline arrives first. Never compare it with the previous refresh's 1900 cents.
+    const releaseCurrent = Promise.withResolvers()
+    const delayedCurrent = async route => {
+        const { componentId, params } = route.request().postDataJSON()
+        if (componentId !== "comparison") return route.continue()
+        const period = params.chart.from
+        const isCurrent = period === "2026-05-02"
+        if (isCurrent) await releaseCurrent.promise
+        return route.fulfill({ json: { rows: [{ period, total: isCurrent ? 2400 : 1000 }], hasMore: false } })
+    }
+    await page.route(endpoint, delayedCurrent)
+    const latest = read("comparison", "2026-05-02")
+    try {
+        const [baseline] = await Promise.all([read("comparison", "2026-05-01"),
+            compare.getByRole("button", { name: "立即刷新" }).click()])
+        await baseline.finished()
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+        await compare.getByText(/正在查询对比时段/).waitFor()
+        assert.equal(await headline(compare).count(), 0)
+        assert.equal(await compare.getByRole("button", { name: "上期", exact: true }).count(), 0)
+    } finally {
+        releaseCurrent.resolve()
+        // Removing the last route resumes outstanding requests, so wait for the delayed response first.
+        await (await latest).finished()
+        await page.unroute(endpoint, delayedCurrent)
+    }
+    await headline(compare).waitFor()
+    assert.match(await headline(compare).innerText(), /较上期.*\+140\.00%/)
+
     const grain = compare.getByLabel("时间粒度", { exact: true })
     await grain.selectOption("hour")
     await compare.getByText(/对比已暂停/).waitFor()
@@ -142,7 +178,8 @@ export default async function chartAnalysis(page, origin) {
     await compare.getByRole("button", { name: "上期", exact: true }).waitFor()
     await range.selectOption("all")
     await compare.getByText(/对比已暂停/).waitFor()
-    assert.equal(await compare.getByRole("button", { name: "上期" }).count(), 0)
+    assert.equal(await compare.getByRole("button", { name: "上期", exact: true }).count(), 0)
+    assert.equal(await headline(compare).count(), 0)
     await Promise.all([read("comparison", "2026-05-02"), read("comparison", "2026-05-01"), range.selectOption("yesterday")])
     await surface(compare).focus()
     await tip(compare).getByText(/较上期 \+72\.73%/).waitFor()
@@ -151,7 +188,9 @@ export default async function chartAnalysis(page, origin) {
     await tip(lastYear).getByText(/上年同期 · 无记录/).waitFor()
     assert.doesNotMatch(await tip(lastYear).innerText(), /%|NaN|Infinity/)
 
+    assert.match(await headline(lastYear).innerText(), /2025-05-02.*数据不完整/)
     await summary(total).waitFor()
+    assert.match(await headline(total).innerText(), /首尾变化 \+72.73%/)
     assert.match(await summary(total).innerText(), /最高.*¥19\.00.*最低.*¥11\.00.*平均.*¥15\.00/s)
     assert.equal(await total.locator(".recharts-reference-line-line").count(), 3)
     await surface(total).focus()
@@ -161,6 +200,7 @@ export default async function chartAnalysis(page, origin) {
     assert.match(await tip(total).innerText(), /2 期移动平均 · ¥15\.00/)
     const gap = region("缺口之后")
     await gap.getByText(/缺少 1 个时段/).waitFor()
+    assert.match(await headline(gap).innerText(), /缺少实测值/)
     await surface(gap).focus()
     await surface(gap).press("ArrowRight")
     await surface(gap).press("ArrowRight")

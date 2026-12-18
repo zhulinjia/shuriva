@@ -101,6 +101,7 @@ export class TurnReads {
         const completed = Array.from(this.#verified.values(), ({ tool, ref }) => ({ tool, ref }))
         return {
             reuse: this.#reuse,
+            ...(this.#reuse && { instructionOnReuse: "该请求已有结果。请直接引用已有结果回答，或采取不同的下一步。不要重复同一次读取。" }),
             progress: {
                 completed, remainingRequests, remainingTools,
                 next: accepted || !remainingTools ? "finish" : canEdit ? "operations" : "use_results",
@@ -149,11 +150,15 @@ export async function reuseRead(turn: Turn, reads: TurnReads, read: Read, prior:
     const decisions = usage.readDecisions ??= []
     const decision: ReadDecision = { tool: read.tool, ref: prior.ref, action: reuse ? "reuse" : "stalled" }
     decisions.push(decision)
-    if (reuse) return
+    if (reuse) {
+        turn.options.record?.({ kind: "decision", reason: "reuse" })
+        return
+    }
     if (candidates.accepted) throw aiFailure("ai_no_progress")
     onStage?.("delivery")
     check()
     const blocks = miss ? clarifyTable(turn, reads, read.sourceId, index) : reads.clarification(prior)
+    turn.options.record?.({ kind: "decision", reason: miss ? "empty_search" : "repeat_read" })
     decision.action = "clarify"
     return blocks
 }

@@ -138,8 +138,9 @@ function ComponentRow({ item, layout, index, depth = 0 }: {
                     aria-label={"下移" + title} title="下移" disabled={controls.disabled || index === rows.length - 1} focusableWhenDisabled
                     onClick={event => move(index, index + 1, event.currentTarget)}><ArrowDown aria-hidden /></Button>
             </>}
-            <ComponentMenu item={item} controls={controls}
-                query={item.type === "table" && !depth ? layout.draft.queries.find(q => q.id === item.queryId) : undefined} />
+            <ComponentMenu item={item} controls={controls} nested={!!depth}
+                hasDetail={children.some(child => child.type === "detail" && child.rowFrom)}
+                query={item.type !== "placeholder" ? layout.draft.queries.find(q => q.id === item.queryId) : undefined} />
         </div>
         {!!children.length && <ol>{children.map(child => <ComponentRow key={child.id} item={child} layout={layout}
             index={index} depth={depth + 1} />)}</ol>}

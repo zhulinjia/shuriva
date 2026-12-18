@@ -20,7 +20,7 @@ type Field = RecordForm["fields"][number]
 type Binding = Pick<FormInput, "workspace" | "componentId" | "datasourceId">
 const labels = { insert: "新增记录", update: "编辑记录", delete: "删除记录" }
 
-function FieldInput({ field, initial, batch, name }: { field: Field; initial?: unknown; batch: boolean; name: string }) {
+export function FieldInput({ field, initial, batch, name }: { field: Field; initial?: unknown; batch: boolean; name: string }) {
     const [include, setInclude] = useState(!batch)
     const label = field.label ?? field.field
     const props = { name, required: include && field.required, disabled: !include, "aria-label": label, defaultValue: initial == null ? "" :

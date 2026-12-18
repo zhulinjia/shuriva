@@ -4,10 +4,11 @@ import type { QueryDetails } from "@shared/schemas/workspace-results"
 import { isApiEngine } from "@shared/schemas/datasource"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import type { QueryInspection } from "./types"
+import { queryEvidence } from "./query-evidence"
+import type { BlockResult, QueryInspection } from "./types"
 
 const engines = { file: "文件 · SQLite", sqlite: "SQLite", mysql: "MySQL", postgresql: "PostgreSQL", rest: "REST API", graphql: "GraphQL" }
-const modes = { count: "统计符合条件的记录数", tableTotal: "统计分页前的总条数", rows: "读取当前结果" }
+const modes = { count: "统计查询结果行数", tableTotal: "统计分页前的总条数", rows: "读取当前结果" }
 const features = {
     custom: "自定义查询", group: "分组或聚合", distinct: "去重", filters: "条件筛选", sort: "排序",
     link: "图表明细", related: "关联记录", selection: "选中行", lookup: "关联字段",
@@ -67,7 +68,7 @@ function Statement({ detail, source }: { detail: QueryDetails; source?: string }
     </div>
 }
 
-function Request({ read, source }: { read: QueryInspection["read"]; source?: string }) {
+function Request({ read, source, result }: { result?: BlockResult; read: QueryInspection["read"]; source?: string }) {
     const [detail, setDetail] = useState<QueryDetails>()
     const [failed, setFailed] = useState(false)
     const [attempt, retry] = useState(0)
@@ -84,12 +85,19 @@ function Request({ read, source }: { read: QueryInspection["read"]; source?: str
         <Button type="button" variant="outline" onClick={() => { setFailed(false); retry(n => n + 1) }}>重试</Button>
     </div>
     if (!detail) return <p role="status">正在读取查询详情…</p>
-    return <Statement detail={detail} source={source} />
+    const notes = result && queryEvidence(detail, result.inspection?.query, result.rows, result.hasMore, result.transforms)
+    return <>
+        {notes && notes.length > 0 && <section aria-label="结果核对" className="mb-4 space-y-1 rounded-lg bg-muted/60 p-3 text-xs leading-5 wrap-anywhere">
+            <h3 className="font-medium">结果核对</h3>
+            {notes.map(note => <p key={note}>{note}</p>)}
+        </section>}
+        <Statement detail={detail} source={source} />
+    </>
 }
 
-export default function Statements({ inspection }: { inspection: QueryInspection }) {
+export default function Statements({ inspection, result }: { inspection: QueryInspection; result: BlockResult }) {
     const { read, secondary, sourceName } = inspection
-    const main = <Request read={read} source={sourceName} />
+    const main = <Request result={result} read={read} source={sourceName} />
     if (!secondary) return main
     return <Tabs defaultValue="main" className="min-w-0 gap-4">
         <TabsList className="w-full">

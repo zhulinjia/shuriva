@@ -72,13 +72,29 @@ function SourceSearch({ search, onSearch, onAdd }: {
     )
 }
 
+function PickerHeader({ task }: { task?: string }) {
+    return (
+        <DialogHeader className="pr-8">
+            <DialogTitle>{task ? "请选择本次任务使用的数据源" : "选择工作台数据源"}</DialogTitle>
+            <DialogDescription>
+                {task
+                    ? "确认后将使用所选数据源继续这条需求，无需再次发送。"
+                    : `每次请求最多选择 ${MAX_ASSISTANT_DATASOURCES} 个来源。各模块独立查询，不会自动跨库关联。`}
+            </DialogDescription>
+            {task && <p className="line-clamp-2 text-label wrap-anywhere">{task}</p>}
+        </DialogHeader>
+    )
+}
+
 export function LiveSourcePicker({
     selectedIds,
+    continueTask,
     onClose,
     onConfirm,
     onAdd,
 }: {
     selectedIds: readonly string[]
+    continueTask?: string
     onClose: () => void
     onConfirm: (ids: string[]) => void
     onAdd: (pendingIds: string[]) => void
@@ -112,12 +128,7 @@ export function LiveSourcePicker({
             }}
         >
             <DialogContent className="max-h-[92svh] overflow-y-auto sm:max-w-lg">
-                <DialogHeader className="pr-8">
-                    <DialogTitle>选择工作台数据源</DialogTitle>
-                    <DialogDescription>
-                        每次请求最多选择 {MAX_ASSISTANT_DATASOURCES} 个来源。各模块独立查询，不会自动跨库关联。
-                    </DialogDescription>
-                </DialogHeader>
+                <PickerHeader task={continueTask} />
                 <SourceSearch search={search} onSearch={setSearch} onAdd={() => onAdd(selected)} />
                 <SourceAvailability directory={directory} missing={missing} removeMissing={() => setSelected(retained)} />
                 <SourceOptions
@@ -144,7 +155,7 @@ export function LiveSourcePicker({
                             onClose()
                         }}
                     >
-                        确认选择
+                        {continueTask ? "选择并继续" : "确认选择"}
                     </Button>
                 </DialogFooter>
             </DialogContent>

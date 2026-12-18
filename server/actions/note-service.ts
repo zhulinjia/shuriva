@@ -75,7 +75,10 @@ export class NoteService {
     async execute(location: Location, body: NoteExecute, caller: ActionCaller) {
         const { target, driver, ledger, input, assertCurrent } = this.request(location, body, caller)
         const claim = ledger.claim(input, body.confirmation)
-        if (!claim.dispatch) return this.status(claim.status.executionId, caller)
+        if (!claim.dispatch) {
+            if (caller.progress) caller.progress.dispatched = ["dispatching", "unknown", "succeeded"].includes(claim.status.state)
+            return this.status(claim.status.executionId, caller)
+        }
         let outcome: "succeeded" | "failed" | "unknown" = "failed"
         try {
             // Recheck the reader independently. The writer also locks and verifies the same snapshot.
@@ -83,6 +86,7 @@ export class NoteService {
             assertCurrent()
             if (isDeepStrictEqual(current, claim.snapshot)) {
                 outcome = "unknown"
+                if (caller.progress) caller.progress.dispatched = true
                 outcome = await driver.commit(target, body.key, body.note, current, claim.receipt, assertCurrent)
             }
         } catch {

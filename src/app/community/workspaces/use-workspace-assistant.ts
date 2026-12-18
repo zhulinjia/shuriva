@@ -113,9 +113,9 @@ function useConversation(options: AssistantOptions) {
     const [review, setReview] = useState<EditReview | null>(null)
     const turnScope = JSON.stringify([selectedIds, aiModel, targetId, workspaceId, revision, localRevision])
     const proposal = useTransformProposal(turnScope)
-    const turn = useAssistantTurn(turnScope)
+    const turn = useAssistantTurn(turnScope, initialAnswer?.conversationId)
     const scope = (id?: string, version?: number, local?: number) => JSON.stringify([selectedIds, targetId, id, version, local])
-    const context = useAssistantContext(scope(workspaceId, revision, options.dirty ? localRevision : undefined), JSON.stringify(aiModel ?? null), undefined, "edit")
+    const context = useAssistantContext(scope(workspaceId, revision, options.dirty ? localRevision : undefined), JSON.stringify(aiModel ?? null), undefined, "edit", turn.newConversation)
     const busy = savingOrRefreshing || turn.processing || !!review || !!separate
     const resetGeneration = turn.reset
     const { target, tooManyRequired, needsSources, selectionHint } = editorScope(draft, targetId, selectedIds, sourceNames)
@@ -285,7 +285,7 @@ export function useWorkspaceAssistant(options: AssistantOptions) {
             setSelectedIds(undefined)
             context.clear()
             setMessages(initialMessages)
-            resetGeneration()
+            turn.newConversation()
         },
     }
 }

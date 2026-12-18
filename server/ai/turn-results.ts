@@ -2,6 +2,7 @@ import type { z } from "zod"
 import type { AssistantBlock, EvidenceBlock } from "../../shared/schemas/assistant-turn.js"
 import type { CandidateBlock } from "./candidates.js"
 import { aiFailure } from "./failure.js"
+import { ServiceError } from "../errors.js"
 import type { finishTurnSchema } from "./schemas/model-output.js"
 
 export type Observation = { ref: string; tool: string; data: unknown }
@@ -16,6 +17,40 @@ export class TurnResults {
 
     observations() {
         return Array.from(this.#items.values(), ({ observation }) => observation)
+    }
+
+    // A new preview has exactly one server-owned candidate. Narrative and evidence
+    // are optional. Never let an invented citation supply content or replace it.
+    deliver(blocks: z.infer<typeof finishTurnSchema>["blocks"], accepted?: CandidateBlock): AssistantBlock[] {
+        const question = blocks.find(b => b.kind === "question")
+        if (!accepted && !question) return this.finish(blocks)
+        if (accepted && accepted.mode !== "create") {
+            const output = this.finish(blocks)
+            if (!output.includes(accepted)) throw aiFailure("ai_invalid_reference")
+            return output
+        }
+        try {
+            const output = this.finish(blocks)
+            if (question || (accepted && output.includes(accepted))) return output
+        } catch (error) {
+            if (!(error instanceof ServiceError && error.reason === "ai_invalid_reference")) throw error
+        }
+        const seen = new Set<string>()
+        const facts = blocks.filter(b => {
+            if (b.kind === "evidence") {
+                if (seen.has(b.ref) || !this.#items.get(b.ref)?.evidence) return false
+                seen.add(b.ref)
+                return true
+            }
+            if (b.kind !== "text" || !b.refs.length) return false
+            return b.refs.every(ref => this.#items.has(ref) && !this.#items.get(ref)?.draft)
+        })
+        const verified = this.finish(facts)
+        // No object tokens or choices survive an invalid citation. A free-form
+        // reply requires fresh evidence and confers no selection or permission.
+        if (question) return [...verified, { kind: "question", text: question.text, options: [] }]
+        if (!accepted) throw aiFailure("ai_invalid_reference")
+        return [...verified, accepted]
     }
 
     private objectChoice(ref: string) {

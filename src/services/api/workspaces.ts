@@ -1,3 +1,4 @@
+import { draftLogHeaders } from "./draft-log"
 import { TRANSFORM_READ_HEADER } from "@shared/schemas/transform-access"
 import type {
     CreateWorkspaceRequest, PreviewWorkspaceRequest, QueryWorkspaceRequest,
@@ -45,8 +46,8 @@ export function getVersionPreview({ id, revision, targetRevision }: VersionPrevi
     })
 }
 
-export const createWorkspace = (body: CreateWorkspaceRequest, key: string) =>
-    api("/workspaces", { method: "POST", body, headers: { "Idempotency-Key": key }, response: workspaceResponse })
+export const createWorkspace = (body: CreateWorkspaceRequest, key: string, draft?: string) =>
+    api("/workspaces", { method: "POST", body, headers: { "Idempotency-Key": key, ...draftLogHeaders(draft) }, response: workspaceResponse })
 
 export const restoreWorkspace = (id: string, body: WorkspaceHistoryRequest) =>
     api(`/workspaces/${encodeURIComponent(id)}`, { method: "PUT", body, response: workspaceResponse })
@@ -54,17 +55,25 @@ export const restoreWorkspace = (id: string, body: WorkspaceHistoryRequest) =>
 export async function updateWorkspace(saved: Pick<StoredWorkspace, "id" | "revision" | "document">, document: WorkspaceDocument) {
     const { id, revision } = saved
     const changes = displayChanges(saved.document, document)
+    const expected = comparableDisplayDocument(document)
+    const confirms = (result: StoredWorkspace) => result.id === id &&
+        (result.revision === revision + 1 ||
+            (result.revision === revision && comparableDisplayDocument(saved.document) === expected)) &&
+        comparableDisplayDocument(result.document) === expected
+    const unknown = () => new ApiError(0, "暂时无法确认是否保存成功。草稿已保留，请恢复连接后核对工作台版本。", "workspace_save_unknown")
     try {
-        return await api(`/workspaces/${encodeURIComponent(id)}`, {
+        const result = await api(`/workspaces/${encodeURIComponent(id)}`, {
             method: "PUT",
             body: { revision, document, displayChanges: changes } satisfies UpdateWorkspaceRequest,
             response: workspaceResponse,
         })
+        if (!confirms(result)) throw unknown()
+        return result
     } catch (error) {
-        if (!changes || !(error instanceof ApiError) || (error.status !== 0 && error.status < 500)) throw error
-        const latest = await getWorkspace(id)
-        if (latest.revision === revision + 1 &&
-            comparableDisplayDocument(latest.document) === comparableDisplayDocument(document)) return latest
+        if (!(error instanceof ApiError) || (error.status !== 0 && error.status < 500)) throw error
+        const latest = await getWorkspace(id).catch(() => undefined)
+        if (!latest || latest.id !== id) throw unknown()
+        if (confirms(latest)) return latest
         if (latest.revision !== revision) throw new ApiError(409, "工作台已更新，请核对版本后重试。", "workspace_revision_conflict")
         throw error
     }
@@ -73,7 +82,7 @@ export async function updateWorkspace(saved: Pick<StoredWorkspace, "id" | "revis
 type SavedVersion = Pick<StoredWorkspace, "id" | "revision">
 type ComponentTarget = {
     document: WorkspaceDocument
-    scope: { kind: "saved"; version: SavedVersion } | { kind: "draft"; baseline?: SavedVersion }
+    scope: { kind: "saved"; version: SavedVersion } | { kind: "draft"; baseline?: SavedVersion; draftId?: string }
         | { kind: "version"; version: VersionPreviewTarget; displayColumns: readonly VersionDisplayColumn[] }
 }
 
@@ -110,6 +119,7 @@ export async function readWorkspaceRows(
 ) {
     const { path, body } = componentRequest(target, componentId, params)
     const headers: Record<string, string> = pageInfo ? { "x-shuriva-page-info": "1" } : {}
+    if (target.scope.kind === "draft" && !target.scope.baseline) Object.assign(headers, draftLogHeaders(target.scope.draftId))
     if (transformRead) headers[TRANSFORM_READ_HEADER] = "1"
     if (target.scope.kind === "version") {
         const { version, displayColumns } = target.scope
@@ -143,6 +153,7 @@ export async function readWorkspaceTotal(
     const result = await api(path, {
         method: "POST", body, signal, headers: {
             "x-shuriva-page-info": "total",
+            ...(target.scope.kind === "draft" && !target.scope.baseline && draftLogHeaders(target.scope.draftId)),
             ...(target.scope.kind === "version" && { [VERSION_READ_HEADER]: createClientId() }),
         },
         response: { schema: workspaceQueryTotalSchema, message: "服务端返回了无效的总条数。" },

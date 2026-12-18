@@ -1,3 +1,4 @@
+import { logTarget } from "../../http/workspace-log.js"
 import type { FastifyReply, FastifyRequest } from "fastify"
 import { queryWorkspaceSchema } from "../../../shared/schemas/workspace-requests.js"
 import { tableExportRequestSchema } from "../../../shared/schemas/table-export.js"
@@ -22,6 +23,7 @@ export function tableExport(request: FastifyRequest, reply: FastifyReply, servic
             return service.options(id, input, actor)
         }
         const input = parseInput(tableExportRequestSchema, request.body, "请重新选择导出字段、范围和格式。")
+        logTarget(request, id, "export", input.componentId)
         const bytes = await service.download(id, input, actor)
         assertCurrent()
         reply.type(service.mediaTypes[input.format]).header("Content-Disposition", `attachment; filename="table.${input.format}"`)

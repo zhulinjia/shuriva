@@ -11,7 +11,16 @@ const draft: WorkspaceDocument = {
     queries: [{ id: "records", datasourceId: "source", table: "records", fields: ["id"], offset: 0, limit: 50, filters: [] }],
     components: [table, other],
 }
-const ready = { draft, busy: false, editingLocked: false, editBlocked: false, dirty: false, saved: true }
+const ready = { draft, busy: false, editingLocked: false, editBlocked: false, dirty: false, saved: true, using: false }
+
+test("use mode retains authorized runtime actions and exports without allowing edits", () => {
+    const controls = editorControls({ ...ready, using: true }, () => assert.fail("unexpected edit"), () => assert.fail("reset"))
+    controls.apply(draft)
+    assert.equal(controls.commitBlock, undefined)
+    assert.equal(controls.commitComponents, undefined)
+    assert.ok(controls.apiEditorDisabled && controls.scriptsLocked)
+    assert.ok(controls.apiActionsEnabled && controls.actionsEnabled && controls.tableExportsEnabled)
+})
 
 test("manual changes notify the assistant once and keep sibling blocks intact", () => {
     let changes = 0

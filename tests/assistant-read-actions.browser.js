@@ -42,7 +42,7 @@ export default async function readActions(page, origin) {
         await button("确认选择").click()
         const field = page.getByRole("textbox", { name: "描述你想完成的业务任务" })
         await field.fill(text)
-        await field.press("Control+Enter")
+        await field.press("Enter")
         await members.getByRole("cell", { name: "小林" }).first().waitFor()
     }
     async function save() {

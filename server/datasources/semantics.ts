@@ -1,5 +1,5 @@
 import type { DatasourceSchema, SchemaRead } from "../../shared/schemas/datasource-metadata.js"
-import type { BusinessRule } from "../../shared/schemas/source-semantics.js"
+import { supportsDisplayScale, type BusinessRule } from "../../shared/schemas/source-semantics.js"
 import { ServiceError } from "../errors.js"
 import { tableFingerprint } from "./catalog-diff.js"
 
@@ -8,7 +8,10 @@ function validator(schema: SchemaRead) {
     const hashes = new Map<string, string>()
     return (rule: BusinessRule) => {
         const table = tables.get(rule.table)
-        if (!table || schema.warnings.length || (rule.field && !table.columns.some(c => c.name === rule.field))) return false
+        if (!table || schema.warnings.length) return false
+        const field = rule.field && table.columns.find(c => c.name === rule.field)
+        if (rule.field && !field) return false
+        if (rule.displayScale && (!field || !supportsDisplayScale(field.type, rule.metric?.fn))) return false
         if (!hashes.has(table.name)) hashes.set(table.name, tableFingerprint(table))
         return hashes.get(table.name) === rule.fingerprint
     }

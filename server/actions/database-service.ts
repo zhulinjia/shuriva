@@ -263,7 +263,8 @@ export class DatabaseService {
 
     cancel(input: Pick<DatabaseApproval, "executionId" | "token">, caller: ActionCaller) {
         caller.assertCurrent()
-        this.ledger.claim({ ...input, confirmed: true }, caller.session, true)
+        const { intent } = this.ledger.claim({ ...input, confirmed: true }, caller.session, true)
+        if (caller.progress) caller.progress.workspaceId = intent.input.workspace?.id
         return this.status(input.executionId, caller)
     }
 
@@ -271,6 +272,7 @@ export class DatabaseService {
         caller.assertCurrent()
         const { executionId } = approval
         const { intent, expiresAt } = this.ledger.claim(approval, caller.session)
+        if (caller.progress) caller.progress.workspaceId = intent.input.workspace?.id
         const id = intent.input.datasourceId
         let dispatched = false
         let locked = false
@@ -286,12 +288,14 @@ export class DatabaseService {
             }
             check()
             dispatched = true
+            if (caller.progress) caller.progress.dispatched = true
             await runMutation(work.source, this.storage.dataDir, {
                 plan: work.plan, visible: work.visible, approval: { count: intent.count, digest: intent.digest },
             }, check)
         } catch (error) {
             const uncertain = dispatched && !(error instanceof ServiceError)
             this.ledger.transition(executionId, "executing", uncertain ? "unknown" : "failed")
+            if (caller.progress) caller.progress.dispatched = uncertain
             if (!uncertain) throw error
             return this.status(executionId, caller)
         } finally {
