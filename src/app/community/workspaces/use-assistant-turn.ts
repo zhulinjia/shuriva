@@ -63,7 +63,6 @@ export function useAssistantTurn(scope: string, initialConversation?: string) {
 }
 
 const failureHints: Readonly<Record<string, string>> = {
-    ai_invalid_workspace: "助手生成的查询或布局未通过校验，未应用修改。可以重试。",
     ai_invalid_reference: "未能核实本次结果，请重试。原有内容未更改。",
     ai_invalid_tool_call: "助手调用工具时出错，未完成本次请求。可以重试。",
 }

@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from "react"
+import { useEventCallback } from "@/components/ui/use-event-callback"
 import { ArrowLeft, MessageSquarePlus, Pencil } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -32,7 +33,13 @@ const sections = [
 
 export function SourceTable({ editing, toggleEdit, ask, fileSourceId, onBack, inputs, onInput, staleAccess, refreshFailed, ...settings }: Props) {
     const { table, current, preferences, change } = settings
-    const context = fieldContext(table, preferences, staleAccess)
+    const changePreferences = useEventCallback(change)
+    const updateRule = useEventCallback((rule?: RuleForm) => onInput({ ...inputs, rule }))
+    const updateRelation = useEventCallback((relation?: RelationForm) => onInput({ ...inputs, relation }))
+    const changeRelations = useEventCallback((relations: TableSettings["preferences"]["relations"]) =>
+        change(previous => ({ ...previous, relations })))
+    const { access, aiScope } = preferences
+    const context = fieldContext(table, { access, aiScope }, staleAccess)
     const allowed = (column: DatasourceColumn) => context.inspect(column).ai
     const canDescribe = table.columns.some(column => {
         const { ai, readable, field } = context.inspect(column)
@@ -78,22 +85,23 @@ export function SourceTable({ editing, toggleEdit, ask, fileSourceId, onBack, in
             </TabsList>
             <div ref={panels} className="relative min-h-0 flex-1 border-t [&>[data-ending-style]]:hidden">
                 <TabsContent value="fields" keepMounted className="h-full overflow-y-auto overscroll-contain">
-                    <SourceMetadataFields key={table.name} table={table} preferences={preferences} editing={editing}
-                        allowed={allowed} onChange={change} />
+                    <SourceMetadataFields key={table.name} table={table} tables={preferences.tables} editing={editing}
+                        allowed={allowed} onChange={changePreferences} />
                 </TabsContent>
                 <TabsContent value="access" className="h-full min-w-0 overflow-auto overscroll-contain">
                     <SourcePermissions key={table.name} file={!!fileSourceId} context={context} {...settings} />
                 </TabsContent>
                 <TabsContent value="rules" keepMounted className="h-full overflow-y-auto overscroll-contain p-4">
-                    <SourceRules key={table.name} {...settings} draft={inputs.rule}
-                        onDraft={rule => onInput({ ...inputs, rule })} />
+                    <SourceRules key={table.name} table={table} current={current} change={changePreferences}
+                        semantics={preferences.semantics} draft={inputs.rule} onDraft={updateRule} />
                 </TabsContent>
                 <TabsContent value="relations" keepMounted className="h-full overflow-y-auto overscroll-contain">
                     <SourceRelations key={JSON.stringify([table.name, current.fileRevision])}
-                        draft={inputs.relation} onDraft={relation => onInput({ ...inputs, relation })}
+                        draft={inputs.relation} onDraft={updateRelation}
                         fileSourceId={fileSourceId} table={table} tables={current.tables} relations={preferences.relations}
-                        onChange={relations => change(previous => ({ ...previous, relations }))} />
-                    <RelationSuggestions {...settings} />
+                        onChange={changeRelations} />
+                    <RelationSuggestions id={settings.id} current={current} table={table} hasDraft={settings.hasDraft}
+                        change={changePreferences} access={access} relations={preferences.relations} />
                 </TabsContent>
             </div>
         </Tabs>

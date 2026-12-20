@@ -180,7 +180,7 @@ export default async function continuation(page, origin) {
     assert.equal(pages.length, 2)
     assert.equal(prior, (await info()).generationRequests)
     assert.equal(await prompt.inputValue(), "")
-    await page.getByText("回复 · 列出这些表").waitFor()
+    await page.getByRole("group", { name: "我的提问" }).filter({ hasText: "列出这些表" }).waitFor()
     await send("再看下一页")
     await cell("records").waitFor()
     assert.ok(requests.at(-1).continuation.pageRef)

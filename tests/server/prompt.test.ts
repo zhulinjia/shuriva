@@ -80,7 +80,9 @@ test("the workflow prompt advertises just the registered tools and reserves actu
     const system = messages.find(({ role }) => role === "system")!.content
     assert.equal(system, markdown.trim())
     assert.match(system, /工作流程/)
-    assert.doesNotMatch(system, /fixture_info|candidateSchemas":|test-key/)
+    assert.doesNotMatch(system, /fixture_info|candidateSchemas":|test-key|query_dataset|propose_workspace|periods?|支付订单|最近\s*7\s*天/)
+    const planner = await readFile(new URL("../../server/ai/prompts/edit-plan.md", import.meta.url), "utf8")
+    assert.doesNotMatch(planner, /query_dataset|describe_dataset|get_business_rules|periods?|支付订单/)
     const { toolCatalog, finish, ...requestContext } = JSON.parse(messages.find(({ role }) => role === "user")!.content)
     assert.deepEqual(toolCatalog.map((item: { name: string }) => item.name), ["fixture_info"])
     assert.ok(finish)
@@ -146,6 +148,47 @@ test("DeepSeek metadata reads are deduplicated and run serially, mixed calls nev
     assert.equal((await run())[0]?.kind, "draft")
     assert.equal(JSON.parse(requests.at(-1)!).queryCorrection, "invalid_arguments")
     assert.equal(replies.length, 0)
+})
+
+test("DeepSeek native tools bind omissions and request only a rejected property without resending the proposal", async t => {
+    const id = randomUUID()
+    const ranges = [
+        { type: "calendar", unit: "day" }, { type: "calendar", unit: "day", offset: -1 },
+        { type: "rolling", unit: "day", count: 7 }, { type: "rolling", unit: "day", count: 30 },
+    ] as const
+    const replies = [
+        chatToolReply({}, "describe_dataset"),
+        chatToolReply({ mode: "create", candidate: {
+            version: 2, description: "private-proposal-marker", queries: [{}],
+            components: ranges.map((range, index) => ({
+                type: "count", period: { range }, layout: { width: index === 1 ? 3 : "quarter" },
+            })),
+        } }, "propose_workspace"),
+        chatToolReply({ fix1: "quarter" }, "repair_workspace"),
+    ]
+    const requests: string[] = []
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+        requests.push(String(init.body))
+        return Response.json(replies.shift())
+    })
+    const assistant = new WorkspaceAssistant({
+        getPublic: () => ({ id, name: "测试", engine: "sqlite" }), isScopeCurrent: () => true,
+        describe: async () => ({ preferences: emptyDatasourcePreferences(), warnings: [], tables: [{ name: "orders", columns: [
+            { name: "id", type: "INTEGER" }, { name: "created_at", type: "DATETIME" },
+        ] }] }),
+    }, () => new ConfiguredWorkspaceModel({ ...config, provider: "deepseek" }))
+    const [draft] = await assistant.turn(assistantInput({
+        datasourceIds: [id], instruction: "显示今天、昨天、最近7天、最近30天的订单统计",
+    }), turnOptions)
+    assert.ok(draft?.kind === "draft")
+    assert.equal(requests.length, 3)
+    assert.doesNotMatch(requests.join(""), /private-proposal-marker/)
+    const { tools } = JSON.parse(requests[2]!)
+    assert.equal(tools.length, 1)
+    assert.equal(tools[0].function.name, "repair_workspace")
+    assert.match(tools[0].function.parameters.properties.fix1.description, /components\.1\.layout\.width/)
+    assert.deepEqual(draft.document.components.map(c => c.type === "count" && c.period?.range), ranges)
+    assert.ok(draft.document.components.every(c => c.layout?.width === "quarter"))
 })
 
 test("a broken native proposal can be requested again, a well-formed illegal operation cannot", async (t) => {

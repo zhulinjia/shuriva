@@ -36,10 +36,11 @@ test("new previews use the sole checked document without delivering invalid cita
     const incorrect = { kind: "text" as const, refs: ["r1"], text: "unverified" }
     assert.deepEqual(results.deliver([incorrect], draft), [draft])
     const question = { kind: "question" as const, text: "请确认口径", options: [] }
-    assert.deepEqual(results.deliver([question], draft), [question])
+    assert.deepEqual(results.deliver([question], draft), [draft])
+    assert.deepEqual(results.deliver([question, question, { kind: "draft", ref: "r1" }], draft), [draft])
     const unverified = { ...question, options: [{ label: "不可用", ref: "r8:2" }] }
     assert.deepEqual(results.deliver([unverified]), [question])
-    assert.deepEqual(results.deliver([unverified], draft), [question])
+    assert.deepEqual(results.deliver([unverified], draft), [draft])
     assert.deepEqual(results.deliver([{ kind: "draft", ref: "missing" }], draft), [draft])
     assert.throws(() => results.deliver([incorrect]))
     assert.throws(() => results.deliver([incorrect], edit))
@@ -48,10 +49,19 @@ test("new previews use the sole checked document without delivering invalid cita
     const evidence = { kind: "evidence" as const, ref: "r2", title: "结构", columns: [], rows: [] }
     results.add({ observation: { ref: "r2", tool: "describe_dataset", data: {} }, evidence })
     const fact = { ...valid, text: "核实了字段", refs: ["r2"] }
-    assert.deepEqual(results.deliver([fact, question], draft), [evidence, fact, question])
+    assert.deepEqual(results.deliver([fact, question], draft), [evidence, fact, draft])
     assert.deepEqual(results.deliver([fact, incorrect, { kind: "draft", ref: "r8" }], draft), [evidence, fact, draft])
     const cited = { kind: "evidence" as const, ref: "r2" }
     assert.deepEqual(results.deliver([cited, cited], draft), [evidence, draft])
+})
+
+test("duration lengths do not confirm numeric or textual status codes", () => {
+    for (const value of [7, "7", 30, "30"]) {
+        const filter = { field: "status", operator: "eq" as const, value }
+        assert.equal(mentionsCountFilterValue("最近7天、最近 30 天的成功订单", filter), false)
+        assert.equal(mentionsCountFilterValue("past 7 days, last 30 days", filter), false)
+        assert.equal(mentionsCountFilterValue("近7日，status 为 " + value, filter), true)
+    }
 })
 
 test("Chinese numeric zero is literal evidence, including neither parts of decimals nor status codes", () => {

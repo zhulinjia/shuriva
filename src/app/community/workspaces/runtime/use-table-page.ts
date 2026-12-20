@@ -26,11 +26,12 @@ function usePageTotal(
     const client = useQueryClient()
     const { datasourceId, scope } = context
     const generation = browserSession.generation
+    const day = read.dayRevision
     const { key, filters } = useMemo(() => {
         const filters = matchingParams(params)
-        const key = [...workspaceResultsKey(datasourceId), generation, scope, componentId, "total", filters]
+        const key = [...workspaceResultsKey(datasourceId), generation, scope, componentId, "total", day ? { filters, day } : filters]
         return { key, filters }
-    }, [datasourceId, generation, scope, componentId, params])
+    }, [datasourceId, generation, scope, componentId, params, day])
     const offset = params.offset ?? 0
     const ready = enabled && read.status === "ready" && !read.pending
     const end = offset + read.rows.length

@@ -133,7 +133,7 @@ export async function readWorkspaceRows(
             throw new ApiError(502, "历史显示标记不完整或已过期，此模块不可预览。", "invalid_query_result")
         }
         const { rows, versionDisplay } = parsed.data
-        return { rows, defaultHidden: parsed.data.defaultHidden, disabledFields: parsed.data.disabledFields,
+        return { rows, grain: parsed.data.grain, defaultHidden: parsed.data.defaultHidden, disabledFields: parsed.data.disabledFields,
             transformRead: parsed.data.transformRead, hasMore: "hasMore" in parsed.data && parsed.data.hasMore === true, versionDisplay: versionDisplay.columns }
     }
     const result = await api(path, { method: "POST", body, signal, headers })

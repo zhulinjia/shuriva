@@ -51,7 +51,7 @@ const queryChanges = z.strictObject({
 const update = z.strictObject({
     kind: z.literal("update").describe("按目标及 aspect 指明已有组件要变动的部分，指定展示设置、记录视图、页面筛选、列、查询或其他已有能力。"), targetId,
     effect: z.enum(["style", "dictionary"]).optional(),
-    aspect: z.enum(["query", "recordView", "form", "pageFilters", "columns", "presentation", "binding", "countFilters", "controls", "appendFields",
+    aspect: z.enum(["query", "recordView", "form", "pageFilters", "columns", "presentation", "binding", "countFilters", "period", "controls", "appendFields",
         ...chartAspects]),
     queryChanges: queryChanges.optional().describe("仅 aspect=query 时必填。逐项列出本轮实际要改的查询属性，包含随分组或聚合变化的输出字段。保留未列项。"),
 }).refine(action => !!action.queryChanges === (action.aspect === "query"))
@@ -63,7 +63,7 @@ const action = z.discriminatedUnion("kind", [
         targetId, part: z.literal("subview").optional(), ...tableSettings,
     }).refine(input => !!input.columns || !!input.language),
     z.strictObject({
-        kind: z.literal("clarify").describe("目标或口径有歧义时，单独提交一个问题。"), question: z.string().trim().min(1).max(320),
+        kind: z.literal("clarify").describe("编辑对象或动作不明确时单独提交一个问题。"), question: z.string().trim().min(1).max(320),
         incomplete: z.literal("displayRule").optional().describe("条件显示规则尚未完整，需保留已知条件或文字时标注。"),
     }),
     z.strictObject({ kind: z.literal("unsupported").describe("确定不支持的编辑，说明限制。"), reason: z.string().trim().min(1).max(320) }),

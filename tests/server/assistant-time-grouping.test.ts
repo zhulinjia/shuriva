@@ -49,7 +49,7 @@ test("creation and incremental additions bind the single declared time dimension
 test("never infer undeclared dimensions or correct unrelated queries", () => {
     for (const patch of [{ timeBucket: undefined }, { groupBy: ["seq"] }, { groupBy: ["started", "seq"] },
         { fields: ["day", "events", "seq"] }, { fields: ["day", "day"] }, { distinct: true },
-        { timeBucket: { field: "started", as: "day", unit: "month" } }, { sql: "SELECT 1" }]) {
+        { timeBucket: { field: "started", as: "day", unit: "invalid" } }, { sql: "SELECT 1" }]) {
         const query = { ...timeline, ...patch }
         assert.equal(completeTimeGrouping(query), query)
     }
@@ -62,9 +62,12 @@ async function addChart(fixed = false, settings = {}, chartSettings = {}, shared
         components: [{ type: "table", id: "original", queryId: "list", title: "流水", ...settings }] })
     const plan = { actions: [{ kind: "addView" as const, targetId: "original", position: "before" as const, chartType: "line" as const }] }
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async planEdit() { return toolCall("plan_workspace", plan) },
+        async planEdit(input) {
+            assert.doesNotMatch(JSON.stringify(input), /private-constant|2025-04-(11|23)/)
+            return toolCall("plan_workspace", plan)
+        },
         async request(input) {
-            assert.doesNotMatch(JSON.stringify(input), /private-constant/)
+            assert.doesNotMatch(JSON.stringify(input), /private-constant|2025-04-(11|23)/)
             const { results } = input as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
             if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
@@ -92,6 +95,29 @@ test("table views inherit private conditions but cannot drop control defaults or
             assert.equal(result.reply?.kind, "question")
         }
         assert.equal((await addChart(false, {}, { pageFilters: [control] }, shared)).reply?.kind, "question")
+    }
+})
+
+test("a table view keeps its time scope on plain rows and on the same time axis", async () => {
+    for (const range of [{ type: "fixed", from: "2025-04-11", to: "2025-04-23" },
+        { type: "calendar", unit: "month", startDay: 10, endDay: 30 }]) {
+        const period = { field: "started", range }
+        for (const shared of [false, true]) {
+            const { reply, original, plan } = await addChart(true, { period }, {}, shared)
+            assert.ok(reply?.kind === "draft")
+            const doc = reply.document
+            const view = doc.components[0]
+            assert.ok(view?.type === "chart")
+            assert.deepEqual(view.period, shared ? period : undefined)
+            assert.deepEqual(view.time?.range, shared ? undefined : range)
+            assert.deepEqual(doc.components[1], original.components[0])
+            assert.ok(matchesPlan(original, doc, plan))
+            const { period: _period, time: _time, ...widened } = view
+            assert.equal(matchesPlan(original, { ...doc, components: [widened, doc.components[1]!] }, plan), false)
+            const different = { type: "rolling", unit: "hour", count: 8 }
+            const settings = shared ? { period: { field: "started", range: different } } : { time: { range: different } }
+            assert.equal((await addChart(false, { period }, settings, shared)).reply?.kind, "question")
+        }
     }
 })
 

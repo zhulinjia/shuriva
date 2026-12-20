@@ -4,7 +4,7 @@ import { readWorkspaceRows } from "@/services/api/workspaces"
 import { authorizeTrial } from "@/services/api/transforms"
 import { transformCandidateSchema, type TransformCandidate } from "@shared/schemas/transform-edit"
 import type { TransformRepairRequest } from "@shared/schemas/transform-access"
-import { transformOutput } from "@shared/schemas/browser-transform"
+import { stableTransformGrouping, transformOutput } from "@shared/schemas/browser-transform"
 import type { WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import type { QueryContext } from "../use-workspace-component"
 import { projectTransform, type ScriptComponent } from "./project"
@@ -15,9 +15,11 @@ export type TrialTarget = { context: QueryContext; params: WorkspaceRuntimeParam
 
 export function targetFields({ context, component }: Pick<TrialTarget, "context" | "component">) {
     const doc = context.document
+    const query = doc.queries.find(q => q.id === component.queryId)
+    if (!query || !stableTransformGrouping(component, query)) return []
     const fields = component.type === "metric" ? [component.field]
         : component.type === "chart" ? [component.yField, component.xField].filter(field => transformOutput(component, field))
-        : doc.queries.find(q => q.id === component.queryId)?.fields ?? []
+        : query.fields
     return component.type === "table" ? fields.filter(field => !component.columns?.some(c => c.field === field && c.hidden)) : fields
 }
 

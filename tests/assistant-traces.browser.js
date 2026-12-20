@@ -24,12 +24,12 @@ export default async function traceHistory(page, origin) {
         blocks: [{ kind: "text", text: "普通回复中的未确认内容", refs: [] }],
     } }), { times: 1 })
     await send(topic)
-    await button("另起问题").waitFor()
+    await button("新对话").waitFor()
     const followUp = page.waitForRequest(origin + "/api/assistant/turns")
     const first = await send("重复读取记录结构")
     const input = (await followUp).postDataJSON()
     assert.deepEqual(input.continuation, { previousInstruction: topic })
-    await button("另起问题").waitFor()
+    await button("新对话").waitFor()
     const second = await send("连续两次缺少记录标题")
     const draft = (await followUp).headers()["x-shuriva-log-draft"]
     assert.ok(draft)

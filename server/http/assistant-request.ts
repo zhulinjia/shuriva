@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto"
 import type { FastifyRequest } from "fastify"
 import type { AssistantError } from "../../shared/schemas/assistant-turn.js"
+import type { DraftPath } from "../../shared/schemas/assistant-trace.js"
 import type { SessionService } from "../auth/session.js"
 import type { ServiceError } from "../errors.js"
 import { readSessionScope, SESSION_COOKIE } from "./request-access.js"
 
-type Trace = Pick<AssistantError, "traceId" | "stage" | "requestId">
+type Trace = Pick<AssistantError, "traceId" | "stage" | "requestId"> & { rejected?: DraftPath; attempted?: boolean }
 const traces = new WeakMap<FastifyRequest, Trace>()
 
 export function startAssistantRequest(request: FastifyRequest, sessions: SessionService) {
@@ -29,16 +30,31 @@ function actionFor(stage: Trace["stage"], code: string): AssistantError["action"
     return "retry"
 }
 
+function proposalFailure(path: DraftPath, attempted: boolean) {
+    const part = path.includes("layout") ? "组件布局"
+        : path.includes("period") || path.includes("periods") ? "统计时段"
+        : path.includes("title") ? "标题"
+        : path.includes("version") ? "工作台格式版本"
+        : path.includes("fields") ? "查询输出列"
+        : path.includes("queryId") ? "组件与查询的关联"
+        : path.includes("queries") ? "查询配置"
+        : path.includes("components") ? "组件配置"
+        : path.includes("operations") || path.includes("editPlan") ? "修改范围" : "工作台配置"
+    return part + (attempted ? "自动修正后仍未通过校验" : "未通过校验") + "，未应用修改。可以重试。"
+}
+
 export function assistantFailure(request: FastifyRequest, error?: ServiceError): AssistantError | undefined {
     const trace = traces.get(request)
     if (!trace) return
     const code = error?.reason ?? error?.code ?? "assistant_internal"
     const stage = error ? trace.stage : "internal"
     const action = actionFor(stage, code)
+    const { rejected, attempted, ...identity } = trace
     request.log.warn({ traceId: trace.traceId, stage, code, action }, "Assistant request failed")
     return {
-        ...trace, code, stage, action, retryable: action === "retry",
-        error: stage === "sources" && code === "ai_timeout"
+        ...identity, code, stage, action, retryable: action === "retry",
+        error: code === "ai_invalid_workspace" && rejected ? proposalFailure(rejected, !!attempted)
+            : stage === "sources" && code === "ai_timeout"
             ? "读取数据源结构超时，请稍后重试。"
             : error?.message ?? "处理请求时发生内部错误，请凭请求编号检查服务日志。",
     }

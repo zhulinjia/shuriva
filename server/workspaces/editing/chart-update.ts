@@ -49,12 +49,12 @@ export function patchChart(draft: WorkspaceDocument, component: Chart,
     if (series !== undefined) replaceSeries(component, series)
     if (splitBy !== undefined && splitBy !== component.splitBy && !updateDimension(draft, component, splitBy)) return false
     if (time) {
-        const prior = component.time
-        if (time.range && time.range !== "custom" && prior?.range === "custom") {
-            delete prior.from
-            delete prior.to
-        }
-        component.time = { range: "all", ...prior, ...time }
+        const { range, unit, ...options } = time
+        component.time = { ...component.time, ...options }
+        if (unit === null) delete component.time.unit
+        else if (unit) component.time.unit = unit
+        if (range === null) delete component.time.range
+        else if (range) component.time.range = range
     }
     return true
 }

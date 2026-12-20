@@ -102,10 +102,11 @@ export class BindingEvidence {
 
     private retain(current: WorkspaceDocument, sources: WorkspaceBindingSources, targetId?: string) {
         if (targetId) {
-            const { query, controls } = getWorkspaceComponentBinding(current, targetId)
+            const { query, controls, period } = getWorkspaceComponentBinding(current, targetId)
             const source = sources.get(query.datasourceId)
             if (!source) return
             const fields = [...query.fields, ...query.filters.map(({ field }) => field), ...(controls ?? []).map(({ field }) => field)]
+            if (period) fields.push(period.field)
             if (query.orderBy) fields.push(query.orderBy.field)
             this.retainQuery(query, source, fields)
             return
@@ -118,6 +119,7 @@ export class BindingEvidence {
             for (const component of current.components) {
                 if (component.type === "placeholder" || component.queryId !== query.id) continue
                 for (const control of component.pageFilters ?? []) fields.push(control.field)
+                if (component.period) fields.push(component.period.field)
                 if (component.type === "count") {
                     for (const filter of component.filters ?? []) fields.push(filter.field)
                 }

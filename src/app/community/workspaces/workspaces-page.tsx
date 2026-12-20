@@ -1,7 +1,9 @@
 import { useLocation } from "react-router"
 import { DraftLogContext } from "./draft-log"
 import { createClientId } from "@/lib/client-id"
-import { useEffect, useState, type ComponentProps } from "react"
+import { useEffect, useLayoutEffect, useState, type ComponentProps } from "react"
+import { useQueryClient } from "@tanstack/react-query"
+import { onWorkspaceResultsReset } from "../queries"
 import { Button } from "@/components/ui/button"
 import { useReportDirty } from "../use-report-dirty"
 import { MobileNavigation } from "../layout/community-sidebar"
@@ -13,7 +15,7 @@ import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import type { AssistantTurn } from "@shared/schemas/assistant-turn"
 import { CreateWorkspace } from "./create-workspace"
 import { WorkspaceCatalog } from "./workspace-catalog"
-import type { AssistantReply } from "./use-assistant-turn"
+import type { CreationAnswer } from "./creation-history"
 
 type EditorModule = typeof import("./workspace-editor")
 
@@ -64,9 +66,21 @@ export function LiveWorkspacesPage({
     onPendingChange: (pending: boolean) => void
     onDirtyChange: (dirty: boolean) => void
 }) {
-    const [generated, setGenerated] = useState<{ document: WorkspaceDocument; sourceIds: string[]; aiModel?: AiModelSelection; answer?: AssistantReply } | null>(
+    const [generated, setGenerated] = useState<{ document: WorkspaceDocument; sourceIds: string[]; aiModel?: AiModelSelection; answer?: CreationAnswer } | null>(
         null,
     )
+    const client = useQueryClient()
+    function forgetHistory() {
+        setGenerated(current => current?.answer?.history.length
+            ? { ...current, answer: { reply: current.answer.reply, history: [] } }
+            : current)
+    }
+    useLayoutEffect(() => {
+        if (!generated?.answer?.history.length) return
+        return onWorkspaceResultsReset((owner, id) => {
+            if (owner === client && generated.sourceIds.includes(id)) forgetHistory()
+        })
+    }, [client, generated])
     const location = useLocation()
     const [draftId, setDraftId] = useState(() => inputs.readCreation(location.state?.request).draftId ?? createClientId())
     function restart() { setDraftId(createClientId()) }
@@ -91,6 +105,7 @@ export function LiveWorkspacesPage({
                 saved={selected === "new" ? null : selected}
                 initialDocument={generated?.document}
                 initialAnswer={generated?.answer}
+                onForgetHistory={generated?.answer?.history.length ? forgetHistory : undefined}
                 initialSourceIds={generated?.sourceIds}
                 initialAiModel={generated?.aiModel}
                 onSaved={onSaved}

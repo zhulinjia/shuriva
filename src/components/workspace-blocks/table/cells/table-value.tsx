@@ -1,7 +1,6 @@
-import { useState } from "react"
-import { Button } from "@/components/ui/button"
-import { autoFoldAt, chunkSize, textChunk, textPreview } from "./text-preview"
+import { autoFoldAt } from "./text-preview"
 import { ArrowDown, ArrowUp, Check, ExternalLink, FileText, Image, Star, TriangleAlert } from "lucide-react"
+import { Expandable } from "./expandable"
 import { Badge } from "@/components/ui/badge"
 import type { WorkspaceTableColumn } from "@shared/schemas/workspace"
 import type { TableFormatOptions, TableTone } from "@shared/schemas/workspace-blocks/table-format"
@@ -31,26 +30,6 @@ function badge(text: string, color?: TableTone) {
     return <Badge variant="outline" className={`h-auto max-w-full whitespace-normal wrap-anywhere ${palette}`}>{text}</Badge>
 }
 
-function Expandable({ text, json }: { text: string; json: boolean }) {
-    const [current, setCurrent] = useState(0)
-    if (!json && text.length <= 80) return text
-    const pages = Math.ceil(text.length / chunkSize)
-    const page = Math.min(current, pages - 1)
-    return (
-        <details onToggle={(event) => { if (!event.currentTarget.open) setCurrent(0) }}>
-            <summary className="cursor-pointer break-all">{textPreview(text)}</summary>
-            {pages > 1 && (
-                <div className="flex flex-wrap items-center gap-1 py-1 text-xs">
-                    <Button type="button" variant="outline" size="xs" disabled={page <= 0} onClick={() => setCurrent(page - 1)}>上段</Button>
-                    <span aria-live="polite">{page + 1} / {pages}</span>
-                    <Button type="button" variant="outline" size="xs" disabled={page + 1 >= pages} onClick={() => setCurrent(page + 1)}>下段</Button>
-                </div>
-            )}
-            <pre key={page} className="mt-1 max-h-60 overflow-auto whitespace-pre-wrap break-all rounded bg-muted p-2 text-xs">{textChunk(text, page)}</pre>
-        </details>
-    )
-}
-
 function renderLink(value: WorkspaceCellValue, format: TableFormatOptions["format"], fallback: string) {
     const href = safeCellHref(value, format)
     if (!href) return fallback
@@ -73,14 +52,14 @@ function renderLink(value: WorkspaceCellValue, format: TableFormatOptions["forma
     )
 }
 
-function renderContent(value: WorkspaceCellValue, options: TableFormatOptions, color?: TableTone) {
+function renderContent(value: WorkspaceCellValue, options: TableFormatOptions, color?: TableTone, now?: number) {
     const { format } = options
     const mapped = dictionaryEntry(value, options)
     if (!mapped && typeof value === "string" && (format === "date" || format === "datetime" || format === "datetimeMinute")) {
         const time = displayTimestamp(value, options)
         if (time) return <time dateTime={time.dateTime} title={value} className="whitespace-nowrap tabular-nums">{time.text}</time>
     }
-    const text = formatCellText(value, options)
+    const text = formatCellText(value, options, undefined, now)
     if (value == null) return text
     if (mapped) return format === "badge" || mapped.color ? badge(text, color ?? mapped.color) : text
     if (text.length > autoFoldAt && !safeCellHref(value, format)) return <Expandable key={text} text={text} json={false} />
@@ -116,15 +95,10 @@ function renderContent(value: WorkspaceCellValue, options: TableFormatOptions, c
 
 const icons = { check: Check, up: ArrowUp, down: ArrowDown, alert: TriangleAlert }
 
-export function WorkspaceTableValue({ value, format, column, row }: {
-    value: WorkspaceCellValue
-    format: WorkspaceTableColumn["format"]
-    column?: WorkspaceTableColumn
-    row?: WorkspaceQueryRow
-}) {
-    const options: TableFormatOptions = column ?? { format }
-    const rule = matchingRule(value, options, row)
-    const content = renderContent(value, options, rule?.color)
+// Called by the row renderer. Stateful content (such as Expandable) remains a React element.
+export function renderTableValue(value: WorkspaceCellValue, column: WorkspaceTableColumn, row: WorkspaceQueryRow, now?: number) {
+    const rule = column.rules?.length ? matchingRule(value, column, row, now) : undefined
+    const content = renderContent(value, column, rule?.color, now)
     if (!rule) return content
     const Icon = rule.icon && icons[rule.icon]
     return (

@@ -1,4 +1,5 @@
 import { assertNoTransformCreate } from "../workspaces/transform-policy.js"
+import { localDay } from "../../shared/calendar-days.js"
 import { createTransformPlan } from "./transform-plan.js"
 import { describeStatement } from "./tools/propose-sql.js"
 import type { TransformTickets } from "./transform-tickets.js"
@@ -119,9 +120,10 @@ export class WorkspaceAssistant {
             scope.assertScopeCurrent()
         }
         // A previous goal supplies conversational context, never permission to release protected values.
-        const candidates = new Candidates(editor, scope, { instruction: input.instruction, goal: history?.goal, clarification: history?.clarification })
+        const today = localDay(new Date())
+        const candidates = new Candidates(editor, scope, { instruction: input.instruction, goal: history?.goal, clarification: history?.clarification, today })
         const { tools, continuingEdit } = this.createTools(input, options, signal, candidates, prepared)
-        const { context, planning, focusedOwner, displayRefs } = modelContext(input, prepared, model, continuingEdit())
+        const { context, planning, focusedOwner, displayRefs } = modelContext(input, prepared, model, continuingEdit(), today)
         options.record?.({
             kind: "context", sources: context.sources.length,
             tables: scope.toolSources().reduce((sum, source) => sum + source.tables.length, 0),
@@ -155,6 +157,7 @@ export class WorkspaceAssistant {
             !protectedDraft.current.queries.length && input.surface === "edit"
         let continuingEdit = input.surface === "edit" && optionsForModel?.editing === true
         const tools = new WorkspaceTools({
+            selectedSourceId: scope.target?.sourceId ?? (input.datasourceIds.length === 1 ? input.datasourceIds[0] : undefined),
             target: count ? "count" : canInsert ? "insert" : protectedDraft.current ? "edit" : "new",
             describeSql: !editor.projection && [...scope.bindings.values()].some(source => !isApiEngine(source.engine)) ? (id, sql) =>
                 describeStatement(candidates.evidence.project(scope.bindings), id, sql) : undefined,
@@ -256,13 +259,15 @@ async function prepareScope(input: AssistantTurn, session: string, signal: Abort
     return { editor, scope, selectedTable, selection, optionsForModel, rebind, displayAnchor, pendingDisplay, history, templates }
 }
 
-function modelContext(input: AssistantTurn, prepared: PreparedScope, model: WorkspaceModel, continuingEdit: boolean) {
+function modelContext(input: AssistantTurn, prepared: PreparedScope, model: WorkspaceModel, continuingEdit: boolean, today: string) {
     const { history, editor, selection, selectedTable, pendingDisplay, scope, rebind, optionsForModel } = prepared
     const { protectedDraft, count } = editor
     const partial = pendingDisplay?.partial
     const canInsert = !!editor.remainder
     const display = displayScope(count ? undefined : editor.original, history, input.editor?.document)
+    const [year, month, day] = today.split("-").map(Number)
     const context = {
+        calendar: { year, month, day },
         instruction: input.instruction, surface: input.surface, goal: display.project(history?.goal),
         clarification: display.project(history?.clarification),
         previousInstruction: display.project(history?.previousInstruction),

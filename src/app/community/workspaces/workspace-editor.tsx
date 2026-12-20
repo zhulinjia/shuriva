@@ -6,7 +6,7 @@ import { ApiActionLauncher } from "./api-actions/launcher"
 import type { WorkspaceInputs } from "./workspace-inputs"
 import { useReportDirty, useReportPending } from "../use-report-dirty"
 import { datasourceListQuery } from "../queries"
-import { useRef, useState } from "react"
+import { useLayoutEffect, useRef, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { ConfirmDialog } from "@/components/common/confirm-dialog"
 import { WorkspaceSplitView } from "@/components/layout/workspace-split-view"
@@ -20,7 +20,7 @@ import { LiveAiSidebar } from "./ai-sidebar"
 import { getCountDisplayView } from "@/components/workspace-blocks/count/count-display-registry"
 import { CreateSetupDialog, type SetupAction } from "./create-setup-dialog"
 import { WorkspacePreview, SeparatePreview } from "./workspace-preview"
-import type { AssistantReply } from "./use-assistant-turn"
+import type { CreationAnswer } from "./creation-history"
 import { WorkspaceDraftChanges } from "./workspace-draft-changes"
 import { SqlHost, sqlTargets } from "./database/host"
 import { EditReviewDialog } from "./edit-review"
@@ -32,7 +32,8 @@ type AiModelSelection = AssistantTurn["aiModel"]
 type WorkspaceEditorProps = {
     saved: StoredWorkspace | null
     initialDocument?: WorkspaceDocument
-    initialAnswer?: AssistantReply
+    initialAnswer?: CreationAnswer
+    onForgetHistory?: () => void
     initialSourceIds?: string[]
     initialAiModel?: AiModelSelection
     onSaved: (workspace: StoredWorkspace) => void
@@ -81,7 +82,7 @@ function useEditor(props: WorkspaceEditorProps) {
         revision: session.revision,
         localRevision: session.localRevision,
         dirty,
-        initialAnswer: props.initialAnswer,
+        initialAnswer: props.initialAnswer?.reply,
         draft,
         sourceNames,
         initialSourceIds,
@@ -94,6 +95,15 @@ function useEditor(props: WorkspaceEditorProps) {
         onChooseSources: () => setSetup("picker"),
     })
     const { busy } = assistant
+    const { onForgetHistory } = props
+    const historyInvalid = !!onForgetHistory && (
+        aiModel.choice === "reselect" || JSON.stringify(aiModel.choice?.model) !== JSON.stringify(initialAiModel)
+        || JSON.stringify(assistant.selectedIds) !== JSON.stringify(initialSourceIds)
+        || (sources.isSuccess && initialSourceIds?.some(id => !sourceNames.has(id)))
+    )
+    useLayoutEffect(() => {
+        if (historyInvalid) onForgetHistory?.()
+    }, [historyInvalid, onForgetHistory])
     useReportDirty(dirty || dialogDirty || titleChanged, onDirtyChange)
     useReportPending(session.saving || dialogPending, props.onPendingChange)
 
@@ -206,6 +216,7 @@ export default function WorkspaceEditor(props: WorkspaceEditorProps) {
     const sidebar = (
         <LiveAiSidebar
             {...assistant.sidebar}
+            creationHistory={props.initialAnswer?.history}
             promptOnly={sidebarView === "prompt" && !assistant.sidebar.error}
             onExpand={openAssistant}
             onCollapse={closeAssistant}

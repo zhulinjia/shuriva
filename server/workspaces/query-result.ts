@@ -25,7 +25,13 @@ export async function readComponentResult(
 ) {
     const limit = componentPageLimit(document, componentId, params, options.pageInfo)
     let defaults: Parameters<NonNullable<ComponentReadOptions["defaults"]>>[0] = {}
-    const execution: ComponentReadOptions = { ...options, pageInfo: limit !== undefined, defaults: fields => { defaults = fields } }
+    let calendar: Parameters<NonNullable<ComponentReadOptions["calendar"]>>[0] | undefined
+    const execution: ComponentReadOptions = {
+        ...options, pageInfo: limit !== undefined, defaults: fields => { defaults = fields }, calendar: value => { calendar = value },
+    }
     const rows = await executeWorkspaceComponent(sources, document, componentId, params, execution, origin)
-    return { ...pageResult(rows, limit), ...defaults }
+    // Historical filters and boundary labels are private. Only release the
+    // resolved grain needed to render the already authorized output.
+    const axis = origin.kind === "preview" && origin.snapshot ? { grain: calendar?.unit } : { calendar }
+    return { ...pageResult(rows, limit), ...defaults, ...(calendar && axis) }
 }

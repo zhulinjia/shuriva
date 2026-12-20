@@ -1,4 +1,4 @@
-import { chartDates } from "./chart-dates.js"
+import { privateDates, statedDates } from "./time-evidence.js"
 import { randomBytes } from "node:crypto"
 import { displayColumns } from "../../shared/display-plan/document.js"
 import { containingSubview } from "../../shared/workspace-subviews.js"
@@ -16,7 +16,7 @@ export function displayScope(document: WorkspaceDocument | undefined, continuati
     const displayRules: { targetId: string; field: string; ruleRef: string; recent?: true }[] = []
     const previous = continuation?.previousInstruction
     const hint = previous?.startsWith("display-rule:") ? previous : undefined
-    const literals = new Set<string>()
+    const literals = privateDates(full)
     function collect(test: DisplayCondition) {
         if ("items" in test) test.items.forEach(collect)
         else if (test.op !== "isEmpty") literals.add(test.expected.toLowerCase())
@@ -41,7 +41,7 @@ export function displayScope(document: WorkspaceDocument | undefined, continuati
             }
         }
         if (item.type !== "chart") continue
-        for (const value of [item.analysis?.target, item.analysis?.warning, item.time?.from, item.time?.to,
+        for (const value of [item.analysis?.target, item.analysis?.warning,
             item.appearance?.xTitle, item.appearance?.yTitle, item.appearance?.unit]) {
             if (value !== undefined) literals.add(String(value).toLowerCase())
         }
@@ -66,7 +66,7 @@ export function displayScope(document: WorkspaceDocument | undefined, continuati
         // "0" and "A" may be private constants on their own, but the digits of
         // a date and the letters within a different identifier have no provenance.
         if (short.size && (lower + " " + numbers).match(/[a-z0-9_]+/g)?.some((word) => short.has(word))) return
-        for (const date of chartDates(numbers)) if (literals.has(date)) return
+        for (const date of statedDates([numbers])) if (literals.has(date)) return
         for (const literal of literals) if (lower.includes(literal) || numbers.includes(literal)) return
         return text
     }

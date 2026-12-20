@@ -1,3 +1,4 @@
+import { TIME_ZONE_HEADER } from "../../../shared/schemas/time-range.js"
 import type { FastifyReply, FastifyRequest } from "fastify"
 import { workspaceQueryTotalSchema, type WorkspaceQueryRow } from "../../../shared/schemas/workspace-results.js"
 import type { SessionService } from "../../auth/session.js"
@@ -19,6 +20,8 @@ export async function readWorkspacePage(request: FastifyRequest, reply: FastifyR
         ? transforms.reader(scope, transformActor(request, sessions)) : undefined
     const result = await withRequestSignal(reply, (signal) => read({ signal, pageInfo: mode === "1", tableTotal, capture: reader?.capture }))
     assertSessionCurrent(request, sessions)
+    reply.header(TIME_ZONE_HEADER, Intl.DateTimeFormat().resolvedOptions().timeZone)
+    reply.header("Date", new Date().toUTCString())
     if (!tableTotal) {
         const authorization = reader?.issue(result.rows)
         return authorization ? { ...result, ...authorization } : result

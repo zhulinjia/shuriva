@@ -59,8 +59,8 @@ function sharesTableFilters(current: WorkspaceDocument, operations: WorkspaceOpe
     const table = current.components.find(c => c.id === action.targetId)
     const added = operations.filter(op => op.type === "component.add")
     const chart = added.length === 1 && added[0]?.component
-    return table?.type === "table" && !!table.pageFilters?.length && chart && chart.type === "chart" &&
-        isDeepStrictEqual(table.pageFilters, chart.pageFilters)
+    return table?.type === "table" && chart && chart.type === "chart" &&
+        (table.period || !!table.pageFilters?.length && isDeepStrictEqual(table.pageFilters, chart.pageFilters))
 }
 
 /** The model chooses an operation. Its validated target limits the resulting diff. */
@@ -98,7 +98,7 @@ export function prepareWorkspaceEdit(current: WorkspaceDocument | null, output: 
 
 // Compare display references by meaning, so renaming an alias cannot switch metrics.
 function projection(query: WorkspaceQuery, key: string) {
-    if (key === query.timeBucket?.as) return { day: true }
+    if (key === query.timeBucket?.as) return { timeUnit: query.timeBucket.unit }
     const index = query.aggregates?.findIndex((metric) => metric.as === key) ?? -1
     return index < 0 ? { column: key } : { metric: index }
 }
@@ -135,6 +135,7 @@ export function additionScope(candidate: unknown, visible?: WorkspaceDocument | 
         displays.push({ index, type: component.type, before,
             chartType: component.type === "chart" ? component.chartType : undefined,
             time: component.type === "chart" ? component.time : undefined,
+            period: component.period,
             appearance: component.type === "chart" ? component.appearance : undefined,
             analysis: component.type === "chart" ? component.analysis : undefined,
             series: component.type === "chart" ? component.series?.map(({ field, ...style }) =>
@@ -145,7 +146,7 @@ export function additionScope(candidate: unknown, visible?: WorkspaceDocument | 
     return {
         placement: parsed.data.placement, displays, widths: [...widths.values()],
         queries: queries.map((query) => ({
-            datasourceId: query.datasourceId, table: query.table, filters: query.filters, timeField: query.timeBucket?.field,
+            datasourceId: query.datasourceId, table: query.table, filters: query.filters, timeField: query.timeBucket?.field, timeUnit: query.timeBucket?.unit,
             metricId: query.metricId, limit: query.limit, offset: query.offset,
             order: query.orderBy && [projection(query, query.orderBy.field), query.orderBy.direction],
             metrics: query.aggregates!.map(({ field, fn }) => ({ field, fn })),

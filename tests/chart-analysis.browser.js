@@ -26,14 +26,14 @@ export default async function chartAnalysis(page, origin) {
         daily, states, { ...states, id: "limited", limit: 1 },
         { ...base, id: "raw", fields: ["payment_id", "amount"], orderBy: { field: "payment_id", direction: "asc" } },
     ]
-    const day = { range: "custom", unit: "day", from: "2026-05-02", to: "2026-05-02" }
+    const day = { unit: "day", range: { type: "fixed", from: "2026-05-02", to: "2026-05-02" } }
     const amounts = {
         type: "chart", chartType: "line", queryId: "daily", xField: "period", yField: "total",
         valueFormat: { format: "currency", scale: "cents", currency: "CNY" },
     }
     const comparison = { ...amounts, id: "comparison", title: "上期比较", time: day, analysis: { comparison: "previous" } }
     const trend = {
-        ...amounts, id: "trend", title: "成功金额", time: { ...day, from: "2026-05-01" },
+        ...amounts, id: "trend", title: "成功金额", time: { ...day, range: { ...day.range, from: "2026-05-01" } },
         analysis: { cumulative: true, movingAverage: 2, summary: true, target: 2000, warning: 1200 },
     }
     const ranked = {
@@ -47,7 +47,7 @@ export default async function chartAnalysis(page, origin) {
     const components = [
         comparison, trend, ranked, raw,
         { ...comparison, id: "year", title: "去年比较", analysis: { comparison: "year" } },
-        { ...trend, id: "gap", title: "缺口之后", time: { ...day, from: "2026-04-30", fill: "gap" } },
+        { ...trend, id: "gap", title: "缺口之后", time: { ...day, range: { ...day.range, from: "2026-04-30" }, fill: "gap" } },
         { ...ranked, id: "limited", title: "截断结果", queryId: "limited" },
     ]
     const initial = { version: 2, title: "金额分析", queries, components }
@@ -55,8 +55,8 @@ export default async function chartAnalysis(page, origin) {
     const workspace = origin + "/api/workspaces/" + saved.id
     const endpoint = workspace + "/query"
     for (const invalid of [
-        { ...comparison, time: { range: "all" } },
-        { ...comparison, time: { ...day, unit: "hour" } },
+        { ...comparison, time: { unit: "day" } },
+        { ...comparison, time: { ...day, anchor: 1777809600000 } },
         { ...trend, analysis: { movingAverage: 2, top: 1 } },
         { ...raw, analysis: { share: true } },
         { ...raw, analysis: { movingAverage: 2 } },
@@ -78,7 +78,10 @@ export default async function chartAnalysis(page, origin) {
     const read = (id, date) => page.waitForResponse((response) => {
         if (response.url() !== endpoint) return false
         const { componentId, params } = response.request().postDataJSON()
-        return componentId === id && params.chart?.from === date && params.chart.to === date
+        const range = params.chart?.range
+        if (componentId !== id || !range) return false
+        return date === "yesterday" ? range.type === "calendar" && range.offset === -1 && range.unit === "day"
+            : range.from === date && range.to === date
     })
     const region = (name) => page.getByRole("region", { name, exact: true })
     const plot = (chart) => chart.locator("[data-chart]")
@@ -128,8 +131,8 @@ export default async function chartAnalysis(page, origin) {
     const refreshes = []
     const interruptPrevious = async (route) => {
         const { componentId, params } = route.request().postDataJSON()
-        refreshes.push([componentId, params.chart?.from])
-        if (params.chart?.from === "2026-05-01") return route.fulfill({ status: 503, json: { error: "暂时无法查询" } })
+        refreshes.push([componentId, params.chart?.range?.from])
+        if (params.chart?.range?.from === "2026-05-01") return route.fulfill({ status: 503, json: { error: "暂时无法查询" } })
         return route.continue()
     }
     await page.route(endpoint, interruptPrevious)
@@ -147,7 +150,7 @@ export default async function chartAnalysis(page, origin) {
     const delayedCurrent = async route => {
         const { componentId, params } = route.request().postDataJSON()
         if (componentId !== "comparison") return route.continue()
-        const period = params.chart.from
+        const period = params.chart.range.from
         const isCurrent = period === "2026-05-02"
         if (isCurrent) await releaseCurrent.promise
         return route.fulfill({ json: { rows: [{ period, total: isCurrent ? 2400 : 1000 }], hasMore: false } })
@@ -172,15 +175,22 @@ export default async function chartAnalysis(page, origin) {
     assert.match(await headline(compare).innerText(), /较上期.*\+140\.00%/)
 
     const grain = compare.getByLabel("时间粒度", { exact: true })
-    await grain.selectOption("hour")
-    await compare.getByText(/对比已暂停/).waitFor()
+    const [hourly, baseline] = await Promise.all([
+        read("comparison", "2026-05-02"), read("comparison", "2026-05-01"), grain.selectOption("hour"),
+    ])
+    assert.equal(hourly.request().postDataJSON().params.chart.unit, "hour")
+    assert.equal(baseline.request().postDataJSON().params.chart.unit, "hour")
+    await compare.getByRole("button", { name: "上期", exact: true }).waitFor()
+    await surface(compare).focus()
+    await tip(compare).getByText(/较上期 \+72\.73%/).waitFor()
     await grain.selectOption("day")
     await compare.getByRole("button", { name: "上期", exact: true }).waitFor()
     await range.selectOption("all")
     await compare.getByText(/对比已暂停/).waitFor()
     assert.equal(await compare.getByRole("button", { name: "上期", exact: true }).count(), 0)
     assert.equal(await headline(compare).count(), 0)
-    await Promise.all([read("comparison", "2026-05-02"), read("comparison", "2026-05-01"), range.selectOption("yesterday")])
+    await checkPrecisePeriods(page, compare, endpoint, range)
+    await Promise.all([read("comparison", "yesterday"), read("comparison", "2026-05-01"), range.selectOption({ label: "昨天" })])
     await surface(compare).focus()
     await tip(compare).getByText(/较上期 \+72\.73%/).waitFor()
     const lastYear = region("去年比较")
@@ -229,5 +239,129 @@ export default async function chartAnalysis(page, origin) {
     const after = await (await page.request.get(workspace)).json()
     assert.equal(after.revision, saved.revision)
     assert.deepEqual(after.document, saved.document)
+    await checkAdaptive(page, origin, post, source.id)
+    assert.deepEqual(errors, [])
+    assert.deepEqual(writes, [])
     assert.equal((await (await page.request.get(origin + "/test-info")).json()).generationRequests, 0)
+}
+
+async function checkAdaptive(page, origin, post, datasourceId) {
+    const range = { type: "rolling", unit: "minute", count: 30 }
+    const workspace = await post("/api/workspaces", {
+        version: 2, title: "自适应趋势",
+        queries: [{
+            id: "recent", datasourceId, table: "minute_events", limit: 100, fields: ["period", "events"],
+            timeBucket: { field: "occurred_at", as: "period", unit: "day" }, groupBy: ["period"],
+            aggregates: [{ fn: "count", field: "id", as: "events" }], orderBy: { field: "period", direction: "asc" },
+        }],
+        components: [{
+            type: "chart", chartType: "line", id: "minutes", queryId: "recent", title: "操作趋势",
+            xField: "period", yField: "events", time: { range }, analysis: { comparison: "previous" },
+        }],
+    })
+    const endpoint = origin + "/api/workspaces/" + workspace.id + "/query"
+    const chart = page.getByRole("region", { name: "操作趋势", exact: true })
+    const grain = chart.getByLabel("时间粒度", { exact: true })
+    const button = name => chart.getByRole("button", { name, exact: true })
+    const reads = []
+    const track = request => {
+        if (request.url() === endpoint) reads.push(request.postDataJSON().params.chart)
+    }
+    const response = mode => page.waitForResponse(r => r.url() === endpoint && r.request().postDataJSON().params.chart.compare === mode)
+    async function checked(action, expected) {
+        const [current, previous] = await Promise.all([response(undefined), response("previous"), action()])
+        assert.ok(current.ok(), await current.text())
+        assert.ok(previous.ok(), await previous.text())
+        const { rows, calendar } = await current.json()
+        await button("上期").waitFor()
+        const request = current.request().postDataJSON().params.chart
+        const { targetPoints, ...primary } = request
+        assert.deepEqual(primary, { range, ...expected })
+        if (!expected?.unit) assert.ok(Number.isInteger(targetPoints))
+        else assert.equal(targetPoints, undefined)
+        assert.deepEqual(reads.splice(0), [request, { ...primary, anchor: calendar.anchor, unit: calendar.unit, compare: "previous" }])
+        return { rows, calendar, targetPoints, previous: (await previous.json()).rows }
+    }
+    await page.setViewportSize({ width: 600, height: 780 })
+    page.on("request", track)
+    const current = await checked(() => page.goto(origin + "/community?workspace=" + workspace.id))
+    const { anchor, unit, keys } = current.calendar
+    assert.equal(unit, "minute")
+    assert.equal(keys.length, 30)
+    assert.equal(await grain.inputValue(), "auto")
+    assert.match(await grain.locator("option:checked").textContent(), /自动.*分钟/)
+    assert.deepEqual(current.rows.map(row => row.events), [2, 1])
+    assert.deepEqual(current.previous.map(row => row.events), [1, 1])
+    const ticks = chart.locator(".recharts-cartesian-axis-tick-value")
+    await ticks.first().waitFor()
+    assert.ok((await ticks.allTextContents()).some(label => /^11:\d\d$/.test(label)), JSON.stringify(await ticks.allTextContents()))
+    await button("更多图表操作").click()
+    await page.getByLabel("选择数据点", { exact: true }).selectOption("0")
+    await page.keyboard.press("Escape")
+    const drill = await checked(() => button("下钻到秒").click(), { unit: "second", anchor, clip: { key: keys[0], unit } })
+    assert.equal(drill.calendar.keys.length, 60)
+    assert.deepEqual(drill.rows.map(row => row.period), ["2026-05-03 11:30:01", "2026-05-03 11:30:49"])
+    assert.deepEqual(drill.previous.map(row => row.period), ["2026-05-03 11:30:01"])
+    await ticks.first().waitFor()
+    assert.ok((await ticks.allTextContents()).some(label => /^11:30:\d\d$/.test(label)), JSON.stringify(await ticks.allTextContents()))
+    await checked(() => button("返回上一级").click(), { anchor })
+    assert.equal(await grain.inputValue(), "auto")
+    const manual = await checked(() => grain.selectOption("5m"), { unit: "5m" })
+    assert.equal(manual.calendar.keys.length, 6)
+    const restored = await checked(() => grain.selectOption("auto"))
+    assert.equal(restored.calendar.unit, "minute")
+    await button("图表全屏").click()
+    const wider = await checked(() => page.setViewportSize({ width: 1800, height: 920 }))
+    assert.ok(wider.targetPoints > restored.targetPoints)
+    assert.equal(wider.calendar.unit, "30s")
+    assert.equal(wider.calendar.keys.length, 60)
+    assert.deepEqual(wider.rows.map(row => row.events), [1, 1, 1])
+    const narrow = await checked(() => page.setViewportSize({ width: 375, height: 740 }))
+    assert.equal(narrow.calendar.unit, "minute")
+    await button("退出图表全屏").click()
+    await page.waitForFunction(() => document.documentElement.scrollWidth <= window.innerWidth)
+    page.off("request", track)
+}
+
+async function checkPrecisePeriods(page, chart, endpoint, range) {
+    const recent = { type: "rolling", unit: "hour", count: 36 }
+    const requests = []
+    const track = request => {
+        if (request.url() !== endpoint) return
+        const { componentId, params } = request.postDataJSON()
+        if (componentId === "comparison" && params.chart?.range?.type === "rolling") requests.push(params.chart)
+    }
+    const response = compare => page.waitForResponse(r => {
+        if (r.url() !== endpoint) return false
+        const { componentId, params } = r.request().postDataJSON()
+        return componentId === "comparison" && params.chart?.range?.type === "rolling" && params.chart.compare === compare
+    })
+    const button = name => chart.getByRole("button", { name, exact: true })
+    async function checked(action, params) {
+        const [main, prior] = await Promise.all([response(undefined), response("previous"), action()])
+        assert.ok(main.ok(), await main.text())
+        assert.ok(prior.ok(), await prior.text())
+        const { calendar } = await main.json()
+        assert.ok(Number.isInteger(calendar.anchor))
+        assert.ok(calendar.interval.end > calendar.interval.start)
+        assert.ok((await prior.json()).calendar.matches.some(({ period }) => /\d\d:\d\d/.test(period)))
+        await button("上期").waitFor()
+        const primary = { unit: "day", range: recent, ...params }
+        assert.deepEqual(requests.splice(0), [primary, { ...primary, anchor: calendar.anchor, compare: "previous" }])
+        return calendar
+    }
+    page.on("request", track)
+    await range.selectOption("rolling")
+    await page.getByLabel("最近时长", { exact: true }).fill("36")
+    await checked(() => page.getByRole("button", { name: "应用区间", exact: true }).click())
+    await chart.getByText(/2026-05-02 00:00 至 2026-05-03 12:00/).first().waitFor()
+    const current = await checked(() => button("立即刷新").click())
+    await button("更多图表操作").click()
+    await page.getByLabel("选择数据点", { exact: true }).selectOption("0")
+    await page.keyboard.press("Escape")
+    const clip = { from: current.from, to: current.from }
+    await checked(() => button("下钻到小时").click(), { unit: "hour", anchor: current.anchor, clip })
+    await checked(() => button("返回上一级").click(), { anchor: current.anchor })
+    await checked(() => button("立即刷新").click())
+    page.off("request", track)
 }

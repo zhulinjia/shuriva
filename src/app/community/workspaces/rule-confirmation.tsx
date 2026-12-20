@@ -59,25 +59,25 @@ function RuleDetails({ rule }: { rule: BusinessRuleProposal }) {
     </dl>
 }
 
-type Props = { proposal: BusinessRuleProposal; active: boolean; disabled: boolean; onSaved?: () => void }
+type Props = { proposal: BusinessRuleProposal; active: boolean; disabled: boolean; selected: boolean; onSaved?: (receipt: string) => void }
 
-export function RuleConfirmation({ proposal, active, disabled, onSaved }: Props) {
+export function RuleConfirmation({ proposal, active, disabled, selected, onSaved }: Props) {
     const [open, setOpen] = useState(false)
     const client = useQueryClient()
     const save = useMutation({
         mutationFn: async () => {
             await confirmRule(proposal)
-            return !!onSaved
+            return `已保存业务规则「${proposal.label}」。${selected ? "数据源已更新，如需指定表请重新选择。" : ""}`
         },
         retry: false,
         networkMode: "always",
-        onSuccess() {
+        onSuccess(receipt) {
             setOpen(false)
-            onSaved?.()
             refreshSourceContent(client, proposal.sourceId)
+            onSaved?.(receipt)
         },
     })
-    if (save.isSuccess) return <p role="status" className="text-success">已保存业务规则「{proposal.label}」。{save.data && "数据源已更新，如需指定表请重新选择。"}</p>
+    if (save.isSuccess) return <p role="status" className="text-success">{save.data}</p>
     return <div className="grid min-w-0 justify-items-start gap-2">
         <p>助手建议新增业务规则「{proposal.label}」。</p>
         {active && <Dialog open={open} onOpenChange={next => { if (!save.isPending) setOpen(next) }}>

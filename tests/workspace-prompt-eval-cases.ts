@@ -1,6 +1,7 @@
 import { strict as assert } from "node:assert"
 import { join } from "node:path"
 import Database from "better-sqlite3"
+import { rangeKey } from "../shared/calendar-days.js"
 import type { AssistantBlock } from "../shared/schemas/assistant-turn.js"
 import type { assistantInput } from "./fixtures/assistant-input.js"
 import type { DatasourceService } from "../server/datasources/service.js"
@@ -90,6 +91,16 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
             ('SKU-004', '样例丁', 20);
     `)
 
+    const payments = await registerSqlite(sources, join(directory, "prompt-payments.sqlite"), "示例支付", `
+        CREATE TABLE orders (id INTEGER PRIMARY KEY, state TEXT NOT NULL, placed_at DATETIME, paid_at DATETIME);
+    `)
+    await sources.updateMetadata(payments, {
+        revision: 0, relations: [], aiScope: { mode: "all", tables: [] },
+        tables: [{ name: "orders", description: "订单，每笔订单一行", columns: [
+            { name: "state", description: "PAID 表示支付成功，WAIT 表示待支付" },
+            { name: "paid_at", description: "支付成功时间" }, { name: "placed_at", description: "下单时间" },
+        ] }],
+    })
     const ledger = await registerSqlite(sources, join(directory, "prompt-ledger.sqlite"), "虚构账户", `
         CREATE TABLE wallet_events (seq INTEGER PRIMARY KEY, owner_key TEXT NOT NULL, outcome TEXT NOT NULL);
         INSERT INTO wallet_events VALUES (1,'A17','C'), (2,'A17','C'), (3,'B13','R'), (4,'C21','C');
@@ -163,6 +174,28 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
     }))
     return [
         ...phrasings,
+        {
+            id: "rolling-order-counts",
+            input: { datasourceIds: [payments], instruction: "弄一个今天、昨天、最近7天、最近30天的成功支付订单统计" },
+            verify(document, blocks) {
+                assert.ok(!blocks.some(b => b.kind === "question"))
+                const periods = document.components.map(card => {
+                    assert.ok(card.type === "count" || card.type === "metric")
+                    const query = document.queries.find(q => q.id === card.queryId)
+                    assert.ok(query && query.datasourceId === payments && query.table === "orders")
+                    assert.equal(card.period?.field, "paid_at")
+                    const filters = [...query.filters, ...(card.type === "count" ? card.filters ?? [] : [])]
+                    assert.deepEqual(filters, [{ field: "state", operator: "eq", value: "PAID" }])
+                    if (card.type === "metric") assert.ok(query.aggregates?.some(a => a.as === card.field && a.fn === "count"))
+                    assert.ok(!query.groupBy && !query.sql)
+                    return card.period.range
+                })
+                assert.deepEqual(periods.map(rangeKey), ([
+                    { type: "calendar", unit: "day" }, { type: "calendar", unit: "day", offset: -1 },
+                    { type: "rolling", unit: "day", count: 7 }, { type: "rolling", unit: "day", count: 30 },
+                ] as const).map(rangeKey))
+            },
+        },
         {
             id: "distinct-people",
             input: { datasourceIds: [ledger], instruction: "我想查查有哪些充值的人" },

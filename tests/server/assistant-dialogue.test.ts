@@ -22,6 +22,25 @@ const sources = {
 const task = { datasourceIds: [id, second], instruction: "帮我看看项目里可做关联的标识符" }
 const finish = (block: object) => ({ kind: "finish", blocks: [block] })
 
+test("question lists get one correction while SQL placeholders and links stay in prose", async () => {
+    const question = { kind: "question", text: "哪张表？" }
+    const text = "参数示例 WHERE a = ? AND b = ?，链接 https://example.org/?a=1 和 https://example.org/?b=2"
+    for (const first of [[question, question], [{ kind: "text", text: "哪张表？哪个字段？" }], [{ kind: "text", text }]]) {
+        let calls = 0
+        const assistant = new WorkspaceAssistant(sources, () => ({
+            async request(raw) {
+                calls++
+                if (calls === 1) return { kind: "finish", blocks: first }
+                assert.ok((raw as { invalidQuestion?: string }).invalidQuestion)
+                return finish({ kind: "text", text })
+            },
+        }))
+        const [result] = await assistant.turn(assistantInput(task), turnOptions)
+        assert.ok(result?.kind === "text" && result.text === text)
+        assert.equal(calls, first[0]?.text === text ? 1 : 2)
+    }
+})
+
 test("a validator question survives a short answer without becoming evidence for a null predicate", async () => {
     const input = assistantInput({ datasourceIds: [id], instruction: "增加人数统计和每日趋势图" })
     const observed: { question?: string; goal?: string; instruction: string }[] = []
@@ -68,10 +87,12 @@ test("a free-form question with zero choices is resumable without replaying a fa
     const text = "希望统计哪个日期范围？"
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(raw) {
-            const ctx = raw as { question?: string; choices?: unknown[] }
+            const ctx = raw as { question?: string; choices?: unknown[]; invalidQuestion?: string }
             if (!ctx.question) return finish({ kind: "question", text })
             assert.equal(ctx.question, text)
             assert.equal(ctx.choices, undefined)
+            if (!ctx.invalidQuestion) return finish({ kind: "question", text })
+            assert.match(ctx.invalidQuestion, /上轮/)
             return finish({ kind: "text", text: "已收到范围" })
         },
     }))

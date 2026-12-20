@@ -6,7 +6,8 @@ import { useQueryClient } from "@tanstack/react-query"
 import { useEffect, useRef, useState } from "react"
 import type { HistoryAction } from "@shared/schemas/workspace-requests"
 import type { OnEditSaved } from "./use-workspace-draft"
-import type { WorkspaceInputs } from "./workspace-inputs"
+import { createStore } from "zustand/vanilla"
+import type { Instructions, WorkspaceInputs } from "./workspace-inputs"
 import { MAX_ASSISTANT_DATASOURCES, type AssistantBlock, type AssistantTurn } from "@shared/schemas/assistant-turn"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import type { AiMessage } from "./ai-sidebar"
@@ -70,10 +71,17 @@ type AssistantOptions = {
 }
 
 function useInstructions(inputs: WorkspaceInputs, workspaceId?: string) {
-    const [instructions, setInstructions] = useState(() => inputs.getInstructions(workspaceId))
+    // Only the mounted composer subscribes to keystrokes. The editor can restore a failed
+    // proposal or clear drafts without owning the text as React state.
+    const [instructions] = useState(() => createStore<Instructions>(() => inputs.getInstructions(workspaceId)))
     useEffect(() => {
-        if (workspaceId) inputs.setInstructions(workspaceId, instructions)
+        if (!workspaceId) return
+        inputs.setInstructions(workspaceId, instructions.getState())
+        return instructions.subscribe(values => inputs.setInstructions(workspaceId, values))
     }, [inputs, workspaceId, instructions])
+    function setInstructions(next: Instructions | ((previous: Instructions) => Instructions)) {
+        instructions.setState(next, true)
+    }
     return [instructions, setInstructions] as const
 }
 
@@ -215,7 +223,7 @@ function instructionForm(options: AssistantOptions, conversation: Conversation) 
     return {
         script: proposal.current && { checking: proposal.current.checking, dismiss: proposal.dismiss },
         context,
-        instruction: instructions.get(targetId) ?? "",
+        instructions, targetId,
         updateInstruction: (value: string) => setInstructions((previous) => updateInstruction(previous, targetId, value)),
         messages,
         instructionRef,

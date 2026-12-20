@@ -33,7 +33,7 @@ test("leap day is unmatched, zero is not a denominator and filled values are not
     assert.match(summary.headline, /2023-03-01.*基期为 0/)
     assert.match(summary.basis, /其中 1 个可计算/)
     assert.match(combined.slots[1]!.baseline!.change, /闰日/)
-    const filled = projectSeries(chart, rows.slice(1), undefined, { range: "custom", ...window, fill: "zero" }, window)
+    const filled = projectSeries(chart, rows.slice(1), undefined, { unit: window.unit, range: { type: "fixed", from: window.from, to: window.to }, fill: "zero" }, window)
     assert.match(explainTrend(chart, filled, window, false)!.headline, /缺少实测值/)
     assert.match(comparePeriod(filled, compare, { plan, plot }, false).slots[0]!.baseline!.change, /不完整/)
     assert.equal(explainTrend(compare, comparePeriod(full, compare, { plan, plot }, true), window, false), undefined)
@@ -50,4 +50,16 @@ test("partial buckets show their actual dates, and trend math follows plotted de
     const invalid = projectSeries(chart, rows.map(row => ({ ...row, value: "1e309" })), undefined, undefined, window)
     assert.equal(explainTrend(chart, invalid, window, false), undefined)
     assert.equal(comparePeriod(base, compare, { plan, plot: invalid }, false).metrics.length, 1)
+})
+
+test("an exact single bucket explains both periods in the server timezone, including partial minutes", () => {
+    const compare: Chart = { ...chart, analysis: { comparison: "previous" } }
+    const window = { unit: "day", from: "2026-05-02", to: "2026-05-02", interval: {
+        start: Date.parse("2026-05-02T03:40:15Z"), end: Date.parse("2026-05-02T04:40:15Z"), timezone: "Asia/Shanghai",
+    } } as const
+    const period = "2026-05-02 10:40:15 至 2026-05-02 11:40:15"
+    const read = (value: number) => projectSeries(compare, [{ day: window.from, value }], undefined, undefined, window)
+    const combined = comparePeriod(read(3), compare, { matches: [{ key: window.from, period }], plot: read(2) }, false)
+    assert.equal(explainTrend(compare, combined, window, false)?.headline,
+        "2026-05-02 11:40:15 至 2026-05-02 12:40:15 较上期 " + period + " · +50.00%")
 })

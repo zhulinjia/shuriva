@@ -174,7 +174,7 @@ export function validateCandidate(context: Context, proposal: Proposal, probe = 
     const retained = create || insertion ? undefined : editor.original
     const issues = verifyEvidence(context, document, create ? null : current, proposal, previous, retained)
     if (issues) return issues
-    const question = unconfirmedChartValues(checked.proposed, create ? null : current, request, plan) ??
+    const question = unconfirmedChartValues(document, retained ?? null, request, plan) ??
         unconfirmedQueryValue(checked.proposed, protectedDraft.values, scope.bindings, request, count?.component.id)
     if (question) return clarify(question, target, probe)
     const result = insertion ? mergeInsertion(remainder ?? editor.original, document, insertion.placement)

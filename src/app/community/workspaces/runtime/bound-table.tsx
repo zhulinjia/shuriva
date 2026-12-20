@@ -134,10 +134,12 @@ export function BoundTable(props: TableBinding) {
             } : undefined}
             storageKey={context.scope.kind === "saved"
                 ? JSON.stringify([context.scope.version.id, component.id, query.datasourceId, query.table]) : undefined}
+            savedRevision={context.scope.kind === "saved" ? context.scope.version.revision : undefined}
             selectionScope={context.scope.kind === "saved" && !component.rowsFrom && !component.subview &&
                 !component.form && !component.transforms?.length && !hasActions && !result.failure &&
                 (result.status === "loading" || result.status === "ready") ? {
-                    key: JSON.stringify([browserSession.generation, context.scope.version.id, component.id, request]),
+                    key: JSON.stringify([browserSession.generation, context.scope.version.id, component.id, request,
+                        ...(result.dayRevision ? [result.dayRevision] : [])]),
                     revision: context.scope.version.revision,
                 } : undefined}
             result={result}

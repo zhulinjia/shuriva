@@ -4,6 +4,9 @@ import { allowField, canUseOutput, guardJoin, guardRead, policyTable, restricted
 import { querySchema, WORKSPACE_QUERY_FILTER_LIMIT, workspaceRowKeySchema } from "../../shared/schemas/workspace.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { chartQueryParamsSchema, type ChartQueryParams } from "../../shared/schemas/workspace-query.js"
+import type { Period } from "../../shared/schemas/time-range.js"
+import { chartWindow } from "./chart-window.js"
+import { bindPeriod, type TimeBindings } from "./query-period.js"
 import type { TableQueryParams } from "../../shared/schemas/table-query.js"
 import { allExportFields, type ExportRead } from "./contracts.js"
 import type { ChartLinkConstraint, Datasource, ParentConstraint, QueryResultMode, RowIdentity, TableInfo } from "./contracts.js"
@@ -18,25 +21,29 @@ import { validateTableQuery } from "./table-query.js"
 export type QueryOptions = ExportRead & {
     pageInfo?: boolean; rowIdentity?: RowIdentity; parent?: ParentConstraint; table?: TableQueryParams;
     chart?: ChartQueryParams; link?: ChartLinkConstraint; access?: SourceAccess
+    period?: Period
+    evaluatedAt?: number
     inspect?: (visible: boolean) => void
 }
 
 export function validateChartQuery(input: ChartQueryParams, query: WorkspaceQuery) {
     const parsed = chartQueryParamsSchema.safeParse(input)
     if (!parsed.success || !query.timeBucket) invalidParams("图表时间范围或分组无效。")
-    if (parsed.data.from && query.filters.length + 2 > WORKSPACE_QUERY_FILTER_LIMIT) {
+    if (parsed.data.range && query.filters.length + 2 > WORKSPACE_QUERY_FILTER_LIMIT) {
         invalidParams("固定条件和日期区间超出查询限制，请减少筛选条件。")
     }
     return parsed.data
 }
 
-function validateRequest(source: Datasource, input: WorkspaceQuery, resultMode: QueryResultMode, params: QueryOptions) {
+function validateRequest(source: Datasource, input: WorkspaceQuery, resultMode: QueryResultMode, params: QueryOptions,
+    tables: readonly TableInfo[], now: Date) {
     const {
         pageInfo = false, rowIdentity, parent, table: tableParams, chart: chartParams, link,
     } = params
     const parsed = querySchema.safeParse(input)
     if (!parsed.success) invalidParams("查询格式或分页参数无效。")
     const query = parsed.data
+    const bounds: TimeBindings = new Map()
     if (query.metricId || link?.query.metricId || parent?.query.metricId) invalidParams("指标需要先核对定义和授权。")
     if (query.api || parent?.query.api || link?.query.api) {
         throw new ServiceError("forbidden", "接口绑定不能参与数据库查询。")
@@ -49,11 +56,26 @@ function validateRequest(source: Datasource, input: WorkspaceQuery, resultMode: 
         invalidParams("图表查询选项只能用于时间图表。")
     }
     const chart = chartParams === undefined ? undefined : validateChartQuery(chartParams, query)
+    // A drill-down can narrow its owner's scope, never replace it.
+    if (params.period) {
+        bindPeriod(bounds, query, query.filters, params.period, tables, now)
+        // Paged results, totals and exports must keep the same bins even
+        // when a reader requests a different page size.
+        const bucket = query.timeBucket
+        if (bucket && !bucket.unit && !chart && params.period.field === bucket.field) {
+            const range = params.period.range
+            bucket.unit = chartWindow({ range }, now, { query, tables, paged: true })?.unit
+        }
+    }
+    const window = chart && chartWindow(chart, now, { query, tables })
+    if (chart?.range && query.timeBucket) {
+        bindPeriod(bounds, query, query.filters, { field: query.timeBucket.field, range: chart.range }, tables, now, window?.interval)
+    }
     const options = tableParams === undefined ? undefined : validateTableQuery(tableParams, query)
     if (link !== undefined && parent) invalidParams("关联列表不接受图表选点。")
     if ((query.sql && (link || parent || rowIdentity)) || link?.query.sql || parent?.query.sql) invalidParams("SQL 结果不支持原表行绑定。")
     if (parent !== undefined && (rowIdentity || resultMode === "count")) invalidParams("关联列表不能用于行详情或计数卡。")
-    return { query, options, chart }
+    return { query, options, chart: window ? { ...chart, unit: window.unit } : chart, bounds, alignment: window?.slots }
 }
 
 type Projection = ReturnType<typeof resolveQueryTable>
@@ -116,15 +138,25 @@ export function resolveQueryContext(
     params: QueryOptions,
 ) {
     const { parent, link, access, inspect, rowIdentity } = params
-    const { query, options, chart } = validateRequest(source, input, resultMode, params)
-    const linked = link === undefined ? undefined : resolveChartLink(link, query, source, tables, { chart, table: options, keyed: !!rowIdentity })
+    const now = new Date(params.evaluatedAt ?? Date.now())
+    const { query, options, chart, bounds, alignment } = validateRequest(source, input, resultMode, params, tables, now)
+    const linked = link === undefined ? undefined : resolveChartLink(link, query, source, tables, { table: options, keyed: !!rowIdentity, now })
     const dialect = sqlDialect(source)
     // A connection's private PostgreSQL schema is never part of the display template.
     if (inspect) dialect.qualifier = ""
     const projection = resolveQueryTable(query, tables, source.engine, relations, undefined, dialect.qualifier, access)
     const { table, inputTable, outputTable, relation, grouped, dataset } = projection
+    if (link && linked) {
+        const time = link.params.chart?.range
+        const period = time && link.query.timeBucket ? { field: link.query.timeBucket.field, range: time } : link.period
+        if (period) bindPeriod(bounds, link.query, linked.filters, period, tables, now, linked.range?.interval)
+    }
     const derived = grouped || !!query.distinct
     const related = parent === undefined ? undefined : resolveParentConstraint(source, query, tables, relations, parent)
+    if (parent?.period && related) {
+        bindPeriod(bounds, parent.query, related.filters, parent.period, tables, now)
+        if (access) allowField(policyTable(access, parent.query.table), parent.period.field, "filter")
+    }
     const masks = authorize(query, projection, options, params, related, linked)
     const exportFields = params[allExportFields]
     if (exportFields) {
@@ -135,7 +167,7 @@ export function resolveQueryContext(
     if (rowIdentity) validateRowIdentity(query, inputTable, derived, rowIdentity)
     const visible = !!inspect && !masks?.size && visibleTemplate(query, projection, params, related)
     return {
-        engine: source.engine, tables, rowIdentity, query, dialect, visible, table, outputTable,
-        relation, grouped, dataset, masks, linked, related, derived, options, chart, access, exportFields,
+        engine: source.engine, tables, rowIdentity, query, dialect, visible, table, inputTable, outputTable,
+        relation, grouped, dataset, masks, linked, related, derived, options, chart, bounds, alignment, access, exportFields,
     }
 }

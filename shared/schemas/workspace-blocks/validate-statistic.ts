@@ -31,9 +31,8 @@ export function validateStatistic(component: Statistic, query: WorkspaceQuery, p
         }
     }
     if (component.type === "chart" && component.time) {
-        const { range, from, to, unit } = component.time
-        const badRange = range === "custom" ? !from || !to || from > to : from !== undefined || to !== undefined
-        if (badRange || (range !== "all" && query.filters.length > WORKSPACE_QUERY_FILTER_LIMIT - 2) || query.timeBucket?.as !== component.xField || (component.transforms?.length && unit && unit !== "day")) {
+        const { range, unit } = component.time
+        if ((range && query.filters.length > WORKSPACE_QUERY_FILTER_LIMIT - 2) || query.timeBucket?.as !== component.xField || (component.transforms?.length && unit && unit !== "day")) {
             context.addIssue({ code: "custom", path: [...path, "time"], message: "时间设置需要日期分组横轴和有效区间，已绑定脚本的图表只允许按日统计。" })
         }
     }

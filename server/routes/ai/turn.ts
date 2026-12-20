@@ -32,11 +32,13 @@ export async function submitTurn(request: FastifyRequest, reply: FastifyReply, s
                 run.tool(event)
                 request.log.info({ traceId, ...event }, "Assistant tool completed")
             },
-            onDraftRejected(issues) {
-                if (issues[0]) timeline.record({ kind: "rejection", code: issues[0].code, issues: issues.length })
-                request.log.warn({ traceId, issues }, "Assistant candidate rejected")
+            onDraftRejected(issues, rule) {
+                trace.rejected = issues[0]?.path
+                if (issues[0]) timeline.record({ kind: "rejection", code: issues[0].code, issues: issues.length, path: issues[0].path, rule })
+                request.log.warn({ traceId, issues, rule }, "Assistant candidate rejected")
             },
             onUsage(usage) {
+                trace.attempted = usage.repair === "attempted"
                 timeline.usage(usage)
                 const { requests: reservedRequests, bytes: reservedBytes, ...decisions } = usage
                 request.log.info({ traceId, provider: input.aiModel.provider, reservedRequests, reservedBytes, ...decisions, stage: trace.stage,

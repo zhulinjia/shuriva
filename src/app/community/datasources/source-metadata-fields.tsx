@@ -1,4 +1,5 @@
 import { memo, useState } from "react"
+import { useEventCallback } from "@/components/ui/use-event-callback"
 import { sensitiveName } from "@shared/source-sensitivity"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
@@ -59,19 +60,19 @@ function FieldStructure({ columns, allowed, descriptions }: {
 
 export function SourceMetadataFields({
     table: active,
-    preferences,
+    tables,
     editing,
     allowed,
     onChange: change,
 }: MetadataFieldProps) {
-    const { columns, descriptions, notes, filter, empty } = useFieldSearch(active, preferences)
-    const changeColumnNote = (name: string, description: string) =>
+    const { columns, descriptions, notes, filter, empty } = useFieldSearch(active, tables)
+    const changeColumnNote = useEventCallback((name: string, description: string) =>
         change((previous) =>
             replaceTableNote(previous, active.name, (note) => ({
                 ...note,
                 columns: setNote(note.columns, { name, description }),
             })),
-        )
+        ))
     const changeTableNote = (description: string) =>
         change((previous) => replaceTableNote(previous, active.name, (note) => ({ ...note, description })))
     if (!editing) {
@@ -129,15 +130,15 @@ export function SourceMetadataFields({
 
 type MetadataFieldProps = {
     table: DatasourceTable
-    preferences: DatasourcePreferences
+    tables: DatasourcePreferences["tables"]
     editing: boolean
     allowed: (column: DatasourceColumn) => boolean
     onChange: (update: (previous: DatasourcePreferences) => DatasourcePreferences) => void
 }
 
-function useFieldSearch(active: DatasourceTable, preferences: DatasourcePreferences) {
+function useFieldSearch(active: DatasourceTable, tables: DatasourcePreferences["tables"]) {
     const [search, setSearch] = useState<{ text: string; names?: Set<string> }>({ text: "" })
-    const notes = preferences.tables.find((table) => table.name === active.name)
+    const notes = tables.find((table) => table.name === active.name)
     const descriptions = new Map(notes?.columns.map((column) => [column.name, column.description]))
     // Recompute on a search change only. Editing a matching description must not unmount its own input.
     function findColumns(text: string) {

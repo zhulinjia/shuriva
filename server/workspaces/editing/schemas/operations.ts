@@ -42,6 +42,7 @@ const changes = z.strictObject({
     columns: proposalColumnsSchema.optional().describe("按现有查询输出字段合并列展示，未提交的设置保留，不追加字段。"),
     controls: proposalTable.shape.controls.nullable().describe("表格筛选控件的最终列表，空数组或 null 清除。"),
     filters: countSchema.shape.filters.nullable(),
+    period: countSchema.shape.period.nullable(),
     kpi: kpiSchema.nullish(),
     sections: sectionsSchema.nullish(),
     recordView: proposalTable.shape.recordView.nullable(),
@@ -60,8 +61,8 @@ const changes = z.strictObject({
     splitBy: chartSchema.shape.splitBy.nullable().describe("按分组维度拆分主指标，null 清除。"),
     appearance: appearancePatch.nullish().describe("图表外观按选项合并。单项为 null 恢复该项默认值，整体为 null 清除全部外观设置。"),
     analysis: analysisPatch.nullish().describe("分析按选项合并。目标与预警值须由用户明确指定。单项为 null 清除该项，整体为 null 清除全部分析。"),
-    time: chartTimeSchema.partial().refine((patch) => Object.values(patch).some((value) => value !== undefined))
-        .optional().describe("仅提交变化的选项。切换到预设范围时清除旧自定义日期。"),
+    time: chartTimeSchema.extend({ range: chartTimeSchema.shape.range.nullable(), unit: chartTimeSchema.shape.unit.nullable() }).refine((patch) => Object.values(patch).some((value) => value !== undefined))
+        .optional().describe("仅提交变化的选项。range 传 null 清除区间限制，unit 传 null 恢复自动粒度。"),
 }).refine((patch) => Object.values(patch).some((value) => value !== undefined), "请提供需要修改的展示属性。")
 
 const structure = z.discriminatedUnion("type", [

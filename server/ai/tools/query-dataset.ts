@@ -1,13 +1,15 @@
 import { WORKSPACE_DOCUMENT_VERSION } from "../../../shared/schemas/workspace.js"
+import { rangeLabel } from "../../../shared/calendar-days.js"
 import { datasourceFieldType } from "../../datasources/field-capabilities.js"
-import { queryDatasetInputSchema } from "../schemas/workspace-tool-input.js"
+import { datasetParameters, queryDatasetInputSchema } from "../schemas/workspace-tool-input.js"
 import type { WorkspaceToolDefinition } from "./types.js"
 
 /** Build a single read-only candidate. No rows are read or sent back to the model. */
 export const queryDataset = {
     name: "query_dataset",
-    description: "用本轮核实的数据集和字段创建独立列表。只读接口仅支持 rows 和必要输出列，参数与排序由用户运行时设置。数据库还支持总笔数、分组计数和已确认的固定条件。未要求去重时保留重复行。不能探索字段值或向现有页面追加内容。queryCorrection 只允许补齐已选目标或修正标题。成功即完成本轮。",
+    description: "用本轮核实的数据集和字段创建独立查询。根据需求选择列表或计数，自行选择必要输出列。只读接口仅支持 rows，参数与排序由用户运行时设置。数据库支持列表、总笔数和分组计数。一个时间范围用 period，多个时段分别计数用 periods。使用结构化时间规则，filters 只填已确认的其他固定条件。未要求去重时保留重复行。不能探索字段值或向现有页面追加内容。queryCorrection 只允许补齐缺失参数或修正标题，保留原查询条件。成功即完成本轮。",
     inputSchema: queryDatasetInputSchema,
+    parametersForStep: ({ defaults }) => datasetParameters(queryDatasetInputSchema, defaults),
     rawInput: true,
     execute(input, { getDataset, observedColumns, propose }) {
         const { sourceId, tableName, mode, fields, filters, groupBy, orderBy, limit, distinct, includeCount } = input
@@ -18,7 +20,7 @@ export const queryDataset = {
         }
         const columns = dataset.columns.filter(({ name }) => observed.has(name))
         if (dataset.api) {
-            if (mode !== "rows" || filters.length || orderBy || distinct || groupBy || includeCount || input.controls?.length) {
+            if (mode !== "rows" || input.period || filters.length || orderBy || distinct || groupBy || input.timeBucket || includeCount || input.controls?.length) {
                 const message = "接口只支持列表投影，参数、排序和分页由用户在运行时设置。"
                 return { ok: false, code: "invalid_draft", message, issues: [
                     { code: "invalid_binding", path: ["queries", 0], message },
@@ -29,9 +31,9 @@ export const queryDataset = {
             }
         }
         const query = { id: "data", datasourceId: sourceId, table: tableName, filters, limit, orderBy }
-        const title = input.title ?? (mode === "rows" ? "记录列表" : groupBy ? "分组统计" : "记录总数")
-        const table = { type: "table", id: "list", title, queryId: query.id }
-        const count = { type: "count", id: "total", title, queryId: query.id }
+        const title = input.title ?? (mode === "rows" ? "记录列表" : groupBy || input.timeBucket ? "分组统计" : "记录总数")
+        const table = { type: "table", id: "list", title, queryId: query.id, ...(input.period && { period: input.period }) }
+        const count = { type: "count", id: "total", title, queryId: query.id, ...(input.period && { period: input.period }) }
         const components = []
         let projection
         if (mode === "rows") {
@@ -53,9 +55,9 @@ export const queryDataset = {
             components.push({ ...table, ...(input.includeCount && controls?.length ? { pageFilters: controls } : { controls }), ...(input.columns && { columns: input.columns }) })
             projection = { fields, distinct }
         } else {
-            if (groupBy) {
+            if (groupBy || input.timeBucket) {
                 // COUNT(column) only has row-count semantics when the source guarantees NOT NULL.
-                const field = columns.find(({ nullable }) => nullable === false)?.name
+                const field = columns.find(({ nullable, capabilities }) => nullable === false && capabilities?.aggregate !== false)?.name
                 if (!field) {
                     const message = "已核实的字段中没有确定非空的列，无法准确统计每组行数。是否改为统计某个字段的非空值数量？"
                     return { ok: false, code: "invalid_draft", message, issues: [
@@ -64,15 +66,36 @@ export const queryDataset = {
                 }
                 let as = "记录数"
                 while (dataset.columns.some(({ name }) => name === as)) as += "_"
-                projection = { fields: [...groupBy, as], groupBy, aggregates: [{ fn: "count", field, as }] }
+                const dimensions = (groupBy ?? []).filter(key => key !== input.timeBucket?.field)
+                const timeBucket = input.timeBucket && { ...input.timeBucket, as: "时段" }
+                if (timeBucket) {
+                    const names = new Set(dataset.columns.map(column => column.name))
+                    while (names.has(timeBucket.as)) timeBucket.as += "_"
+                    dimensions.unshift(timeBucket.as)
+                    const column = columns.find(c => c.name === timeBucket.field)
+                    if ((!orderBy && column?.capabilities?.sort !== false) || orderBy?.field === timeBucket.field) {
+                        query.orderBy = { field: timeBucket.as, direction: orderBy?.direction ?? "asc" }
+                    }
+                }
+                projection = { fields: [...dimensions, as], groupBy: dimensions, timeBucket, aggregates: [{ fn: "count", field, as }] }
                 components.push(table)
             } else {
                 // A count card executes a row count. Its required query projection is never shown.
-                projection = { fields: [columns[0]?.name] }
-                components.push(count)
+                const column = columns.find(c => c.capabilities?.read !== false)
+                if (!column) return { ok: false, code: "invalid_draft", message: "计数需要已核实的可读字段。",
+                    issues: [{ code: "invalid_binding", path: ["queries", 0, "fields"], message: "计数需要已核实的可读字段。" }] }
+                projection = { fields: [column.name] }
+                if (input.periods) {
+                    const { field, ranges } = input.periods
+                    const width = ["full", "half", "third"][ranges.length - 1] ?? "quarter"
+                    for (const [index, range] of ranges.entries()) {
+                        components.push({ ...count, id: "total_" + (index + 1), period: { field, range },
+                            title: range.type === "fixed" ? "指定时段 " + (index + 1) : rangeLabel(range), layout: { width } })
+                    }
+                } else components.push(count)
             }
         }
-        if ((distinct || groupBy) && orderBy && !projection.fields?.includes(orderBy.field)) {
+        if ((distinct || groupBy || input.timeBucket) && query.orderBy && !projection.fields?.includes(query.orderBy.field)) {
             const message = "去重或分组后只能按结果列排序。"
             return { ok: false, code: "invalid_draft", message, issues: [
                 { code: "invalid_binding", path: ["queries", 0, "orderBy", "field"], message },

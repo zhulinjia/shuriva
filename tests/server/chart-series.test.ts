@@ -21,7 +21,7 @@ test("keep decimal tooltip precision and source index when filling a missing tim
     const result = projectSeries({ ...chart, series }, [
         { day: "2025-01-03", n: 2, amount: "9007199254740993.01" },
         { day: "2025-01-01", n: 1, amount: null },
-    ], undefined, { range: "all" }, { unit: "day" })
+    ], undefined, {}, { unit: "day" })
     assert.equal(result.metrics[1]?.name, "金额")
     assert.deepEqual(result.slots.map((s) => s.indices[0]), [1, undefined, 0])
     assert.equal(result.slots[2]?.originals[1], "9007199254740993.01")
@@ -29,7 +29,7 @@ test("keep decimal tooltip precision and source index when filling a missing tim
 })
 test("a missing bucket in a ranking page cannot be presented as a zero", () => {
     const result = projectSeries(chart, [{day:"2026-01-01",n:10},{day:"2026-01-03",n:9}],
-        undefined,{range:"all",fill:"zero"},{unit:"day"},true)
+        undefined,{fill:"zero"},{unit:"day"},true)
     assert.deepEqual(result.slots.map((s) => s.values[0]), [10,null,9])
     assert.equal(result.slots[1]?.originals[0],"未返回")
 })

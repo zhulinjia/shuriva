@@ -1,4 +1,6 @@
-import { createElement, useEffect } from "react"
+import { createElement, useEffect, useSyncExternalStore } from "react"
+import { observeServerCalendar, serverCalendar } from "@/services/api/server-calendar"
+import { followsCalendar } from "./workspace-filter-state"
 import { readFailure } from "./read-guidance"
 import { TransformControl } from "./transforms/control"
 import { useRuntimeGeneration, useTransformDisplay } from "./transforms/use-display"
@@ -75,6 +77,9 @@ export function useScopeFailure(datasourceId: string, error: unknown) {
     if (denied || local) return getQueryFailure(error)
 }
 
+const idle = () => () => {}
+const noClock = () => undefined
+
 function useComponentRows(
     context: QueryContext, componentId: string, input: WorkspaceRuntimeParams,
     enabled: boolean, pageInfo: boolean, client: QueryClient,
@@ -86,8 +91,13 @@ function useComponentRows(
     const scripted = Boolean(component && "transforms" in component && component.transforms?.length)
     const epoch = useRuntimeGeneration(scripted)
     const active = enabled && (!scripted || epoch.startsWith("active"))
+    const relative = active && component && followsCalendar(context.document, component, params)
+    const observe = relative || active && component?.type === "chart" && !!params.chart
+    const clock = useSyncExternalStore(observe ? observeServerCalendar : idle, observe ? serverCalendar : noClock)
+    const dayRevision = relative ? clock?.revision : undefined
     const result = useQuery({
-        queryKey: [...workspaceResultsKey(datasourceId), browserSession.generation, scope, componentId, params, pageInfo, ...(scripted ? [epoch] : [])],
+        queryKey: [...workspaceResultsKey(datasourceId), browserSession.generation, scope, componentId,
+            dayRevision ? { params, dayRevision } : params, pageInfo, ...(scripted ? [epoch] : [])],
         // A child result belongs only to the current selection. Drop the cached page when its observer leaves.
         gcTime: scripted || params.link || component && "subview" in component && component.subview || params.parent || params.rowKey !== undefined || scope.kind === "version" ? 0 : undefined,
         queryFn: async ({ signal }) => {
@@ -106,18 +116,19 @@ function useComponentRows(
     })
     useScopeFailure(datasourceId, result.error)
     const query = component && component.type !== "placeholder" ? context.document.queries.find(q => q.id === component.queryId) : undefined
-    return { params, scripted, epoch, active, result, query }
+    return { params, scripted, epoch, active, result, query, dayRevision, today: clock?.today }
 }
 
 export function useWorkspaceComponent(
     context: QueryContext,
     componentId: string,
     input: WorkspaceRuntimeParams,
-    { enabled = true, pageInfo = false } = {},
+    { enabled = true, pageInfo = false }: { enabled?: boolean; pageInfo?: boolean } = {},
 ): BlockResult {
     const { datasourceId, scope } = context
     const client = useQueryClient()
-    const { params, scripted, epoch, active, result, query } = useComponentRows(context, componentId, input, enabled, pageInfo, client)
+    const { params, scripted, epoch, active, result, query, dayRevision, today } =
+        useComponentRows(context, componentId, input, enabled, pageInfo, client)
     const fresh = active && result.isSuccess && result.fetchStatus === "idle"
     const display = useTransformDisplay(context, componentId, epoch, fresh ? result.data.rows : undefined,
         fresh ? result.data.transformRead : undefined)
@@ -136,16 +147,21 @@ export function useWorkspaceComponent(
     const status = (!active && scripted) || result.fetchStatus === "paused" ? "paused"
         : result.isPending || (result.isFetching && !result.isFetchedAfterMount) ? "loading"
         : result.isError ? "error" : "ready"
+    const calendar = scope.kind !== "version" && result.data && "calendar" in result.data ? result.data.calendar : undefined
+    const inspectionParams = params.chart && calendar?.anchor !== undefined
+        ? { ...params, chart: { ...params.chart, anchor: calendar.anchor } } : params
     return {
         status,
         inspection: enabled && scope.kind !== "version" ? {
             query, sourceName: context.sourceName,
-            read: inspectionReader(client, context, componentId, params, pageInfo ? "page" : "rows"),
+            read: inspectionReader(client, context, componentId, inspectionParams, pageInfo ? "page" : "rows"),
         } : undefined,
         transforms: display?.fields,
         transformScope: scripted ? epoch : undefined,
         transformControl,
         rows: status === "ready" ? result.data?.rows ?? [] : [],
+        dayRevision, today, calendar,
+        grain: result.data && "grain" in result.data ? result.data.grain : undefined,
         defaultHidden: result.data?.defaultHidden,
         disabledFields: result.data?.disabledFields,
         versionDisplay: scope.kind === "version" ? result.data?.versionDisplay ?? [] : undefined,

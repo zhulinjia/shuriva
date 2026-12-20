@@ -18,6 +18,7 @@ export function visitQueryFields(query: WorkspaceQuery, rename: Rename) {
 
 export function visitDisplayFields(item: FieldComponent, rename: Rename) {
     for (const input of item.pageFilters ?? []) input.field = rename(input.field)
+    if (item.period) item.period.field = rename(item.period.field)
     if (item.type === "count") {
         for (const filter of item.filters ?? []) filter.field = rename(filter.field)
     }

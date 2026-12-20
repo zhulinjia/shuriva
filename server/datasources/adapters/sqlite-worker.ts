@@ -1,3 +1,4 @@
+import { registerSqliteCalendar } from "./sqlite-calendar.js"
 import { readResultRows } from "../result-rows.js"
 import { ServiceError } from "../../errors.js"
 import Database from "better-sqlite3"
@@ -135,6 +136,7 @@ try {
     try {
         if (job.operation === "schema") result = readSchema(db, job.detailed)
         else {
+            registerSqliteCalendar(db)
             const rows = db.prepare(job.sql).safeIntegers().iterate(...job.parameters) as Iterable<Record<string, unknown>>
             result = readResultRows(rows, job.resultBudget)
         }

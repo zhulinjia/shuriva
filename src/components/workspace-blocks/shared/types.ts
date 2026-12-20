@@ -20,6 +20,10 @@ export type QueryInspection = {
 
 export type BlockResult = {
     queryControls?: import("react").ReactNode
+    dayRevision?: number
+    today?: string
+    calendar?: import("@shared/schemas/time-range").CalendarBounds
+    grain?: import("@shared/time-grain").ChartTimeUnit
     emptyMessage?: string
     inspection?: QueryInspection
     defaultHidden?: string[]

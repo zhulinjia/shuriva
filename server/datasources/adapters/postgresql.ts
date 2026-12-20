@@ -122,6 +122,7 @@ export function describePostgres(source: PostgresDatasource, pool: Pool, detaile
 
 export function executePostgres(pool: Pool, query: CompiledQuery, signal?: AbortSignal): Promise<QueryRow[]> {
     return withConnection(pool, signal, async (client) => {
+        if (query.calendarZone) await client.query("SELECT set_config('TimeZone', $1, true)", [query.calendarZone])
         const buffer = new ResultBuffer(query.resultBudget)
         await new Promise<void>((resolve, reject) => {
             const statement = new Query<QueryRow>(query.sql, query.parameters)

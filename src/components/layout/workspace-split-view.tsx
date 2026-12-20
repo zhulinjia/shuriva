@@ -96,7 +96,6 @@ export function WorkspaceSplitView({
 
   return (
     <div ref={containerRef} className="workspace-split" data-stacked={stacked} style={{
-      "--ai-panel-width": `${width}px`,
       "--ai-divider-width": `${DIVIDER_WIDTH}px`,
       ...(availableHeight ? { height: `${availableHeight}px` } : {}),
     } as CSSProperties}>
@@ -111,7 +110,8 @@ export function WorkspaceSplitView({
           changeWidth(width + (event.key === "ArrowLeft" ? 16 : -16))
           rememberWidth()
         }}><span /></div>
-      <aside id="workspace-ai-panel" hidden={sidebarCollapsed} aria-label="AI 工作台助手" className="workspace-split-sidebar">{sidebar}</aside>
+      <aside id="workspace-ai-panel" hidden={sidebarCollapsed} aria-label="AI 工作台助手" className="workspace-split-sidebar"
+        style={{ "--ai-panel-width": `${width}px` } as CSSProperties}>{sidebar}</aside>
     </div>
   )
 }

@@ -1,5 +1,8 @@
 import { isDeepStrictEqual } from "node:util"
-import { chartDates } from "./chart-dates.js"
+import { rangeKey } from "../../shared/calendar-days.js"
+import { restoreProjectedTime, sameBucket } from "./time-projection.js"
+import { confirmedDateRange } from "./time-evidence.js"
+import { inheritedTableRange } from "./table-chart-view.js"
 import type { ChartTime } from "../../shared/schemas/workspace-blocks/chart.js"
 import { querySchema, type WorkspaceDocument, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { WorkspaceOperation } from "../workspaces/editing/schemas/operations.js"
@@ -14,19 +17,14 @@ type Component = WorkspaceDocument["components"][number]
 type Chart = Extract<Component, { type: "chart" }>
 
 function sameTime(before?: ChartTime, after?: ChartTime) {
-    return (before?.range ?? "all") === (after?.range ?? "all") && before?.from === after?.from && before?.to === after?.to &&
-        (before?.unit ?? "day") === (after?.unit ?? "day") && (before?.fill ?? "gap") === (after?.fill ?? "gap")
+    return (before?.range && rangeKey(before.range)) === (after?.range && rangeKey(after.range)) &&
+        before?.unit === after?.unit && (before?.fill ?? "gap") === (after?.fill ?? "gap")
 }
 
 export function sameChartData(source: Component, item: Component) {
     return source.type === "chart" && item.type === "chart" && source.queryId === item.queryId &&
         source.xField === item.xField && source.yField === item.yField && sameSeriesFields(source, item) && sameTime(source.time, item.time) &&
-        isDeepStrictEqual(source.pageFilters, item.pageFilters) && isDeepStrictEqual(source.analysis, item.analysis)
-}
-
-// Keep custom boundaries private even when the model needs to edit other settings.
-export function publicChartTime({ range, unit, fill }: ChartTime) {
-    return { range, ...(unit && { unit }), ...(fill && { fill }) }
+        isDeepStrictEqual(source.period, item.period) && isDeepStrictEqual(source.pageFilters, item.pageFilters) && isDeepStrictEqual(source.analysis, item.analysis)
 }
 
 // User-entered captions and unit text are not needed for a style change.
@@ -59,13 +57,9 @@ export function retainViewConfig(current: WorkspaceDocument, operations: Workspa
         if (sources.length !== 1 || source?.type !== "chart") continue
         if (source.appearance) item.appearance = { ...source.appearance, ...item.appearance }
         if (source.analysis) item.analysis = { ...source.analysis, ...item.analysis }
-        if (source.time && (!item.time || item.time.range === source.time.range)) item.time = { ...source.time, ...item.time }
+        if (source.period && !item.period) item.period = source.period
+        if (source.time && (!item.time?.range || isDeepStrictEqual(item.time.range, source.time.range))) item.time = { ...source.time, ...item.time }
     }
-}
-
-function sameBucket(before?: WorkspaceQuery, after?: WorkspaceQuery) {
-    return before && after && before.datasourceId === after.datasourceId && before.table === after.table &&
-        isDeepStrictEqual(before.timeBucket, after.timeBucket) && isDeepStrictEqual(before.lookup, after.lookup)
 }
 
 function sameMeasure(before: WorkspaceQuery | undefined, after: WorkspaceQuery, field: string) {
@@ -76,10 +70,12 @@ function sameMeasure(before: WorkspaceQuery | undefined, after: WorkspaceQuery, 
 // A replacement may echo a projected time setting or omit it. Restore the private
 // bounds before validating the entire document, only on the original time field.
 export function retainChartConfig(current: WorkspaceDocument, candidate: Proposal["candidate"]) {
-    if (!current.components.some((item) => item.type === "chart" || "kpi" in item && item.kpi || item.type === "table" && item.recordView?.kind === "alert") ||
+    if (!current.components.some((item) => item.type === "chart" || "period" in item && item.period || "kpi" in item && item.kpi || item.type === "table" && item.recordView?.kind === "alert") ||
         !Array.isArray(candidate.components) || !Array.isArray(candidate.queries)) return candidate
     const queries = candidate.queries.map((value: unknown) => querySchema.safeParse(value).data)
-    const components = candidate.components.map((value: unknown) => {
+    const restored = restoreProjectedTime(current, candidate, queries)
+    if (!Array.isArray(restored.components)) return candidate
+    const components = restored.components.map((value: unknown) => {
         if (value && typeof value === "object" && "id" in value && "type" in value && "queryId" in value) {
             const previous = current.components.find(c => c.id === value.id)
             if (previous?.type === "table" && previous.recordView?.kind === "alert" && value.type === "table" &&
@@ -103,7 +99,7 @@ export function retainChartConfig(current: WorkspaceDocument, candidate: Proposa
         const before = current.queries.find((q) => q.id === prior.queryId)
         if (!query || !sameBucket(before, query)) return value
         const config = { ...value }
-        if (prior.time && (!item.time || item.time.range === prior.time.range)) {
+        if (prior.time && (!item.time?.range || isDeepStrictEqual(item.time.range, prior.time.range))) {
             Object.assign(config, { time: { ...prior.time, ...item.time } })
         }
         if (prior.appearance && prior.yField === item.yField) {
@@ -122,14 +118,26 @@ export function retainChartConfig(current: WorkspaceDocument, candidate: Proposa
         }
         return config
     })
-    return { ...candidate, components }
+    return { ...restored, components }
 }
 
 /** Only an existing binding or a user-supplied literal can justify private dates and thresholds. */
 export function unconfirmedChartValues(document: WorkspaceDocument, current: WorkspaceDocument | null,
     request: DraftRequest, plan?: EditPlan): WorkspaceDraftIssue | undefined {
-    let dates: Set<string> | undefined
     for (const [index, item] of document.components.entries()) {
+        if (item.type !== "placeholder" && item.period?.range.type === "fixed") {
+            const original = current?.components.find(c => c.id === item.id)
+            const source = original ?? current?.components.find(c => c.type === item.type &&
+                plan?.actions.some(a => (a.kind === "copy" || a.kind === "addView") && a.targetId === c.id))
+            const prior = source && source.type === item.type && source.queryId === item.queryId &&
+                source.period?.field === item.period.field && sameBucket(current?.queries.find(q => q.id === source.queryId),
+                    document.queries.find(q => q.id === item.queryId)) ? source.period.range : undefined
+            const inherited = item.type === "chart" ? inheritedTableRange(current, document, item, plan) : undefined
+            if (!confirmedDateRange(item.period.range, request, prior ?? inherited)) return {
+                code: "unconfirmed_query_value", path: ["components", index, "period"],
+                message: "请确认要查询的起止日期或相对时间范围。",
+            }
+        }
         if (item.type === "table" && item.recordView?.kind === "alert") {
             const source = current?.components.find(c => c.id === item.id)
             const retained = source?.type === "table" && source.queryId === item.queryId && isDeepStrictEqual(source.recordView, item.recordView) &&
@@ -156,7 +164,7 @@ export function unconfirmedChartValues(document: WorkspaceDocument, current: Wor
                     message: "请提供指标的" + ({ target: "目标值", baseline: "基准值", warning: "预警值与方向（高于或低于）" })[key] + "及单位。" }
             }
         }
-        if (item.type !== "chart" || (item.time?.range !== "custom" &&
+        if (item.type !== "chart" || (item.time?.range?.type !== "fixed" &&
             item.analysis?.target === undefined && item.analysis?.warning === undefined)) continue
         const query = document.queries.find((q) => q.id === item.queryId)
         const before = current?.queries.find((q) => q.id === item.queryId)
@@ -176,13 +184,11 @@ export function unconfirmedChartValues(document: WorkspaceDocument, current: Wor
                 message: "请确认图表的" + (key === "target" ? "目标值" : "预警值") + "，注明单位，或在数值前写“原值”。",
             }
         }
-        if (item.time?.range !== "custom") continue
-        dates ??= chartDates(request.instruction, request.clarification, request.goal)
-        if (item.time.from && item.time.to && (retained?.time?.from === item.time.from || dates.has(item.time.from)) &&
-            (retained?.time?.to === item.time.to || dates.has(item.time.to))) continue
+        if (!item.time?.range || confirmedDateRange(item.time.range, request,
+            retained?.time?.range ?? inheritedTableRange(current, document, item, plan))) continue
         return {
             code: "unconfirmed_query_value", path: ["components", index, "time"],
-            message: "请确认图表的起止日期（年、月、日），或指定最近 7 天、最近 30 天等时间范围。",
+            message: "请确认图表的起止日期或相对时间范围。",
         }
     }
 }

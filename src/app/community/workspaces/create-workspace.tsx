@@ -2,26 +2,30 @@ import { useDraftLog } from "./draft-log"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import { ApiActionLauncher } from "./api-actions/launcher"
 import { SqlHost, sqlTargets } from "./database/host"
-import { useLayoutEffect, useRef, useState } from "react"
+import { useEffectEvent, useLayoutEffect, useRef, useState } from "react"
+import { useQueryClient } from "@tanstack/react-query"
+import { onWorkspaceResultsReset } from "../queries"
 import { Button } from "@/components/ui/button"
 import { useLocation } from "react-router"
 import { CreateEntry, type CreateFeedback } from "@/components/create/create-entry"
 import { useAssistantContext } from "./use-assistant-context"
 import { MobileNavigation } from "../layout/community-sidebar"
-import { AssistantDiagnostic, AssistantRunDetails, PendingAssistantRun } from "./assistant-diagnostic"
-import { AssistantResults, AssistantSelection } from "./assistant-results"
+import { AssistantDiagnostic } from "./assistant-diagnostic"
+import { AssistantSelection } from "./assistant-results"
+import { CreationThread } from "./creation-thread"
+import type { CreationAnswer } from "./creation-history"
 import type { AssistantBlock, AssistantTurn } from "@shared/schemas/assistant-turn"
 import { AiModelSelect } from "../ai/ai-model-select"
 import { useAiModelSelection } from "../ai/use-ai-model-selection"
 import { useConfirmedTask, useSourceSelection, type SourceRequest } from "./use-creation-sources"
 import type { WorkspaceInputs } from "./workspace-inputs"
-import { useAssistantTurn, type AssistantReply } from "./use-assistant-turn"
+import { useAssistantTurn } from "./use-assistant-turn"
 import { CreateSetupDialog, type SetupAction } from "./create-setup-dialog"
 
 type Props = {
     inputs: WorkspaceInputs
     onPendingChange: (pending: boolean) => void
-    onCreated: (draft: Extract<AssistantBlock, { kind: "draft" }>, answer: AssistantReply, ids: string[], model: AssistantTurn["aiModel"]) => void
+    onCreated: (draft: Extract<AssistantBlock, { kind: "draft" }>, answer: CreationAnswer, ids: string[], model: AssistantTurn["aiModel"]) => void
     onDirtyChange: (dirty: boolean) => void
     onManualCreated: (document: WorkspaceDocument) => void
 }
@@ -41,35 +45,49 @@ function useCreation(inputs: WorkspaceInputs) {
     const aiModel = useAiModelSelection(undefined, true, start.choice)
     const modelRef = useRef<HTMLSelectElement>(null)
     const sources = useSourceSelection(start.sourceIds)
-    const turn = useAssistantTurn(JSON.stringify([sources.selectedIds, aiModel.current?.value]), start.context?.reply?.conversationId)
+    const sourceScope = JSON.stringify(sources.changed ? [] : sources.selectedIds)
+    const turn = useAssistantTurn(JSON.stringify([sourceScope, aiModel.current?.value]), start.context?.conversationId)
     // The saved selection remains valid while the model directory is loading. Submission still requires a current match.
     const chosenModel = aiModel.choice && aiModel.choice !== "reselect" ? aiModel.choice.model : null
-    const context = useAssistantContext(JSON.stringify(sources.selectedIds), JSON.stringify(chosenModel), start.context, "create", turn.newConversation)
-    const [prompt, setPrompt] = useState(start.prompt)
-    const [subject, setSubject] = useState(start.subject)
+    const modelScope = JSON.stringify(chosenModel)
+    const context = useAssistantContext(sourceScope, modelScope, start.context, "create", turn.newConversation)
+    const client = useQueryClient()
+    const previousModel = useRef(modelScope)
+    const restart = useEffectEvent(turn.newConversation)
     useLayoutEffect(() => {
-        inputs.rememberCreation({ draftId, prompt, sourceIds: sources.selectedIds, choice: aiModel.choice, context: context.resume, subject })
-    }, [inputs, draftId, prompt, sources.selectedIds, aiModel.choice, context.resume, subject])
+        if (sources.changed || (previousModel.current !== modelScope && previousModel.current !== "null")) restart()
+        previousModel.current = modelScope
+    }, [modelScope, sources.changed])
+    // A referenced suggestion lives only as long as its selection. Only typed text is a draft.
+    const [typed, setTyped] = useState(start.prompt)
+    const prompt = context.suggestion ?? typed
+    const [subject, setSubject] = useState(start.subject)
+    if (sources.changed && subject) setSubject(undefined)
+    useLayoutEffect(() => {
+        inputs.rememberCreation({ draftId, prompt: typed, sourceIds: sources.selectedIds, choice: aiModel.choice, context: context.resume, subject })
+    }, [inputs, draftId, typed, sources.selectedIds, aiModel.choice, context.resume, subject])
     const inputRef = useRef<HTMLTextAreaElement>(null)
     useLayoutEffect(() => {
         if (start.subject) inputRef.current?.focus()
     }, [start.subject])
-    const resultsRef = useRef<HTMLDivElement>(null)
-    useLayoutEffect(() => {
-        const results = resultsRef.current
-        if (!results) return
-        // Reveal only the newly delivered reply, without moving keyboard focus or following subsequent edits.
-        const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches
-        results.scrollIntoView({ block: "start", inline: "nearest", behavior: reduced ? "instant" : "smooth" })
-    }, [context.reply?.requestId])
     function updatePrompt(value: string) {
-        setPrompt(value)
+        setTyped(value)
         turn.reset()
         setFeedback(null)
     }
     const [setup, setSetup] = useState<SetupAction | SourceRequest | null>(null)
+    const resetSource = useEffectEvent((id: string) => {
+        if (!sources.selectedIds.includes(id)) return
+        turn.cancel()
+        context.startOver()
+        setSubject(undefined)
+        if (setup && typeof setup === "object") setSetup("picker")
+    })
+    useLayoutEffect(() => onWorkspaceResultsReset((owner, id) => {
+        if (owner === client) resetSource(id)
+    }), [client])
     const modelKey = JSON.stringify(aiModel.current?.value ?? null)
-    if (setup && typeof setup === "object" && (setup.instruction !== prompt.trim() || setup.modelKey !== modelKey)) {
+    if (setup && typeof setup === "object" && (sources.changed || setup.instruction !== prompt.trim() || setup.modelKey !== modelKey)) {
         // Keep the picker and any connection draft open, but do not send under a changed model.
         setSetup("picker")
     }
@@ -85,7 +103,7 @@ function useCreation(inputs: WorkspaceInputs) {
     } : null
 
     return {
-        sources, aiModel, modelRef, modelKey, turn, context, prompt, subject, setSubject, inputRef, resultsRef,
+        sources, aiModel, modelRef, modelKey, turn, context, prompt, subject, setSubject, inputRef,
         updatePrompt, setup, setSetup, openSources, feedback, setFeedback, issue, turnError,
     }
 }
@@ -133,43 +151,13 @@ function submitCreation(prompt: string, creation: Creation, { inputs, onCreated 
             const draft = response.blocks.find((block) => block.kind === "draft")
             if (draft) {
                 inputs.rememberCreation({ prompt: "", sourceIds: [] })
-                onCreated(draft, response, sources.selectedIds, model)
+                onCreated(draft, { reply: response, history: context.history }, sources.selectedIds, model)
             } else {
                 context.remember(response)
                 updatePrompt("")
             }
         }, context.invalidate)
     }
-}
-
-
-function CreationReply({ context, turn, resultsRef, subject, prompt, inputRef, updatePrompt }: Creation) {
-    if (!context.reply) return null
-    return (
-        <div className="rounded-lg border border-border bg-card p-4" key={context.reply.requestId}>
-            <div className="mb-2 flex items-center gap-2">
-                <MobileNavigation />
-                <p className="min-w-0 text-caption text-muted-foreground wrap-anywhere">
-                    {turn.error || turn.processing ? "上一轮回复" : "回复"} · {context.reply.instruction}
-                </p>
-                <AssistantRunDetails requestId={context.reply.requestId} traceId={context.reply.traceId} />
-            </div>
-            <div ref={resultsRef} className="scroll-mt-10 scroll-mb-6">
-                <AssistantResults
-                    blocks={context.reply.blocks}
-                    controls={{
-                        context, disabled: turn.processing, hasTableTarget: !!subject, inputEmpty: !prompt,
-                        onSelect() { inputRef.current?.focus() },
-                        onFill(label) {
-                            // A suggested answer is provisional. Editing it must restore the original table scope.
-                            updatePrompt(label)
-                            inputRef.current?.focus()
-                        },
-                    }}
-                />
-            </div>
-        </div>
-    )
 }
 
 function useSourceConfirmation(creation: Creation, props: Props) {
@@ -184,10 +172,9 @@ function useSourceConfirmation(creation: Creation, props: Props) {
         if (setup && typeof setup === "object" && ids.length && !sources.selectedIds.length) {
             confirm(setup, ids)
         }
-        context.clear()
+        context.startOver()
         setSubject(undefined)
         sources.setSelectedIds(ids)
-        turn.reset()
     }
 }
 
@@ -219,6 +206,7 @@ export function CreateWorkspace(props: Props) {
         sources, aiModel, modelRef, turn, context, prompt, subject, setSubject, inputRef,
         updatePrompt, setSetup, openSources, feedback, setFeedback, issue, turnError,
     } = creation
+    const chatting = !!(context.reply || context.receipt || context.history.length || turn.pendingRequestId)
     return (
         <>
             <CreateEntry
@@ -229,19 +217,17 @@ export function CreateWorkspace(props: Props) {
                 promptValue={prompt}
                 inputRef={inputRef}
                 selection={<>
-                    {turn.pendingRequestId && <PendingAssistantRun key={turn.pendingRequestId} requestId={turn.pendingRequestId} />}
                     {subject && !context.selected && (
                         <div className="flex items-center gap-2 py-1 text-label">
                             <span className="truncate">目标表 · {subject}</span>
                             <Button type="button" variant="ghost" size="xs" disabled={turn.processing} onClick={() => {
                                 setSubject(undefined)
                                 context.clear()
-                                turn.newConversation()
                                 inputRef.current?.focus()
                             }}>移除目标表</Button>
                         </div>
                     )}
-                    <AssistantSelection context={context} disabled={turn.processing} />
+                    <AssistantSelection context={context} disabled={turn.processing} conversation={chatting} />
                 </>}
                 onPromptChange={(value, origin) => {
                     if (origin === "input") context.edited()
@@ -275,9 +261,20 @@ export function CreateWorkspace(props: Props) {
                 retry={!!turn.diagnostic?.retryable}
                 submitDisabled={!!context.warning?.expiredLabel || (!!subject && sources.selectedIds.length !== 1)}
                 onCancel={turn.cancel}
-                reply={context.reply && <SqlHost value={{ ...sqlTargets(sources.entries, sources.selectedIds),
+                onStartOver={() => {
+                    context.startOver()
+                    setSubject(undefined)
+                    setFeedback(null)
+                    inputRef.current?.focus()
+                }}
+                conversation={chatting && <SqlHost value={{ ...sqlTargets(sources.entries, sources.selectedIds),
                     disabled: turn.processing, apply: onManualCreated }}>
-                    <CreationReply {...creation} />
+                    <CreationThread context={context} pendingId={turn.pendingRequestId} prompt={prompt}
+                        hasTableTarget={!!subject} onSelect={() => inputRef.current?.focus()}
+                        onFill={(label, fromReference) => {
+                            updatePrompt(fromReference ? "" : label)
+                            inputRef.current?.focus()
+                        }} />
                 </SqlHost>}
                 contextNote="AI 接收需求和授权结构，不接收查询记录。"
             />

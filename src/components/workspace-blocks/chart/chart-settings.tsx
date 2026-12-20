@@ -6,7 +6,10 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
 import { workspaceDocumentSchema } from "@shared/schemas/workspace"
 import { chartTypeIssue, chartTypeNames, type ChartAppearance, type ChartTime, type ChartType } from "@shared/schemas/workspace-blocks/chart"
-import { ranges, units } from "./calendar"
+import { defaultTime } from "./calendar"
+import { GrainSelect, RangeFields, RangeSelect } from "./range-options"
+import { selectRange } from "../shared/time-shortcuts"
+import { rollingLimits, timeRangeSchema } from "@shared/schemas/time-range"
 import type { ChartProps } from "./chart-block"
 import type { Chart } from "./series"
 import { AnalysisSettings } from "./settings-analysis"
@@ -80,22 +83,17 @@ function Appearance({ draft, update }: { draft: Chart; update: (next: Chart) => 
     </div>
 }
 
-function DefaultTime({ time = { range: "all" }, fixed, change }: {
+function DefaultTime({ time = {}, fixed, change }: {
     time?: ChartTime; fixed: boolean; change: (time: ChartTime) => void
 }) {
     return <section className="grid grid-cols-2 gap-3 sm:grid-cols-3">
         <h3 className="col-span-full text-body font-medium">时间设置</h3>
         <label className={control}>默认时间范围
-            <NativeSelect className="w-full" aria-label="默认时间范围" value={time.range}
-                onChange={(e) => change({ range: e.target.value as ChartTime["range"], unit: time.unit, fill: time.fill })}>
-                {Object.entries(ranges).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-            </NativeSelect>
+            <RangeSelect range={time.range} change={range => change({ ...time, range })}
+                edit={kind => change({ ...time, range: selectRange(time.range, kind) })} />
         </label>
         <label className={control}>默认时间粒度
-            <NativeSelect className="w-full" aria-label="默认时间粒度" value={time.unit ?? "day"} disabled={fixed}
-                onChange={(e) => change({ ...time, unit: e.target.value as ChartTime["unit"] })}>
-                {Object.entries(units).map(([id, label]) => <option key={id} value={id}>按{label}</option>)}
-            </NativeSelect>
+            <GrainSelect unit={time.unit} fixed={fixed} change={unit => change({ ...time, unit })} />
         </label>
         <label className={control}>缺失时段
             <NativeSelect className="w-full" aria-label="缺失时段" value={time.fill ?? "gap"}
@@ -103,14 +101,7 @@ function DefaultTime({ time = { range: "all" }, fixed, change }: {
                 <option value="gap">留空</option><option value="zero">补零</option>
             </NativeSelect>
         </label>
-        {time.range === "custom" && <>
-            <label className={control}>开始日期
-                <Input type="date" value={time.from ?? ""} onChange={(e) => change({ ...time, from: e.target.value })} />
-            </label>
-            <label className={control}>结束日期
-                <Input type="date" min={time.from} value={time.to ?? ""} onChange={(e) => change({ ...time, to: e.target.value })} />
-            </label>
-        </>}
+        {time.range && time.range.type !== "calendar" && <RangeFields range={time.range} change={range => change({ ...time, range })} />}
         {fixed && <p className="col-span-full text-muted-foreground">此图表已绑定显示脚本，时间粒度固定为日。</p>}
     </section>
 }
@@ -131,9 +122,10 @@ export default function ChartSettings({ component, query, commitChart, document,
         if (height !== undefined && (!Number.isInteger(height) || height < 180 || height > 600)) {
             return setError("图表高度须为 180 到 600 之间的整数。")
         }
-        const time = draft.time
-        if (time?.range === "custom" && (!time.from || !time.to || time.from > time.to)) {
-            return setError("请填写完整日期，开始日期不能晚于结束日期。")
+        const range = draft.time?.range
+        if (range && !timeRangeSchema.safeParse(range).success) {
+            return setError(range.type === "rolling" ? "最近时长须为 1 到 " + rollingLimits[range.unit] + " 之间的整数。"
+                : "请填写完整日期，开始日期不能晚于结束日期。")
         }
         const nextChart = { ...draft, title: draft.title.trim() }
         const result = workspaceDocumentSchema.safeParse(document ? {
@@ -157,7 +149,7 @@ export default function ChartSettings({ component, query, commitChart, document,
             <form className="flex min-h-0 flex-col" noValidate onSubmit={(event) => { event.preventDefault(); apply() }}>
                 <div className="min-h-0 divide-y overflow-auto overscroll-contain px-4 text-label [&>*]:py-4">
                     <Appearance draft={draft} update={update} />
-                    {query.timeBucket?.as === draft.xField && <DefaultTime time={draft.time} fixed={!!draft.transforms?.length}
+                    {query.timeBucket?.as === draft.xField && <DefaultTime time={defaultTime(draft.time, query.timeBucket.unit)} fixed={!!draft.transforms?.length}
                         change={(time) => update({ ...draft, time })} />}
                     <SettingsFields chart={draft} query={query} update={update} />
                     <AnalysisSettings chart={draft} update={update} query={query} />

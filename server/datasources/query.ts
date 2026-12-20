@@ -7,6 +7,8 @@ import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { CompiledQuery, Datasource, QueryParameter, QueryResultMode, TableInfo } from "./contracts.js"
 import type { resolveChartLink } from "./chart-link.js"
 import { datasourceFieldType } from "./field-capabilities.js"
+import { alignedTimeSql } from "./dialects/aligned-time.js"
+import { periodBoundary, zonedTimestamp } from "./dialects/sql.js"
 import { invalidParams, parseFilterValue } from "./filter-values.js"
 import { resolveQueryContext, type QueryOptions } from "./query-context.js"
 import type { QueryRelation } from "./query-relations.js"
@@ -72,7 +74,7 @@ function resultOrder(
 const operators = { eq: "=", ne: "<>", gt: ">", gte: ">=", lt: "<", lte: "<=" }
 const functions = { count: "COUNT", sum: "SUM", avg: "AVG", min: "MIN", max: "MAX" }
 
-function queryExpressions({ query, dialect, relation, related, chart }: ResolvedQuery) {
+function queryExpressions({ query, dialect, relation, related, chart, alignment, inputTable, engine }: ResolvedQuery) {
     const { quote } = dialect
     const targetFields = new Map(query.lookup?.fields.map(({ field, as }) => [as, field]))
     const columnExpression = (name: string): string => {
@@ -81,20 +83,26 @@ function queryExpressions({ query, dialect, relation, related, chart }: Resolved
         return targetField !== undefined ? `t.${quote(targetField)}` : `s.${quote(name)}`
     }
     const expressions = new Map<string, string>()
+    const selectParams: QueryParameter[] = []
+    let align: ReturnType<typeof alignedTimeSql> | undefined
     if (query.timeBucket) {
         const { as, field, unit } = query.timeBucket
-        expressions.set(as, dialect.timeBucket(columnExpression(field), chart?.unit ?? unit))
+        if (alignment?.length) {
+            const { type } = inputTable.columns.find(column => column.name === field)!
+            align = alignedTimeSql(engine, columnExpression(field), type, alignment)
+            expressions.set(as, align.select(value => dialect.parameter(selectParams.push(value))))
+        } else expressions.set(as, dialect.timeBucket(columnExpression(field), chart?.unit ?? unit ?? "day"))
     }
     for (const { field, fn, as } of query.aggregates ?? []) {
         const column = columnExpression(field)
         expressions.set(as, fn === "countDistinct" ? `COUNT(DISTINCT ${column})` : `${functions[fn]}(${column})`)
     }
     const expression = (field: string) => expressions.get(field) ?? columnExpression(field)
-    return { columnExpression, expression, targetFields, expressions }
+    return { columnExpression, expression, targetFields, expressions, selectParams, align }
 }
 
-function queryPredicates({ engine, dataset, dialect, outputTable }: ResolvedQuery, expression: (field: string) => string) {
-    const parameters: QueryParameter[] = dataset?.parameters ?? []
+function queryPredicates({ engine, dataset, dialect, outputTable }: ResolvedQuery, expression: (field: string) => string, selectParams: QueryParameter[]) {
+    const parameters: QueryParameter[] = dataset?.parameters ?? selectParams
     const bind = (value: QueryParameter) => {
         parameters.push(value)
         return dialect.parameter(parameters.length)
@@ -118,11 +126,11 @@ function queryPredicates({ engine, dataset, dialect, outputTable }: ResolvedQuer
 }
 
 // Keep joins, WHERE and HAVING in SQL order so all positional bindings line up.
-function queryBody(resolved: ResolvedQuery, { expression, columnExpression }: ReturnType<typeof queryExpressions>) {
-    const { engine, tables, rowIdentity, dialect, query, table, access, dataset, relation, linked, related, chart, outputTable,
+function queryBody(resolved: ResolvedQuery, { expression, columnExpression, selectParams, align }: ReturnType<typeof queryExpressions>) {
+    const { engine, tables, rowIdentity, dialect, query, table, access, dataset, relation, linked, related, outputTable,
         options, grouped } = resolved
     const { quote, qualifier } = dialect
-    const { bind, predicate, parameters } = queryPredicates(resolved, expression)
+    const { bind, predicate, parameters } = queryPredicates(resolved, expression, selectParams)
     const physical = (name: string) => physicalTable(engine, qualifier, tables.find(t => t.name === name)!, access)
     let from = dataset ? `(${dataset.sql}) AS result_set` : physical(table.name)
     if (relation) {
@@ -131,8 +139,21 @@ function queryBody(resolved: ResolvedQuery, { expression, columnExpression }: Re
         const row = rowPredicate(access, tables.find(t => t.name === relation.toTable)!, engine, bind, "t.")
         from += ` AS s LEFT JOIN ${physical(relation.toTable)} AS t ON ${on}` + (row ? " AND " + row : "")
     }
-    const where = query.filters.map((filter) => predicate(filter, !!dataset && filter.operator !== "contains" &&
-        outputTable.columns.some(column => column.name === filter.field && ["number", "integer"].includes(datasourceFieldType(column.type, engine) ?? ""))))
+    function condition(filter: WorkspaceQuery["filters"][number], field?: string) {
+        const bound = resolved.bounds.get(filter)
+        if (bound) {
+            const column = field ?? columnExpression(filter.field)
+            const base = periodBoundary(engine, bound, column, filter.operator === "gte" ? ">=" : "<", bind)
+            if (!bound.gap) return base
+            const left = periodBoundary(engine, { ...bound, instant: new Date(bound.gap.start) }, column, "<", bind)
+            const right = periodBoundary(engine, { ...bound, instant: new Date(bound.gap.end) }, column, ">=", bind)
+            return `(${base} AND (${left} OR ${right}))`
+        }
+        return predicate(filter, !!dataset && filter.operator !== "contains" &&
+            outputTable.columns.some(column => column.name === filter.field && ["number", "integer"].includes(datasourceFieldType(column.type, engine) ?? "")), field)
+    }
+    const where = query.filters.map(filter => condition(filter))
+    if (align) where.push(...align.exclusions(bind))
     if (!dataset) {
         const row = rowPredicate(access, table, engine, bind, relation || related ? "s." : "")
         if (row) where.push(row)
@@ -140,10 +161,10 @@ function queryBody(resolved: ResolvedQuery, { expression, columnExpression }: Re
     function appendSelection(selection: ReturnType<typeof resolveChartLink>, conditions: string[], field: (name: string) => string) {
         const { filters, column, range, value } = selection
         for (const filter of filters) {
-            conditions.push(predicate(filter, false, field(filter.field)))
+            conditions.push(condition(filter, field(filter.field)))
         }
         if (range) {
-            const bucket = dialect.timeBucket(field(column.name), range.hourly ? "hour" : "day")
+            const bucket = dialect.timeBucket(field(column.name), range.clock ? "second" : "day")
             conditions.push(`${bucket} >= ${bind(range.from)} AND ${bucket} ${range.final ? "<=" : "<"} ${bind(range.until)}`)
         } else {
             conditions.push(ruleSql({ field: column.name, operator: "eq", exact: true, values: [value] }, column.type,
@@ -151,11 +172,6 @@ function queryBody(resolved: ResolvedQuery, { expression, columnExpression }: Re
         }
     }
     if (linked) appendSelection(linked, where, columnExpression)
-    if (chart?.from && chart.to && query.timeBucket) {
-        // Intersect the inclusive calendar days with the original input rows, before any aggregation.
-        const day = dialect.day(columnExpression(query.timeBucket.field))
-        where.push(`${day} BETWEEN ${bind(chart.from)} AND ${bind(chart.to)}`)
-    }
     if (rowIdentity) where.push(`${columnExpression(rowIdentity.field)} = ${bind(rowIdentity.value)}`)
     if (related) {
         from += " AS s"
@@ -164,7 +180,7 @@ function queryBody(resolved: ResolvedQuery, { expression, columnExpression }: Re
         const conditions = [
             `${key} = s.${quote(childField)}`,
             `${key} = ${bind(related.key)}`,
-            ...related.filters.map((filter) => predicate(filter, false, `p.${quote(filter.field)}`)),
+            ...related.filters.map((filter) => condition(filter, `p.${quote(filter.field)}`)),
         ]
         const row = rowPredicate(access, tables.find(t => t.name === parentTable)!, engine, bind, "p.")
         if (row) conditions.push(row)
@@ -174,11 +190,24 @@ function queryBody(resolved: ResolvedQuery, { expression, columnExpression }: Re
     const context = { engine, dialect, bind, expression }
     if (options && !grouped) where.push(...tableConditions(options, outputTable, context))
     if (where.length) from += ` WHERE ${where.join(" AND ")}`
-    if (query.groupBy?.length) from += ` GROUP BY ${query.groupBy.map(expression).join(", ")}`
+    // A lookup table can have an unprojected column named like this alias.
+    // Group by the validated output position, without rebinding the CASE.
+    if (query.groupBy?.length) from += " GROUP BY " + query.groupBy.map(name =>
+        align && query.timeBucket?.as === name ? query.fields.indexOf(name) + 1 : expression(name)).join(", ")
     const having = query.having?.map((filter) => predicate(filter, true)) ?? []
     if (options && grouped) having.push(...tableConditions(options, outputTable, context))
     if (having.length) from += ` HAVING ${having.join(" AND ")}`
     return { from, parameters }
+}
+
+// Only adjust the session when converting an instant into a calendar label.
+// Never change the execution environment of a saved SQL statement.
+function needsCalendarZone({ engine, inputTable, outputTable, query, linked, options }: ResolvedQuery) {
+    if (query.sql || engine !== "mysql" && engine !== "postgresql") return false
+    const zoned = (table: TableInfo, name: string) => table.columns.some(c => c.name === name && zonedTimestamp(engine, c.type))
+    return query.timeBucket && zoned(inputTable, query.timeBucket.field) ||
+        linked?.range && zonedTimestamp(engine, linked.column.type) ||
+        options?.where?.groups.some(group => group.rules.some(rule => !rule.exact && zoned(outputTable, rule.field)))
 }
 
 /** Only schema-derived identifiers and whitelisted expressions reach SQL.
@@ -228,6 +257,7 @@ export function compileQuery(
         compiled = { sql: `SELECT${selectHint} ${projection}${order} ${page}`, parameters, ...(masks?.size && { masks }) }
         if (exportFields) compiled.resultBudget = "tableExport"
     }
+    if (needsCalendarZone(resolved)) compiled.calendarZone = Intl.DateTimeFormat().resolvedOptions().timeZone
     // Never signal template availability for a statement that failed to compile.
     params.inspect?.(resolved.visible)
     return compiled

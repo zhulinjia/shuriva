@@ -1,3 +1,4 @@
+import { draftPropertySchema, draftRuleSchema, type DraftPath } from "../../shared/schemas/assistant-trace.js"
 import { workspaceDocumentSchema, type WorkspaceDocument, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
 import { lostMetric } from "../workspaces/metric-reference.js"
@@ -8,18 +9,6 @@ import type { WorkspaceDraftIssue } from "./tools/types.js"
 import { replayPageDefaults, restoreFilters, type redactFilters } from "./workspace-filter-values.js"
 
 const TEMPLATE_VARIABLE = /^\{\{\s*[\p{L}_][\p{L}\p{N}_.-]*\s*\}\}$/u
-const DRAFT_SCHEMA_PROPERTIES = new Set([
-    "editPlan", "fieldLabels", "layout", "width", "order", "pin", "hidden", "wrap", "align", "group", "hint",
-    "precision", "currency", "scale", "timeZone", "dictionary", "rules", "color", "when", "scope", "join", "compareField", "values", "bold", "icon",
-    "version", "title", "description", "queries", "components", "id", "datasourceId", "table", "fields", "metricId",
-    "filters", "field", "operator", "value", "orderBy", "direction", "limit", "offset", "type", "queryId",
-    "columns", "format", "controls", "label", "valueType", "rowsFrom", "operation", "rowFrom", "componentId", "keyField",
-    "display", "props", "defaultValue", "lookup", "relationId", "as", "operations", "actions", "apiActions", "trigger", "event",
-    "groupBy", "having", "timeBucket", "unit", "aggregates", "fn", "distinct", "chartType", "xField", "yField",
-    "time", "range", "from", "to", "fill", "series", "splitBy", "axis", "mark",
-    "appearance", "legend", "grid", "labels", "smooth", "height", "palette", "xTitle", "yTitle",
-    "analysis", "comparison", "cumulative", "movingAverage", "summary", "top", "share", "target", "warning", "anomaly",
-])
 const BINDING_PROBLEM_PATHS: Record<string, readonly string[]> = {
     workspace_invalid_params: ["queries"],
     workspace_invalid_chart_binding: ["components", "yField"],
@@ -33,16 +22,16 @@ const BINDING_PROBLEM_PATHS: Record<string, readonly string[]> = {
     workspace_invalid_row_binding: ["components", "rowFrom"],
 }
 
-export type WorkspaceDraftDiagnostic = Pick<WorkspaceDraftIssue, "code" | "path">
+export type WorkspaceDraftDiagnostic = { code: WorkspaceDraftIssue["code"]; path: DraftPath }
 
 export function draftDiagnostics(issues: readonly WorkspaceDraftIssue[]): WorkspaceDraftDiagnostic[] {
     return issues.map(({ code, path }) => ({
         code,
-        path: path.map((part) => typeof part === "number" || DRAFT_SCHEMA_PROPERTIES.has(part) ? part : "*"),
+        path: path.slice(0, 16).map(part => typeof part === "number" ? part : draftPropertySchema.safeParse(part).data ?? "*"),
     }))
 }
 
-export type DraftRequest = { instruction: string; goal?: string; clarification?: string }
+export type DraftRequest = { instruction: string; goal?: string; clarification?: string; today?: string }
 
 export function checkDraft(
     candidate: unknown,
@@ -58,6 +47,7 @@ export function checkDraft(
         return {
             issues: parsed.error.issues.slice(0, 10).map((issue) => ({
                 code: "invalid_document",
+                rule: draftRuleSchema.safeParse(issue.code).data,
                 path: issue.path.filter((part): part is string | number => typeof part !== "symbol"),
                 message: "检查该位置的属性、值类型及引用。",
             })),

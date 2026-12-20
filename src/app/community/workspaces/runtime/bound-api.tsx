@@ -8,7 +8,6 @@ import { QueryBlock } from "@/components/workspace-blocks/shared/query-content"
 import { useBlockStatus } from "@/components/workspace-blocks/shared/block-status"
 import type { BlockConfig, BlockResult } from "@/components/workspace-blocks/shared/types"
 import { blockRegistry } from "@/components/workspace-blocks/registry"
-import { localDay } from "@/components/workspace-blocks/chart/calendar"
 import { WorkspaceTable } from "@/components/workspace-blocks/table"
 import { ColumnSettings, useTableLayout } from "@/components/workspace-blocks/table/columns"
 import { displayPage } from "@/components/workspace-blocks/table/cells/display-page"
@@ -61,7 +60,6 @@ function ApiTable({ component, query, source, result, page, capability }: Pick<P
 function ApiResult({ component, query, source, context, capability, values, change }: Props & {
     capability: ApiCapability; values: ApiRawValues; change: (next: ApiRawValues) => void
 }) {
-    const [today] = useState(() => localDay(new Date()))
     const limit = Math.min(query.limit, 200)
     const table = component.type === "table"
     const history = context.scope.kind === "version"
@@ -95,7 +93,7 @@ function ApiResult({ component, query, source, context, capability, values, chan
         case "table": return <ApiTable {...{ component, query, source, result, page, capability }} />
         case "metric": return <blockRegistry.metric {...{ component, query, source, result }} />
         case "detail": return <blockRegistry.detail {...{ component, query, source, result }} />
-        case "chart": return <blockRegistry.chart {...{ component, query, source, result }} readOnly={history} today={today} />
+        case "chart": return <blockRegistry.chart {...{ component, query, source, result }} readOnly={history} />
     }
 }
 

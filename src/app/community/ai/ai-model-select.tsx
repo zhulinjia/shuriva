@@ -39,7 +39,7 @@ export function AiModelSelect({
     }
     return (
         <div className={toolbar ? "flex min-w-0 flex-1 items-center gap-1"
-            : compact ? "relative min-w-24 flex-1 text-primary @sm:max-w-64" : "grid min-w-0 gap-1.5"}>
+            : compact ? "relative min-w-0 flex-initial text-primary @sm:max-w-64" : "grid min-w-0 gap-1.5"}>
             <label htmlFor={id} className={compact ? "sr-only" : "text-xs font-medium"}>
                 生成模型
             </label>

@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useMemo, useState } from "react"
 import type { WorkspaceTableColumn as Column } from "@shared/schemas/workspace"
 import {
     changeColumn, defaultLayout, hasLayoutChanges, layoutColumns, moveColumn, parsePreferences, preferenceKey,
@@ -17,14 +17,14 @@ function read(key: string | undefined, defaults: Preferences): Preferences {
 }
 
 export function useTableLayout(fields: readonly string[], config?: readonly Column[], storageKey?: string, viewId?: string) {
-    const { originals, defaults } = defaultLayout(fields, config)
+    const { originals, defaults } = useMemo(() => defaultLayout(fields, config), [fields, config])
     const key = preferenceKey(storageKey)
     const [state, setState] = useState(() => ({ key, viewId, prefs: read(key, defaults), failed: false }))
     const changed = state.key !== key || state.viewId !== viewId || state.prefs.signature !== defaults.signature
     const prefs = changed ? read(key, defaults) : state.prefs
     if (changed) setState({ key, viewId, prefs, failed: false })
-    const columns = layoutColumns(originals, prefs)
-    const visible = columns.filter((item) => !item.hidden)
+    const columns = useMemo(() => layoutColumns(originals, prefs), [originals, prefs])
+    const visible = useMemo(() => columns.filter((item) => !item.hidden), [columns])
 
     function save(next: Preferences) {
         let failed = false

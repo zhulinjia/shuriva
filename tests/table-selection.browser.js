@@ -38,6 +38,8 @@ export default async function tableSelection(page, origin) {
     await button("name").click()
     await cleared()
     await page.setViewportSize({ width: 390, height: 740 })
+    await first.press("Enter")
+    assert.equal(await first.isChecked(), false)
     await first.press("Space")
     await page.getByText("本页已选 1 / 3 行").waitFor()
     await button("清空选择").click()

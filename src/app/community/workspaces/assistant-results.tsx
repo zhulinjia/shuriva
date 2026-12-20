@@ -9,7 +9,7 @@ import { RuleConfirmation } from "./rule-confirmation"
 
 type Interactions = {
     context: AssistantContext
-    onFill: (label: string) => void
+    onFill: (label: string, fromReference?: boolean) => void
     hasTableTarget?: boolean
     hasComponentTarget?: boolean
     inputEmpty: boolean
@@ -137,27 +137,32 @@ function EvidenceTable({ initial, controls }: { initial: EvidenceBlock; controls
 }
 
 // Keep the original explanation accessible without making users read a second field table.
-function Explanation({ text, withTable }: { text: string; withTable: boolean }) {
+export function AssistantText({ text, withTable = false, conversation = false }: { text: string; withTable?: boolean; conversation?: boolean }) {
     const lines = text.split("\n")
     const redundant = withTable && lines.some((line) => /^\s*\|?\s*:?-{2,}:?\s*\|/.test(line))
-    const body = <p className="whitespace-pre-wrap">{text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g).map((span, i) =>
-        span.startsWith("**") && span.endsWith("**") ? <strong key={i}>{span.slice(2, -2)}</strong>
-            : span.length > 1 && span.startsWith("`") && span.endsWith("`") ? <code key={i}>{span.slice(1, -1)}</code> : span
-    )}</p>
+    const paragraphs = conversation ? text.split(/\r?\n\s*\r?\n/) : [text]
+    const body = <div className="space-y-3">{paragraphs.map((paragraph, index) => (
+        <p key={index} className="whitespace-pre-wrap">{paragraph.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g).map((span, i) =>
+            span.startsWith("**") && span.endsWith("**") ? <strong key={i}>{span.slice(2, -2)}</strong>
+                : span.length > 1 && span.startsWith("`") && span.endsWith("`") ? <code key={i}>{span.slice(1, -1)}</code> : span
+        )}</p>
+    ))}</div>
     if (!redundant) return body
     return <details><summary className="cursor-pointer text-label text-muted-foreground">查看助手原文</summary>{body}</details>
 }
 
-export function AssistantResults({ blocks, controls }: { blocks: AssistantBlock[]; controls?: Interactions }) {
+export function AssistantResults({ blocks, controls, conversation = false }: { blocks: AssistantBlock[]; controls?: Interactions; conversation?: boolean }) {
     const visible = blocks.filter((block) => block.kind !== "draft")
     if (!visible.length) return null
     return (
-        <section aria-label="助手回复" className="grid min-w-0 gap-3 text-body leading-relaxed wrap-anywhere" aria-live="polite">
+        <section aria-label="助手回复" className={conversation
+            ? "grid min-w-0 grid-cols-1 gap-3 wrap-anywhere"
+            : "grid min-w-0 gap-3 text-body leading-relaxed wrap-anywhere"} aria-live="polite">
             {visible.map((block, index) => {
                 if (block.kind === "evidence") return <EvidenceTable key={index} initial={block} controls={controls} />
                 if (block.kind === "text" && block.ruleProposal) {
                     return <RuleConfirmation key={index} proposal={block.ruleProposal} active={!!controls}
-                        onSaved={controls?.context.selected ? controls.context.ruleSaved : undefined} disabled={!!controls?.disabled} />
+                        selected={!!controls?.context.selected} onSaved={controls?.context.ruleSaved} disabled={!!controls?.disabled} />
                 }
                 if (block.kind === "sql") return <div key={index} className="grid justify-items-start gap-2">
                     <p>{block.text}</p>
@@ -174,20 +179,20 @@ export function AssistantResults({ blocks, controls }: { blocks: AssistantBlock[
                                         className="h-auto max-w-full py-1 text-left whitespace-normal"
                                         onClick={() => {
                                             controls.context.select(label, ref, true)
-                                            controls.onFill(label)
+                                            controls.onFill(label, !!ref)
                                         }}>{label}</Button>
                                 ))}
                             </div>
                         </div>
                     )
                 }
-                return <Explanation key={index} text={block.text} withTable={visible.some((item) => item.kind === "evidence")} />
+                return <AssistantText key={index} conversation={conversation} text={block.text} withTable={visible.some((item) => item.kind === "evidence")} />
             })}
         </section>
     )
 }
 
-export function AssistantSelection({ context, disabled }: { context: AssistantContext; disabled: boolean }) {
+export function AssistantSelection({ context, disabled, conversation = false }: { context: AssistantContext; disabled: boolean; conversation?: boolean }) {
     const expired = context.warning?.expiredLabel
     if (expired) {
         return (
@@ -198,13 +203,13 @@ export function AssistantSelection({ context, disabled }: { context: AssistantCo
         )
     }
     if (context.warning) return <p role="alert" className="text-label text-warning">{context.warning.message}</p>
-    if (!context.next) return null
+    if (!context.next || (conversation && !context.selected)) return null
     const hint = !context.reply && context.next.goal ? `继续原需求「${context.next.goal}」` : "可继续补充需求，或另起问题"
     return (
         <div className="flex min-w-0 flex-wrap items-center gap-2 py-1.5 text-caption text-muted-foreground">
             <span className="min-w-0 flex-1 wrap-anywhere">
                 <span>{context.selected ? `已选择 ${context.selected.label}` : hint}</span>
-                {context.next.clarification && <span className="block">已补充「{context.next.clarification}」</span>}
+                {!conversation && context.next.clarification && <span className="block">已补充「{context.next.clarification}」</span>}
             </span>
             <Button type="button" size="xs" variant="ghost" disabled={disabled} onClick={context.selected ? context.clear : context.startOver}>
                 {context.selected ? "清除选择" : "另起问题"}

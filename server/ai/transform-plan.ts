@@ -2,7 +2,7 @@ import { containingSubview, ownedBlocks } from "../../shared/workspace-subviews.
 import { randomBytes } from "node:crypto"
 import { TRANSFORM_PROPOSAL_MESSAGE, type AssistantBlock, type AssistantTurn } from "../../shared/schemas/assistant-turn.js"
 import {
-    chartSupportsTransforms, transformLimits, transformOutput, transformSpecSchema, type TransformSpec,
+    stableTransformGrouping, transformLimits, transformOutput, transformSpecSchema, type TransformSpec,
 } from "../../shared/schemas/browser-transform.js"
 import type { TransformRepairRequest } from "../../shared/schemas/transform-access.js"
 import { transformCandidateSchema } from "../../shared/schemas/transform-edit.js"
@@ -49,10 +49,11 @@ function targetsFor(document: WorkspaceDocument, scope: GenerationScope, targetI
         if (targetId && targetId !== component.id) continue
         if (component.type === "table" && component.form?.standalone) continue
         if (component.type === "count" || component.type === "placeholder") continue
-        if (containingSubview(document, component) || component.type === "chart" && (!chartSupportsTransforms(component) || ownedBlocks(document, component.id).length)) continue
         const query = document.queries.find((item) => item.id === component.queryId)
         const source = query && scope.bindings.get(query.datasourceId)
         if (!query || query.api || !source) continue
+        if (containingSubview(document, component) || !stableTransformGrouping(component, query) ||
+            component.type === "chart" && ownedBlocks(document, component.id).length) continue
         if (component.type === "table" && component.rowsFrom && !scope.supports(source.id, "data.relatedRows")) continue
         const result = resolveBindingTable(query, source)
         const projection = transformProjection(component, query, source.engine, result,

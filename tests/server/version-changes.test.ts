@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { versionLayout } from "../../server/workspaces/version-preview.js"
 import { describeVersions } from "../../server/workspaces/versions.js"
 import { describeVersionChanges, versionLabel } from "../../server/workspaces/version-changes.js"
 
@@ -29,6 +30,19 @@ function tableOf(doc: Document) {
     assert.ok(table)
     return table
 }
+
+test("a fixed period stays private in historical titles, layouts and differences", () => {
+    const before = document()
+    const next = structuredClone(before)
+    const table = tableOf(next)
+    table.title = "2025年2月1日的订单"
+    table.period = { field: "day", range: { type: "fixed", from: "2025-02-01", to: "2025-02-02" } }
+    table.panel = { id: "group", title: "2025-02-01 报表", mode: "group" }
+    assert.doesNotMatch(JSON.stringify(versionLayout(next)), /2025/)
+    assert.doesNotMatch(JSON.stringify(describeVersionChanges(before, next)), /2025/)
+    assert.equal(table.period.range.type, "fixed")
+    assert.equal(table.title, "2025年2月1日的订单")
+})
 
 test("version changes track the same component across moves, preserving the direction of changes", () => {
     const before = document()

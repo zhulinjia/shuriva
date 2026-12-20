@@ -52,12 +52,14 @@ export function StructureChanges({ id, current, preferences, change, hasDraft, s
     </section>
 }
 
-function RelationSuggestion({ settings, item }: { settings: TableSettings; item: SuggestedRelation }) {
-    const { id, change, preferences, hasDraft } = settings
+type SuggestionSettings = Omit<TableSettings, "preferences"> & Pick<TableSettings["preferences"], "access" | "relations">
+
+function RelationSuggestion({ settings, item }: { settings: SuggestionSettings; item: SuggestedRelation }) {
+    const { id, change, access, relations, hasDraft } = settings
     const pair = item.mappings[0]!
     const check = useMutation({ mutationFn: () => checkRelation(id, item), gcTime: 0 })
-    const ready = [item.fromTable, item.toTable].every(name => preferences.access?.tables.some(t => t.name === name && t.profile))
-    const present = preferences.relations.some(r => r.fromTable === item.fromTable && r.toTable === item.toTable &&
+    const ready = [item.fromTable, item.toTable].every(name => access?.tables.some(t => t.name === name && t.profile))
+    const present = relations.some(r => r.fromTable === item.fromTable && r.toTable === item.toTable &&
         r.mappings.length === 1 && r.mappings[0]?.from === pair.from && r.mappings[0]?.to === pair.to)
     const stats = check.data
     return <div className="space-y-2 border-t pt-2 text-sm wrap-anywhere">
@@ -75,7 +77,7 @@ function RelationSuggestion({ settings, item }: { settings: TableSettings; item:
     </div>
 }
 
-export function RelationSuggestions(settings: TableSettings) {
+export function RelationSuggestions(settings: SuggestionSettings) {
     const { current, table } = settings
     const suggestions = current.suggestions?.filter(item => item.fromTable === table.name) ?? []
     if (!suggestions.length) return null

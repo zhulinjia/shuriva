@@ -109,7 +109,9 @@ export function WorkspacePreview({ live, displayTitle, apiActionsEnabled, receip
     const actions = props.document.apiActions
     const saved = !props.versionScope && props.saved?.document === props.document ? props.saved : null
     const receiptId = !props.versionScope && props.saved?.id === receiptWorkspaceId ? receiptWorkspaceId : undefined
-    const sameTitle = components.length === 1 && components[0]?.type === "table" && components[0].title === (displayTitle ?? title)
+    // A row detail has its own sheet title. Related tables still need their own headings.
+    const blocks = components.filter(item => !(item.type === "detail" && item.rowFrom))
+    const sameTitle = blocks.length === 1 && blocks[0]?.type === "table" && blocks[0].title === (displayTitle ?? title)
     return (
         <div className="group/preview contents" data-same-title={sameTitle}>
             {allHidden && <p className="py-4 text-label text-muted-foreground">

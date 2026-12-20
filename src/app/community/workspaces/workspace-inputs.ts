@@ -36,6 +36,13 @@ export class WorkspaceInputs {
         this.creation = input
     }
 
+    invalidateCreation(sourceId: string) {
+        if (this.pendingTable?.sourceId === sourceId) this.pendingTable = undefined
+        if (this.creation.sourceIds.includes(sourceId)) {
+            this.creation = { ...this.creation, context: undefined, draftId: undefined, subject: undefined }
+        }
+    }
+
     getInstructions(workspaceId?: string): Instructions {
         return (workspaceId && this.instructions.get(workspaceId)) || new Map()
     }

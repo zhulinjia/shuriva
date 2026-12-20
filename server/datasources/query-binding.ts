@@ -1,3 +1,4 @@
+import { isClockUnit } from "../../shared/time-grain.js"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import type { DatasourceColumn, DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
@@ -127,9 +128,9 @@ function structuredProjection(query: StructuredQuery, tables: readonly Datasourc
     if (timeBucket) {
         const column = inputs.get(timeBucket.field)
         if (!column) unavailable()
-        if (!groupBy.includes(timeBucket.as) || !isDateTime(column.type)) invalidParams("按日汇总需要日期或时间字段并按日期别名分组。")
+        if (!groupBy.includes(timeBucket.as) || !isDateTime(column.type)) invalidParams("时间汇总需要日期或时间字段并按分组别名分组。")
         reserve(timeBucket.as)
-        columns.set(timeBucket.as, { name: timeBucket.as, type: "date", nullable: column.nullable })
+        columns.set(timeBucket.as, { name: timeBucket.as, type: isClockUnit(timeBucket.unit) ? "datetime" : "date", nullable: column.nullable })
     }
     if (new Set(groupBy).size !== groupBy.length || groupBy.some((name) => !columns.has(name))) unavailable()
 

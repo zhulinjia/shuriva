@@ -1,4 +1,5 @@
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
+import { describePeriod } from "@shared/calendar-days"
 import { getCountDisplayView } from "@/components/workspace-blocks/count/count-display-registry"
 import { describeFilters, describeValue } from "@/components/workspace-blocks/shared/query-description"
 
@@ -21,6 +22,8 @@ export function countDraftChanges(before: CountComponent, after: CountComponent)
     const priorFilters = describeFilters(before.filters)
     const nextFilters = describeFilters(after.filters)
     if (priorFilters !== nextFilters) changes.push(`卡片专属筛选从「${priorFilters}」改为「${nextFilters}」`)
+    const period = describePeriod(after.period)
+    if (describePeriod(before.period) !== period) changes.push(`统计时段从「${describePeriod(before.period)}」改为「${period}」`)
     return changes
 }
 

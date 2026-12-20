@@ -16,7 +16,7 @@ export const describeWorkspace = {
 
 export const proposeWorkspace = {
     name: "propose_workspace",
-    description: `提出工作台候选。create 新建、replace 完整替换，两者的 candidate.version 必须为 ${WORKSPACE_DOCUMENT_VERSION}。operations 为已有页面提交增量，count 仅编辑选中计数卡。新增查询必须有组件引用，同源关联和操作绑定须先核实能力及字段。只读接口使用来源、接口标识 table 和已核实的输出字段，绑定由服务端补齐。沿用已有输出时复用查询。数据库独立新增使用专属普通查询，table.form.standalone 取 form（直接录入）或 button（点击录入），operations 仅 insert，写入须用户逐次确认。统计字段按分组键和聚合别名绑定。查询结果用 live。遵守 editPlan，remainingOperationsOnly 仅补齐剩余部分。insertion 只追加新查询及组件，placement 取 start 或 end。repair 只修正反馈项，保持原模式与目标。`,
+    description: `创建包含图表、多组件或交互的工作台，或修改已有工作台。create 新建、replace 完整替换，两者的 candidate.version 必须为 ${WORKSPACE_DOCUMENT_VERSION}。operations 为已有页面提交增量，count 仅编辑选中计数卡。新建只读页面可省略标题和组件 ID，只有一个查询时可省略组件的 queryId。每个查询须有输出字段和组件引用，仅供普通计数卡使用的投影可由服务端补齐。同源关联和操作绑定须先核实能力及字段。只读接口使用来源、接口标识 table 和已核实的输出字段，绑定由服务端补齐。沿用已有输出时复用查询。时间轴图表用 time.range，用户明确指定分组粒度时才填 time.unit。其他数据组件用 period 绑定源表日期和时间范围。同一口径的多个时段共用查询，每张卡设置一个时段。数据库独立新增使用专属普通查询，table.form.standalone 取 form（直接录入）或 button（点击录入），operations 仅 insert，写入须用户逐次确认。统计字段按分组键和聚合别名绑定。查询结果用 live。遵守 editPlan，remainingOperationsOnly 仅补齐剩余部分。insertion 只追加新查询及组件，placement 取 start 或 end。repair 只修正反馈项，保持原模式与目标。`,
     inputSchema: proposalSchema,
     // Preserved document bindings and owner-compiled details are never generic proposal inputs.
     rawInput: { omitOptional: ["subview", "api"] },

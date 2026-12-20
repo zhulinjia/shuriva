@@ -5,6 +5,7 @@ import { displayEdit } from "./display-feedback"
 import type { ActionBinding } from "@shared/schemas/action-binding"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspace"
 import { countDraftChanges } from "./count-draft-changes"
+import { describePeriod, rangeLabel } from "@shared/calendar-days"
 import { statisticDraftChanges } from "./statistic-draft-changes"
 import { describeChart, describeFilters, describeGrouping, describeRowsFrom } from "@/components/workspace-blocks/shared/query-description"
 
@@ -33,7 +34,8 @@ function actionBindings(document: WorkspaceDocument) {
         const table = document.components.find(({ id }) => id === action.trigger.componentId)
         const query = table?.type === "table" ? document.queries.find(({ id }) => id === table.queryId) : undefined
         const controls = table?.type === "table" && "controls" in table ? table.controls : undefined
-        return { action, query, controls }
+        const period = table?.type === "table" ? table.period : undefined
+        return { action, query, controls, period }
     })
 }
 
@@ -42,12 +44,13 @@ function reviewActionBindings(before: WorkspaceDocument, after: WorkspaceDocumen
     const previous = actionBindings(before)
     const current = actionBindings(after)
     const changes: string[] = []
-    function describe({ action, query, controls }: (typeof current)[number], document: WorkspaceDocument) {
+    function describe({ action, query, controls, period }: (typeof current)[number], document: WorkspaceDocument) {
         const table = document.components.find((component) => component.id === action.trigger.componentId)
         const title = table?.type === "table" ? table.title : action.trigger.componentId
         const scope = action.operation === "file.export" ? "按当前页导出" : `按 ${action.keyField} 定位`
         const filters = controls?.length ? `，筛选控件「${controls.map(describeControl).join("、")}」` : ""
-        return `表格「${title}」，${scope}，${describeBinding(query, names)}${filters}`
+        const time = period ? `，统计时段「${describePeriod(period)}」` : ""
+        return `表格「${title}」，${scope}，${describeBinding(query, names)}${filters}${time}`
     }
     for (const item of current) {
         const { label, summary } = operationDetails[item.action.operation]
@@ -96,6 +99,11 @@ function describeBinding(query: WorkspaceQuery | undefined, names: ReadonlyMap<s
     const source = names.get(query.datasourceId) ?? query.datasourceId
     const binding = `${source} / ${query.table}（${query.fields.join("、")}） · 固定筛选「${describeFilters(query.filters)}」`
     return [binding, describeGrouping(query)].filter(Boolean).join(" · ")
+}
+
+function componentPeriod(component: WorkspaceDocument["components"][number]) {
+    if (component.type === "chart" && component.time?.range) return rangeLabel(component.time.range)
+    return describePeriod("period" in component ? component.period : undefined)
 }
 
 function describeSettings(component: WorkspaceDocument["components"][number]) {
@@ -239,6 +247,11 @@ function reviewComponents(
         }
         if (original.type !== "count" && original.title !== next.title) changes.push(`「${original.title}」改名为「${next.title}」`)
         if (original.type === "placeholder" || next.type === "placeholder") continue
+        const beforePeriod = componentPeriod(original)
+        const afterPeriod = componentPeriod(next)
+        if (original.type !== "count" && beforePeriod !== afterPeriod) {
+            changes.push(`「${original.title}」的统计时段从「${beforePeriod}」改为「${afterPeriod}」`)
+        }
         changes.push(...reviewPageFilters(original, next))
         if (original.queryId !== next.queryId) {
             const from = describeBinding(queries.get(original.queryId), names)
@@ -282,7 +295,8 @@ export function reviewWorkspaceEdit(before: WorkspaceDocument, after: WorkspaceD
         if (!binding) continue
         const data = component.type === "count" ? "计数" : component.type === "metric" ? component.field : binding.fields.join("、")
         changes.push(`新增「${component.title}」，读取 ${names.get(binding.datasourceId) ?? binding.datasourceId} / ${binding.table} 的${data}`)
-        const settings = describeSettings(component)
+        const period = componentPeriod(component)
+        const settings = [describeSettings(component), period !== describePeriod() && `统计时段「${period}」`].filter(Boolean).join("，")
         if (settings) changes.push(`「${component.title}」${settings}`)
         if (component.type === "table" && "columns" in component) {
             changes.push(...reviewColumns(component.title, [], component.columns))

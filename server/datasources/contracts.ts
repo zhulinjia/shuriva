@@ -1,3 +1,4 @@
+import type { Period } from "../../shared/schemas/time-range.js"
 import type { WorkspaceQueryRow as QueryRow } from "../../shared/schemas/workspace-results.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { ChartLinkParams } from "../../shared/schemas/workspace-query.js"
@@ -9,6 +10,7 @@ export type Datasource = (DatasourceInput | { name: string; engine: "file"; conf
 export type TableInfo = DatasourceTable
 export type QueryParameter = string | number | boolean | null
 export type CompiledQuery = {
+    calendarZone?: string
     sql: string
     parameters: QueryParameter[]
     masks?: ReadonlyMap<string, "partial" | "full">
@@ -21,13 +23,14 @@ export type QueryResultMode = "rows" | "count" | "tableTotal"
 export type RowIdentity = { field: string; value: string | number }
 /** Built by the workspace runtime, never part of an incoming query document. */
 export type ParentConstraint = {
+    period?: Period
     query: WorkspaceQuery
     key: string | number
     relationId: string
     mappingFingerprint: string
 }
 // The workspace layer has already resolved source controls into query predicates.
-export type ChartLinkConstraint = { query: WorkspaceQuery; params: Omit<ChartLinkParams, "controls"> }
+export type ChartLinkConstraint = { period?: Period; query: WorkspaceQuery; params: Omit<ChartLinkParams, "controls"> }
 export type { QueryRow }
 
 export type QueryExecutionOptions = { signal?: AbortSignal; pageInfo?: boolean }

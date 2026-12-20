@@ -1,4 +1,6 @@
 import type { ToolSet } from "ai"
+import type { ModelStep } from "./schemas/model-output.js"
+import { datasetDefaults, resolveToolDefaults } from "./tool-defaults.js"
 import { declarations } from "./tools/declarations.js"
 import type { z } from "zod"
 import { describeDataset } from "./tools/describe-dataset.js"
@@ -64,10 +66,14 @@ export class WorkspaceTools {
         return Math.max(0, MAX_WORKSPACE_TOOL_CALLS - this.#calls)
     }
 
+    resolve(call: Extract<ModelStep, { kind: "call" }>) {
+        return withinToolInputLimit(call.args) ? resolveToolDefaults(call, this.#options) : call
+    }
+
     forStep(required?: string, repairMode?: string) {
         const step: ToolStep = {
             target: this.#options.target ?? (this.#options.describeWorkspace ? "edit" : "new"),
-            evidence: this.#evidence, repairMode,
+            evidence: this.#evidence, repairMode, defaults: required ? {} : datasetDefaults(this.#options),
         }
         const active = [...this.#definitions.values()].filter(def => !required || def.name === required)
         return declarations(active.map(def => def.parametersForStep

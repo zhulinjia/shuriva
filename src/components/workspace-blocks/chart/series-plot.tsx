@@ -113,12 +113,15 @@ export function SeriesPlot({ component, slots, metrics, lines, selectPoint }: Pl
     const widthHint = style?.labels && !dense
         ? Math.max(...slots.map((s) => formattedValue(s.values[first.index], first.format).length)) * 8 + 10 : 0
     const axes = [...new Set(metrics.map((m) => m.axis ?? "left"))]
+    const start = slots[0]?.key
+    const sameDay = start?.slice(0, 10) === slots.at(-1)?.key?.slice(0, 10)
+    const categoryLabel = start && start.length > 10 ? (label: string) => label.slice(sameDay ? 11 : 5) : shortLabel
     return (
         <ChartContainer config={{}} className="aspect-auto h-[var(--plot-height,15rem)] w-full min-w-0 focus-within:ring-2 focus-within:ring-ring max-[880px]:h-[var(--plot-height,12rem)] [&_.recharts-active-dot]:pointer-events-none">
             <ComposedChart className={selectPoint ? "cursor-pointer" : undefined} layout={horizontal ? "vertical" : "horizontal"} stackOffset={stacked ? "sign" : "none"} data={slots} accessibilityLayer title={component.title} margin={{ top: style?.labels ? 20 : 8, right: horizontal && style?.labels ? Math.min(widthHint, 100) : 12, left: 0, bottom: 0 }}>
                 {style?.grid !== false && <CartesianGrid horizontal={!horizontal} vertical={horizontal} />}
-                {horizontal ? <YAxis type="category" dataKey="label" tickFormatter={shortLabel} width={90} axisLine={false} tickLine={false} /> :
-                    <XAxis dataKey="label" scale={denseBars ? "band" : "auto"} interval="preserveStartEnd" tickFormatter={shortLabel}
+                {horizontal ? <YAxis type="category" dataKey="label" tickFormatter={categoryLabel} width={90} axisLine={false} tickLine={false} /> :
+                    <XAxis dataKey="label" scale={denseBars ? "band" : "auto"} interval="preserveStartEnd" tickFormatter={categoryLabel}
                         minTickGap={16} tickMargin={8} axisLine={false} tickLine={false} />}
                 {axes.map((axis) => {
                     const format = metrics.find((m) => (m.axis ?? "left") === axis)?.format

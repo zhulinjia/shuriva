@@ -1,4 +1,5 @@
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { periodTitle } from "../../shared/calendar-days.js"
 import { containingSubview } from "../../shared/workspace-subviews.js"
 import { ServiceError } from "../errors.js"
 import { countEditSchema } from "./schemas/model-output.js"
@@ -22,11 +23,14 @@ export function applyCountEdit(
 ): { document: WorkspaceDocument } | { issues: WorkspaceDraftIssue[] } {
     const parsed = countEditSchema.safeParse(candidate)
     if (!parsed.success) {
-        return { issues: [{ code: "invalid_document", path: [], message: "仅可更新选中卡片的 title、kpi、display 和 filters。请核对属性类型。" }] }
+        return { issues: [{ code: "invalid_document", path: [], message: "仅可更新选中卡片的 title、kpi、display、period 和 filters。请核对属性类型。" }] }
     }
-    const { display, kpi, ...changes } = parsed.data
+    const { display, kpi, period, ...changes } = parsed.data
     const { current, component } = target
     const updated = { ...component, ...changes }
+    if (period !== undefined && !changes.title) updated.title = periodTitle(component, period)
+    if (period === null) delete updated.period
+    else if (period) updated.period = period
     if (kpi === null) delete updated.kpi
     else if (kpi) updated.kpi = { ...component.kpi, ...kpi }
     if (display === null) delete updated.display

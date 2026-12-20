@@ -3,9 +3,8 @@ import type { WorkspaceDocument, WorkspaceRuntimeParams } from "@shared/schemas/
 import type { Chart } from "./series"
 import { lazy, Suspense } from "react"
 import { BlockIssue } from "@/components/workspace-blocks/shared/block-status"
-import type { ChartTime } from "@shared/schemas/workspace-blocks/chart"
 import type { QueryBlockProps } from "../shared/types"
-import type { CalendarWindow } from "./calendar"
+import type { CalendarWindow, ChartViewTime } from "./calendar"
 
 export type ChartProps = QueryBlockProps<"chart"> & {
     commitChart?: (chart: Chart) => void
@@ -14,10 +13,11 @@ export type ChartProps = QueryBlockProps<"chart"> & {
     comparison?: ComparisonResult & { unavailable: boolean; retry?: () => void }
     document?: WorkspaceDocument
     onPoint?: (params: NonNullable<WorkspaceRuntimeParams["link"]>, label: string) => void
-    time?: ChartTime
+    time?: ChartViewTime
+    onBudget?: (points: number) => void
     window?: CalendarWindow
-    today: string
-    changeTime?: (time: ChartTime) => void
+    today?: string
+    changeTime?: (time: ChartViewTime) => void
 }
 
 const ChartPanel = lazy(() => import("./chart-panel"))

@@ -1,8 +1,9 @@
+import { periodSchema } from "../time-range.js"
 import { z } from "zod"
 import { componentTitle, identifier } from "./common.js"
 
 export const detailSchema = z
-    .object({ id: identifier, type: z.literal("detail"), title: componentTitle, queryId: identifier })
+    .object({ id: identifier, type: z.literal("detail"), title: componentTitle, queryId: identifier, period: periodSchema.optional() })
     .strict()
     .describe("展示绑定查询的首行记录。")
 

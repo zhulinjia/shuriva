@@ -265,7 +265,7 @@ test("scatter X is input-only and a monthly chart never offers a script that can
     const chart = { type: "chart", id: "points", title: "分布", queryId: "q", chartType: "scatter", xField: "x", yField: "y" }
     const document = workspaceDocumentSchema.parse({
         version: 2, title: "图表", components: [chart, { ...chart, id: "month", queryId: "trend", title: "月趋势",
-            chartType: "line", xField: "period", yField: "total", time: { unit: "month", range: "all" } }],
+            chartType: "line", xField: "period", yField: "total", time: { unit: "month" } }],
         queries: [
             { id: "q", datasourceId, table: "records", fields: ["x", "y"] },
             { id: "trend", datasourceId, table: "records", fields: ["period", "total"], groupBy: ["period"],

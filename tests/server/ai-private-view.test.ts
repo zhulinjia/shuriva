@@ -151,11 +151,11 @@ function childOf(document: Document, ownerId: string) {
 
 test("the trend template creates a standalone chart before the next request compiles its point drawer", async t => {
     const { source, initial, id, edit, read } = await setup(t)
-    const instruction = templateRequest({ ...initialTemplate, period: "thisYear" })
+    const instruction = templateRequest({ ...initialTemplate, period: "year" })
     const trend = await scriptedDraft(source, { instruction, datasourceIds: [id] }, "create", () => ({
         version: 2, title: "每日注册人数",
         queries: [{ ...initial.queries[0], filters: [], aggregates: [{ fn: "countDistinct", field: "id", as: "users" }] }],
-        components: [{ ...chart, time: { range: "thisYear", unit: "day" } }],
+        components: [{ ...chart, time: { range: { type: "calendar", unit: "year", throughToday: true }, unit: "day" } }],
     }), "records")
     assert.equal(trend.components.length, 1)
     const next = draft(await edit(trend, detailRequest("users"), { ...point, fields: ["id"] }))

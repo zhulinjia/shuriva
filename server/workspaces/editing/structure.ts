@@ -1,4 +1,5 @@
 import { withOwnedViews } from "../../../shared/workspace-subviews.js"
+import { periodTitle } from "../../../shared/calendar-days.js"
 import { allowsPatch, supportsEdit } from "../../../shared/schemas/workspace-blocks/capabilities.js"
 import { compatibleScale } from "../../../shared/schemas/workspace-blocks/table-format.js"
 import { isDeepStrictEqual } from "node:util"
@@ -47,6 +48,9 @@ function update(draft: WorkspaceDocument, component: Component, changes: Extract
         if (component.type !== "count" && component.type !== "metric") return false
         if (kpi) component.kpi = { ...component.kpi, ...kpi }
         else delete component.kpi
+    }
+    if (attributes.period !== undefined && !attributes.title && (component.type === "count" || component.type === "metric")) {
+        component.title = periodTitle(component, attributes.period)
     }
     for (const [key, value] of Object.entries(attributes)) {
         if (value === null) Reflect.deleteProperty(component, key)

@@ -34,8 +34,16 @@ export function hasTransforms(document: WorkspaceDocument) {
     return document.components.some((item) => "transforms" in item && item.transforms?.length)
 }
 
-export function chartSupportsTransforms(chart: Extract<Component, { type: "chart" }>) {
-    return !chart.analysis && (!chart.time?.unit || chart.time.unit === "day")
+export function chartSupportsTransforms(chart: Extract<Component, { type: "chart" }>, query: WorkspaceQuery) {
+    return !chart.analysis && (query.timeBucket?.unit ?? "day") === "day" && (!chart.time?.unit || chart.time.unit === "day")
+}
+
+// A script grant identifies a fixed projection. A paged time grouping
+// whose unit changes with its period does not have a stable output type.
+export function stableTransformGrouping(component: Component, query: WorkspaceQuery) {
+    if (component.type === "chart") return chartSupportsTransforms(component, query)
+    return component.type === "placeholder" || !query.timeBucket || !!query.timeBucket.unit ||
+        component.period?.field !== query.timeBucket.field
 }
 
 // All projected chart fields may be read. Only supported axes can be transformed.
@@ -50,7 +58,7 @@ export function transformOutput(component: Component, field: string) {
 
 export function transformAllowed(component: Component, query: WorkspaceQuery, spec: TransformSpec): boolean {
     if (component.type === "placeholder" || component.type === "count" || component.queryId !== query.id) return false
-    if (component.type === "chart" && !chartSupportsTransforms(component)) return false
+    if (!stableTransformGrouping(component, query)) return false
     const { scope, target, output } = spec
     if (scope === "page" && component.type !== "chart" && component.type !== "table") return false
     const expected = transformOutput(component, target)

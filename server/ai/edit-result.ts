@@ -99,7 +99,7 @@ function matchesQueries({ before, result, removed, updates, updateIds, required 
 
 function sameUnits(source: Component, item: Component) {
     return source.type === "chart" && item.type === "chart" && equal(source.valueFormat, item.valueFormat) &&
-        equal(source.xFormat, item.xFormat) && equal(source.fieldLabels, item.fieldLabels) && equal(source.time, item.time) &&
+        equal(source.xFormat, item.xFormat) && equal(source.fieldLabels, item.fieldLabels) && equal(source.time, item.time) && equal(source.period, item.period) &&
         equal(source.series, item.series) && equal(source.appearance, item.appearance)
 }
 

@@ -43,7 +43,8 @@ function changeTable<Scope>(bindings: Bindings<Scope>, tables: TableStates<Scope
     const query = change.query ?? current.query
     // Any parent refresh, including one at the same offset, invalidates the row selection.
     const selection = change.selection
-    if (query === current.query && offset === current.offset && selection === current.selection) return tables
+    if (offset === current.offset && selection === current.selection &&
+        (query === current.query || JSON.stringify(query) === JSON.stringify(current.query))) return tables
     const next = new Map(tables).set(id, { key: current.key, offset, selection, query })
     for (const childId of bindings.linkedTables.get(id)?.children ?? []) {
         const child = currentTableState(bindings.tables, tables, childId)
@@ -68,6 +69,8 @@ export function transition<Scope>(document: WorkspaceDocument, bindings: Binding
         return tables === state.tables ? state : { ...state, tables }
     }
     const changed = (id: string) => JSON.stringify(event.previous[id]) !== JSON.stringify(event.values[id])
+    // Applying a cleared filter after rebinding must forget the old binding's input.
+    if (state.filters?.keys === event.keys && !Array.from(event.keys.keys()).some(changed)) return state
     let tables = state.tables
     for (const item of document.components) {
         if ("pageFilters" in item && item.pageFilters?.some(control => changed(control.id))) {

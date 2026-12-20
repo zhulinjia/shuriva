@@ -1,3 +1,6 @@
+import { isClockUnit } from "../../shared/time-grain.js"
+import { chartWindow, clockInterval } from "./chart-window.js"
+import { bucket, shiftDay, step } from "../../shared/calendar-days.js"
 import { chartLinkParamsSchema, querySchema, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace-query.js"
 import type { ChartQueryParams, WorkspaceQuery } from "../../shared/schemas/workspace-query.js"
 import type { TableQueryParams } from "../../shared/schemas/table-query.js"
@@ -6,40 +9,42 @@ import { invalidParams, parseFilterValue } from "./filter-values.js"
 import { resolveQueryTable } from "./query-binding.js"
 
 // Do calendar arithmetic on the database's bucket labels without applying the server's local time zone.
-function bucketRange(value: unknown, chart: ChartQueryParams | undefined, engine: Datasource["engine"]) {
-    const unit = chart?.unit ?? "day"
-    const hourly = unit === "hour"
-    if (typeof value !== "string" || (hourly && !/^\d{4}-\d\d-\d\d (?:[01]\d|2[0-3]):00:00$/.test(value))) {
+function bucketRange(value: unknown, chart: ChartQueryParams | undefined, engine: Datasource["engine"], now: Date,
+    query: WorkspaceQuery, tables: readonly TableInfo[]) {
+    const window = chart && chartWindow(chart, now, { query, tables })
+    const unit = window?.unit ?? chart?.unit ?? query.timeBucket?.unit ?? "day"
+    const clock = isClockUnit(unit)
+    if (typeof value !== "string" || (clock && !/^\d{4}-\d\d-\d\d (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(value))) {
         invalidParams("请选择有效的时间分组。")
     }
-    const day = hourly ? value.slice(0, 10) : value
+    const day = clock ? value.slice(0, 10) : value
     parseFilterValue(day, "date", engine)
-    const end = new Date(hourly ? value.replace(" ", "T") + "Z" : day)
-    if (unit === "week" && end.getUTCDay() !== 1 ||
-        (unit === "month" || unit === "quarter" || unit === "year") && end.getUTCDate() !== 1 ||
-        unit === "quarter" && end.getUTCMonth() % 3 !== 0 || unit === "year" && end.getUTCMonth() !== 0) {
-        invalidParams("所选日期与图表分组粒度不符。")
-    }
-    if (hourly) end.setUTCHours(end.getUTCHours() + 1)
-    else if (unit === "day" || unit === "week") end.setUTCDate(end.getUTCDate() + (unit === "week" ? 7 : 1))
-    else end.setUTCMonth(end.getUTCMonth() + (unit === "month" ? 1 : unit === "quarter" ? 3 : 12))
-
+    if (bucket(value, unit) !== value) invalidParams("所选日期与图表分组粒度不符。")
     let from = value
-    if (chart?.from && chart.to) {
-        if (day > chart.to || end.getTime() <= Date.parse(chart.from)) invalidParams("所选分组超出了来源图表的日期范围。")
-        if (day < chart.from) from = chart.from
-        const afterLastDay = Date.parse(chart.to) + 86_400_000
-        if (end.getTime() > afterLastDay) end.setTime(afterLastDay)
-    }
+    let until = step(value, unit)
     // A 5-digit exclusive endpoint is not a portable database date.
-    const final = end.getUTCFullYear() > 9999
-    const until = final ? "9999-12-31" + (hourly ? " 23:00:00" : "") : end.toISOString().slice(0, hourly ? 19 : 10).replace("T", " ")
-    return { from, until, final, hourly }
+    let final = until.startsWith("+")
+    const interval = window?.active
+    if (interval) {
+        if (clock && !clockInterval(interval, value, unit)) invalidParams("所选分组超出了来源图表的时间范围。")
+        const { from: first, to } = interval
+        const midnight = clock ? " 00:00:00" : ""
+        const lower = first + midnight
+        if (first > to || day > to || !final && until <= lower) invalidParams("所选分组超出了来源图表的日期范围。")
+        if (from < lower) from = lower
+        const afterLastDay = shiftDay(to, 1) + midnight
+        if (final || until > afterLastDay) {
+            until = afterLastDay
+            final = false
+        }
+    }
+    if (final) until = "9999-12-31" + (clock ? " 23:59:59" : "")
+    return { from, until, final, clock, interval }
 }
 
 export function resolveChartLink(
     link: ChartLinkConstraint, target: WorkspaceQuery, source: Datasource, tables: readonly TableInfo[],
-    { chart, table, keyed }: { chart?: ChartQueryParams; table?: TableQueryParams; keyed?: boolean } = {},
+    { table, keyed, now = new Date() }: { table?: TableQueryParams; keyed?: boolean; now?: Date } = {},
 ) {
     const parsed = querySchema.safeParse(link.query)
     const params = chartLinkParamsSchema.safeParse(link.params)
@@ -52,12 +57,12 @@ export function resolveChartLink(
     }
     const { inputTable } = resolveQueryTable(query, tables, source.engine)
     const rules = table?.where?.groups.reduce((count, group) => count + group.rules.length, 0) ?? 0
-    const count = target.filters.length + (chart?.from ? 2 : 0) + rules + Number(!!table?.search)
+    const count = target.filters.length + (window?.range || link.period ? 2 : 0) + rules + Number(!!table?.search)
         + query.filters.length + (query.timeBucket ? 2 : 1) + Number(!!keyed)
     if (count > WORKSPACE_QUERY_FILTER_LIMIT) invalidParams("图表选点、固定条件和筛选合计超出限制，请减少条件。")
     const field = query.timeBucket?.field ?? query.groupBy[0]!
     const column = inputTable.columns.find((item) => item.name === field)
     if (!column) invalidParams("图表选点字段不可用。")
-    const range = query.timeBucket ? bucketRange(value, window, source.engine) : undefined
+    const range = query.timeBucket ? bucketRange(value, window, source.engine, now, query, tables) : undefined
     return { filters: query.filters, column, value, range }
 }

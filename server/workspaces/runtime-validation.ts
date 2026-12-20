@@ -23,7 +23,7 @@ export { getFixedRowFilters, getWorkspaceComponentBinding }
 
 export type WorkspaceBindingSource = {
     resolveSavedSql?: (query: WorkspaceQuery) => ReturnType<typeof resolveQueryTable>
-    validateMetric?: (query: WorkspaceQuery, controls?: readonly { field: string }[]) => number
+    validateMetric?: (query: WorkspaceQuery, controls?: readonly { field: string }[], periodField?: string) => number
     access?: SourceAccess
     engine: DatasourceEngine
     tables: readonly DatasourceTable[]
@@ -46,9 +46,9 @@ export function validateQueryBinding(query: WorkspaceQuery, sources: WorkspaceBi
     if (!source) throw new ServiceError("invalid_input", "工作台使用的数据源不在可用范围内。", "workspace_source_unavailable")
     if (query.metricId || binding?.metricOwner) {
         if (!source.validateMetric) invalidParams("当前来源无法验证该指标。")
-        const fixed = query.metricId ? source.validateMetric(query, binding?.controls) : 0
+        const fixed = query.metricId ? source.validateMetric(query, binding?.controls, binding?.period?.field) : 0
         const inherited = binding?.metricOwner ? source.validateMetric(binding.metricOwner, binding.controls) : 0
-        const conditions = binding?.row ? getFixedRowFilters(query, binding.row).length + binding.row.linkFilters + 1
+        const conditions = binding?.row ? getFixedRowFilters(query, binding.row).length + binding.row.linkFilters + 1 + (binding.period ? 2 : 0)
             : binding?.conditionCount ?? query.filters.length
         if (fixed + inherited + conditions > WORKSPACE_QUERY_FILTER_LIMIT) invalidParams("指标固定条件与组件筛选条件合计超出上限。")
     }
@@ -92,11 +92,21 @@ function validateControls(
 
 type Projection = ReturnType<typeof validateQueryBinding>
 
-function validateFilterAccess({ component, controls, query, row, parent }: ComponentBinding, projection: Projection) {
+function validateFilterAccess({ component, controls, query, row, parent, period: fixedPeriod }: ComponentBinding, projection: Projection) {
     const { source } = projection
+    const periods = fixedPeriod ? [fixedPeriod] : []
+    if (component.type === "chart" && component.time?.range && query.timeBucket) {
+        periods.push({ field: query.timeBucket.field, range: component.time.range })
+    }
+    for (const period of periods) {
+        const column = projection.inputTable.columns.find(c => c.name === period.field)
+        if (query.api || query.sql || !column || !isDateTime(column.type) || query.lookup?.fields.some(f => f.as === period.field)) {
+            invalidParams("时段需要可筛选的源表日期或时间字段。")
+        }
+    }
     if (source.access && !query.sql) {
         const fields = [
-            ...(controls ?? []), ...(component.type === "count" ? component.filters ?? [] : []),
+            ...(controls ?? []), ...(component.type === "count" ? component.filters ?? [] : []), ...periods,
         ]
         for (const { field } of fields) {
             const lookup = query.lookup?.fields.find(f => f.as === field)
@@ -107,6 +117,7 @@ function validateFilterAccess({ component, controls, query, row, parent }: Compo
         if (parent) {
             const parentPolicy = policyTable(source.access, parent.query.table)
             guardJoin(source.access, query.table, parent.rowsFrom.childField, parent.query.table, parent.rowsFrom.keyField)
+            if (parent.period) allowField(parentPolicy, parent.period.field, "filter")
             for (const control of parent.controls ?? []) allowField(parentPolicy, control.field, "filter")
         }
     }
@@ -163,12 +174,13 @@ function validateChart(component: Extract<DataComponent, { type: "chart" }>, { s
     }
 }
 
-function validateSelectionKey({ query, parent, row }: ComponentBinding, { source, inputTable }: Projection,
+function validateSelectionKey({ query, parent, row, period }: ComponentBinding, { source, inputTable }: Projection,
     sources: WorkspaceBindingSources): "text" | "integer" | undefined {
     if (parent) {
         const { rowsFrom } = parent
         if (!isRowsMetadataComplete(source.warnings ?? [])) invalidRowsBinding()
         const { inputTable: parentTable } = validateQueryBinding(parent.query, sources)
+        if (parent.period && !parentTable.columns.some(c => c.name === parent.period!.field && isDateTime(c.type))) invalidRowsBinding()
         if (parent.controls) validateControls(parent.controls, parentTable, source.engine)
         // Verify key shape against complete metadata and visibility against the authorized projection.
         const relation = resolveRowsRelation(
@@ -201,7 +213,7 @@ function validateSelectionKey({ query, parent, row }: ComponentBinding, { source
     if (!key || key.name !== row.keyField || (keyType !== "integer" && keyType !== "text")) {
         throw new ServiceError("invalid_input", "行详情需要一个可验证的文本或整数单列主键。", "workspace_invalid_row_binding")
     }
-    if (getFixedRowFilters(query, row).length + row.linkFilters + 1 > WORKSPACE_QUERY_FILTER_LIMIT) {
+    if (getFixedRowFilters(query, row).length + row.linkFilters + 1 + (period ? 2 : 0) > WORKSPACE_QUERY_FILTER_LIMIT) {
         throw new ServiceError("invalid_input", "行详情的查询条件过多，请减少固定筛选条件。", "workspace_invalid_row_binding")
     }
     return keyType

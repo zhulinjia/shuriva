@@ -31,7 +31,7 @@ const query = {
 }
 const chart = {
     id: "trend", type: "chart", title: "趋势", chartType: "line", queryId: "q", xField: "day", yField: "total",
-    time: { range: "custom", from: "2025-02-01", to: "2025-02-28" }, fieldLabels: [{ field: "total", label: "人数" }],
+    time: { range: { type: "fixed", from: "2025-02-01", to: "2025-02-28" } }, fieldLabels: [{ field: "total", label: "人数" }],
 }
 const series = [{ field: "gross", label: "Revenue", axis: "right", mark: "bar", format: { format: "currency", currency: "CNY" } }]
 const base = workspaceDocumentSchema.parse({ version: 2, title: "统计", queries: [query], components: [chart] })
@@ -76,7 +76,7 @@ async function update(current: typeof base, changes: object, read = true) {
 
 test("new chart series use a single verified query and preserve per-series settings", async () => {
     const created = await scriptedDraft(source, { instruction: "看销售额与人数", datasourceIds: [id] }, "create", () => ({
-        ...multiple, queries: [{ ...withMeasure, filters: [] }], components: [{ ...chart, series, time: { range: "last30" } }],
+        ...multiple, queries: [{ ...withMeasure, filters: [] }], components: [{ ...chart, series, time: { range: { type: "rolling", unit: "day", count: 30 } } }],
     }), "data")
     assert.equal(created.queries.length, 1)
     const item = created.components[0]
@@ -128,7 +128,7 @@ test("a series plan cannot change existing measures, filters, time, limits, sour
     }
     const addOther = (doc: typeof base) => workspaceDocumentSchema.parse({ ...doc, components: [...doc.components, extra] })
     assert.ok(!matches(addOther(base), addOther(multiple)))
-    const altered = workspaceDocumentSchema.parse({ ...multiple, components: [{ ...chart, series, time: { range: "all" } }] })
+    const altered = workspaceDocumentSchema.parse({ ...multiple, components: [{ ...chart, series, time: { unit: "day" } }] })
     assert.ok(!matches(base, altered))
     assert.ok(!matchesPlan(base, multiple, { actions: [{ ...plan.actions[0], aspect: "presentation" }] }))
 })

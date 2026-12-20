@@ -56,7 +56,14 @@ export default async function tableSearch(page, origin) {
         assert.equal(await page.getByRole("button", { name: /计算列|汇总/ }).count(), 0)
     }
     const dialog = page.getByRole("dialog", { name: "高级筛选" })
+    // Browser clock and the service are deliberately years apart.
+    await page.clock.install({ time: new Date("2019-10-03T11:00:00") })
+    const firstRead = page.waitForResponse(origin + "/api/workspaces/" + id + "/query")
     await page.goto(origin + "/community?workspace=" + id)
+    const calendar = (await firstRead).headers()
+    const timeZone = calendar["x-shuriva-time-zone"]
+    assert.ok(timeZone && calendar.date)
+    const serverDay = new Intl.DateTimeFormat("sv-SE", { timeZone }).format(new Date(calendar.date))
     await cell("Alpha").waitFor()
     await checkSearchLayout()
     await search.fill("x".repeat(4001))
@@ -159,7 +166,10 @@ export default async function tableSearch(page, origin) {
     await button("高级筛选").click()
     await dialog.getByLabel("筛选方式").selectOption("between")
     await dialog.getByLabel("快捷日期").selectOption("近 7 天")
-    assert.match(await dialog.getByLabel("区间起始值").inputValue(), /^\d{4}-\d\d-\d\d$/)
+    const start = new Date(serverDay + "T00:00:00Z")
+    start.setUTCDate(start.getUTCDate() - 6)
+    assert.equal(await dialog.getByLabel("区间起始值").inputValue(), start.toISOString().slice(0, 10))
+    assert.equal(await dialog.getByLabel("区间结束值").inputValue(), serverDay)
     assert.ok(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth + 1))
     await button("清除筛选").click()
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1))

@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { componentTitle, identifier } from "./common.js"
 import type { CountDisplayConfig } from "../../count-displays/definition.js"
+import { periodSchema } from "../time-range.js"
 import { fixedFiltersSchema } from "../workspace-query.js"
 
 export const countSchema = z.strictObject({
@@ -8,6 +9,7 @@ export const countSchema = z.strictObject({
     type: z.literal("count"),
     title: componentTitle,
     queryId: identifier,
+    period: periodSchema.optional(),
     filters: fixedFiltersSchema.optional().describe("仅此计数卡使用的固定条件，与查询固定条件及页面筛选同时生效。"),
 })
 

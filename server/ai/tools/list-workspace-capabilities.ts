@@ -1,17 +1,18 @@
 import { isApiEngine } from "../../../shared/schemas/datasource.js"
 import { workspaceControlTypes } from "../../../shared/workspace-controls.js"
-import { workspaceAggregateFunctions, workspaceFilterOperators } from "../../../shared/schemas/workspace-query.js"
+import { chartTimeUnits, workspaceAggregateFunctions, workspaceFilterOperators } from "../../../shared/schemas/workspace-query.js"
 import { listCapabilitiesInputSchema } from "../schemas/workspace-tool-input.js"
 import { editCatalog, workspaceBlockCapabilities } from "../../../shared/schemas/workspace-blocks/capabilities.js"
 import type { WorkspaceToolDefinition } from "./types.js"
 
 const capabilities = {
     query: {
+        timeBucketUnits: chartTimeUnits,
         modes: ["rows", "distinct", "count", "grouped_aggregates"],
         operators: workspaceFilterOperators,
         matching: "单个标识符或完整值用 eq。contains 会额外命中前后还有字符的记录，仅适合明确的子串检索。",
         features: [
-            "field_projection", "fixed_filters", "sorting", "pagination", "groupBy", ...workspaceAggregateFunctions, "having", "timeBucket.day",
+            "field_projection", "fixed_filters", "sorting", "pagination", "groupBy", ...workspaceAggregateFunctions, "having", "timeBucket", "period", "count.periods",
         ],
     },
     component: workspaceBlockCapabilities,

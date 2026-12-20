@@ -1,7 +1,7 @@
 import { needsTableDisplay } from "@shared/schemas/workspace-blocks/record-view"
 import { lazy, Suspense } from "react"
 import { recordPage } from "../records/record-page"
-import { useRef, useState, type ReactNode } from "react"
+import { useMemo, useRef, useState, type ReactNode } from "react"
 import { Button } from "@/components/ui/button"
 import { Sheet, SheetClose, SheetContent, SheetHeader, SheetTitle } from "@/components/ui/sheet"
 import type { WorkspaceRuntimeParams } from "@shared/schemas/workspace"
@@ -43,6 +43,7 @@ export type TableBlockProps = QueryBlockProps<"table"> & {
     toolbar?: Toolbar
     exportControl?: Toolbar
     storageKey?: string
+    savedRevision?: number
     selectionScope?: { key: string; revision: number }
     formula?: DisplayFormulaTools
     commitTable?: (component: QueryBlockProps<"table">["component"]) => void
@@ -50,30 +51,58 @@ export type TableBlockProps = QueryBlockProps<"table"> & {
 }
 
 function useTablePresentation(props: TableBlockProps) {
-    const { component, query, result, state, storageKey } = props
+    const { component, query, result, state, storageKey, savedRevision } = props
     const [asTable, setAsTable] = useState(false)
     const fallback = needsTableDisplay(component.recordView, component.transforms)
     const recordView = !fallback && !asTable && component.recordView
     const view = state.activeView
-    const config = applyViewColumns(component.columns, view)
-    const defaults = !view && result.defaultHidden?.length ? query.fields.map(field => {
-        const column = config?.find(c => c.field === field) ?? { field }
-        return column.hidden === undefined && result.defaultHidden?.includes(field) ? { ...column, hidden: true } : column
-    }) : config
+    const { rows, versionDisplay } = result
+    // Only a save of the same page can keep its empty viewport. Switching the parent
+    // record or losing access still tears down the old table immediately.
+    const pageKey = JSON.stringify(props.displayed)
+    const [viewport, setViewport] = useState<{
+        storageKey: string; revision: number; pageKey: string; defaultHidden?: string[]
+    }>()
+    const rechecking = result.status === "loading" && !result.retained && !rows.length &&
+        viewport && viewport.storageKey === storageKey && viewport.pageKey === pageKey && savedRevision === viewport.revision + 1
+    const defaultHidden = rechecking ? viewport.defaultHidden : result.defaultHidden
+    const defaults = useMemo(() => {
+        const config = applyViewColumns(component.columns, view)
+        if (view || !defaultHidden?.length) return config
+        return query.fields.map(field => {
+            const column = config?.find(c => c.field === field) ?? { field }
+            return column.hidden === undefined && defaultHidden.includes(field) ? { ...column, hidden: true } : column
+        })
+    }, [component.columns, view, defaultHidden, query.fields])
     const layout = useTableLayout(query.fields, defaults, view ? undefined : storageKey, view?.name)
+    const table = !recordView && layout.visible.length > 0
+    const keepViewport = table && !!rechecking
+    if (table && storageKey && savedRevision !== undefined && rows.length && (result.retained || result.status === "ready")) {
+        if (viewport?.storageKey !== storageKey || viewport.revision !== savedRevision ||
+            viewport.pageKey !== pageKey || viewport.defaultHidden !== defaultHidden) {
+            setViewport({ storageKey, revision: savedRevision, pageKey, defaultHidden })
+        }
+    } else if (viewport && !keepViewport) setViewport(undefined)
     const history = result.versionDisplay !== undefined
     // Local visibility must not change how much budget is available to another column.
-    const decisions = tableDecisions(displayPage(layout.columns, result.rows, query.lookup, result.versionDisplay, query.fields), component, result)
+    const page = useMemo(() => displayPage(layout.columns, rows, query.lookup, versionDisplay, query.fields),
+        [layout.columns, rows, query.lookup, versionDisplay, query.fields])
+    // Script output is time limited. Recheck its lease independently of the display plan.
+    const decisions = component.transforms?.length ? tableDecisions(page, component, result) : page
     const copyReady = !history && result.status === "ready" && !result.pending && !result.retained
     // Subsets and collapsed branches must never submit a hidden selection or export unrelated rows.
     const fullPage = !recordView || (["list", "cards", "timeline", "kanban"].includes(recordView.kind) &&
         Object.entries(recordView).every(([key, field]) => !key.endsWith("Field") || layout.visible.some(c => c.field === field)))
     const allowPageOrder = !recordView || recordView.kind !== "kanban"
+    // Every batch, highlight and clipboard operation uses the same clock until the next read.
+    const timed = !recordView && !history && component.columns?.some(column => column.format === "relativeTime" ||
+        column.rules?.some(rule => rule.when.some(({ operator }) => operator === "expired" || operator === "withinDays")))
+    const snapshotAt = timed ? result.updatedAt : undefined
     const selection = usePageSelection({
-        columns: layout.visible, fields: query.fields, lookup: query.lookup, rows: result.rows, decisions,
+        columns: layout.visible, fields: query.fields, lookup: query.lookup, rows: result.rows, decisions, snapshotAt,
     }, copyReady && fullPage, allowPageOrder, fullPage ? props.selectionScope : undefined)
     const orderedPage = fullPage && allowPageOrder
-    return { asTable, setAsTable, fallback, recordView, layout, history, decisions, copyReady, fullPage, selection, orderedPage }
+    return { asTable, setAsTable, fallback, recordView, pageKey, keepViewport, layout, history, decisions, snapshotAt, copyReady, fullPage, selection, orderedPage }
 }
 
 function useRowDetail({ detail, displayed, result }: TableBlockProps, orderedPage: boolean) {
@@ -150,12 +179,13 @@ function TablePage({ block, presentation, button, onDetail }: {
         </RowActions>
     ) : undefined
     return (
-        <TableQueryContent result={result} offset={state.params.offset} limit={state.options?.pageSize ?? query.limit}>
-            {() => !layout.visible.length ? <p className="p-4 text-sm text-muted-foreground">没有显示的列，请在列设置中选择字段。</p> : recordView ? (
+        <TableQueryContent result={result} offset={state.params.offset} limit={state.options?.pageSize ?? query.limit}
+            keepViewport={presentation.keepViewport}>
+            {(rows) => !layout.visible.length ? <p className="p-4 text-sm text-muted-foreground">没有显示的列，请在列设置中选择字段。</p> : recordView ? (
                 <Suspense fallback={<p role="status" className="p-4 text-sm">正在打开视图…</p>}>
                     <RecordPresentation view={recordView} retained={result.retained} page={recordPage(result.rows, query, layout.visible, decisions)}
                         partial={offset > 0 || result.hasMore} controls={i => <>
-                            {fullPage && !history && selection.cell(result.rows[i]!, i)}{rowAction?.(result.rows[i]!)}
+                            {fullPage && !history && selection.cell(i, selection.checked.has(i))}{rowAction?.(result.rows[i]!)}
                         </>} />
                 </Suspense>
             ) : (
@@ -167,14 +197,16 @@ function TablePage({ block, presentation, button, onDetail }: {
                     layout={layout}
                     leadingHeader={history ? undefined : selection.header}
                     leadingCell={history ? undefined : selection.cell}
+                    checked={history ? undefined : selection.checked}
                     decisions={decisions}
                     transforms={component.transforms}
                     history={history}
-                    rows={result.rows}
+                    rows={rows}
                     retained={result.retained}
                     busy={result.pending}
-                    pageKey={JSON.stringify(displayed)}
+                    pageKey={presentation.pageKey}
                     copyReady={copyReady}
+                    snapshotAt={presentation.snapshotAt}
                     orderBy={orderBy ?? query.orderBy}
                     sortOrders={table?.sorts}
                     onSort={state.onSort}

@@ -30,7 +30,7 @@ export default async function chartTypes(page, origin) {
     const group = { queryId: "states", xField: "state", yField: "attempts" }
     const days = { queryId: "daily", xField: "period", yField: "attempts" }
     const split = { ...days, queryId: "byState", splitBy: "state" }
-    const stack = { ...split, time: { range: "all", fill: "zero" } }
+    const stack = { ...split, time: { fill: "zero" } }
     const format = { format: "currency", scale: "cents", currency: "CNY" }
     const plots = {
         horizontalBar: { ...group, title: "条形图" },

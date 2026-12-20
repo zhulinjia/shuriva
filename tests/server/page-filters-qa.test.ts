@@ -78,7 +78,7 @@ test("shared page defaults survive unrelated AI edits without exposing values or
 })
 
 test("historical custom chart ranges still apply the protected shared default on the server", () => {
-    const time = { range: "custom", from: "2026-01-01", to: "2026-01-31" }
+    const time = { range: { type: "fixed", from: "2026-01-01", to: "2026-01-31" } }
     const document = workspaceDocumentSchema.parse({
         version: 2, title: "地区",
         queries: [{ ...data(randomUUID()), fields: ["day", "total"], groupBy: ["day"],
@@ -89,7 +89,7 @@ test("historical custom chart ranges still apply the protected shared default on
     const layout = versionLayout(document)
     assert.doesNotMatch(JSON.stringify(layout.document), /private-default|2026-01-/)
     const defaults = versionParams(document, "line")
-    assert.equal(defaults.chart?.from, time.from)
+    assert.deepEqual(defaults.chart?.range, time.range)
     assert.deepEqual(defaults.controls, { region: filter.defaultValue })
     assert.deepEqual(versionParams(document, "line", { controls: { region: "west" } }).controls, { region: "west" })
 })

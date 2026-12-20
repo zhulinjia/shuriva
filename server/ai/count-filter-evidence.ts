@@ -22,7 +22,11 @@ function mentionsLiteral(text: string, literal: string): boolean {
     }
     // Match a complete identifier, number or ISO date, preserving long integers as text.
     // A final sentence period can follow a literal; a decimal point followed by digits cannot.
-    const tokens = text.match(/[\w.+-]+/g) ?? []
+    // A rolling window length alone cannot establish a stored code on a field.
+    const values = /^\d+$/.test(literal)
+        ? text.replace(/(?:最近|过去|近)\s*\d+\s*(?:天|日|周|个月|年)|\b(?:last|past)\s+\d+\s+(?:days?|weeks?|months?|years?)\b/giu, " ")
+        : text
+    const tokens = values.match(/[\w.+-]+/g) ?? []
     return tokens.some((token) => token === literal || token === literal + ".")
 }
 

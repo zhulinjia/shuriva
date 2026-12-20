@@ -1,14 +1,13 @@
 import { valueFormatSchema } from "./value-format.js"
 import { fieldLabel, statisticLabels } from "./statistic-labels.js"
-import { chartTimeUnits, chartQueryParamsSchema } from "../workspace-query.js"
+import { comparisonModeSchema, periodSchema, timeRangeSchema } from "../time-range.js"
+import { chartTimeUnits } from "../workspace-query.js"
 import { z } from "zod"
 import { componentTitle, identifier } from "./common.js"
 
 export const chartTimeSchema = z.strictObject({
-    range: z.enum(["all", "today", "yesterday", "last7", "last30", "last90", "thisWeek", "thisMonth", "thisQuarter", "thisYear", "custom"]),
-    from: chartQueryParamsSchema.shape.from,
-    to: chartQueryParamsSchema.shape.to,
-    unit: z.enum(chartTimeUnits).optional(),
+    range: timeRangeSchema.optional(),
+    unit: z.enum(chartTimeUnits).optional().describe("用户指定分组时填写。省略即按范围、字段精度和可用宽度自动选择。s、m、h 分别表示秒、分钟和小时。"),
     fill: z.enum(["gap", "zero"]).optional(),
 })
 export type ChartTime = z.infer<typeof chartTimeSchema>
@@ -37,7 +36,7 @@ export const chartAppearanceSchema = z.strictObject({
 export type ChartAppearance = z.infer<typeof chartAppearanceSchema>
 
 export const chartAnalysisSchema = z.strictObject({
-    comparison: z.enum(["previous", "year"]).optional(),
+    comparison: comparisonModeSchema.optional().describe("指定时间范围后支持上期或上年同期，支持秒至年。滚动秒、分钟和小时的上期与当前等长。"),
     cumulative: z.boolean().optional(),
     movingAverage: z.number().int().min(2).max(90).optional(),
     summary: z.boolean().optional(),
@@ -54,6 +53,7 @@ export const chartSchema = z.strictObject({
     appearance: chartAppearanceSchema.optional(),
     series: z.array(chartSeriesSchema).min(1).max(7).optional(),
     splitBy: identifier.optional(),
+    period: periodSchema.optional(),
     time: chartTimeSchema.optional(),
     xFormat: valueFormatSchema.optional(),
     valueFormat: valueFormatSchema.optional(),
@@ -72,7 +72,7 @@ export function chartTypeIssue(chart: z.infer<typeof chartSchema>) {
         const { comparison, top, movingAverage, cumulative } = chart.analysis
         if (!["line", "bar", "area", "horizontalBar"].includes(type) || series.length || splitBy) return "分析需要单指标折线、柱状、面积或条形图。"
         if ((comparison || movingAverage || cumulative) && (top || type === "horizontalBar")) return "时间对比、累计及移动平均不能与排名或条形图同时使用。"
-        if (comparison && (!chart.time || chart.time.range === "all" || chart.time.unit === "hour")) return "同期对比需要明确日期范围和日或更大的粒度。"
+        if (comparison && !chart.time?.range) return "同期对比需要明确的时间范围。"
     }
     if (["pie", "donut", "funnel", "scatter"].includes(type) && (series.length || splitBy)) return "该图形仅支持单指标。"
     if (type === "heatmap" && !splitBy) return "热力图需要第二个分组维度。"

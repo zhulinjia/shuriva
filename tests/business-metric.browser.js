@@ -95,8 +95,9 @@ async function apply(page, origin, workspace, ruleId, trend) {
     assert.doesNotMatch(JSON.stringify(document), /"open"|"paid"/)
     await metric(page).getByText("10", { exact: true }).waitFor()
     if (trend) {
-        const chart = page.getByRole("region", { name: "订单数（笔）按日趋势" })
+        const chart = page.getByRole("region", { name: "订单数（笔）时间趋势" })
         await chart.locator("path.recharts-line-curve").waitFor()
+        assert.equal(await chart.getByLabel("时间粒度", { exact: true }).inputValue(), "auto")
         assert.match(await chart.locator("figcaption").innerText(), /横轴 日期 · 纵轴 订单数（笔）/)
     }
 }

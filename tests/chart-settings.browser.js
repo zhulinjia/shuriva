@@ -119,7 +119,8 @@ export default async function chartSettings(page, origin) {
     await option("显示网格").uncheck()
     await option("平滑曲线").check()
     await option("数据标签").check()
-    await field("默认时间范围").selectOption("last7")
+    await field("默认时间范围").selectOption({ label: "最近 7 天" })
+    assert.equal(await field("默认时间粒度").inputValue(), "auto")
     await field("缺失时段").selectOption("zero")
     await field("total 显示名").fill("申请总额")
     await field("total 小数位").selectOption("1")
@@ -131,7 +132,8 @@ export default async function chartSettings(page, origin) {
     const [chart] = updated.document.components
     assert.equal(chart.title, "每日申请金额")
     assert.equal(chart.chartType, "area")
-    assert.equal(chart.time.range, "last7")
+    assert.deepEqual(chart.time.range, { type: "rolling", unit: "day", count: 7 })
+    assert.equal(chart.time.unit, undefined)
     assert.equal(chart.time.fill, "zero")
     assert.deepEqual(chart.appearance, {
         legend: false, grid: false, labels: true, smooth: true, height: 320, palette: "warm",
@@ -145,7 +147,8 @@ export default async function chartSettings(page, origin) {
         await after.locator("path.recharts-line-curve").waitFor()
         await after.getByText(/缺少 5 个时段，按设置补零/).waitFor()
         assert.match(await after.locator("figcaption").innerText(), /面积图 · 横轴 申请日 · 纵轴 支付金额.*单位 元/)
-        assert.equal(await after.getByLabel("时间范围", { exact: true }).inputValue(), "last7")
+        assert.equal(await after.getByLabel("时间范围", { exact: true }).locator("option:checked").textContent(), "最近 7 天")
+        assert.equal(await after.getByLabel("时间粒度", { exact: true }).locator("option:checked").textContent(), "自动（按日）")
         assert.equal(await after.getByRole("group", { name: "图例" }).count(), 0)
         assert.equal(await after.locator(".recharts-cartesian-grid").count(), 0)
         assert.equal((await after.locator("[data-chart]").boundingBox()).height, 320)
@@ -182,8 +185,13 @@ export default async function chartSettings(page, origin) {
     const narrow = await labelConflicts()
     await button("图表全屏").click()
     await settings()
-    await field("默认时间范围").selectOption("last30")
-    await commit("应用设置")
+    await field("默认时间范围").selectOption({ label: "最近 30 天" })
+    await field("默认时间粒度").selectOption("day")
+    await field("最近时长").fill("15")
+    const rolling = await commit("应用设置")
+    assert.deepEqual(rolling.document.components[0].time.range, { type: "rolling", unit: "day", count: 15 })
+    assert.equal(rolling.document.components[0].time.unit, "day")
+    assert.equal(await after.getByLabel("时间范围", { exact: true }).locator("option:checked").textContent(), "最近 15 天")
     await button("退出图表全屏").waitFor()
     await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "更多图表操作")
     await button("退出图表全屏").click()
@@ -207,4 +215,42 @@ export default async function chartSettings(page, origin) {
     assert.deepEqual(errors, [])
     assert.equal((await (await page.request.get(origin + "/test-info")).json()).generationRequests, 0)
     assert.deepEqual({ desktop, narrow }, { desktop: 0, narrow: 0 }, "Chart labels must not overlap")
+
+    // Simulate midnight inside the same calendar month. A period applies to rows and to their separate total.
+    const period = { field: "paid_at", range: { type: "calendar", unit: "month" } }
+    const rollover = await post("/api/workspaces", {
+        version: 2, title: "服务端跨日刷新",
+        queries: [{ id: "q", datasourceId: source.id, table: "payments", fields: ["payment_id", "amount"], limit: 2,
+            orderBy: { field: "payment_id", direction: "asc" } }],
+        components: [
+            { type: "table", id: "rows", title: "月内订单", queryId: "q", period },
+            { type: "count", id: "month", title: "月内笔数", queryId: "q", period },
+            { type: "count", id: "all", title: "全部笔数", queryId: "q" },
+        ],
+    })
+    const endpoint = origin + "/api/workspaces/" + rollover.id + "/query"
+    const observed = []
+    let nextDay = false
+    await page.route(endpoint, async route => {
+        const request = route.request()
+        const label = request.headers()["x-shuriva-page-info"] === "total" ? "total" : request.postDataJSON().componentId
+        observed.push(label)
+        if (nextDay) return route.continue()
+        const response = await route.fetch()
+        await route.fulfill({ response, headers: { ...response.headers(), date: new Date("2026-05-02T23:59:30").toUTCString() } })
+    })
+    await page.setViewportSize({ width: 1366, height: 768 })
+    await page.goto(origin + "/community?workspace=" + rollover.id)
+    const total = region("月内订单").getByText("共 5 条", { exact: true })
+    const count = region("月内笔数").getByText("5", { exact: true })
+    await Promise.all([total.waitFor(), count.waitFor(), region("全部笔数").getByText("5", { exact: true }).waitFor()])
+    assert.deepEqual(observed.splice(0).sort(), ["all", "month", "rows", "total"])
+    nextDay = true
+    await Promise.all([
+        page.waitForResponse(response => response.url() === endpoint && response.request().headers()["x-shuriva-page-info"] === "total"),
+        page.clock.fastForward(65_000),
+    ])
+    await Promise.all([total.waitFor(), count.waitFor()])
+    assert.deepEqual(observed.sort(), ["month", "rows", "total"])
+    assert.deepEqual(errors, [])
 }

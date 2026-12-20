@@ -2,6 +2,7 @@ import type { DatasourcePreferences, DatasourceSchema, SchemaRead } from "../../
 import { hasAccessPolicy } from "../../shared/schemas/source-access.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { ChartQueryParams } from "../../shared/schemas/workspace-query.js"
+import type { Period } from "../../shared/schemas/time-range.js"
 import type { TableQueryParams } from "../../shared/schemas/table-query.js"
 import { effectiveAccess } from "./access-policy.js"
 import type {
@@ -20,6 +21,8 @@ export type ReadOptions = QueryExecutionOptions & ExportRead & {
     parent?: ParentConstraint
     table?: TableQueryParams
     chart?: ChartQueryParams
+    period?: Period
+    evaluatedAt?: number
     link?: ChartLinkConstraint
     metricOwner?: WorkspaceQuery
 }

@@ -80,18 +80,19 @@ export function verifyEvidence(
         // Only after the complete plan has passed the authorized schema.
         // Never infer a source, choose another field or expand a hidden binding.
         const addition = mode === "operations" && additionScope(candidate)
-        const missingPages = addition ? findMissingPages(proof, addition.queries) : undefined
+        const missingPages = addition ? findMissingPages(proof, addition) : undefined
         return [{ code: "invalid_binding", path: ["queries", "fields"], message: "新增绑定需要已核实的字段和关系。", missingPages }]
     }
 }
 
-function findMissingPages({ scope, evidence }: Proof, queries: NonNullable<ReturnType<typeof additionScope>>["queries"]) {
+function findMissingPages({ scope, evidence }: Proof, { queries, displays }: NonNullable<ReturnType<typeof additionScope>>) {
     const pages = new Map<string, { sourceId: string; tableName: string; cursor: number }>()
-    for (const { datasourceId: sourceId, table: tableName, metrics, dimensions, timeField, filters } of queries) {
+    for (const [i, { datasourceId: sourceId, table: tableName, metrics, dimensions, timeField, filters }] of queries.entries()) {
         const dataset = scope.getDataset(sourceId, tableName)
         if (!dataset) return
         const known = evidence.observedColumns(sourceId, tableName)
-        for (const field of [...metrics.map((m) => m.field), ...dimensions, timeField, ...filters.map((f) => f.field)]) {
+        const periods = displays.flatMap(item => item.index === i && item.period ? [item.period.field] : [])
+        for (const field of [...metrics.map((m) => m.field), ...dimensions, timeField, ...periods, ...filters.map((f) => f.field)]) {
             if (!field || known?.has(field)) continue
             const index = dataset.columns.findIndex((column) => column.name === field)
             if (index < 0) return

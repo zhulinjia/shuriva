@@ -19,7 +19,7 @@ export function triggerQuery(document: Document, reference: ActionReference) {
     const query = document.queries.find(({ id }) => id === table.queryId)
     if (!query || !isPlainRowsQuery(query)) unavailable()
     if (reference.operation === "support.note.update" &&
-        query.filters.some(({ operator, value }) => operator !== "eq" || value === null || value === "")) unavailable()
+        (table.period || query.filters.some(({ operator, value }) => operator !== "eq" || value === null || value === ""))) unavailable()
     return query
 }
 

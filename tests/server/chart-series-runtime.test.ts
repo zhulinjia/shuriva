@@ -16,7 +16,7 @@ const series = [
     { field: "buyers", label: "人数", axis: "right", mark: "line", format: { format: "number" } },
     { field: "average", label: "均价", mark: "area" },
 ]
-const custom = { range: "custom", unit: "month", from: "2026-01-08", to: "2026-01-21", fill: "zero" }
+const custom = { unit: "month", range: { type: "fixed", from: "2026-01-08", to: "2026-01-21" }, fill: "zero" }
 const documentFor = (query: object, changes: object) => ({
     version: 2, title: "订单", queries: [query], components: [{ ...chart, ...changes }],
 })
@@ -102,9 +102,9 @@ test("historical layout redacts series names and date literals, and the server e
     assert.doesNotMatch(layout.body, /secret-key|2026-01-08|2026-01-21/)
     const component = versionPreviewSchema.parse(layout.json()).document.components[0]
     assert.ok(component?.type === "chart")
-    assert.deepEqual(component.time, { range: "all", unit: "month", fill: "zero" })
+    assert.deepEqual(component.time, { unit: "month", fill: "zero" })
     assert.deepEqual(component.series?.map((item) => item.label), ["人数", "已隐藏名称"])
-    for (const params of [{}, { chart: { unit: "month" } }, { chart: { unit: "day", from: "2026-01-01", to: "2026-01-31" } }]) {
+    for (const params of [{}, { chart: { unit: "month" } }, { chart: { unit: "day", range: { type: "fixed", from: "2026-01-01", to: "2026-01-31" } } }]) {
         const result = await post(url + "query", { ...target, componentId: chart.id, params }, protocol)
         assert.deepEqual(result.json().rows, [{ period: "2026-01-01", total: 45, buyers: 2, average: 15 }])
         assert.equal(result.json().hasMore, false)

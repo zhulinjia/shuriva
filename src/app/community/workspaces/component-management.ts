@@ -145,7 +145,7 @@ export function appendBusinessMetric(document: WorkspaceDocument, rule: Business
     const field = { field: "metricValue", label: name }
     const ref = { id: createClientId(), queryId: query.id, valueFormat: metricDisplay(rule) }
     const component: Component = daily ? {
-        ...ref, type: "chart", title: name + "按日趋势", chartType: "line", xField: "metricDay", yField: field.field,
+        ...ref, type: "chart", title: name + "时间趋势", chartType: "line", xField: "metricDay", yField: field.field,
         fieldLabels: [{ field: "metricDay", label: "日期" }, field],
     } : { ...ref, type: "metric", title: name, field: field.field, fieldLabels: [field] }
     return validateDocument({ ...document, queries: [...document.queries, query], components: [...document.components, component] })

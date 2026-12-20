@@ -1,7 +1,8 @@
 import type { RecordView } from "../../shared/schemas/workspace-blocks/record-view.js"
 import { triggerQuery } from "../actions/bindings.js"
 import { publicColumns } from "./table-presentation.js"
-import { publicAnalysis, publicAppearance, publicChartTime } from "./chart-config.js"
+import { publicAnalysis, publicAppearance } from "./chart-config.js"
+import { publicChartTime, publicPeriod, publicTimeCaptions } from "./time-projection.js"
 import { resolveRowsRelation } from "../datasources/related-rows.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import type { AssistantTurn } from "../../shared/schemas/assistant-turn.js"
@@ -23,29 +24,31 @@ export function describeForModel(document: WorkspaceDocument) {
     const { components, queries: bindings } = rootBindings(document)
     const queries = bindings.map(({ api: _api, ...query }) => query)
     const actions = document.actions?.map(({ id, operation, version, trigger }) => ({ id, operation, version, trigger }))
-    return { version, title, description, queries, ...(actions && { actions }), components: components.map((component) => {
+    const visible = { version, title, description, queries, ...(actions && { actions }), components: components.map((component) => {
+        const scope = component.type !== "placeholder" && component.period ? { period: publicPeriod(component.period) } : {}
         if (component.type === "chart") {
             const { transforms: _private, time, appearance, analysis, ...visible } = component
             const style = publicAppearance(appearance)
             const stats = publicAnalysis(analysis)
-            return { ...visible, ...(time && { time: publicChartTime(time) }), ...(style && { appearance: style }),
+            return { ...visible, ...scope, ...(time && { time: publicChartTime(time) }), ...(style && { appearance: style }),
                 ...(stats && { analysis: stats }) }
         }
         if (component.type !== "table") {
             const visible = { ...component }
             if ("transforms" in visible) delete visible.transforms
             if ("kpi" in visible) delete visible.kpi
-            return visible
+            return { ...visible, ...scope }
         }
         const { columns, views: _views, rowsFrom, transforms: _transforms, recordView, ...base } = component
         const projected = publicColumns(columns)
         return {
-            ...base,
+            ...base, ...scope,
             ...(recordView && { recordView: publicRecordView(recordView) }),
             ...(projected?.length && { columns: projected }),
             ...(rowsFrom && { rowsFrom: { componentId: rowsFrom.componentId, relationId: rowsFrom.relationId } }),
         }
     }) }
+    return publicTimeCaptions(document, visible)
 }
 
 export function prepareEditor(editor: AssistantTurn["editor"], selection?: GenerationTarget) {

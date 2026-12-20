@@ -34,6 +34,9 @@ test("specific filter and binding instructions remain visible with no blind retr
 })
 
 test("only network and transient service interruptions allow the prior page to remain visible", () => {
+    const zone = "MySQL 未识别服务端时区，请加载数据库时区表后重试。"
+    assert.deepEqual(readFailure({ status: 503, code: "mysql_time_zone_unavailable", message: zone }),
+        { message: zone, retryable: false })
     const offline = readFailure({ status: 0, message: "private-network-error" })
     assert.deepEqual(offline, { message: "无法连接 Shuriva 服务，请检查网络后重试。", retryable: true, transient: true })
     for (const code of [undefined, "query_interrupted", "invalid_response"]) {

@@ -21,20 +21,22 @@ function TableSkeleton({ limit }: { limit: number }) {
     )
 }
 
-export function TableQueryContent({ result, offset, limit, children }: {
+export function TableQueryContent({ result, offset, limit, keepViewport, children }: {
     result: TableResult
     offset: number
     limit: number
+    keepViewport: boolean
     children: (rows: BlockResult["rows"]) => ReactNode
 }) {
     return <>
-        {result.retained && result.pending && (
+        {(result.retained || keepViewport) && result.pending && (
             <div role="status" className="pointer-events-none relative z-20 h-0">
                 <span className="absolute inset-x-0 top-0 h-0.5 bg-primary/60 motion-safe:animate-pulse" />
-                <span className="sr-only">正在读取第 {tablePages(offset, limit).current} 页…</span>
+                <span className="sr-only">{keepViewport ? "正在读取数据…" : `正在读取第 ${tablePages(offset, limit).current} 页…`}</span>
             </div>
         )}
-        <WorkspaceQueryContent result={result} retained={result.retained} loading={<TableSkeleton limit={limit} />}>
+        <WorkspaceQueryContent result={result} retained={result.retained}
+            loading={keepViewport ? children([]) : <TableSkeleton limit={limit} />}>
             {children}
         </WorkspaceQueryContent>
     </>

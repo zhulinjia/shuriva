@@ -28,6 +28,7 @@ export type ToolStep = {
     target: "new" | "edit" | "insert" | "count"
     evidence: ReadonlySet<"workspace" | "dataset" | "apiAction">
     repairMode?: string
+    defaults?: { sourceId?: string; tableName?: string }
 }
 
 export type WorkspaceToolDefinition<Name extends string, Schema extends z.ZodType, Output> = ToolContract & {
@@ -60,6 +61,7 @@ export type WorkspaceToolDataset = {
 }
 
 export type WorkspaceDraftIssue = {
+    rule?: import("../../../shared/schemas/assistant-trace.js").DraftRule
     repairable?: true
     missingPages?: { sourceId: string; tableName: string; cursor: number }[]
     options?: { label: string }[]
@@ -69,6 +71,7 @@ export type WorkspaceDraftIssue = {
 }
 
 export type WorkspaceToolContext = {
+    selectedSourceId?: string
     apiActions?: readonly (ApiActionDefinition & { datasourceId: string })[]
     recordApiAction?(datasourceId: string, operationId: string, revision: string): void
     sources: readonly WorkspaceToolSource[]

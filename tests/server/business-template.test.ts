@@ -1,5 +1,6 @@
 import test from "node:test"
 import assert from "node:assert/strict"
+import { chartTimeUnits } from "../../shared/time-grain.js"
 import { comparisons, detailRequest, initialTemplate, intervals, periods, templates, templateRequest } from "../../src/components/create/business-template.js"
 
 test("request a trend first and only offer point details after the owning chart exists", () => {
@@ -18,6 +19,8 @@ test("request a trend first and only offer point details after the owning chart 
             distinct.add(text)
         }
     }
-    assert.equal(distinct.size, 108)
-    assert.match(templateRequest(initialTemplate), /注册时间.*用户标识去重/)
+    assert.deepEqual(keys(intervals), ["auto", ...chartTimeUnits])
+    assert.equal(distinct.size, keys(templates).length * keys(periods).length * keys(intervals).length * keys(comparisons).length)
+    assert.match(templateRequest(initialTemplate), /注册时间.*用户标识去重.*自动选择时间粒度/)
+    assert.match(templateRequest({ ...initialTemplate, unit: "5m" }), /按5 分钟展示趋势折线图/)
 })

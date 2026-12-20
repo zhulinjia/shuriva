@@ -1,9 +1,9 @@
-import { useEffect, useState, type ReactNode } from "react"
-import { useQuery, type UseQueryResult } from "@tanstack/react-query"
+import { memo, useEffect, useMemo, useState, type ReactNode } from "react"
+import { useQuery } from "@tanstack/react-query"
+import { useEventCallback } from "@/components/ui/use-event-callback"
 import { ArrowUpRight, Trash2, Database, LayoutDashboard, Plus, RefreshCw, Search, Settings2 } from "lucide-react"
 import { Link } from "react-router"
 import { labelSources } from "@shared/datasource-labels"
-import type { MetadataDraft } from "./source-metadata"
 import { isApiEngine, type ListedDatasource, type PublicDatasource } from "@shared/schemas/datasource"
 import type { WorkspaceSummary } from "@shared/schemas/workspace-summary"
 import { EngineMark } from "@/components/datasources/engine-mark"
@@ -12,7 +12,7 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
 import { MobileNavigation } from "../layout/community-sidebar"
-import { workspaceListQuery, workspaceTrashQuery } from "../queries"
+import { datasourceListQuery, workspaceListQuery, workspaceTrashQuery } from "../queries"
 import { useReportPending } from "../use-report-dirty"
 import { useSourceDescriptions } from "./use-source-descriptions"
 import { DescriptionAction, DescriptionStatus } from "./source-descriptions"
@@ -21,9 +21,8 @@ import { engineName } from "./source-display"
 import { ConnectionSheet, ConnectionStatus } from "./connection-sheet"
 
 type Props = {
-    sources: UseQueryResult<ListedDatasource[]>
     created?: { id: string; message: string }
-    drafts: Record<string, MetadataDraft>
+    dirtyIds: ReadonlySet<string>
     connectionDirty: boolean
     disabled: boolean
     onRemoved: (id: string) => void
@@ -60,14 +59,10 @@ function RelatedWorkspaces({ name, items }: { name: string; items?: WorkspaceSum
     </Popover>
 }
 
-function useRelatedWorkspaces() {
-    // Recycled workspaces still reference their sources. Read summaries only, never the workspace documents.
-    const active = useQuery({ ...workspaceListQuery, enabled: false })
-    const trash = useQuery(workspaceTrashQuery)
+function groupWorkspaces(active: WorkspaceSummary[] = [], trash: WorkspaceSummary[] = []) {
     const related = new Map<string, WorkspaceSummary[]>()
-    const isFetching = active.isFetching || trash.isFetching
     const entries = new Map<string, WorkspaceSummary>()
-    for (const item of [...active.data ?? [], ...trash.data ?? []]) entries.set(item.id, item)
+    for (const item of [...active, ...trash]) entries.set(item.id, item)
     for (const item of entries.values()) {
         for (const id of new Set(item.datasourceIds)) {
             const existing = related.get(id)
@@ -75,13 +70,23 @@ function useRelatedWorkspaces() {
             else related.set(id, [item])
         }
     }
+    return related
+}
+
+function useRelatedWorkspaces() {
+    // Recycled workspaces still reference their sources. Read summaries only, never the workspace documents.
+    const active = useQuery({ ...workspaceListQuery, enabled: false })
+    const trash = useQuery(workspaceTrashQuery)
+    const related = useMemo(() => groupWorkspaces(active.data, trash.data), [active.data, trash.data])
+    const isFetching = active.isFetching || trash.isFetching
     return {
         related, isFetching, isSuccess: active.isSuccess && trash.isSuccess, isError: active.isError || trash.isError,
         refetch() { void active.refetch(); void trash.refetch() },
     }
 }
 
-function useDirectory({ sources, created, onRemoved, onRemoving }: Props) {
+function useDirectory({ created, onRemoved, onRemoving }: Props) {
+    const sources = useQuery(datasourceListQuery)
     const descriptions = useSourceDescriptions()
     const removal = useSourceRemoval(id => {
         descriptions.stop(id)
@@ -118,12 +123,12 @@ function useDirectory({ sources, created, onRemoved, onRemoving }: Props) {
         setEngine("")
         setSearch("")
     }
-    function remove(item: ListedDatasource, label: string, draft: boolean) {
+    const remove = useEventCallback((item: ListedDatasource, label: string, draft: boolean) => {
         setNotice(undefined)
         removal.request({ source: item, label, draft, linked: related.get(item.id)?.length ?? 0 })
-    }
+    })
     return {
-        list, labels, rows, related, notice, empty, refreshing, refreshDirectory, summaries, removal, remove,
+        sources, list, labels, rows, related, notice, empty, refreshing, refreshDirectory, summaries, removal, remove,
         filters: { search, setSearch, engine, setEngine, order, setOrder, term, resetFilters },
         progress: descriptions.progress,
         edit: setEditing,
@@ -138,20 +143,24 @@ function useDirectory({ sources, created, onRemoved, onRemoving }: Props) {
 
 type Directory = ReturnType<typeof useDirectory>
 
-function DirectoryRow({ item, draft, disabled, onSelect, directory }: Pick<Props, "disabled" | "onSelect"> & {
+const noWorkspaces: WorkspaceSummary[] = []
+const DirectoryRow = memo(function DirectoryRow({
+    item, draft, disabled, onSelect, label, highlighted, filling, workspaces, removing, edit, remove,
+}: Pick<Props, "disabled" | "onSelect"> & Pick<Directory, "edit" | "remove"> & {
     item: ListedDatasource
     draft: boolean
-    directory: Directory
+    label: string
+    highlighted: boolean
+    filling?: boolean
+    workspaces?: WorkspaceSummary[]
+    removing: boolean
 }) {
-    const { labels, progress, notice, summaries, related, removal, remove } = directory
     const api = isApiEngine(item.engine)
-    const label = labels.get(item.id) ?? item.name
     const database = !api && item.engine !== "file"
-    const filling = progress.get(item.id)?.busy
     const date = new Date(item.createdAt)
     const time = Number.isNaN(date.getTime()) ? "—" : dateFormat.format(date)
     return <li className={columns + " group relative py-3 hover:bg-muted/40 focus-within:bg-muted/40 " +
-        (notice?.id === item.id ? "bg-success-soft" : "")}>
+        (highlighted ? "bg-success-soft" : "")}>
         <button type="button" aria-label={api ? "查看接口" : "查看结构"} aria-describedby={"source-" + item.id}
             disabled={disabled || filling}
             className="flex min-w-0 items-center gap-3 text-left text-sm after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
@@ -172,32 +181,32 @@ function DirectoryRow({ item, draft, disabled, onSelect, directory }: Pick<Props
             </span>
         </button>
         <span className="hidden text-sm @min-[620px]:inline">{engineName[item.engine]}</span>
-        <RelatedWorkspaces name={label} items={summaries.isSuccess ? related.get(item.id) ?? [] : undefined} />
+        <RelatedWorkspaces name={label} items={workspaces} />
         <span className="hidden text-xs tabular-nums text-muted-foreground @min-[620px]:inline">{time}</span>
         <div className="relative flex items-center justify-end gap-1">
-            {!api && <DescriptionAction id={item.id} label={label} draft={draft} disabled={disabled || removal.pending} />}
+            {!api && <DescriptionAction id={item.id} label={label} draft={draft} disabled={disabled || removing} />}
             {database && <Button variant="ghost" size="icon-sm" aria-label={"连接设置 " + label}
                 className="text-muted-foreground" title={draft ? "请先保存该数据源的修改" : "连接设置"}
-                disabled={disabled || removal.pending || filling || draft} onClick={() => directory.edit(item.id)}>
+                disabled={disabled || removing || filling || draft} onClick={() => edit(item.id)}>
                 <Settings2 aria-hidden />
             </Button>}
             <Button className="relative text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                 variant="ghost" size="icon-sm" title="删除数据源" aria-label={"删除数据源 " + label}
-                disabled={disabled || removal.pending || filling} onClick={() => remove(item, label, draft)}>
+                disabled={disabled || removing || filling} onClick={() => remove(item, label, draft)}>
                 <Trash2 aria-hidden />
             </Button>
         </div>
         {!api && <DescriptionStatus id={item.id} />}
     </li>
-}
+})
 
 function DirectoryList({ directory, options, refreshButton }: {
     directory: Directory
     options: Props
     refreshButton: ReactNode
 }) {
-    const { sources, drafts, disabled, onSelect } = options
-    const { rows, summaries } = directory
+    const { dirtyIds, disabled, onSelect } = options
+    const { sources, rows, summaries, labels, progress, notice, related, removal, remove, edit } = directory
     const { search, setSearch, engine, setEngine, order, setOrder, term, resetFilters } = directory.filters
     return <div className="flex min-h-0 flex-col overflow-hidden rounded-lg border bg-card">
         <div className="flex flex-wrap items-center gap-2 p-3">
@@ -229,18 +238,20 @@ function DirectoryList({ directory, options, refreshButton }: {
             <span className="text-center">操作</span>
         </div>
         {rows.length ? <ul aria-label="已连接的数据源" className="min-h-0 divide-y overflow-y-auto overscroll-contain">
-            {rows.map(item => <DirectoryRow key={item.id} item={item} draft={!!drafts[item.id]}
-                directory={directory} disabled={disabled} onSelect={onSelect} />)}
+            {rows.map(item => <DirectoryRow key={item.id} item={item} draft={dirtyIds.has(item.id)}
+                label={labels.get(item.id) ?? item.name} highlighted={notice?.id === item.id} filling={progress.get(item.id)?.busy}
+                workspaces={summaries.isSuccess ? related.get(item.id) ?? noWorkspaces : undefined}
+                removing={removal.pending} edit={edit} remove={remove} disabled={disabled} onSelect={onSelect} />)}
         </ul> : <p className="px-3 py-10 text-center text-sm text-muted-foreground">
             没有匹配的数据源。<Button variant="link" onClick={resetFilters}>清空搜索</Button>
         </p>}
     </div>
 }
 
-export function SourceDirectory(props: Props) {
-    const { sources, disabled, connectionDirty, onAdd } = props
+export const SourceDirectory = memo(function SourceDirectory(props: Props) {
+    const { disabled, connectionDirty, onAdd } = props
     const directory = useDirectory(props)
-    const { list, notice, empty, refreshing, refreshDirectory, removal } = directory
+    const { sources, list, notice, empty, refreshing, refreshDirectory, removal } = directory
     const addButton = <Button onClick={onAdd} disabled={disabled || (!list.length && sources.isFetching)} aria-label="添加数据源">
         <Plus aria-hidden />{connectionDirty ? "继续添加" : "添加数据源"}
     </Button>
@@ -273,4 +284,4 @@ export function SourceDirectory(props: Props) {
                 </div>
             </div> : <DirectoryList directory={directory} options={props} refreshButton={refreshButton} />}
     </section>
-}
+})

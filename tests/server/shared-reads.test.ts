@@ -112,6 +112,35 @@ test("leaving a shared read cancels just that reader until the last one leaves",
     assert.equal(signals.length, 3)
 })
 
+test("pending reads for a rolling period expire at the server's calendar boundary", async t => {
+    const id = randomUUID()
+    const query = workspaceDocumentSchema.parse(documentFor(id)).queries[0]!
+    const schema = { preferences: emptyDatasourcePreferences(), tables: [], warnings: [] }
+    const options = { prepared: { id, schema }, period: { field: "paid_at", range: { type: "calendar", unit: "day" } as const } }
+    let calls = 0
+    const sources = new SharedReads({
+        getPublic: key => ({ id: key, name: "Orders", engine: "sqlite" }),
+        describe: async () => schema,
+        execute: async () => [{ count: ++calls }],
+    })
+    t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 11, 20, 23, 59, 59) })
+    const before = sources.execute(query, "count", options)
+    t.mock.timers.tick(1_000)
+    const after = sources.execute(query, "count", options)
+    assert.deepEqual(await Promise.all([before, after]), [[{ count: 1 }], [{ count: 2 }]])
+    const precise = { ...options, period: { field: "paid_at", range: { type: "rolling", unit: "hour", count: 24 } as const } }
+    const instant = Date.now()
+    const reads = [instant, instant, instant + 1].map(evaluatedAt => sources.execute(query, "count", { ...precise, evaluatedAt }))
+    assert.deepEqual(await Promise.all(reads), [[{ count: 3 }], [{ count: 3 }], [{ count: 4 }]])
+    const chart = { anchor: instant, range: precise.period.range, compare: "previous" as const }
+    const windows = [chart, chart, { ...chart, anchor: instant - 1 }, { ...chart, compare: "year" as const },
+        { ...chart, clip: { from: "2026-12-20", to: "2026-12-20" } }]
+    const results = await Promise.all(windows.map((input, index) => sources.execute(query, "rows", {
+        prepared: options.prepared, chart: input, evaluatedAt: instant + index,
+    })))
+    assert.deepEqual(results.map(rows => rows[0]?.count), [5, 5, 6, 7, 8])
+})
+
 test("different plans, paging flags, identities and managed snapshots never reuse results", async () => {
     const id = randomUUID()
     const base = workspaceDocumentSchema.parse(documentFor(id)).queries[0]!

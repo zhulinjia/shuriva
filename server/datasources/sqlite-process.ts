@@ -17,7 +17,8 @@ export function sqliteProcess<T>(entry: URL, job: object, options: Options): Pro
     return new Promise<T>((resolve, reject) => {
         const child = fork(entry, {
             serialization: "advanced", windowsHide: true, stdio: ["ignore", "ignore", "ignore", "ipc"],
-            env: { SystemRoot: process.env.SystemRoot, TMP: process.env.TMP, TEMP: process.env.TEMP },
+            env: { SystemRoot: process.env.SystemRoot, TMP: process.env.TMP, TEMP: process.env.TEMP,
+                TZ: Intl.DateTimeFormat().resolvedOptions().timeZone },
             execArgv: entry.pathname.endsWith(".ts") ? ["--import", "tsx"] : [],
         })
         let result: T | undefined

@@ -152,6 +152,26 @@ test("only the complete, visible, same-source key can authorize a lookup", () =>
     assert.throws(() => resolveQueryTable(query, tables, "sqlite", relations, new Set(["total"])))
 })
 
+test("precise grouping uses the projected position, never a hidden same-name lookup column", t => {
+    const db = new Database(":memory:")
+    t.after(() => db.close())
+    db.exec(`CREATE TABLE units(org INTEGER, id INTEGER, region TEXT, day TEXT, PRIMARY KEY(org,id));
+        CREATE TABLE sales(id INTEGER PRIMARY KEY, org INTEGER, unit_id INTEGER, amount INTEGER, happened_at DATETIME);
+        INSERT INTO units VALUES (1,1,'East','same');
+        INSERT INTO sales VALUES (1,1,1,31,'2026-01-02 07:20:00'), (2,1,1,32,'2026-01-02 08:10:00');`)
+    const schema = [sales, { ...units, columns: [...units.columns, { name: "day", type: "text" }] }]
+    const chart = { unit: "hour", range: { type: "rolling", unit: "minute", count: 90 },
+        anchor: new Date(2026, 0, 2, 10, 0).getTime(), compare: "previous" } as const
+    const access = { tables: [{ name: "units", columns: [{ name: "day", read: false, filter: false, aggregate: false }] }] }
+    const input = querySchema.parse({ ...query, limit: 10 })
+    const plan = compileQuery(sqlite, input, schema, "rows", relations, { chart, access })
+    assert.match(plan.sql, /GROUP BY 3, t\."region"/)
+    assert.deepEqual(db.prepare(plan.sql).all(...plan.parameters), [
+        { area: "East", total: 32, day: "2026-01-02 09:00:00", events: 1 },
+        { area: "East", total: 31, day: "2026-01-02 08:00:00", events: 1 },
+    ])
+})
+
 test("all dialects quote both join endpoints, bind WHERE and HAVING separately and page by the dimensions", () => {
     const config = { host: "localhost", database: "db", user: "reader", password: "", ssl: false }
     const postgres: Datasource = { ...sqlite, engine: "postgresql", config: { ...config, schema: 'a"b', port: 5432 } }

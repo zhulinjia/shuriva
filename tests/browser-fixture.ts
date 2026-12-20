@@ -1,4 +1,5 @@
 // Disposable, loopback-only fixture for browser integration tests; never use in deployment.
+import { mock } from "node:test"
 import { channel } from "node:diagnostics_channel"
 import { once } from "node:events"
 import { existsSync } from "node:fs"
@@ -28,6 +29,11 @@ if (transformAI || ["transform-components.browser.js", "chart-types.browser.js",
 if (transformAI) process.env.SHURIVA_BROWSER_TRANSFORMS_AI = "1"
 else delete process.env.SHURIVA_BROWSER_TRANSFORMS_AI
 const dir = resolve(process.env.SHURIVA_BROWSER_FIXTURE_DIR)
+// Time rules are resolved on the server. Keep these isolated charts on the same test calendar as their pages.
+const scenario = process.env.SHURIVA_BROWSER_SCENARIO
+if (scenario === "chart-workflow.browser.js" || scenario === "chart-settings.browser.js" || scenario === "chart-analysis.browser.js") {
+    mock.timers.enable({ apis: ["Date"], now: new Date(scenario === "chart-workflow.browser.js" ? "2025-01-09T12:00:00" : "2026-05-03T12:00:00") })
+}
 const path = join(dir, "records.sqlite")
 if (!existsSync(path)) {
     const db = new Database(path)
@@ -107,6 +113,18 @@ if (!existsSync(paymentPath)) {
     `)
     if (process.env.SHURIVA_BROWSER_SCENARIO === "workspace-increment.browser.js") {
         db.exec("CREATE VIEW members AS SELECT DISTINCT user_id FROM payments")
+    }
+    if (scenario === "chart-analysis.browser.js") {
+        db.exec(`CREATE TABLE minute_events (id INTEGER PRIMARY KEY, occurred_at DATETIME NOT NULL);
+            INSERT INTO minute_events (occurred_at) VALUES
+                ('2026-05-03 11:00:01'), ('2026-05-03 11:29:59'),
+                ('2026-05-03 11:30:01'), ('2026-05-03 11:30:49'), ('2026-05-03 11:59:59'),
+                ('2026-05-03 12:00:00');`)
+    }
+    if (process.env.SHURIVA_BROWSER_SCENARIO === "card-period.browser.js") {
+        db.exec(`UPDATE payments SET paid_at = date('now', 'localtime', CASE payment_id
+            WHEN 1 THEN '0 days' WHEN 2 THEN '-1 day' WHEN 3 THEN '0 days'
+            WHEN 4 THEN '-6 days' ELSE '-29 days' END)`)
     }
     db.close()
 }
@@ -424,6 +442,19 @@ const provider = createServer((request, response) => {
         if (context.instruction === "重复读取记录结构") {
             return call("describe_dataset", { sourceId: context.sources[0]?.id, tableName: "records" })
         }
+        if (context.instruction === "用半页展示记录明细") {
+            if (!latest) return call("describe_dataset", { tableName: "records" })
+            if (body.includes("repair_workspace")) {
+                if (!body.includes("components.0.layout.width") || body.includes("private-invalid-width")) {
+                    throw new Error("Unexpected correction disclosure")
+                }
+                return call("repair_workspace", { fix1: "half" })
+            }
+            return propose({
+                version: 2, queries: [{ table: "records", fields: ["name"] }],
+                components: [{ type: "table", title: "记录明细", layout: { width: "private-invalid-width" } }],
+            })
+        }
         if (context.instruction === "尝试补齐记录标题" || context.instruction === "连续两次缺少记录标题") {
             const datasourceId = context.sources[0]?.id
             const marker = "fixture-rejected-candidate-never-replay"
@@ -435,7 +466,7 @@ const provider = createServer((request, response) => {
             }
             if (!latest && !context.repair) return call("describe_dataset", { sourceId: datasourceId, tableName: "records" })
             const candidate = {
-                version: 2,
+                version: 2, title: "",
                 queries: [{ id: "records", datasourceId, table: "records", fields: ["id", "name"], limit: 3 }],
                 components: [{ id: "list", title: "记录明细", type: "table", queryId: "records" }],
             }

@@ -24,12 +24,7 @@ function sanitizeChart(component: Extract<Component, { type: "chart" }>) {
     for (const series of component.series ?? []) {
         if (series.label) series.label = versionLabel(series.label)
     }
-    if (component.time?.range === "custom") {
-        // Keep calendar formatting, but never send historical range literals to the renderer.
-        component.time.range = "all"
-        delete component.time.from
-        delete component.time.to
-    }
+    if (component.time?.range?.type === "fixed") delete component.time.range
 }
 
 function sanitizeTable(component: Extract<Component, { type: "table" }>, columns: VersionDisplayColumn[]) {
@@ -79,6 +74,7 @@ export function versionLayout(source: WorkspaceDocument) {
         component.title = versionLabel(component.title)
         if (component.type === "placeholder") component.description = "此组件尚未接入。"
         if (component.type === "chart") sanitizeChart(component)
+        if (component.type !== "placeholder" && component.period?.range.type === "fixed") delete component.period
     }
     let hasDefaults = false
     const filterCounts = document.queries.map(({ id, filters }) => ({ id, count: filters.length }))
@@ -166,9 +162,11 @@ function applyDefaults(controls: WorkspaceControl[] | undefined, values: Workspa
 
 export function versionParams(document: WorkspaceDocument, componentId: string, params: WorkspaceRuntimeParams = {}): WorkspaceRuntimeParams {
     const { component, controls, parent } = getWorkspaceComponentBinding(document, componentId)
-    if (component.type === "chart" && component.time?.range === "custom") {
-        const { from, to, unit } = component.time
-        return { ...params, controls: applyDefaults(controls, params.controls), chart: { from, to, unit } }
+    if (component.type === "chart" && component.time?.range) {
+        const { range, unit } = component.time
+        const budget = !unit && params.chart?.targetPoints
+        return { ...params, controls: applyDefaults(controls, params.controls),
+            chart: { range, unit, ...(budget && { targetPoints: budget }) } }
     }
     return {
         ...params,

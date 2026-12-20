@@ -36,6 +36,7 @@ export default async function assistantRecords(page, origin) {
     const previews = []
     const queries = []
     const writes = []
+    const runtimeReports = []
     const errors = []
     page.on("pageerror", (error) => errors.push(error.message))
     page.on("request", (request) => {
@@ -44,6 +45,7 @@ export default async function assistantRecords(page, origin) {
         if (request.headers()["x-shuriva-page-info"] === "total") return
         if (path === "/api/workspaces/preview") previews.push(request.postDataJSON())
         else if (path.endsWith("/query")) queries.push(request.postDataJSON())
+        else if (path.endsWith("/logs/runtime")) runtimeReports.push({ path, body: request.postDataJSON() })
         else if (path.startsWith("/api/workspaces") && request.method() !== "GET") writes.push(request.postDataJSON())
     })
     async function send(field, text, keyboard = false) {
@@ -288,6 +290,10 @@ export default async function assistantRecords(page, origin) {
     await expectFiltered()
     await chart.getByRole("button", { name: "重试" }).click()
     await checkLineChart()
+    assert.deepEqual(runtimeReports, [{
+        path: "/api/workspaces/" + saved.id + "/logs/runtime",
+        body: { revision: saved.revision, componentId: "trend", code: "auto_refresh_failure" },
+    }])
 
     // An ordinary edit after reopening goes straight to the same workspace.
     await button("展开 AI").click()

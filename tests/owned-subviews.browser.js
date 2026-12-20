@@ -31,7 +31,7 @@ export default async function ownedSubviews(page, origin) {
         components: [
             {
                 id: "trend", type: "chart", title: "每日订单", queryId: "days", chartType: "line",
-                xField: "day", yField: "n", time: { unit: "day", range: "all" }, pageFilters: [open],
+                xField: "day", yField: "n", time: { unit: "day" }, pageFilters: [open],
             },
             { id: "list", type: "table", title: "原有列表", queryId: "publicList" },
             { id: "total", type: "count", title: "已付笔数", queryId: "paid" },

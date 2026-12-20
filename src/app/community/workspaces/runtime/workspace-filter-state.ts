@@ -1,7 +1,7 @@
 import { defaultControlValues, type Controls } from "../../../../components/workspace-blocks/shared/control-values.js"
 import { subviewOf } from "@shared/workspace-subviews"
 import { controlBinding } from "@shared/control-binding"
-import type { WorkspaceControl, WorkspaceDocument } from "../../../../../shared/schemas/workspace.js"
+import type { WorkspaceControl, WorkspaceDocument, WorkspaceRuntimeParams } from "../../../../../shared/schemas/workspace.js"
 
 // State is tied to the table and its effective controls, independently of its siblings.
 export function tableInteractionKey(document: WorkspaceDocument, tableId: string,
@@ -13,6 +13,26 @@ export function tableInteractionKey(document: WorkspaceDocument, tableId: string
     const received = [component, parent].flatMap(item =>
         item && "pageFilters" in item && item.pageFilters ? item.pageFilters.map(c => filterKeys.get(c.id)) : [])
     return JSON.stringify([tableId, componentReadKey(document, tableId), received])
+}
+
+type Component = WorkspaceDocument["components"][number]
+
+function relativePeriod(component?: Component, chart?: WorkspaceRuntimeParams["chart"]) {
+    if (!component || component.type === "placeholder") return false
+    if (component.type === "chart" && chart?.anchor !== undefined) return false
+    const range = component.period?.range ?? (component.type === "chart" ? (chart ?? component.time)?.range : undefined)
+    return !!range && range.type !== "fixed"
+}
+
+// A drawer or a related table inherits the source's range, including a temporary chart override.
+export function followsCalendar(document: WorkspaceDocument, component: Component, params: WorkspaceRuntimeParams) {
+    if (relativePeriod(component, params.chart)) return true
+    const parentId = component.type === "detail" ? component.rowFrom?.componentId
+        : "rowsFrom" in component ? component.rowsFrom?.componentId : undefined
+    const parent = parentId ? document.components.find(item => item.id === parentId) : undefined
+    if (relativePeriod(parent)) return true
+    const owner = params.link?.componentId ?? subviewOf(component)?.ownerId ?? subviewOf(parent)?.ownerId
+    return !!owner && relativePeriod(document.components.find(item => item.id === owner), params.link?.chart)
 }
 
 // Only bindings that can change this component's rows belong to its query identity.
@@ -36,8 +56,9 @@ export function componentReadKey(document: WorkspaceDocument, id: string) {
         "recordView" in component ? component.recordView : undefined,
         "controls" in component ? component.controls?.map(controlBinding) : undefined,
         component.type === "count" ? [component.filters, component.display?.type] : undefined,
+        "period" in component ? component.period : undefined,
         "rowFrom" in component ? component.rowFrom : rowsFrom,
-        tableQuery, controls?.map(controlBinding), table?.type === "table" ? table.pageFilters?.map(controlBinding) : undefined,
+        tableQuery, controls?.map(controlBinding), table?.type === "table" ? [table.period, table.pageFilters?.map(controlBinding)] : undefined,
     ])
 }
 

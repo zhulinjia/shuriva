@@ -157,7 +157,7 @@ export function readCases(sources: DatasourceService, d: ReleaseDataset): Releas
                 assert.deepEqual([view.xField, view.yField], fields)
                 if (query.groupBy?.[0] === "opened_on") {
                     assert.equal(view.time?.unit ?? actual.timeBucket?.unit ?? "day", "day")
-                    assert.equal(view.time?.range ?? "all", "all")
+                    assert.equal(view.time?.range, undefined)
                 }
             } else assert.ok(!chart)
             const rows = await executeWorkspaceComponent(sources, document, view.id)

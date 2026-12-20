@@ -1,3 +1,4 @@
+import { grainLabels } from "../../../../shared/time-grain.js"
 import { chartTypeNames } from "../../../../shared/schemas/workspace-blocks/chart-types.js"
 import type { WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspace"
 
@@ -20,11 +21,11 @@ export function describeFilters(filters: WorkspaceQuery["filters"] = [], labels?
     return filters.map(({ field, operator, value }) => `${displayField(field, labels)} ${operators[operator]} ${describeValue(value)}`).join(" 且 ") || "无"
 }
 
-export function describeGrouping(query?: WorkspaceQuery, labels?: StatisticLabels, unit = "日") {
+export function describeGrouping(query?: WorkspaceQuery, labels?: StatisticLabels, unit = query?.timeBucket?.unit && grainLabels[query.timeBucket.unit]) {
     if (!query) return ""
     const { distinct, fields, groupBy, timeBucket, having } = query
     const name = (field: string) => displayField(field, labels)
-    const groups = groupBy?.map((field) => timeBucket?.as === field ? `${name(timeBucket.field)}（按${unit}）→ ${name(field)}` : name(field))
+    const groups = groupBy?.map((field) => timeBucket?.as === field ? `${name(timeBucket.field)}（${unit ? "按" + unit : "自动粒度"}）→ ${name(field)}` : name(field))
     return [
         distinct && `按 ${fields.map(name).join("、")} 去重`,
         groups?.length && `按 ${groups.join("、")} 分组`,

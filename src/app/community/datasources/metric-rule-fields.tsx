@@ -62,7 +62,7 @@ export function MetricRuleFields({ columns, metric, update }: {
             {metric && <label className="grid min-w-0 gap-1">时间字段
                 <select className={selectStyle} value={metric.timeField ?? ""}
                     onChange={e => update({ ...metric, timeField: e.target.value || undefined })}>
-                    <option value="">可选，设置后支持按日趋势</option>
+                    <option value="">可选，设置后支持时间趋势</option>
                     {columns.map(column => <option key={column.name} value={column.name}>{column.name} · {column.type}</option>)}
                 </select>
             </label>}

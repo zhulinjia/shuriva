@@ -25,7 +25,7 @@ export function supportsColumnFormat(query: WorkspaceQuery, column: TableFormatO
 export function fieldMeaning(query: WorkspaceQuery, field: string) {
     const aggregate = query.aggregates?.find((item) => item.as === field)
     if (aggregate) return { field, source: aggregate.field, operation: aggregate.fn }
-    if (query.timeBucket?.as === field) return { field, source: query.timeBucket.field, operation: query.timeBucket.unit }
+    if (query.timeBucket?.as === field) return { field, source: query.timeBucket.field, operation: query.timeBucket.unit ?? "auto" }
     return { field, source: field, operation: query.groupBy?.includes(field) ? "group" : "raw" }
 }
 
@@ -35,7 +35,7 @@ export function supportsValueFormat(query: WorkspaceQuery, field: string, value:
     const { operation } = fieldMeaning(query, field)
     const date = value.format === "date" || value.format === "datetime"
     if (numericAxis && date) return false
-    if (operation === "day") return date
+    if (query.timeBucket?.as === field) return date
     if (operation === "count" || operation === "countDistinct") {
         return value.format === "number" && (!value.scale || value.scale === "unit")
     }

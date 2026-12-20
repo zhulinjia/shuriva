@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { memo, useState } from "react"
 import { displayScaleUnits, supportsDisplayScale, type BusinessRule } from "@shared/schemas/source-semantics"
 import { aggregateLabels, describeFilters } from "@/components/workspace-blocks/shared/query-description"
 import { Button } from "@/components/ui/button"
@@ -10,18 +10,19 @@ import { changeDisplayScale, editRule, emptyRule, fieldsAvailable, readRule, typ
 
 export type { RuleForm }
 
-type Props = TableSettings & {
+type Props = Pick<TableSettings, "table" | "current" | "change"> & {
+    semantics: TableSettings["preferences"]["semantics"]
     draft?: RuleForm
     onDraft: (input?: RuleForm) => void
 }
 
-function useRuleDraft({ table, preferences, change, draft = emptyRule, onDraft }: Props) {
+function useRuleDraft({ table, semantics, change, draft = emptyRule, onDraft }: Props) {
     const [error, setError] = useState("")
     const setDraft = (input: RuleForm) => {
         setError("")
         onDraft(Object.values(input).some(Boolean) ? input : undefined)
     }
-    const rules = preferences.semantics ?? []
+    const rules = semantics ?? []
     const set = (semantics: BusinessRule[]) => change(previous => ({ ...previous, semantics }))
     const visible = rules.filter(rule => rule.table === table.name)
     function submit() {
@@ -46,7 +47,7 @@ function RuleSummary({ rule }: { rule: BusinessRule }) {
         {rule.description && <p>{rule.description}</p>}
         {details.some(Boolean) && <p className="text-xs text-muted-foreground">{details.filter(Boolean).join(" · ")}</p>}
         {metric && <p className="text-xs text-muted-foreground">
-            指标 · {aggregateLabels[metric.fn]}{metric.timeField && " · 按日趋势 " + metric.timeField}
+            指标 · {aggregateLabels[metric.fn]}{metric.timeField && " · 时间趋势 " + metric.timeField}
             {!!metric.filters.length && " · " + describeFilters(metric.filters)}
         </p>}
         {!!dictionary?.length && <p className="text-xs text-muted-foreground">
@@ -125,7 +126,7 @@ function RuleOptions({ draft, setDraft }: DraftSettings) {
     </details>
 }
 
-export function SourceRules(props: Props) {
+export const SourceRules = memo(function SourceRules(props: Props) {
     const { table, current } = props
     const { draft, setDraft, error, rules, set, visible, submit } = useRuleDraft(props)
     const incomplete = !table.fingerprint || !!current.warnings.length
@@ -190,4 +191,4 @@ export function SourceRules(props: Props) {
             })}
         </details>}
     </div>
-}
+})

@@ -15,8 +15,11 @@ const root = "/api/workspaces"
 const chart = {
     id: "trend", type: "chart", title: "订单趋势", queryId: "orders", chartType: "line", xField: "period", yField: "people",
 }
-const day = { from: "2026-01-01", to: "2026-01-01" }
-const range = { ...day, to: "2026-04-01" }
+function fixed(from: string, to: string) {
+    return { range: { type: "fixed" as const, from, to } }
+}
+const day = fixed("2026-01-01", "2026-01-01")
+const range = fixed(day.range.from, "2026-04-01")
 const row = (period: string, people: number, total: number) => ({ period, people, total })
 
 function daily(datasourceId: string) {
@@ -42,7 +45,7 @@ async function setup(t: TestContext) {
               ('2025-12-31 23:15:00', 1, 10, 'paid'),
               ('2026-01-01 00:00:00', 1, 20, 'paid'),
               ('2026-01-01 23:59:59.999', 2, 30, 'paid'),
-              ('2026-01-02T00:45:00+02:00', 1, 40, 'paid'),
+              ('${new Date(2026, 0, 1, 22, 45).toISOString()}', 1, 40, 'paid'),
               ('2026-01-04 08:00:00', 2, 50, 'paid'),
               ('2026-01-05 08:00:00', 3, 60, 'paid'),
               ('2026-03-31 23:59:59', 2, 70, 'paid'),
@@ -73,17 +76,27 @@ async function setup(t: TestContext) {
     const read = async (options?: ChartQueryParams) => {
         const reply = await post(url + "/query", { ...request, params: { chart: options } })
         assert.equal(reply.statusCode, 200, reply.body)
+        assert.equal(reply.headers["x-shuriva-time-zone"], Intl.DateTimeFormat().resolvedOptions().timeZone)
+        assert.ok(Number.isFinite(Date.parse(String(reply.headers.date))))
         return reply.json()
     }
     return { app, headers, url, post, read, query, document, request }
 }
 
 test("SQLite recomputes chart groups over the filtered source rows before HAVING, limit and the hasMore probe", async (t) => {
+    // The SQLite child must inherit Node's calendar even on a Windows host
+    // using a different OS time zone.
+    const zone = process.env.TZ
+    process.env.TZ = "America/New_York"
+    t.after(() => {
+        if (zone === undefined) delete process.env.TZ
+        else process.env.TZ = zone
+    })
     const { read, post, document, query, url, request } = await setup(t)
     const dailyPage = { rows: [row("2025-12-31", 1, 10), row("2026-01-01", 2, 90)], hasMore: true }
     const [original, monday, monthly, quarterly, yearly, singleDay, empty] = await Promise.all([
         read(), read({ unit: "week", ...range }), read({ unit: "month", ...range }), read({ unit: "quarter", ...range }),
-        read({ unit: "year" }), read(day), read({ from: "2026-01-02", to: "2026-01-03" }),
+        read({ unit: "year" }), read({ ...day, unit: "day" }), read({ ...fixed("2026-01-02", "2026-01-03"), unit: "day" }),
     ])
     assert.deepEqual(original, dailyPage)
     assert.deepEqual(monday, { rows: [row("2025-12-29", 2, 140), row("2026-01-05", 1, 60)], hasMore: true })
@@ -96,7 +109,10 @@ test("SQLite recomputes chart groups over the filtered source rows before HAVING
         document: { ...document, queries: [{ ...query, limit: 24 }] },
         componentId: chart.id, params: { chart: { ...day, unit: "hour" } },
     })
-    assert.deepEqual(preview.json(), { rows: [
+    const { calendar, ...page } = preview.json()
+    assert.equal(calendar.keys.length, 24)
+    assert.equal(calendar.keys[0], "2026-01-01 00:00:00")
+    assert.deepEqual(page, { rows: [
         row("2026-01-01 00:00:00", 1, 20), row("2026-01-01 22:00:00", 1, 40), row("2026-01-01 23:00:00", 1, 30),
     ], hasMore: false })
     assert.deepEqual((await post(url + "/query", { ...request, componentId: "list" })).json(), dailyPage)
@@ -119,9 +135,11 @@ test("chart options reject raw fields, unauthenticated or stale reads, foreign b
     assert.equal((await post(path, payload, { "x-shuriva-page-info": "total" })).statusCode, 400)
     assert.equal((await post(path, { ...payload, componentId: "list" })).statusCode, 400)
     for (const invalid of [
-        {}, { unit: "min" }, { unit: "day", field: "secret" }, { ...day, sql: "select *" }, { from: day.from }, { to: day.to },
-        { ...day, from: "0000-01-01" }, { ...day, to: "2026-02-29" }, { ...day, from: "2026-01-02" },
-        { ...day, from: "2026-01-01T00:00:00Z" }, { ...day, to: "2026-01-01' OR TRUE --" },
+        { unit: "hour", anchor: Date.now(), compare: "year", range: { type: "rolling", unit: "hour", count: 24 } },
+        { unit: "day", range: day.range, anchor: Date.now() }, { ...day, clip: { from: day.range.from, to: day.range.to } },
+        {}, { unit: "min" }, { unit: "day", field: "secret" }, { ...day, sql: "select *" }, { from: day.range.from }, { to: day.range.to },
+        { from: day.range.from, to: day.range.to }, fixed("0000-01-01", "2026-01-02"), fixed(day.range.from, "2026-02-29"), fixed("2026-01-02", day.range.to),
+        fixed("2026-01-01T00:00:00Z", day.range.to), fixed(day.range.from, "2026-01-01' OR TRUE --"),
     ]) {
         const response = await post(path, { ...request, params: { chart: invalid } })
         assert.equal(response.statusCode, 400, response.body)
@@ -159,6 +177,15 @@ test("a regrouped chart cannot issue or reuse a browser script grant for its ori
     })
     const { app, headers, url, post, request, document } = await setup(t)
     const ask = { [TRANSFORM_READ_HEADER]: "1", [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL }
+    const grouped = document.queries[0]!
+    const autoTable = await post(root + "/preview", {
+        document: { ...document, queries: [{ ...grouped, timeBucket: { field: "placed", as: "period" } }],
+            components: [{ ...document.components[1], period: { field: "placed", range: day.range } }] },
+        componentId: "list",
+    }, ask)
+    assert.equal(autoTable.statusCode, 200, autoTable.body)
+    assert.ok(autoTable.json().rows.length)
+    assert.ok(!("transformRead" in autoTable.json()))
     const read = (unit: string, revision = request.revision) =>
         post(url + "/query", { ...request, revision, params: { chart: { ...day, unit } } }, ask)
     const analysis = await post(root + "/preview", {
@@ -186,6 +213,10 @@ test("a regrouped chart cannot issue or reuse a browser script grant for its ori
     })
     assert.equal(saved.statusCode, 200, saved.body)
     assert.ok((await read("day", saved.json().revision)).json().transformRead)
+    const clipped = await post(url + "/query", { ...request, revision: saved.json().revision,
+        params: { chart: { ...day, clip: { key: "2026-01-01 23:00:00", unit: "hour" } } } }, ask)
+    assert.equal(clipped.statusCode, 400, clipped.body)
+    assert.doesNotMatch(clipped.body, /"rows"|opaque bytes|transformRead/)
     const denied = await read("month", saved.json().revision)
     assert.equal(denied.statusCode, 400, denied.body)
     assert.doesNotMatch(denied.body, /"rows"|opaque bytes|transformRead/)
@@ -204,23 +235,45 @@ test("time SQL uses validated units, bound dates and one stable group expression
         { id, name: "PostgreSQL", engine: "postgresql", config: { ...config, schema: "public", port: 5432 } },
         { id, name: "MySQL", engine: "mysql", config: { ...config, port: 3306 } },
     ]
-    assert.ok(chartQueryParamsSchema.safeParse({ from: "2024-02-29", to: "2024-02-29" }).success)
+    assert.ok(chartQueryParamsSchema.safeParse(fixed("2024-02-29", "2024-02-29")).success)
     for (const source of sources) {
+        const zonedTables = tables.map(table => ({ ...table, columns: table.columns.map(column =>
+            column.name === "placed" && source.engine === "postgresql" ? { ...column, type: "timestamptz" } : column) }))
+        assert.equal(compileQuery(source, query, zonedTables, "rows").calendarZone,
+            source.engine === "sqlite" ? undefined : Intl.DateTimeFormat().resolvedOptions().timeZone)
+        const anchored = { unit: "hour", range: { type: "rolling", unit: "minute", count: 90 },
+            anchor: new Date(2026, 0, 1, 10, 15, 0, 123).getTime(), compare: "previous" } as const
+        const aligned = compileQuery(source, query, zonedTables, "rows", [], { chart: anchored })
+        assert.match(aligned.sql, /GROUP BY 1 HAVING/)
+        assert.doesNotMatch(aligned.sql, /2026|paid|10:15/)
+        assert.deepEqual(aligned.parameters.filter(p => typeof p === "string" && / \d\d:00:00$/.test(p)), [
+            "2026-01-01 08:00:00", "2026-01-01 09:00:00", "2026-01-01 10:00:00",
+        ])
+        assert.equal(aligned.parameters.at(-1), "10")
+        if (source.engine === "postgresql") {
+            assert.deepEqual([...aligned.sql.matchAll(/\$(\d+)/g)].map(m => Number(m[1])),
+                aligned.parameters.map((_, i) => i + 1))
+        } else assert.equal(aligned.sql.split("?").length - 1, aligned.parameters.length)
         const groups = new Set<string>()
         for (const unit of chartTimeUnits) {
             const { sql, parameters } = compileQuery(source, query, tables, "rows", [], { chart: { ...day, unit }, pageInfo: true })
-            assert.deepEqual(parameters, ["paid", day.from, day.to, "10"])
-            assert.ok(!sql.includes(day.from))
+            const bounds = [day.range.from, "2026-01-02"].flatMap(date => {
+                const instant = new Date(date + "T00:00:00")
+                return source.engine === "mysql" ? [instant.getTime() / 1000] as (number | string)[]
+                    : source.engine === "sqlite" ? [instant.toISOString(), date] : [date]
+            })
+            assert.deepEqual(parameters, ["paid", ...bounds, "10"])
+            assert.ok(!sql.includes(day.range.from))
             const normalized = sql.replaceAll("`", '"')
             const group = normalized.match(/ GROUP BY (.+) HAVING /)?.[1]
             assert.ok(group && normalized.includes(group + ' AS "period"'))
             groups.add(group)
             assert.match(normalized, /ORDER BY "period" ASC LIMIT 3 OFFSET 0$/)
             if (source.engine === "postgresql") {
-                assert.match(normalized, /WHERE "state" = \$1 AND CAST\("placed" AS DATE\) BETWEEN \$2 AND \$3 GROUP BY/)
+                assert.match(normalized, /WHERE "state" = \$1 AND "placed" >= \$2 AND "placed" < \$3 GROUP BY/)
                 assert.match(normalized, /HAVING SUM\("amount"\) >= \$4/)
             } else {
-                assert.match(normalized, /WHERE "state" = \? AND DATE\("placed"\) BETWEEN \? AND \? GROUP BY/)
+                assert.match(normalized, /WHERE "state" = \? AND .*"placed".* >= .* AND .*"placed".* < .* GROUP BY/)
             }
         }
         assert.equal(groups.size, chartTimeUnits.length)

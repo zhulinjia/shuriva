@@ -1,5 +1,8 @@
 import { CircleHelp, Database, Loader2, MessagesSquare, Send, Sparkles } from "lucide-react"
 import { useLayoutEffect, useRef, type ComponentProps, type RefObject } from "react"
+import { useStore, type StoreApi } from "zustand"
+import type { CreationExchange } from "./creation-history"
+import type { Instructions } from "./workspace-inputs"
 import { handlePromptKey } from "@/components/common/prompt-keyboard"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
@@ -16,7 +19,8 @@ export type AiMessage = { role: "user" | "assistant"; text: string; run?: Pick<A
     | { role: "assistant"; reply: AssistantReply }
 
 type InstructionFormProps = {
-    instruction: string
+    instructions: StoreApi<Instructions>
+    targetId: string | null
     updateInstruction: (value: string) => void
     pending: boolean
     pendingRequestId?: string
@@ -66,6 +70,7 @@ function AssistantHeader({ sourceCount, onChooseSources, disabled }: {
 type SidebarProps = InstructionFormProps & {
     script?: { checking: boolean; dismiss: () => void }
     messages: readonly AiMessage[]
+    creationHistory?: readonly CreationExchange[]
     sourceCount: number
     error: string | null
     diagnostic?: AssistantError
@@ -74,6 +79,7 @@ type SidebarProps = InstructionFormProps & {
 
 export function LiveAiSidebar({
     messages,
+    creationHistory,
     script,
     sourceCount,
     error,
@@ -82,19 +88,24 @@ export function LiveAiSidebar({
     ...formProps
 }: SidebarProps) {
     const { pending, disabled, context, promptOnly } = formProps
+    const inputEmpty = useStore(formProps.instructions, values => !!context.reply && !values.get(formProps.targetId))
     const scrollRef = useRef<HTMLDivElement>(null)
     useLayoutEffect(() => {
         const scroll = scrollRef.current
         if (scroll) scroll.scrollTop = scroll.scrollHeight
-    }, [messages, pending, error, promptOnly])
+    }, [messages, pending, error, promptOnly, creationHistory])
+    const history = creationHistory?.flatMap<AiMessage>(({ question, answer }) => [
+        { role: "user", text: question }, { role: "assistant", text: answer },
+    ]) ?? []
+    const transcript = history.length ? [...history, ...messages] : messages
     return (
         <div className="workspace-assistant flex h-full min-h-0 flex-col bg-background" data-prompt-only={promptOnly}>
             <AssistantHeader sourceCount={sourceCount} onChooseSources={onChooseSources} disabled={pending || disabled} />
             <div ref={scrollRef} className="workspace-conversation min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3" aria-live="polite">
                 <div className="flex flex-col gap-3">
-                    {messages.map((message, index) => (
+                    {transcript.map((message, index) => (
                         <div
-                            key={index}
+                            key={index - history.length}
                             className={
                                 message.role === "user"
                                     ? "ml-8 wrap-anywhere rounded-lg bg-primary/10 px-3 py-2.5 text-label leading-relaxed"
@@ -105,7 +116,7 @@ export function LiveAiSidebar({
                                 <AssistantResults
                                     blocks={context.reply?.requestId === message.reply.requestId ? context.reply.blocks : message.reply.blocks}
                                     controls={context.reply?.requestId === message.reply.requestId ? {
-                                        context, disabled: disabled || pending, inputEmpty: !formProps.instruction,
+                                        context, disabled: disabled || pending, inputEmpty,
                                         hasComponentTarget: !!formProps.targetTitle,
                                         onSelect() { formProps.instructionRef.current?.focus() },
                                         onFill(label) {
@@ -197,7 +208,8 @@ function InstructionActions({ model, targetTitle, pending, onCancel, disabled }:
 }
 
 function InstructionForm({
-    instruction,
+    instructions,
+    targetId,
     context,
     updateInstruction,
     pending,
@@ -213,6 +225,7 @@ function InstructionForm({
     onEditAfterError,
     onSubmit,
 }: InstructionFormProps) {
+    const instruction = useStore(instructions, values => values.get(targetId) ?? "")
     const sendDisabled = !instruction.trim() || disabled || pending || !!context.warning?.expiredLabel
     return (
         <form

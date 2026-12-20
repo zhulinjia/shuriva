@@ -7,6 +7,7 @@ export const connectionReplySchema = z.object({ ok: z.literal(true) }).strict()
 
 export const countEditSchema = countSchema.pick({ title: true, filters: true }).partial().extend({
     kpi: kpiSchema.nullish(),
+    period: countSchema.shape.period.nullable(),
     display: installedCountDisplaySchema.nullable().optional().describe("指定展示类型和属性，传 null 恢复普通计数展示。"),
 }).refine((edit) => Object.keys(edit).length > 0, { message: "请提供需要变更的属性。" })
 

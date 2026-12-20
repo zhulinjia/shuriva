@@ -1,3 +1,4 @@
+import type { ToolSet } from "ai"
 import type { AssistantBlock } from "../../shared/schemas/assistant-turn.js"
 import { ServiceError } from "../errors.js"
 import type { Candidates } from "./candidates.js"
@@ -10,9 +11,12 @@ import { compileStatisticLabels } from "./statistic-labels.js"
 import { planningTools } from "./tools/planning.js"
 import type { Turn } from "./turn-loop.js"
 import { outsideTarget, targetQuestion } from "./targeted-edit.js"
+import { questionIssue } from "./turn-questions.js"
+
+type RequiredCall = { tool: string; mode?: string } | { tools: ToolSet }
 
 export async function nextStep(turn: Turn, prompt: object,
-    planning?: "plan" | "labels", required?: { tool: string; mode?: string }) {
+    planning?: "plan" | "labels", required?: RequiredCall) {
     const span = modelSpan(turn.options.record, planning ?? "step", prompt)
     try {
         const step = await readStep(turn, prompt, span, planning, required)
@@ -27,12 +31,13 @@ export async function nextStep(turn: Turn, prompt: object,
 }
 
 async function readStep({ model, tools, signal, check, usage, transformPlan, candidates }: Turn, prompt: object, span: ReturnType<typeof modelSpan>,
-    planning?: "plan" | "labels", required?: { tool: string; mode?: string }) {
+    planning?: "plan" | "labels", required?: RequiredCall) {
     if (Buffer.byteLength(JSON.stringify(prompt)) > MAX_PROMPT_BYTES) throw aiFailure("ai_context_too_large")
     const send = planning && model.planEdit ? model.planEdit.bind(model) : model.request.bind(model)
     const raw = await waitForGeneration(() => send(structuredClone(prompt), {
         signal,
         tools: planning ? planningTools(planning, !!transformPlan)
+            : required && "tools" in required ? required.tools
             : candidates.accepted?.mode === "create" ? {} : tools.forStep(required?.tool, required?.mode),
         requireCall: !!required, onTokens: span.onTokens, onDispatch: span.sent,
         beforeSend(bytes) {
@@ -42,12 +47,16 @@ async function readStep({ model, tools, signal, check, usage, transformPlan, can
     }), signal)
     check()
     const batch = metadataBatchSchema.safeParse(raw)
-    if (batch.success) return batch.data
+    if (batch.success) {
+        if (planning || required) throw aiFailure("ai_invalid_tool_call")
+        return { ...batch.data, calls: batch.data.calls.map(call => tools.resolve(call)) }
+    }
     const step = modelStepSchema.safeParse(raw)
-    if (!step.success || (step.data.kind === "finish" && step.data.blocks.filter((item) => item.kind === "question").length > 1)) {
+    if (!step.success || ((planning || Object.hasOwn(tools.tools, "describe_workspace")) && step.data.kind === "finish" &&
+        step.data.blocks.filter((item) => item.kind === "question").length > 1)) {
         throw aiFailure("ai_invalid_response")
     }
-    return step.data
+    return !planning && !required && step.data.kind === "call" ? tools.resolve(step.data) : step.data
 }
 
 function malformedModelStep(error: unknown) {
@@ -85,11 +94,12 @@ function fallbackPlan(turn: Turn, wrongScope: boolean, slots: boolean): EditPlan
 async function resolvePlan(turn: Turn, prompt: object): Promise<EditPlan | { transform: unknown }> {
     let slots = false
     let wrongScope = false
+    let clarification: string | undefined
     let conflict: ReturnType<Candidates["planConflict"]>
     for (const retry of [false, true]) {
         try {
             if (retry) turn.options.record?.({ kind: "decision", reason: "retry" })
-            const issue = wrongScope ? "subview_scope" : slots ? "display_slots" : conflict?.reason ?? true
+            const issue = wrongScope ? "subview_scope" : slots ? "display_slots" : conflict?.reason ?? clarification ?? true
             const step = await nextStep(turn, retry ? { ...prompt, invalidPlan: issue } : prompt, "plan")
             await turn.scope.assertStructureCurrent(turn.signal)
             turn.check()
@@ -116,6 +126,10 @@ async function resolvePlan(turn: Turn, prompt: object): Promise<EditPlan | { tra
                 break
             }
             const first = plan.actions[0]
+            if (first?.kind === "clarify" && !first.incomplete && !turn.pendingDisplay) {
+                clarification = questionIssue(first.question, prompt)
+                if (clarification) continue
+            }
             if (slots && kind !== "displayRule" && kind !== "clarify") break
             if (!turn.pendingDisplay && first?.kind === "clarify" && (slots || first.incomplete === "displayRule")) {
                 slots = true

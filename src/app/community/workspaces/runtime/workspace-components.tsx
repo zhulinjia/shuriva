@@ -6,11 +6,13 @@ import { WorkspaceSections } from "@/components/workspace-blocks/container/works
 import { lazy, Suspense } from "react"
 import { BlockIssue } from "@/components/workspace-blocks/shared/block-status"
 import type { VersionReadScope, WorkspaceQueryScope } from "./use-workspace-component"
-import { memo, useCallback, useId, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useId, useLayoutEffect, useMemo, useState } from "react"
+import { useEventCallback } from "@/components/ui/use-event-callback"
 import type { StoredWorkspace } from "@shared/schemas/workspace-response"
 import { ownedBlocks, subviewOf } from "@shared/workspace-subviews"
 import { getWorkspaceBindings } from "./workspace-bindings"
-import { EditTargetContext, InspectContext, type EditTarget } from "@/components/workspace-blocks/container/panel-context"
+import { serverToday } from "@/services/api/server-calendar"
+import { EditTargetContext, InspectContext, WorkspaceDayContext, type EditTarget } from "@/components/workspace-blocks/container/panel-context"
 import { CloseOnEdit } from "@/components/workspace-blocks/shared/edit-target"
 import { type WorkspaceDocument, type WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import { blockRegistry } from "@/components/workspace-blocks/registry"
@@ -43,7 +45,17 @@ function useWorkspacePage(document: WorkspaceDocument, saved: StoredWorkspace | 
     useLayoutEffect(() => onWorkspaceResultsReset((owner, datasourceId) => {
         if (owner === client) setPage(previous => transition(document, bindings, previous, { type: "sourceReset", datasourceId }))
     }), [client, document, bindings])
-    const applied = appliedPageFilters(bindings, page.filters)
+    const applied = useMemo(() => appliedPageFilters(bindings, page.filters), [bindings, page.filters])
+    // A local table event must not give every other filter receiver a new props object.
+    const filtersById = useMemo(() => {
+        const result = new Map<string, Controls>()
+        for (const component of document.components) {
+            if (!("pageFilters" in component) || !component.pageFilters) continue
+            result.set(component.id, Object.fromEntries(component.pageFilters.flatMap(({ id }) =>
+                Object.hasOwn(applied, id) ? [[id, applied[id]]] : [])))
+        }
+        return result
+    }, [document.components, applied])
     const { tables: tableStates } = page
 
     function updateTableState(id: string, change: Partial<TableState>) {
@@ -55,7 +67,7 @@ function useWorkspacePage(document: WorkspaceDocument, saved: StoredWorkspace | 
             { type: "filters", keys: bindings.filterKeys, values, previous: applied }))
     }
 
-    return { bindings, applied, tableStates, updateTableState, applyFilters }
+    return { bindings, applied, filtersById, tableStates, updateTableState, applyFilters }
 }
 
 export function LiveWorkspaceComponents({
@@ -77,12 +89,10 @@ export function LiveWorkspaceComponents({
     editTarget?: EditTarget
     commitBlock?: CommitBlock
 }) {
-    const { bindings, applied, tableStates, updateTableState, applyFilters } = useWorkspacePage(document, saved, versionScope)
+    const { bindings, applied, filtersById, tableStates, updateTableState, applyFilters } = useWorkspacePage(document, saved, versionScope)
     // Assistant state changes replace the save handler, but don't change the rendered table.
     // Keep the latest handler for user actions and still propagate editing availability.
-    const latestCommit = useRef(commitBlock)
-    useLayoutEffect(() => { latestCommit.current = commitBlock }, [commitBlock])
-    const saveBlock = useCallback<CommitBlock>((block) => latestCommit.current?.(block), [])
+    const saveBlock = useEventCallback((block: Parameters<CommitBlock>[0]) => commitBlock?.(block))
 
     function renderBlock(component: BlockProps["component"]) {
         const state = currentTableState(bindings.tables, tableStates, component.id)
@@ -106,8 +116,7 @@ export function LiveWorkspaceComponents({
                         && (("form" in component && component.form) || document.actions?.some((action) => action.trigger.componentId === component.id))
                         ? saved?.enabledActionIds ?? noActions : undefined}
                     sourceNames={sourceNames}
-                    filters={"pageFilters" in component && component.pageFilters ?
-                        Object.fromEntries(component.pageFilters.flatMap(({ id }) => Object.hasOwn(applied, id) ? [[id, applied[id]]] : [])) : undefined}
+                    filters={filtersById.get(component.id)}
                     tableQuery={component.type === "table" ? state?.query : undefined}
                     offset={component.type === "table" ? state?.offset : undefined}
                     rowSelection={selectedRow}
@@ -119,6 +128,7 @@ export function LiveWorkspaceComponents({
     }
 
     return (
+        <WorkspaceDayContext value={serverToday}>
         <EditTargetContext value={versionScope ? undefined : editTarget}>
         <div className="@container/blocks grid min-w-0 grid-cols-12 gap-4 pt-4 max-[880px]:pt-2">
             {bindings.controls.length > 0 && <section aria-label="页面筛选"
@@ -135,6 +145,7 @@ export function LiveWorkspaceComponents({
             }}</WorkspaceSections>
         </div>
         </EditTargetContext>
+        </WorkspaceDayContext>
     )
 }
 

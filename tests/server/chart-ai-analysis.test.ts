@@ -30,7 +30,7 @@ const query = {
 }
 const chart = {
     id: "trend", title: "销售", type: "chart", chartType: "line", queryId: "q", xField: "day", yField: "total",
-    time: { range: "last30", unit: "day", fill: "zero" },
+    time: { range: { type: "rolling", unit: "day", count: 30 }, unit: "day", fill: "zero" },
 }
 const analysis = { target: 923456.75, warning: 812345.25, summary: true }
 const privateValues = /923,?456|812,?345/
@@ -130,7 +130,7 @@ test("comparison and date edits compose without disclosing saved thresholds or c
             const { results } = input as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
             assert.match(JSON.stringify(results), /"summary":true/)
-            return toolCall("propose_workspace", { mode: "operations", candidate: patch(changes, { range: "last90" }) })
+            return toolCall("propose_workspace", { mode: "operations", candidate: patch(changes, { range: { type: "rolling", unit: "day", count: 90 } }) })
         },
     }))
     const [block] = await assistant.turn({ ...assistantInput(task), continuation: {
@@ -138,7 +138,7 @@ test("comparison and date edits compose without disclosing saved thresholds or c
     } }, turnOptions)
     assert.ok(block?.kind === "draft")
     assert.deepEqual(block.document, { ...original, components: [
-        { ...chart, analysis: { ...analysis, ...changes }, time: { ...chart.time, range: "last90" } },
+        { ...chart, analysis: { ...analysis, ...changes }, time: { ...chart.time, range: { type: "rolling", unit: "day", count: 90 } } },
     ] })
     const report = describeVersionChanges(original, block.document).join(" ")
     assert.match(report, /上年同期/)
@@ -224,8 +224,11 @@ test("analysis patches reject invalid limits, incompatible marks and non-additiv
         { comparison: "month" }, { target: "100" }, { top: 2, movingAverage: 3 }, { top: 5, comparison: "previous" }]) {
         assert.ok(!accepted(original, bad))
     }
-    for (const time of [{ range: "all" }, { unit: "hour" }]) {
-        assert.ok(!accepted(original, { comparison: "year" }, time))
+    assert.ok(!accepted(original, { comparison: "year" }, { range: null }))
+    for (const comparison of ["previous", "year"]) {
+        assert.ok(accepted(original, { comparison }, { unit: "hour" }))
+        assert.ok(accepted(original, { comparison }, { unit: "hour", range: { type: "rolling", unit: "minute", count: 90 } }))
+        assert.ok(!accepted(original, { comparison }, { unit: "hour", anchor: 1 }))
     }
     for (const fn of ["avg", "countDistinct"]) {
         const nonAdditive = workspaceDocumentSchema.parse({ ...original, queries: [{

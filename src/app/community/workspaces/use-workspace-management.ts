@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { useMutation, useQueryClient } from "@tanstack/react-query"
 import type { WorkspaceSummary } from "@shared/schemas/workspace-summary"
 import { deleteWorkspace, duplicateWorkspace, manageWorkspace } from "@/services/api/workspaces"
@@ -59,18 +59,18 @@ export function useWorkspaceManagement(onPendingChange: (pending: boolean) => vo
         },
     })
     useReportPending(operation.isPending, onPendingChange)
-    const { isSuccess, reset } = operation
+    const { isSuccess, reset, isPending, mutate } = operation
     useEffect(() => {
         if (!isSuccess) return
         const timer = setTimeout(reset, 4500)
         return () => clearTimeout(timer)
     }, [isSuccess, reset])
-    const choose: ChooseAction = (workspace, action) => {
-        if (operation.isPending) return
-        operation.reset()
-        if (action === "favorite" || action === "restore") operation.mutate({ workspace, action })
+    const choose = useCallback<ChooseAction>((workspace, action) => {
+        if (isPending) return
+        reset()
+        if (action === "favorite" || action === "restore") mutate({ workspace, action })
         else setPrompt({ workspace, action })
-    }
+    }, [isPending, reset, mutate])
     return {
         choose, prompt, pending: operation.isPending, result: operation.data,
         error: operation.isError ? failureMessage(operation.error) : "",

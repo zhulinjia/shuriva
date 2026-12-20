@@ -5,7 +5,8 @@ import { NotePolicy, type NoteGrant } from "../../server/actions/note-policy.js"
 import { ReadActionCatalog } from "../../server/actions/read-catalog.js"
 import { describeForModel } from "../../server/ai/candidates.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { triggerQuery } from "../../server/actions/bindings.js"
+import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
@@ -69,6 +70,12 @@ test("a new note action requires both observed capability and field evidence, wi
     assert.ok(draft?.kind === "draft" && draft.document.version === 2)
     const binding = draft.document.actions?.[0]
     assert.ok(binding?.operation === "support.note.update" && binding.keyField === "pk")
+    const scoped = structuredClone(draft.document)
+    const table = scoped.components.find(item => item.type === "table")
+    assert.ok(table)
+    table.period = { field: "day", range: { type: "calendar", unit: "day" } }
+    assert.equal(workspaceDocumentSchema.safeParse(scoped).success, false)
+    assert.throws(() => triggerQuery(scoped, binding), { reason: "action_unavailable" })
     assert.doesNotMatch(JSON.stringify(describeForModel(draft.document)), /bindingFingerprint|allowed-state|fixture-writer/)
     for (const mode of ["noFields", "noCatalog", "hidden", "forged"] as const) {
         await assert.rejects(propose(mode), { reason: "ai_invalid_workspace" })

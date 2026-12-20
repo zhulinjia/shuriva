@@ -19,7 +19,7 @@ export default async function assistantSubview(page, origin) {
         ],
         components: [
             { id: "daysChart", type: "chart", chartType: "line", queryId: "days", title: "每日订单", xField: "day", yField: "n",
-                time: { unit: "day", range: "custom", from: "2026-05-17", to: "2027-03-12", fill: "gap" } },
+                time: { unit: "day", range: { type: "fixed", from: "2026-05-17", to: "2027-03-12" }, fill: "gap" } },
             { id: "mainList", type: "table", queryId: "records", title: "原列表" },
         ],
     })

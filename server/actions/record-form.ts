@@ -17,7 +17,7 @@ export function formMutation(input: FormInput, saved: StoredWorkspace): { mutati
         !operations.includes(operation) || !query.fields.includes(key)) unavailableWrite()
     const columns = Object.keys(values)
     const inserting = operation === "insert"
-    if (inserting !== (keys.length === 0) || new Set(keys).size !== keys.length ||
+    if (!inserting && component.period || inserting !== (keys.length === 0) || new Set(keys).size !== keys.length ||
         (operation === "delete") !== (columns.length === 0) ||
         columns.some(name => !query.fields.includes(name) || !fields.some(f => f.field === name) || !inserting && name === key)) {
         unavailableWrite()

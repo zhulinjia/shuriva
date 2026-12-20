@@ -11,7 +11,7 @@ function clarify(text: string) {
     return { kind: "question" as const, text, options: [] }
 }
 
-const checked = new Set<string>(["time", "analysis", "columns", "countFilters", "series", "recordView",
+const checked = new Set<string>(["time", "analysis", "columns", "countFilters", "period", "series", "recordView",
     "form", "pageFilters", "controls", "appearance", "appendFields"] satisfies EditCapability[])
 
 function checkedAspect(aspect: string): aspect is EditCapability {

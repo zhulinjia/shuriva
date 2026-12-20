@@ -1,3 +1,4 @@
+import { chartTimeUnits } from "../time-grain.js"
 import { z } from "zod"
 import { displayColumns } from "../display-plan/document.js"
 import { uuidSchema } from "./identifiers.js"
@@ -64,6 +65,7 @@ export const versionQueryResultSchema = z.strictObject({
     transformRead: workspaceQueryResultSchema.shape.transformRead,
     defaultHidden: workspaceQueryResultSchema.shape.defaultHidden,
     disabledFields: workspaceQueryResultSchema.shape.disabledFields,
+    grain: z.enum(chartTimeUnits).optional(),
     versionDisplay: versionRead,
 }).refine(({ rows, versionDisplay }) => versionDisplay.columns.every(({ field, marks }) =>
     marks.length === rows.length && rows.every((row, i) => Object.hasOwn(row, field) || marks[i] === "unavailable")))

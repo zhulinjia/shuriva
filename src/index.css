@@ -331,6 +331,34 @@
   }
 }
 
+@layer components {
+  /* Give each wide row its own fixed table layout. Keep native cell boxes
+     for selection, alignment and tab-separated copying. Print as one table. */
+  @media screen {
+    .workspace-wide-table,
+    .workspace-wide-table > :is(thead, tbody) {
+      display: block;
+    }
+
+    .workspace-wide-table > colgroup {
+      display: none;
+    }
+
+    .workspace-wide-table > :is(thead, tbody) > tr {
+      display: table;
+      width: 100%;
+      table-layout: fixed;
+      border-collapse: separate;
+      border-spacing: 0;
+      contain: layout;
+    }
+  }
+
+  .workspace-value-cell {
+    @apply overflow-hidden bg-inherit px-3 align-middle focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring max-[880px]:px-2;
+  }
+}
+
 /* The AI panel is part of the workspace shell, not an inset card. */
 .workspace-split {
   display: flex;

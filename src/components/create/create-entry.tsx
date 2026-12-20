@@ -1,5 +1,6 @@
-import { ArrowUp, ChevronDown, Database, Lock, RotateCw, Square, TriangleAlert } from "lucide-react"
+import { ArrowUp, ChevronDown, Database, Info, RotateCw, Square, SquarePen, TriangleAlert } from "lucide-react"
 import { ExampleScenarios } from "./example-scenarios"
+import { useEventCallback } from "@/components/ui/use-event-callback"
 import type { ReactNode, RefObject } from "react"
 import { cn } from "@/lib/utils"
 import { handlePromptKey } from "@/components/common/prompt-keyboard"
@@ -34,7 +35,8 @@ type CreateEntryProps = {
     submitDisabled?: boolean
     onCancel: () => void
     retry?: boolean
-    reply?: ReactNode
+    conversation?: ReactNode
+    onStartOver: () => void
 }
 
 function CreationHeading({ navigation, guidance }: Pick<CreateEntryProps, "navigation" | "guidance">) {
@@ -55,13 +57,13 @@ function CreationHeading({ navigation, guidance }: Pick<CreateEntryProps, "navig
 
 export function CreateEntry({
     inputRef: promptRef, promptValue, navigation, selection, onPromptChange, feedback,
-    onOpenSources, onAddSource, onSubmit, contextNote, guidance, generating = false, submitDisabled = false,
-    reply, ...controls
+    onOpenSources, onAddSource, onSubmit, guidance, generating = false, submitDisabled = false,
+    conversation, onStartOver, ...controls
 }: CreateEntryProps) {
-    function applyExample(value: string) {
+    const applyExample = useEventCallback((value: string) => {
         onPromptChange(value, "example")
         promptRef.current?.focus()
-    }
+    })
 
     function submit() {
         const input = promptRef.current
@@ -71,58 +73,65 @@ export function CreateEntry({
     }
 
     return (
-        <div className={cn("relative mx-auto w-full px-4 pb-8 sm:px-6", reply
-            ? "max-w-5xl pt-5 lg:pt-8"
-            : "max-w-[54rem] pt-[clamp(2.5rem,9svh,5rem)] md:pt-[clamp(2rem,14svh,10rem)]")}>
-            {reply ?? <CreationHeading navigation={navigation} guidance={guidance} />}
+        <div className={cn("relative mx-auto w-full", conversation
+            ? "flex h-dvh min-h-0 flex-col"
+            : "max-w-[54rem] px-4 pt-[clamp(2.5rem,9svh,5rem)] pb-8 sm:px-6 md:pt-[clamp(2rem,14svh,10rem)]")}>
+            {conversation ? (
+                <header className="flex h-14 shrink-0 items-center gap-2 px-4 sm:h-16 sm:px-7">
+                    {navigation}
+                    <h1 className="text-base font-semibold text-primary sm:text-section-title">新建工作台</h1>
+                    <Button type="button" variant="ghost" size="sm" disabled={generating}
+                        className="ml-auto rounded-full px-3 text-body text-primary" onClick={onStartOver}>
+                        <SquarePen aria-hidden="true" />新对话
+                    </Button>
+                </header>
+            ) : <CreationHeading navigation={navigation} guidance={guidance} />}
+            {conversation}
+            <div className={conversation ? "mx-auto w-full max-w-[54rem] shrink-0 px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6 sm:pb-5" : undefined}>
+                <section
+                    className={cn("@container rounded-[1.4rem] border bg-card px-3 pt-4 pb-3 shadow-raised transition-colors has-[textarea:focus]:border-primary/50 sm:px-4 sm:pt-5 sm:pb-4",
+                        conversation && "max-h-[45dvh] overflow-y-auto pb-2.5 sm:pt-4 sm:pb-3")}
+                    aria-labelledby="create-prompt-label"
+                >
+                    <label id="create-prompt-label" htmlFor="create-prompt" className="sr-only">描述你想完成的业务任务</label>
+                    <textarea
+                        id="create-prompt"
+                        ref={promptRef}
+                        value={generating && conversation ? "" : promptValue}
+                        readOnly={generating}
+                        onChange={(event) => onPromptChange(event.target.value, "input")}
+                        onKeyDown={(event) => handlePromptKey(event, submit)}
+                        rows={conversation ? 1 : 3}
+                        placeholder={generating ? "正在处理…" : conversation ? "继续提问…" : "例如，本周每天有多少人注册？"}
+                        aria-invalid={feedback?.action === "prompt"}
+                        aria-describedby={feedback?.action === "prompt" ? "create-prompt-feedback" : undefined}
+                        enterKeyHint="send"
+                        aria-keyshortcuts="Enter"
+                        className={cn("block w-full resize-none bg-transparent px-1.5 text-base leading-relaxed text-foreground caret-primary outline-none field-sizing-content placeholder:text-muted-foreground sm:px-2",
+                            conversation ? "min-h-8 max-h-[min(8rem,20dvh)]" : "min-h-20 max-h-64 sm:min-h-24")}
+                    />
+                    {selection}
+                    {feedback && <EntryFeedback feedback={feedback} onOpenSources={onOpenSources} onAddSource={onAddSource} />}
 
-            <section
-                className={cn("@container rounded-2xl border bg-card px-3 pt-4 pb-3 shadow-raised transition-colors has-[textarea:focus]:border-primary/65 sm:px-4 sm:pt-5 sm:pb-4",
-                    reply && "sticky bottom-2 z-10 mt-4 max-h-[calc(100dvh-5rem)] overflow-y-auto")}
-                aria-labelledby="create-prompt-label"
-            >
-                <label id="create-prompt-label" htmlFor="create-prompt" className="sr-only">描述你想完成的业务任务</label>
-                <textarea
-                    id="create-prompt"
-                    ref={promptRef}
-                    value={promptValue}
-                    readOnly={generating}
-                    onChange={(event) => onPromptChange(event.target.value, "input")}
-                    onKeyDown={(event) => handlePromptKey(event, submit)}
-                    rows={reply ? 1 : 3}
-                    placeholder={reply ? "继续提问，或说明想怎样使用这些数据…" : "例如，本周每天有多少人注册？"}
-                    aria-invalid={feedback?.action === "prompt"}
-                    aria-describedby={feedback?.action === "prompt" ? "create-prompt-feedback" : undefined}
-                    enterKeyHint="send"
-                    aria-keyshortcuts="Enter"
-                    className={cn("block w-full resize-none bg-transparent px-1.5 text-base leading-relaxed text-foreground caret-primary outline-none field-sizing-content placeholder:text-muted-foreground sm:px-2",
-                        reply ? "min-h-10 max-h-24" : "min-h-20 max-h-64 sm:min-h-24")}
-                />
-                {selection}
-                {feedback && <EntryFeedback feedback={feedback} onOpenSources={onOpenSources} onAddSource={onAddSource} />}
-
-                <EntryCommands
-                    {...controls}
-                    generating={generating}
-                    onOpenSources={onOpenSources}
-                    submitDisabled={submitDisabled}
-                    submit={submit}
-                />
-            </section>
-            {!reply && <ExampleScenarios generating={generating} applyExample={applyExample} />}
-            <p className="mx-auto mt-5 flex w-fit items-start justify-center gap-1.5 text-label leading-relaxed text-muted-foreground">
-                <Lock className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-                <span className="text-balance">{contextNote}</span>
-            </p>
+                    <EntryCommands
+                        {...controls}
+                        generating={generating}
+                        onOpenSources={onOpenSources}
+                        submitDisabled={submitDisabled}
+                        submit={submit}
+                    />
+                </section>
+                {!conversation && <ExampleScenarios generating={generating} applyExample={applyExample} />}
+            </div>
         </div>
     )
 }
 
 function EntryCommands({
     generating, submitDisabled = false, retry, submit, onCancel,
-    onOpenSources, selectedSources, allSources, sourceStatus, modelControl, apiControl,
+    onOpenSources, selectedSources, allSources, sourceStatus, modelControl, apiControl, contextNote,
 }: Pick<CreateEntryProps, "generating" | "submitDisabled" | "retry" | "onCancel" | "onOpenSources" |
-    "selectedSources" | "allSources" | "sourceStatus" | "modelControl" | "apiControl"> & {
+    "selectedSources" | "allSources" | "sourceStatus" | "modelControl" | "apiControl" | "contextNote"> & {
     submit: () => void
 }) {
     const label = generating ? "取消请求" : retry ? "重试本次请求" : "发送"
@@ -137,7 +146,12 @@ function EntryCommands({
                 sourceStatus={sourceStatus}
             />
             <span aria-hidden className="hidden h-4 w-px bg-border @sm:block" />
-            {modelControl}
+            <div className="flex min-w-24 flex-1 items-center gap-1">
+                {modelControl}
+                <span title={contextNote} role="img" aria-label={contextNote} className="grid size-9 shrink-0 place-items-center text-muted-foreground">
+                    <Info className="size-4" aria-hidden="true" />
+                </span>
+            </div>
             {apiControl}
             <Button type="button" size="icon" className="ml-auto size-10 rounded-full"
                 onClick={generating ? onCancel : submit} disabled={!generating && submitDisabled}
@@ -166,7 +180,7 @@ function EntrySourceButton({
             type="button"
             variant="ghost"
             size="lg"
-            className="min-w-0 max-w-[42%] gap-1 px-1 text-primary @sm:max-w-48 @sm:gap-1.5 @sm:px-2"
+            className="min-w-0 max-w-[38%] gap-1 px-1 text-primary @sm:max-w-48 @sm:gap-1.5 @sm:px-2"
             onClick={onOpenSources}
             disabled={generating}
             aria-haspopup="dialog"

@@ -112,7 +112,7 @@ test("no subview request may omit the point, use another owner or pass its selec
     for (const draft of [false, true]) {
         for (const params of [
             {}, { link: { ...link, componentId: list.id } }, { link: { ...link, controls: { unknown: 1 } } },
-            { link: { ...link, value: "2026-02-31" } }, { link: { ...link, chart: { from: "2026-01-02", to: "2026-01-03" } } },
+            { link: { ...link, value: "2026-02-31" } }, { link: { ...link, chart: { range: { type: "fixed", from: "2026-01-02", to: "2026-01-03" } } } },
         ]) {
             for (const response of [
                 await read(child.id, params, draft), await read(child.id, params, draft, true),

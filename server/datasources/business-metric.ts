@@ -52,13 +52,14 @@ export function validateBusinessRules(schema: DatasourceSchema, preferences: Dat
     }
 }
 
-function checkedMetric(query: WorkspaceQuery, definitions: BusinessRule[], controls?: readonly { field: string }[]) {
+function checkedMetric(query: WorkspaceQuery, definitions: BusinessRule[], controls?: readonly { field: string }[], periodField?: string) {
     const rule = definitions.find(item => item.id === query.metricId)
     if (!rule?.metric) unavailable()
     const daily = !!query.timeBucket
     if (daily && !rule.metric.timeField) unavailable()
     const expected = buildMetricQuery(rule, query.datasourceId, query.id, daily)
     const filters = rule.metric.filters
+    if (periodField && (rule.metric.timeField !== periodField || filters.some(f => f.field === periodField))) unavailable()
     if (query.table !== expected.table || query.api || query.sql || query.lookup || query.distinct ||
         !isDeepStrictEqual(expected.aggregates, query.aggregates) || !isDeepStrictEqual(expected.fields, query.fields) ||
         !isDeepStrictEqual(expected.timeBucket, query.timeBucket) || !isDeepStrictEqual(expected.groupBy, query.groupBy) ||
@@ -71,9 +72,9 @@ function checkedMetric(query: WorkspaceQuery, definitions: BusinessRule[], contr
 
 export function metricBinding(schema: SchemaRead, preferences: DatasourcePreferences, engine: DatasourceEngine) {
     let definitions: BusinessRule[] | undefined
-    return (query: WorkspaceQuery, controls?: readonly { field: string }[]) => {
+    return (query: WorkspaceQuery, controls?: readonly { field: string }[], periodField?: string) => {
         definitions ??= availableMetrics(schema, preferences, engine)
-        return checkedMetric(query, definitions, controls).length
+        return checkedMetric(query, definitions, controls, periodField).length
     }
 }
 

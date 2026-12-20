@@ -13,6 +13,7 @@ function bindingFailure(error: ReadError) {
     // Keep the specific validation and binding instructions supplied by the workspace service.
     switch (error.code) {
         case "file_relation_unavailable":
+        case "mysql_time_zone_unavailable":
         case "workspace_relation_unavailable":
         case "workspace_invalid_rows_binding":
         case "workspace_action_unavailable":

@@ -1,7 +1,8 @@
-import { useState } from "react"
+import { useCallback, useState } from "react"
+import { useEventCallback } from "@/components/ui/use-event-callback"
 import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
+import { RowCheckbox, SelectionCheckbox } from "./row-checkbox"
 import { CopySelection } from "./copy-selection"
 import type { CopyOptions } from "./copy-text"
 
@@ -33,29 +34,29 @@ export function usePageSelection(copy: CopyOptions, ready: boolean, linear = tru
             ? { ...picked, scope, page: rows } : undefined)
     }
     const selected = ready && picked?.page === rows ? picked.indexes : []
+    const toggle = useEventCallback((index: number, shift: boolean) => {
+        const indexes = toggleRows(selected, index, linear && shift ? picked?.anchor : undefined)
+        setPicked({ scope, page: rows, indexes, anchor: index })
+    })
     const all = rows.map((_, i) => i)
+    const checked = new Set(selected)
+    const cell = useCallback((index: number, selected: boolean) => (
+        <RowCheckbox index={index} disabled={!ready} checked={selected} toggle={toggle} />
+    ), [ready, toggle])
     return {
-        selected,
+        selected, checked, cell,
         header: (
-            <Checkbox
-                className="mx-auto aria-[checked=mixed]:before:h-0.5 aria-[checked=mixed]:before:w-2 aria-[checked=mixed]:before:bg-current aria-[checked=mixed]:[&>span]:hidden"
+            <SelectionCheckbox
                 aria-label="选择本页全部行" disabled={!ready || !rows.length}
                 checked={rows.length > 0 && selected.length === rows.length}
                 indeterminate={selected.length > 0 && selected.length < rows.length}
                 onCheckedChange={(checked) => setPicked({ scope, page: rows, indexes: checked ? all : [] })} />
         ),
-        cell: (_row: WorkspaceQueryRow, index: number) => (
-            <Checkbox className="mx-auto" aria-label={`选择第 ${index + 1} 行`} disabled={!ready}
-                checked={selected.includes(index)} onClick={(event) => {
-                    const indexes = toggleRows(selected, index, linear && event.shiftKey ? picked?.anchor : undefined)
-                    setPicked({ scope, page: rows, indexes, anchor: index })
-                }} />
-        ),
         bar: selected.length > 0 && (
             <div className="flex flex-wrap items-center gap-2 border-t bg-muted/40 px-3 py-1 text-xs">
                 <span role="status">本页已选 {selected.length} / {rows.length} 行</span>
                 <CopySelection options={copy} selected={selected} />
-                <Button size="xs" variant="ghost" onClick={() => setPicked({ scope, page: rows, indexes: all.filter((n) => !selected.includes(n)) })}>
+                <Button size="xs" variant="ghost" onClick={() => setPicked({ scope, page: rows, indexes: all.filter((n) => !checked.has(n)) })}>
                     反选
                 </Button>
                 <Button size="xs" variant="ghost" onClick={() => setPicked(undefined)}>清空选择</Button>

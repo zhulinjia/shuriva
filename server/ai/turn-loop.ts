@@ -6,7 +6,7 @@ import { workspaceOperationsSchema } from "../workspaces/editing/schemas/operati
 import type { Candidates } from "./candidates.js"
 import type { PendingDisplay } from "./display-edit.js"
 import type { DisplayReferences } from "./display-scope.js"
-import type { WorkspaceDraftDiagnostic } from "./draft-validation.js"
+import type { DraftRequest, WorkspaceDraftDiagnostic } from "./draft-validation.js"
 import type { AssistantEvidence } from "./evidence.js"
 import { aiFailure, MissingModelStep } from "./failure.js"
 import type { GenerationScope } from "./generation-sources.js"
@@ -17,10 +17,12 @@ import type { WorkspaceToolEvent, WorkspaceToolResult } from "./tools/types.js"
 import type { TransformPlan } from "./transform-plan.js"
 import { targetQuestion } from "./targeted-edit.js"
 import { nextStep, prepareTurn } from "./turn-planning.js"
+import { reviewQuestion, type QuestionFeedback } from "./turn-questions.js"
 import { reviewProposal } from "./turn-proposals.js"
 import { metadataRead, reuseRead, TurnReads, type ReadDecision } from "./turn-reads.js"
-import { matchesCorrection, prepareQueryCorrection, recheckMissingPages, reviewDraftFailure, type DraftRepair } from "./turn-repair.js"
+import { correctedStep, prepareQueryCorrection, recheckMissingPages, reviewDraftFailure, type TurnRepair } from "./turn-repair.js"
 import { TurnResults } from "./turn-results.js"
+import { prepareFieldCorrection } from "./field-correction.js"
 import type { WorkspaceModel } from "./workspace-model.js"
 import type { WorkspaceTools } from "./workspace-tools.js"
 
@@ -35,14 +37,14 @@ export type TurnOptions = {
     onStage?(stage: AssistantError["stage"]): void
     onModel?(model: string): void
     onToolEvent?(event: WorkspaceToolEvent): void
-    onDraftRejected?(diagnostics: readonly WorkspaceDraftDiagnostic[]): void
+    onDraftRejected?(diagnostics: readonly WorkspaceDraftDiagnostic[], rule?: import("../../shared/schemas/assistant-trace.js").DraftRule): void
     onUsage?(usage: TurnUsage): void
 }
 
 export type Turn = {
     model: WorkspaceModel
     tools: WorkspaceTools
-    context: object
+    context: DraftRequest
     planning?: object
     focusedOwner?: string
     targetId?: string
@@ -71,9 +73,9 @@ type Progress = {
     previous?: Call
     sqlReview?: AssistantBlock
     retryStepAt?: number
+    questionFeedback?: QuestionFeedback
     redirectAt?: number
-    repair?: DraftRepair
-    correction?: Record<string, unknown>
+    repair?: TurnRepair
 }
 
 // A layout-only draft has no new data to explain. Return the checked draft
@@ -85,17 +87,22 @@ function layoutOnly(candidate: unknown) {
 
 async function selectStep(turn: Turn, progress: Progress, index: number): Promise<ModelStep | AssistantBlock[] | undefined> {
     const { context, scope, tools, check, signal, usage, candidates } = turn
-    const { editPlan, results, reads, onlySource, canEdit, repair, correction, retryStepAt, redirectAt } = progress
+    const { editPlan, results, reads, onlySource, canEdit, repair, retryStepAt, redirectAt } = progress
+    const prompt = {
+        ...context, ...(editPlan && { editPlan }), ...(candidates.remainingPlan && { remainingOperationsOnly: true }),
+        results: results.observations(),
+    }
+    if (repair) return correctedStep(turn, prompt, repair)
     try {
         const decision = progress.pending.shift() ?? await nextStep(turn, {
-            ...context, ...(editPlan && { editPlan }), ...(candidates.remainingPlan && { remainingOperationsOnly: true }),
-            results: results.observations(), repair, queryCorrection: correction && "invalid_arguments",
-            ...(!repair && !correction && reads.prompt(MAX_SENDS - Math.max(index - 1, usage.requests), tools.remainingCalls, canEdit, !!candidates.accepted)),
+            ...prompt,
+            ...reads.prompt(MAX_SENDS - Math.max(index - 1, usage.requests), tools.remainingCalls, canEdit, !!candidates.accepted),
             ...(retryStepAt === index && { missingStep: true }),
+            ...(progress.questionFeedback?.at === index && { invalidQuestion: progress.questionFeedback.message }),
             ...(redirectAt === index && { checkDestination: true }),
-        }, undefined, repair ? { tool: "propose_workspace", mode: repair.mode } : correction ? { tool: "query_dataset" } : undefined)
+        })
         if (decision.kind === "metadata") {
-            if (correction || repair || candidates.accepted ||
+            if (candidates.accepted ||
                 decision.calls.some(({ tool }) => !Object.hasOwn(tools.tools, tool))) throw aiFailure("ai_invalid_tool_call")
             const pending = reads.pending(decision.calls, onlySource)
             if (pending.length > tools.remainingCalls || index + pending.length > MAX_SENDS) throw aiFailure("ai_tool_budget_exhausted")
@@ -106,13 +113,13 @@ async function selectStep(turn: Turn, progress: Progress, index: number): Promis
     } catch (error) {
         const malformedEdit = canEdit && error instanceof ServiceError && error.reason === "ai_invalid_response"
         if (editPlan && editPlan.actions[0]?.kind !== "other" && retryStepAt && !candidates.accepted &&
-            !repair && !correction && (error instanceof MissingModelStep || malformedEdit)) {
+            (error instanceof MissingModelStep || malformedEdit)) {
             await scope.assertStructureCurrent(signal)
             check()
             turn.options.record?.({ kind: "decision", reason: "missing_step" })
             return [{ kind: "question", text: "连续两次未收到有效的编辑方案，工作台未修改。请确认具体目标，或换个模型再试。", options: [] }]
         }
-        if (!(error instanceof MissingModelStep || malformedEdit) || retryStepAt || candidates.accepted || repair || correction ||
+        if (!(error instanceof MissingModelStep || malformedEdit) || retryStepAt || candidates.accepted ||
             index >= MAX_SENDS || usage.requests >= MAX_SENDS) throw error
         check()
         await scope.assertStructureCurrent(signal)
@@ -140,12 +147,12 @@ async function finishTurn(turn: Turn, { editPlan, results }: Progress,
 
 function needsDestination(turn: Turn, progress: Progress, { tool, args }: Call) {
     const { candidates, context } = turn
-    const { canEdit, editPlan, correction, repair, reads } = progress
+    const { canEdit, editPlan, repair, reads } = progress
     // A selected table can be used to extend an existing workspace even
     // when the tool cannot see any of its current components.
     // A standalone query is terminal and cannot be used as an intermediate probe.
     const plannedEdit = editPlan && editPlan.actions[0]?.kind !== "other"
-    return canEdit && !candidates.accepted && !repair && !correction && (plannedEdit || args.independent !== true) &&
+    return canEdit && !candidates.accepted && !repair && (plannedEdit || args.independent !== true) &&
         (tool === "query_dataset" || (tool === "propose_workspace" && args.mode === "create")) &&
         (plannedEdit || reads.inspectedWorkspace || "insertion" in context || "continuingEdit" in context)
 }
@@ -210,21 +217,29 @@ type CallContext = {
 async function handleResult(turn: Turn, progress: Progress, index: number, step: Call, result: WorkspaceToolResult<unknown>,
     { read, terminalEdit, plannedDraft, liveEdit }: CallContext): Promise<AssistantBlock[] | undefined> {
     const { tool, args } = step
-    const { editPlan, repair, correction, results, reads } = progress
+    const { editPlan, repair, results, reads } = progress
     const { scope, tools, check, signal, usage, candidates, options: { onStage, session }, evidence } = turn
     if (!result.ok && result.code === "invalid_draft" && tool === "propose_workspace" &&
-        args.mode === "operations" && !repair && !correction && usage.repair === "none") {
+        args.mode === "operations" && usage.repair === "none") {
         const pages = result.issues?.[0]?.missingPages
         if (pages?.length) result = await recheckMissingPages(turn, step, pages)
     }
-    if (!result.ok && tool === "query_dataset" && !correction && (result.code === "invalid_input" || result.code === "scope_restricted")) {
-        const missingEvidence = result.code === "scope_restricted"
-        turn.options.record?.({ kind: "decision", reason: "correction" })
-        progress.correction = await prepareQueryCorrection(turn, args, index, results)
-        if (!missingEvidence) return
-        // The entire plan is valid. Only server-side evidence was missing, so never ask the model to rewrite it.
+    if (!result.ok && usage.repair === "none" && tool === "propose_workspace" && result.code === "invalid_draft" &&
+        result.issues?.length && result.issues.every(issue => issue.code === "invalid_document" && !issue.repairable)) {
+        const correction = await prepareFieldCorrection(turn, step, index)
+        if (correction) {
+            progress.repair = { kind: "fields", correction }
+            return
+        }
+    }
+    if (!result.ok && tool === "query_dataset" && !repair && (result.code === "invalid_input" || result.code === "scope_restricted")) {
+        const next = await prepareQueryCorrection(turn, step, index, results)
+        if (next.kind !== "execute") {
+            progress.repair = next
+            return
+        }
         check()
-        result = tools.run(tool, args)
+        result = tools.run(tool, next.args)
     }
     if (!result.ok) {
         if (result.code === "invalid_draft") {
@@ -234,11 +249,11 @@ async function handleResult(turn: Turn, progress: Progress, index: number, step:
                 return [targetQuestion()]
             }
             const outcome = await reviewDraftFailure(turn, {
-                step, issues: result.issues ?? [], editPlan, repair, index, terminalEdit,
+                step, issues: result.issues ?? [], editPlan, index, terminalEdit,
             })
             if (Array.isArray(outcome)) return outcome
             turn.options.record?.({ kind: "decision", reason: "repair" })
-            progress.repair = outcome
+            progress.repair = { kind: "draft", feedback: outcome }
             usage.repair = "attempted"
             return
         }
@@ -247,7 +262,7 @@ async function handleResult(turn: Turn, progress: Progress, index: number, step:
         throw aiFailure("ai_invalid_tool_call")
     }
     const layoutDraft = tool === "propose_workspace" && args.mode === "operations" && !terminalEdit && layoutOnly(args.candidate)
-    if (tool === "query_dataset" || terminalEdit || layoutDraft) {
+    if (tool === "query_dataset" || terminalEdit || layoutDraft || repair?.kind === "fields") {
         onStage?.("delivery")
         await scope.assertStructureCurrent(signal)
         check()
@@ -284,15 +299,15 @@ export async function runTurn(turn: Turn): Promise<AssistantBlock[]> {
     for (let index = 1; index <= MAX_SENDS; index++) {
         check()
         onStage?.("model")
-        const step = await selectStep(turn, progress, index)
+        let step = await selectStep(turn, progress, index)
         if (!step) continue
         if (Array.isArray(step)) return step
-        const { correction, repair } = progress
-        if (correction && !matchesCorrection(step, correction)) throw aiFailure("ai_invalid_tool_call")
-        if (repair && (step.kind !== "call" || step.tool !== "propose_workspace" || step.args.mode !== repair.mode || step.args.presentation !== repair.presentation)) {
-            throw aiFailure("ai_invalid_workspace")
+        if (step.kind === "finish") {
+            const decision = reviewQuestion(turn, step, index, progress)
+            if (!decision) return finishTurn(turn, progress, step)
+            if (decision === "retry") continue
+            step = decision
         }
-        if (step.kind === "finish") return finishTurn(turn, progress, step)
         if (needsDestination(turn, progress, step)) {
             await scope.assertStructureCurrent(signal)
             check()

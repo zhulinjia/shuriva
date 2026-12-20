@@ -1,3 +1,6 @@
+import { chartTimeUnits, isClockClip, isClockUnit } from "../time-grain.js"
+import { usesClock } from "../calendar-days.js"
+import { anchorSchema, comparisonModeSchema, clockClipSchema, dateClipSchema, timeRangeSchema } from "./time-range.js"
 import { apiBindingSchema } from "./api-source.js"
 import { z } from "zod"
 import { uuidSchema } from "./identifiers.js"
@@ -42,8 +45,8 @@ const storedQuerySchema = z
         groupBy: z.array(identifier).min(1).max(16).optional(),
         aggregates: z.array(aggregateSchema).min(1).max(16).optional(),
         having: fixedFiltersSchema.optional().describe("聚合筛选，field 使用聚合别名。"),
-        timeBucket: z.strictObject({ field: identifier, as: identifier, unit: z.literal("day") }).optional()
-            .describe("按日期聚合时，field 为时间原列，as 为日期输出名。groupBy、fields、排序和图表横轴均引用日期输出名。"),
+        timeBucket: z.strictObject({ field: identifier, as: identifier, unit: z.enum(chartTimeUnits).optional() }).optional()
+            .describe("按时间聚合，field 为原列，as 为分组输出名，groupBy、fields、排序和横轴均引用 as。省略 unit 时按同字段时段自适应，无时段则按日。图表用组件 time 设置范围与粒度。"),
         lookup: z.strictObject({
             relationId: uuidSchema,
             fields: z.array(z.strictObject({ field: identifier, as: identifier })).min(1).max(WORKSPACE_QUERY_FIELD_LIMIT),
@@ -120,16 +123,24 @@ const runtimeValueSchema = z.union([
 ])
 
 // Only the bound chart can override its grouping. No field names or expressions come from the request.
-export const chartTimeUnits = ["hour", "day", "week", "month", "quarter", "year"] as const
-export type ChartTimeUnit = typeof chartTimeUnits[number]
-const chartDate = z.iso.date().refine((value) => !value.startsWith("0000-"))
+export { chartTimeUnits, type ChartTimeUnit } from "../time-grain.js"
 export const chartQueryParamsSchema = z.strictObject({
-    from: chartDate.optional(),
-    to: chartDate.optional(),
+    range: timeRangeSchema.optional(),
     unit: z.enum(chartTimeUnits).optional(),
-}).refine(({ from, to, unit }) => from === undefined && to === undefined
-    ? unit !== undefined
-    : from !== undefined && to !== undefined && from <= to, "请指定时间粒度或完整、有效的日期区间。")
+    anchor: anchorSchema.optional(),
+    clip: z.union([dateClipSchema, clockClipSchema]).optional(),
+    targetPoints: z.int().min(8).max(120).optional(),
+    compare: comparisonModeSchema.optional(),
+}).refine(({ range, unit }) => !!range || !!unit, "请指定时间粒度或有效区间。")
+    .refine(({ range, unit, targetPoints }) => targetPoints === undefined || !!range && !unit, "仅自动粒度接受目标点数。")
+    .refine(({ range, unit, anchor, clip, compare }) => {
+        if (!range) return anchor === undefined && !clip && !compare
+        const clockClip = isClockClip(clip)
+        const precise = usesClock(range)
+        if (clip && !clockClip && !precise) return false
+        if (anchor === undefined) return (!compare && !clip) || (clockClip && range.type === "fixed")
+        return precise || clockClip || !unit || isClockUnit(unit) || !!compare
+    }, "请使用原图时段、粒度和基准时刻。")
 export type ChartQueryParams = z.infer<typeof chartQueryParamsSchema>
 
 export const chartLinkParamsSchema = z.strictObject({
@@ -138,7 +149,7 @@ export const chartLinkParamsSchema = z.strictObject({
     value: z.union([z.string().max(4000), z.number().finite(), z.boolean()]).refine((value) =>
         typeof value === "boolean" || (typeof value === "number" && !Number.isInteger(value)) || isSelectableRowKey(value),
     "图表分组值无法无损识别。"),
-    chart: chartQueryParamsSchema.optional(),
+    chart: chartQueryParamsSchema.refine(chart => !chart.compare, "请选择主图的数据点。").optional(),
 })
 export type ChartLinkParams = z.infer<typeof chartLinkParamsSchema>
 

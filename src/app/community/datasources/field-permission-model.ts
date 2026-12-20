@@ -90,7 +90,7 @@ export function changeFieldAi(value: DatasourcePreferences, table: string, names
         ...(changes.size && { access: changeFields(value.access, table, changes) }) }
 }
 
-export function fieldContext(table: DatasourceTable, preferences: DatasourcePreferences, stale: boolean) {
+export function fieldContext(table: DatasourceTable, preferences: Pick<DatasourcePreferences, "access" | "aiScope">, stale: boolean) {
     const { access, aiScope } = preferences
     const selected = aiFieldSelection(aiScope)
     const rule = tablePolicy(access, table.name)

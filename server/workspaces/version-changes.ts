@@ -1,3 +1,5 @@
+import { grainLabels } from "../../shared/time-grain.js"
+import { rangeKey, rangeLabel } from "../../shared/calendar-days.js"
 import { operationChanges, queryBindingChange } from "../../shared/workspace-binding-changes.js"
 import { subviewOf } from "../../shared/workspace-subviews.js"
 import { describeLayoutChange } from "../../shared/workspace-layout.js"
@@ -18,7 +20,8 @@ const actions = { "file.export": "导出当前页", "refund.request": "申请退
 // Only short, plain display names and field names belong in the version list.
 export function versionLabel(value: string): string {
     const name = value.trim()
-    if (!/^[\p{L}\p{M}\p{N} _.,，。·—–（）【】、%％/+&-]+$/u.test(name) ||
+    // A copied label can repeat a fixed window even after its bounds are stripped.
+    if (/\d{4}\s*[-/年]\s*\d{1,2}\s*[-/月]\s*\d{1,2}/u.test(name.normalize("NFKC")) || !/^[\p{L}\p{M}\p{N} _.,，。·—–（）【】、%％/+&-]+$/u.test(name) ||
         /[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}|[a-z0-9_-]{32,}/i.test(name) ||
         /\b(?:sk|pk|ghp|github_pat|xox[baprs])[-_]|bearer\s|api[_ -]?key|secret|password|token|密钥|口令|密码/i.test(name)) {
         return "已隐藏名称"
@@ -116,14 +119,10 @@ function tableChanges(before: Table, after: Table, oldFields: string[], newField
 
 function chartTimeChanges(before: ChartTime | undefined, after: ChartTime | undefined, report: Report) {
     if (same(before, after)) return
-    const ranges = {
-        all: "全部时间", today: "今天", yesterday: "昨天", last7: "最近 7 天", last30: "最近 30 天", last90: "最近 90 天",
-        thisWeek: "本周", thisMonth: "本月", thisQuarter: "本季度", thisYear: "今年", custom: "自定义区间",
+    if (rangeKey(before?.range) !== rangeKey(after?.range)) {
+        report(after?.range?.type === "fixed" ? "调整了自定义时间范围" : "时间范围改为" + rangeLabel(after?.range))
     }
-    const units = { hour: "小时", day: "日", week: "周", month: "月", quarter: "季度", year: "年" }
-    if (before?.range !== after?.range) report(after ? "时间范围改为" + ranges[after.range] : "恢复默认时间范围")
-    else if (before?.from !== after?.from || before?.to !== after?.to) report("调整了自定义时间范围")
-    if (before?.unit !== after?.unit) report("时间粒度改为按" + units[after?.unit ?? "day"] + "统计")
+    if (before?.unit !== after?.unit) report(after?.unit ? "时间粒度改为按" + grainLabels[after.unit] + "统计" : "时间粒度改为自动")
     if (before?.fill !== after?.fill) report(after?.fill === "zero" ? "缺失时段改为补零" : "缺失时段改为留空")
 }
 
@@ -222,6 +221,10 @@ function componentChanges(before: Component, after: Component, report: Report) {
         !same("rowFrom" in before && before.rowFrom, "rowFrom" in after && after.rowFrom)) report("调整了详情关联")
     if (before.type === "chart" && after.type === "chart") {
         chartChanges(before, after, report)
+    }
+    if (before.period || after.period) {
+        if (before.period?.field !== after.period?.field && after.period) report("时间字段改为" + versionLabel(after.period.field))
+        chartTimeChanges(before.period, after.period, report)
     }
     if (before.type === "count" && after.type === "count") {
         if (!same(before.display, after.display)) report("调整了计数卡的显示设置")

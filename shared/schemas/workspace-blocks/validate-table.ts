@@ -42,7 +42,7 @@ export function validateTableDisplay(component: Table, query: WorkspaceQuery, pa
     if (component.columns?.some(({ field }) => !query.fields.includes(field))) {
         context.addIssue({ code: "custom", path: [...path, "columns"], message: "列展示只能绑定该表格已有的查询输出字段。" })
     }
-    if (!validateViewReferences(component.views, query.fields, reservedConditions(reservedConditions(query.filters.length + linkConditions, component.pageFilters), component.controls))) {
+    if (!validateViewReferences(component.views, query.fields, reservedConditions(reservedConditions(query.filters.length + linkConditions + (component.period ? 2 : 0), component.pageFilters), component.controls))) {
         context.addIssue({ code: "custom", path: [...path, "views"], message: "请检查视图中的列和筛选范围。" })
     }
     if (component.columns) {

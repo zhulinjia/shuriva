@@ -1,4 +1,5 @@
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
+import { localDay, usesClock } from "../../shared/calendar-days.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { QueryResultMode, QueryRow } from "../datasources/contracts.js"
 import type { WorkspaceSources } from "./runtime.js"
@@ -69,10 +70,17 @@ export class SharedReads implements WorkspaceSources {
         const id = query.datasourceId
         if (this.getPublic(id)?.engine === "file") return this.#sources.execute(query, mode, options)
         const prepared = options.prepared ?? { id, schema: await this.describe(id, options.signal) }
+        // Anchored navigation already carries its reference instant in the request key.
+        const ranges = [options.period?.range, options.parent?.period?.range, options.link?.period?.range,
+            options.chart?.anchor === undefined && options.chart?.range,
+            options.link?.params.chart?.anchor === undefined && options.link?.params.chart?.range]
+        const evaluatedAt = options.evaluatedAt ?? Date.now()
+        const clock = ranges.some(range => range && usesClock(range)) ? evaluatedAt
+            : ranges.some(Boolean) ? localDay(new Date(evaluatedAt)) : undefined
         const key = JSON.stringify([
             query, mode, options.pageInfo, options.rowIdentity, options.parent, options.table, options.chart, options.link,
-            prepared.schema.preferences.revision,
+            options.period, clock, options.metricOwner, prepared.schema.preferences.revision,
         ])
-        return this.#rows.read(key, options.signal, (signal) => this.#sources.execute(query, mode, { ...options, prepared, signal }))
+        return this.#rows.read(key, options.signal, (signal) => this.#sources.execute(query, mode, { ...options, prepared, signal, evaluatedAt }))
     }
 }

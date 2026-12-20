@@ -13,10 +13,10 @@ type CountCapability = { description: string; displays: { type: string; descript
 export const workspaceBlockCapabilities = {
     table: `展示绑定查询的记录，支持排序和分页。recordView 可按列表、卡片、时间线、树形、看板、日历、透视表、本页洞察或阈值预警呈现。独立普通表的 form 可配置增删改入口，每次必须预检和人工确认。columns 可为输出字段设置 label 表头及 ${tableColumnFormats.join("、")} 格式。布局字段 width(64–800)、pin(left/right/none)、hidden、order(0–99)、wrap、align(left/center/right)、group、hint。保留至少一列原始字段可见。用 table.columns 编辑列展示，追加查询字段须单独提交，调整排序或每页条数用 replace。`,
     detail: "默认展示绑定查询的首条记录。可通过行绑定打开所选记录，用 sections 分组并设置显示名和格式。",
-    metric: "展示查询首行的字段值，包括汇总值。kpi 提供进度、基准对比和预警。专属明细通过子视图打开。valueFormat 设置数值或日期格式。fieldLabels 设置统计字段显示名，不改变 field。",
-    chart: `支持${Object.values(chartTypeNames).join("、")}。xField 为横轴，yField 为主指标，series 可绑定同一查询的 1–7 个额外数值指标，或用 splitBy 按另一分组维度拆分主指标。xFormat 设置横轴格式，valueFormat 设置主指标格式。fieldLabels 设置展示字段名称。仅当 xField 为 timeBucket.as 时可用 time 调整时间范围、粒度和缺失值处理。`,
+    metric: "展示查询首行的字段值，包括汇总值。period 按源字段限定本卡的时间范围。kpi 提供进度、基准对比和预警。专属明细通过子视图打开。valueFormat 设置数值或日期格式。fieldLabels 设置统计字段显示名，不改变 field。",
+    chart: `支持${Object.values(chartTypeNames).join("、")}。xField 为横轴，yField 为主指标，series 可绑定同一查询的 1–7 个额外数值指标，或用 splitBy 按另一分组维度拆分主指标。xFormat 设置横轴格式，valueFormat 设置主指标格式。fieldLabels 设置展示字段名称。仅当 xField 为 timeBucket.as 时可用 time 调整时间范围、粒度和缺失值处理。未指定 time.unit 时按范围自动选择粒度。`,
     count: {
-        description: "统计全部匹配记录。kpi 提供进度、基准对比和预警。专属明细通过子视图打开。卡片 filters 仅限定自身统计范围。",
+        description: "统计全部匹配记录。kpi 提供进度、基准对比和预警。专属明细通过子视图打开。filters 为固定条件，period 按源字段限定时间范围。",
         displays: countDisplayDefinitions.map(({ type, description }) => ({ type, description })),
     },
     placeholder: "说明未支持的能力，无数据绑定。",
@@ -32,15 +32,15 @@ type Definition<K extends BlockType> = {
 }
 
 export const editCapabilities = {
-    table: { operations: [...common, "recordView", "form", "formatField", "displayRule", "columns", "controls", "appendFields", "addView", "addRowDetail"], patch: [...title, "form", "recordView", "columns", "controls"] },
-    metric: { operations: [...common, "kpi", "formatField", "labelFields"], patch: [...title, "kpi", "field", "fieldLabels", "valueFormat"] },
+    table: { operations: [...common, "period", "recordView", "form", "formatField", "displayRule", "columns", "controls", "appendFields", "addView", "addRowDetail"], patch: [...title, "period", "form", "recordView", "columns", "controls"] },
+    metric: { operations: [...common, "kpi", "period", "formatField", "labelFields"], patch: [...title, "kpi", "period", "field", "fieldLabels", "valueFormat"] },
     chart: {
-        operations: [...common, "formatField", "labelFields", "addView", "changeView", "copy", "time", "series", "appearance", "analysis"],
-        patch: [...title, "chartType", "xField", "yField", "fieldLabels", "valueFormat", "xFormat", "time", "series", "splitBy",
+        operations: [...common, "period", "formatField", "labelFields", "addView", "changeView", "copy", "time", "series", "appearance", "analysis"],
+        patch: [...title, "period", "chartType", "xField", "yField", "fieldLabels", "valueFormat", "xFormat", "time", "series", "splitBy",
             "appearance", "analysis"],
     },
-    count: { operations: [...common, "countFilters", "countDisplay", "kpi"], patch: [...title, "kpi", "filters"] },
-    detail: { operations: [...common, "sections"], patch: [...title, "sections"] },
+    count: { operations: [...common, "countFilters", "countDisplay", "kpi", "period"], patch: [...title, "kpi", "period", "filters"] },
+    detail: { operations: [...common, "period", "sections"], patch: [...title, "period", "sections"] },
     placeholder: { operations: ["rename", "move", "resize", "remove"], patch: ["title"] },
 } as const satisfies { [K in BlockType]: Definition<K> }
 
@@ -66,8 +66,12 @@ export function planningCapabilities(items: readonly Block[], document: Workspac
 export function editRestriction(item: Block, operation: EditCapability, document?: WorkspaceDocument) {
     const query = item.type !== "placeholder" && document?.queries.find(q => q.id === item.queryId)
     if (query && query.api && apiRestrictsEdit(operation)) return "api"
-    if (query && query.sql && operation === "pageFilters") return "unsupported"
+    if (operation === "period" && item.type !== "placeholder" && (item.subview || item.type === "detail" && item.rowFrom ||
+        item.type === "chart" && query && query.timeBucket?.as === item.xField)) return "unsupported"
+    if (query && query.sql && (operation === "pageFilters" || operation === "period")) return "unsupported"
     if (item.type === "table") {
+        if (operation === "period" && (item.form?.operations.some(op => op !== "insert") ||
+            document?.actions?.some(a => a.trigger.componentId === item.id && a.operation === "support.note.update"))) return "unsupported"
         if (item.form?.standalone && !["rename", "move", "resize", "remove", "panel", "form"].includes(operation)) return "unsupported"
         if ("rowsFrom" in item && item.rowsFrom && ["addView", "form", "appendFields", "addRowDetail", "move", "panel", "resize"].includes(operation)) return "unsupported"
         if (query && !isPlainRowsQuery(query)) {
@@ -118,7 +122,7 @@ export const editCatalog = {
     chartAppearance: Object.keys(chartAppearanceSchema.shape),
     chartAnalysis: Object.keys(chartAnalysisSchema.shape),
     chartTime: {
-        ranges: chartTimeSchema.shape.range.options,
+        ranges: chartTimeSchema.shape.range.unwrap().options.map(option => option.shape.type.value),
         units: chartTimeSchema.shape.unit.unwrap().options,
         fill: chartTimeSchema.shape.fill.unwrap().options,
     },

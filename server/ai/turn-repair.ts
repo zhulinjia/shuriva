@@ -12,20 +12,48 @@ import type { ModelStep } from "./schemas/model-output.js"
 import { describeStatement } from "./tools/propose-sql.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 import type { Turn } from "./turn-loop.js"
+import { prepareFieldCorrection, type FieldCorrection } from "./field-correction.js"
+import { correctionFields } from "./schemas/field-correction.js"
+import { nextStep } from "./turn-planning.js"
 
-export type DraftRepair = { mode: string; presentation?: "live"; issues: WorkspaceDraftDiagnostic[] }
+type DraftRepair = { mode: string; presentation?: "live"; issues: WorkspaceDraftDiagnostic[] }
+
+// One correction per turn. Only the public instructions for the selected
+// contract are supplied to the provider, never the prior arguments.
+export type TurnRepair =
+    | { kind: "draft"; feedback: DraftRepair }
+    | { kind: "query"; original: Record<string, unknown> }
+    | { kind: "fields"; correction: FieldCorrection }
+
+export async function correctedStep(turn: Turn, prompt: object, repair: TurnRepair) {
+    if (repair.kind === "fields") {
+        const answer = await nextStep(turn, prompt, undefined, { tools: repair.correction.tools })
+        turn.options.onStage?.("validation")
+        if (answer.kind !== "call") throw aiFailure("ai_invalid_workspace")
+        return repair.correction.apply(answer)
+    }
+    if (repair.kind === "query") {
+        const answer = await nextStep(turn, { ...prompt, queryCorrection: "invalid_arguments" }, undefined, { tool: "query_dataset" })
+        if (answer.kind !== "call" || !matchesCorrection(answer, repair.original)) throw aiFailure("ai_invalid_tool_call")
+        return answer
+    }
+    const feedback = repair.feedback
+    const answer = await nextStep(turn, { ...prompt, repair: feedback }, undefined, { tool: "propose_workspace", mode: feedback.mode })
+    if (answer.kind !== "call" || answer.tool !== "propose_workspace" || answer.args.mode !== feedback.mode ||
+        answer.args.presentation !== feedback.presentation) throw aiFailure("ai_invalid_workspace")
+    return answer
+}
 
 type Rejection = {
     step: Extract<ModelStep, { kind: "call" }>
     issues: readonly WorkspaceDraftIssue[]
     editPlan?: EditPlan
-    repair?: DraftRepair
     index: number
     terminalEdit?: boolean
 }
 
 function queryFailure(issues: readonly WorkspaceDraftDiagnostic[]) {
-    const has = (key: string) => issues.some(({ path }) => path.includes(key))
+    const has = (key: WorkspaceDraftDiagnostic["path"][number]) => issues.some(({ path }) => path.includes(key))
     if (has("columns")) return aiFailure("ai_invalid_table_columns")
     if (has("fields")) return aiFailure("ai_query_fields_unavailable")
     if (has("controls")) return aiFailure("ai_query_control_unsupported")
@@ -52,7 +80,7 @@ function freshSelect({ candidates, scope }: Pick<Turn, "candidates" | "scope">, 
 
 export async function reviewDraftFailure(
     turn: Pick<Turn, "tools" | "usage" | "options" | "scope" | "signal" | "check" | "candidates">,
-    { step: { tool, args }, issues, editPlan, repair, index, terminalEdit }: Rejection,
+    { step: { tool, args }, issues, editPlan, index, terminalEdit }: Rejection,
 ): Promise<AssistantBlock[] | DraftRepair> {
     const { scope, check, signal, tools, usage, options } = turn
     if (issues.some(issue => issue.path[0] === "editPlan" && issue.path[1] === "unchanged")) {
@@ -61,7 +89,7 @@ export async function reviewDraftFailure(
         return [{ kind: "text", refs: [], text: "本次设置与当前配置相同，未重复保存。" }]
     }
     const diagnostics = draftDiagnostics(issues)
-    options.onDraftRejected?.(diagnostics)
+    options.onDraftRejected?.(diagnostics, issues[0]?.rule)
     if (editPlan?.actions[0]?.kind === "other" && tool === "propose_workspace" && args.mode === "operations") {
         const batch = workspaceOperationsSchema.safeParse(args.candidate)
         if (batch.success && batch.data.operations.every((op) => op.type === "component.rename")) {
@@ -77,7 +105,7 @@ export async function reviewDraftFailure(
         return [{ kind: "text", refs: [], text: "已有使用相同查询和坐标的同类型图表，未重复添加。需要相同的两张图时，可以要求复制。" }]
     }
     if (issues.some((issue) => issue.path[0] === "editPlan") &&
-        (repair || usage.repair !== "none" || !tools.remainingCalls || Math.max(index, usage.requests) + (terminalEdit ? 1 : 2) > MAX_SENDS)) {
+        (usage.repair !== "none" || !tools.remainingCalls || Math.max(index, usage.requests) + (terminalEdit ? 1 : 2) > MAX_SENDS)) {
         await scope.assertStructureCurrent(signal)
         check()
         options.record?.({ kind: "decision", reason: "validation" })
@@ -98,7 +126,7 @@ export async function reviewDraftFailure(
     if (issues.some(({ code }) => code === "unconfirmed_filter_value")) throw aiFailure("ai_unconfirmed_filter_value")
     if (tool === "query_dataset") throw queryFailure(diagnostics)
     if (diagnostics.some(({ path }) => path.includes("columns"))) throw aiFailure("ai_invalid_table_columns")
-    if (tool !== "propose_workspace" || typeof args.mode !== "string" || repair || !issues.length
+    if (tool !== "propose_workspace" || typeof args.mode !== "string" || usage.repair !== "none" || !issues.length
         || !issues.every((issue) => issue.repairable)) throw aiFailure("ai_invalid_workspace")
     const requiredSends = terminalEdit ? 1 : 2
     if (tools.remainingCalls < 1 || Math.max(index, usage.requests) + requiredSends > MAX_SENDS) {
@@ -109,8 +137,10 @@ export async function reviewDraftFailure(
     return { mode: args.mode, ...(args.presentation === "live" && { presentation: "live" as const }), issues: diagnostics }
 }
 
-/** Only a missing selected target and the display title are repairable. All read semantics must already be valid. */
-export async function prepareQueryCorrection(turn: Turn, args: Record<string, unknown>, index: number, results: TurnResults) {
+/** Check the target and all supplied read constraints before allowing the model to fill omissions. */
+export async function prepareQueryCorrection(turn: Turn, step: Rejection["step"], index: number, results: TurnResults):
+    Promise<TurnRepair | { kind: "execute"; args: Record<string, unknown> }> {
+    const { args } = step
     const { tools, scope, candidates, usage, signal, check } = turn
     if (usage.repair !== "none" || candidates.accepted || !Object.hasOwn(tools.tools, "query_dataset") ||
         !withinToolInputLimit(args) || (args.title !== undefined && typeof args.title !== "string")) {
@@ -118,11 +148,10 @@ export async function prepareQueryCorrection(turn: Turn, args: Record<string, un
     }
     const plan = { ...args }
     delete plan.title
-    if (plan.sourceId === undefined) plan.sourceId = scope.target?.sourceId
-    if (plan.tableName === undefined) plan.tableName = scope.target?.tableName
     const validated = queryDatasetInputSchema.safeParse(plan)
-    if (!validated.success) throw aiFailure("ai_invalid_tool_call")
-    const { sourceId, tableName } = validated.data
+    const { sourceId, tableName } = args
+    if (typeof sourceId !== "string" || typeof tableName !== "string" ||
+        (!validated.success && !correctionFields(step.tool, args, turn.context))) throw aiFailure("ai_invalid_tool_call")
     if (!scope.bindings.has(sourceId) || !scope.getDataset(sourceId, tableName)) throw aiFailure("ai_invalid_tool_call")
     const observed = candidates.evidence.observedColumns(sourceId, tableName)?.size
     if (tools.remainingCalls < (observed ? 1 : 2) || usage.requests >= MAX_SENDS) {
@@ -137,11 +166,23 @@ export async function prepareQueryCorrection(turn: Turn, args: Record<string, un
         if (!description.ok) throw aiFailure(description.code === "output_limit" ? "ai_context_too_large" : "ai_invalid_tool_call")
         results.add({ observation: { ref: "r" + index, tool: "describe_dataset", data: description.data } })
     }
+    // Reading the first metadata page can uniquely resolve missing bindings.
+    // Recompute defaults before spending a model request on any remaining errors.
+    const resolved = observed ? step : tools.resolve(step)
+    const ready = queryDatasetInputSchema.safeParse(resolved.args).success
+    if (!validated.success && !ready) {
+        const correction = await prepareFieldCorrection(turn, resolved, index)
+        if (!correction) throw aiFailure("ai_invalid_tool_call")
+        return { kind: "fields", correction }
+    }
+    turn.options.record?.({ kind: "decision", reason: "correction" })
     usage.repair = "attempted"
-    return plan
+    return ready
+        ? { kind: "execute", args: resolved.args }
+        : { kind: "query", original: plan }
 }
 
-export function matchesCorrection(step: ModelStep, original: Record<string, unknown>) {
+function matchesCorrection(step: ModelStep, original: Record<string, unknown>) {
     if (step.kind !== "call" || step.tool !== "query_dataset") return false
     const plan = { ...step.args }
     delete plan.title

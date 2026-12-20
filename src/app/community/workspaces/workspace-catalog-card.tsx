@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { memo, useState } from "react"
 import { Blocks, Folder, ScrollText, Star, Trash2 } from "lucide-react"
 import type { PublicDatasource } from "@shared/schemas/datasource"
 import type { WorkspaceSummary } from "@shared/schemas/workspace-summary"
@@ -80,7 +80,7 @@ function CardSummary({ workspace, sources, loadingSources }: Pick<CardProps, "wo
     </>
 }
 
-export function WorkspaceCatalogCard({ workspace, sources, loadingSources, onOpen, choose, pending }: CardProps) {
+export const WorkspaceCatalogCard = memo(function WorkspaceCatalogCard({ workspace, sources, loadingSources, onOpen, choose, pending }: CardProps) {
     const [logs, setLogs] = useState<LogModule | "loading" | "failed">()
     async function openLogs() {
         if (logs === "loading") return
@@ -116,4 +116,4 @@ export function WorkspaceCatalogCard({ workspace, sources, loadingSources, onOpe
             {WorkspaceLogs && <WorkspaceLogs id={workspace.id} title={title} close={() => setLogs(undefined)} />}
         </li>
     )
-}
+})

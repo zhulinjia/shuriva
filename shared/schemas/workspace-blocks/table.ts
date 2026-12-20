@@ -1,3 +1,4 @@
+import { periodSchema } from "../time-range.js"
 import { recordViewSchema } from "./record-view.js"
 import { recordFormSchema } from "../database.js"
 import { displayPlanSchema } from "./display-plan.js"
@@ -9,7 +10,7 @@ import { componentTitle, identifier } from "./common.js"
 import { uuidSchema } from "../identifiers.js"
 
 export const tableSchema = z
-    .object({ id: identifier, type: z.literal("table"), title: componentTitle, queryId: identifier })
+    .object({ id: identifier, type: z.literal("table"), title: componentTitle, queryId: identifier, period: periodSchema.optional() })
     .strict()
     .describe("展示绑定查询的记录列表。")
 

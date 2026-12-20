@@ -5,11 +5,12 @@ import { reservedConditions } from "../../shared/schemas/workspace-blocks/table-
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
 import { invalidParams } from "../datasources/filter-values.js"
+import type { Period } from "../../shared/schemas/time-range.js"
 
 type DataComponent = Exclude<WorkspaceDocument["components"][number], { type: "placeholder" }>
 type InteractiveTable = Extract<WorkspaceDocument["components"][number], { type: "table" }>
 type RowBinding = { keyField: string; tableQuery: WorkspaceQuery; linkFilters: number }
-type ParentBinding = { query: WorkspaceQuery; controls?: WorkspaceControl[]; rowsFrom: NonNullable<InteractiveTable["rowsFrom"]> }
+type ParentBinding = { period?: Period; query: WorkspaceQuery; controls?: WorkspaceControl[]; rowsFrom: NonNullable<InteractiveTable["rowsFrom"]> }
 export type ComponentBinding = {
     component: DataComponent
     query: WorkspaceQuery
@@ -18,6 +19,7 @@ export type ComponentBinding = {
     parent?: ParentBinding
     opensPointDetail?: boolean
     conditionCount?: number
+    period?: Period
     metricOwner?: WorkspaceQuery
 }
 
@@ -32,9 +34,10 @@ function boundQuery(document: WorkspaceDocument, queryId: string): WorkspaceQuer
     return query
 }
 
-function bindFilteredQuery(component: DataComponent, query: WorkspaceQuery, reserved: number, controls?: WorkspaceControl[]): ComponentBinding {
+function bindFilteredQuery(component: DataComponent, query: WorkspaceQuery, reserved: number, controls?: WorkspaceControl[],
+    period = component.period): ComponentBinding {
     if ("pageFilters" in component && component.pageFilters) controls = [...(controls ?? []), ...component.pageFilters]
-    const dates = component.type === "chart" && component.time && component.time.range !== "all" ? 2 : 0
+    const dates = (period ? 2 : 0) + (component.type === "chart" && component.time?.range ? 2 : 0)
     const conditionCount = reservedConditions(query.filters.length + reserved + dates, controls)
     if (conditionCount > WORKSPACE_QUERY_FILTER_LIMIT) {
         throw new ServiceError(
@@ -43,7 +46,7 @@ function bindFilteredQuery(component: DataComponent, query: WorkspaceQuery, rese
             "workspace_invalid_control_binding",
         )
     }
-    return { component, query, controls, conditionCount }
+    return { component, query, controls, conditionCount, period }
 }
 
 export function invalidRowsBinding(): never {
@@ -59,7 +62,7 @@ function bindCardDetail(document: WorkspaceDocument, component: DataComponent, q
     const local = component.type === "table" ? component.controls ?? [] : []
     const controls = [...(card.pageFilters ?? []), ...local]
     if (new Set(controls.map(c => c.id)).size !== controls.length) invalidParams("明细控件和卡片筛选不能重名。")
-    return bindFilteredQuery(component, { ...query, filters }, 0, controls)
+    return bindFilteredQuery(component, { ...query, filters }, 0, controls, card.period)
 }
 
 export function getWorkspaceComponentBinding(document: WorkspaceDocument, componentId: string): ComponentBinding {
@@ -98,7 +101,7 @@ function componentBinding(document: WorkspaceDocument, componentId: string): Com
         }
         // The parent key and controls are applied inside the EXISTS subquery.
         const { controls } = bindFilteredQuery(table, parent, 0, table.controls)
-        return { ...binding, parent: { query: parent, controls, rowsFrom } }
+        return { ...binding, parent: { query: parent, controls, rowsFrom, period: table.period } }
     }
     if (component.type === "count") {
         const countQuery = { ...query, filters: [...query.filters, ...(component.filters ?? [])] }
@@ -122,5 +125,5 @@ function componentBinding(document: WorkspaceDocument, componentId: string): Com
     if (tableQuery.datasourceId !== query.datasourceId || tableQuery.table !== query.table || !tableQuery.fields.includes(keyField)) {
         throw new ServiceError("invalid_input", "行详情和表格必须查询同一张表，并由表格返回行主键。", "workspace_invalid_row_binding")
     }
-    return { component, query, row: { keyField, tableQuery, linkFilters } }
+    return { component, query, period: table.period, row: { keyField, tableQuery, linkFilters } }
 }

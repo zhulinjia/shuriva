@@ -20,7 +20,7 @@ export function useDisplayedPage(
 ) {
     const [page, setPage] = useState<DisplayedPage>()
     const client = useQueryClient()
-    const identity = hashKey([datasourceId, browserSession.generation, scope, componentId, params.parent, params.link, result.transformScope])
+    const identity = hashKey([datasourceId, browserSession.generation, scope, componentId, params.parent, params.link, result.transformScope, result.dayRevision])
 
     // A source can be replaced or rebound even while the next page is in flight.
     useEffect(() => onWorkspaceResultsReset((owner, id) => {

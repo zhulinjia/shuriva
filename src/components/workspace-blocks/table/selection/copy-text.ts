@@ -11,6 +11,7 @@ export type CopyOptions = {
     lookup?: WorkspaceQuery["lookup"]
     rows: readonly WorkspaceQueryRow[]
     decisions?: DisplayPage
+    snapshotAt?: number
 }
 type Lookup = ReturnType<typeof indexLookupFields>
 export type CopyResult = { text: string } | { error: string }
@@ -26,10 +27,10 @@ function protect(text: string) {
     return /^[\s\p{Cf}]*["=+@＝＋－＠-]/u.test(cleaned) ? "'" + cleaned : cleaned
 }
 
-function inheritedText(row: WorkspaceQueryRow, column: WorkspaceTableColumn) {
+function inheritedText(row: WorkspaceQueryRow, column: WorkspaceTableColumn, now?: number) {
     const { field, format } = column
     const value = row[field]
-    const text = formatCellText(value, column, row)
+    const text = formatCellText(value, column, row, now)
     if (value == null || dictionaryEntry(value, column)) return text
     if (format === "image" || format === "avatar" || format === "link") {
         const href = safeCellHref(value, format)
@@ -47,11 +48,11 @@ function inheritedText(row: WorkspaceQueryRow, column: WorkspaceTableColumn) {
     return text
 }
 
-export function copyCellText(row: WorkspaceQueryRow, column: WorkspaceTableColumn, lookup: Lookup, decision?: CellDecision): CopyResult {
+export function copyCellText(row: WorkspaceQueryRow, column: WorkspaceTableColumn, lookup: Lookup, decision?: CellDecision, now?: number): CopyResult {
     if (column.hidden || !Object.hasOwn(row, column.field)) return unavailable
     const content = cellContent(row, column, lookup, decision)
     if (content.kind === "error") return { error: "选中内容处理失败，无法复制。" }
-    const text = protect(content.kind === "text" ? content.value : inheritedText(row, column))
+    const text = protect(content.kind === "text" ? content.value : inheritedText(row, column, now))
     return text.length > maxCell ? tooLong : { text }
 }
 
@@ -73,7 +74,7 @@ export function copySelectedText(options: CopyOptions, indexes: readonly number[
         if (!Number.isInteger(index) || !row) return unavailable
         const cells: string[] = []
         for (const column of visible) {
-            const result = copyCellText(row, column, markers, decisions.get(column.field)?.[index])
+            const result = copyCellText(row, column, markers, decisions.get(column.field)?.[index], options.snapshotAt)
             if ("error" in result) return result
             bytes += 1 + encoder.encode(result.text).length
             if (bytes > maxBytes) return tooLong

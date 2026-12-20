@@ -1,3 +1,4 @@
+import { calendarBoundsSchema } from "./time-range.js"
 import { z } from "zod"
 import { publicDatasourceSchema } from "./datasource.js"
 import { uuidSchema } from "./identifiers.js"
@@ -13,6 +14,7 @@ const rows = z.custom<WorkspaceQueryRow[]>((value) =>
 
 export const workspaceQueryResultSchema = z.object({
     rows,
+    calendar: calendarBoundsSchema.optional(),
     transformRead: transformReadSchema.optional(),
     defaultHidden: z.array(z.string()).optional(),
     disabledFields: z.object({ filter: z.array(z.string()), sort: z.array(z.string()) }).optional(),

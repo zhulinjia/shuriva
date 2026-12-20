@@ -39,7 +39,7 @@ test("a gap stops cumulative totals and restarts the moving window, explicit zer
     const chart: Chart = { ...base, analysis: { cumulative: true, movingAverage: 2, summary: true, share: true } }
     const rows = [5, 1, 4, 3].map((day) => ({ day: "2026-05-0" + day, n: day * 2 }))
     const run = (fill: "gap" | "zero") => analyze(
-        projectSeries(chart, rows, undefined, { range: "all", fill }, { unit: "day" }), chart, false)
+        projectSeries(chart, rows, undefined, { fill }, { unit: "day" }), chart, false)
     const gap = run("gap")
     assert.deepEqual(gap.slots.map((s) => s.values[1]), [2, null, null, null, null])
     assert.deepEqual(gap.slots.map((s) => s.values[2]), [null, null, null, 7, 9])

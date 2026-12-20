@@ -3,9 +3,12 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import Database from "better-sqlite3"
 import { allExportFields, type Datasource, type TableInfo } from "../../server/datasources/contracts.js"
+import { registerSqliteCalendar } from "../../server/datasources/adapters/sqlite-calendar.js"
 import { describeCompiledQuery } from "../../server/datasources/query-details.js"
 import { compileQuery } from "../../server/datasources/query.js"
 import { querySchema } from "../../shared/schemas/workspace.js"
+import type { TimeRange } from "../../shared/schemas/time-range.js"
+import { localDay, shiftDay } from "../../shared/calendar-days.js"
 
 const connection = { host: "localhost", database: "db", user: "reader", password: "", ssl: false }
 const id = randomUUID()
@@ -17,6 +20,126 @@ const orders: TableInfo = {
     name: "orders",
     columns: [{ name: "id", type: "integer", primaryKeyPosition: 1 }, { name: "name", type: "text" }],
 }
+
+test("card periods bind both calendar boundaries without changing the saved query", t => {
+    const now = new Date(2026, 0, 1, 1)
+    t.mock.timers.enable({ apis: ["Date"], now })
+    const start = localDay(now)
+    const end = shiftDay(start, 1)
+    const instants = [start, end].map(date => new Date(date + "T00:00:00").toISOString())
+    const query = querySchema.parse({ id: "q", datasourceId: id, table: "orders", fields: ["id"] })
+    for (const [source, type, expected] of [
+        [sqlite, "DATETIME", [instants[0], start, instants[1], end]],
+        [file, "DATE", [instants[0], start, instants[1], end]],
+        [postgres, "timestamptz", instants], [postgres, "timestamp without time zone", [start, end]],
+        [mysql, "datetime", [start, end]], [mysql, "timestamp", instants.map(date => Date.parse(date) / 1000)],
+    ] as const) {
+        const table = { ...orders, columns: [...orders.columns, { name: "at", type }] }
+        const plan = compileQuery(source, query, [table], "count", [], { period: { field: "at", range: { type: "calendar", unit: "day" } } })
+        assert.deepEqual(plan.parameters, expected)
+        if (source === mysql && type === "timestamp") assert.match(plan.sql, /FROM_UNIXTIME\(\?\)/)
+        assert.ok(!plan.sql.includes(start))
+        assert.deepEqual(query.filters, [])
+    }
+})
+
+test("DATE values participate at midnight, with an inclusive start and exclusive finish", t => {
+    const db = new Database(":memory:")
+    t.after(() => db.close())
+    db.exec(`CREATE TABLE orders (id INTEGER PRIMARY KEY, placed DATE);
+        INSERT INTO orders VALUES (1, '2026-12-19'), (2, '2026-12-20'), (3, '2026-12-21'), (4, NULL);`)
+    const table = { ...orders, columns: [...orders.columns, { name: "placed", type: "DATE" }] }
+    const query = querySchema.parse({ id: "q", datasourceId: id, table: "orders", fields: ["id"] })
+    const options = (hour: number, count: number) => ({
+        evaluatedAt: new Date(2026, 11, 20, hour).getTime(),
+        period: { field: "placed", range: { type: "rolling", unit: "hour", count } as const },
+    })
+    for (const source of [sqlite, file]) {
+        const read = (hour: number, count: number) => {
+            const plan = compileQuery(source, query, [table], "rows", [], options(hour, count))
+            return db.prepare(plan.sql).all(...plan.parameters)
+        }
+        assert.deepEqual(read(15, 24), [{ id: 2 }])
+        assert.deepEqual(read(12, 2), [])
+        assert.deepEqual(read(12, 12), [{ id: 2 }])
+        assert.deepEqual(read(0, 24), [{ id: 1 }])
+    }
+    for (const source of [mysql, postgres]) {
+        const plan = compileQuery(source, query, [table], "rows", [], options(15, 24))
+        assert.match(plan.sql, source === postgres ? /CAST\("placed" AS TIMESTAMP\) >= \$1/ : /CAST\(.placed. AS DATETIME\(3\)\) >= \?/)
+        assert.deepEqual(plan.parameters, ["2026-12-19 15:00:00.000", "2026-12-20 15:00:00.000"])
+        assert.doesNotMatch(plan.sql, /2026/)
+    }
+})
+
+test("one resolved window governs rows, totals, exports, grouping and detail intersections", t => {
+    const db = new Database(":memory:")
+    t.after(() => db.close())
+    const table = { ...orders, columns: [...orders.columns, { name: "placed", type: "DATETIME" }] }
+    const query = querySchema.parse({ id: "q", datasourceId: id, table: "orders", fields: ["id"] })
+    const grouped = querySchema.parse({ ...query, fields: ["day", "events"], groupBy: ["day"],
+        timeBucket: { field: "placed", as: "day", unit: "day" }, aggregates: [{ field: "id", fn: "count", as: "events" }] })
+    db.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, placed DATETIME)")
+    for (const value of ["2026-12-09 23:59:59.999", "2026-12-10", "2026-12-30 23:59:59.999", "2026-12-31",
+        new Date(2026, 11, 10, 0, 1).toISOString(), null]) db.prepare("INSERT INTO orders (placed) VALUES (?)").run(value)
+    registerSqliteCalendar(db)
+    const run = ({ sql, parameters }: ReturnType<typeof compileQuery>) => db.prepare(sql).all(...parameters)
+    const now = new Date(2026, 11, 20, 15).getTime()
+    const options = (range: TimeRange, evaluatedAt = now) => ({ evaluatedAt, period: { field: "placed", range } })
+    const selected = options({ type: "calendar", unit: "month", startDay: 10, endDay: 30 })
+    const expected = [{ id: 2 }, { id: 3 }, { id: 5 }]
+    assert.deepEqual(run(compileQuery(sqlite, query, [table], "rows", [], selected)), expected)
+    assert.deepEqual(run(compileQuery(sqlite, query, [table], "rows", [], { ...selected, [allExportFields]: ["id"] })), expected)
+    for (const mode of ["tableTotal", "count"] as const) {
+        assert.deepEqual(run(compileQuery(sqlite, query, [table], mode, [], selected)), [{ count: 3 }])
+    }
+    assert.deepEqual(run(compileQuery(sqlite, query, [table], "rows", [], options(
+        { type: "calendar", unit: "month", startDay: 31 }, new Date(2026, 1, 15).getTime()))), [])
+    const chart = { range: { type: "fixed", from: "2026-12-09", to: "2026-12-10" } as const }
+    assert.deepEqual(run(compileQuery(sqlite, grouped, [table], "rows", [], { ...selected, chart })),
+        [{ day: "2026-12-10 00:00:00", events: 2 }])
+    assert.deepEqual(run(compileQuery(sqlite, grouped, [table], "rows", [], { ...selected, chart: { ...chart, unit: "day" } })),
+        [{ day: "2026-12-10", events: 2 }])
+    const autoTable = querySchema.parse({ ...grouped, timeBucket: { field: "placed", as: "day" } })
+    const recent = options({ type: "rolling", unit: "minute", count: 30 }, new Date(2026, 11, 10, 0, 15).getTime())
+    const minutes = ["2026-12-09 23:59:00", "2026-12-10 00:00:00", "2026-12-10 00:01:00"].map(day => ({ day, events: 1 }))
+    assert.deepEqual(run(compileQuery(sqlite, autoTable, [table], "rows", [], recent)), minutes)
+    assert.deepEqual(run(compileQuery(sqlite, { ...autoTable, limit: 1, offset: 1 }, [table], "rows", [], recent)), [minutes[1]])
+    assert.deepEqual(run(compileQuery(sqlite, autoTable, [table], "tableTotal", [], recent)), [{ count: 3 }])
+    assert.equal(autoTable.timeBucket?.unit, undefined)
+    const access = { tables: [{ name: "orders", columns: [{ name: "placed", filter: false }] }] }
+    assert.throws(() => compileQuery(sqlite, grouped, [table], "rows", [], { ...selected, chart, access }))
+})
+
+test("SQLite bucketing and selection use the server time zone across midnight and DST", t => {
+    const db = new Database(":memory:")
+    const previous = process.env.TZ
+    t.after(() => {
+        if (previous === undefined) delete process.env.TZ
+        else process.env.TZ = previous
+        db.close()
+    })
+    process.env.TZ = "America/New_York"
+    registerSqliteCalendar(db)
+    const table = { ...orders, columns: [...orders.columns, { name: "placed", type: "TIMESTAMP" }] }
+    db.exec(`CREATE TABLE orders(id INTEGER PRIMARY KEY, placed TIMESTAMP);
+        INSERT INTO orders VALUES (1, '2026-12-20T23:30:00-05:00'), (2, '2026-07-20T23:30:00-04:00'),
+            (3, '2026-12-21T05:00:00Z'), (4, '2026-07-21T04:00:00Z')`)
+    const base = querySchema.parse({ id: "q", datasourceId: id, table: "orders", fields: ["id"] })
+    const query = querySchema.parse({ ...base, fields: ["day", "events"], groupBy: ["day"],
+        timeBucket: { field: "placed", as: "day", unit: "day" }, aggregates: [{ field: "id", fn: "count", as: "events" }] })
+    for (const [day, key] of [["2026-12-20", 1], ["2026-07-20", 2]] as const) {
+        const chart = { range: { type: "fixed", from: day, to: day } as const, unit: "hour" as const }
+        const plan = compileQuery(sqlite, query, [table], "rows", [], { chart })
+        const value = day + " 23:00:00"
+        assert.deepEqual(db.prepare(plan.sql).all(...plan.parameters), [{ day: value, events: 1 }])
+        const link = { query, params: { componentId: "timeline", chart, value } }
+        const selected = compileQuery(sqlite, base, [table], "rows", [], { link })
+        assert.deepEqual(db.prepare(selected.sql).all(...selected.parameters), [{ id: key }])
+        const stale = { ...link, params: { ...link.params, value: shiftDay(day, -1) + " 23:00:00" } }
+        assert.throws(() => compileQuery(sqlite, base, [table], "rows", [], { link: stale }), /超出/)
+    }
+})
 
 test("dialects preserve quoted schemas, escaped LIKE patterns, detail parameters and the extra page row", () => {
     const query = querySchema.parse({

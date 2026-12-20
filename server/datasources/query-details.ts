@@ -17,7 +17,7 @@ export function describeCompiledQuery(engine: DatasourceEngine, query: Workspace
     if (query.sql) features.push("custom")
     if (query.aggregates?.length || query.groupBy?.length) features.push("group")
     if (query.distinct) features.push("distinct")
-    if (query.filters.length || query.having?.length || table?.search || table?.where || options.chart?.from) features.push("filters")
+    if (query.filters.length || query.having?.length || table?.search || table?.where || options.chart?.range || options.period) features.push("filters")
     if (page && (query.orderBy || table?.sorts?.length)) features.push("sort")
     if (options.link) features.push("link")
     if (options.parent) features.push("related")

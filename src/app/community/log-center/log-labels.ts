@@ -38,10 +38,15 @@ const actions = {
     invalid: "无效响应", error: "调用未完成", script: "生成脚本",
 }
 const purposes = { step: "模型", plan: "编辑规划", labels: "字段命名", script: "脚本提案" }
-const selectedTool = { ...toolLabel, plan_workspace: "规划修改", plan_transform: "规划脚本", name_fields: "命名字段", write_transform: "编写脚本" }
+const selectedTool = { ...toolLabel, plan_workspace: "规划修改", plan_transform: "规划脚本", name_fields: "命名字段", write_transform: "编写脚本", repair_workspace: "修正方案属性" }
 const issues = {
     invalid_document: "工作台结构不符合要求", invalid_filter: "筛选条件无效", invalid_binding: "数据绑定无效",
     unconfirmed_filter_value: "筛选值待确认", unconfirmed_query_value: "查询值待确认",
+}
+const rules = {
+    invalid_type: "缺少属性或类型不符", invalid_value: "取值不在允许范围", invalid_union: "结构不匹配",
+    invalid_format: "格式有误", too_small: "未达到下限", too_big: "超出上限",
+    unrecognized_keys: "存在未定义属性", custom: "组合约束未满足",
 }
 
 export function resultReason(report: AssistantTrace) {
@@ -66,7 +71,7 @@ export function describeEvent(e: TraceEvent): [string, string?] {
     switch (e.kind) {
         case "stage": return [stageLabel[e.stage]]
         case "decision": return [decisions[e.reason]]
-        case "rejection": return [issues[e.code], `共 ${e.issues} 项校验问题`]
+        case "rejection": return [issues[e.code], [e.path?.join("."), e.rule && rules[e.rule], `共 ${e.issues} 项校验问题`].filter(Boolean).join(" · ")]
         case "context": return ["可用范围与对话上下文", [
             `${e.sources} 个来源`, `${e.tables} 张表或接口`, `${e.components} 个组件`, `${e.recent} 轮近期修改`,
             e.goal && "原始目标", e.previous && "上轮指令", e.clarification && "澄清上下文", e.selected && "指定表",

@@ -63,7 +63,7 @@ function MetricOptions({ document, source, add, close }: {
             <label className="grid gap-1.5">展示方式
                 <NativeSelect className="w-full" value={trend ? "daily" : "value"} onChange={e => setDaily(e.target.value === "daily")}>
                     <option value="value">单值指标卡</option>
-                    <option value="daily" disabled={!current.timeField}>按日趋势{!current.timeField && "（需设置时间字段）"}</option>
+                    <option value="daily" disabled={!current.timeField}>时间趋势{!current.timeField && "（需设置时间字段）"}</option>
                 </NativeSelect>
             </label>
         </div>}

@@ -14,7 +14,7 @@ const input = assistantInput({ instruction: "让我查看列表", datasourceIds:
 const describe = toolCall("describe_dataset", { sourceId: id, tableName: table })
 const query = { id: "q", datasourceId: id, table, fields: [field] }
 const component = { id: "c", type: "table", title: "明细", queryId: "q" }
-const incomplete = { version: 2, queries: [query], components: [component], description: marker }
+const incomplete = { version: 2, title: "", queries: [query], components: [component], description: marker }
 const complete = { ...incomplete, title: "列表", description: "" }
 const propose = (candidate: object, mode = "create") => toolCall("propose_workspace", { mode, candidate })
 
@@ -93,7 +93,7 @@ test("a missing version needs a fresh proposal with the current version", async 
     assert.deepEqual(JSON.parse(sent[2]!).repair, { mode: "create", issues: [{ code: "invalid_document", path: ["version"] }] })
 })
 
-test("no correction on a forbidden binding, including when a required title is also missing", async () => {
+test("no correction on a forbidden binding, including when a required title is also empty", async () => {
     for (const doc of [complete, incomplete]) {
         const { run, sent } = fixture([describe, propose({ ...doc, queries: [{ ...query, fields: ["unknown"] }] })])
         await assert.rejects(run(), { reason: "ai_invalid_workspace" })

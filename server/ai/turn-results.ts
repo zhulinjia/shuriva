@@ -29,9 +29,10 @@ export class TurnResults {
             if (!output.includes(accepted)) throw aiFailure("ai_invalid_reference")
             return output
         }
+        if (accepted) blocks = blocks.filter(b => b.kind !== "question")
         try {
             const output = this.finish(blocks)
-            if (question || (accepted && output.includes(accepted))) return output
+            if (!accepted || output.includes(accepted)) return output
         } catch (error) {
             if (!(error instanceof ServiceError && error.reason === "ai_invalid_reference")) throw error
         }
@@ -48,7 +49,7 @@ export class TurnResults {
         const verified = this.finish(facts)
         // No object tokens or choices survive an invalid citation. A free-form
         // reply requires fresh evidence and confers no selection or permission.
-        if (question) return [...verified, { kind: "question", text: question.text, options: [] }]
+        if (question && !accepted) return [...verified, { kind: "question", text: question.text, options: [] }]
         if (!accepted) throw aiFailure("ai_invalid_reference")
         return [...verified, accepted]
     }

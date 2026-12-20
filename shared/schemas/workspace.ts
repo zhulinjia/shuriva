@@ -79,7 +79,7 @@ export function chartLinkBudget(document: WorkspaceDocument, targetId: string) {
     const owner = document.components.find(item => item.id === view.ownerId)
     if (owner?.type !== "chart") return 0
     const query = document.queries.find(item => item.id === owner.queryId)
-    return query ? reservedConditions(query.filters.length + (query.timeBucket ? 2 : 1), owner.pageFilters) : 0
+    return query ? reservedConditions(query.filters.length + (query.timeBucket ? 2 : 1) + (owner.period || owner.time?.range ? 2 : 0), owner.pageFilters) : 0
 }
 
 type ReferenceIndex = {
@@ -98,7 +98,7 @@ function validateActionReferences({ document, queries, components }: ReferenceIn
         const target = JSON.stringify([action.trigger.componentId, action.operation])
         if (actionIds.has(action.id) || triggers.has(target) || !query || !isPlainRowsQuery(query) ||
             ("keyField" in action && !query.fields.includes(action.keyField)) ||
-            (action.operation === "support.note.update" && query.filters.some((filter) => filter.operator !== "eq" || filter.value === null || filter.value === ""))) {
+            (action.operation === "support.note.update" && (table?.type === "table" && table.period || query.filters.some((filter) => filter.operator !== "eq" || filter.value === null || filter.value === "")))) {
             context.addIssue({ code: "custom", path: ["actions", index], message: "操作须绑定独立的普通表格，行操作需要明确主键。每张表只能绑定一次同类操作。" })
         }
         actionIds.add(action.id)
@@ -180,6 +180,13 @@ export function validateReferences(document: z.infer<typeof interactiveDocument>
         }
         if (query.api && invalidApiBlock(component)) {
             context.addIssue({ code: "custom", path, message: "请直接展示接口返回的字段。筛选、排序与统计能力由该接口提供。" })
+        }
+        if (component.period && (query.sql || query.api || component.subview ||
+            component.type === "detail" && component.rowFrom ||
+            component.type === "table" && (component.form?.standalone || component.form?.operations.some(op => op !== "insert")) ||
+            component.type === "chart" && query.timeBucket?.as === component.xField ||
+            query.lookup?.fields.some(f => f.as === component.period?.field))) {
+            context.addIssue({ code: "custom", path: [...path, "period"], message: "时段须绑定独立组件的源表日期字段，时间轴使用 time.range，明细沿用入口时段。" })
         }
         if (component.type === "detail" || component.type === "table") validateRecordFields(document, component, query, path, context)
         if (component.type === "chart" || component.type === "metric") validateStatistic(component, query, path, context)

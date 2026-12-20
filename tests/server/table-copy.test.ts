@@ -26,6 +26,16 @@ test("clipboard preserves display order and formatted query values without unsel
     for (const indexes of [[], [1, 1], [-1], [1.5], [0, 3]]) assert.ok("error" in copySelectedText(options, indexes))
 })
 
+test("relative time stays consistent between the rendered page and both clipboard paths", () => {
+    const column = { field: "due", format: "relativeTime" } as const
+    const row = { due: "2024-01-31" }
+    const snapshotAt = Date.UTC(2024, 0, 29)
+    assert.deepEqual(copyCellText(row, column, undefined, undefined, snapshotAt), { text: "剩余 2 天" })
+    assert.deepEqual(copySelectedText({
+        fields: ["due"], columns: [column], rows: [row], snapshotAt,
+    }, [0]), { text: "due\n剩余 2 天" })
+})
+
 test("copy neutralizes spreadsheet formulas, quotes, delimiters and control characters in headers and values", () => {
     assert.deepEqual(copySelectedText({
         fields: ["x"], columns: [{ field: "x", label: "\uFEFF=1" }],

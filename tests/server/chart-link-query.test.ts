@@ -17,7 +17,7 @@ import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
 const root = "/api/workspaces"
-const dates = { from: "2026-01-01", to: "2026-01-04" }
+const dates = { range: { type: "fixed", from: "2026-01-01", to: "2026-01-04" } } as const
 const january = { componentId: "period", value: "2026-01-01", chart: { ...dates, unit: "month" } }
 const buyer = { componentId: "customer", value: "A" }
 const table = {
@@ -89,7 +89,7 @@ async function setup(t: TestContext, owner = source.id) {
               ('2025-12-31 23:00:00',10,'A','paid','shop'),
               ('2026-01-01 00:00:00',20,'A','paid','web'),
               ('2026-01-01 23:59:59.999',30,'B','paid','web'),
-              ('2026-01-02T00:45:00+02:00',40,'A','paid','shop'),
+              ('${new Date(2026, 0, 1, 22, 45).toISOString()}',40,'A','paid','shop'),
               ('2026-01-04 10:00:00',50,'A','paid','web'),
               ('2026-01-05 00:00:00',60,'B','paid','shop'),
               ('2026-01-06 10:00:00',70,'A','paid','web'),
@@ -241,7 +241,7 @@ test("saving private views accounts for chart page ranges, target controls and t
 
 test("time targets reserve the configured date window in addition to incoming chart filters", async t => {
     const { post, totals, customer } = await setup(t)
-    for (const [range, max] of [["all", 18], ["last7", 16]] as const) {
+    for (const [range, max] of [[undefined, 18], [{ type: "rolling", unit: "day", count: 7 }, 16]] as const) {
         const save = (n: number) => post(root, {
             version: 2, title: "日期预算", queries: [customer, { ...totals, filters: Array(n).fill(minimum) }],
             components: [source, { ...trend, subview: view(), time: { range } }],
@@ -250,7 +250,7 @@ test("time targets reserve the configured date window in addition to incoming ch
         assert.equal(accepted.statusCode, 201, accepted.body)
         const { id, revision } = accepted.json<{ id: string; revision: number }>()
         const read = await post(root + "/" + id + "/query", {
-            revision, componentId: trend.id, params: { link: buyer, chart: range === "all" ? undefined : dates },
+            revision, componentId: trend.id, params: { link: buyer, chart: range ? dates : undefined },
         })
         assert.equal(read.statusCode, 200, read.body)
         const denied = await save(max + 1)
@@ -332,16 +332,16 @@ test("private calendar clips a bucket to the source window, applies target dates
     assert.deepEqual(await read(january), page(2, 3, 4, 5))
     const monday = { ...january, value: "2025-12-29", chart: { ...dates, unit: "week" } }
     assert.deepEqual(await read(monday), page(2, 3, 4, 5))
-    assert.deepEqual(await read({ componentId: period.id, value: dates.from }), page(2, 3, 4))
-    const hour = (h: string) => read({ ...january, value: dates.from + " " + h + ":00:00", chart: { ...dates, unit: "hour" } })
+    assert.deepEqual(await read({ componentId: period.id, value: dates.range.from }), page(2, 3, 4))
+    const hour = (h: string) => read({ ...january, value: dates.range.from + " " + h + ":00:00", chart: { ...dates, unit: "hour" } })
     assert.deepEqual(await hour("22"), page(4))
     assert.deepEqual(await hour("23"), page(3))
     assert.deepEqual(await read(january, { chart: { ...dates, unit: "week" } }, trend.id), {
         rows: [{ day: "2025-12-29", total: 140 }], hasMore: false,
     })
     const customer = await setup(t)
-    assert.deepEqual(await customer.read(buyer, { chart: { from: dates.from, to: dates.from } }, trend.id), {
-        rows: [{ day: dates.from, total: 60 }], hasMore: false,
+    assert.deepEqual(await customer.read(buyer, { chart: { unit: "day", range: { type: "fixed", from: dates.range.from, to: dates.range.from } } }, trend.id), {
+        rows: [{ day: dates.range.from, total: 60 }], hasMore: false,
     })
 })
 
@@ -475,13 +475,19 @@ test("every SQL dialect binds clipped half-open bucket boundaries and the source
         const wallClock = /CAST\(`placed` AS CHAR\) AS `placed`/
         assert.equal(wallClock.test(privateRows.sql), source.engine === "mysql")
         assert.doesNotMatch(compileQuery(source, projected, tables, "rows", []).sql, wallClock)
-        assert.deepEqual(privateRows.parameters, [10, "paid", "2026-01-01", "2026-01-05"])
+        const days = ["2026-01-01", "2026-01-05"]
+        const bounds = days.flatMap(date => {
+            const instant = new Date(date + "T00:00:00")
+            return source.engine === "mysql" ? [instant.getTime() / 1000] as (number | string)[]
+                : source.engine === "sqlite" ? [instant.toISOString(), date] : [date]
+        })
+        assert.deepEqual(privateRows.parameters, [10, "paid", ...bounds, ...days])
         const time = compileQuery(source, totals, tables, "rows", [], {
             chart: dates, link: { query: calendar, params: { ...january, chart: { ...dates, unit: "quarter" } } },
         })
-        assert.deepEqual(time.parameters, [10, "paid", "2026-01-01", "2026-01-05", dates.from, dates.to])
+        assert.deepEqual(time.parameters, [10, ...bounds, "paid", ...bounds, ...days])
         assert.doesNotMatch(time.sql, /2026|paid/)
-        assert.match(time.sql, / >= (?:\?|\$3) AND .* < (?:\?|\$4) AND .* BETWEEN (?:\?|\$5) AND (?:\?|\$6) GROUP BY/)
+        assert.match(time.sql, / >= .* AND .* < .* GROUP BY/)
         const value = "A' OR 1=1 --"
         const selection = compileQuery(source, list, tables, "tableTotal", [], { link: { query: customer, params: { ...buyer, value } } })
         assert.deepEqual(selection.parameters, [10, "paid", value])

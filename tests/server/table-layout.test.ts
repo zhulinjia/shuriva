@@ -62,6 +62,7 @@ test("column pin offsets reserve action and selection columns, and release the n
     assert.equal(wide.slots[1]?.left, wide.leadingWidth + 80)
     assert.equal(wide.slots[3]?.right, wide.actionsWidth)
     assert.deepEqual(groupHeaders(wide.slots).map((item) => item.count), [2, 1, 1])
+    assert.deepEqual(groupHeaders(wide.slots).map((item) => item.width), [176, 420, 92])
     const narrow = tableGeometry(columns, 280, true, true)
     assert.equal(narrow.stickyActions, false)
     assert.ok(narrow.slots.every(({ left, right }) => left === undefined && right === undefined))

@@ -31,7 +31,7 @@ export function modelSpan(record: TraceWriter | undefined, purpose: ModelEvent["
         onTokens({ inputTokens, outputTokens }: Parameters<UsageObserver>[0]) { tokens = { inputTokens, outputTokens } },
         sent(size: number) { bytes = size },
         end(action: ModelEvent["action"], name?: string) {
-            const tool = name === "plan_workspace" || name === "name_fields" || name === "plan_transform" || name === "write_transform"
+            const tool = name === "plan_workspace" || name === "name_fields" || name === "plan_transform" || name === "write_transform" || name === "repair_workspace"
                 ? name : name && knownTool(name)
             record?.({ kind: "model", purpose, action, tool: tool || undefined, ...tokens,
                 elapsedMs: Math.round(performance.now() - start), bytes, observations })

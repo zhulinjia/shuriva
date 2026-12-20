@@ -1,13 +1,14 @@
 import { useState } from "react"
 import type { AssistantContinuation, EvidenceBlock, RecentEdits } from "@shared/schemas/assistant-turn"
 import type { AssistantReply } from "./use-assistant-turn"
+import { privateExchange, recordExchange, userHint, type CreationExchange } from "./creation-history"
 
 type Selection = { label: string; ref: string; fromChoice: boolean }
 
 export type ResumeContext = {
     scope: string
     model: string
-    reply?: Omit<AssistantReply, "blocks"> & { blocks: Extract<AssistantReply["blocks"][number], { kind: "question" }>[] }
+    reply?: Omit<AssistantReply, "blocks"> & { blocks: Extract<AssistantReply["blocks"][number], { kind: "question" | "text" }>[] }
     goal: string
     previousInstruction?: string
     recent?: RecentEdits
@@ -17,16 +18,25 @@ export type ResumeContext = {
     confirmed?: Selection
     pageRef?: string
     warning?: { message: string; expiredLabel?: string }
+    history?: readonly CreationExchange[]
+    conversationId?: string
 }
 
-type View = Omit<ResumeContext, "reply"> & { reply?: AssistantReply }
+type View = Omit<ResumeContext, "reply"> & { reply?: AssistantReply; receipt?: string }
 
-// Restore only the pending question and signed references. Result rows never enter the navigation cache.
+function readOnlyHistory(view?: View): ResumeContext | undefined {
+    if (!view?.history?.length) return
+    const { scope, model, history, conversationId } = view
+    return { scope, model, history, conversationId, goal: "", awaitingAnswer: false }
+}
+
+// Only the current question can restore controls. Earlier exchanges are read-only text.
 function resumeContext(view?: View): ResumeContext | undefined {
-    if (!view || !(view.awaitingAnswer || view.selected || view.confirmed || view.warning || view.pageRef)) return
-    const { reply, recent: _recent, ...rest } = view
+    if (!view || !(view.history?.length || view.awaitingAnswer || view.selected || view.confirmed || view.warning || view.pageRef)) return
+    const { reply, recent: _recent, receipt: _receipt, ...rest } = view
+    if (reply && privateExchange(reply)) return readOnlyHistory(view)
     if (!reply || !view.awaitingAnswer) return rest
-    const blocks = reply.blocks.filter((block) => block.kind === "question")
+    const blocks = reply.blocks.filter(block => block.kind === "question" || block.kind === "text")
     return { ...rest, reply: { ...reply, blocks } }
 }
 
@@ -62,15 +72,14 @@ function continuation(view: View | undefined, surface: "create" | "edit"): Assis
         if (view.awaitingAnswer) return { ...task, objectRef }
         // A model can ask a follow-up in prose. Keep one user instruction for
         // interpreting a reply on the same table, never as a confirmed value.
-        const hint = reply?.blocks.some((block) => block.kind === "text") ? view.previousInstruction ?? reply.instruction : undefined
+        const hint = view.previousInstruction ?? (reply?.blocks.some(block => block.kind === "text") ? reply.instruction : undefined)
         return hint ? { objectRef, previousInstruction: hint } : { objectRef }
     }
     if (view.awaitingAnswer) return task
     // Signed paging and free-form hints are mutually exclusive in the turn contract.
     if (pageRef) return { goal, clarification: view.clarification, pageRef }
-    if (surface === "edit" && !reply && previousInstruction) return { previousInstruction }
-    // A prose response may contain a follow-up. Preserve one user instruction as a hint,
-    // never the assistant's text, data values or a prior turn's authority.
+    if (!reply && previousInstruction && (surface === "edit" || view.history?.length)) return { previousInstruction }
+    // A prose response may contain a follow-up. Only user instructions supply the hint.
     if (reply?.blocks.some(block => block.kind === "text") &&
         reply.blocks.every(block => block.kind === "text" || block.kind === "evidence")) {
         return { previousInstruction: view.previousInstruction ?? reply.instruction }
@@ -78,6 +87,7 @@ function continuation(view: View | undefined, surface: "create" | "edit"): Assis
 }
 
 export type AssistantContext = ReturnType<typeof useAssistantContext>
+const noHistory: readonly CreationExchange[] = []
 
 function afterRuleSaved(current: View | undefined, requestId?: string) {
     if (!current?.confirmed || current.reply?.requestId !== requestId) return current
@@ -102,8 +112,11 @@ export function useAssistantContext(scope: string, model: string, initial?: Resu
     }
     return {
         reply,
-        ruleSaved() {
-            setState(current => afterRuleSaved(current, reply?.requestId))
+        history: view?.history ?? noHistory,
+        receipt: view?.receipt,
+        ruleSaved(receipt: string) {
+            if (surface === "create") setState({ scope, model, goal: "", awaitingAnswer: false, receipt })
+            else setState(current => afterRuleSaved(current, reply?.requestId))
         },
         warning: view?.warning,
         invalidate(reason = "") {
@@ -118,6 +131,7 @@ export function useAssistantContext(scope: string, model: string, initial?: Resu
             })
         },
         selected: view?.selected ?? view?.confirmed,
+        suggestion: view?.selected?.fromChoice ? view.selected.label : undefined,
         recent: view?.recent,
         resume: resumeContext(view),
         next,
@@ -128,10 +142,13 @@ export function useAssistantContext(scope: string, model: string, initial?: Resu
         remember(response: AssistantReply) {
             const confirmed = view?.selected ?? view?.confirmed
             const awaitingAnswer = response.blocks.some((block) => block.kind === "question")
+            const record = surface === "create" ? {
+                history: recordExchange(view?.history ?? noHistory, response), conversationId: response.conversationId,
+            } : undefined
             if (response.blocks.some((block) => (block.kind === "text" || block.kind === "question") && block.privateContext)) {
                 const proposal = response.blocks.some(block => block.kind === "text" && block.ruleProposal)
                 const reference = !proposal && !awaitingAnswer && view?.previousInstruction?.startsWith("display-rule:") ? view.previousInstruction : undefined
-                setState({ scope, model, reply: { ...response, instruction: "" }, goal: "", awaitingAnswer,
+                setState({ ...record, scope, model, reply: { ...response, instruction: "" }, goal: "", awaitingAnswer,
                     confirmed, recent: view?.recent, previousInstruction: reference })
                 return
             }
@@ -146,14 +163,19 @@ export function useAssistantContext(scope: string, model: string, initial?: Resu
                 const hint = [next?.previousInstruction, goal, supplement].filter(Boolean).join("\n")
                 previousInstruction = hint.length <= 8000 ? hint : goal
             }
+            const pageRef = firstPage(response)
+            if (surface === "create" && !view?.awaitingAnswer && (!pageRef || confirmed) && !privateExchange(response) &&
+                response.blocks.some(block => block.kind === "text") && !awaitingAnswer) {
+                previousInstruction = userHint(next?.previousInstruction, response.instruction)
+            }
             let clarification: string | undefined
             if (awaitingAnswer && view?.awaitingAnswer) {
                 if (view.selected?.fromChoice || response.instruction === goal) clarification = view.clarification
                 else clarification = supplement.length <= 8000 ? supplement : response.instruction
             }
-            setState({ scope, model, reply: response, recent: confirmed ? undefined : view?.recent, goal, previousInstruction, clarification, awaitingAnswer, confirmed, pageRef: firstPage(response) })
+            setState({ ...record, scope, model, reply: response, recent: confirmed ? undefined : view?.recent, goal, previousInstruction, clarification, awaitingAnswer, confirmed, pageRef })
         },
-        clear() { setState(undefined) },
+        clear() { setState(readOnlyHistory(view)) },
         startOver() { setState(undefined); newConversation?.() },
         select,
         edited() {

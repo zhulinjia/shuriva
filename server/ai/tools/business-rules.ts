@@ -1,13 +1,14 @@
 import { isApiEngine } from "../../../shared/schemas/datasource.js"
-import { ruleLookupSchema, ruleProposalSchema } from "../schemas/workspace-tool-input.js"
+import { datasetParameters, ruleLookupSchema, ruleProposalSchema } from "../schemas/workspace-tool-input.js"
 import type { WorkspaceToolDefinition } from "./types.js"
 
 const outside = { ok: false, code: "scope_restricted", message: "请核对已授权的数据表和字段。" } as const
 
 export const getBusinessRules = {
     name: "get_business_rules",
-    description: "分页查阅授权表或字段的已确认业务术语、可引用的指标、统计口径、单位及枚举字典。结构已说明规则总数为零时无需再查。没有字典不代表没有数据。绝不读取业务记录。",
+    description: "按表或字段分页查阅已确认的业务术语、指标、统计口径、单位及枚举字典。字段说明不足以判断取值或口径时，优先查对应字段的规则。规则总数为零时无需再查。没有字典不代表没有数据。只返回授权规则。",
     inputSchema: ruleLookupSchema,
+    parametersForStep: ({ defaults }) => datasetParameters(ruleLookupSchema, defaults),
     execute({ sourceId, tableName, field, cursor = 0 }, { getDataset }) {
         const dataset = getDataset(sourceId, tableName)
         if (!dataset || (field && !dataset.columns.some(c => c.name === field))) return outside

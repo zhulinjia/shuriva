@@ -1,15 +1,19 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import { memo, useMemo, useRef, type CSSProperties, type ReactNode } from "react"
 import { ArrowDown, ArrowUp } from "lucide-react"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { useEventCallback } from "@/components/ui/use-event-callback"
 import type { WorkspaceQuery, WorkspaceTableColumn as Column } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import { indexLookupFields } from "../shared/lookup-fields"
 import type { BlockConfig } from "../shared/types"
+import { useTableViewport } from "./use-table-viewport"
+import { largePageCells, useInitialRows } from "./use-initial-rows"
 import { recordKey } from "./record-key"
-import { WorkspaceTableValue } from "./cells/table-value"
+import { renderTableValue } from "./cells/table-value"
 import { cellContent, type DisplayPage } from "./cells/display-page"
 import { rowHighlightClass } from "./cells/format-value"
-import { groupHeaders, tableGeometry, type ColumnPosition } from "./columns/geometry"
+import { groupHeaders, selectionWidth, tableGeometry, type ColumnPosition } from "./columns/geometry"
+import { cellStyles, position } from "./columns/cell-styles"
 import { ResizeHandle } from "./columns/resize-handle"
 import type { TableLayout } from "./columns"
 import { handleCellKey, useClipboard } from "./selection/clipboard"
@@ -28,22 +32,21 @@ type TableProps = {
     selectedKey?: string | number
     rowAction?: (row: WorkspaceQueryRow) => ReactNode
     leadingHeader?: ReactNode
-    leadingCell?: (row: WorkspaceQueryRow, index: number) => ReactNode
+    leadingCell?: (index: number, checked: boolean) => ReactNode
+    checked?: ReadonlySet<number>
     layout?: TableLayout
     decisions?: DisplayPage
     transforms?: BlockConfig<"table">["transforms"]
     history?: boolean
     copyReady?: boolean
+    snapshotAt?: number
     pageKey?: string
     busy?: boolean
     retained?: boolean
 }
 
-function position({ left, right }: { left?: number; right?: number }): CSSProperties {
-    return left !== undefined || right !== undefined ? { position: "sticky", zIndex: 1, left, right } : {}
-}
-
-function ColumnHeaders({ slots, layout, onSort, orders, sortable }: {
+function ColumnHeaders({ slots, layout, onSort, orders, sortable, rowLayout }: {
+    rowLayout: boolean
     sortable: readonly string[]
     slots: ColumnPosition[]
     layout?: TableLayout
@@ -64,7 +67,7 @@ function ColumnHeaders({ slots, layout, onSort, orders, sortable }: {
                 scope="col"
                 title={title}
                 className="relative h-9 bg-muted pr-3 pl-3 max-[880px]:pl-2"
-                style={{ textAlign: column.align, ...position(offsets) }}
+                style={{ textAlign: column.align, width: rowLayout ? width : undefined, ...position(offsets) }}
                 aria-label={label}
                 aria-sort={ariaSort}
                 onDragOver={(event) => {
@@ -105,20 +108,22 @@ function ColumnHeaders({ slots, layout, onSort, orders, sortable }: {
     })
 }
 
-function GroupRow({ slots, leading, actions }: { slots: ColumnPosition[]; leading: boolean; actions: boolean }) {
+function GroupRow({ slots, leading, actions, rowLayout }: {
+    slots: ColumnPosition[]; leading: boolean; actions: boolean; rowLayout: boolean
+}) {
     const groups = groupHeaders(slots)
     if (!groups.length) return null
     return (
         <TableRow>
             {leading && <TableHead className="h-7" />}
-            {groups.map(({ field, title, count, ...offsets }) => (
+            {groups.map(({ field, title, count, width, ...offsets }) => (
                 <TableHead
                     key={field}
                     scope="colgroup"
                     colSpan={count}
                     className="h-7 truncate border-r bg-muted text-center text-xs text-muted-foreground"
                     title={title}
-                    style={position(offsets)}
+                    style={{ ...position(offsets), width: rowLayout ? width : undefined }}
                 >{title}</TableHead>
             ))}
             {actions && <TableHead className="h-7" />}
@@ -126,136 +131,174 @@ function GroupRow({ slots, leading, actions }: { slots: ColumnPosition[]; leadin
     )
 }
 
-function useTableWidth(visible: readonly Column[], leading: boolean, actions: boolean) {
-    const container = useRef<HTMLDivElement>(null)
-    const [width, setWidth] = useState(0)
-    useEffect(() => {
-        const element = container.current
-        if (!element) return
-        const observer = new ResizeObserver(() => {
-            const next = element.clientWidth
-            // A wide table often keeps the same column sizes and pinned offsets as its viewport changes.
-            setWidth((current) => {
-                if (next === current) return current
-                const before = tableGeometry(visible, current, leading, actions)
-                const after = tableGeometry(visible, next, leading, actions)
-                if (before.width !== after.width || (actions && before.stickyActions !== after.stickyActions)) return next
-                const moved = before.slots.some(({ left, right }, i) =>
-                    left !== after.slots[i]?.left || right !== after.slots[i]?.right)
-                return moved ? next : current
-            })
-        })
-        observer.observe(element)
-        return () => observer.disconnect()
-    }, [visible, leading, actions])
-    return { container, width }
-}
-
 const densityClasses = {
-    compact: "py-1",
-    normal: "py-1.5",
-    relaxed: "py-3",
+    compact: { padding: "py-1", placeholder: "h-[29px]" },
+    normal: { padding: "py-1.5", placeholder: "h-[33px]" },
+    relaxed: { padding: "py-3", placeholder: "h-[45px]" },
 }
 
 type RowOptions = Pick<TableProps, "columns" | "rows" | "rowKeyField" | "selectedKey" | "rowAction" |
-    "leadingCell" | "decisions" | "history" | "retained" | "transforms" | "layout">
+    "leadingCell" | "checked" | "snapshotAt" | "decisions" | "history" | "retained" | "transforms">
 
-function WorkspaceRows({ options, geometry, lookupFields, actions, copyColumns, clipboard }: {
-    options: RowOptions
-    geometry: ReturnType<typeof tableGeometry>
-    lookupFields: ReturnType<typeof indexLookupFields>
+type LookupFields = ReturnType<typeof indexLookupFields>
+
+// The selection and action controls update independently of the data cells.
+const RowCells = memo(function RowCells({ row, styleRow, index, visible, lookupFields, decisions, history, styles, copy, snapshotAt }: {
+    row: WorkspaceQueryRow
+    styleRow: WorkspaceQueryRow
+    index: number
+    visible: readonly Column[]
+    lookupFields: LookupFields
+    decisions?: DisplayPage
+    history?: boolean
+    snapshotAt?: number
+    styles: ReturnType<typeof cellStyles>
+    copy: boolean
+}) {
+    const values = useMemo(() => visible.map(column => {
+        const { field } = column
+        const content = cellContent(row, column, lookupFields, decisions?.get(field)?.[index])
+        const value = content.kind === "error" ? (
+            <span className="text-muted-foreground">{content.message ?? (history ? "不可预览" : "处理失败")}</span>
+        ) : content.kind === "text" ? content.value : renderTableValue(styleRow[field], column, styleRow, snapshotAt)
+        return { kind: content.kind, value }
+    }), [row, styleRow, index, visible, lookupFields, decisions, history, snapshotAt])
+
+    return visible.map(({ field }, colIndex) => {
+        const { kind, value } = values[colIndex]!
+        const copyable = copy && kind !== "error"
+        return (
+            <td
+                key={field}
+                data-copy-column={copyable ? colIndex : undefined}
+                tabIndex={copy ? (index === 0 && colIndex === 0 ? 0 : -1) : undefined}
+                aria-keyshortcuts={copyable ? "Control+C Meta+C" : undefined}
+                title={copyable && kind === "inherit" ? "方向键移动，Ctrl / ⌘ + C 复制单元格" : undefined}
+                className={styles[colIndex]!.className}
+                style={styles[colIndex]!.style}
+            >
+                {value}
+            </td>
+        )
+    })
+})
+
+function styleRecord(row: WorkspaceQueryRow, transforms: TableProps["transforms"]) {
+    if (!transforms?.length) return row
+    const record = { ...row }
+    for (const { target } of transforms) delete record[target]
+    return record
+}
+
+const selectionColumn = { width: selectionWidth }
+
+const WorkspaceRow = memo(function WorkspaceRow({
+    row, index, checked, highlighted, leadingCell, rowAction, actions, transforms, styles,
+    visible, cells, lookupFields, decisions, history, copy, snapshotAt,
+}: Pick<RowOptions, "snapshotAt" | "leadingCell" | "rowAction" | "transforms" | "decisions" | "history"> & {
+    row: WorkspaceQueryRow
+    index: number
+    checked: boolean
+    highlighted: boolean
+    styles?: readonly Column[]
+    visible: readonly Column[]
+    cells: ReturnType<typeof cellStyles>
+    lookupFields: LookupFields
+    actions?: CSSProperties
+    copy: boolean
+}) {
+    // Keep the original record for navigation and actions only. Conditions on
+    // other columns must see neither scripted text nor its original input.
+    const styleRow = styleRecord(row, transforms)
+    return (
+        <TableRow
+            className={`bg-card hover:bg-muted ${rowHighlightClass(styleRow, styles, snapshotAt)}`}
+            data-state={highlighted ? "selected" : undefined}
+        >
+            {leadingCell && <TableCell style={selectionColumn} className="sticky left-0 z-1 bg-inherit p-0 text-center">{leadingCell(index, checked)}</TableCell>}
+            <RowCells row={row} styleRow={styleRow} index={index} visible={visible} styles={cells}
+                lookupFields={lookupFields} decisions={decisions} history={history} copy={copy} snapshotAt={snapshotAt} />
+            {rowAction && (
+                <TableCell style={actions} className="border-l bg-inherit px-2 py-1.5 whitespace-normal wrap-anywhere [&>div]:flex-wrap">
+                    {rowAction(row)}
+                </TableCell>
+            )}
+        </TableRow>
+    )
+})
+
+const WorkspaceRows = memo(function WorkspaceRows({
+    columns, rows, rowKeyField, selectedKey, rowAction, leadingCell, checked, decisions, history, retained, transforms, snapshotAt,
+    visible, slots, rowLayout, lookupFields, actions, density, copyColumns, write,
+}: RowOptions & {
+    density: TableLayout["density"]
+    visible: readonly Column[]
+    slots?: ColumnPosition[]
+    rowLayout: boolean
+    lookupFields: LookupFields
     actions?: CSSProperties
     copyColumns?: readonly Column[]
-    clipboard: ReturnType<typeof useClipboard>
+    write: ReturnType<typeof useClipboard>["write"]
 }) {
-    const { columns, rows, rowKeyField, selectedKey, rowAction, leadingCell, decisions, history, retained, transforms, layout } = options
+    const { padding, placeholder } = densityClasses[density]
+    const { body, mounted } = useInitialRows(rows.length, visible.length, rowLayout)
+    const cells = useMemo(() => cellStyles(visible, slots, padding, rowLayout), [visible, slots, padding, rowLayout])
     const styles = transforms ? columns?.filter((column) => !transforms.some(({ target }) => column.field === target)) : columns
-    const padding = densityClasses[layout?.density ?? "normal"]
     return (
-        <TableBody inert={retained} onKeyDown={copyColumns ? (event) =>
-            handleCellKey(event, rows, copyColumns, lookupFields, clipboard.write, decisions) : undefined}>
+        <TableBody ref={body} aria-busy={mounted ? true : undefined} inert={retained}
+            className={rows.length ? undefined : "after:table-row after:h-(--last-body-height)"} onKeyDown={copyColumns ? (event) =>
+            handleCellKey(event, rows, copyColumns, lookupFields, write, decisions, snapshotAt) : undefined}>
             {rows.map((row, index) => {
                 const id = recordKey(row, rowKeyField)
                 const key = id !== undefined ? `record:${typeof id}:${id}` : `index:${index}`
-                // Keep the original record for navigation and actions only. Conditions on
-                // other columns must see neither scripted text nor its original input.
-                const styleRow = transforms ? { ...row } : row
-                if (transforms) for (const { target } of transforms) delete styleRow[target]
-                return (
-                    <TableRow
-                        key={key}
-                        className={`bg-card hover:bg-muted ${rowHighlightClass(styleRow, styles)}`}
-                        data-state={selectedKey !== undefined && id === selectedKey ? "selected" : undefined}
-                    >
-                        {leadingCell && <TableCell className="sticky left-0 z-1 bg-inherit p-0 text-center">{leadingCell(row, index)}</TableCell>}
-                        {geometry.slots.map(({ column, ...offsets }, colIndex) => {
-                            const { field, format, align, wrap } = column
-                            const content = cellContent(row, column, lookupFields, decisions?.get(field)?.[index])
-                            const copyable = copyColumns && content.kind !== "error"
-                            return (
-                                <TableCell
-                                    key={field}
-                                    data-copy-column={copyable ? colIndex : undefined}
-                                    tabIndex={copyColumns ? (index === 0 && colIndex === 0 ? 0 : -1) : undefined}
-                                    aria-keyshortcuts={copyable ? "Control+C Meta+C" : undefined}
-                                    title={copyable && content.kind === "inherit" ? "方向键移动，Ctrl / ⌘ + C 复制单元格" : undefined}
-                                    style={{ textAlign: align, ...position(offsets) }}
-                                    className={`overflow-hidden bg-inherit px-3 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring max-[880px]:px-2 ${padding} ${wrap === false
-                                        ? "truncate [&>*]:whitespace-nowrap" : "whitespace-normal wrap-anywhere"}`}
-                                >
-                                    {content.kind === "error" ? (
-                                        <span className="text-muted-foreground">{content.message ?? (history ? "不可预览" : "处理失败")}</span>
-                                    ) : content.kind === "text" ? content.value : (
-                                        <WorkspaceTableValue value={styleRow[field]} format={format} column={column} row={styleRow} />
-                                    )}
-                                </TableCell>
-                            )
-                        })}
-                        {rowAction && (
-                            <TableCell style={actions} className="border-l bg-inherit px-2 py-1.5 whitespace-normal wrap-anywhere [&>div]:flex-wrap">
-                                {rowAction(row)}
-                            </TableCell>
-                        )}
-                    </TableRow>
-                )
+                if (mounted && !mounted.has(index)) return <tr key={key} aria-hidden data-pending-row className={placeholder} />
+                return <WorkspaceRow key={key} row={row} index={index} highlighted={selectedKey !== undefined && id === selectedKey}
+                    checked={!!checked?.has(index)} leadingCell={leadingCell} rowAction={rowAction} actions={actions}
+                    transforms={transforms} styles={styles} visible={visible} cells={cells} lookupFields={lookupFields}
+                    decisions={decisions} history={history} copy={!!copyColumns} snapshotAt={snapshotAt} />
             })}
         </TableBody>
     )
-}
+})
+
+const stickyActions = position({ right: 0 })
 
 export function WorkspaceTable(props: TableProps) {
     const { fields, columns, orderBy, sortOrders, onSort, rowAction, lookup, disabledSorts,
         leadingHeader, leadingCell, layout, history, copyReady, busy, retained, pageKey } = props
     const visible = layout?.visible ?? fields.map((field) => columns?.find((item) => item.field === field) ?? { field })
-    const { container, width } = useTableWidth(visible, Boolean(leadingCell), Boolean(rowAction))
-    // Keep horizontal position, and only return to the top when the replacement page is visible.
-    useLayoutEffect(() => {
-        const viewport = container.current?.querySelector('[data-slot="table-container"]')
-        if (viewport) viewport.scrollTop = 0
-    }, [container, pageKey])
     const clipboard = useClipboard()
+    const write = useEventCallback(clipboard.write)
     const canCopy = copyReady && !history && !busy && !retained && layout
-    const lookupFields = indexLookupFields(fields, lookup)
-    const geometry = tableGeometry(visible, width, Boolean(leadingCell), Boolean(rowAction))
-    const actions = geometry.stickyActions ? position({ right: 0 }) : undefined
+    const lookupFields = useMemo(() => indexLookupFields(fields, lookup), [fields, lookup])
+    const leading = Boolean(leadingCell)
+    const actionable = Boolean(rowAction)
+    const { container, width } = useTableViewport(visible, leading, actionable, props.rows.length === 0, pageKey)
+    const geometry = useMemo(() => tableGeometry(visible, width, leading, actionable), [visible, width, leading, actionable])
+    const rowLayout = leading && !history && !actionable && !props.transforms?.length && props.rows.length * visible.length > largePageCells
+    const slots = rowLayout || geometry.slots.some(slot => slot.left !== undefined || slot.right !== undefined) ? geometry.slots : undefined
+    const actions = geometry.stickyActions ? stickyActions : undefined
     return (
         <div ref={container} className="relative isolate w-full min-w-0 [&>[data-slot=table-container]]:max-h-[65dvh]">
-            <Table aria-busy={busy} className="table-fixed text-left" style={{ width: geometry.width }}>
+            <Table aria-busy={busy} className={rowLayout ? "table-fixed text-left workspace-wide-table" : "table-fixed text-left"} style={{ width: geometry.width }}>
                 <colgroup>
                     {leadingCell && <col style={{ width: geometry.leadingWidth }} />}
                     {geometry.slots.map(({ column, width }) => <col key={column.field} style={{ width }} />)}
                     {rowAction && <col style={{ width: geometry.actionsWidth }} />}
                 </colgroup>
                 <TableHeader inert={busy} className="sticky top-0 z-10 bg-muted">
-                    <GroupRow slots={geometry.slots} leading={Boolean(leadingCell)} actions={Boolean(rowAction)} />
+                    <GroupRow slots={geometry.slots} leading={leading} actions={actionable} rowLayout={rowLayout} />
                     <TableRow>
                         {leadingCell && <TableHead scope="col" className="sticky left-0 z-1 bg-muted px-0 text-center">{leadingHeader}</TableHead>}
-                        <ColumnHeaders sortable={fields.filter(field => !disabledSorts?.includes(field))} slots={geometry.slots} layout={layout} orders={sortOrders ?? (orderBy ? [orderBy] : [])} onSort={onSort} />
+                        <ColumnHeaders rowLayout={rowLayout} sortable={fields.filter(field => !disabledSorts?.includes(field))} slots={geometry.slots} layout={layout} orders={sortOrders ?? (orderBy ? [orderBy] : [])} onSort={onSort} />
                         {rowAction && <TableHead scope="col" style={actions} className="border-l bg-muted px-3">操作</TableHead>}
                     </TableRow>
                 </TableHeader>
-                <WorkspaceRows options={props} geometry={geometry} lookupFields={lookupFields} actions={actions}
-                    copyColumns={canCopy ? visible : undefined} clipboard={clipboard} />
+                <WorkspaceRows columns={columns} rows={props.rows} rowKeyField={props.rowKeyField} selectedKey={props.selectedKey}
+                    rowAction={rowAction} leadingCell={leadingCell} checked={props.checked} decisions={props.decisions} snapshotAt={props.snapshotAt}
+                    history={history} retained={retained}
+                    transforms={props.transforms} visible={visible} slots={slots} rowLayout={rowLayout} lookupFields={lookupFields} actions={actions}
+                    density={layout?.density ?? "normal"} copyColumns={canCopy ? visible : undefined} write={write} />
             </Table>
             {canCopy && clipboard.feedback && (
                 <div className="pointer-events-none absolute right-2 bottom-2 z-20 max-w-[95%] rounded-md border bg-popover px-3 py-1 shadow-sm">

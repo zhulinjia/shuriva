@@ -1,4 +1,5 @@
 import { isIP } from "node:net"
+import { ServiceError } from "../../errors.js"
 import mysql from "mysql2"
 import { promisify } from "node:util"
 import { withReadTransaction } from "./connection.js"
@@ -120,10 +121,24 @@ export async function describeMysql(source: MysqlDatasource, pool?: Pool, detail
 
 export function executeMysql(pool: Pool, query: CompiledQuery, signal?: AbortSignal): Promise<QueryRow[]> {
     return withConnection(pool, signal, async (connection) => {
+        // MySQL time_zone is session scoped. Restore the pool default before
+        // release. withReadTransaction destroys the lease on any failure.
+        if (query.calendarZone) {
+            const zone = query.calendarZone === "UTC" ? "+00:00" : query.calendarZone
+            try {
+                await connection.promise().execute("SET SESSION time_zone = ?", [zone])
+            } catch (error) {
+                if (error instanceof Error && "code" in error && error.code === "ER_UNKNOWN_TIME_ZONE") {
+                    throw new ServiceError("unavailable", "MySQL 未识别服务端时区，请加载数据库时区表后重试。", "mysql_time_zone_unavailable")
+                }
+                throw error
+            }
+        }
         const buffer = new ResultBuffer(query.resultBudget)
         const statement = connection.execute<RowDataPacket[]>({ sql: query.sql, timeout: 7000 }, query.parameters)
         const stream = statement.stream({ highWaterMark: 1 })
         for await (const row of stream) buffer.append(row as QueryRow)
+        if (query.calendarZone) await connection.promise().query("SET SESSION time_zone = DEFAULT")
         return buffer.rows
     })
 }

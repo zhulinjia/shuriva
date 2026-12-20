@@ -11,7 +11,7 @@ import { SidebarProvider } from "@/components/ui/sidebar"
 import { getWorkspace } from "@/services/api/workspaces"
 import type { StoredWorkspace } from "@shared/schemas/workspace-response"
 import { workspaceEditorKey, type CommunitySection } from "./navigation"
-import { subscribeToSourceChanges, subscribeToWorkspaceChanges, workspaceDetailKey, workspaceListQuery } from "./queries"
+import { onWorkspaceResultsReset, subscribeToSourceChanges, subscribeToWorkspaceChanges, workspaceDetailKey, workspaceListQuery } from "./queries"
 import { CommunitySidebar, MobileNavigation } from "./layout/community-sidebar"
 
 const SourcePage = lazy(async () => ({ default: (await import("./datasources/source-page")).SourcePage }))
@@ -37,6 +37,9 @@ export function CommunityShell({ username, onLogout }: { username: string; onLog
     const compact = useMediaQuery("(max-width: 1160px)")
     const [sidebarOpen, setSidebarOpen] = useState<boolean>()
     const [inputs] = useState(() => new WorkspaceInputs())
+    useEffect(() => onWorkspaceResultsReset((owner, id) => {
+        if (owner === client) inputs.invalidateCreation(id)
+    }), [client, inputs])
     const safeDestination = useRef<string | null>(null)
     const { setDirty, setSaving, logoutError, handleLogout, dialog } = useCommunityLeave(onLogout, safeDestination)
     const workspaces = useQuery(workspaceListQuery)

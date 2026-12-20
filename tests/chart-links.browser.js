@@ -32,7 +32,7 @@ export default async function chartLinks(page, origin) {
     }
     const trend = {
         id: "trend", title: "申请趋势", type: "chart", chartType: "bar", queryId: "amounts",
-        xField: "period", yField: "total", time: { range: "all", unit: "month" }, layout: { width: "half" },
+        xField: "period", yField: "total", time: { unit: "month" }, layout: { width: "half" },
     }
     const table = { id: "list", title: "申请列表", type: "table", queryId: "payments" }
     const detail = {

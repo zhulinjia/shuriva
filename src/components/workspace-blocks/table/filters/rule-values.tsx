@@ -4,26 +4,28 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
 import { Checkbox } from "@/components/ui/checkbox"
 import { selectOperator } from "./rules"
+import { useContext } from "react"
+import { WorkspaceDayContext } from "../../container/panel-context"
+import { resolveTimeRange, shiftDay } from "@shared/calendar-days"
+import type { TimeRange } from "@shared/schemas/time-range"
+import { recentDays, shortcuts } from "../../shared/time-shortcuts"
 
-const presets = ["今天", "昨天", "本周至今", "本月至今", "近 7 天", "近 30 天", "未来 7 天", "未来 30 天"]
+const presets = new Map<string, TimeRange | number>([
+    ["今天", shortcuts.today], ["昨天", shortcuts.yesterday],
+    ["本周至今", shortcuts.week], ["本月至今", shortcuts.month],
+    ["近 7 天", recentDays(7)], ["近 30 天", recentDays(30)],
+    ["未来 7 天", 7], ["未来 30 天", 30],
+])
 
-function presetDates(key: string) {
-    const today = new Date()
-    const day = (offset: number) => {
-        const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() + offset, 12)
-        return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((v) => String(v).padStart(2, "0")).join("-")
+function presetDates(key: string, today?: string) {
+    if (!today) return
+    const preset = presets.get(key)
+    if (preset === undefined) return
+    if (typeof preset !== "number") {
+        const { from, to } = resolveTimeRange(preset, new Date(today + "T12:00:00"))
+        return [from, to]
     }
-    const monday = -((today.getDay() + 6) % 7)
-    switch (key) {
-        case "昨天": return [day(-1), day(-1)]
-        case "本周至今": return [day(monday), day(0)]
-        case "本月至今": return [day(1 - today.getDate()), day(0)]
-        case "近 7 天": return [day(-6), day(0)]
-        case "近 30 天": return [day(-29), day(0)]
-        case "未来 7 天": return [day(1), day(7)]
-        case "未来 30 天": return [day(1), day(30)]
-        default: return [day(0), day(0)]
-    }
+    return [shiftDay(today, 1), shiftDay(today, preset)]
 }
 
 type RuleValuesProps = {
@@ -33,6 +35,7 @@ type RuleValuesProps = {
 }
 
 export function RuleValues({ rule, column, onChange }: RuleValuesProps) {
+    const today = useContext(WorkspaceDayContext)
     const operator = selectOperator(rule)
     if (operator === "isNull" || operator === "notNull" || operator === "emptyString" || operator === "notEmptyString") return null
     const values = rule.values ?? []
@@ -53,10 +56,13 @@ export function RuleValues({ rule, column, onChange }: RuleValuesProps) {
                     placeholder="结束值" value={String(values[1] ?? "")} onChange={(e) => onChange([values[0] ?? "", e.target.value])}
                 />
                 <NativeSelect
-                    aria-label="快捷日期" size="sm" value="" onChange={(e) => onChange(presetDates(e.target.value))}
+                    aria-label="快捷日期" size="sm" value="" onChange={(e) => {
+                        const dates = presetDates(e.target.value, today())
+                        if (dates) onChange(dates)
+                    }}
                 >
                     <option value="" disabled>快捷日期</option>
-                    {presets.map((preset) => <option key={preset} value={preset}>{preset}</option>)}
+                    {[...presets.keys()].map((preset) => <option key={preset} value={preset}>{preset}</option>)}
                 </NativeSelect>
             </div>
         )

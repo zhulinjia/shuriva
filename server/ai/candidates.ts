@@ -8,6 +8,7 @@ import { planSubview, planTableColumns, respectsOwnership, scopedAction, type Na
 import { checkDetailBinding, checkScatterBindings, planConflict, preflightEdit } from "./edit-preflight.js"
 import { isolateAppendTarget } from "../workspaces/editing/operations.js"
 import { workspaceOperationsSchema, type StructureOperation, type WorkspaceOperation } from "../workspaces/editing/schemas/operations.js"
+import { restoreViewRanges } from "./time-projection.js"
 import { compileComposition, compilePresentation, compileRowDetail } from "./presentation-plan.js"
 import { prepareStatisticLabels } from "./statistic-labels.js"
 import { assertOrdinaryTransformWrite } from "../workspaces/transform-policy.js"
@@ -29,6 +30,7 @@ import type { EditPlan } from "./schemas/edit-plan.js"
 import { invalidTarget } from "./candidate-bindings.js"
 import { mergeSubviewScope, validateEditor, type Editor } from "./candidate-editor.js"
 import { presentationProbe, validateCandidate, type CandidateBlock } from "./candidate-validation.js"
+import { periodRepair } from "./period-repair.js"
 
 export { describeForModel, prepareEditor, publicRecordView, validateEditor } from "./candidate-editor.js"
 export type { CandidateBlock } from "./candidate-validation.js"
@@ -47,6 +49,7 @@ export class Candidates {
     }
     #plan?: EditPlan
     #presentationRetry?: { baseline: WorkspaceDocument; issues: readonly WorkspaceDraftIssue[] }
+    #periodRetry?: ReturnType<typeof periodRepair>
     #retryScope?: ReturnType<typeof additionScope>
     accepted?: CandidateBlock
     displayQuestion?: Pick<PendingDisplay, "partial">
@@ -198,6 +201,9 @@ export class Candidates {
         if (!proposal) return [{ code: "invalid_binding", path: ["queries"], message: "接口只需填写已核实的来源、操作标识和输出字段。请移除自行附加的接口配置。" }]
         proposal = mapProposalQueries(proposal, completeTimeGrouping)
         const visible = this.#editor.remainder ? undefined : this.#editor.protectedDraft.current
+        if (visible && this.#plan && proposal.mode === "operations") {
+            proposal = { ...proposal, candidate: restoreViewRanges(visible, proposal.candidate, this.#plan) }
+        }
         if (this.#retryScope && (proposal.mode !== "operations" || !matchesAddition(this.#retryScope, proposal.candidate, visible))) return invalidTarget()
         const batch = proposal.mode === "operations" ? workspaceOperationsSchema.safeParse(proposal.candidate).data : undefined
         if (this.#prefix) {
@@ -228,6 +234,7 @@ export class Candidates {
 
     private accept(proposal: Proposal, checked: CandidateBlock, isolated: WorkspaceDocument | undefined,
         operations?: WorkspaceOperation[]): WorkspaceDraftIssue[] {
+        if (this.#periodRetry && (proposal.mode !== "create" || !this.#periodRetry(checked.document))) return invalidTarget()
         if (this.#presentationRetry) {
             const { baseline, issues } = this.#presentationRetry
             const masked = presentationProbe({ ...proposal, candidate: { ...checked.document } }, issues)
@@ -274,6 +281,11 @@ export class Candidates {
 
     private retry(proposal: Proposal, checked: WorkspaceDraftIssue[], visible: WorkspaceDocument | null | undefined,
         context: Parameters<typeof validateCandidate>[0]): WorkspaceDraftIssue[] {
+        if (proposal.mode === "create" && !this.#periodRetry && checked.length === 1 && checked[0]) {
+            this.#periodRetry = periodRepair(proposal.candidate, checked[0], this.#request, this.#scope)
+            if (this.#periodRetry) return [{ code: "invalid_binding", path: ["components", "period"], repairable: true,
+                message: "请用组件的时间规则表示相对日期，保留其他条件。" }]
+        }
         // Retry a malformed aggregate projection once. Never let a correction
         // switch datasets, remove a condition or mutate an existing component.
         if (proposal.mode === "operations" && !this.#retryScope && checked.length === 1 &&

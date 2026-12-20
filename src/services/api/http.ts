@@ -2,6 +2,7 @@ import { REQUEST_LOG_HEADER } from "@shared/log-headers"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "@shared/schemas/browser-transform"
 import type { assistantErrorSchema, AssistantError } from "@shared/schemas/assistant-error"
 import { browserSession } from "./session-lifecycle.js"
+import { syncServerCalendar } from "./server-calendar.js"
 
 export class ApiError extends Error {
     status: number
@@ -47,6 +48,7 @@ async function request<T>(path: string, options: RequestOptions<unknown>, read: 
         const output = await read(response)
         // A completed write or download can outlive its browser session.
         if (generation !== browserSession.generation) throw new DOMException("Session changed", "AbortError")
+        syncServerCalendar(response.headers)
         return output
     }
     const result: unknown = await response.json().catch((error: unknown) => {

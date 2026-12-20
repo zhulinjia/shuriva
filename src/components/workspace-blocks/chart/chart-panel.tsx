@@ -1,4 +1,5 @@
-import { lazy, Suspense, useState, type ReactNode } from "react"
+import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react"
+import { pointBudget } from "@shared/time-grain"
 import { Ellipsis } from "lucide-react"
 import { chartSupportsTransforms } from "@shared/schemas/browser-transform"
 import { chartTypeIssue, chartTypeNames, type ChartType } from "@shared/schemas/workspace-blocks/chart"
@@ -13,6 +14,7 @@ import { projectSeries } from "./series"
 import { analyze } from "./analysis"
 import { comparePeriod } from "./comparison"
 import { units } from "./calendar"
+import { formatTimeInterval } from "@shared/calendar-days"
 import type { ChartProps } from "./chart-block"
 import WorkspaceChart from "./chart-view"
 
@@ -50,9 +52,39 @@ function ChartTools({ props, type, select, controls }: { controls: ReactNode; pr
     </>
 }
 
+// Measure the in-place panel, including when full-screen. Report the initial
+// budget right away and only publish a settled change when dragging a divider.
+function useChartWidth(report: ChartProps["onBudget"]) {
+    const header = useRef<HTMLDivElement>(null)
+    useEffect(() => {
+        if (!report || !header.current) return
+        let current: number | undefined
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const observer = new ResizeObserver(([entry]) => {
+            if (!entry || !entry.contentRect.width) return
+            const next = pointBudget(entry.contentRect.width)
+            clearTimeout(timer)
+            if (next === current) return
+            const publish = () => {
+                current = next
+                report(next)
+            }
+            if (current === undefined) publish()
+            else timer = setTimeout(publish, 200)
+        })
+        observer.observe(header.current)
+        return () => {
+            clearTimeout(timer)
+            observer.disconnect()
+        }
+    }, [report])
+    return header
+}
+
 export default function ChartPanel(props: ChartProps) {
     const { component, query, source, result, window, time, today, changeTime } = props
     const [temporary, select] = useState<ChartType>()
+    const header = useChartWidth(props.onBudget)
     const [originalType, setOriginalType] = useState(component.chartType)
     if (component.chartType !== originalType) {
         setOriginalType(component.chartType)
@@ -66,18 +98,19 @@ export default function ChartPanel(props: ChartProps) {
     return (
         <BlockViewport title={component.title} kind="图表">
             {(fullscreen, expanded) => <>
-                <div className="@container/chart-header flex flex-wrap items-center gap-x-2 border-b px-4 py-2 max-[880px]:px-3">
+                <div ref={header} className="@container/chart-header flex flex-wrap items-center gap-x-2 border-b px-4 py-2 max-[880px]:px-3">
                     <WorkspaceComponentTitle title={component.title} source={source} />
                     {time && changeTime && (
                         <div className="min-w-0 @max-[40rem]/chart-header:order-last @max-[40rem]/chart-header:mt-2 @max-[40rem]/chart-header:basis-full">
-                            <TimeControls time={time} change={explore.change} fixed={!!component.transforms?.length} />
+                            <TimeControls time={time} change={explore.change} fixed={!!component.transforms?.length}
+                                resolved={result.status === "ready" ? window?.unit : undefined} />
                         </div>
                     )}
                     <WorkspaceQueryActions id={component.id} title={component.title} result={result} paused={props.comparison?.unavailable}
-                        leading={!props.onPoint && chartSupportsTransforms(component) && (
-                            !window || window.unit === "day" ? result.transformControl
+                        leading={!props.onPoint && chartSupportsTransforms(component, query) && (
+                            !window || window.unit === "day" && !time?.clip && (!time?.range || time.unit === "day") ? result.transformControl
                                 : props.pendingScript && time && changeTime && <Button type="button" size="sm" variant="outline"
-                                    onClick={() => explore.change({ ...time, unit: "day" })}>切回按日查看脚本</Button>
+                                    onClick={() => explore.change({ range: time.range, fill: time.fill, unit: "day" })}>切回按日查看脚本</Button>
                         )}>
                         {fullscreen}
                         {!props.readOnly && <ChartTools controls={explore.controls} props={props} type={view.chartType} select={select} />}
@@ -85,7 +118,10 @@ export default function ChartPanel(props: ChartProps) {
                     <WorkspaceQueryDescription query={query} fieldLabels={component.fieldLabels} unit={window && units[window.unit]} />
                 </div>
                 {result.queryControls}
-                {window?.from && <p className="px-4 pt-2 text-caption text-muted-foreground">{window.from} 至 {window.to} · 按数据源日历分组</p>}
+                {window?.from && <p className="px-4 pt-2 text-caption text-muted-foreground">
+                    {window.interval ? formatTimeInterval(window.interval) :
+                        window.to && window.from > window.to ? "该周期内没有对应日期" : window.from + " 至 " + window.to} · {window.interval?.wallOnly ? "数据源本地时间" : window.interval?.timezone ?? "按服务端日历分组"}
+                </p>}
                 {explore.bar}
                 {result.status === "ready" && props.comparison?.retry && (
                     <Button type="button" size="sm" variant="outline" className="mx-4 mt-2"

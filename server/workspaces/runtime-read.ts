@@ -1,10 +1,14 @@
+import { usesClock } from "../../shared/calendar-days.js"
+import { isClockUnit } from "../../shared/time-grain.js"
+import type { CalendarBounds } from "../../shared/schemas/time-range.js"
+import { chartCalendar } from "../datasources/chart-window.js"
 import { containingSubview } from "../../shared/workspace-subviews.js"
 import { hasAccessPolicy, tablePolicy } from "../../shared/schemas/source-access.js"
 import { workflowPageSupported } from "../../shared/schemas/workflow.js"
 import { isSelectableRowKey, querySchema, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
 import { canUseOutput, tableCapabilities } from "../datasources/access-policy.js"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery, WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
-import { chartSupportsTransforms } from "../../shared/schemas/browser-transform.js"
+import { stableTransformGrouping } from "../../shared/schemas/browser-transform.js"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import { unavailable } from "../actions/bindings.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
@@ -25,6 +29,7 @@ import { readBindingSource, linkedChart, bindingMetadata, type ReadSource, type 
 
 export type ActionTarget = { identity: RowIdentity; purpose: "page" | "status" }
 export type ComponentReadOptions = QueryExecutionOptions & {
+    calendar?: (bounds: CalendarBounds) => void
     tableTotal?: boolean
     exportFields?: (fields: string[]) => void
     defaults?: (fields: ReturnType<typeof tableCapabilities>) => void
@@ -103,10 +108,18 @@ function resolveRequest({ document, componentId, params, options, origin }: Read
             invalidParams("时间查询只能用于已绑定日期分组横轴的图表。")
         }
         validateChartQuery(params.chart, query)
+        if (component.transforms?.length && (params.chart.clip || params.chart.anchor !== undefined && params.chart.range && !usesClock(params.chart.range))) invalidParams("已绑定脚本的图表不支持时间下钻。")
+        if (params.chart.compare && (component.analysis?.comparison !== params.chart.compare ||
+            component.transforms?.length || origin.kind === "preview" && origin.snapshot)) {
+            invalidParams("请使用当前图表配置的对比方式。")
+        }
     }
     // The script fingerprint includes the original grouping. A different grain cannot reuse or issue a grant for it.
-    const regrouped = component.type === "chart" && [params.chart?.unit, component.time?.unit]
-        .some((unit) => unit !== undefined && unit !== query.timeBucket?.unit)
+    const settings = component.type === "chart" ? component.time : undefined
+    const requested = params.chart ?? settings
+    const regrouped = component.type === "chart" && !!query.timeBucket && (!!params.chart?.clip ||
+        (query.timeBucket.unit ?? "day") !== "day" || (settings?.unit && settings.unit !== "day") ||
+        (requested?.unit ? requested.unit !== "day" : !!requested?.range && !component.transforms?.length))
     if (regrouped && component.transforms?.length) invalidParams("请先移除图表脚本，再更改时间粒度。")
     return { binding, view, linked, selection, requestedControls, regrouped }
 }
@@ -132,11 +145,15 @@ function authorizeSelection({ params, options, origin, document, componentId }: 
         // Resolve controls against the source chart. Target and parent controls have separate namespaces.
         const { controls, ...params } = selection
         const filters = [...linked.query.filters, ...controlFilters(linked.controls, controls, source.engine)]
-        link = { query: checkedQuery({ ...linked.query, filters }), params }
+        if (linked.component.type === "chart" && !params.chart && linked.component.time?.range) {
+            const { unit, range } = linked.component.time
+            params.chart = { unit, range }
+        }
+        link = { query: checkedQuery({ ...linked.query, filters }), params, period: linked.period }
         if (params.chart) validateChartQuery(params.chart, link.query)
     }
     const target = options.capture && !view && !regrouped && !linkedChart(document, componentId) && document.components.find((item) => item.id === componentId &&
-            (item.type !== "chart" || chartSupportsTransforms(item)))
+            stableTransformGrouping(item, query))
     const keyType = validateWorkspaceComponentBinding(binding, metadata, origin.kind === "saved" || origin.snapshot ? "stored" : "draft",
         (projection) => {
             const access = source.prepared.schema.preferences.access
@@ -184,7 +201,11 @@ function buildQueryPlan({ params, options, origin }: ReadRequest, { binding, req
             ...query, filters: [...query.filters, ...controlFilters(binding.controls, params.controls, source.engine)],
         } : query
         if (component.type === "chart") {
-            return queryPlan(filtered, "rows", { signal: options.signal, pageInfo: options.pageInfo, prepared, chart: params.chart, link })
+            const time = component.time
+            const requested = params.chart ?? (time && query.timeBucket ? { range: time.range, unit: time.unit ?? (time.range ? undefined : "day") } : undefined)
+            const chart = component.transforms?.length && requested?.range && !requested.unit
+                ? { range: requested.range, unit: "day" as const, anchor: requested.anchor } : requested
+            return queryPlan(filtered, "rows", { signal: options.signal, pageInfo: options.pageInfo, prepared, chart, link })
         }
         return queryPlan(filtered, "rows", { signal: options.signal, prepared, link })
     }
@@ -211,6 +232,7 @@ function buildQueryPlan({ params, options, origin }: ReadRequest, { binding, req
         const dynamic = controlFilters(parent.controls, params.parent.controls, source.engine)
         constraint = {
             query: checkedQuery({ ...parent.query, filters: [...parent.query.filters, ...dynamic] }),
+            period: parent.period,
             key: normalizeParentKey(params.parent.key, keyType),
             relationId: parent.rowsFrom.relationId,
             mappingFingerprint: parent.rowsFrom.mappingFingerprint,
@@ -235,6 +257,15 @@ export async function prepareComponentQuery(
     const source = await readBindingSource(sources, resolved.binding.query.datasourceId, options.signal)
     const authorization = authorizeSelection(request, resolved, source)
     const plan = buildQueryPlan(request, resolved, source, authorization)
+    if (resolved.binding.period) plan.options.period = resolved.binding.period
+    const { chart, period, link, parent } = plan.options
+    if (chart?.range || period || link?.period || link?.params.chart?.range || parent?.period) {
+        const now = new Date()
+        plan.options.evaluatedAt = now.getTime()
+        if (chart?.range && (chart.range.type !== "fixed" || !chart.unit || isClockUnit(chart.unit) || chart.clip || chart.compare) && options.calendar) {
+            options.calendar(chartCalendar(chart, now, { query: plan.query, tables: source.prepared.schema.tables }))
+        }
+    }
     if (resolved.view?.event === "inspect" && resolved.binding.metricOwner) plan.options.metricOwner = resolved.binding.metricOwner
     return plan
 }

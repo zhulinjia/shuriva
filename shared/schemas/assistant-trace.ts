@@ -7,6 +7,26 @@ import { uuidSchema } from "./identifiers.js"
 const count = z.int().nonnegative()
 const fingerprint = z.string().regex(/^[0-9a-f]{16}$/)
 const tool = assistantToolEventSchema.shape.tool
+// Only public contract keys and array positions may be retained in diagnostics.
+export const draftPropertySchema = z.enum([
+    "*", "startDay", "endDay", "toDate", "throughToday", "count", "mode", "changes", "component", "query", "pageFilters", "panel", "kpi", "periods", "ranges", "valueFormat", "xFormat",
+    "editPlan", "fieldLabels", "layout", "width", "order", "pin", "hidden", "wrap", "align", "group", "hint",
+    "precision", "currency", "scale", "timeZone", "dictionary", "rules", "color", "when", "scope", "join", "compareField", "values", "bold", "icon",
+    "version", "title", "description", "queries", "components", "id", "datasourceId", "table", "fields", "metricId",
+    "filters", "field", "operator", "value", "orderBy", "direction", "limit", "offset", "type", "queryId",
+    "columns", "format", "controls", "label", "valueType", "rowsFrom", "operation", "rowFrom", "componentId", "keyField",
+    "display", "props", "defaultValue", "lookup", "relationId", "as", "operations", "actions", "apiActions", "trigger", "event",
+    "groupBy", "having", "timeBucket", "unit", "aggregates", "fn", "distinct", "chartType", "xField", "yField",
+    "time", "period", "range", "from", "to", "fill", "series", "splitBy", "axis", "mark",
+    "appearance", "legend", "grid", "labels", "smooth", "height", "palette", "xTitle", "yTitle",
+    "analysis", "comparison", "cumulative", "movingAverage", "summary", "top", "share", "target", "warning", "anomaly",
+])
+const issuePath = z.array(draftPropertySchema.or(count)).max(16)
+export type DraftPath = z.infer<typeof issuePath>
+export const draftRuleSchema = z.enum([
+    "invalid_type", "invalid_value", "invalid_union", "invalid_format", "too_small", "too_big", "unrecognized_keys", "custom",
+])
+export type DraftRule = z.infer<typeof draftRuleSchema>
 export const traceOutcomeSchema = z.enum(["draft", "question", "answer", "proposal", "cancelled", "failed"])
 export const traceDecisionSchema = z.enum([
     "model_question", "missing_step", "missing_edit", "destination", "empty_search", "repeat_read",
@@ -22,7 +42,7 @@ export const traceEventSchema = z.discriminatedUnion("kind", [
     z.strictObject({
         kind: z.literal("model"), purpose: z.enum(["plan", "labels", "step", "script"]),
         action: z.enum(["call", "metadata", "question", "finish", "invalid", "error", "script"]),
-        tool: tool.or(z.enum(["plan_workspace", "plan_transform", "name_fields", "write_transform"])).optional(), elapsedMs: count, bytes: count, observations: count,
+        tool: tool.or(z.enum(["plan_workspace", "plan_transform", "name_fields", "write_transform", "repair_workspace"])).optional(), elapsedMs: count, bytes: count, observations: count,
         inputTokens: count.optional(), outputTokens: count.optional(),
     }),
     assistantToolEventSchema.extend({
@@ -32,7 +52,7 @@ export const traceEventSchema = z.discriminatedUnion("kind", [
     }),
     z.strictObject({ kind: z.literal("decision"), reason: traceDecisionSchema }),
     z.strictObject({
-        kind: z.literal("rejection"), issues: count,
+        kind: z.literal("rejection"), issues: count, path: issuePath.optional(), rule: draftRuleSchema.optional(),
         code: z.enum(["invalid_document", "invalid_filter", "invalid_binding", "unconfirmed_filter_value", "unconfirmed_query_value"]),
     }),
 ])
