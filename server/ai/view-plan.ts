@@ -4,7 +4,6 @@ import { chartTypeNames } from "../../shared/schemas/workspace-blocks/chart.js"
 import { occupiesCell } from "../../shared/workspace-layout.js"
 import type { StructureOperation } from "../workspaces/editing/schemas/operations.js"
 import type { EditPlan } from "./schemas/edit-plan.js"
-import { sameChartData } from "./chart-config.js"
 
 type Chart = Extract<WorkspaceDocument["components"][number], { type: "chart" }>
 
@@ -45,15 +44,13 @@ export function compileViewPlan(current: WorkspaceDocument, { actions }: EditPla
             }
             continue
         }
-        if (action.kind === "addView" && charts.some((chart) => sameChartData(source, chart) && chart.chartType === chartType)) continue
         const label = action.kind === "copy" ? "副本" : chartTypeNames[chartType]
         const component: Chart = { ...source, id: "view-" + randomUUID(), chartType, title: title ?? viewTitle(source, label) }
         const position = action.kind === "copy" ? "after" : action.position
         const beforeId = position === "end" ? undefined : position === "start" ? cells[0]?.id
             : position === "before" ? source.id : cells[cells.indexOf(source) + 1]?.id
         operations.push({ type: "component.add", component, ...(beforeId && { beforeId }) })
-        charts.push(component)
     }
-    if (!operations.length) return { kind: "text" as const, refs: [], text: "当前工作台已包含所需图表，未重复添加或保存。" }
+    if (!operations.length) return { kind: "text" as const, refs: [], text: "当前图表设置已符合本轮计划，工作台未改动。" }
     return { kind: "call" as const, tool: "propose_workspace", args: { mode: "operations", presentation: "live", candidate: { operations } } }
 }

@@ -83,7 +83,7 @@ export default async function runScenario(page, origin) {
         await view.getByLabel("密码", { exact: true }).fill("shuriva")
         await view.getByRole("button", { name: "登录", exact: true }).click()
         await button("创建工作台").first().click()
-        await main.getByRole("textbox", { name: "描述你想完成的业务任务" }).fill("生成门店订单看板，默认门店江北，统计总数并超过 10 笔告警。")
+        await main.getByRole("textbox", { name: "描述你想完成的业务任务" }).fill("生成门店订单看板，默认门店 store 为「江北」，统计总数并超过 10 笔告警。")
         await button("选择数据源").click()
         await view.getByLabel("选择 验收测试库").check()
         await view.getByRole("button", { name: "确认选择", exact: true }).click()
@@ -136,7 +136,7 @@ export default async function runScenario(page, origin) {
         assert(await store.inputValue() === "江南", "Editing reset the active store")
         await counts(26, 26, true)
         // Exercise discard on a failed save. The preceding threshold edit is already committed.
-        const narrowed = await edit("这张卡只统计待付款订单，仍然跟随门店筛选", true)
+        const narrowed = await edit("这张卡只统计「待付款」订单，仍然跟随门店筛选", true)
         assert(narrowed.filters?.[0]?.value === "待付款" && narrowed.display.props.threshold === 20, "Second edit lost the first")
         await view.getByText(/卡片专属筛选从「无」.*待付款/).filter({ visible: true }).first().waitFor()
         await view.getByText(/卡片专属筛选从.*本卡继续使用页面筛选「门店」/s).filter({ visible: true }).first().waitFor()
@@ -153,7 +153,7 @@ export default async function runScenario(page, origin) {
         await button("放弃修改").click()
         await counts(26, 26, true)
         await button("修改指标卡：订单量告警").click()
-        await edit("只统计待付款订单，超过 20 笔才提醒，仍然跟随门店筛选")
+        await edit("只统计「待付款」订单，超过 20 笔才提醒，仍然跟随门店筛选")
         await counts(26, 21, true)
         const saved = workspace.document
         const savedCard = saved.components.find((component) => component.id === "alert")
@@ -169,7 +169,8 @@ export default async function runScenario(page, origin) {
         await counts(0, 0, false)
         await main.getByText("没有符合条件的数据。", { exact: true }).waitFor()
         const after = await (await view.request.get(origin + "/test-info")).json()
-        assert(after.generationRequests - info.generationRequests === 3 * (1 + submittedEdits), "Daily interactions unexpectedly invoked the model")
+        // Only creation needs the extra component capability lookup.
+        assert(after.generationRequests - info.generationRequests === 4 + 3 * submittedEdits, "Daily interactions unexpectedly invoked the model")
         assert(!errors.length, errors.join("\n"))
         return { edits: submittedEdits, firstStore: [26, 21], secondStore: [26, 20], zero: true, discarded: true, reopened: true }
     } finally {

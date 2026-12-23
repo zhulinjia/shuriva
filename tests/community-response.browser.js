@@ -51,7 +51,9 @@ export default async function communityResponse(page, origin) {
     await page.route("**/api/assistant/turns", (route) => {
         const input = route.request().postDataJSON()
         generations.push(input)
-        return route.fulfill({ json: draftReply(route, input.editor ? { ...document, title: "修改后的工作台" } : document) })
+        const reply = draftReply(route, input.editor ? { ...document, title: "修改后的工作台" } : document)
+        if (input.editor) reply.blocks.push({ kind: "text", refs: [], text: "已保存新的标题。" })
+        return route.fulfill({ json: reply })
     })
     await button("发送").click()
     const checkSaveErrors = async (url, action, codes, firstAction = action) => {
@@ -83,12 +85,22 @@ export default async function communityResponse(page, origin) {
     }
     await page.route("**/api/workspaces", loseResult)
     await button("保存工作台").click()
-    await page.getByText("保存失败，草稿已保留，请重试。").waitFor()
+    const uncertain = page.getByText(/首次保存结果尚未确认/)
+    await uncertain.waitFor()
     await page.unroute("**/api/workspaces", loseResult)
+    // A definitive refusal of a retry does not resolve an earlier missing receipt.
+    await page.route("**/api/workspaces", route => route.fulfill({ status: 400, json: {
+        code: "workspace_invalid_query", error: "请核实查询。",
+    } }), { times: 1 })
+    const refused = page.waitForResponse(response => response.url() === origin + "/api/workspaces" && response.status() === 400)
+    await button("保存工作台").click()
+    await refused
+    await uncertain.waitFor()
+    assert.ok(await page.getByLabel("描述工作台需求", { exact: true }).isDisabled())
     await button("保存工作台").click()
     await page.waitForURL((url) => url.searchParams.has("workspace") && url.searchParams.get("workspace") !== "new")
     await button("收起 AI").waitFor()
-    assert.deepEqual(operationKeys.slice(3), [operationKeys[2], operationKeys[2]], "Unknown outcomes must retain their operation key")
+    assert.deepEqual(operationKeys.slice(3), Array(3).fill(operationKeys[2]), "Unknown outcomes must retain their operation key")
     const catalog = await (await page.request.get(origin + "/api/workspaces")).json()
     assert.ok(catalog.every((item) => !("document" in item)))
     const stored = catalog.filter((item) => item.title === document.title)
@@ -122,6 +134,7 @@ export default async function communityResponse(page, origin) {
         "workspace_document_unavailable", "workspace_missing_display", "file_source_changed", "workspace_deleted", "unknown_conflict",
     ], "发送")
     await page.getByRole("heading", { name: "修改后的工作台" }).waitFor()
+    assert.equal(await page.getByText("已保存新的标题。").count(), 0)
     assert.equal(generations[1].datasourceIds.length, 2)
     assert.equal(generations[1].editor.document.queries[0].datasourceId, source.id)
     await button("放弃修改").click()

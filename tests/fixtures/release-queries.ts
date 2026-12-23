@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import type { DatasourceService } from "../../server/datasources/service.js"
 import { executeWorkspaceComponent } from "../../server/workspaces/runtime.js"
 import { workspaceDocumentSchema, type WorkspaceDocument, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import type { workspaceAggregateFunctions } from "../../shared/schemas/workspace-query.js"
 import type { ReleaseCase } from "../release-cases.js"
 import type { ReleaseDataset } from "./release-data.js"
 import { sqlFields } from "./release-sql.js"
@@ -71,7 +72,7 @@ function relations(d: ReleaseDataset): ReadSpec[] {
 
 function aggregates(d: ReleaseDataset): ReadSpec[] {
     const { amount, status, owner, code } = d
-    function grouped(group: string, fn: NonNullable<WorkspaceQuery["aggregates"]>[number]["fn"], field: string,
+    function grouped(group: string, fn: typeof workspaceAggregateFunctions[number], field: string,
         request: string, test: string, chart?: ReadSpec["chart"]): ReadSpec {
         const sql = fn === "countDistinct" ? `COUNT(DISTINCT ${field})` : `${fn}(${field})`
         return {

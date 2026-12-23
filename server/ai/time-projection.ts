@@ -4,7 +4,7 @@ import type { ChartTime } from "../../shared/schemas/workspace-blocks/chart.js"
 import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { EditPlan } from "./schemas/edit-plan.js"
 import type { Proposal } from "./schemas/workspace-tool-input.js"
-import { privateDates, statedDates } from "./time-evidence.js"
+import { privateDates, containsPrivateDate } from "./time-evidence.js"
 
 // A marker identifies private bounds. Only the original component may inherit them.
 function publicRange(range: TimeRange) {
@@ -26,12 +26,6 @@ function object(value: unknown): value is Record<string, unknown> {
 const hidden = "指定时段"
 const captions = new Set(["title", "description", "label", "tab", "text", "hint", "group"])
 
-function containsDate(text: string, dates: Set<string>) {
-    if (!/\p{N}/u.test(text)) return false
-    for (const date of statedDates([text])) if (dates.has(date)) return true
-    return false
-}
-
 // Redact the completed projection so newly exposed labels, panel text and
 // summaries cannot repeat private bounds, regardless of nesting.
 export function publicTimeCaptions<T extends object>(document: WorkspaceDocument, visible: T): T {
@@ -39,7 +33,7 @@ export function publicTimeCaptions<T extends object>(document: WorkspaceDocument
     if (!dates.size) return visible
     function mask(node: object) {
         for (const [key, value] of Object.entries(node)) {
-            if (typeof value === "string" && containsDate(value, dates)) Reflect.set(node, key, hidden)
+            if (captions.has(key) && typeof value === "string" && containsPrivateDate(value, dates)) Reflect.set(node, key, hidden)
             else if (value && typeof value === "object") mask(value)
         }
     }
@@ -62,7 +56,7 @@ function restoreCaptions(node: unknown, previous: unknown, dates: Set<string>) {
     for (const key of ["type", "id", "queryId", "field"]) if (node[key] !== previous[key]) return
     for (const [key, value] of Object.entries(node)) {
         const prior = previous[key]
-        if (captions.has(key) && value === hidden && typeof prior === "string" && containsDate(prior, dates)) node[key] = prior
+        if (captions.has(key) && value === hidden && typeof prior === "string" && containsPrivateDate(prior, dates)) node[key] = prior
         else if (value && typeof value === "object") restoreCaptions(value, prior, dates)
     }
 }

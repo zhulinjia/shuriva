@@ -13,7 +13,7 @@ import type { DatasourcePreferences, DatasourceSchema } from "../../shared/schem
 import type { Storage } from "../../server/storage.js"
 import { assistantResponseSchema, evidenceResponseSchema } from "../../shared/schemas/assistant-turn.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
@@ -97,7 +97,10 @@ test("SQLite schema, notes, relationships and scope persist separately without m
     const saved = await save(preferences)
     assert.equal(saved.statusCode, 200, saved.body)
     assert.equal(saved.json().revision, 1)
-    assert.deepEqual((await getSchema()).json().preferences, { ...preferences, revision: 1 })
+    const authored = { ...preferences, revision: 1, tables: preferences.tables.map(t => ({
+        ...t, origin: "user", columns: t.columns.map(c => ({ ...c, origin: "user" })),
+    })) }
+    assert.deepEqual((await getSchema()).json().preferences, authored)
     assert.deepEqual((await getSchema(other)).json().preferences, emptyDatasourcePreferences())
     const stored = storage.db.prepare("SELECT encrypted_payload FROM datasource_metadata WHERE datasource_id = ?").get(id) as {
         encrypted_payload: string
@@ -112,7 +115,7 @@ test("SQLite schema, notes, relationships and scope persist separately without m
     const changed = new Database(path)
     changed.exec("DROP TABLE customers")
     changed.close()
-    assert.deepEqual((await getSchema()).json().preferences, { ...preferences, revision: 1 })
+    assert.deepEqual((await getSchema()).json().preferences, authored)
     assert.equal((await save({ ...preferences, revision: 1 })).statusCode, 200)
     assert.equal(
         (await app.inject({ method: "DELETE", url: `/api/datasources/${id}`, headers: { ...WRITE_HEADERS, cookie } })).statusCode,
@@ -272,12 +275,13 @@ test("SQLite table limit permits partial evidence but never a draft bound to an 
     assert.equal(evidence.rows[0].cells[0], "id")
     attemptDraft = true
     const rejected = await submit()
-    assert.equal(rejected.statusCode, 502, rejected.body)
-    assert.equal(rejected.json().code, "ai_invalid_tool_call")
+    assert.equal(rejected.statusCode, 200, rejected.body)
+    assertClarification(rejected.json().blocks)
+    assert.equal(calls, 5, "one bounded reminder before clarification")
     const invalidEditor = await submit(document)
     assert.equal(invalidEditor.statusCode, 400, invalidEditor.body)
     assert.equal(invalidEditor.json().code, "ai_binding_unavailable")
-    assert.equal(calls, 4)
+    assert.equal(calls, 5, "an unavailable editor binding cannot start a model call")
 })
 
 test("AI receives selected metadata and descriptions only; current and generated queries obey the same scope", async (t) => {
@@ -315,7 +319,8 @@ test("AI receives selected metadata and descriptions only; current and generated
     await serveSteps(t, storage, (context, results) => {
         captures.push(context)
         if (!results) return { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "records" } }
-        if (results > 1) return { kind: "finish", blocks: [{ kind: "draft", ref: "r2" }] }
+        if (results === 1) return { kind: "call", tool: "list_workspace_capabilities", args: { category: "component" } }
+        if (results > 2) return { kind: "finish", blocks: [{ kind: "draft", ref: "r3" }] }
         const candidate = invalidResponse ? { ...document, queries: [{ ...document.queries[0], fields: ["secret_field"] }] } : document
         return { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate } }
     })
@@ -334,10 +339,13 @@ test("AI receives selected metadata and descriptions only; current and generated
     assert.ok(captures[1]!.includes("用户提供的字段说明"))
     const excludedCurrent = workspaceDocumentSchema.parse({ ...documentFor(id), version: 2 })
     assert.equal((await generate(excludedCurrent)).statusCode, 400)
-    assert.equal(captures.length, 3)
+    assert.equal(captures.length, 4)
     invalidResponse = true
-    assert.equal((await generate()).statusCode, 502)
-    assert.equal(captures.length, 5)
+    const rejected = await generate()
+    assert.equal(rejected.statusCode, 200)
+    assertClarification(rejected.json().blocks)
+    assert.equal(captures.length, 8)
+    assert.match(captures[7]!, /validation/)
     for (const excluded of ["secret_field", "secret_table", "secret_column", "秘密表说明", "private-business-record", "private-key"])
         assert.ok(captures.every((context) => !context.includes(excluded)), excluded)
 })

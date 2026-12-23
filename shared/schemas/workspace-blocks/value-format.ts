@@ -24,6 +24,7 @@ export function supportsColumnFormat(query: WorkspaceQuery, column: TableFormatO
 // An output key is always resolved against its own query, never a workspace-wide field dictionary.
 export function fieldMeaning(query: WorkspaceQuery, field: string) {
     const aggregate = query.aggregates?.find((item) => item.as === field)
+    if (aggregate?.fn === "countRows") return { field, operation: aggregate.fn }
     if (aggregate) return { field, source: aggregate.field, operation: aggregate.fn }
     if (query.timeBucket?.as === field) return { field, source: query.timeBucket.field, operation: query.timeBucket.unit ?? "auto" }
     return { field, source: field, operation: query.groupBy?.includes(field) ? "group" : "raw" }
@@ -36,7 +37,7 @@ export function supportsValueFormat(query: WorkspaceQuery, field: string, value:
     const date = value.format === "date" || value.format === "datetime"
     if (numericAxis && date) return false
     if (query.timeBucket?.as === field) return date
-    if (operation === "count" || operation === "countDistinct") {
+    if (operation === "count" || operation === "countDistinct" || operation === "countRows") {
         return value.format === "number" && (!value.scale || value.scale === "unit")
     }
     return !date || (operation !== "sum" && operation !== "avg")

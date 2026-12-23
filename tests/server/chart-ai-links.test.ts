@@ -9,7 +9,7 @@ import { editPlanSchema } from "../../server/ai/schemas/edit-plan.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { planningCapabilities } from "../../shared/schemas/workspace-blocks/capabilities.js"
-import { assistantInput, scriptedDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, scriptedTurn, assistantInput, scriptedDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const source = {
@@ -48,7 +48,7 @@ test("grouped charts independently support private drilldowns", () => {
 test("the model cannot add chart targets through creation or an incremental plan", async () => {
     const rejected = { ...original, components: [{ ...chart, links: [table.id] }, table, peer] }
     assert.equal(workspaceDocumentSchema.safeParse(rejected).success, false)
-    await assert.rejects(scriptedDraft(source, { datasourceIds: [id], instruction: "按地区显示销售额，点击联动明细和走势" },
+    assertClarification(await scriptedTurn(source, { datasourceIds: [id], instruction: "按地区显示销售额，点击联动明细和走势" },
         "create", () => rejected, "data"))
     for (const actions of [[action], [{ kind: "addRowDetail", targetId: table.id, linkFromId: chart.id }]]) {
         assert.equal(editPlanSchema.safeParse({ actions }).success, false)

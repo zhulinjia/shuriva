@@ -2,11 +2,12 @@ import { isClockUnit } from "../../shared/time-grain.js"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import type { DatasourceColumn, DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
-import { queryModel, type StructuredQuery } from "../../shared/schemas/workspace-query.js"
+import { queryModel, type StructuredQuery, type workspaceAggregateFunctions } from "../../shared/schemas/workspace-query.js"
 import { isApiEngine } from "../../shared/schemas/datasource.js"
 import { ServiceError } from "../errors.js"
 import { compileDataset } from "./sql/select.js"
-import { datasourceFieldType } from "./field-capabilities.js"
+import { datasourceFieldType, isDateTime } from "./field-capabilities.js"
+export { isDateTime } from "./field-capabilities.js"
 import { invalidParams } from "./filter-values.js"
 import { supportsLookup, type QueryRelation } from "./query-relations.js"
 
@@ -21,11 +22,12 @@ function unavailableLookup(engine: DatasourceEngine): never {
     throw new ServiceError("invalid_input", "关联不可用，请检查同源关系、目标主键和字段。", "workspace_relation_unavailable")
 }
 
-export function isDateTime(type: string) {
-    return /^(?:date|datetime|timestamp(?: with(?:out)? time zone)?|timestamptz)(?:\(\d+\))?$/i.test(type.trim())
+function fieldDetails({ type, unsigned, precision, scale, maxLength, enumValues }: DatasourceColumn) {
+    return { type, ...(unsigned && { unsigned }), ...(precision != null && { precision }),
+        ...(scale != null && { scale }), ...(maxLength && { maxLength }), ...(enumValues && { enumValues }) }
 }
 
-function aggregateOutput(fn: NonNullable<WorkspaceQuery["aggregates"]>[number]["fn"], column: DatasourceColumn, engine: DatasourceEngine) {
+export function aggregateOutput(fn: typeof workspaceAggregateFunctions[number], column: DatasourceColumn, engine: DatasourceEngine) {
     if (fn === "count" || fn === "countDistinct") return { type: "integer", nullable: false }
     const type = datasourceFieldType(column.type, engine)
     const numeric = type === "integer" || type === "number"
@@ -33,14 +35,14 @@ function aggregateOutput(fn: NonNullable<WorkspaceQuery["aggregates"]>[number]["
         if (!numeric) invalidParams("求和与平均值需要数值字段。")
         return { type: "numeric", nullable: true }
     }
-    if (numeric || type === "text" || isDateTime(column.type)) return { type: column.type, nullable: true }
+    if (numeric || type === "text" || isDateTime(column.type)) return { ...fieldDetails(column), nullable: true }
     invalidParams("最小值与最大值需要可比较的数值、文本或日期字段。")
 }
 
 function referencedInputs(query: WorkspaceQuery) {
     return new Set([
         ...query.fields, ...query.filters.map(({ field }) => field),
-        ...(query.aggregates ?? []).map(({ field }) => field), query.timeBucket?.field, query.orderBy?.field,
+        ...(query.aggregates ?? []).flatMap(({ fn, field }) => fn === "countRows" ? [] : [field]), query.timeBucket?.field, query.orderBy?.field,
     ])
 }
 
@@ -119,7 +121,7 @@ function structuredProjection(query: StructuredQuery, tables: readonly Datasourc
             const column = target.columns.find((item) => item.name === field)
             if (!column || !used.has(as)) unavailableLookup(engine)
             reserve(as)
-            inputs.set(as, { name: as, type: column.type, description: column.description, nullable: true })
+            inputs.set(as, { name: as, ...fieldDetails(column), description: column.description, nullable: true })
         }
     }
     if (query.filters.some(({ field }) => !inputs.has(field))) unavailable()
@@ -136,10 +138,15 @@ function structuredProjection(query: StructuredQuery, tables: readonly Datasourc
 
     const measures = new Set<string>()
     for (const { fn, field, as } of aggregates) {
-        const column = inputs.get(field)
-        if (!column) unavailable()
         reserve(as)
         measures.add(as)
+        if (fn === "countRows") {
+            if (field !== "*") invalidParams("按行计数时 field 只能为 *。")
+            columns.set(as, { name: as, type: "integer", nullable: false })
+            continue
+        }
+        const column = inputs.get(field)
+        if (!column) unavailable()
         columns.set(as, { name: as, ...aggregateOutput(fn, column, engine) })
     }
     if (having.some(({ field }) => !measures.has(field))) invalidParams("聚合筛选需要引用聚合字段别名。")

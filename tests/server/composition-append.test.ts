@@ -9,7 +9,7 @@ import { validateWorkspaceForSave } from "../../server/workspaces/runtime.js"
 import { getFixedRowFilters, getWorkspaceComponentBinding } from "../../server/workspaces/runtime-validation.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const datasourceId = randomUUID()
 const relationId = randomUUID()
@@ -139,12 +139,12 @@ test("a column on another table, absent evidence or denied access cannot expand 
     const current = workspace([sibling, count, detail])
     const original = structuredClone(current)
     for (const inspect of [null, "lines"]) {
-        await assert.rejects(run(current, inspect), { reason: "ai_invalid_workspace" })
+        assertClarification(await run(current, inspect))
     }
     for (const denial of [{ ai: false }, { read: false }, { visible: false }]) {
         const denied = structuredClone(preferences)
         denied.access = { tables: [{ name: query.table, columns: [{ name: cost.name, ...denial }] }] }
-        await assert.rejects(run(current, "orders", denied), { reason: "ai_invalid_workspace" })
+        assertClarification(await run(current, "orders", denied))
     }
     assert.deepEqual(current, original)
 })

@@ -1,9 +1,8 @@
 import type { TableFilterRule } from "@shared/schemas/table-query"
-import type { WorkspaceTableColumn } from "@shared/schemas/workspace"
 import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
 import { Checkbox } from "@/components/ui/checkbox"
-import { selectOperator } from "./rules"
+import { selectOperator, type SearchProps } from "./rules"
 import { useContext } from "react"
 import { WorkspaceDayContext } from "../../container/panel-context"
 import { resolveTimeRange, shiftDay } from "@shared/calendar-days"
@@ -30,7 +29,7 @@ function presetDates(key: string, today?: string) {
 
 type RuleValuesProps = {
     rule: TableFilterRule
-    column?: WorkspaceTableColumn
+    column?: NonNullable<SearchProps["columns"]>[number]
     onChange: (values?: TableFilterRule["values"]) => void
 }
 
@@ -40,8 +39,10 @@ export function RuleValues({ rule, column, onChange }: RuleValuesProps) {
     if (operator === "isNull" || operator === "notNull" || operator === "emptyString" || operator === "notEmptyString") return null
     const values = rule.values ?? []
     if (rule.exact) return <Input aria-label="精确筛选值" value={String(values[0] ?? "")} readOnly title="按原值精确匹配，可移除此条件后重新筛选" />
-    const dictionary = column?.dictionary ?? []
-    const isDate = ["date", "datetime", "relativeTime"].includes(column?.format ?? "")
+    const dictionary = column?.filter?.values?.map(value => ({
+        value, label: column.dictionary?.find(item => item.value === value)?.label ?? value,
+    })) ?? column?.dictionary ?? []
+    const isDate = column?.filter?.date
     const multiple = operator === "in" || operator === "notIn"
     if (operator === "between") {
         return (

@@ -1,6 +1,6 @@
-import { applyDisplayEdit, completeDisplayAction, literalDisplayAnswer, normalizeDisplayAction, type PendingDisplay } from "./display-edit.js"
+import { aiFailure } from "./failure.js"
+import { applyDisplayEdit, completeDisplayAction, displayFeedback, type PendingDisplay } from "./display-edit.js"
 import type { DisplayReferences } from "./display-scope.js"
-import { confirmsStyle } from "./display-evidence.js"
 import { bindApiReferences } from "./api-bindings.js"
 import { completeTimeGrouping, mapProposalQueries } from "./proposal-queries.js"
 import { matchesDisplayEdit } from "./display-result.js"
@@ -24,13 +24,14 @@ import type { Proposal } from "./schemas/workspace-tool-input.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 import { isDeepStrictEqual } from "node:util"
 import { additionScope, matchesAddition, missingDisplayProbe, prepareWorkspaceEdit } from "./workspace-edit.js"
-import { matchesPlan, redundantViews } from "./edit-result.js"
+import { matchesPlan } from "./edit-result.js"
 import { compileViewPlan } from "./view-plan.js"
 import type { EditPlan } from "./schemas/edit-plan.js"
 import { invalidTarget } from "./candidate-bindings.js"
 import { mergeSubviewScope, validateEditor, type Editor } from "./candidate-editor.js"
 import { presentationProbe, validateCandidate, type CandidateBlock } from "./candidate-validation.js"
-import { periodRepair } from "./period-repair.js"
+import { WorkspaceTask } from "./workspace-task.js"
+import { bindControls } from "./control-plan.js"
 
 export { describeForModel, prepareEditor, publicRecordView, validateEditor } from "./candidate-editor.js"
 export type { CandidateBlock } from "./candidate-validation.js"
@@ -40,6 +41,7 @@ export class Candidates {
     readonly #editor: Editor
     readonly #scope: GenerationScope
     readonly #request: DraftRequest
+    readonly task: WorkspaceTask
     readonly evidence = new BindingEvidence()
     #expected?: WorkspaceDocument
     #prefix?: { operations: StructureOperation[]; base: WorkspaceDocument; concrete: EditPlan }
@@ -47,23 +49,36 @@ export class Candidates {
     get remainingPlan() {
         return this.#prefix ? this.#plan : undefined
     }
+    get editPlan() {
+        return this.#plan
+    }
     #plan?: EditPlan
     #presentationRetry?: { baseline: WorkspaceDocument; issues: readonly WorkspaceDraftIssue[] }
-    #periodRetry?: ReturnType<typeof periodRepair>
     #retryScope?: ReturnType<typeof additionScope>
     accepted?: CandidateBlock
     displayQuestion?: Pick<PendingDisplay, "partial">
+    filterQuestion?: string
 
     constructor(editor: Editor, scope: GenerationScope, request: DraftRequest) {
         this.#editor = editor
         this.#scope = scope
         this.#request = request
+        this.task = new WorkspaceTask(request, scope, this.evidence, editor.protectedDraft.current ?? undefined)
     }
 
-    literalAnswer(pending?: PendingDisplay): EditPlan | undefined {
-        const partial = pending?.partial
-        const answer = partial && literalDisplayAnswer(partial, this.#request.instruction)
-        if (answer) return { actions: [answer] }
+    restart() {
+        if (this.accepted) throw aiFailure("ai_invalid_reference")
+        this.#expected = undefined
+        this.#prefix = undefined
+        this.#plan = undefined
+        this.#presentationRetry = undefined
+        this.#retryScope = undefined
+        this.task.restart()
+    }
+
+    displayFeedback(plan: EditPlan, refs: DisplayReferences, pending?: PendingDisplay) {
+        const document = this.#editor.original
+        if (document) return displayFeedback(document, plan, refs, pending)
     }
 
     displayEdit(plan: EditPlan, refs: DisplayReferences, pending?: PendingDisplay): AssistantBlock {
@@ -75,10 +90,9 @@ export class Candidates {
             plan.actions.length !== 1 || input?.kind !== "displayRule") {
             return clarify("这次涉及多项操作，尚未保存。请先指定要调整显示内容的一列。")
         }
-        const checked = normalizeDisplayAction(input, this.#request.instruction)
-        const action = completeDisplayAction(checked, pending?.partial)
+        const action = completeDisplayAction(input, pending?.partial)
         if (!action) return clarify("补充内容与上轮目标不一致，请重新说明列、条件和显示文字。")
-        const result = applyDisplayEdit(original, action, this.#request.instruction, refs, action === checked ? undefined : pending?.partial)
+        const result = applyDisplayEdit(original, action, refs)
         if (result.kind === "question") {
             this.displayQuestion = { partial: result.partial }
             return clarify(result.text)
@@ -151,7 +165,26 @@ export class Candidates {
         return planConflict(this.#editor.protectedDraft.current, plan)
     }
 
+    planFeedback(plan: EditPlan) {
+        return plan.actions.map((action, index) => {
+            const path = ["actions", index]
+            if (action.kind === "add" && action.count && action.count !== action.outputs.length)
+                return { path: [...path, "count"], code: "output_count", reason: "count 与 outputs 的长度必须一致。" }
+            if ("targetId" in action && action.targetId) {
+                const item = this.task.visibleComponent(action.targetId)
+                if (!item) return { path: [...path, "targetId"], code: "unknown_target", reason: "目标不可用，请引用当前可见组件编号。" }
+                const query = this.task.visibleComponentQuery(action.targetId)
+                if ("field" in action && typeof action.field === "string" && !query?.fields.includes(action.field))
+                    return { path: [...path, "field"], code: "unknown_field", reason: "该字段不在目标查询的可见输出中，请核对字段名。" }
+            }
+            return { path, code: "unsupported_action", reason: "目标不支持该操作或操作组合不一致，检查组件类型、字段和可用操作。" }
+        })
+    }
+
     preparePlan(plan: EditPlan) {
+        this.#plan = undefined
+        this.#prefix = undefined
+        this.#expected = undefined
         const { protectedDraft, remainder, count, original } = this.#editor
         if (remainder || count || !original || !protectedDraft.current) return
         const stopped = preflightEdit(protectedDraft.current, plan)
@@ -197,7 +230,11 @@ export class Candidates {
 
     propose(input: Proposal): readonly WorkspaceDraftIssue[] {
         if (this.accepted) return invalidTarget()
-        let proposal = bindApiReferences(input, this.#scope)
+        const current = this.#editor.protectedDraft.current ?? undefined
+        const bound = bindControls(input, current,
+            () => this.evidence.project(this.#scope.bindings, input.mode === "create" ? undefined : current))
+        if (bound.issue) return [bound.issue]
+        let proposal = bindApiReferences(bound.proposal, this.#scope)
         if (!proposal) return [{ code: "invalid_binding", path: ["queries"], message: "接口只需填写已核实的来源、操作标识和输出字段。请移除自行附加的接口配置。" }]
         proposal = mapProposalQueries(proposal, completeTimeGrouping)
         const visible = this.#editor.remainder ? undefined : this.#editor.protectedDraft.current
@@ -234,7 +271,6 @@ export class Candidates {
 
     private accept(proposal: Proposal, checked: CandidateBlock, isolated: WorkspaceDocument | undefined,
         operations?: WorkspaceOperation[]): WorkspaceDraftIssue[] {
-        if (this.#periodRetry && (proposal.mode !== "create" || !this.#periodRetry(checked.document))) return invalidTarget()
         if (this.#presentationRetry) {
             const { baseline, issues } = this.#presentationRetry
             const masked = presentationProbe({ ...proposal, candidate: { ...checked.document } }, issues)
@@ -266,14 +302,7 @@ export class Candidates {
         if (this.#expected) {
             if (checked.mode !== "edit" || !isDeepStrictEqual(this.#expected, checked.document)) return invalidTarget()
         } else if (this.#plan && baseline && checked.mode === "edit" && !matchesPlan(baseline, checked.document, this.#plan, operations)) {
-            if (redundantViews(baseline, checked.document, this.#plan)) {
-                return [{ code: "invalid_document", path: ["editPlan", "duplicate"], message: "已有相同的图表。" }]
-            }
             return [{ code: "invalid_document", path: ["editPlan"], repairable: true, message: "实际变化与本轮意图不符。" }]
-        }
-        if (before && checked.mode === "edit" && this.#plan?.actions.length === 1 && this.#plan.actions.every((a) =>
-            a.kind === "update" && a.aspect === "columns" && a.effect === "style" && confirmsStyle(before, checked.document, a.targetId, this.#request.instruction))) {
-            checked.styleConfirmed = true
         }
         this.accepted = checked
         return []
@@ -281,11 +310,6 @@ export class Candidates {
 
     private retry(proposal: Proposal, checked: WorkspaceDraftIssue[], visible: WorkspaceDocument | null | undefined,
         context: Parameters<typeof validateCandidate>[0]): WorkspaceDraftIssue[] {
-        if (proposal.mode === "create" && !this.#periodRetry && checked.length === 1 && checked[0]) {
-            this.#periodRetry = periodRepair(proposal.candidate, checked[0], this.#request, this.#scope)
-            if (this.#periodRetry) return [{ code: "invalid_binding", path: ["components", "period"], repairable: true,
-                message: "请用组件的时间规则表示相对日期，保留其他条件。" }]
-        }
         // Retry a malformed aggregate projection once. Never let a correction
         // switch datasets, remove a condition or mutate an existing component.
         if (proposal.mode === "operations" && !this.#retryScope && checked.length === 1 &&

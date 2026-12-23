@@ -7,7 +7,7 @@ import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import type { WorkspaceModel } from "../../server/ai/workspace-model.js"
 import type { RegisteredTool } from "../../server/ai/workspace-tools.js"
-import { assistantInput, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const second = randomUUID()
@@ -22,10 +22,11 @@ const sources = {
 const task = { datasourceIds: [id, second], instruction: "帮我看看项目里可做关联的标识符" }
 const finish = (block: object) => ({ kind: "finish", blocks: [block] })
 
-test("question lists get one correction while SQL placeholders and links stay in prose", async () => {
+test("only structured questions count, regardless of punctuation, list formatting or SQL placeholders", async () => {
     const question = { kind: "question", text: "哪张表？" }
     const text = "参数示例 WHERE a = ? AND b = ?，链接 https://example.org/?a=1 和 https://example.org/?b=2"
-    for (const first of [[question, question], [{ kind: "text", text: "哪张表？哪个字段？" }], [{ kind: "text", text }]]) {
+    for (const first of [[question, question], [{ kind: "text", text: "已出现字段「已签收？」、「已审核？」" }],
+        [{ kind: "question", text: "选择哪一列？\n1. 已签收？\n2. 已审核？" }], [{ kind: "text", text }]]) {
         let calls = 0
         const assistant = new WorkspaceAssistant(sources, () => ({
             async request(raw) {
@@ -36,12 +37,14 @@ test("question lists get one correction while SQL placeholders and links stay in
             },
         }))
         const [result] = await assistant.turn(assistantInput(task), turnOptions)
-        assert.ok(result?.kind === "text" && result.text === text)
-        assert.equal(calls, first[0]?.text === text ? 1 : 2)
+        assert.ok(result?.kind === "text" || result?.kind === "question")
+        assert.equal(result.kind, first.length > 1 ? "text" : first[0]!.kind)
+        assert.equal(result.text, first.length > 1 ? text : first[0]!.text)
+        assert.equal(calls, first.length)
     }
 })
 
-test("a validator question survives a short answer without becoming evidence for a null predicate", async () => {
+test("a model question retains context while the model specifies the NULL predicate", async () => {
     const input = assistantInput({ datasourceIds: [id], instruction: "增加人数统计和每日趋势图" })
     const observed: { question?: string; goal?: string; instruction: string }[] = []
     const assistant = new WorkspaceAssistant(sources, () => ({
@@ -49,6 +52,7 @@ test("a validator question survives a short answer without becoming evidence for
             const ctx = raw as MockContext & (typeof observed)[number]
             if (!ctx.results.length) {
                 observed.push(ctx)
+                if (observed.length === 1) return finish({ kind: "question", text: "是否排除未登记的会员？" })
                 return toolCall("describe_dataset", { sourceId: id, tableName: "shared" })
             }
             const candidate = {
@@ -61,24 +65,15 @@ test("a validator question survives a short answer without becoming evidence for
         },
     }))
     const [first] = await assistant.turn(input, turnOptions)
-    assert.ok(first?.kind === "question" && first.choicesRef && first.text.includes("非空"))
-    assert.ok(!first.text.includes("字段名=实际值"))
+    assert.ok(first?.kind === "question" && first.choicesRef)
     const continuation = { goal: input.instruction, choicesRef: first.choicesRef, choices: first.options }
-    const next = { ...input, requestId: randomUUID(), instruction: "会员充值金额", continuation }
-    const [again] = await assistant.turn(next, turnOptions)
-    assert.equal(again?.kind, "question")
+    const next = { ...input, requestId: randomUUID(), instruction: "按登记过的算", continuation }
+    const [accepted] = await assistant.turn(next, turnOptions)
     assert.equal(observed[1]?.goal, input.instruction)
     assert.equal(observed[1]?.instruction, next.instruction)
     assert.equal(observed[1]?.question, first.text)
     await assert.rejects(assistant.turn(next, { ...turnOptions, session: "changed" }), { reason: "ai_source_scope_changed" })
     assert.equal(observed.length, 2)
-    for (const instruction of ["不按 alpha 筛选", "不要按 alpha != null 筛选", "只统计 alpha 为空的记录", "不要筛选"]) {
-        const [declined] = await assistant.turn({ ...next, instruction, continuation: {
-            ...continuation, goal: "只统计 alpha 非空的记录", clarification: "alpha != null",
-        } }, turnOptions)
-        assert.equal(declined?.kind, "question")
-    }
-    const [accepted] = await assistant.turn({ ...next, instruction: first.options[0]!.label }, turnOptions)
     assert.ok(accepted?.kind === "draft")
     assert.deepEqual(accepted.document.queries[0]?.filters, [{ field: "alpha", operator: "ne", value: null }])
 })
@@ -130,13 +125,13 @@ test("new registered capabilities can be selected and cited without a business i
     }
     const input = assistantInput(task)
     const unregistered = new WorkspaceAssistant(sources, () => model)
-    await assert.rejects(unregistered.turn(input, turnOptions), { reason: "ai_invalid_tool_call" })
+    assertClarification(await unregistered.turn(input, turnOptions))
     assert.equal(uses, 0)
     const registered = new WorkspaceAssistant(sources, () => model, { extensions: [extra] })
     const answer = await registered.turn(input, turnOptions)
     assert.equal(answer[0]?.kind, "text")
     assert.equal(uses, 1)
-    assert.deepEqual(advertised, [false, true, true])
+    assert.deepEqual(advertised, [false, false, true, true])
 })
 
 test("the same prompt follows the observed candidates, and a chosen table narrows all subsequent calls", async () => {

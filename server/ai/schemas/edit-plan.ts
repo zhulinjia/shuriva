@@ -23,11 +23,13 @@ const tableSettings = {
 }
 
 const displayAction = z.strictObject({
-    kind: z.literal("displayRule").describe("按原字段条件整格显示固定文本。替换或移除已有规则时引用 ruleRef。条件和值须来自用户原话，缺少一项可省略。"),
+    kind: z.literal("displayRule").describe("仅按明确要求替换整格显示文字。涉及原值、部分文字或其他作用范围时澄清。"),
     targetId,
     field: targetId,
     operation: z.enum(["add", "replace", "remove"]),
     ruleRef: z.string().min(1).max(64).optional(),
+    rulePosition: z.union([z.literal("recent"), z.int().positive()]).optional()
+        .describe("替换或删除时与 ruleRef 同填，用户指代最近操作用 recent，否则按目标列从 1 起的序号。多条无法确认时澄清。"),
     conditions: z.array(z.strictObject({
         operator: z.enum(["eq", "startsWith", "endsWith", "contains", "emailDomain", "isEmpty"]),
         value: z.string().min(1).max(512).optional(),
@@ -46,7 +48,7 @@ const queryChanges = z.strictObject({
     sql: changed.describe("仅在用户明确要求切换为高级只读 SQL 时标记，不填写语句。"),
     distinct: z.boolean().optional().describe("普通查询去重的目标状态。"),
     aggregates: z.array(querySchema.shape.aggregates.unwrap().element).max(16).optional()
-        .describe("修改聚合时按顺序列出变更后的全部函数、字段与输出名。count 统计非空值，countDistinct 统计去重后的非空值，清除聚合用空数组。"),
+        .describe("修改聚合时按顺序列出变更后的全部函数、字段与输出名。countRows 固定 field='*' 统计行数，count 统计非空值，countDistinct 统计去重后的非空值，清除聚合用空数组。"),
 }).refine(value => Object.keys(value).length > 0)
 const update = z.strictObject({
     kind: z.literal("update").describe("按目标及 aspect 指明已有组件要变动的部分，指定展示设置、记录视图、页面筛选、列、查询或其他已有能力。"), targetId,
@@ -84,7 +86,7 @@ const action = z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("addView").describe("保留原组件并增加图形。复用原查询，明细表也可按已有字段另建同表、同筛选的分组统计。"), ...view, position }),
     z.strictObject({ kind: z.literal("changeView").describe("原地切换图形。"), ...view }),
     z.strictObject({
-        kind: z.literal("add").describe("创建独立的数据展示，按数量逐项列出 outputs，含重复类型。"), count: z.int().min(1).max(32).optional(),
+        kind: z.literal("add").describe("在当前工作台新增组件，包括追加统计、表格或图表。按实际输出逐项列出 outputs，含重复类型。"), count: z.int().min(1).max(32).optional(),
         outputs: z.array(z.enum(["table", "metric", "count", "detail", "chart", ...chartSchema.shape.chartType.options])).min(1).max(32),
     }),
     z.strictObject({
@@ -99,9 +101,10 @@ const action = z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("remove"), targetId }),
     z.strictObject({ kind: z.literal("move"), targetId }),
     z.strictObject({ kind: z.literal("layout"), targetIds: z.array(targetId).min(1).max(64).optional() }),
-    z.strictObject({ kind: z.literal("other").describe("非工作台编辑，包括查数、咨询或业务数据操作。单独提交，交由后续步骤处理。") }),
+    z.strictObject({ kind: z.literal("other").describe("无工作台修改。仅用于独立查询、咨询或业务操作。不能追加或修改当前页面。") }),
 ])
 export const editPlanSchema = z.strictObject({
+    continuation: z.enum(["new", "resume", "supplement"]).optional(),
     leaveSubview: z.literal(true).optional().describe("仅当有明细焦点且用户明确改为操作其他目标时提供。"),
     actions: z.array(action).min(1).max(16),
 }).refine(({ actions }) => actions.length === 1 || actions.every(({ kind }) => kind !== "other"))

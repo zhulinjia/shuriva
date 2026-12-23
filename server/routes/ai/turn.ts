@@ -19,11 +19,13 @@ export async function submitTurn(request: FastifyRequest, reply: FastifyReply, s
     const timeline = services.diagnostics.track(input, traceId, input.editor?.kind === "saved" ? undefined : draftLogKey(request))
     const started = performance.now()
     let proposal: AssistantResponse["proposal"]
+    let dialogueRef: string | undefined
     try {
         const blocks = await withRequestSignal(reply, (signal) => services.assistant.turn(input, {
             record: timeline.record,
             session, signal, transformProtocol: request.headers[TRANSFORM_HEADER] === TRANSFORM_PROTOCOL,
             onProposal(value) { proposal = value },
+            onDialogue(ref) { dialogueRef = ref },
             assertCurrent() {
                 if (!authenticated()) throw new ServiceError("unauthorized", "登录已失效，请重新登录。")
             },
@@ -45,11 +47,10 @@ export async function submitTurn(request: FastifyRequest, reply: FastifyReply, s
                     elapsedMs: Math.round(performance.now() - started) }, "Assistant turn ended")
             },
         }))
-        const response = assistantResponseSchema.parse({ requestId: input.requestId, traceId, blocks, ...(proposal && { proposal }) })
-        if (proposal) reply.header("Cache-Control", "no-store")
+        const response = assistantResponseSchema.parse({ requestId: input.requestId, traceId, blocks, dialogueRef, ...(proposal && { proposal }) })
+        reply.header("Cache-Control", "no-store")
         request.log.info({ traceId, kinds: response.blocks.map(({ kind }) => kind) }, "Assistant results delivered")
-        run.finish("succeeded")
-        timeline.complete(response)
+        run.finish(timeline.complete(response))
         return response
     } catch (error) {
         const state = error instanceof ServiceError && error.reason === "ai_cancelled" ? "cancelled" : "failed"

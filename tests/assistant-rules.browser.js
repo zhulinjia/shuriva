@@ -50,12 +50,13 @@ export default async function assistantRules(page, origin) {
     await button("确认选择").click()
 
     // Only the assistant reply is injected. All data source reads and writes reach the temporary server.
-    async function suggest(ruleProposal) {
+    async function suggest(ruleProposal, input = page.getByRole("textbox", { name: "描述你想完成的业务任务" })) {
         await page.route(origin + "/api/assistant/turns", route => route.fulfill({ json: {
             requestId: route.request().postDataJSON().requestId, traceId: crypto.randomUUID(),
+            dialogueRef: "sealed-" + ruleProposal.label,
             blocks: [{ kind: "text", text: "请审阅业务规则。", refs: [], privateContext: true, ruleProposal }],
         } }), { times: 1 })
-        await page.getByRole("textbox", { name: "描述你想完成的业务任务" }).fill("记录业务规则 " + ruleProposal.label)
+        await input.fill("记录业务规则 " + ruleProposal.label)
         await button("发送").click()
         await page.getByText("助手建议新增业务规则「" + ruleProposal.label + "」。").waitFor()
         assert.equal(await dialog.count(), 0)
@@ -136,6 +137,35 @@ export default async function assistantRules(page, origin) {
     await page.getByText(/已保存业务规则.*请重新选择/).waitFor()
     await suggest({ ...proposal, label: "再次提问" })
     assert.equal(turns.at(-1).continuation?.objectRef, undefined)
+    assert.equal(turns.at(-1).dialogueRef, "sealed-保存后继续")
+    await button("取消").click()
+    await dialog.waitFor({ state: "hidden" })
+
+    const document = {
+        version: 2, title: "规则测试", queries: [{ id: "q", datasourceId: proposal.sourceId, table: "records", fields: ["id", "status"] }],
+        components: [{ id: "table", type: "table", queryId: "q", title: "记录" }],
+    }
+    await page.route(origin + "/api/assistant/turns", route => route.fulfill({ json: {
+        requestId: route.request().postDataJSON().requestId, traceId: crypto.randomUUID(), dialogueRef: "sealed-editor",
+        blocks: [{ kind: "draft", mode: "create", document }],
+    } }), { times: 1 })
+    const goal = "创建规则测试工作台"
+    await page.getByRole("textbox", { name: "描述你想完成的业务任务" }).fill(goal)
+    await button("发送").click()
+    await button("保存工作台").waitFor()
+    const expand = button("查看 AI 对话与模型")
+    if (await expand.isVisible()) await expand.click()
+    const editor = page.getByLabel("描述工作台需求", { exact: true })
+    await suggest({ ...proposal, label: "编辑中确认", aliases: ["审核状态"], sourceRevision: (await read()).preferences.revision }, editor)
+    const prior = turns.at(-1)
+    await button("确认新增").click()
+    await page.getByText("已保存业务规则「编辑中确认」。").waitFor()
+    await page.getByText(goal, { exact: true }).waitFor()
+    await suggest({ ...proposal, label: "继续编辑" }, editor)
+    const continued = turns.at(-1)
+    assert.equal(continued.conversationId, prior.conversationId)
+    assert.equal(continued.dialogueRef, "sealed-编辑中确认")
+    assert.equal(continued.continuation, undefined)
     await button("取消").click()
     assert.deepEqual(errors, [])
 }

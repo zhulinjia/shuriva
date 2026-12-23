@@ -203,7 +203,10 @@ export function compileDataset(text: string, tables: readonly TableInfo[], engin
     }).join("")
     const name = result.base
     if (!name) reject()
-    const table: TableInfo = { name, columns: result.fields.map(({ name, type }) => ({ name, type, nullable: true })) }
+    const table: TableInfo = { name, columns: result.fields.map(({ name, type, origin }) => {
+        const source = origin && tables.find(t => t.name === origin.table)?.columns.find(c => c.name === origin.field)
+        return { name, type, nullable: true, ...(source?.type === type && source.unsigned && { unsigned: true as const }) }
+    }) }
     const origins = new Map(result.fields.map(f => [f.name, f.origin]))
     return { sql, parameters, table, order: result.order, dependencies: context.used, relations: context.mappings, origins }
 }

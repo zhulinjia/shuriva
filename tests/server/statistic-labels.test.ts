@@ -132,7 +132,25 @@ test("a partial translation is corrected before validation, then identical reque
     }
     const again = await labelTurn(all, updated)
     assert.equal(again.block?.kind, "text")
-    assert.equal(again.naming, 0)
+    assert.equal(again.naming, 1)
+})
+
+test("mixed scripts and non-Chinese names are included in translation and checked by reference coverage", () => {
+    const fields = ["売上金額", "收入Amount", "SKU"]
+    const query = { id: "q", datasourceId: id, table: "data", fields }
+    const document = workspaceDocumentSchema.parse({ version: 2, title: "统计", queries: [query],
+        components: fields.map((field, i) => ({ type: "metric", queryId: "q", title: "统计", id: "c" + i, field })) })
+    const task = prepareStatisticLabels(document, all, "用中文显示")
+    assert.equal(task.kind, "labels")
+    const refs = task.prompt.groups[0]!.fields
+    assert.deepEqual(refs.map(f => f.field), fields)
+    const labels = refs.map(({ ref }, i) => ({ ref, label: ["销售额", "收入", "SKU"][i] }))
+    assert.equal(compileStatisticLabels(task, { labels: [labels[0], labels[0], labels[2]] }), undefined)
+    const complete = compileStatisticLabels(task, { labels })
+    assert.equal(complete?.kind, "call")
+    const edit = prepareWorkspaceEdit(document, complete.args.candidate)
+    assert.ok(edit && matchesPlan(document, edit.document, { actions: [all] }))
+    assert.deepEqual(edit.document.queries, document.queries)
 })
 
 test("selected statistics change only labels, never titles, layout, scope, or other views of the same query", async () => {
@@ -186,7 +204,8 @@ test("a partial name change alongside a title edit preserves every other field l
     assert.deepEqual(revised.document.queries, original.queries)
 })
 
-test("an undecided plan followed by a batch of title renames asks about the distinction and never saves", async () => {
+test("an undecided plan cannot apply a batch of title renames or infer an alternative labeling task", async () => {
+    const before = structuredClone(original)
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "other" }] }) },
         async request() {
@@ -196,5 +215,7 @@ test("an undecided plan followed by a batch of title renames asks about the dist
         },
     }))
     const [block] = await assistant.turn(assistantInput({ current: original, datasourceIds: [id], instruction: "字段用中文" }), turnOptions)
-    assert.ok(block?.kind === "question" && block.text.includes("字段显示名") && block.text.includes("标题"))
+    assert.ok(block?.kind === "question" && block.blocked)
+    assert.doesNotMatch(block.text, /字段显示名|新标题|private-value/)
+    assert.deepEqual(original, before)
 })

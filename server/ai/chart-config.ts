@@ -1,16 +1,12 @@
 import { isDeepStrictEqual } from "node:util"
 import { rangeKey } from "../../shared/calendar-days.js"
 import { restoreProjectedTime, sameBucket } from "./time-projection.js"
-import { confirmedDateRange } from "./time-evidence.js"
-import { inheritedTableRange } from "./table-chart-view.js"
 import type { ChartTime } from "../../shared/schemas/workspace-blocks/chart.js"
 import { querySchema, type WorkspaceDocument, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { WorkspaceOperation } from "../workspaces/editing/schemas/operations.js"
-import type { DraftRequest } from "./draft-validation.js"
 import type { EditPlan } from "./schemas/edit-plan.js"
 import { chartReferenceSchema, type Proposal } from "./schemas/workspace-tool-input.js"
 import { sameSeriesFields } from "./chart-series.js"
-import { confirmedThreshold, confirmedWarning } from "./chart-thresholds.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 
 type Component = WorkspaceDocument["components"][number]
@@ -121,74 +117,42 @@ export function retainChartConfig(current: WorkspaceDocument, candidate: Proposa
     return { ...restored, components }
 }
 
-/** Only an existing binding or a user-supplied literal can justify private dates and thresholds. */
-export function unconfirmedChartValues(document: WorkspaceDocument, current: WorkspaceDocument | null,
-    request: DraftRequest, plan?: EditPlan): WorkspaceDraftIssue | undefined {
+// Private thresholds are restored from the saved document, never from prose.
+// A changed binding must supply its own settings or explicitly clear them.
+export function validateRetainedValues(document: WorkspaceDocument, current: WorkspaceDocument | null): WorkspaceDraftIssue | undefined {
+    if (!current) return
+    const conflict = (index: number, ...path: string[]): WorkspaceDraftIssue => ({
+        code: "invalid_binding", repairable: true, path: ["components", index, ...path],
+        message: "原有私密阈值不能沿用到新的查询、字段或预警方向。请保留原绑定，或清除旧设置再提交。",
+    })
     for (const [index, item] of document.components.entries()) {
-        if (item.type !== "placeholder" && item.period?.range.type === "fixed") {
-            const original = current?.components.find(c => c.id === item.id)
-            const source = original ?? current?.components.find(c => c.type === item.type &&
-                plan?.actions.some(a => (a.kind === "copy" || a.kind === "addView") && a.targetId === c.id))
-            const prior = source && source.type === item.type && source.queryId === item.queryId &&
-                source.period?.field === item.period.field && sameBucket(current?.queries.find(q => q.id === source.queryId),
-                    document.queries.find(q => q.id === item.queryId)) ? source.period.range : undefined
-            const inherited = item.type === "chart" ? inheritedTableRange(current, document, item, plan) : undefined
-            if (!confirmedDateRange(item.period.range, request, prior ?? inherited)) return {
-                code: "unconfirmed_query_value", path: ["components", index, "period"],
-                message: "请确认要查询的起止日期或相对时间范围。",
-            }
+        if (item.type === "placeholder") continue
+        const source = current.components.find(c => c.id === item.id)
+        if (!source || source.type !== item.type) continue
+        const query = document.queries.find(q => q.id === item.queryId)
+        const before = current.queries.find(q => q.id === source.queryId)
+        const sameQuery = item.queryId === source.queryId && isDeepStrictEqual(before, query)
+        if (item.type === "table" && source.type === "table" && source.recordView?.kind === "alert" &&
+            item.recordView?.kind === "alert" && source.recordView.threshold === item.recordView.threshold &&
+            (!sameQuery || !isDeepStrictEqual(source.recordView, item.recordView))) {
+            return conflict(index, "recordView", "threshold")
         }
-        if (item.type === "table" && item.recordView?.kind === "alert") {
-            const source = current?.components.find(c => c.id === item.id)
-            const retained = source?.type === "table" && source.queryId === item.queryId && isDeepStrictEqual(source.recordView, item.recordView) &&
-                isDeepStrictEqual(document.queries.find(q => q.id === item.queryId), current?.queries.find(q => q.id === item.queryId))
-            if (!retained && !confirmedWarning(request, item.recordView.operator, item.recordView.threshold, undefined,
-                [item.title, item.recordView.valueField])) {
-                return { code: "unconfirmed_query_value", path: ["components", index, "recordView", "threshold"],
-                    message: "请明确高于还是低于哪个预警值，按字段原始单位填写。" }
+        if ((item.type === "metric" || item.type === "count") && (source.type === "metric" || source.type === "count") &&
+            source.kpi && item.kpi) {
+            const same = sameQuery && (source.type === "metric" && item.type === "metric" ? source.field === item.field :
+                source.type === "count" && item.type === "count" && isDeepStrictEqual(source.filters, item.filters))
+            for (const key of ["target", "baseline"] as const) {
+                if (!same && item.kpi[key] !== undefined && item.kpi[key] === source.kpi[key]) return conflict(index, "kpi", key)
             }
+            if (item.kpi.warning && item.kpi.warning.value === source.kpi.warning?.value &&
+                (!same || item.kpi.warning.operator !== source.kpi.warning.operator)) return conflict(index, "kpi", "warning")
         }
-        if ((item.type === "metric" || item.type === "count") && item.kpi) {
-            const original = current?.components.find(c => c.id === item.id)
-            const same = original && original.type === item.type && original.queryId === item.queryId &&
-                (original.type === "metric" && item.type === "metric" ? original.field === item.field :
-                    original.type === "count" && item.type === "count" && isDeepStrictEqual(original.filters, item.filters)) &&
-                isDeepStrictEqual(document.queries.find(q => q.id === item.queryId), current?.queries.find(q => q.id === item.queryId))
-            for (const key of ["target", "baseline", "warning"] as const) {
-                const value = key === "warning" ? item.kpi.warning?.value : item.kpi[key]
-                if (value === undefined || same && isDeepStrictEqual(original.kpi?.[key], item.kpi[key])) continue
-                const format = item.type === "metric" ? item.valueFormat : undefined
-                if (key === "warning" ? confirmedWarning(request, item.kpi.warning!.operator, value, format, [item.title])
-                    : confirmedThreshold(request, key, value, format, [item.title])) continue
-                return { code: "unconfirmed_query_value", path: ["components", index, "kpi", key],
-                    message: "请提供指标的" + ({ target: "目标值", baseline: "基准值", warning: "预警值与方向（高于或低于）" })[key] + "及单位。" }
+        if (item.type === "chart" && source.type === "chart" && item.analysis && source.analysis) {
+            if (source.queryId === item.queryId && source.xField === item.xField && source.yField === item.yField &&
+                query && sameBucket(before, query) && sameMeasure(before, query, item.yField)) continue
+            for (const key of ["target", "warning"] as const) {
+                if (item.analysis[key] !== undefined && item.analysis[key] === source.analysis[key]) return conflict(index, "analysis", key)
             }
-        }
-        if (item.type !== "chart" || (item.time?.range?.type !== "fixed" &&
-            item.analysis?.target === undefined && item.analysis?.warning === undefined)) continue
-        const query = document.queries.find((q) => q.id === item.queryId)
-        const before = current?.queries.find((q) => q.id === item.queryId)
-        const original = current?.components.find((c) => c.id === item.id)
-        const copied = !original && current?.components.find((c) => sameChartData(c, item) &&
-            plan?.actions.some((a) => (a.kind === "copy" || a.kind === "addView") && a.targetId === c.id))
-        const source = original || copied
-        const retained = source && source.type === "chart" && source.queryId === item.queryId && source.xField === item.xField &&
-            sameBucket(before, query) ? source : undefined
-        for (const key of ["target", "warning"] as const) {
-            const value = item.analysis?.[key]
-            if (value === undefined) continue
-            if (retained?.analysis?.[key] === value && retained.yField === item.yField && query && sameMeasure(before, query, item.yField)) continue
-            if (confirmedThreshold(request, key, value, item.valueFormat, [item.title])) continue
-            return {
-                code: "unconfirmed_query_value", path: ["components", index, "analysis", key],
-                message: "请确认图表的" + (key === "target" ? "目标值" : "预警值") + "，注明单位，或在数值前写“原值”。",
-            }
-        }
-        if (!item.time?.range || confirmedDateRange(item.time.range, request,
-            retained?.time?.range ?? inheritedTableRange(current, document, item, plan))) continue
-        return {
-            code: "unconfirmed_query_value", path: ["components", index, "time"],
-            message: "请确认图表的起止日期或相对时间范围。",
         }
     }
 }

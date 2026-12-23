@@ -7,7 +7,7 @@ import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
 import { additionScope, matchesAddition, prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
-import { assistantInput, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, assistantInput, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const source = {
@@ -69,9 +69,7 @@ async function update(current: typeof base, changes: object, read = true) {
             return toolCall("propose_workspace", { mode: "operations", candidate: patch(changes) })
         },
     }))
-    const [block] = await assistant.turn(assistantInput({ ...task, current }), turnOptions)
-    assert.ok(block?.kind === "draft" && block.document.version === 2)
-    return block.document
+    return assistant.turn(assistantInput({ ...task, current }), turnOptions)
 }
 
 test("new chart series use a single verified query and preserve per-series settings", async () => {
@@ -82,12 +80,12 @@ test("new chart series use a single verified query and preserve per-series setti
     const item = created.components[0]
     assert.ok(item?.type === "chart")
     assert.deepEqual(item.series, series)
-    const revised = await update(multiple, { series: [{ field: "gross", mark: "line" }] }, false)
+    const revised = assertDraft(await update(multiple, { series: [{ field: "gross", mark: "line" }] }, false))
     assert.deepEqual(revised.components[0], { ...chart, series: [{ ...series[0], mark: "line" }] })
     assert.deepEqual(revised.queries, multiple.queries)
     assert.deepEqual(describeVersionChanges(multiple, revised), ["「趋势」调整了系列「gross」的图形"])
     for (const clear of [[], null]) {
-        const result = await update(revised, { series: clear }, false)
+        const result = assertDraft(await update(revised, { series: clear }, false))
         assert.deepEqual(result.components[0], chart)
         assert.deepEqual(result.queries, multiple.queries)
         assert.deepEqual(describeVersionChanges(revised, result), ["「趋势」移除指标系列 gross"])
@@ -134,18 +132,18 @@ test("a series plan cannot change existing measures, filters, time, limits, sour
 })
 
 test("dimension splitting checks evidence and ownership, and removing it restores one group per x value", async () => {
-    const split = await update(base, { splitBy: "region" })
+    const split = assertDraft(await update(base, { splitBy: "region" }))
     assert.deepEqual(split.queries[0]?.fields, ["day", "total", "region"])
     assert.deepEqual(split.queries[0]?.groupBy, ["day", "region"])
     assert.deepEqual(split.components[0], { ...chart, splitBy: "region" })
-    assert.deepEqual(await update(split, { splitBy: null }, false), base)
+    assert.deepEqual(assertDraft(await update(split, { splitBy: null }, false)), base)
     assert.match(describeVersionChanges(split, base).join(" "), /取消按维度拆分系列/)
-    await assert.rejects(update(base, { splitBy: "region" }, false), { reason: "ai_invalid_workspace" })
+    assertClarification(await update(base, { splitBy: "region" }, false))
     const shared = workspaceDocumentSchema.parse({ ...split, components: [...split.components, extra] })
     assert.equal(prepareWorkspaceEdit(shared, patch({ splitBy: null })), undefined)
     const retainedGroup = workspaceDocumentSchema.parse({ ...split, components: [chart] })
     assert.ok(!matchesPlan(split, retainedGroup, { actions: [...plan.actions] }))
-    await assert.rejects(update(multiple, { splitBy: "region" }), { reason: "ai_invalid_workspace" })
+    assertClarification(await update(multiple, { splitBy: "region" }))
 })
 
 test("an additional series has its own numeric display, and label edits change the visible series name", async () => {

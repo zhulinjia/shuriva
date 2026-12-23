@@ -112,7 +112,8 @@ function visibleTemplate(query: WorkspaceQuery, { table, dataset, relation }: Pr
     if (parent) dependencies.add(parent.query.table)
     if (link) dependencies.add(link.query.table)
     const protectedRows = [...dependencies].some(name => policyTable(access, name)?.row)
-    const aggregateOnly = query.aggregates?.some(({ field }) => {
+    const aggregateOnly = query.aggregates?.some(({ fn, field }) => {
+        if (fn === "countRows") return false
         const lookup = query.lookup?.fields.find(item => item.as === field)
         const policy = policyTable(access, lookup && relation ? relation.toTable : table.name)
         return !canRead(policy, fieldPolicy(policy, lookup?.field ?? field))

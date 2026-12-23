@@ -151,7 +151,8 @@ export class DatasourceService {
         if (this.apiSource(id)) return this.api.describe(id)
         const schema = await this.describe(id, signal)
         const suggestions = suggestRelations(schema, this.#catalog.requireSource(id).engine)
-        const tables = schema.tables.map(table => ({ ...table, fingerprint: tableFingerprint(table) }))
+        const tables = schema.tables.map(table => ({ ...table, fingerprint: tableFingerprint(table),
+            columns: table.columns.map(({ enumValues: _labels, ...column }) => column) }))
         return { ...schema, tables, suggestions, ruleHistory: this.#metadata.ruleHistory(id),
             catalog: compareCatalog(schema, this.#metadata.baseline(id)) }
     }

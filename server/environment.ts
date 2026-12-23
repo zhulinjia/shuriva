@@ -1,4 +1,5 @@
 import { parseEnv } from "node:util"
+import { assistantLimitEnvironment } from "./ai/assistant-limits.js"
 
 // Local settings are opt-in. An explicit empty origin list also overrides the file.
 export function applyLocalEnvironment(environment: NodeJS.ProcessEnv, text: string) {
@@ -6,6 +7,7 @@ export function applyLocalEnvironment(environment: NodeJS.ProcessEnv, text: stri
     for (const name of [
         "SHURIVA_PRODUCTION", "SHURIVA_ORIGIN", "SHURIVA_SECURE_COOKIE",
         "SHURIVA_AI_ALLOWED_ORIGINS", "SHURIVA_AI_DAILY_REQUESTS", "SHURIVA_AI_DAILY_TOKENS",
+        ...Object.values(assistantLimitEnvironment),
     ]) {
         const value = local[name]
         if (value !== undefined) environment[name] ??= value

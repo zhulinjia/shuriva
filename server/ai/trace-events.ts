@@ -31,7 +31,7 @@ export function modelSpan(record: TraceWriter | undefined, purpose: ModelEvent["
         onTokens({ inputTokens, outputTokens }: Parameters<UsageObserver>[0]) { tokens = { inputTokens, outputTokens } },
         sent(size: number) { bytes = size },
         end(action: ModelEvent["action"], name?: string) {
-            const tool = name === "plan_workspace" || name === "name_fields" || name === "plan_transform" || name === "write_transform" || name === "repair_workspace"
+            const tool = name === "plan_workspace" || name === "name_fields" || name === "plan_transform" || name === "write_transform" || name === "repair_workspace" || name === "replan"
                 ? name : name && knownTool(name)
             record?.({ kind: "model", purpose, action, tool: tool || undefined, ...tokens,
                 elapsedMs: Math.round(performance.now() - start), bytes, observations })
@@ -71,7 +71,7 @@ export function toolRecorder(record: TraceWriter) {
 
 const validationFailures = new Set([
     "ai_invalid_workspace", "ai_invalid_query_plan", "ai_invalid_table_columns", "ai_query_fields_unavailable",
-    "ai_query_control_unsupported", "ai_query_filter_invalid", "ai_query_order_invalid", "ai_unconfirmed_filter_value",
+    "ai_query_control_unsupported", "ai_query_filter_invalid", "ai_query_order_invalid",
 ])
 
 export function traceFailure(error: unknown): TraceSummary["failure"] {

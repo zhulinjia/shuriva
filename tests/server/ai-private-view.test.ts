@@ -10,7 +10,7 @@ import { prepareSources } from "../../server/ai/generation-sources.js"
 import { assistantResponseSchema, assistantTurnSchema, type AssistantBlock } from "../../shared/schemas/assistant-turn.js"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput, scriptedDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, scriptedTurn, assistantInput, scriptedDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 import { detailRequest, initialTemplate, templateRequest } from "../../src/components/create/business-template.js"
 
@@ -417,11 +417,11 @@ test("a generic replacement cannot silently turn a public table into a private d
     const { source, initial, id } = await setup(t)
     const current = { ...initial, components: initial.components.filter(c => c.type !== "count") }
     const task = { current, datasourceIds: [id], instruction: "点折线图查看明细" }
-    await assert.rejects(scriptedDraft(source, task, "replace", visible => {
+    assertClarification(await scriptedTurn(source, task, "replace", visible => {
         const doc = visible as Document
         const subview = { ownerId: chart.id, title: "非法替换", mode: "drawer", event: "point" }
         return { ...doc, components: doc.components.map(c => c.id === list.id ? { ...c, subview } : c) }
-    }), { reason: "ai_invalid_workspace" })
+    }))
 })
 
 test("an independent replacement preserves undisclosed views, including their original query positions", async t => {
@@ -441,7 +441,7 @@ test("an independent replacement preserves undisclosed views, including their or
     expected.queries.find(q => q.id === list.queryId)!.limit = 25
     assert.deepEqual(result, expected)
     for (const collision of ["component", "query"]) {
-        await assert.rejects(scriptedDraft(source, task, "replace", raw => {
+        assertClarification(await scriptedTurn(source, task, "replace", raw => {
             const visible = raw as Document
             const root = visible.components.find(c => c.id === list.id)!
             if (collision === "component") root.id = child.id
@@ -450,7 +450,7 @@ test("an independent replacement preserves undisclosed views, including their or
                 for (const c of visible.components) if (c.type !== "placeholder" && c.queryId === list.queryId) c.queryId = query.id
             }
             return visible
-        }), { reason: "ai_invalid_workspace" })
+        }))
     }
 })
 
@@ -536,7 +536,7 @@ test("nested column patches survive field changes without modifying the source c
     ]) assert.equal((await edit(resized, "修改明细", { ...point, ...changes })).kind, "question")
 })
 
-test("Chinese headers use only unlabelled private output keys, reject incomplete batches and preserve other settings", async t => {
+test("Chinese headers use only private output keys, reject incomplete batches and preserve other settings", async t => {
     const { initial, edit, source, id } = await setup(t)
     const current = draft(await edit(initial, "查看当天用户", point))
     const { child } = childOf(current, chart.id)
@@ -551,9 +551,9 @@ test("Chinese headers use only unlabelled private output keys, reject incomplete
                 requests++
                 assert.equal(prompt.purpose, "subview_labels")
                 const fields = prompt.groups[0]!.fields
-                assert.deepEqual(fields.map(f => f.field), ["id", "status", "registered"])
+                assert.deepEqual(fields.map(f => f.field), ["id", "name", "status", "registered"])
                 assert.doesNotMatch(JSON.stringify(prompt), /private-|rows_|detail_|local_only|原姓名/)
-                const labels = fields.map(({ ref }, i) => ({ ref, label: ["编号", "状态", "注册时间"][i] }))
+                const labels = fields.map(({ ref }, i) => ({ ref, label: ["编号", "姓名", "状态", "注册时间"][i] }))
                 return toolCall("name_fields", { labels: valid ? labels : labels.slice(1) })
             },
             async request() { throw Error("unexpected generic proposal") },
@@ -565,7 +565,7 @@ test("Chinese headers use only unlabelled private output keys, reject incomplete
         if (!valid) { assert.equal(block?.kind, "question"); continue }
         const result = draft(block!)
         const translated = childOf(result, chart.id).child
-        assert.deepEqual(translated.columns?.map(c => c.label), ["原姓名", "编号", "状态", "注册时间"])
+        assert.deepEqual(translated.columns?.map(c => c.label), ["姓名", "编号", "状态", "注册时间"])
         assert.equal(translated.columns?.[0]?.width, 151)
         translated.columns = child.columns
         assert.deepEqual(result, current)

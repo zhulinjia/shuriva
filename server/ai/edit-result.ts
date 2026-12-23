@@ -92,7 +92,6 @@ function matchesQueries({ before, result, removed, updates, updateIds, required 
     for (const query of result.queries) {
         if (before.queries.some((q) => q.id === query.id)) continue
         if (!required.length && !derived.has(query.id) && updates.every((a) => isChartAspect(a.aspect))) return false
-        if (before.queries.some((q) => equal({ ...query, id: q.id }, q))) return false
     }
     return true
 }
@@ -101,26 +100,6 @@ function sameUnits(source: Component, item: Component) {
     return source.type === "chart" && item.type === "chart" && equal(source.valueFormat, item.valueFormat) &&
         equal(source.xFormat, item.xFormat) && equal(source.fieldLabels, item.fieldLabels) && equal(source.time, item.time) && equal(source.period, item.period) &&
         equal(source.series, item.series) && equal(source.appearance, item.appearance)
-}
-
-function alreadyDisplayed(item: Component, components: Iterable<Component>) {
-    for (const prior of components) {
-        if (prior.id === item.id) continue
-        if (item.type === "chart" && prior.type === "chart" && sameChartData(prior, item) && prior.chartType === item.chartType) return true
-        if (equal({ ...prior, id: item.id, title: item.title, layout: item.layout }, { ...item, layout: item.layout })) return true
-    }
-    return false
-}
-
-// An otherwise unchanged document with only redundant views is a no-op.
-// Only an explicit copy may intentionally add another identical view.
-export function redundantViews(before: WorkspaceDocument, result: WorkspaceDocument, { actions }: EditPlan) {
-    const [action] = actions
-    if (actions.length !== 1 || !action || action.kind !== "other") return false
-    const original = new Set(before.components.map((c) => c.id))
-    const added = result.components.filter((c) => !original.has(c.id))
-    return added.length > 0 && added.every((item) => item.type === "chart" && alreadyDisplayed(item, before.components)) &&
-        equal(before, { ...result, components: result.components.filter((item) => original.has(item.id)) })
 }
 
 function matchesPosition(action: Extract<EditPlan["actions"][number], { kind: "addView" }>, item: Component,
@@ -149,21 +128,16 @@ function matchesAdditions({ before, result, actions, original, cells, required }
             if (source.rowsFrom || !query || !equal(query, result.queries.find(q => q.id === source.queryId))) return false
             const chart = added.find(c => remaining.has(c) && c.type === "chart" &&
                 matchesTableView(source, query, c, before, result) &&
-                c.chartType === action.chartType && matchesPosition(action, c, cells, original) && !alreadyDisplayed(c, result.components))
+                c.chartType === action.chartType && matchesPosition(action, c, cells, original))
             if (chart?.type !== "chart") return false
             if (chart.queryId !== source.queryId) derived.add(chart.queryId)
             remaining.delete(chart)
             continue
         }
-        if (action.kind === "addView" && cells.some((item) => {
-            const prior = original.get(item.id)
-            return prior?.type === "chart" && item.type === "chart" && sameChartData(source, prior) && sameChartData(prior, item) &&
-                prior.chartType === action.chartType && item.chartType === action.chartType && matchesPosition(action, item, cells, original)
-        })) continue
         const match = added.find((item) => remaining.has(item) && (action.kind === "copy"
             ? item.type === "chart" && equal({ ...source, id: item.id, title: item.title }, item)
             : item.type === "chart" && sameChartData(source, item) && sameUnits(source, item) && item.chartType === action.chartType &&
-                matchesPosition(action, item, cells, original) && !alreadyDisplayed(item, result.components)))
+                matchesPosition(action, item, cells, original)))
         if (!match) return false
         remaining.delete(match)
     }
@@ -182,8 +156,7 @@ function matchesAdditions({ before, result, actions, original, cells, required }
         if (index < 0) return false
         pool.splice(index, 1)
     }
-    return remaining.size === required.length && ![...remaining].some((item) => item.type === "placeholder") &&
-        [...remaining].every((item) => !alreadyDisplayed(item, result.components))
+    return remaining.size === required.length && ![...remaining].some((item) => item.type === "placeholder")
 }
 
 function validTargets({ actions, removed, original }: Plan) {

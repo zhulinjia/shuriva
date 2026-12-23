@@ -5,14 +5,15 @@ import Database from "better-sqlite3"
 import { createApplication } from "../../server/application.js"
 import { SavedQueries } from "../../server/workspaces/saved-queries.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
+import { applyCountEdit, prepareCountEdit } from "../../server/ai/workspace-count-edit.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { queryDatasetInputSchema } from "../../server/ai/schemas/workspace-tool-input.js"
-import { localDay, rangeLabel, periodTitle, resolveTimeRange, shiftDay } from "../../shared/calendar-days.js"
+import { localDay, rangeLabel, resolveTimeRange, shiftDay } from "../../shared/calendar-days.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { workspaceResponseSchema } from "../../shared/schemas/workspace-response.js"
 import { componentReadKey } from "../../src/app/community/workspaces/runtime/workspace-filter-state.js"
-import { assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
 const instruction = "弄一个今天、昨天、最近7天、最近30天的成功支付订单统计"
@@ -38,11 +39,6 @@ test("rolling dates include today across months, leap days and years", () => {
     assert.deepEqual(days(periods.week, "2024-03-01"), { from: "2024-02-24", to: "2024-03-01" })
     assert.deepEqual(days(periods.month, "2026-01-01"), { from: "2025-12-03", to: "2026-01-01" })
     assert.deepEqual(days(periods.yesterday, "2026-01-01"), { from: "2025-12-31", to: "2025-12-31" })
-    assert.equal(periodTitle({ title: "最近7天", period: { field, range: periods.week } }, null), "全部时间")
-    assert.equal(periodTitle({ title: "订单统计", period: { field, range: periods.week } }, null), "订单统计")
-    const fixed = { field, range: { type: "fixed", from: "2026-12-10", to: "2026-12-30" } } as const
-    assert.equal(periodTitle({ title: "今天", period: { field, range: periods.today } }, fixed), "指定时段")
-    assert.equal(periodTitle({ title: "指定时段", period: fixed }, { field, range: periods.yesterday }), "昨天")
     const count = request(randomUUID())
     for (const invalid of [{ mode: "rows", fields: ["id"] }, { groupBy: ["id"] },
         ...[[], [periods.today, periods.today], [periods.today, { ...periods.today, offset: 0 }], ["custom"], ["today"]].map(ranges => ({ periods: { field, ranges } }))]) {
@@ -62,7 +58,7 @@ test("a time-scoped table cannot offer writes that would drop its period", () =>
     }
 })
 
-test("the assistant can resolve an early questionnaire with authorized metadata, never guessing success", async () => {
+test("the assistant uses authorized fields and model-supplied filter values regardless of field comments", async () => {
     const sourceId = randomUUID()
     const input = assistantInput({ instruction, datasourceIds: [sourceId] })
     const decisions: string[] = []
@@ -82,8 +78,8 @@ test("the assistant can resolve an early questionnaire with authorized metadata,
         }, () => ({
             async request(raw) {
                 const { results } = raw as MockContext
-                if (!results.length) return { kind: "finish", blocks: [{ kind: "question", text: "用哪张表？按哪个字段？选什么布局？" }] }
-                assert.doesNotMatch(JSON.stringify(raw), /选什么布局/)
+                if (!results.length) return { kind: "finish", blocks: [{ kind: "question", text: "请填写 sourceId 以便选择订单表" }] }
+                assert.doesNotMatch(JSON.stringify(raw), /以便选择订单表/)
                 if (results.length === 1) {
                     assert.equal(results[0]?.tool, "list_datasets")
                     return toolCall("describe_dataset", { sourceId, tableName: "orders" })
@@ -100,23 +96,19 @@ test("the assistant can resolve an early questionnaire with authorized metadata,
     assert.deepEqual(result.document.queries[0]?.filters, [status])
     assert.ok(!decisions.includes("model_question"))
     const [unknown] = await run(false)
-    assert.ok(unknown?.kind === "question" && unknown.text.includes(status.field))
-    assert.ok(!unknown.text.includes(field))
-    await assert.rejects(run(true, true), { reason: "ai_query_fields_unavailable" })
+    assert.ok(unknown?.kind === "draft")
+    assert.deepEqual(unknown.document.queries[0]?.filters, [status])
+    assertClarification(await run(true, true))
 })
 
-test("unconfirmed fixed windows get one scoped repair without leaking literals, accepting swapped labels or dropping conditions", async () => {
+test("the assistant preserves exact fixed windows, independent titles and status conditions on creation", async () => {
     const id = randomUUID()
-    const header = { version: 2, title: "订单统计" }
-    const base = orders(id)
-    const fixed = {
-        ...header, queries: ids.map(id => {
-            const { from, to } = days(periods[id], "2026-12-20")
-            return { ...base, id, filters: [status, { field, operator: "gte", value: from }, { field, operator: "lte", value: to }] }
-        }),
-        components: ids.map(id => ({ id, title: rangeLabel(periods[id]) + "订单", queryId: id, type: "count" })),
+    const candidate = {
+        version: 2, title: "订单统计", queries: [orders(id)],
+        components: ids.map((key, index) => ({ id: key, title: rangeLabel(ranges[(index + 1) % ranges.length]), queryId: "orders", type: "count",
+            period: { field, range: { type: "fixed", ...days(periods[key], "2026-12-20") } } })),
     }
-    const run = async (type: string, change?: "drop" | "swap") => {
+    for (const type of ["DATE", "DATETIME"]) {
         const assistant = new WorkspaceAssistant({
             getPublic: () => ({ id, engine: "sqlite", name: "记录" }),
             describe: async () => ({ preferences: emptyDatasourcePreferences(), warnings: [], tables: [{ name: "orders", columns: [
@@ -126,27 +118,33 @@ test("unconfirmed fixed windows get one scoped repair without leaking literals, 
             isScopeCurrent: () => true,
         }, () => ({
             async request(raw) {
-                const { results, repair } = raw as MockContext & { repair?: unknown }
+                const { results } = raw as MockContext
                 if (!results.length) return toolCall("describe_dataset", { sourceId: id, tableName: "orders" })
                 if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
-                if (!repair) return toolCall("propose_workspace", { mode: "create", candidate: fixed })
-                assert.doesNotMatch(JSON.stringify(raw), /2026-12-20/)
-                assert.deepEqual(repair, { mode: "create", issues: [{ code: "invalid_binding", path: ["components", "period"] }] })
-                const candidate = {
-                    version: 2, title: "统计", queries: [change === "drop" ? { ...base, filters: [] } : base],
-                    components: ranges.map((label, i) => ({ id: "card" + i, type: "count", title: rangeLabel(label), queryId: base.id,
-                        period: { field, range: ranges[change === "swap" && i < 2 ? 1 - i : i] } })),
-                }
                 return toolCall("propose_workspace", { mode: "create", candidate })
             },
         }))
-        return assistant.turn(assistantInput({ instruction, datasourceIds: [id] }), turnOptions)
+        const [draft] = await assistant.turn(assistantInput({ instruction, datasourceIds: [id] }), turnOptions)
+        assert.ok(draft?.kind === "draft", type)
+        assert.deepEqual(draft.document, workspaceDocumentSchema.parse(candidate))
     }
-    for (const type of ["DATE", "DATETIME"]) {
-        const [draft] = await run(type)
-        assert.ok(draft?.kind === "draft" && draft.document.components.length === 4 && draft.document.queries.length === 1)
+})
+
+test("selected count edits never derive title changes from calendar labels", () => {
+    const current = workspaceDocumentSchema.parse({ version: 2, title: "统计", queries: [orders(randomUUID())], components: [
+        { id: "card", title: "最近7天", type: "count", queryId: "orders", period: { field, range: periods.week } },
+    ] })
+    const target = prepareCountEdit(current, "card")
+    for (const period of [null, { field, range: periods.yesterday }]) {
+        for (const title of [undefined, "新标题"]) {
+            const edit = applyCountEdit(target, { period, ...(title && { title }) })
+            assert.ok("document" in edit)
+            const [card] = edit.document.components
+            assert.ok(card?.type === "count")
+            assert.equal(card.title, title ?? "最近7天")
+            assert.deepEqual(card.period, period ?? undefined)
+        }
     }
-    for (const change of ["drop", "swap"] as const) await assert.rejects(run("DATE", change), { reason: "ai_invalid_workspace" })
 })
 
 test("a checked card preview survives a redundant question and the next turn can edit just one period", async () => {
@@ -163,7 +161,7 @@ test("a checked card preview survives a redundant question and the next turn can
     }, () => ({
         async planEdit(prompt) {
             assert.ok(prompt && typeof prompt === "object")
-            if (!("invalidPlan" in prompt)) return toolCall("plan_workspace", { actions: [{ kind: "clarify", question: "哪一张？换哪天？" }] })
+            if (!("invalidPlan" in prompt)) return toolCall("plan_workspace", { actions: [{ kind: "clarify", question: "请提供 targetId" }] })
             return toolCall("plan_workspace", { actions: [{ kind: "update", aspect: "period", targetId: "today" }] })
         },
         async request(raw) {
@@ -187,7 +185,7 @@ test("a checked card preview survives a redundant question and the next turn can
     assert.ok(changed?.kind === "draft")
     const first = changed.document.components[0]
     assert.deepEqual(first?.type === "count" && first.period?.range, periods.yesterday)
-    assert.equal(first?.title, "昨天")
+    assert.equal(first?.title, "今天")
     assert.deepEqual(changed.document.components.slice(1), draft.document.components.slice(1))
     assert.deepEqual(changed.document.queries, draft.document.queries)
 })

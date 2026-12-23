@@ -7,15 +7,66 @@ import type { DatasourceService } from "../datasources/service.js"
 import { DEFAULT_REQUEST_BODY_BYTES } from "../request-limits.js"
 import { ServiceError } from "../errors.js"
 import { aiFailure, cancellationFailure } from "./failure.js"
-import { DESCRIPTION_BATCH_SIZE, generatedDescriptionsSchema, type DescriptionGenerator, type DescriptionTarget } from "./schemas/source-descriptions.js"
+import { defaultAssistantLimits, type AssistantLimits } from "./assistant-limits.js"
+import { TurnBudget } from "./model-budget.js"
+import { DESCRIPTION_BATCH_SIZE, generatedDescriptionsSchema, type DescriptionCorrection, type DescriptionGenerator, type DescriptionTarget } from "./schemas/source-descriptions.js"
 
 type Sources = Pick<DatasourceService, "describe" | "getPublic" | "isScopeCurrent" | "updateMetadata">
 type Model = { version: string; generate: DescriptionGenerator }
 
-function mergeDescriptions(preferences: DatasourcePreferences, targets: DescriptionTarget[], output: unknown) {
+function checkDescriptions(targets: DescriptionTarget[], output: unknown): Map<number, string> | DescriptionCorrection {
     const parsed = generatedDescriptionsSchema.safeParse(output)
-    if (!parsed.success || parsed.data.descriptions.length !== targets.length) throw aiFailure("ai_invalid_response")
-    const byIndex = new Map(parsed.data.descriptions.map(item => [item.index, item.text]))
+    if (!parsed.success) {
+        const field = parsed.error.issues[0]?.path.at(-1)
+        return {
+            code: "invalid_response",
+            path: field === "text" ? "descriptions.text" : field === "index" ? "descriptions.index" : "descriptions",
+            reason: "通过 fill_descriptions 返回全部目标，每个编号一次，说明为 1 至 160 字的单行文本。",
+        }
+    }
+    const byIndex = new Map<number, string>()
+    const duplicate = new Set<number>()
+    for (const { index, text } of parsed.data.descriptions) {
+        if (byIndex.has(index)) duplicate.add(index)
+        byIndex.set(index, text)
+    }
+    const missing = targets.filter(t => !byIndex.has(t.index)).map(t => t.index)
+    if (missing.length || duplicate.size || byIndex.size !== targets.length) return {
+        code: "invalid_indices", path: "descriptions.index", missing,
+        duplicate: targets.filter(t => duplicate.has(t.index)).map(t => t.index),
+        reason: "编号与目标不一致。请完整重交本批，只用 targets 中的编号，每个编号一次。",
+    }
+    return byIndex
+}
+
+async function requestDescriptions(generate: DescriptionGenerator, targets: DescriptionTarget[], current: () => void,
+    signal: AbortSignal, budget: TurnBudget) {
+    let correction: DescriptionCorrection | undefined
+    for (;;) {
+        current()
+        budget.begin({ targets, correction })
+        let output: unknown
+        try {
+            output = await generate(targets, signal, bytes => {
+                current()
+                if (bytes > budget.limits.promptKiB * 1024) budget.stop("context")
+                budget.reserve(bytes)
+            }, correction)
+        } catch (error) {
+            if (!(error instanceof ServiceError && error.reason === "ai_invalid_response")) throw error
+        }
+        current()
+        const checked = checkDescriptions(targets, output)
+        if (checked instanceof Map) return checked
+        if (JSON.stringify(checked) !== JSON.stringify(correction)) budget.advanced()
+        if (budget.stalled() || !budget.correct()) throw new ServiceError("upstream_failure",
+            checked.code === "invalid_indices" ? "模型返回的说明编号重复、缺失或超出范围，本批未保存。" : "模型未按要求返回完整的单行说明，本批未保存。",
+            "ai_invalid_response")
+        correction = checked
+    }
+}
+
+function mergeDescriptions(preferences: DatasourcePreferences, targets: DescriptionTarget[], byIndex: Map<number, string>) {
     const next = structuredClone(preferences)
     const tables = new Map(next.tables.map(table => [table.name, table]))
     let fields = 0
@@ -30,10 +81,13 @@ function mergeDescriptions(preferences: DatasourcePreferences, targets: Descript
         }
         if (target.field === undefined) {
             table.description = description
+            table.origin = "ai"
         } else {
             const column = table.columns.find(column => column.name === target.field)
-            if (column) column.description = description
-            else table.columns.push({ name: target.field, description })
+            if (column) {
+                column.description = description
+                column.origin = "ai"
+            } else table.columns.push({ name: target.field, description, origin: "ai" })
             fields++
         }
     }
@@ -47,13 +101,14 @@ function mergeDescriptions(preferences: DatasourcePreferences, targets: Descript
 
 export class SourceDescriptions {
     readonly #active = new Set<string>()
-    constructor(private readonly sources: Sources, private readonly model: () => Model) {}
+    constructor(private readonly sources: Sources, private readonly model: () => Model,
+        private readonly limits: AssistantLimits = defaultAssistantLimits) {}
 
     async fill(id: string, cursor: string | undefined, assertSession: () => void, request: AbortSignal, table?: DescriptionTable): Promise<DescriptionBatchResult> {
         if (this.#active.has(id)) throw new ServiceError("conflict", "该数据源正在补全说明，请稍后刷新。")
         if (this.#active.size >= 3) throw new ServiceError("rate_limited", "正在处理其他数据源，请稍后再试。")
         this.#active.add(id)
-        const signal = AbortSignal.any([request, AbortSignal.timeout(60000)])
+        const signal = AbortSignal.any([request, AbortSignal.timeout(this.limits.timeoutSeconds * 1000)])
         try {
             return await this.batch(id, cursor, assertSession, signal, table)
         } catch (error) {
@@ -90,13 +145,8 @@ export class SourceDescriptions {
             if (!this.sources.isScopeCurrent(id, preferences.revision, fileRevision)) throw aiFailure("ai_source_scope_changed")
             if (this.model().version !== version) throw new ServiceError("conflict", "默认模型已更改，请重新开始补全。")
         }
-        current()
-        const output = await generate(targets, signal, bytes => {
-            current()
-            if (bytes > 128 * 1024) throw aiFailure("ai_tool_budget_exhausted")
-        })
-        current()
-        const { next, fields } = mergeDescriptions(preferences, targets, output)
+        const descriptions = await requestDescriptions(generate, targets, current, signal, new TurnBudget(this.limits))
+        const { next, fields } = mergeDescriptions(preferences, targets, descriptions)
         const saved = await this.sources.updateMetadata(id, next, current, latest => {
             // Database comments can change independently of the stored metadata revision.
             const check = missingDescriptions(latest, id, source.engine, DESCRIPTION_BATCH_SIZE, table?.name)

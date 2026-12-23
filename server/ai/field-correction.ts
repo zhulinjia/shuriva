@@ -1,12 +1,13 @@
+import { rejectedInput, schemaFeedback } from "./validation-feedback.js"
 import type { ToolSet } from "ai"
 import { aiFailure } from "./failure.js"
 import { correctionFields } from "./schemas/field-correction.js"
 import type { ModelStep } from "./schemas/model-output.js"
 import { declarations } from "./tools/declarations.js"
-import { withinToolInputLimit } from "./workspace-tools.js"
 import type { Turn } from "./turn-loop.js"
-import { MAX_SENDS } from "./model-budget.js"
-import { preservesPeriods } from "./period-repair.js"
+import { draftDiagnostics } from "./draft-validation.js"
+import { metricCorrection } from "./metric-correction.js"
+import type { WorkspaceDraftIssue } from "./tools/types.js"
 
 type Call = Extract<ModelStep, { kind: "call" }>
 export type FieldCorrection = {
@@ -14,14 +15,18 @@ export type FieldCorrection = {
     apply(answer: ModelStep): Call
 }
 
-export async function prepareFieldCorrection(turn: Turn, step: Call, index: number): Promise<FieldCorrection | undefined> {
+export async function prepareFieldCorrection(turn: Turn, step: Call,
+    issues?: readonly WorkspaceDraftIssue[]): Promise<FieldCorrection | undefined> {
     const { usage, candidates, tools, options, scope, signal, check } = turn
-    if (usage.repair !== "none" || candidates.accepted || !withinToolInputLimit(step.args)) return
+    if (candidates.accepted || !tools.withinInput(step.args)) return
 
-    const fields = correctionFields(step.tool, step.args, turn.context)
+    const fields = (issues && metricCorrection(step.args, issues, candidates.evidence)) ??
+        correctionFields(step.tool, step.args)
     if (!fields) return
-    options.onDraftRejected?.(fields.paths.map(path => ({ path, code: "invalid_document" })), fields.rule)
-    if (!tools.remainingCalls || Math.max(index, usage.requests) >= MAX_SENDS) throw aiFailure("ai_tool_budget_exhausted")
+    if ("paths" in fields) options.onDraftRejected?.(fields.paths.map(path => ({ path, code: "invalid_document" })), fields.rule)
+    else if (issues) options.onDraftRejected?.(draftDiagnostics(issues), issues[0]?.rule)
+    if (!tools.remainingCalls) turn.budget.stop("tools")
+    if (!turn.budget.correct()) return
     check()
     await scope.assertStructureCurrent(signal)
     check()
@@ -35,11 +40,13 @@ export async function prepareFieldCorrection(turn: Turn, step: Call, index: numb
             rawInput: true,
         }]),
         apply(answer) {
-            if (answer.kind !== "call" || answer.tool !== "repair_workspace" || !withinToolInputLimit(answer.args)) {
+            if (answer.kind !== "call" || answer.tool !== "repair_workspace" || !tools.withinInput(answer.args)) {
                 throw aiFailure("ai_invalid_workspace")
             }
-            const fixes: Record<string, unknown> | undefined = fields.schema.safeParse(answer.args).data
-            if (!fixes) throw aiFailure("ai_invalid_workspace")
+            const parsed = fields.schema.safeParse(answer.args)
+            if (!parsed.success) throw rejectedInput(schemaFeedback(parsed.error))
+            const fixes: Record<string, unknown> = parsed.data
+            if ("complete" in fields) return { ...step, args: fields.complete(fixes) }
             const copy = structuredClone(step)
             const root = copy.tool === "query_dataset" ? copy.args : copy.args.candidate
             for (const [index, path] of fields.paths.entries()) {
@@ -52,8 +59,7 @@ export async function prepareFieldCorrection(turn: Turn, step: Call, index: numb
                 const fix = fixes["fix" + (index + 1)]
                 if (fix !== undefined) Reflect.set(node, path.at(-1)!, fix)
             }
-            if (!withinToolInputLimit(copy.args)) throw aiFailure("ai_context_too_large")
-            if (!preservesPeriods(root, fields.paths, turn.context)) throw aiFailure("ai_invalid_workspace")
+            if (!tools.withinInput(copy.args)) throw aiFailure("ai_context_too_large")
             return copy
         },
     }

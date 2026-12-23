@@ -10,7 +10,7 @@ import { readConfiguration } from "../../server/ai/config-store.js"
 import { selectConfig } from "../../server/ai/settings-policy.js"
 import { providerInput } from "../fixtures/model-service.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
@@ -153,6 +153,9 @@ test("each preset uses its own protocol for connection tests and controlled work
                 if (context.purpose === "connection_test") return reply(response, call, { ok: true })
                 const evidence = context.results?.find(({ tool }) => tool === "describe_dataset")
                 if (!evidence) return reply(response, call, { kind: "call", tool: "describe_dataset", args: { sourceId, tableName: "records" } })
+                if (!context.results?.some(({ tool }) => tool === "list_workspace_capabilities")) {
+                    return reply(response, call, { kind: "call", tool: "list_workspace_capabilities", args: { category: "component" } })
+                }
                 const draft = context.results?.find(({ tool }) => tool === "propose_workspace")
                 if (draft) return reply(response, call, { kind: "finish", blocks: [
                     { kind: "text", text: "已根据可用字段生成预览。", refs: [evidence.ref] },
@@ -161,7 +164,9 @@ test("each preset uses its own protocol for connection tests and controlled work
                 const candidate = mode === "invalid-workspace"
                     ? { ...document, components: [{ id: "bad", type: "html", html: "injected-script" }] }
                     : document
-                reply(response, call, { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate } })
+                reply(response, call, { kind: "call", tool: "propose_workspace", args: {
+                    mode: "create", candidate,
+                } })
             })
             const settings = {
                 provider, serviceId: ids[provider],
@@ -224,7 +229,7 @@ test("each preset uses its own protocol for connection tests and controlled work
             const draft = generated.json().blocks.find((block: { kind: string }) => block.kind === "draft")
             assert.deepEqual(draft.document, workspaceDocumentSchema.parse(document))
             assert.deepEqual(generated.json().blocks.map((block: { kind: string }) => block.kind), ["evidence", "text", "draft"])
-            assert.equal(model.calls.length, 4)
+            assert.equal(model.calls.length, 5)
             const generation = model.calls[1]!.body
             assert.ok(!JSON.stringify(generation).includes(rowName))
             if (provider === "openai" || provider === "deepseek") {
@@ -251,7 +256,8 @@ test("each preset uses its own protocol for connection tests and controlled work
             assert.equal(preview.json().rows[0].name, rowName)
             mode = "invalid-workspace"
             const invalid = await generate()
-            assert.equal(invalid.statusCode, 502)
+            assert.equal(invalid.statusCode, 200)
+            assertClarification(invalid.json().blocks)
             assert.ok(!invalid.body.includes("injected-script"))
             mode = "unauthorized"
             const before = model.calls.length

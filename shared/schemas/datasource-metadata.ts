@@ -8,8 +8,8 @@ import { sourceAccessSchema } from "./source-access.js"
 
 const identifier = z.string().min(1).max(255)
 const description = z.string().trim().max(1500)
-const columnNoteSchema = z.object({ name: identifier, description }).strict()
-const tableNoteSchema = z.object({ name: identifier, description, columns: z.array(columnNoteSchema).max(2000) }).strict()
+const columnNoteSchema = z.strictObject({ name: identifier, description, origin: z.enum(["ai", "user"]).optional() })
+const tableNoteSchema = columnNoteSchema.extend({ columns: z.array(columnNoteSchema).max(2000) })
 export const relationMappingSchema = z.strictObject({
     fromTable: identifier,
     toTable: identifier,
@@ -80,6 +80,11 @@ const discoveredRelationSchema = z.object({
     mappings: z.array(z.object({ from: z.string(), to: z.string().nullable() })), source: z.literal("database"),
 })
 const datasourceColumnSchema = z.object({
+    unverifiedDescription: z.literal(true).optional(),
+    unsigned: z.literal(true).optional(),
+    precision: z.number().int().optional(), scale: z.number().int().optional(),
+    maxLength: z.number().int().positive().optional(),
+    enumValues: z.array(z.string().min(1).max(128)).min(1).max(64).optional(),
     businessRules: z.array(ruleSummarySchema).optional(),
     defaultVisible: z.boolean().optional(),
     capabilities: z.object({ read: z.boolean(), filter: z.boolean(), sort: z.boolean(), aggregate: z.boolean(), masked: z.boolean() }).optional(),

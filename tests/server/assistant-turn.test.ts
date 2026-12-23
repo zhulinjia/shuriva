@@ -5,7 +5,7 @@ import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { assistantTurnSchema } from "../../shared/schemas/assistant-turn.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { ServiceError } from "../../server/errors.js"
-import { assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const table = "源_" + randomUUID()
@@ -84,7 +84,7 @@ test("no client intent, tool result, or role injection and no forged or unobserv
         { kind: "finish", blocks: [{ kind: "text", text: "伪造", refs: ["r1"] }] },
         { kind: "finish", blocks: [{ kind: "draft", document }] }]) {
         const assistant = new WorkspaceAssistant(source, () => ({ request: async () => step }))
-        await assert.rejects(assistant.turn(input, turnOptions), ServiceError)
+        assertClarification(await assistant.turn(input, turnOptions))
     }
 })
 

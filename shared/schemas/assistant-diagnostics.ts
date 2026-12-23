@@ -13,7 +13,7 @@ export const assistantToolEventSchema = z.strictObject({
 })
 export const assistantDiagnosticsSchema = z.strictObject({
     requestId: uuidSchema, traceId: uuidSchema,
-    state: z.enum(["running", "succeeded", "failed", "cancelled"]),
+    state: z.enum(["running", "succeeded", "question", "blocked", "failed", "cancelled"]),
     elapsedMs: duration,
     stages: z.array(z.strictObject({ stage: assistantErrorSchema.shape.stage, elapsedMs: duration })).min(1).max(64),
     tools: z.array(assistantToolEventSchema).max(16),

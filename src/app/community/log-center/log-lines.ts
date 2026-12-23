@@ -35,7 +35,7 @@ function endLine(report: AssistantTrace): LogLine {
     ].filter(Boolean).join(" · ")
     return {
         report, key: traceId + "/end", time: startedAt + elapsedMs, category: "结束", message, extra: elapsedMs + " ms",
-        level: outcome === "failed" ? "ERROR" : outcome === "question" || outcome === "cancelled" || incomplete ? "WARN" : "INFO",
+        level: outcome === "failed" ? "ERROR" : ["question", "blocked", "cancelled"].includes(outcome) || incomplete ? "WARN" : "INFO",
     }
 }
 

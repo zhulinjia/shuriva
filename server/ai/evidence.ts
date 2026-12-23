@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import type { AssistantContinuation, EvidenceBlock } from "../../shared/schemas/assistant-turn.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
-import { EvidenceReferences, type EvidenceSelection } from "./evidence-references.js"
+import { EvidenceReferences, type EvidenceSelection, type FilterChoice } from "./evidence-references.js"
 import { aiFailure } from "./failure.js"
 import { prepareSources, type GenerationScope, type GenerationSources } from "./generation-sources.js"
 import { describeDataset } from "./tools/describe-dataset.js"
@@ -39,7 +39,7 @@ export class AssistantEvidence {
         return {
             goal, clarification: continuation.clarification, previousInstruction: continuation.previousInstruction, object: object(objectRef),
             page: page && { ...page, ref: undefined, sourceIds: [...page.sourceIds].sort() },
-            scope: signed?.scope, question: signed?.question, editing: signed?.editing, display: signed?.display,
+            scope: signed?.scope, question: signed?.question, editing: signed?.editing, display: signed?.display, filter: signed?.filter,
             choices: choices?.map(({ label, ref }) => [label, object(ref)]),
         }
     }
@@ -59,11 +59,12 @@ export class AssistantEvidence {
         if (selection.fingerprint !== fingerprint) throw aiFailure("ai_source_scope_changed")
     }
 
-    bindChoices(session: string, choices: Choices, scope: GenerationScope, text?: string, editing?: boolean, display?: PendingDisplay): string {
+    bindChoices(session: string, choices: Choices, scope: GenerationScope, text?: string, editing?: boolean,
+        display?: PendingDisplay, filter?: FilterChoice): string {
         // Keep the whole question or omit it. Bound the encrypted reference even
         // for multibyte text and JSON escapes. Do not replay an entire transcript.
         const question = !display && text && Buffer.byteLength(JSON.stringify(text)) <= 8_192 ? text : undefined
-        return this.#refs.issue(session, { type: "choices", digest: choicesDigest(choices), scope: scope.fingerprint(), question, editing, display })
+        return this.#refs.issue(session, { type: "choices", digest: choicesDigest(choices), scope: scope.fingerprint(), question, editing, display, filter })
     }
 
     resolveChoices(
@@ -84,7 +85,7 @@ export class AssistantEvidence {
             this.assertCurrent(scope, selection)
             return { label, target: selection.target }
         })
-        return { question: signed.question, editing: signed.editing, display: signed.display, options }
+        return { question: signed.question, editing: signed.editing, display: signed.display, filter: signed.filter, options }
     }
 
     async page(session: string, pageRef: string, signal: AbortSignal): Promise<EvidenceBlock> {

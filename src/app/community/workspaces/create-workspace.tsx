@@ -4,7 +4,7 @@ import { ApiActionLauncher } from "./api-actions/launcher"
 import { SqlHost, sqlTargets } from "./database/host"
 import { useEffectEvent, useLayoutEffect, useRef, useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
-import { onWorkspaceResultsReset } from "../queries"
+import { onSourceScopeReset } from "../queries"
 import { Button } from "@/components/ui/button"
 import { useLocation } from "react-router"
 import { CreateEntry, type CreateFeedback } from "@/components/create/create-entry"
@@ -13,13 +13,13 @@ import { MobileNavigation } from "../layout/community-sidebar"
 import { AssistantDiagnostic } from "./assistant-diagnostic"
 import { AssistantSelection } from "./assistant-results"
 import { CreationThread } from "./creation-thread"
-import type { CreationAnswer } from "./creation-history"
+import { privateExchange, taskHint, type CreationAnswer } from "./creation-history"
 import type { AssistantBlock, AssistantTurn } from "@shared/schemas/assistant-turn"
 import { AiModelSelect } from "../ai/ai-model-select"
 import { useAiModelSelection } from "../ai/use-ai-model-selection"
 import { useConfirmedTask, useSourceSelection, type SourceRequest } from "./use-creation-sources"
 import type { WorkspaceInputs } from "./workspace-inputs"
-import { useAssistantTurn } from "./use-assistant-turn"
+import { activeContinuation, instructionLimitIssue, sameSourceSelection, useAssistantTurn } from "./use-assistant-turn"
 import { CreateSetupDialog, type SetupAction } from "./create-setup-dialog"
 
 type Props = {
@@ -30,14 +30,6 @@ type Props = {
     onManualCreated: (document: WorkspaceDocument) => void
 }
 
-function modelIssue({ providers, options, current }: ReturnType<typeof useAiModelSelection>): CreateFeedback | null {
-    if (providers.fetchStatus === "paused") return { action: null, message: "当前离线，请在网络恢复后重试。" }
-    if (providers.isError) return { action: null, message: "模型列表读取失败，请重试读取模型。" }
-    if (providers.isPending) return { action: null, message: "正在读取模型，请稍后重试。" }
-    if (options.length && !current) return { action: null, message: "请选择一个已启用的生成模型。" }
-    return null
-}
-
 function useCreation(inputs: WorkspaceInputs) {
     const location = useLocation()
     const { id: draftId } = useDraftLog()
@@ -46,26 +38,18 @@ function useCreation(inputs: WorkspaceInputs) {
     const modelRef = useRef<HTMLSelectElement>(null)
     const sources = useSourceSelection(start.sourceIds)
     const sourceScope = JSON.stringify(sources.changed ? [] : sources.selectedIds)
-    const turn = useAssistantTurn(JSON.stringify([sourceScope, aiModel.current?.value]), start.context?.conversationId)
-    // The saved selection remains valid while the model directory is loading. Submission still requires a current match.
-    const chosenModel = aiModel.choice && aiModel.choice !== "reselect" ? aiModel.choice.model : null
-    const modelScope = JSON.stringify(chosenModel)
+    const { modelScope } = aiModel
+    const turn = useAssistantTurn(JSON.stringify([sourceScope, modelScope]), start.thread)
     const context = useAssistantContext(sourceScope, modelScope, start.context, "create", turn.newConversation)
     const client = useQueryClient()
-    const previousModel = useRef(modelScope)
-    const restart = useEffectEvent(turn.newConversation)
-    useLayoutEffect(() => {
-        if (sources.changed || (previousModel.current !== modelScope && previousModel.current !== "null")) restart()
-        previousModel.current = modelScope
-    }, [modelScope, sources.changed])
     // A referenced suggestion lives only as long as its selection. Only typed text is a draft.
     const [typed, setTyped] = useState(start.prompt)
     const prompt = context.suggestion ?? typed
     const [subject, setSubject] = useState(start.subject)
     if (sources.changed && subject) setSubject(undefined)
     useLayoutEffect(() => {
-        inputs.rememberCreation({ draftId, prompt: typed, sourceIds: sources.selectedIds, choice: aiModel.choice, context: context.resume, subject })
-    }, [inputs, draftId, typed, sources.selectedIds, aiModel.choice, context.resume, subject])
+        inputs.rememberCreation({ draftId, prompt: typed, sourceIds: sources.selectedIds, choice: aiModel.choice, context: context.resume, subject, thread: turn.thread })
+    }, [inputs, draftId, typed, sources.selectedIds, aiModel.choice, context.resume, subject, turn.thread])
     const inputRef = useRef<HTMLTextAreaElement>(null)
     useLayoutEffect(() => {
         if (start.subject) inputRef.current?.focus()
@@ -76,15 +60,16 @@ function useCreation(inputs: WorkspaceInputs) {
         setFeedback(null)
     }
     const [setup, setSetup] = useState<SetupAction | SourceRequest | null>(null)
-    const resetSource = useEffectEvent((id: string) => {
-        if (!sources.selectedIds.includes(id)) return
-        turn.cancel()
-        context.startOver()
+    const resetSource = useEffectEvent((id: string, reason: "source" | "rule") => {
+        if (!sources.selectedIds.includes(id) && !turn.thread?.sourceIds.includes(id)) return
+        turn.resetSource(reason)
+        if (reason === "rule") context.clear()
+        else context.forgetSource()
         setSubject(undefined)
         if (setup && typeof setup === "object") setSetup("picker")
     })
-    useLayoutEffect(() => onWorkspaceResultsReset((owner, id) => {
-        if (owner === client) resetSource(id)
+    useLayoutEffect(() => onSourceScopeReset((owner, id, reason) => {
+        if (owner === client) resetSource(id, reason)
     }), [client])
     const modelKey = JSON.stringify(aiModel.current?.value ?? null)
     if (setup && typeof setup === "object" && (sources.changed || setup.instruction !== prompt.trim() || setup.modelKey !== modelKey)) {
@@ -95,10 +80,10 @@ function useCreation(inputs: WorkspaceInputs) {
         setSetup(sources.status || sources.entries.length ? "picker" : "source")
     }
     const [feedback, setFeedback] = useState<CreateFeedback | "model" | null>(null)
-    const issue = modelIssue(aiModel)
+    const issue: CreateFeedback | null = aiModel.issue ? { action: null, message: aiModel.issue } : null
     const turnError: CreateFeedback | null = turn.error ? {
         action: null,
-        message: `${turn.error} 当前输入已保留。`,
+        message: prompt ? `${turn.error} 当前输入已保留。` : turn.error,
         details: <AssistantDiagnostic diagnostic={turn.diagnostic} />,
     } : null
 
@@ -126,10 +111,14 @@ function creationGuidance({ sources, aiModel, issue }: Creation) {
 
 function submitCreation(prompt: string, creation: Creation, { inputs, onCreated }: Props) {
     const { turn, context, aiModel, subject, sources, modelRef, setFeedback, setSetup, openSources, issue, updatePrompt } = creation
+    if (context.warning?.expiredLabel) return
     const instruction = prompt.trim()
+    const limitIssue = instructionLimitIssue(instruction)
     setFeedback(null)
     if (!instruction) {
         setFeedback({ action: "prompt", message: "先描述你想完成的业务任务，再发送。" })
+    } else if (limitIssue) {
+        setFeedback({ action: "prompt", message: limitIssue })
     } else if (!sources.selectedIds.length) {
         setSetup({ instruction, modelKey: creation.modelKey })
     } else if (sources.status) {
@@ -141,22 +130,34 @@ function submitCreation(prompt: string, creation: Creation, { inputs, onCreated 
         setSetup("model")
     } else {
         const model = aiModel.current.value
+        const useTarget = !context.next?.pageRef && !context.next?.objectRef && sources.selectedIds[0]
         const input = {
             instruction,
             // Signed page references already bind the source and table selected in the structure browser.
-            tableTarget: subject && !context.next?.pageRef && !context.next?.objectRef && sources.selectedIds[0] ? { sourceId: sources.selectedIds[0], tableName: subject } : undefined,
-            datasourceIds: sources.selectedIds, aiModel: model, continuation: context.next,
+            resumeTable: useTarget && subject === true ? true as const : undefined,
+            tableTarget: useTarget && typeof subject === "string" ? { sourceId: useTarget, tableName: subject } : undefined,
+            datasourceIds: sources.selectedIds, aiModel: model, continuation: activeContinuation(context.next, context.reply),
         }
         void turn.submit({ surface: "create", ...input }, (response) => {
             const draft = response.blocks.find((block) => block.kind === "draft")
             if (draft) {
                 inputs.rememberCreation({ prompt: "", sourceIds: [] })
-                onCreated(draft, { reply: response, history: context.history }, sources.selectedIds, model)
+                // The new editor already knows the draft. Carry only the user's
+                // current task. An SQL draft can echo a pasted statement or its literals.
+                const scoped = subject || context.next?.objectRef || context.next?.pageRef
+                const restricted = draft.document.queries.some(query => query.sql)
+                    || (context.reply && privateExchange(context.reply))
+                    || privateExchange({ ...response, blocks: response.blocks.filter(block => block !== draft) })
+                const previousInstruction = scoped || restricted ? undefined : taskHint(context.next, instruction)
+                onCreated(draft, { reply: response, history: context.history, previousInstruction }, sources.selectedIds, model)
             } else {
                 context.remember(response)
                 updatePrompt("")
             }
-        }, context.invalidate)
+        }, () => {
+            context.invalidate("", subject === true ? "上次选择的表" : subject)
+            creation.setSubject(undefined)
+        })
     }
 }
 
@@ -168,11 +169,11 @@ function useSourceConfirmation(creation: Creation, props: Props) {
     })
 
     return (ids: string[]) => {
-        if (JSON.stringify(ids) === JSON.stringify(sources.selectedIds)) return
+        if (sameSourceSelection(sources.selectedIds, ids)) return
         if (setup && typeof setup === "object" && ids.length && !sources.selectedIds.length) {
             confirm(setup, ids)
         }
-        context.startOver()
+        context.changeSources(ids)
         setSubject(undefined)
         sources.setSelectedIds(ids)
     }
@@ -206,11 +207,13 @@ export function CreateWorkspace(props: Props) {
         sources, aiModel, modelRef, turn, context, prompt, subject, setSubject, inputRef,
         updatePrompt, setSetup, openSources, feedback, setFeedback, issue, turnError,
     } = creation
-    const chatting = !!(context.reply || context.receipt || context.history.length || turn.pendingRequestId)
+    const chatting = !!(context.reply || context.receipt || context.history.length || turn.pendingRequestId || turn.thread?.dialogueRef)
+    const resumed = !context.history.length && !context.reply && !context.receipt && !turn.pendingRequestId && turn.thread?.dialogueRef
     return (
         <>
             <CreateEntry
                 navigation={<MobileNavigation />}
+                conversationNotice={resumed ? "可以继续本页对话。发送时会重新核对数据源权限。" : undefined}
                 guidance={creationGuidance(creation)}
                 apiControl={<ApiActionLauncher sources={sources.selectedIds.length ? sources.selected : sources.entries}
                     disabled={turn.processing} apply={onManualCreated} />}
@@ -219,7 +222,7 @@ export function CreateWorkspace(props: Props) {
                 selection={<>
                     {subject && !context.selected && (
                         <div className="flex items-center gap-2 py-1 text-label">
-                            <span className="truncate">目标表 · {subject}</span>
+                            <span className="truncate">目标表 · {subject === true ? "上次选择的表" : subject}</span>
                             <Button type="button" variant="ghost" size="xs" disabled={turn.processing} onClick={() => {
                                 setSubject(undefined)
                                 context.clear()

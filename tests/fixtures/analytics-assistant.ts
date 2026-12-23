@@ -9,7 +9,7 @@ export function analyticsStep(context: Input) {
     const source = context.sources.find(({ name }) => name === "充值验收库")
     if (source && instruction === "今天、昨天、最近7天、最近30天的成功支付订单统计") {
         const target = { sourceId: source.id, tableName: "payments" }
-        if (!results.length) return { kind: "finish", blocks: [{ kind: "question", text: "用什么表？用什么时间？统计什么？" }] }
+        if (!results.length) return toolCall("list_datasets", { sourceId: source.id })
         if (results.at(-1)?.tool === "list_datasets") return toolCall("describe_dataset", target)
         return toolCall("query_dataset", { ...target, mode: "count", title: "成功支付订单统计",
             filters: [{ field: "state", operator: "eq", value: "PAID" }],

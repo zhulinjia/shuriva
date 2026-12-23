@@ -9,6 +9,14 @@ export const generatedDescriptionsSchema = z.strictObject({
 })
 
 export type DescriptionTarget = { index: number; table: string; field?: string; type?: string }
+export type DescriptionCorrection = {
+    code: "invalid_response" | "invalid_indices"
+    path: "descriptions" | "descriptions.index" | "descriptions.text"
+    reason: string
+    missing?: number[]
+    duplicate?: number[]
+}
 export type DescriptionGenerator = (
     targets: DescriptionTarget[], signal: AbortSignal, beforeSend: (bytes: number) => void,
+    correction?: DescriptionCorrection,
 ) => Promise<unknown>

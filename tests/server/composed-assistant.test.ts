@@ -4,7 +4,7 @@ import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const datasourceId = randomUUID()
 const rows = {
@@ -84,8 +84,8 @@ test("a provider echoing a local rename cannot suppress, replace or override the
         assert.ok(block?.kind === "draft")
         assert.deepEqual(block.document.components, [{ ...people, title: rename.title }, { ...orders, recordView: cards }])
     }
-    await assert.rejects(run(instruction, actions, [echo]), { reason: "ai_invalid_workspace" })
-    await assert.rejects(run(instruction, actions, [{ ...echo, title: "错改" }, patch(orders.id)]), { reason: "ai_invalid_workspace" })
+    assertClarification([(await run(instruction, actions, [echo])).block!])
+    assertClarification([(await run(instruction, actions, [{ ...echo, title: "错改" }, patch(orders.id)])).block!])
 })
 
 test("a view update retains the planned size, column width and number format on the same table", async () => {

@@ -1,5 +1,5 @@
 import { fixtureServiceId, providerInput } from "../fixtures/model-service.js"
-import { assistantInput, toolCall } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, toolCall } from "../fixtures/assistant-input.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { strict as assert } from "node:assert"
 import { createServer } from "node:http"
@@ -330,17 +330,21 @@ test("AI requests protect filter values and reject invalid or unselected data so
 
   mode = "move-token"
   const moved = await generate({ instruction: "Adjust", datasourceIds: [firstId], current })
-  assert.equal(moved.statusCode, 502)
+  assert.equal(moved.statusCode, 200)
+  assertClarification(moved.json().blocks)
   assert.ok(!moved.body.includes("sensitive-filter-value"))
   mode = "move-source"
   const movedSource = await generate({ instruction: "Adjust", datasourceIds: [firstId, secondId], current })
-  assert.equal(movedSource.statusCode, 502)
+  assert.equal(movedSource.statusCode, 200)
+  assertClarification(movedSource.json().blocks)
   mode = "move-table"
   const movedTable = await generate({ instruction: "Adjust", datasourceIds: [firstId], current })
-  assert.equal(movedTable.statusCode, 502)
+  assert.equal(movedTable.statusCode, 200)
+  assertClarification(movedTable.json().blocks)
   mode = "html"
   const html = await generate({ instruction: "Adjust", datasourceIds: [firstId], current })
-  assert.equal(html.statusCode, 502)
+  assert.equal(html.statusCode, 200)
+  assertClarification(html.json().blocks)
 })
 
 test("AI provider failures are bounded, never retried, and never expose provider secrets", async (t) => {
@@ -395,7 +399,8 @@ test("AI provider failures are bounded, never retried, and never expose provider
       payload: assistantInput({ instruction: "Show records", datasourceIds: [sourceId] },
         { provider: "custom", serviceId: fixtureServiceId, modelId: "test", serviceRevision: 1 }),
     })
-    assert.equal(result.statusCode, 502, nextMode)
+    assert.equal(result.statusCode, nextMode === "oversized" ? 200 : 502, nextMode)
+    if (nextMode === "oversized") assertClarification(result.json().blocks)
     assert.equal(calls, previousCalls + 1, `${nextMode} must not be retried`)
     assert.ok(!result.body.includes("private-key"))
     assert.ok(!result.body.includes("provider-secret-details"))

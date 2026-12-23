@@ -1,5 +1,4 @@
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { periodTitle } from "../../shared/calendar-days.js"
 import { containingSubview } from "../../shared/workspace-subviews.js"
 import { ServiceError } from "../errors.js"
 import { countEditSchema } from "./schemas/model-output.js"
@@ -28,7 +27,6 @@ export function applyCountEdit(
     const { display, kpi, period, ...changes } = parsed.data
     const { current, component } = target
     const updated = { ...component, ...changes }
-    if (period !== undefined && !changes.title) updated.title = periodTitle(component, period)
     if (period === null) delete updated.period
     else if (period) updated.period = period
     if (kpi === null) delete updated.kpi

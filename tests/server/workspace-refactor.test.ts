@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert"
 import { randomUUID } from "node:crypto"
 import { renameSync } from "node:fs"
 import { test } from "node:test"
-import { scriptedDraft } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, scriptedTurn } from "../fixtures/assistant-input.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
@@ -155,20 +155,19 @@ test("a title-only model edit cannot silently change query semantics", async () 
         }),
         isScopeCurrent: () => true,
     } as const
-    const edit = (instruction: string) => scriptedDraft(sources, { instruction, current, datasourceIds: [id] }, "operations", () => ({
+    const edit = (instruction: string) => scriptedTurn(sources, { instruction, current, datasourceIds: [id] }, "operations", () => ({
         operations: [{ type: "workspace.rename", title: result.title }],
         ...(JSON.stringify(result.queries) === JSON.stringify(current.queries) ? {} : { queries: result.queries }),
     }))
     const title = "只把工作台标题改为订单概览"
-    const invalid = { reason: "ai_invalid_workspace" }
-    assert.deepEqual(await edit(title), { ...current, title: result.title })
+    assert.deepEqual(assertDraft(await edit(title)), { ...current, title: result.title })
     const query = result.queries[0]!
     query.filters.push({ field: "status", operator: "eq", value: "open" })
-    await assert.rejects(edit(title), invalid)
+    assertClarification(await edit(title))
     query.filters = []
     query.limit = 1
-    await assert.rejects(edit(title), invalid)
-    await assert.rejects(edit(`${title}，筛选保持不变`), invalid)
+    assertClarification(await edit(title))
+    assertClarification(await edit(`${title}，筛选保持不变`))
 })
 
 test("control labels preserve table and count reads and table interaction state", () => {

@@ -36,6 +36,7 @@ type CreateEntryProps = {
     onCancel: () => void
     retry?: boolean
     conversation?: ReactNode
+    conversationNotice?: string
     onStartOver: () => void
 }
 
@@ -58,7 +59,7 @@ function CreationHeading({ navigation, guidance }: Pick<CreateEntryProps, "navig
 export function CreateEntry({
     inputRef: promptRef, promptValue, navigation, selection, onPromptChange, feedback,
     onOpenSources, onAddSource, onSubmit, guidance, generating = false, submitDisabled = false,
-    conversation, onStartOver, ...controls
+    conversation, conversationNotice, onStartOver, ...controls
 }: CreateEntryProps) {
     const applyExample = useEventCallback((value: string) => {
         onPromptChange(value, "example")
@@ -77,13 +78,14 @@ export function CreateEntry({
             ? "flex h-dvh min-h-0 flex-col"
             : "max-w-[54rem] px-4 pt-[clamp(2.5rem,9svh,5rem)] pb-8 sm:px-6 md:pt-[clamp(2rem,14svh,10rem)]")}>
             {conversation ? (
-                <header className="flex h-14 shrink-0 items-center gap-2 px-4 sm:h-16 sm:px-7">
-                    {navigation}
-                    <h1 className="text-base font-semibold text-primary sm:text-section-title">新建工作台</h1>
+                <header className="grid shrink-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center px-4 sm:px-7">
+                    <div className="mr-2 empty:hidden">{navigation}</div>
+                    <h1 className="col-start-2 flex h-14 items-center text-base font-semibold text-primary sm:h-16 sm:text-section-title">新建工作台</h1>
                     <Button type="button" variant="ghost" size="sm" disabled={generating}
-                        className="ml-auto rounded-full px-3 text-body text-primary" onClick={onStartOver}>
+                        className="col-start-3 ml-auto rounded-full px-3 text-body text-primary" onClick={onStartOver}>
                         <SquarePen aria-hidden="true" />新对话
                     </Button>
+                    {conversationNotice && <p className="col-start-2 col-end-4 text-label text-muted-foreground">{conversationNotice}</p>}
                 </header>
             ) : <CreationHeading navigation={navigation} guidance={guidance} />}
             {conversation}

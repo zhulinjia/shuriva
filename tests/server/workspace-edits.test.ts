@@ -1,4 +1,4 @@
-import { assistantInput, scriptedDraft, turnOptions, toolCall } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, scriptedTurn, assistantInput, scriptedDraft, turnOptions, toolCall } from "../fixtures/assistant-input.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -37,7 +37,7 @@ const addFilter = { type: "query.addFilter", queryId: "orders", filter: { field:
 const input = { current: original, datasourceIds: [id], instruction: "Only change the title to Sales." }
 
 function edit(instruction: string, output: unknown, targetComponentId?: string) {
-    return scriptedDraft(sources, { ...input, instruction, targetComponentId }, targetComponentId ? "count" : "operations", () => output)
+    return scriptedTurn(sources, { ...input, instruction, targetComponentId }, targetComponentId ? "count" : "operations", () => output)
 }
 
 test("table appearance edits reuse a masked workspace, merge by output field and never change read semantics", async () => {
@@ -70,8 +70,8 @@ test("table appearance edits reuse a masked workspace, merge by output field and
         { columns: [{ field: "unknown", label: "名称" }] }, { columns: [{ field: "status", format: "html" }] },
         { columns: [{ field: "status", format: "badge", style: "color:red" }] }, { columns: [{ field: "id" }] },
         { queryId: "orders" }, { filters: [] },
-    ]) await assert.rejects(edit("修改表格显示", { operations: [{ ...operation, ...change }] }))
-    await assert.rejects(edit("修改表格显示", { operations: [operation, addFilter] }))
+    ]) assertClarification(await edit("修改表格显示", { operations: [{ ...operation, ...change }] }))
+    assertClarification(await edit("修改表格显示", { operations: [operation, addFilter] }))
 })
 
 test("a live edit can add a verified missing field and format it without another model decision", async () => {
@@ -94,7 +94,9 @@ test("a live edit can add a verified missing field and format it without another
             return steps.shift()
         },
     })).turn(assistantInput({ ...input, current, instruction: "显示状态并用标签区分，表头用中文" }), turnOptions)
-    await assert.rejects(run([submit]), { reason: "ai_invalid_workspace" })
+    assertClarification(await run([submit, { kind: "finish", blocks: [{ kind: "question", text: "需要核实哪张表？", options: [] }] }]))
+    const repaired = assertDraft(await run([submit, toolCall("replan", {}), inspect, submit]))
+    assert.deepEqual(repaired.queries[0]?.fields, ["id", "status"])
     const [draft] = await run([inspect, submit])
     assert.ok(draft?.kind === "draft" && draft.mode === "edit" && draft.presentation === "live")
     assert.deepEqual(draft.document.queries[0]?.fields, ["id", "status"])
@@ -126,23 +128,23 @@ test("appending a column is explicit, scoped to the observed table and preserves
             },
         })).turn(assistantInput({ ...input, current, instruction: "把进度也加上，用不同颜色标记" }), turnOptions)
     }
-    await assert.rejects(run([]), { reason: "ai_invalid_workspace" })
+    assertClarification(await run([]))
     const [draft] = await run([inspect])
     assert.ok(draft?.kind === "draft" && draft.presentation === "live")
     assert.deepEqual(draft.document.queries, [{ ...query, fields: ["id", "status"] }])
     assert.deepEqual(draft.document.components, [{ ...current.components[0], columns }])
     assert.deepEqual((await run([inspect], {}, true))[0], draft)
-    await assert.rejects(run([], {}, true), { reason: "ai_invalid_workspace" })
+    assertClarification(await run([], {}, true))
     assert.deepEqual(query.fields, ["id"])
-    await assert.rejects(run([inspect], { columns: [...columns, { field: "id", hidden: true }] }, true),
-        { reason: "ai_invalid_workspace" })
+    assertClarification(await run([inspect], { columns: [...columns, { field: "id", hidden: true }] }, true))
+
     for (const patch of [
         { appendFields: ["id"] }, { appendFields: ["status", "status"] },
         { appendFields: ["absent"], columns: [{ field: "absent", label: "意外" }] },
         { columns: [{ field: "id", label: "编号" }] },
-    ]) await assert.rejects(run([inspect], patch), { reason: "ai_invalid_workspace" })
+    ]) assertClarification(await run([inspect], patch))
     query.distinct = true
-    await assert.rejects(run([inspect]), { reason: "ai_invalid_workspace" })
+    assertClarification(await run([inspect]))
     delete query.distinct
     current.components.push(structuredClone(original.components[1]!))
     const [withCount] = await run([inspect])
@@ -167,21 +169,23 @@ test("appending a column is explicit, scoped to the observed table and preserves
     assert.deepEqual(withDetail.document.components, [{ ...current.components[0], columns }, current.components[1]])
 })
 
-test("directed title edits reject unrelated operations, legacy reply changes and edits to sibling components", async () => {
-    const rejected = { reason: "ai_invalid_workspace" }
+test("title edits enforce operation shape and component scope without interpreting the wording", async () => {
     const title = "只把工作台标题改为 Sales"
-    assert.deepEqual(await edit(title, rename), { ...original, title: "Sales" })
-    await assert.rejects(edit(title, { operations: [...rename.operations, addFilter] }), rejected)
-    await assert.rejects(edit(title, { ...rename, queries: [] }), rejected)
-    await assert.rejects(edit(title, { operations: [{ type: "workspace.remove" }] }), rejected)
+    assert.deepEqual(assertDraft(await edit(title, rename)), { ...original, title: "Sales" })
+    assertClarification(await edit(title, { operations: [...rename.operations, addFilter] }))
+    assertClarification(await edit(title, { ...rename, queries: [] }))
+    assertClarification(await edit(title, { operations: [{ type: "workspace.remove" }] }))
     const expected = structuredClone(original)
     expected.components[0]!.title = "销售清单"
     const renameComponent = (componentId: string) => ({ operations: [{ type: "component.rename", componentId, title: "销售清单" }] })
-    assert.deepEqual(await edit("把列表标题改为销售清单", renameComponent("list")), expected)
-    await assert.rejects(edit("把列表标题改为销售清单", renameComponent("total"), "total"), rejected)
-    await assert.rejects(edit("只改标题", { title: "订单", filters: [addFilter.filter] }, "total"), { reason: "ai_unconfirmed_filter_value" })
+    assert.deepEqual(assertDraft(await edit("把列表标题改为销售清单", renameComponent("list"))), expected)
+    assertClarification(await edit("把列表标题改为销售清单", renameComponent("total"), "total"))
+    const submitted = { title: "订单", filters: [addFilter.filter] }
+    const card = assertDraft(await edit("只改标题", submitted, "total"))
+    assert.deepEqual(card.components, [original.components[0], { ...original.components[1], ...submitted }])
+    assert.deepEqual(card.queries, original.queries)
     for (const instruction of [input.instruction, "只把工作台标题改为订单概览，筛选保持不变", "修改标题，并保留已有字段"]) {
-        await assert.rejects(edit(instruction, { ...rename, queries: [] }), rejected)
+        assertClarification(await edit(instruction, { ...rename, queries: [] }))
     }
     const changed = await scriptedDraft(sources, { ...input, instruction: "修改工作台标题，同时移除表格的编号字段" },
         "replace", (masked) => {
@@ -197,7 +201,7 @@ test("a model can select a named component or ask about ambiguous titles without
     const current = structuredClone(original)
     current.components[0]!.title = "订单明细"
     const run = (instruction: string, output: unknown) =>
-        scriptedDraft(sources, { ...input, current, instruction }, "operations", () => output)
+        scriptedTurn(sources, { ...input, current, instruction }, "operations", () => output)
     for (const [instruction, componentId, title] of [
         ["把表格标题改为销售明细", "list", "销售明细"],
         ["把计数卡标题改为销售总数", "total", "销售总数"],
@@ -206,8 +210,8 @@ test("a model can select a named component or ask about ambiguous titles without
         const operations = [{ type: "component.rename", componentId, title }]
         const expected = structuredClone(current)
         expected.components.find((component) => component.id === componentId)!.title = title
-        assert.deepEqual(await run(instruction, { operations }), expected)
-        await assert.rejects(run(instruction, { operations: [...operations, ...rename.operations] }), { reason: "ai_invalid_workspace" })
+        assert.deepEqual(assertDraft(await run(instruction, { operations })), expected)
+        assertClarification(await run(instruction, { operations: [...operations, ...rename.operations] }))
     }
     const multiple = workspaceDocumentSchema.parse({
         ...current,
@@ -228,7 +232,7 @@ test("a model can select a named component or ask about ambiguous titles without
     }
     assert.equal(calls, 3)
     for (const instruction of ["只改标题", "把工作台标题改为 Sales"]) {
-        assert.deepEqual(await run(instruction, rename), { ...current, title: "Sales" })
+        assert.deepEqual(assertDraft(await run(instruction, rename)), { ...current, title: "Sales" })
     }
 })
 
@@ -288,13 +292,13 @@ test("append filter preserves protected values and validates fields, target IDs 
     const instruction = "新增固定筛选 id 等于 12"
     const expected = structuredClone(original)
     expected.queries[0]!.filters.push({ ...addFilter.filter, operator: "eq" })
-    assert.deepEqual(await edit(instruction, { operations: [addFilter] }), expected)
+    assert.deepEqual(assertDraft(await edit(instruction, { operations: [addFilter] })), expected)
     for (const invalid of [
         { ...addFilter, queryId: "unknown" },
         { ...addFilter, filter: { ...addFilter.filter, field: "absent" } },
         { ...addFilter, filter: { ...addFilter.filter, value: "abc" } },
     ]) {
-        await assert.rejects(edit(instruction, { operations: [invalid] }), { reason: "ai_invalid_workspace" })
+        assertClarification(await edit(instruction, { operations: [invalid] }))
     }
     assert.equal(original.queries[0]!.filters.length, 1)
 })

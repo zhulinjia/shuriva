@@ -1,8 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { unconfirmedChartValues } from "../../server/ai/chart-config.js"
-import { confirmedThreshold } from "../../server/ai/chart-thresholds.js"
+import { validateRetainedValues } from "../../server/ai/chart-config.js"
 import { preflightEdit } from "../../server/ai/edit-preflight.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
@@ -81,41 +80,13 @@ test("multiple local chart edits require exactly the planned aspects on the same
     assert.ok(matchesPlan(paired, full, { actions: combined }))
 })
 
-test("threshold evidence converts exact display amounts and rejects mismatched or ambiguous units", async () => {
-    const cents = { format: "currency", currency: "CNY", scale: "cents" } as const
-    const current = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, valueFormat: cents }] })
-    const submit = async (instruction: string, target: number) => {
-        const assistant = new WorkspaceAssistant(source, () => ({
-            async planEdit() { return toolCall("plan_workspace", { actions: [action] }) },
-            async request() { return toolCall("propose_workspace", { mode: "operations", candidate: patch({ target }) }) },
-        }))
-        return (await assistant.turn(assistantInput({ ...task, instruction, current }), turnOptions))[0]
+test("analysis uses the submitted raw values without a second currency or language conversion", async () => {
+    const current = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, analysis,
+        valueFormat: { format: "currency", currency: "CNY", scale: "cents" } }] })
+    for (const instruction of ["目标定在一百元", "set the line to one hundred", "Cent yuans", "按上次说的金额"]) {
+        const draft = await scriptedDraft(source, { ...task, current, instruction }, "operations", () => patch({ target: 10000 }))
+        assert.deepEqual(draft.components[0], { ...current.components[0], analysis: { ...analysis, target: 10000 } })
     }
-    const converted = await submit("目标线设为100元", 10000)
-    assert.ok(converted?.kind === "draft")
-    assert.deepEqual(converted.document.components[0], { ...chart, valueFormat: cents, analysis: { target: 10000 } })
-    assert.equal((await submit("目标线设为100元", 100))?.kind, "question")
-    assert.equal((await submit("目标线设为100", 100))?.kind, "question")
-    assert.equal((await submit("目标线原值设为100", 100))?.kind, "draft")
-    for (const [instruction, format, expected, incorrect] of [
-        ["预警线 0.29 元", cents, 29, 0.29],
-        ["预警线 -1,000 分", cents, -1000, -100000],
-        ["预警线 2.6 万元", { format: "currency", scale: "wan" }, 26000, 2.6],
-        ["预警值 2 万", { format: "number", scale: "wan" }, 20000, 2],
-        ["预警值 50%", { format: "percent" }, 0.5, 50],
-        ["预警值 50 %", { format: "percent", scale: "percent" }, 50, 0.5],
-        ["预警值原始值 .5", { format: "percent" }, 0.5, 50],
-    ] as const) {
-        assert.ok(confirmedThreshold({ instruction }, "warning", expected, format), instruction)
-        assert.ok(!confirmedThreshold({ instruction }, "warning", incorrect, format), instruction)
-    }
-    for (const instruction of ["目标线 100 美元", "目标线 100%", "目标线 100 分钟", "目标线 100万亿", "目标线 100 天"]) {
-        assert.ok(!confirmedThreshold({ instruction }, "target", 100, cents))
-    }
-    assert.ok(!confirmedThreshold({ instruction: "目标线 100 元" }, "target", 100, { format: "currency", currency: "USD" }))
-    assert.ok(!confirmedThreshold({ instruction: "目标线 100 元" }, "target", 100))
-    assert.ok(confirmedThreshold({ instruction: "原值 100", goal: "加一条目标线" }, "target", 100, cents))
-    assert.ok(confirmedThreshold({ instruction: "1元", goal: "加一条目标线" }, "target", 100, cents))
 })
 
 test("comparison and date edits compose without disclosing saved thresholds or changing query scope", async () => {
@@ -150,7 +121,7 @@ test("comparison and date edits compose without disclosing saved thresholds or c
 })
 
 test("replacements and copied views retain private values, partial and full clears work independently", async () => {
-    const replaced = await scriptedDraft(source, task, "replace", (visible) => {
+    const replaced = await scriptedDraft(source, { ...task, instruction: "对比改为上一周期，保留其他设置" }, "replace", (visible) => {
         assert.doesNotMatch(JSON.stringify(visible), privateValues)
         const document = visible as typeof original
         const component = document.components[0]!
@@ -181,7 +152,7 @@ test("replacements and copied views retain private values, partial and full clea
     assert.ok(matchesPlan(original, reset.document, { actions: [action] }))
 })
 
-test("new and edited thresholds require a user-specified number for that particular line", async () => {
+test("new and edited thresholds follow the candidate while saved values stay bound to the original measure", async () => {
     const settings = { target: 1234.5, warning: -10.25, top: 10, share: true }
     const instruction = "显示销售前 10 天及占比，目标线设为 1,234.5，预警值为 -10.25"
     const document = { version: 2, title: "销售", queries: [query], components: [{ ...chart, analysis: settings }] }
@@ -189,28 +160,10 @@ test("new and edited thresholds require a user-specified number for that particu
     assert.deepEqual(created, workspaceDocumentSchema.parse(document))
     const zero = await scriptedDraft(source, { ...task, instruction: "预警线改为 0" }, "operations", () => patch({ warning: 0 }))
     assert.deepEqual(zero.components[0], { ...chart, analysis: { ...analysis, warning: 0 } })
-    for (const [instruction, settings] of [
-        ["近 30 天，设置目标线", { target: 30 }],
-        ["7日移动平均，加预警线", { warning: 7 }],
-        ["目标 15，预警 20", { target: 20, warning: 15 }],
-        ["取消目标 9", { target: 9 }],
-    ] as const) {
-        const assistant = new WorkspaceAssistant(source, () => ({
-            async request() {
-                return toolCall("propose_workspace", { mode: "operations", candidate: patch(settings) })
-            },
-        }))
-        const [block] = await assistant.turn(assistantInput({ ...task, instruction }), turnOptions)
-        assert.ok(block?.kind === "question")
-        assert.match(block.text, /目标值|预警值/)
-        assert.doesNotMatch(block.text, privateValues)
-    }
-    assert.ok(confirmedThreshold({ instruction: "50", goal: "加一条预警线" }, "warning", 50))
-    assert.ok(!confirmedThreshold({ instruction: "50", goal: "加目标和预警线" }, "warning", 50))
     const newMetric = workspaceDocumentSchema.parse({ ...original, queries: [{
         ...query, aggregates: [{ field: "user", fn: "countDistinct", as: "total" }],
     }] })
-    const issue = unconfirmedChartValues(newMetric, original, { instruction: "改统计用户数" })
+    const issue = validateRetainedValues(newMetric, original)
     assert.deepEqual(issue?.path, ["components", 0, "analysis", "target"])
     assert.doesNotMatch(JSON.stringify(issue), privateValues)
 })

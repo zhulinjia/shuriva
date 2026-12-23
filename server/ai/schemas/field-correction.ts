@@ -1,13 +1,37 @@
 import { z } from "zod"
-import { rangeKey } from "../../../shared/calendar-days.js"
-import { periodSchema, timeRangeSchema } from "../../../shared/schemas/time-range.js"
+import { filterSchema } from "../../../shared/schemas/workspace-query.js"
+import { periodSchema } from "../../../shared/schemas/time-range.js"
 import { draftPropertySchema, draftRuleSchema, type DraftPath } from "../../../shared/schemas/assistant-trace.js"
 import { workspaceProposalSchema } from "../../../shared/schemas/workspace.js"
 import { workspaceOperationsSchema } from "../../workspaces/editing/schemas/operations.js"
-import type { DraftRequest } from "../draft-validation.js"
-import { namedPeriods, requestedPeriods } from "../period-repair.js"
 import { countEditSchema } from "./model-output.js"
 import { proposalSchema, queryDatasetInputSchema } from "./workspace-tool-input.js"
+
+export type MetricChoice = { key: string; position: number } & (
+    { kind: "output"; functions: string[] } | { kind: "format" }
+)
+export function filterCorrectionsSchema(items: { table: string; filter: { field: string; operator: string }; kind: string; operator: boolean }[]) {
+    const shape: Record<string, z.ZodType<{ value: unknown; operator?: string }>> = {}
+    for (const [index, item] of items.entries()) {
+        const hint = item.kind === "date" || item.kind === "datetime" ? "固定筛选按日比较，只填 YYYY-MM-DD。动态范围使用时段参数，需改用时段时请重新规划。"
+            : item.kind === "enum" ? "只允许枚举中合法的字符串和 eq。缺少值时先核实，不猜测。"
+            : item.kind === "uuid" ? "使用完整 UUID 字符串和 eq。" : item.kind === "boolean" ? "使用布尔值 true 或 false。"
+            : item.kind === "integer" ? "使用范围内的整数，超出安全整数使用精确整数字符串。" : ""
+        const input = item.operator ? filterSchema.pick({ operator: true, value: true }) : filterSchema.pick({ value: true })
+        shape["fix" + (index + 1)] = input.describe(`${item.table}.${item.filter.field} · ${item.kind} · ${item.filter.operator} ${hint}`)
+    }
+    return z.strictObject(shape)
+}
+export function metricChoicesSchema(choices: readonly MetricChoice[]) {
+    const slots: Record<string, z.ZodType> = {}
+    for (const choice of choices) {
+        const target = `第${choice.position} 张新增指标卡`
+        slots[choice.key] = choice.kind === "output"
+            ? z.enum(choice.functions).describe(target + "的 field 未指向查询输出。选择已提交的聚合函数以绑定对应结果，其他口径请重新规划。")
+            : z.enum(["plain", "number"]).describe(target + "的 valueFormat 与计数结果不兼容，请选择显示格式。")
+    }
+    return z.strictObject(slots)
+}
 
 // Use the same leaf contracts for diagnosis, model guidance and validation.
 // The caller keeps the rejected object private. Paths are always server-owned.
@@ -87,30 +111,8 @@ function inputContract(tool: string, args: Record<string, unknown>) {
     return { schema, input: candidate }
 }
 
-// Narrow a corrected choice to the business meaning already established.
-// A well-typed but different interval would silently change the count.
-function rangeConstraint(path: DraftPath, input: Record<string, unknown>, requested: string[]) {
-    const rangeIndex = path.indexOf("range")
-    const index = rangeIndex >= 0 ? rangeIndex : path.includes("ranges") ? path.indexOf("ranges") + 1 : -1
-    if (index < 0) return
-    let allowed = requested
-    if (path[0] === "components" && typeof path[1] === "number" && Array.isArray(input.components)) {
-        const card: unknown = input.components[path[1]]
-        if (card && typeof card === "object" && "title" in card && typeof card.title === "string") {
-            const named = namedPeriods(card.title)
-            if (named.length === 1) allowed = requested.length ? named.filter(range => requested.includes(range)) : named
-        }
-    }
-    if (!requested.length && !allowed.length) return
-    let existing: unknown = input
-    for (const key of path.slice(0, index + 1)) {
-        if (!existing || typeof existing !== "object") return
-        existing = Reflect.get(existing, key)
-    }
-    return { location: path.slice(0, index + 1).join("."), existing, allowed, key: path[index + 1] }
-}
-
-export function correctionFields(tool: string, args: Record<string, unknown>, request?: DraftRequest) {
+// Constrain each editable slot by its protocol type and preserve unrelated arguments.
+export function correctionFields(tool: string, args: Record<string, unknown>) {
     const contract = inputContract(tool, args)
     if (!contract) return
     const { schema, input } = contract
@@ -134,12 +136,10 @@ export function correctionFields(tool: string, args: Record<string, unknown>, re
     }
     // These contracts have an existing semantic preflight. A refusal there
     // cannot be retried as a structural error.
-    if (tool === "query_dataset" && parsed.error.issues.every(issue => issue.path[0] === "title")) return
     if ((args.mode === "create" || args.mode === "replace") && parsed.error.issues.every(({ path }) =>
         path.at(-1) === "title" || path.at(-1) === "description" ||
         (path.at(-1) === "label" && path.includes("controls")))) return
     const slots = new Map<string, { path: DraftPath; schema: z.ZodType }>()
-    const requested = requestedPeriods(request)
     for (const issue of parsed.error.issues) {
         const path: DraftPath = []
         for (const part of issue.path) {
@@ -156,22 +156,5 @@ export function correctionFields(tool: string, args: Record<string, unknown>, re
     for (const [i, field] of fields.entries()) {
         shape["fix" + (i + 1)] = field.schema.describe([field.path.join("."), field.schema.description].filter(Boolean).join(" · "))
     }
-    const ranges = fields.flatMap(({ path }, index) => {
-        const constraint = rangeConstraint(path, input, requested)
-        return constraint ? [{ ...constraint, slot: "fix" + (index + 1) }] : []
-    })
-    // Check completed ranges together. Several broken attributes in one
-    // range cannot be validated independently against their original siblings.
-    const corrections = z.strictObject(shape).refine(fixes => {
-        const completed = new Map<string, unknown>()
-        for (const { location, existing, key, slot } of ranges) {
-            const current = completed.get(location) ?? existing
-            completed.set(location, key && current && typeof current === "object" ? { ...current, [key]: fixes[slot] } : fixes[slot])
-        }
-        return ranges.every(({ location, allowed }) => {
-            const range = timeRangeSchema.safeParse(completed.get(location)).data
-            return !!range && allowed.includes(rangeKey(range))
-        })
-    })
-    return { schema: corrections, rule, paths: fields.map(field => field.path) }
+    return { schema: z.strictObject(shape), rule, paths: fields.map(field => field.path) }
 }

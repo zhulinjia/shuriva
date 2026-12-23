@@ -23,6 +23,7 @@ export const proposeBusinessRule = {
     name: "propose_business_rule",
     description: "用户要求定义术语或保存口径时给出一条候选说明。别名可选。仅字段能附单位、枚举字典、业务时区（IANA 名称）。不猜测取值，口径不明先询问。用户确认才保存，说明不改变计算、授权或时间转换。",
     inputSchema: ruleProposalSchema,
+    rawInput: true,
     execute(input, { getDataset }) {
         const dataset = getDataset(input.sourceId, input.tableName)
         if (!dataset || isApiEngine(dataset.engine) || dataset.warnings.length) return outside

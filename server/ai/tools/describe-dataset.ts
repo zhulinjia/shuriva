@@ -1,11 +1,9 @@
-import { supportsWorkspaceControl, workspaceControlTypes } from "../../../shared/workspace-controls.js"
 import { datasetParameters, describeDatasetInputSchema } from "../schemas/workspace-tool-input.js"
-import { datasourceFieldType } from "../../datasources/field-capabilities.js"
+import { controlField } from "../../datasources/field-capabilities.js"
 import { describeRules } from "../../datasources/ai-metadata.js"
 import type { WorkspaceToolContext, WorkspaceToolDefinition } from "./types.js"
 
 export const datasetPageSize = 40
-const operators = Object.keys(workspaceControlTypes) as (keyof typeof workspaceControlTypes)[]
 
 export const describeDataset = {
     name: "describe_dataset",
@@ -20,7 +18,7 @@ export const describeDataset = {
         const end = cursor + datasetPageSize
         let remainingMetrics = 8
         const columns = dataset.columns.slice(cursor, end).map((column) => {
-            const valueType = datasourceFieldType(column.type, dataset.engine)
+            const field = controlField(column.type, dataset.engine)
             const metrics = column.businessRules?.flatMap(rule => rule.metric ? [{ label: rule.label, ...rule.metric }] : [])
             const shown = metrics?.slice(0, remainingMetrics) ?? []
             remainingMetrics -= shown.length
@@ -31,9 +29,8 @@ export const describeDataset = {
                 type: column.type,
                 ...(column.defaultVisible === false && { defaultVisible: false }),
                 ...(column.capabilities && { capabilities: column.capabilities }),
-                valueType,
-                ...(!api && { controlOperators: valueType && column.capabilities?.filter !== false
-                    ? operators.filter((operator) => supportsWorkspaceControl(operator, valueType)) : [] }),
+                valueType: field?.valueType,
+                ...(!api && { controlOperators: column.capabilities?.filter === false ? [] : field?.operators ?? [] }),
                 nullable: column.nullable,
                 description: column.capabilities?.read === false ? undefined
                     : describeRules(column.businessRules ?? [], column.description)?.slice(0, 350),

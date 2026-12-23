@@ -31,7 +31,7 @@ export function useSourceRemoval(onRemoved: (id: string) => void) {
                 await client.cancelQueries({ queryKey: datasourceListQuery.queryKey })
                 client.setQueryData(datasourceListQuery.queryKey, list => list?.filter(item => item.id !== source.id))
                 client.removeQueries({ queryKey: schemaQueryKey(source.id) })
-                resetWorkspaceResults(client, source.id)
+                resetWorkspaceResults(client, source.id, "source")
                 notifySourceChange(client, source.id, "removed")
                 onRemoved(source.id)
             }

@@ -73,7 +73,7 @@ export function RuleConfirmation({ proposal, active, disabled, selected, onSaved
         networkMode: "always",
         onSuccess(receipt) {
             setOpen(false)
-            refreshSourceContent(client, proposal.sourceId)
+            refreshSourceContent(client, proposal.sourceId, "rule")
             onSaved?.(receipt)
         },
     })

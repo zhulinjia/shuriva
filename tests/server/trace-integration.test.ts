@@ -26,7 +26,7 @@ test("a throwing tool remains visible without retaining its error or arguments",
 
 test("local validation failures are not attributed to the provider", () => {
     for (const code of ["ai_invalid_table_columns", "ai_query_fields_unavailable", "ai_query_control_unsupported",
-        "ai_query_filter_invalid", "ai_query_order_invalid", "ai_unconfirmed_filter_value"] as const) {
+        "ai_query_filter_invalid", "ai_query_order_invalid"] as const) {
         assert.equal(traceFailure(aiFailure(code)), "validation")
     }
     assert.equal(traceFailure(aiFailure("ai_context_too_large")), "budget")

@@ -13,7 +13,9 @@ export function visitQueryFields(query: WorkspaceQuery, rename: Rename) {
     if (query.timeBucket) query.timeBucket.field = rename(query.timeBucket.field)
     if (query.orderBy) query.orderBy.field = physical(query.orderBy.field)
     for (const filter of query.filters) filter.field = physical(filter.field)
-    for (const aggregate of query.aggregates ?? []) aggregate.field = rename(aggregate.field)
+    for (const aggregate of query.aggregates ?? []) {
+        if (aggregate.fn !== "countRows") aggregate.field = rename(aggregate.field)
+    }
 }
 
 export function visitDisplayFields(item: FieldComponent, rename: Rename) {

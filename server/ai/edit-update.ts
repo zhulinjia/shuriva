@@ -1,5 +1,4 @@
 import { isDeepStrictEqual as equal } from "node:util"
-import { periodTitle } from "../../shared/calendar-days.js"
 import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { updateProperties } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import type { WorkspaceOperation } from "../workspaces/editing/schemas/operations.js"
@@ -76,7 +75,6 @@ export function matchesUpdate({ before, result, actions, updates }: Context, fro
     }
     if (new Set(aspects).size !== aspects.length) return false
     const allowed = properties.flat()
-    if (aspects.includes("period") && to.title === periodTitle(from, to.period)) allowed.push("title")
     const view = actions.find(a => a.kind === "changeView" && a.targetId === id)
     if (view?.kind === "changeView") {
         allowed.push("chartType")

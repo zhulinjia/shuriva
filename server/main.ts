@@ -4,6 +4,7 @@ import { createApp, frontendAssets, FrontendAssetsError } from "./app.js"
 import { createStorage } from "./storage.js"
 import { serverAccessSettings, ServerAccessError } from "./config/access.js"
 import { modelLimits, ModelConfigError } from "./config/model-limits.js"
+import { readAssistantLimits } from "./ai/assistant-limits.js"
 
 function configuredPort(value: string | undefined): number {
   const port = value === undefined ? 3000 : Number(value)
@@ -21,6 +22,7 @@ async function main() {
   // Opening storage can migrate an existing instance. Reject invalid deployment inputs first.
   serverAccessSettings(process.env)
   modelLimits(process.env)
+  readAssistantLimits()
   frontendAssets()
   const storage = createStorage()
   let app: Awaited<ReturnType<typeof createApp>> | undefined

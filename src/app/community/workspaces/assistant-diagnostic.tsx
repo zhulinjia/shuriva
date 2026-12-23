@@ -10,7 +10,9 @@ import type { AssistantDiagnostics } from "@shared/schemas/assistant-diagnostics
 import type { AssistantError } from "@shared/schemas/assistant-error"
 
 type Run = Pick<AssistantDiagnostics, "requestId" | "traceId">
-const stateLabel = { running: "处理中", succeeded: "已完成", failed: "未完成", cancelled: "已取消" }
+const stateLabel = {
+    running: "处理中", succeeded: "已完成", question: "等待补充", blocked: "任务未完成", failed: "未完成", cancelled: "已取消",
+}
 function useRun(requestId: string, traceId?: string, enabled = true) {
     return useQuery({
         queryKey: ["assistant-diagnostics", browserSession.generation, requestId, traceId],
@@ -83,7 +85,7 @@ export function AssistantDiagnostic({ diagnostic }: { diagnostic?: AssistantErro
     return (
         <details className="mt-1 min-w-0 text-caption wrap-anywhere">
             <summary className="w-fit cursor-pointer underline-offset-2 hover:underline">查看失败详情</summary>
-            <p>{stageLabel[diagnostic.stage]} · {diagnostic.error}</p>
+            <p>{stageLabel[diagnostic.stage]}{diagnostic.retryable && diagnostic.action === "retry" ? " · 可重试" : ""}</p>
             <p className="select-all">链路编号 {diagnostic.traceId}</p>
             {diagnostic.requestId && <AssistantRunDetails requestId={diagnostic.requestId} traceId={diagnostic.traceId} />}
         </details>

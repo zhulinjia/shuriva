@@ -3,7 +3,7 @@ import { DraftLogContext } from "./draft-log"
 import { createClientId } from "@/lib/client-id"
 import { useEffect, useLayoutEffect, useState, type ComponentProps } from "react"
 import { useQueryClient } from "@tanstack/react-query"
-import { onWorkspaceResultsReset } from "../queries"
+import { onSourceScopeReset } from "../queries"
 import { Button } from "@/components/ui/button"
 import { useReportDirty } from "../use-report-dirty"
 import { MobileNavigation } from "../layout/community-sidebar"
@@ -70,17 +70,16 @@ export function LiveWorkspacesPage({
         null,
     )
     const client = useQueryClient()
+    const hasHistory = !!generated?.answer
     function forgetHistory() {
-        setGenerated(current => current?.answer?.history.length
-            ? { ...current, answer: { reply: current.answer.reply, history: [] } }
-            : current)
+        setGenerated(current => current?.answer ? { ...current, answer: undefined } : current)
     }
     useLayoutEffect(() => {
-        if (!generated?.answer?.history.length) return
-        return onWorkspaceResultsReset((owner, id) => {
+        if (!generated || !hasHistory) return
+        return onSourceScopeReset((owner, id) => {
             if (owner === client && generated.sourceIds.includes(id)) forgetHistory()
         })
-    }, [client, generated])
+    }, [client, generated, hasHistory])
     const location = useLocation()
     const [draftId, setDraftId] = useState(() => inputs.readCreation(location.state?.request).draftId ?? createClientId())
     function restart() { setDraftId(createClientId()) }
@@ -92,7 +91,7 @@ export function LiveWorkspacesPage({
                     inputs={inputs}
                     onPendingChange={onPendingChange}
                     onCreated={({ document }, answer, sourceIds, aiModel) => setGenerated({ document, sourceIds, aiModel, answer })}
-                    onManualCreated={document => { restart(); setGenerated({ document, sourceIds: workspaceSourceIds(document) }) }}
+                    onManualCreated={document => setGenerated({ document, sourceIds: workspaceSourceIds(document) })}
                     onDirtyChange={onDirtyChange}
                 />
             </DraftLogContext>
@@ -105,12 +104,12 @@ export function LiveWorkspacesPage({
                 saved={selected === "new" ? null : selected}
                 initialDocument={generated?.document}
                 initialAnswer={generated?.answer}
-                onForgetHistory={generated?.answer?.history.length ? forgetHistory : undefined}
+                onForgetHistory={hasHistory ? forgetHistory : undefined}
                 initialSourceIds={generated?.sourceIds}
                 initialAiModel={generated?.aiModel}
                 onSaved={onSaved}
                 onBack={() => onSelect(null)}
-                onDiscardNew={() => { restart(); setGenerated(null) }}
+                onDiscardNew={() => setGenerated(null)}
                 onDirtyChange={onDirtyChange}
             />
         </DraftLogContext>

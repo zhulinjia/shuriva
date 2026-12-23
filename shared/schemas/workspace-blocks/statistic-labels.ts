@@ -16,7 +16,7 @@ export function statisticFields(component: Display, query: WorkspaceQuery) {
         ...(query.distinct ? query.fields : []),
         ...(query.groupBy ?? []),
         ...(query.timeBucket ? [query.timeBucket.field, query.timeBucket.as] : []),
-        ...(query.aggregates ?? []).flatMap(({ field, as }) => [field, as]),
+        ...(query.aggregates ?? []).flatMap(({ fn, field, as }) => fn === "countRows" ? [as] : [field, as]),
         ...query.filters.map(({ field }) => field),
         ...(query.having ?? []).map(({ field }) => field),
     ])

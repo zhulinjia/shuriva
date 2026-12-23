@@ -30,7 +30,6 @@ const FAILURES = {
     ai_query_order_invalid: ["upstream_failure", "去重或分组后只能按结果列排序。请在结果列中指定排序字段。"],
     ai_invalid_query_plan: ["upstream_failure", "模型生成的单表查询不符合当前数据源的查询规则，未执行查询。请重试或指定查询条件。"],
     ai_invalid_workspace: ["upstream_failure", "候选工作台未通过校验，无法预览。请重试或更换模型。"],
-    ai_unconfirmed_filter_value: ["invalid_input", "无法确认计数条件中的实际存储值。请在需求中注明该值，或补充对应字段的业务说明后重试。"],
     ai_source_scope_changed: ["conflict", "所选数据源或提供给 AI 的范围已变更，请确认数据源后重新生成。"],
     ai_invalid_reference: ["upstream_failure", "模型未提供可核对的结果引用，请重试。"],
     ai_no_progress: ["upstream_failure", "助手重复读取了已有信息，仍未完成本次任务。已有结果保留，可重新尝试。"],

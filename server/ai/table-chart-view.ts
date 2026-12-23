@@ -16,7 +16,7 @@ function matchesRows(source: WorkspaceQuery, query: WorkspaceQuery) {
     if (!query.aggregates || !query.groupBy || query.metricId || query.lookup || query.distinct || query.having?.length) return false
     const fields = new Set(source.fields)
     const bucket = query.timeBucket
-    return query.aggregates.every(a => fields.has(a.field)) &&
+    return query.aggregates.every(a => a.fn === "countRows" || fields.has(a.field)) &&
         query.groupBy.every(key => fields.has(bucket && key === bucket.as ? bucket.field : key))
 }
 
@@ -38,15 +38,6 @@ export function matchesTableView(table: Table, source: WorkspaceQuery, chart: Ch
     if (source.id === chart.queryId) return true
     if (before.queries.some(q => q.id === chart.queryId)) return false
     return matchesRows(source, query) && equal(query.filters, source.filters)
-}
-
-export function inheritedTableRange(current: WorkspaceDocument | null, document: WorkspaceDocument, chart: Chart, plan?: EditPlan) {
-    if (!current || current.components.some(c => c.id === chart.id)) return
-    const view = plan?.actions.find(a => a.kind === "addView" && a.chartType === chart.chartType)
-    const table = view?.kind === "addView" && current.components.find(c => c.id === view.targetId)
-    if (!table || table.type !== "table" || !table.period) return
-    const source = current.queries.find(q => q.id === table.queryId)
-    if (source && matchesTableView(table, source, chart, current, document)) return table.period.range
 }
 
 function inheritPeriod(table: Table, chart: Chart, query: WorkspaceQuery) {

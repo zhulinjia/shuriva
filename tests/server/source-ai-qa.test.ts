@@ -6,7 +6,7 @@ import { prepareSources } from "../../server/ai/generation-sources.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 import { ruleProposalInputSchema } from "../../shared/schemas/source-semantics.js"
-import { checkDraft, unconfirmedQueryValue } from "../../server/ai/draft-validation.js"
+import { checkDraft } from "../../server/ai/draft-validation.js"
 import { redactFilters } from "../../server/ai/workspace-filter-values.js"
 import { describeStatement } from "../../server/ai/tools/propose-sql.js"
 import { WorkspaceTools } from "../../server/ai/workspace-tools.js"
@@ -72,7 +72,7 @@ async function setup(t: TestContext) {
     return { sources, sourceId, change, target, term, rule, save, tools, post, prepare }
 }
 
-test("a business term can identify its field but only stored dictionary keys are filter evidence", async t => {
+test("business dictionaries inform the model without rewriting typed conditions or granting capabilities", async t => {
     const { sourceId, rule, save, prepare } = await setup(t)
     await save({ semantics: [
         { ...rule("金额", "amount"), aliases: ["总额"] },
@@ -87,14 +87,16 @@ test("a business term can identify its field but only stored dictionary keys are
                 filters: card ? [] : filters }],
             components: [{ type: "count", id: "c", title: "计数", queryId: "q", filters: card ? filters : [] }],
         })
-        return unconfirmedQueryValue(doc, new Map(), bindings, { instruction })
+        const result = checkDraft(doc, redactFilters(undefined), bindings, { instruction })
+        assert.ok("document" in result, JSON.stringify(result))
+        assert.deepEqual(result.document, doc)
     }
     for (const card of [true, false]) {
-        for (const value of ["closed", "finished", "status_unit", "Shanghai"]) {
-            assert.ok(check("status", value, "查看已关闭的订单", card))
+        for (const value of ["closed", "finished", "status_unit", "Shanghai", "C"]) check("status", value, "查看已关闭的订单", card)
+        for (const term of ["金额", "总额"]) {
+            check("amount", 0, term + "为零的订单", card)
+            check("amount", 0, term + " = 0", card)
         }
-        assert.equal(check("status", "C", "查看已关闭的订单", card), undefined)
-        for (const term of ["金额", "总额"]) assert.equal(check("amount", 0, term + "为零的订单", card), undefined)
     }
 })
 

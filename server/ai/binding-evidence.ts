@@ -82,7 +82,7 @@ export class BindingEvidence {
         const aliases = new Set(lookup?.fields.map(({ as }) => as))
         for (const aggregate of query.aggregates ?? []) {
             aliases.add(aggregate.as)
-            fields.push(aggregate.field)
+            if (aggregate.fn !== "countRows") fields.push(aggregate.field)
         }
         if (query.timeBucket) {
             aliases.add(query.timeBucket.as)

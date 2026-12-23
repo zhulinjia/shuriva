@@ -1,7 +1,7 @@
 import type { z } from "zod"
 import type { interactiveDocument } from "../workspace.js"
 import type { WorkspaceQuery } from "../workspace-query.js"
-import { WORKSPACE_QUERY_FILTER_LIMIT } from "../workspace-query.js"
+import { isAdditiveAggregate, WORKSPACE_QUERY_FILTER_LIMIT } from "../workspace-query.js"
 import { chartTypeIssue } from "./chart.js"
 import { statisticFields } from "./statistic-labels.js"
 import { supportsValueFormat } from "./value-format.js"
@@ -14,7 +14,7 @@ export function validateStatistic(component: Statistic, query: WorkspaceQuery, p
         const aggregate = query.aggregates?.find((item) => item.as === component.yField)
         if (stats && (component.transforms?.length ||
             ((stats.cumulative || stats.movingAverage) && query.timeBucket?.as !== component.xField) ||
-            ((stats.cumulative || stats.share) && (!aggregate || !["sum", "count"].includes(aggregate.fn))))) {
+            ((stats.cumulative || stats.share) && !isAdditiveAggregate(aggregate?.fn)))) {
             context.addIssue({ code: "custom", path: [...path, "analysis"], message: "仅普通求和或计数可累计、算占比。移动平均及累计需时间轴，分析不可与显示脚本混用。" })
         }
         const issue = chartTypeIssue(component)

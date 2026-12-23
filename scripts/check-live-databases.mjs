@@ -10,6 +10,7 @@ import { createStorage } from "../dist-server/server/storage.js"
 import { datasourceInputSchema } from "../dist-server/shared/schemas/datasource.js"
 import { workspaceDocumentSchema } from "../dist-server/shared/schemas/workspace.js"
 import { rotateTemporaryReader, startMysql, startPostgres, temporaryDirectory } from "./temporary-databases.mjs"
+import { verifyFieldControls } from "./verify-field-controls.mjs"
 import { verifyTableExports } from "./verify-table-exports.mjs"
 
 const fields = ["id", "origin", "label"]
@@ -252,6 +253,9 @@ async function verifyTableRuntime(workspaces, source, admin, signal) {
 }
 
 async function check() {
+    // Fresh MySQL data directories have no named time-zone tables. Run this
+    // disposable process with the same calendar on every host.
+    process.env.TZ = "UTC"
     const { values } = parseArgs({ options: {
         "pg-bin": { type: "string" }, "mysql-bin": { type: "string" }, "table-only": { type: "boolean" },
     } })
@@ -277,6 +281,7 @@ async function check() {
             const server = await start(resources, root, bin)
             const source = await prepare(sources, engine, server)
             await verifyTableRuntime(workspaces, source, server.admin, controller.signal)
+            await verifyFieldControls(sources, workspaces, source, server.admin, controller.signal)
         }
         return
     }
@@ -300,6 +305,8 @@ async function check() {
     await verifyAggregates(sources, b, mysqlServer, controller.signal)
     await verifyTableRuntime(workspaces, a, postgres.admin, controller.signal)
     await verifyTableRuntime(workspaces, b, mysqlServer.admin, controller.signal)
+    await verifyFieldControls(sources, workspaces, a, postgres.admin, controller.signal)
+    await verifyFieldControls(sources, workspaces, b, mysqlServer.admin, controller.signal)
     async function read(component, params) {
         const options = { sessionScope: "live", pageInfo: true, signal: controller.signal }
         const result = await workspaces.queryResult(saved.id, saved.revision, component, params, options)

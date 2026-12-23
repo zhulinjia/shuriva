@@ -4,11 +4,9 @@ import { statisticFields } from "../../shared/schemas/workspace-blocks/statistic
 import { containingSubview } from "../../shared/workspace-subviews.js"
 import type { EditPlan } from "./schemas/edit-plan.js"
 import { MAX_LABEL_REFS, nameFieldsSchema } from "./schemas/statistic-labels.js"
-import { withinToolInputLimit } from "./workspace-tools.js"
 
 type Statistic = Extract<WorkspaceDocument["components"][number], { type: "chart" | "metric" }>
 type Action = Extract<EditPlan["actions"][number], { kind: "labelFields" }>
-const chinese = /\p{Script=Han}/u
 
 function statisticNames(item: Statistic) {
     const names = new Map(item.fieldLabels?.map(({ field, label }) => [field, label]))
@@ -52,8 +50,6 @@ export function prepareStatisticLabels(document: WorkspaceDocument, action: Acti
             const names = statisticNames(item)
             const pending = new Map<string, string>()
             for (const field of statisticFields(item, query)) {
-                const label = names.get(field)
-                if (action.language === "zh" && chinese.test(label ?? field)) continue
                 const ref = fields.get(field) ?? "f" + (++refs)
                 fields.set(field, ref)
                 pending.set(field, ref)
@@ -78,7 +74,7 @@ export function prepareStatisticLabels(document: WorkspaceDocument, action: Acti
         purpose: "statistic_labels", language: action.language, groups,
         ...(action.language === "custom" && { instruction }),
     }
-    if (slots.size > WORKSPACE_QUERY_FILTER_LIMIT || refs > MAX_LABEL_REFS || !withinToolInputLimit(prompt)) {
+    if (slots.size > WORKSPACE_QUERY_FILTER_LIMIT || refs > MAX_LABEL_REFS) {
         return clarify("需要命名的统计字段较多，请指定先修改哪些图表或指标卡。")
     }
     return { kind: "labels" as const, prompt, selected, slots }
@@ -92,7 +88,7 @@ export function checkedNames(refs: Iterable<string>, language: "zh" | "custom", 
     const pending = new Set(refs)
     const names = new Map<string, string>()
     for (const { ref, label } of parsed.data.labels) {
-        if (!pending.delete(ref) || (language === "zh" && !chinese.test(label))) return
+        if (!pending.delete(ref)) return
         names.set(ref, label)
     }
     if (language === "zh" && pending.size) return
@@ -107,14 +103,13 @@ export function compileStatisticLabels({ prompt, selected, slots }: LabelTask, r
         const previous = statisticNames(item)
         for (const [field, ref] of slots.get(item.id) ?? []) {
             const next = names.get(ref)
-            if (next && next !== (previous.get(field) ?? field)) fieldLabels.push({ field, label: next })
+            if (next && next !== previous.get(field)) fieldLabels.push({ field, label: next })
         }
         if (!fieldLabels.length) return []
         return [{ type: "component.update" as const, componentId: item.id, changes: { fieldLabels } }]
     })
     if (!operations.length) return unchanged()
     const args = { mode: "operations", presentation: "live", candidate: { operations } }
-    if (!withinToolInputLimit(args)) return clarify("字段显示名过多，请分批指定要调整的图表或指标卡。")
     return { kind: "call" as const, tool: "propose_workspace", args }
 }
 
@@ -138,7 +133,7 @@ export function matchesStatisticLabels(before: WorkspaceDocument, result: Worksp
     for (const item of targets(result, action)) {
         const query = result.queries.find((query) => query.id === item.queryId)
         const names = statisticNames(item)
-        if (!query || [...statisticFields(item, query)].some((field) => !chinese.test(names.get(field) ?? field))) return false
+        if (!query || [...statisticFields(item, query)].some((field) => !names.has(field))) return false
     }
     return true
 }

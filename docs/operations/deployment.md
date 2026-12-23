@@ -30,6 +30,27 @@ Compose 只向应用传递列出的设置。未设置 `SHURIVA_AI_ALLOWED_ORIGIN
 
 数据库地址要能从容器网络访问。容器中的 localhost 指向容器自身。外部 SQLite 文件需要另行挂载并保持登记路径一致，文件的备份单独安排。
 
+## 助手每轮限制
+
+创建、编辑和查询使用同一组设置。用户每发送一次消息开始新的一轮。默认由助手按任务进展决定工具调用和模型请求次数，超时、连续无进展、数据大小和实例每日额度仍会限制本轮执行。一次模型请求可以提出多个工具调用，两者分别计数。
+
+在启动目录的 `.env` 或进程环境中设置以下变量，进程环境优先。省略变量使用默认值。填写十进制正整数，仅自动纠错次数允许为 0。空值和无效值会在打开数据库前阻止启动。修改后重启服务，使用 Compose 时执行 `docker compose up -d --wait`。
+
+| 环境变量 | 默认值 | 含义 |
+| --- | ---: | --- |
+| `SHURIVA_AI_TOOL_CALLS` | 自动 | 每轮工具调用次数上限 |
+| `SHURIVA_AI_MODEL_REQUESTS` | 自动 | 每轮模型请求次数上限 |
+| `SHURIVA_AI_TIMEOUT_SECONDS` | 90 | 单轮超时秒数 |
+| `SHURIVA_AI_REPAIRS` | 2 | 模型每轮纠错次数。0 关闭模型纠错，仍执行可确定的本地绑定与校验 |
+| `SHURIVA_AI_STALL_LIMIT` | 2 | 连续无进展的次数上限 |
+| `SHURIVA_AI_PROMPT_KIB` | 128 | 单次动态上下文上限，单位 KiB |
+| `SHURIVA_AI_REQUEST_KIB` | 1024 | 每轮累计完整请求体上限，含提示词和工具定义，单位 KiB |
+| `SHURIVA_AI_TOOL_INPUT_BYTES` | 100000 | 单次工具参数字节数上限 |
+| `SHURIVA_AI_TOOL_OUTPUT_BYTES` | 64000 | 单次工具返回字节数上限 |
+| `SHURIVA_AI_TOTAL_TOOL_OUTPUT_BYTES` | 192000 | 每轮工具返回的累计字节数上限 |
+
+单次限制和累计限制分别检查，先达到的限制先起作用。1 KiB 等于 1024 字节。字节数和模型计费的 Token 数没有固定换算关系。需要限制实例当日用量时，单独配置 `SHURIVA_AI_DAILY_REQUESTS` 和 `SHURIVA_AI_DAILY_TOKENS`。
+
 ## 健康检查
 
 `node scripts/health.mjs` 读取本机 `SHURIVA_PORT`，检查首页返回 HTML 和 200、`GET /health/live` 与 `GET /health/ready` 都返回 200 和 `{"status":"ok"}`。任一条件不符时进程以非零状态退出。存活探针只检查 HTTP 服务，就绪探针还检查本地实例元数据、密钥和管理员。服务存活但未就绪时后者返回 503。两个探针都不连接业务库或模型。运行中登录后可在实例活动中核对版本和生产设置。

@@ -305,6 +305,15 @@ export default async function runScenario(page, origin) {
         await testPage.getByRole("cell", { name: "field_39", exact: true }).waitFor()
         assert(turns[3].tableTarget?.tableName === "wide_fields" && turns[3].continuation?.choicesRef
             && !turns[3].continuation?.objectRef, "Editing a suggestion must retain the original scope and clear the temporary choice")
+        await testPage.reload()
+        await testPage.getByText("目标表 · 上次选择的表", { exact: true }).waitFor()
+        await question.fill("查看选定表的字段")
+        await send.click()
+        await testPage.getByRole("cell", { name: "field_39", exact: true }).waitFor()
+        assert(turns[4].conversationId === turns[3].conversationId, "Reload must keep the conversation")
+        assert(turns[4].resumeTable === true, "Reload must resume the selected table")
+        assert(turns[4].dialogueRef && !turns[4].tableTarget && !turns[4].continuation,
+            "Only the sealed conversation may restore the table scope")
         assert(errors.length === 0, `Browser errors: ${errors.join("; ")}`)
         return {
             realSqlite: true,

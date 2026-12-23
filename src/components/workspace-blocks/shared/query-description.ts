@@ -9,7 +9,7 @@ export function displayField(field: string, labels?: StatisticLabels) {
 }
 
 const operators = { eq: "=", ne: "≠", gt: ">", gte: "≥", lt: "<", lte: "≤", contains: "包含" }
-export const aggregateLabels = { sum: "求和", avg: "求平均值", min: "取最小值", max: "取最大值", count: "计数", countDistinct: "去重计数" }
+export const aggregateLabels = { sum: "求和", avg: "求平均值", min: "取最小值", max: "取最大值", count: "计数", countDistinct: "去重计数", countRows: "统计行数" }
 
 export function describeValue(value: unknown): string {
     if (value === undefined) return "未设置"
@@ -29,7 +29,8 @@ export function describeGrouping(query?: WorkspaceQuery, labels?: StatisticLabel
     return [
         distinct && `按 ${fields.map(name).join("、")} 去重`,
         groups?.length && `按 ${groups.join("、")} 分组`,
-        ...(query.aggregates ?? []).map(({ field, fn, as }) => `${name(field)} ${aggregateLabels[fn]} → ${name(as)}`),
+        ...(query.aggregates ?? []).map(({ field, fn, as }) =>
+            `${fn === "countRows" ? "" : name(field) + " "}${aggregateLabels[fn]} → ${name(as)}`),
         having?.length && `汇总后筛选 ${describeFilters(having, labels)}`,
     ].filter(Boolean).join(" · ")
 }

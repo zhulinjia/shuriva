@@ -258,7 +258,7 @@ export function TableBlock(props: TableBlockProps) {
                     分析或层级字段已使用显示脚本，当前以表格展示。移除该字段的脚本后会恢复原视图。
                 </p>}
                 {state.localControls.length > 0 && (
-                    <WorkspaceFilterControls controls={state.localControls} applied={state.local} onApply={state.onApply} />
+                    <WorkspaceFilterControls controls={state.localControls} applied={state.local} onApply={state.onApply} filterOptions={result.filterOptions} />
                 )}
                 {rowActions ? rowActions.render(renderRows) : renderRows()}
                 {copyReady && selection.bar}

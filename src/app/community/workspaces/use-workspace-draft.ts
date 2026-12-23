@@ -23,6 +23,12 @@ function bindingRefused(error: Error | null) {
     return error instanceof ApiError && (error.code === "workspace_source_changed" || error.code === "workspace_field_unavailable")
 }
 
+function rejectedDraft(error: Error | null) {
+    if (!(error instanceof ApiError)) return false
+    if (bindingRefused(error)) return error.status === 400 || error.status === 409
+    return (error.status === 400 || error.status === 422) && (error.code === "invalid_input" || error.code?.startsWith("workspace_invalid_"))
+}
+
 function saveFailure(error: Error | null, hasSavedVersion: boolean, direction?: HistoryAction) {
     const review = direction && error instanceof ApiError && (error.code === "workspace_history_review" || error.code === "workspace_transform_review")
         ? { direction, script: error.code === "workspace_transform_review", message: error.message } : undefined
@@ -62,6 +68,8 @@ function useDraftState(
     const creation = useCreateOperation()
     // Keep the same body and idempotency key on retry even if the subsequent response is lost.
     const initialBindingRejected = useRef(false)
+    const initialDocumentRejected = useRef(false)
+    const [unresolvedCreate, setUnresolvedCreate] = useState(false)
     const scriptLock = useRef(false)
     const [writing, setWriting] = useState(false)
     const [writeError, setWriteError] = useState<Error | null>(null)
@@ -75,13 +83,18 @@ function useDraftState(
             }
             const { document } = input
             if (saved) return updateWorkspace(saved, document)
-            const body = workspaceCreateBody(initialDocument, document, initialBindingRejected.current)
+            const body = workspaceCreateBody(initialDocumentRejected.current ? undefined : initialDocument, document, initialBindingRejected.current)
             return createWorkspace(body, creation.key(body), draftId)
         },
-        onError: (error) => {
+        onError: (error, input) => {
             if (!saved) {
                 creation.failed(error)
-                if (bindingRefused(error)) initialBindingRejected.current = true
+                // A subsequent validation error cannot disprove a previous lost acknowledgement.
+                if (!(error instanceof ApiError) || !error.status || error.status >= 500 || error.status === 408) setUnresolvedCreate(true)
+                if (!unresolvedCreate && rejectedDraft(error)) {
+                    if ("document" in input && input.document === initialDocument) initialDocumentRejected.current = true
+                    if (bindingRefused(error)) initialBindingRejected.current = true
+                }
             }
         },
         onSuccess: () => { void client.invalidateQueries({ queryKey: workspaceListQuery.queryKey }) },
@@ -93,8 +106,9 @@ function useDraftState(
     })
     const direction = save.variables && "history" in save.variables ? save.variables.history : undefined
     const createUncertain = !saved && !!writeError
-    const correctableBinding = !saved && !writeError && bindingRefused(save.error)
+    const correctableDraft = !saved && !writeError && !unresolvedCreate && rejectedDraft(save.error)
     const { conflict, review, saveError } = saveFailure(writeError ?? save.error, !!saved, direction)
+    const uncertain = !saved && unresolvedCreate && !writeError && save.isError
 
     function replaceDraft(document: WorkspaceDocument) {
         bumpRevision((revision) => revision + 1)
@@ -106,7 +120,8 @@ function useDraftState(
         draftId, draft, dirty, saved, setCreated, initialDocument, previewDocument, localRevision,
         requiresOverwrite, setRequiresOverwrite, replaceDraft, bumpRevision, setTitleOverride,
         creation, client, scriptLock, writing, setWriting, writeError, setWriteError, onSaved,
-        save, refresh, createUncertain, correctableBinding, conflict, review, saveError, direction,
+        save, refresh, createUncertain, correctableDraft, conflict, review, direction,
+        saveError: uncertain ? "首次保存结果尚未确认，草稿已保留。请重试原保存操作，避免重复创建。" : saveError,
     }
 }
 
@@ -228,7 +243,7 @@ export function useWorkspaceDraft(
     const state = useDraftState(stored, initialDocument, onSaved)
     const {
         draft, dirty, saved, previewDocument, localRevision, requiresOverwrite, setRequiresOverwrite,
-        conflict, review, createUncertain, saveError, correctableBinding, save, refresh, writing,
+        conflict, review, createUncertain, saveError, correctableDraft, save, refresh, writing,
         bumpRevision, setTitleOverride, replaceDraft,
     } = state
     return {
@@ -244,9 +259,10 @@ export function useWorkspaceDraft(
         requiresOverwrite,
         conflict,
         // Resolve a stale revision or an uncertain create before accepting another document.
-        editingLocked: !!review || conflict || requiresOverwrite || (!saved && !!saveError && !correctableBinding),
+        editingLocked: !!review || conflict || requiresOverwrite || (!saved && !!saveError && !correctableDraft),
         createUncertain,
-        saveError: createUncertain ? "未能核对首次保存的回执。请返回工作台列表确认保存结果，避免重复创建。" : saveError,
+        saveError: createUncertain ? "未能核对首次保存的回执。请返回工作台列表确认保存结果，避免重复创建。"
+            : correctableDraft ? saveError + " 首次保存未完成，可继续调整草稿。" : saveError,
         saving: save.isPending || writing,
         commitScript: (write: ScriptWrite) => commitScript(state, write),
         ...historyCommands(state),

@@ -40,7 +40,7 @@ export const modelStepSchema = z.discriminatedUnion("kind", [
 export type ModelStep = z.output<typeof modelStepSchema>
 
 // Internal transport only. The single-step model protocol cannot request a batch.
-export const metadataBatchSchema = z.strictObject({ kind: z.literal("metadata"), calls: z.array(call).min(2).max(8) })
+export const metadataBatchSchema = z.strictObject({ kind: z.literal("metadata"), calls: z.array(call).min(2) })
 
 // A single object at the wire root avoids provider restrictions on unions.
 // The strict discriminated union above checks the conditional fields after decoding.
@@ -54,7 +54,7 @@ export const stepEnvelopeSchema = z.strictObject({
 // Claude's structured output grammar closes open objects. Encode just the
 // selected tool's arguments as JSON, then validate them using the same registry.
 export const structuredStepSchema = stepEnvelopeSchema.omit({ args: true }).extend({
-    argsJson: z.string().max(100_000).optional().describe("仅调用工具时填写，对象参数序列化后的 JSON 字符串。"),
+    argsJson: z.string().optional().describe("仅调用工具时填写，对象参数序列化后的 JSON 字符串。"),
 })
 
 export const requiredCallSchema = call

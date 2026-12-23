@@ -1,11 +1,8 @@
 import type { ToolSet } from "ai"
 
-export const WORKSPACE_GENERATION_TIMEOUT_MS = 45_000
-
 export type WorkspaceModelOptions = {
     signal: AbortSignal
     tools: ToolSet
-    requireCall?: boolean
     /** Only after policy authorization, immediately before the outbound HTTP call. */
     onDispatch?(bytes: number): void
     onTokens?(usage: { inputTokens?: number; outputTokens?: number }): void

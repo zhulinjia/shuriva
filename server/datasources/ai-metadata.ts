@@ -16,6 +16,24 @@ export function completeKeyTables(physical: readonly DatasourceTable[], visible:
     return visible.filter(({ name, columns }) => columns.filter((c) => c.primaryKeyPosition).length === keySizes.get(name))
 }
 
+// Keep typed choices on the server, outside both the model projection and
+// catalog responses. Attach only to fields already eligible for filtering.
+export function bindingTables(physical: readonly DatasourceTable[], visible: readonly DatasourceTable[]) {
+    const definitions = new Map(physical.map(t => [t.name, t]))
+    return visible.map(table => {
+        const columns = definitions.get(table.name)?.columns
+        if (!columns?.some(c => c.enumValues) && !table.columns.some(c => c.unverifiedDescription)) return table
+        const labels = new Map(columns?.map(c => [c.name, c.enumValues]))
+        return { ...table, columns: table.columns.map(projected => {
+            // Strip untrusted prose before resolving derived fields and lookup aliases.
+            const column = projected.unverifiedDescription ? { ...projected, description: undefined } : projected
+            const values = labels.get(column.name)
+            return values && column.capabilities?.filter !== false && column.capabilities?.read !== false &&
+                !column.capabilities?.masked ? { ...column, enumValues: values } : column
+        }) }
+    })
+}
+
 /** Server-only validation state, separate from the model's projected tables. */
 export function aiTableGuards(physical: readonly DatasourceTable[], visible: readonly DatasourceTable[]) {
     const names = new Set(visible.map(table => table.name))
@@ -65,7 +83,7 @@ export function buildAiMetadata(
         const policy = access?.tables.find(t => t.name === table.name)
         if (!canRead(policy) || policy?.ai === false) return []
         const note = notes.get(table.name)
-        const columnNotes = new Map(note?.columns.map((column) => [column.name, column.description]) ?? [])
+        const columnNotes = new Map(note?.columns.map((column) => [column.name, column]) ?? [])
         if (hasAccessPolicy(preferences.access) && table.kind !== "table" && !(table.kind === "view" && policy?.read === true)) return []
         const visible = table.columns
             .filter(column => {
@@ -77,11 +95,17 @@ export function buildAiMetadata(
         const columns = visible.map((column) => {
                 const field = fieldPolicy(policy, column.name)
                 const businessRules = field?.mask ? [] : meaning(table.name, column.name, !canRead(policy, field))
-                const label = table.api ? column.description : columnNotes.get(column.name) || column.comment
+                const annotation = !table.api ? columnNotes.get(column.name) : undefined
+                const label = table.api ? column.description : annotation?.description || column.comment
                 const description = field?.mask || !canRead(policy, field) ? undefined : label
+                const unverified = description && annotation?.description && annotation.origin !== "user"
                 return {
                     name: column.name,
                     type: column.type,
+                    ...(column.unsigned && { unsigned: column.unsigned }),
+                    ...(column.precision != null && { precision: column.precision }),
+                    ...(column.scale != null && { scale: column.scale }),
+                    ...(column.maxLength && { maxLength: column.maxLength }),
                     ...(businessRules.length ? { businessRules } : {}),
                     ...(field?.defaultVisible === false ? { defaultVisible: false } : {}),
                     ...(field && { capabilities: {
@@ -92,12 +116,14 @@ export function buildAiMetadata(
                     } }),
                     ...(column.nullable === undefined ? {} : { nullable: column.nullable }),
                     ...(hasCompleteKey && column.primaryKeyPosition ? { primaryKeyPosition: column.primaryKeyPosition } : {}),
-                    ...(description ? { description } : {}),
+                    ...(unverified ? { description: "未核实说明 " + description, unverifiedDescription: true as const }
+                        : description ? { description } : {}),
                 }
             })
         if (!columns.length) return []
         const businessRules = meaning(table.name)
-        const description = describeRules(businessRules, table.api ? table.description : note?.description || table.comment)
+        const hint = note?.description && note.origin !== "user" ? "未核实说明 " + note.description : note?.description
+        const description = describeRules(businessRules, table.api ? table.description : hint || table.comment)
         const api = table.api && {
             ...table.api,
             sort: table.api.sort.filter(key => columns.some(c => c.name === key)),

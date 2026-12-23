@@ -5,15 +5,26 @@ import { aiModelSelectionSchema } from "./ai-settings.js"
 import { uuidSchema } from "./identifiers.js"
 import { workspaceDocumentSchema } from "./workspace.js"
 import { transformProposalSchema } from "./transform-access.js"
+import { blockedReasonSchema } from "./assistant-trace.js"
 
-import { MAX_ASSISTANT_DATASOURCES } from "../assistant-limits.js"
+import { MAX_ASSISTANT_DATASOURCES, MAX_ASSISTANT_INSTRUCTION, MAX_DIALOGUE_REF } from "../assistant-limits.js"
 export { MAX_ASSISTANT_DATASOURCES }
 export { assistantErrorSchema, type AssistantError } from "./assistant-error.js"
 
 const revision = z.int().nonnegative()
 const reference = z.string().min(1).max(16384)
+const dialogueRef = z.string().min(1).max(MAX_DIALOGUE_REF)
+// A browser reload can resume only a sealed thread. Never persist the
+// transcript, draft, unsubmitted text, tool arguments or interactive controls.
+export const tabDialoguesSchema = z.array(z.strictObject({
+    workspace: z.union([uuidSchema, z.literal("new")]),
+    subject: z.enum(["sealed", "reselect"]).optional(),
+    thread: z.strictObject({ conversationId: uuidSchema, dialogueRef, sourceIds: z.array(uuidSchema) }),
+    sourceIds: z.array(uuidSchema).max(MAX_ASSISTANT_DATASOURCES),
+    choice: z.union([z.literal("reselect"), z.strictObject({ model: aiModelSelectionSchema, fromDefault: z.boolean() })]).optional(),
+}))
 const label = z.string().trim().min(1).max(512)
-const instruction = z.string().trim().min(1).max(8000)
+const instruction = z.string().trim().min(1).max(MAX_ASSISTANT_INSTRUCTION)
 const choice = z.strictObject({ label, ref: reference.optional() })
 const continuation = z.strictObject({
     goal: instruction.optional(),
@@ -44,6 +55,8 @@ const editor = {
 export const assistantTurnSchema = z.strictObject({
     requestId: uuidSchema,
     conversationId: uuidSchema.optional(),
+    dialogueRef: dialogueRef.optional(),
+    resumeTable: z.literal(true).optional(),
     surface: z.enum(["create", "edit"]),
     instruction,
     datasourceIds: z.array(uuidSchema).min(1, "请至少选择一个数据源。").max(MAX_ASSISTANT_DATASOURCES),
@@ -55,6 +68,9 @@ export const assistantTurnSchema = z.strictObject({
     continuation: continuation.optional(),
     tableTarget: z.strictObject({ sourceId: uuidSchema, tableName: z.string().min(1).max(255) }).optional(),
 }).refine((turn) => turn.surface === "edit" ? !!turn.editor && !turn.tableTarget : !turn.editor)
+    .refine(turn => !turn.dialogueRef || !!turn.conversationId)
+    .refine(turn => !turn.resumeTable || (!!turn.dialogueRef && turn.surface === "create" &&
+        turn.datasourceIds.length === 1 && !turn.tableTarget && !turn.continuation?.objectRef && !turn.continuation?.pageRef))
     .refine(({ tableTarget, datasourceIds, continuation }) => !tableTarget || (
         datasourceIds.length === 1 && tableTarget.sourceId === datasourceIds[0] && !continuation?.objectRef && !continuation?.pageRef
     ))
@@ -83,21 +99,35 @@ export const sqlProposalBlockSchema = z.strictObject({
 const resultBlock = z.discriminatedUnion("kind", [
     sqlProposalBlockSchema,
     evidence,
-    z.strictObject({ kind: z.literal("text"), text: instruction, refs: z.array(label).max(8),
+    z.strictObject({ kind: z.literal("text"), text: instruction, refs: z.array(label).max(8), blocked: blockedReasonSchema.optional(),
         privateContext: z.literal(true).optional(), subviewOwnerId: identifier.optional(),
         ruleProposal: businessRuleProposalSchema.optional() }),
-    z.strictObject({ kind: z.literal("question"), text: instruction, options: z.array(choice).max(20),
+    z.strictObject({ kind: z.literal("question"), text: instruction, options: z.array(choice).max(20), blocked: blockedReasonSchema.optional(),
         choicesRef: reference.optional(), privateContext: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal("draft"), mode: z.enum(["create", "edit"]), document: workspaceDocumentSchema,
-        presentation: z.literal("live").optional(), styleConfirmed: z.literal(true).optional() }),
+        presentation: z.literal("live").optional() }),
 ])
 export type AssistantBlock = z.infer<typeof resultBlock>
+export function taskBlocker(blocks: readonly AssistantBlock[]) {
+    for (const block of blocks) {
+        if ((block.kind === "question" || block.kind === "text") && block.blocked) return block.blocked
+    }
+}
 export const TRANSFORM_PROPOSAL_MESSAGE = "已准备好显示脚本。请核对目标和输入，试运行后再启用。工作台尚未修改。"
+export const MAX_ASSISTANT_BLOCKS = 32
 export const assistantResponseSchema = z.strictObject({
     ...trace,
+    dialogueRef: dialogueRef.optional(),
     proposal: transformProposalSchema.optional(),
-    blocks: z.array(resultBlock).min(1).max(32)
+    blocks: z.array(resultBlock).min(1).max(MAX_ASSISTANT_BLOCKS)
         .refine((blocks) => blocks.filter(({ kind }) => kind === "draft" || kind === "question").length <= 1),
 }).refine(({ blocks, proposal }) => !proposal || (blocks.length === 1 && blocks[0]?.kind === "text"
     && blocks[0].privateContext === true && blocks[0].refs.length === 0 && blocks[0].text === TRANSFORM_PROPOSAL_MESSAGE))
+    .refine(({ blocks, proposal }) => {
+        if (!taskBlocker(blocks)) return true
+        const messages = blocks.filter(b => b.kind !== "evidence")
+        const notice = messages[0]
+        return !proposal && messages.length === 1 && (notice?.kind === "question" ? !notice.options.length
+            : notice?.kind === "text" && !notice.ruleProposal && !notice.subviewOwnerId)
+    })
 export type AssistantResponse = z.infer<typeof assistantResponseSchema>

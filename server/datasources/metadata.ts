@@ -8,7 +8,25 @@ const MAX_COMMENT_LENGTH = 1500
 type Flag = number | boolean | string
 const flag = (value: Flag) => value === true || value === 1 || value === "1"
 
+// Only complete, bounded catalog definitions can supply a picker. Never
+// sample records or guess how a vendor-specific escape should be decoded.
+function enumLabels(raw: ColumnRow["enum_labels"]) {
+    if (!raw) return
+    let values: string[]
+    if (typeof raw === "string") {
+        if (raw.length > 4096 || !/^enum\('(?:[^'\\]|'')*'(?:,'(?:[^'\\]|'')*')*\)$/i.test(raw)) return
+        values = Array.from(raw.matchAll(/'((?:[^']|'')*)'/g), m => m[1]!.replaceAll("''", "'"))
+    } else values = raw
+    if (values.length && values.length <= 64 && values.every(v => v.length && v.length <= 128 && v.trim() === v)
+        && new Set(values).size === values.length) return values
+}
+
 export type ColumnRow = {
+    is_unsigned?: Flag
+    numeric_precision?: string | number | null
+    numeric_scale?: string | number | null
+    max_length?: string | number | null
+    enum_labels?: string[] | string | null
     has_default?: Flag
     is_generated?: Flag
     partitioned?: Flag
@@ -59,9 +77,15 @@ export function groupColumns(rows: readonly ColumnRow[]): SchemaRead {
             if (row.partitioned != null && flag(row.partitioned)) table.partitioned = true
             tables.set(row.table_name, table)
         }
+        const options = enumLabels(row.enum_labels)
         table.columns.push({
             name: row.column_name,
             type: row.data_type,
+            ...(row.is_unsigned != null && flag(row.is_unsigned) && { unsigned: true as const }),
+            ...(row.numeric_precision != null && { precision: Number(row.numeric_precision) }),
+            ...(row.numeric_scale != null && { scale: Number(row.numeric_scale) }),
+            ...(Number(row.max_length) > 0 && { maxLength: Number(row.max_length) }),
+            ...(options && { enumValues: options }),
             ...(row.is_nullable == null ? {} : { nullable: row.is_nullable === "YES" }),
             ...(row.has_default != null && { hasDefault: flag(row.has_default) }),
             ...(row.is_generated != null && { generated: flag(row.is_generated) }),

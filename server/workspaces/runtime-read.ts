@@ -19,6 +19,8 @@ import { applyTableOrder } from "../datasources/query-binding.js"
 import { validateTableQuery } from "../datasources/table-query.js"
 import { normalizeParentKey } from "../datasources/related-rows.js"
 import { ServiceError } from "../errors.js"
+import { controlField } from "../datasources/field-capabilities.js"
+import type { FilterOption } from "../../shared/schemas/workspace-results.js"
 import { assertReadEnabled, changedBindingQueries } from "./bindings.js"
 import { assertMetricReferences } from "./metric-reference.js"
 import { transformProjection } from "./transform-policy.js"
@@ -32,7 +34,7 @@ export type ComponentReadOptions = QueryExecutionOptions & {
     calendar?: (bounds: CalendarBounds) => void
     tableTotal?: boolean
     exportFields?: (fields: string[]) => void
-    defaults?: (fields: ReturnType<typeof tableCapabilities>) => void
+    defaults?: (fields: ReturnType<typeof tableCapabilities> & { filterOptions?: FilterOption[] }) => void
     capture?: (value: TransformProjection) => void
 }
 export type ComponentOrigin = ({ kind: "saved"; target?: ActionTarget }
@@ -162,8 +164,30 @@ function authorizeSelection({ params, options, origin, document, componentId }: 
                     parent && tablePolicy(access, parent.query.table)?.export === false
                 options.exportFields(denied ? [] : query.fields.filter(name => canUseOutput(access, query, name, "export", projection)))
             }
-            if (component.type === "table" && hasAccessPolicy(access))
-                options.defaults?.(tableCapabilities(access, query, projection))
+            if (component.type === "table" && options.defaults) {
+                const defaults = hasAccessPolicy(access) ? tableCapabilities(access, query, projection) : {}
+                const filterOptions: FilterOption[] = []
+                if (options.pageInfo && !(origin.kind === "preview" && origin.snapshot) && !query.api && !query.sql) {
+                    for (const column of projection.outputTable.columns) {
+                        if (!canUseOutput(access, query, column.name, "filter", projection)) continue
+                        const type = controlField(column.type, source.engine)
+                        if (type?.valueType === "date") filterOptions.push({ field: column.name, date: true })
+                        if (type?.kind === "uuid" || type?.kind === "enum") filterOptions.push({ field: column.name, equalityOnly: true })
+                    }
+                    const base = source.prepared.schema.tables.find(t => t.name === query.table)
+                    for (const control of component.controls ?? []) {
+                        if (control.operator !== "eq" || query.lookup?.fields.some(f => f.as === control.field) ||
+                            !canUseOutput(access, query, control.field, "filter", projection)) continue
+                        const values = base?.columns.find(c => c.name === control.field)?.enumValues
+                        if (values) {
+                            const option = filterOptions.find(hint => hint.field === control.field)
+                            if (option) option.values = values
+                            else filterOptions.push({ field: control.field, values, equalityOnly: true })
+                        }
+                    }
+                }
+                options.defaults({ ...defaults, ...(filterOptions.length && { filterOptions }) })
+            }
             if (!target || target.type === "count" || target.type === "placeholder" || options.tableTotal) return
             options.capture?.({
                 projection: transformProjection(target, query, source.engine, projection,

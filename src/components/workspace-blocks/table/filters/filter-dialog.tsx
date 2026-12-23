@@ -19,6 +19,12 @@ function JoinControl({ label, join, change }: { label: string; join: Join; chang
 function RuleEditor({ fields, columns, rule, change, remove }: Pick<SearchProps, "fields" | "columns"> & {
     rule: TableFilterRule; change: (rule: TableFilterRule) => void; remove: () => void
 }) {
+    const column = columns?.find(({ field }) => field === rule.field)
+    const choices = Object.entries(operations).filter(([op]) => {
+        if (column?.filter?.equalityOnly) return ["eq", "isNull", "notNull"].includes(op)
+        if (column?.filter?.date) return !["emptyString", "notEmptyString"].includes(op)
+        return true
+    })
     return (
         <div className="flex items-start gap-1.5">
             <div className="grid min-w-0 flex-1 grid-cols-2 items-center gap-1.5 [&>*:nth-child(3)]:col-span-2 sm:grid-cols-[1fr_1fr_2fr] sm:[&>*:nth-child(3)]:col-span-1">
@@ -35,11 +41,13 @@ function RuleEditor({ fields, columns, rule, change, remove }: Pick<SearchProps,
                     className="w-full min-w-0" aria-label="筛选方式" value={selectOperator(rule)}
                     onChange={(event) => change(makeRule(rule.field, event.target.value as Operator))}
                 >
-                    {Object.entries(operations).map(([op, label]) => <option key={op} value={op}>{label}</option>)}
+                    {!choices.some(([op]) => op === selectOperator(rule)) &&
+                        <option disabled value={selectOperator(rule)}>{operations[selectOperator(rule)]}</option>}
+                    {choices.map(([op, label]) => <option key={op} value={op}>{label}</option>)}
                 </NativeSelect>
                 <RuleValues
                     rule={rule}
-                    column={columns?.find(({ field }) => field === rule.field)}
+                    column={column}
                     onChange={(values) => change({ ...rule, values })}
                 />
             </div>

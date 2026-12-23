@@ -2,10 +2,11 @@ import {
     tableQueryParamsSchema, WORKSPACE_QUERY_FILTER_LIMIT, type TableFilterRule, type TableQueryParams,
 } from "../../shared/schemas/table-query.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import type { DatasourceColumn } from "../../shared/schemas/datasource-metadata.js"
 import type { Datasource, QueryParameter, TableInfo } from "./contracts.js"
 import type { sqlDialect } from "./dialects/sql.js"
-import { datasourceFieldType } from "./field-capabilities.js"
-import { compareNumeric, invalidParams, parseFilterValue } from "./filter-values.js"
+import { controlField } from "./field-capabilities.js"
+import { compareNumeric, comparisonValue, invalidParams, parseFilterValue } from "./filter-values.js"
 import { isDateTime } from "./query-binding.js"
 
 export function validateTableQuery(input: TableQueryParams, query: WorkspaceQuery) {
@@ -47,9 +48,22 @@ function exactTextExpression(field: string, columnType: string, engine: Datasour
     }
 }
 
-export function ruleSql(rule: TableFilterRule, columnType: string, context: SqlContext) {
+export function comparisonParameter(operand: ReturnType<typeof comparisonValue>, numeric: boolean,
+    { bind, engine }: Pick<SqlContext, "bind" | "engine">) {
+    const parameter = bind(operand.value)
+    // Cast the parameter, never the indexed column. The scale is a validated count of fractional digits.
+    if (operand.mysqlScale !== undefined) return `CAST(${parameter} AS DECIMAL(65,${operand.mysqlScale}))`
+    // SQLite aggregates lack column affinity.
+    if (numeric && typeof operand.value === "string" && (engine === "sqlite" || engine === "file")) {
+        return `CAST(${parameter} AS NUMERIC)`
+    }
+    return parameter
+}
+
+export function ruleSql(rule: TableFilterRule, column: DatasourceColumn, context: SqlContext) {
     const { engine, dialect, bind } = context
     const { operator, values = [] } = rule
+    const columnType = column.type
     let field = context.expression(rule.field)
     if (operator === "isNull") return `${field} IS NULL`
     if (operator === "notNull") return `${field} IS NOT NULL`
@@ -58,17 +72,15 @@ export function ruleSql(rule: TableFilterRule, columnType: string, context: SqlC
         return operator === "contains" ? contains : `NOT (${contains})`
     }
 
-    if (operator === "eq" && columnType.trim().toLowerCase() === "uuid") {
+    const capability = controlField(columnType, engine)
+    // A non-native UUID declaration (e.g. SQLite) supports the existing table-cell text comparison only.
+    if (!capability && operator === "eq" && columnType.trim().toLowerCase() === "uuid") {
         const value = values[0]
-        if (typeof value !== "string" ||
-            (engine === "postgresql" && !/^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value))) {
-            invalidParams("请填写有效的 UUID。")
-        }
+        if (typeof value !== "string") invalidParams("请填写有效的 UUID。")
         return `${field} = ${bind(value)}`
     }
-
-    const type = datasourceFieldType(columnType, engine) ?? (isDateTime(columnType) ? "date" : undefined)
-    if (!type) invalidParams("此列不支持按值比较，请使用包含或空值条件。")
+    if (!capability) invalidParams("此列不支持按值比较，请使用包含或空值条件。")
+    const type = capability.valueType
     const sqlite = engine === "sqlite" || engine === "file"
     if (rule.exact) {
         const value = values[0]!
@@ -83,27 +95,21 @@ export function ruleSql(rule: TableFilterRule, columnType: string, context: SqlC
         if (sqlite && type === "number" && typeof value === "number") return `${field} = ${bind(value)}`
     }
     // The day expression preserves the end of a selected calendar day for regular timestamp filters.
-    if (type === "date" && columnType.trim().toLowerCase() !== "date") field = dialect.day(field)
+    if (capability.kind === "datetime") field = dialect.day(field)
     if (type === "boolean" && !["eq", "ne", "in", "notIn"].includes(operator)) invalidParams("布尔字段只能比较是否相等。")
-    const typed = values.map((value) => {
-        if (type === "text" && value === "") return value
-        if (type === "boolean" && sqlite && (value === 0 || value === 1)) return value
-        if (type === "boolean" && (value === "true" || value === "false")) return value === "true"
-        return parseFilterValue(value, type, engine)
-    })
-    const placeholders = typed.map((value) => {
-        const parameter = bind(value)
-        // SQLite aggregate expressions have no column affinity. Cast exact decimal and BIGINT text on the parameter side.
-        const numeric = (type === "integer" || type === "number") && typeof value === "string"
-        return numeric && sqlite ? `CAST(${parameter} AS NUMERIC)` : parameter
+    const numeric = type === "integer" || type === "number"
+    const placeholders = values.map((value) => {
+        if (type === "boolean" && sqlite && (value === 0 || value === 1)) return bind(value)
+        if (type === "boolean" && (value === "true" || value === "false")) return bind(value === "true")
+        return comparisonParameter(comparisonValue(value, column, capability, engine, operator), numeric, context)
     })
     if (operator === "in" || operator === "notIn") {
         return `${field} ${operator === "in" ? "IN" : "NOT IN"} (${placeholders.join(", ")})`
     }
     if (operator === "between") {
-        const [from, to] = typed
+        const [from, to] = values
         if ((type === "date" && String(from) > String(to)) ||
-            ((type === "number" || type === "integer") && compareNumeric(from!, to!))) invalidParams("区间起始值不能大于结束值。")
+            (numeric && compareNumeric(String(from).trim(), String(to).trim()))) invalidParams("区间起始值不能大于结束值。")
         return `${field} BETWEEN ${placeholders[0]} AND ${placeholders[1]}`
     }
     return `${field} ${comparison[operator]} ${placeholders[0]}`
@@ -121,9 +127,9 @@ export function tableConditions(options: TableQueryParams, output: TableInfo, co
         conditions.push(grouped(search.fields.map((name) => containsSql(context, context.expression(name), search.value)), "or"))
     }
     if (where) {
-        const types = new Map(output.columns.map(({ name, type }) => [name, type]))
+        const columns = new Map(output.columns.map(column => [column.name, column]))
         conditions.push(grouped(where.groups.map((group) => grouped(
-            group.rules.map((rule) => ruleSql(rule, types.get(rule.field)!, context)), group.join,
+            group.rules.map((rule) => ruleSql(rule, columns.get(rule.field)!, context)), group.join,
         )), where.join))
     }
     return conditions

@@ -9,6 +9,13 @@ import type { ColumnRow, KeyRow } from "../metadata.js"
 
 type PostgresDatasource = Extract<Datasource, { engine: "postgresql" }>
 
+const fieldDetails = `CASE WHEN et.typtype = 'e' THEN 'enum' ELSE c.data_type END AS data_type,
+       c.numeric_precision, c.numeric_scale, c.character_maximum_length AS max_length,
+       CASE WHEN et.typtype = 'e' THEN ARRAY(SELECT e.enumlabel::text FROM pg_catalog.pg_enum e
+          WHERE e.enumtypid = et.oid ORDER BY e.enumsortorder LIMIT 65) END AS enum_labels`
+const enumType = `LEFT JOIN pg_catalog.pg_namespace en ON c.data_type = 'USER-DEFINED' AND en.nspname = c.udt_schema
+       LEFT JOIN pg_catalog.pg_type et ON et.typnamespace = en.oid AND et.typname = c.udt_name`
+
 export function createPostgresPool(source: PostgresDatasource) {
     const { host, port, database, user, password, ssl } = source.config
     const pool = new Pool({
@@ -48,10 +55,11 @@ export function describePostgres(source: PostgresDatasource, pool: Pool, detaile
             groupColumns(
                 (
                     await client.query<ColumnRow>(
-                        `SELECT c.table_name, c.column_name, c.data_type, t.table_type,
+                        `SELECT c.table_name, c.column_name, ${fieldDetails}, t.table_type,
        (c.is_generated = 'ALWAYS') AS is_generated, EXISTS (SELECT 1 FROM pg_catalog.pg_class pc
            JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace WHERE pn.nspname = c.table_schema
            AND pc.relname = c.table_name AND pc.relkind = 'p') AS partitioned FROM information_schema.columns c
+       ${enumType}
        LEFT JOIN information_schema.tables t ON t.table_schema=c.table_schema AND t.table_name=c.table_name
        WHERE c.table_schema = $1 ORDER BY c.table_name, c.ordinal_position LIMIT ${MAX_COLUMNS + 1}`,
                         [source.config.schema],
@@ -62,7 +70,7 @@ export function describePostgres(source: PostgresDatasource, pool: Pool, detaile
         await client.query("SAVEPOINT metadata_details")
         try {
             const columns = await client.query<ColumnRow>(
-                `SELECT c.table_name, c.column_name, c.data_type, c.is_nullable, t.table_type,
+                `SELECT c.table_name, c.column_name, ${fieldDetails}, c.is_nullable, t.table_type,
           (c.column_default IS NOT NULL) AS has_default, (c.is_generated = 'ALWAYS') AS is_generated,
           (pc.relkind = 'p') AS partitioned,
           EXISTS(SELECT 1 FROM pg_catalog.pg_index i WHERE i.indrelid=pc.oid AND i.indisvalid
@@ -72,6 +80,7 @@ export function describePostgres(source: PostgresDatasource, pool: Pool, detaile
           LEFT(pg_catalog.obj_description(pc.oid, 'pg_class'), 1501) AS table_comment,
           LEFT(pg_catalog.col_description(pc.oid, pa.attnum), 1501) AS column_comment
          FROM information_schema.columns c
+         ${enumType}
          LEFT JOIN information_schema.tables t ON t.table_catalog = c.table_catalog AND t.table_schema = c.table_schema AND t.table_name = c.table_name
          LEFT JOIN pg_catalog.pg_namespace pn ON pn.nspname = c.table_schema
          LEFT JOIN pg_catalog.pg_class pc ON pc.relnamespace = pn.oid AND pc.relname = c.table_name

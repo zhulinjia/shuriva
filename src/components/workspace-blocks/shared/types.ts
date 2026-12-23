@@ -27,6 +27,7 @@ export type BlockResult = {
     emptyMessage?: string
     inspection?: QueryInspection
     defaultHidden?: string[]
+    filterOptions?: import("@shared/schemas/workspace-results").FilterOption[]
     disabledFields?: { filter: string[]; sort: string[] }
     /** A configured target without a ready display must never use its underlying value. */
     transforms?: ReadonlyMap<string, TransformDisplay>

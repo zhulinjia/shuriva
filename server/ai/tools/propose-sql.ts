@@ -4,7 +4,7 @@ import { allowField, policyTable } from "../../datasources/access-policy.js"
 import { parseStatement } from "../../datasources/sql/syntax.js"
 import { planMutation } from "../../datasources/sql/mutation.js"
 import { ServiceError } from "../../errors.js"
-import { proposeSqlSchema } from "../schemas/workspace-tool-input.js"
+import { proposeSqlSchema, validateSqlSchema } from "../schemas/workspace-tool-input.js"
 import type { WorkspaceToolDefinition, WorkspaceToolResult } from "./types.js"
 import type { WorkspaceBindingSources } from "../../workspaces/runtime-validation.js"
 
@@ -39,7 +39,7 @@ export function describeStatement(known: WorkspaceBindingSources, id: string, sq
 
 export const proposeSql = {
     name: "propose_sql",
-    description: "提交一条受控 SQL 提案。复杂独立查询用 SELECT，显式列名和唯一输出别名。仅使用本轮已核实的同源表、字段和允许的关联。用户明确要求新增、更新或删除数据库记录时用 INSERT、UPDATE、DELETE。只生成待核对的提案，不能执行写入。",
+    description: "提交一条受控 SQL 提案。复杂独立查询用 SELECT ，显式列名和唯一输出别名。仅使用本轮已核实的同源表、字段和允许的关联。用户明确要求新增、更新或删除数据库记录时用 INSERT、UPDATE、DELETE。只生成待核对的提案，不能执行写入。",
     inputSchema: proposeSqlSchema,
     execute(input, { describeSql }) {
         if (!describeSql) return { ok: false, code: "scope_restricted", message: "未选择数据源。" }
@@ -50,5 +50,6 @@ export const proposeSql = {
 export const validateQuery = {
     ...proposeSql,
     name: "validate_query",
+    inputSchema: validateSqlSchema,
     description: "仅检查需要手写的单条复杂 SQL 及其输出列。普通查询、分组和统计优先使用结构化查询，无需先拼 SQL。不会查询记录、修改工作台、预检或执行写入。通过后再提交提案。",
 }

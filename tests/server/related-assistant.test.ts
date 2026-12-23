@@ -8,7 +8,7 @@ import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { ServiceError } from "../../server/errors.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 import { mixedPrompt, relatedStep, rowsPrompt, rowsProposal } from "../fixtures/related-assistant.js"
 
 const id = randomUUID()
@@ -106,10 +106,10 @@ test("a guessed relation or a forged server mapping cannot stand in for both met
     }
     const both = ["members", "payments"]
     const { document } = await generate()
-    for (const pages of [["members"], ["payments"], []]) await assert.rejects(propose(rowsProposal(id, relationId), pages), ServiceError)
-    await assert.rejects(propose(rowsProposal(id, relationId), both, disabled), ServiceError)
-    await assert.rejects(propose(rowsProposal(id, randomUUID()), both), ServiceError)
-    await assert.rejects(propose(document, both), ServiceError)
+    for (const pages of [["members"], ["payments"], []]) assertClarification(await propose(rowsProposal(id, relationId), pages))
+    assertClarification(await propose(rowsProposal(id, relationId), both, disabled))
+    assertClarification(await propose(rowsProposal(id, randomUUID()), both))
+    assertClarification(await propose(document, both))
 })
 
 test("editing keeps related evidence, masks snapshots and prevents partial or revoked edits", async () => {
@@ -164,11 +164,11 @@ test("a changed mapping needs fresh evidence from both endpoints and cannot degr
         },
     })).turn(input, turnOptions)
     const both = ["members", "payments"]
-    await assert.rejects(rebind([]), ServiceError)
-    await assert.rejects(rebind(["payments"]), ServiceError)
-    await assert.rejects(rebind(both, true), ServiceError)
-    await assert.rejects(rebind(both, true, true), ServiceError)
-    await assert.rejects(rebind(["payments"], false, true), ServiceError)
+    assertClarification(await rebind([]))
+    assertClarification(await rebind(["payments"]))
+    assertClarification(await rebind(both, true))
+    assertClarification(await rebind(both, true, true))
+    assertClarification(await rebind(["payments"], false, true))
     assert.ok((await rebind(both, false, true))[0]?.kind === "draft")
     const [deleted] = await rebind(both, "delete")
     assert.ok(deleted?.kind === "draft" && deleted.document.queries.length === 1)

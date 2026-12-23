@@ -12,8 +12,10 @@ export function WorkspaceFilterControls({
     onApply,
     page = false,
     controlKeys,
+    filterOptions,
 }: {
     controls: readonly WorkspaceControl[]
+    filterOptions?: readonly import("@shared/schemas/workspace-results").FilterOption[]
     applied: ControlValues
     page?: boolean
     controlKeys?: ReadonlyMap<string, string>
@@ -54,6 +56,7 @@ export function WorkspaceFilterControls({
                 <FilterControl
                     key={controlKeys?.get(control.id) ?? control.id}
                     control={control}
+                    values={filterOptions?.find(option => option.field === control.field)?.values}
                     initial={Object.hasOwn(applied, control.id) ? applied[control.id] : undefined}
                     name={String(index)}
                     id={`${formId}-${index}`}
@@ -76,8 +79,9 @@ function readValue(form: FormData, name: string) {
     return typeof value === "string" && value !== "" ? value : undefined
 }
 
-function FilterControl({ control, initial, name, id }: {
+function FilterControl({ control, initial, name, id, values }: {
     control: WorkspaceControl
+    values?: string[]
     initial: ControlValues[string] | undefined
     name: string
     id: string
@@ -110,7 +114,14 @@ function FilterControl({ control, initial, name, id }: {
             <Label htmlFor={id} className="text-xs">
                 {control.label}
             </Label>
-            {control.valueType === "boolean" ? (
+            {control.operator === "eq" && values?.length ? (
+                <NativeSelect id={id} name={name} defaultValue={typeof initial === "string" ? initial : ""} className="min-w-24">
+                    <NativeSelectOption value="">不限</NativeSelectOption>
+                    {typeof initial === "string" && initial && !values.includes(initial) &&
+                        <NativeSelectOption value={initial}>{initial}</NativeSelectOption>}
+                    {values.map(value => <NativeSelectOption key={value} value={value}>{value}</NativeSelectOption>)}
+                </NativeSelect>
+            ) : control.valueType === "boolean" ? (
                 <NativeSelect id={id} name={name} defaultValue={typeof initial === "boolean" ? String(initial) : ""} className="min-w-24">
                     <NativeSelectOption value="">不限</NativeSelectOption>
                     <NativeSelectOption value="true">是</NativeSelectOption>

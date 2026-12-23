@@ -44,5 +44,11 @@ export function useAiModelSelection(initial?: Model, enabled = true, remembered?
         else if (defaultOption) setChoice({ model: defaultOption.value, fromDefault: true })
     }
     const selection = pinned?.fromDefault ? undefined : pinned?.model
-    return { providers, choice, selection, setSelection, options, defaultOption, current, reselect: choice === "reselect" }
+    // A failed directory refresh blocks sending, but is not a change of model.
+    const modelScope = JSON.stringify(pinned?.model ?? null)
+    const issue = providers.fetchStatus === "paused" ? "当前离线，请在网络恢复后重试。"
+        : providers.isError ? "模型列表读取失败，请重试读取模型。"
+        : providers.isPending ? "正在读取模型，请稍后重试。"
+        : options.length && !current ? "请选择一个已启用的生成模型。" : undefined
+    return { providers, choice, selection, setSelection, options, defaultOption, current, reselect: choice === "reselect", modelScope, issue }
 }

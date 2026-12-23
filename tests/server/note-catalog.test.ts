@@ -8,7 +8,7 @@ import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { triggerQuery } from "../../server/actions/bindings.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const sourceId = randomUUID()
 const resourceId = randomUUID()
@@ -78,7 +78,7 @@ test("a new note action requires both observed capability and field evidence, wi
     assert.throws(() => triggerQuery(scoped, binding), { reason: "action_unavailable" })
     assert.doesNotMatch(JSON.stringify(describeForModel(draft.document)), /bindingFingerprint|allowed-state|fixture-writer/)
     for (const mode of ["noFields", "noCatalog", "hidden", "forged"] as const) {
-        await assert.rejects(propose(mode), { reason: "ai_invalid_workspace" })
+        assertClarification(await propose(mode))
     }
 })
 
@@ -91,8 +91,8 @@ test("renewed permission needs a new reviewed binding, with fresh capabilities a
     assert.ok(old?.kind === "draft" && old.document.version === 2)
     const fingerprint = old.document.actions![0]!.bindingFingerprint
     await assert.rejects(propose("disabled", old.document), { reason: "ai_binding_unavailable" })
-    await assert.rejects(propose("noCatalog", old.document), { reason: "ai_invalid_workspace" })
-    await assert.rejects(propose("noFields", old.document), { reason: "ai_invalid_workspace" })
+    assertClarification(await propose("noCatalog", old.document))
+    assertClarification(await propose("noFields", old.document))
     const [edit] = await propose("ok", old.document)
     assert.ok(edit?.kind === "draft" && edit.mode === "edit" && edit.document.version === 2)
     assert.notEqual(edit.document.actions![0]!.bindingFingerprint, fingerprint)

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { checkDraft, unconfirmedQueryValue } from "../../server/ai/draft-validation.js"
+import { checkDraft } from "../../server/ai/draft-validation.js"
 import { redactFilters, restoreFilters } from "../../server/ai/workspace-filter-values.js"
 import { versionLayout, versionParams } from "../../server/workspaces/version-preview.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
@@ -68,7 +68,12 @@ test("shared page defaults survive unrelated AI edits without exposing values or
     const changed = checkDraft({ ...redacted.current, title: "区域" }, redacted, sources, request)
     assert.ok("document" in changed, JSON.stringify(changed))
     assert.deepEqual(changed.document, { ...document, title: "区域" })
-    assert.equal(unconfirmedQueryValue(document, new Map(), sources, request)?.code, "unconfirmed_query_value")
+    const fresh = checkDraft(document, redactFilters(undefined), sources, request)
+    assert.ok("document" in fresh)
+    assert.deepEqual(fresh.document, document)
+    const replaced = checkDraft(document, redacted, sources, request)
+    assert.ok("issues" in replaced && replaced.issues[0]?.filterApproval)
+    assert.doesNotMatch(JSON.stringify(replaced.issues), /private-default/)
     const moved = structuredClone(redacted.current)!
     assert.equal(moved.version, 2)
     const first = moved.components[0]!

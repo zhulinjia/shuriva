@@ -7,6 +7,27 @@ import type { Baseline } from "./catalog-diff.js"
 
 type MetadataStorage = Pick<Storage, "db" | "open" | "seal">
 
+type Note = DatasourcePreferences["tables"][number]["columns"][number]
+
+// Saving permissions, editing another note, or merely echoing an origin flag
+// must never turn an unchanged suggestion into a user-authored fact.
+function recordOrigins(next: DatasourcePreferences, previous: DatasourcePreferences) {
+    function record(note: Note, prior?: Note) {
+        if (!note.description) delete note.origin
+        else if (prior?.description === note.description) {
+            if (prior.origin) note.origin = prior.origin
+            else delete note.origin
+        } else if (prior?.description || note.origin !== "ai") note.origin = "user"
+    }
+    const tables = new Map(previous.tables.map(t => [t.name, t]))
+    for (const table of next.tables) {
+        const prior = tables.get(table.name)
+        record(table, prior)
+        const columns = new Map(prior?.columns.map(c => [c.name, c]))
+        for (const column of table.columns) record(column, columns.get(column.name))
+    }
+}
+
 export class MetadataStore {
     readonly #storage: MetadataStorage
 
@@ -46,8 +67,9 @@ export class MetadataStore {
 
     save(id: string, input: DatasourcePreferences): DatasourcePreferences {
         const next = datasourcePreferencesSchema.parse({ ...input, revision: input.revision + 1 })
-        const { revision, ...payload } = next
         const previous = this.read(id)
+        recordOrigins(next, previous)
+        const { revision, ...payload } = next
         if (previous.semantics?.length && JSON.stringify(previous.semantics) !== JSON.stringify(next.semantics)) {
             this.#storage.db.prepare("INSERT INTO datasource_rule_history(datasource_id, revision, encrypted_payload) VALUES (?, ?, ?)")
                 .run(id, previous.revision, this.#storage.seal(previous.semantics))

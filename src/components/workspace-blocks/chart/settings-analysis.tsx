@@ -4,6 +4,7 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
 import type { ChartAnalysis } from "@shared/schemas/workspace-blocks/chart"
 import type { WorkspaceQuery } from "@shared/schemas/workspace"
+import { isAdditiveAggregate } from "@shared/schemas/workspace-query"
 import type { Chart } from "./series"
 
 const toggles = { summary: "最大、最小和平均值", anomaly: "标出异常值", share: "占比", cumulative: "累计" }
@@ -17,7 +18,7 @@ export function AnalysisSettings({ chart, query, update }: { chart: Chart; query
     }
     const timed = query.timeBucket?.as === chart.xField && chart.chartType !== "horizontalBar"
     const op = query.aggregates?.find((a) => a.as === chart.yField)?.fn
-    const additive = op === "sum" || op === "count"
+    const additive = isAdditiveAggregate(op)
     const supported = !chart.transforms?.length && !chart.series && !chart.splitBy &&
         ["line", "bar", "area", "horizontalBar"].includes(chart.chartType)
     if (!chart.analysis && !supported) return null

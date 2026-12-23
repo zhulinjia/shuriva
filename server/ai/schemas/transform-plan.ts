@@ -9,8 +9,6 @@ export const planTransformSchema = z.strictObject({
     output: transformSpecSchema.shape.output,
     existingIntent: z.enum(["full_replacement", "preserve_unknown"]).optional()
         .describe("已有脚本时必填。只有用户提供完整独立算法才是 full_replacement。沿用未知逻辑或局部变化填 preserve_unknown。"),
-    discardEvidence: z.string().trim().min(1).max(320).optional()
-        .describe("改变原有处理范围或返回类型时，逐字摘录用户明确放弃原逻辑的短语。用户要求保留时禁止填写。"),
 })
 
 export const writeTransformSchema = z.strictObject({

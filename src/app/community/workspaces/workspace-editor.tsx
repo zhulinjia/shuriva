@@ -6,7 +6,7 @@ import { ApiActionLauncher } from "./api-actions/launcher"
 import type { WorkspaceInputs } from "./workspace-inputs"
 import { useReportDirty, useReportPending } from "../use-report-dirty"
 import { datasourceListQuery } from "../queries"
-import { useLayoutEffect, useRef, useState } from "react"
+import { useRef, useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import { ConfirmDialog } from "@/components/common/confirm-dialog"
 import { WorkspaceSplitView } from "@/components/layout/workspace-split-view"
@@ -60,7 +60,13 @@ function useEditor(props: WorkspaceEditorProps) {
     const [using, setUsing] = useState(false)
     const sidebarCollapsed = using || sidebarView === "hidden"
     const toggleRef = useRef<HTMLButtonElement>(null)
-    const aiModel = useAiModelSelection(initialAiModel, !sidebarCollapsed)
+    const [resumed] = useState(() => {
+        if (saved) return props.inputs.readEditor(saved.id)
+        if (props.initialAnswer) return
+        const { thread, context, choice, sourceIds } = props.inputs.readCreation()
+        return thread && { thread, history: context?.history ?? [], choice, sourceIds }
+    })
+    const aiModel = useAiModelSelection(initialAiModel, !sidebarCollapsed, resumed?.choice)
     const sources = useQuery(datasourceListQuery)
     const session = useWorkspaceDraft(saved, initialDocument, onSaved)
     const scripts = useQuery({ ...sessionQuery, enabled: false }).data?.browserTransforms === true
@@ -82,11 +88,14 @@ function useEditor(props: WorkspaceEditorProps) {
         revision: session.revision,
         localRevision: session.localRevision,
         dirty,
-        initialAnswer: props.initialAnswer?.reply,
+        initialAnswer: props.initialAnswer,
         draft,
         sourceNames,
-        initialSourceIds,
-        aiModel: aiModel.providers.isSuccess && aiModel.providers.fetchStatus !== "paused" ? aiModel.current?.value : undefined,
+        initialSourceIds: initialSourceIds ?? resumed?.sourceIds,
+        resumed, choice: aiModel.choice, onForgetHistory: props.onForgetHistory,
+        aiModel: aiModel.issue ? undefined : aiModel.current?.value,
+        modelScope: aiModel.modelScope,
+        modelIssue: aiModel.issue,
         savingOrRefreshing: session.saving || session.refreshing || titleInput !== null,
         editingLocked: session.editingLocked,
         editBlocked,
@@ -95,25 +104,20 @@ function useEditor(props: WorkspaceEditorProps) {
         onChooseSources: () => setSetup("picker"),
     })
     const { busy } = assistant
-    const { onForgetHistory } = props
-    const historyInvalid = !!onForgetHistory && (
-        aiModel.choice === "reselect" || JSON.stringify(aiModel.choice?.model) !== JSON.stringify(initialAiModel)
-        || JSON.stringify(assistant.selectedIds) !== JSON.stringify(initialSourceIds)
-        || (sources.isSuccess && initialSourceIds?.some(id => !sourceNames.has(id)))
-    )
-    useLayoutEffect(() => {
-        if (historyInvalid) onForgetHistory?.()
-    }, [historyInvalid, onForgetHistory])
     useReportDirty(dirty || dialogDirty || titleChanged, onDirtyChange)
     useReportPending(session.saving || dialogPending, props.onPendingChange)
 
+    // Use the history refresh path only when no local changes would be replaced.
+    const readLatest = assistant.sidebar.diagnostic?.code === "workspace_revision_conflict" && session.savedId
+        && !dirty && !dialogDirty && titleInput === null && !session.editingLocked
+        ? () => session.readLatest(assistant.historyApplied, true) : undefined
     const controls = editorControls({
         draft, dirty, saved: !!saved, busy, using,
         editBlocked: !!editBlocked, editingLocked: session.editingLocked,
     }, session.applyEdit, assistant.documentEdited)
 
     return {
-        session, controls, entries, sourceNames, assistant, scripts, aiModel, editBlocked, using, setUsing,
+        session, controls, entries, sourceNames, assistant, scripts, aiModel, editBlocked, using, setUsing, readLatest,
         sidebarCollapsed, sidebarView, setSidebarView, toggleRef, titleInput, setTitleInput,
         setup, setSetup, setDialogPending, setDialogDirty, discardOpen, setDiscardOpen, overwriteOpen, setOverwriteOpen,
     }
@@ -216,7 +220,8 @@ export default function WorkspaceEditor(props: WorkspaceEditorProps) {
     const sidebar = (
         <LiveAiSidebar
             {...assistant.sidebar}
-            creationHistory={props.initialAnswer?.history}
+            onReadLatest={editor.readLatest}
+            onEditAfterError={editor.readLatest ? undefined : assistant.sidebar.onEditAfterError}
             promptOnly={sidebarView === "prompt" && !assistant.sidebar.error}
             onExpand={openAssistant}
             onCollapse={closeAssistant}
@@ -285,7 +290,7 @@ function WorkspaceEditorConfirmations({ discardOpen, overwriteOpen, setDiscardOp
                 open={discardOpen}
                 onOpenChange={setDiscardOpen}
                 title="放弃这次生成的工作台？"
-                description="当前草稿和对话会被丢弃，已保存的工作台不受影响。"
+                description="当前草稿会被丢弃，对话会保留在创建页。已保存的工作台不受影响。"
                 confirmLabel="放弃修改"
                 cancelLabel="继续编辑"
                 onConfirm={() => {

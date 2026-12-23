@@ -39,7 +39,7 @@ async function run(action: object, document = current) {
 }
 
 const add = { kind: "addView", targetId: "trend", chartType: "bar" }
-test("record titles survive replanning without renaming the table or disclosing private settings", async () => {
+test("a record view plan leaves the component title and private settings unchanged", async () => {
     const rows = { ...current.components[1], recordView: { kind: "cards", titleField: "day" },
         panel: { id: "summary", title: "概览", mode: "group", text: "private-note" } }
     const view = { kind: "list", titleField: "day" }
@@ -51,8 +51,8 @@ test("record titles survive replanning without renaming the table or disclosing 
             assert.deepEqual(prompt.components[0]?.recordView, rows.recordView)
             assert.doesNotMatch(JSON.stringify(prompt), /private-guard|private-note/)
             const change = { kind: "update", targetId: "rows", aspect: "recordView" }
-            if (!plans++) return toolCall("plan_workspace", { actions: [change, { kind: "rename", targetId: "rows", title: "日期" }] })
-            assert.equal(prompt.invalidPlan, "record_title")
+            plans++
+            assert.equal(prompt.invalidPlan, undefined)
             return toolCall("plan_workspace", { actions: [change] })
         },
         async request() {
@@ -64,22 +64,27 @@ test("record titles survive replanning without renaming the table or disclosing 
     const [block] = await assistant.turn(assistantInput({ current: document, datasourceIds: [id], instruction: "改成列表，标题沿用日期" }), turnOptions)
     assert.ok(block?.kind === "draft")
     assert.deepEqual(block.document.components, [{ ...rows, recordView: view }])
-    assert.equal(plans, 2)
+    assert.equal(plans, 1)
 })
 
-test("a retry cannot silently replace a requested record view with a table rename", async () => {
+test("a component title that equals an output field is not a record view instruction", async () => {
     const document = workspaceDocumentSchema.parse({ ...current, components: [
         { ...current.components[1], recordView: { kind: "cards", titleField: "day" } },
     ] })
-    const rename = { kind: "rename", targetId: "rows", title: "day" }
-    for (const initial of [[rename], [rename, { kind: "update", targetId: "rows", aspect: "recordView" }]]) {
+    for (const title of ["day", "total", "日期"]) {
         let tries = 0
         const assistant = new WorkspaceAssistant(source, () => ({
-            async planEdit() { return toolCall("plan_workspace", { actions: tries++ ? [rename] : initial }) },
-            async request() { throw Error("Ambiguous titles cannot produce a draft") },
+            async planEdit() {
+                tries++
+                return toolCall("plan_workspace", { actions: [{ kind: "rename", targetId: "rows", title }] })
+            },
+            async request() { throw Error("A component rename is already fully specified") },
         }))
-        const [block] = await assistant.turn(assistantInput({ current: document, datasourceIds: [id], instruction: "改成列表，标题用 day" }), turnOptions)
-        assert.equal(block?.kind, "question")
+        const instruction = "只改组件标题为 " + title
+        const [block] = await assistant.turn(assistantInput({ current: document, datasourceIds: [id], instruction }), turnOptions)
+        assert.equal(tries, 1)
+        assert.ok(block?.kind === "draft")
+        assert.deepEqual(block.document, { ...document, components: [{ ...document.components[0], title }] })
     }
 })
 
@@ -123,20 +128,23 @@ test("a row detail is compiled from the authorized primary key and preserves the
     assert.ok(combined.document.components.some(c => c.id === "bars" && c.type === "chart" && c.chartType === "bar"))
 })
 
-test("an already represented display from the ordinary tool path is not a new revision", async () => {
-    const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "other" }] }) },
+test("only an explicit addition plan permits adding a display with existing chart settings", async () => {
+    const submit = (action: object) => new WorkspaceAssistant(source, () => ({
+        async planEdit() { return toolCall("plan_workspace", { actions: [action] }) },
         async request() {
             const component = { ...current.components[0], id: "redundant" }
             return toolCall("propose_workspace", { mode: "operations", presentation: "live",
                 candidate: { operations: [{ type: "component.add", component }] } })
         },
-    }))
-    const [answer] = await assistant.turn(assistantInput({ current, datasourceIds: [id], instruction: "原图也保留" }), turnOptions)
-    assert.equal(answer?.kind, "text")
+    })).turn(assistantInput({ current, datasourceIds: [id], instruction: "原图也保留" }), turnOptions)
+    const [blocked] = await submit({ kind: "other" })
+    assert.ok(blocked?.kind === "question" && blocked.blocked === "validation")
+    const [answer] = await submit({ kind: "add", outputs: ["line"] })
+    assert.ok(answer?.kind === "draft")
+    assert.deepEqual(answer.document, { ...current, components: [...current.components, { ...current.components[0], id: "redundant" }] })
 })
 
-test("a request for both types only fills the gap, conflicting removal cannot delete the source", async () => {
+test("each submitted addView action creates a distinct component, conflicting removal cannot delete the source", async () => {
     const submit = async (actions: object[]) => {
         const assistant = new WorkspaceAssistant(source, () => ({
             async planEdit() { return toolCall("plan_workspace", { actions }) },
@@ -147,7 +155,7 @@ test("a request for both types only fills the gap, conflicting removal cannot de
     }
     const both = await submit([{ ...add, chartType: "line" }, add])
     assert.ok(both?.kind === "draft")
-    assert.deepEqual(both.document.components.map((item) => item.type === "chart" ? item.chartType : item.type), ["line", "bar", "table"])
+    assert.deepEqual(both.document.components.map((item) => item.type === "chart" ? item.chartType : item.type), ["line", "line", "bar", "table"])
     for (const action of [add, { ...add, kind: "changeView" }, { kind: "update", targetId: "trend", aspect: "query", queryChanges: { filters: true } }]) {
         assert.equal((await submit([action, { kind: "remove", targetId: "trend" }]))?.kind, "question")
     }
@@ -167,7 +175,7 @@ test("a planned addition cannot be silently redirected to a standalone query", a
     assert.equal(requests, 2)
 })
 
-test("another display preserves all queries and components, including private filters, then becomes idempotent", async () => {
+test("adding another display at any position preserves all queries, private filters and previously added views", async () => {
     for (const [position, index] of [[undefined, 1], ["start", 0], ["end", 2], ["before", 0]] as const) {
         const result = await run({ ...add, position })
         assert.ok(result?.kind === "draft" && result.document.version === 2)
@@ -177,7 +185,12 @@ test("another display preserves all queries and components, including private fi
         assert.ok(chart?.type === "chart" && chart.id !== "trend")
         assert.deepEqual(chart, { ...current.components[0], id: chart.id, chartType: "bar", title: "统计（柱状图）" })
         assert.deepEqual(next.components.filter((c) => c.id !== chart.id), current.components)
-        assert.equal((await run(add, next))?.kind, "text")
+        const again = await run({ ...add, title: "对照" }, next)
+        assert.ok(again?.kind === "draft")
+        const repeat = again.document.components.find(c => c.title === "对照")
+        assert.ok(repeat && repeat.id !== chart.id)
+        assert.deepEqual(again.document.components.filter(c => c.id !== repeat.id), next.components)
+        assert.deepEqual(again.document.queries, current.queries)
     }
 })
 
@@ -229,7 +242,10 @@ test("a legal edit that replaces a chart instead of adding one is repaired once,
         if (corrected) {
             assert.ok(result?.kind === "draft")
             assert.deepEqual(result.document.components, [...current.components, extra])
-        } else assert.equal(result?.kind, "question")
+        } else {
+            assert.ok(result?.kind === "question" && result.blocked === "validation")
+            assert.match(result.text, /编辑计划|修改范围/)
+        }
     }
 })
 

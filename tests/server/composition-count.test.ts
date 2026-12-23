@@ -4,7 +4,7 @@ import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const datasourceId = randomUUID()
 const rows = {
@@ -30,7 +30,7 @@ const clear = "将订单数改为销售，清空卡片筛选"
 const renamed = { ...card, title: rename.title }
 const patch = (componentId: string, filters: object[] | null) => ({ type: "component.update", componentId, changes: { filters } })
 
-async function turn(instruction: string, actions: object[], operations: object[], correction?: object[], document = current) {
+async function turn(instruction: string, actions: object[], operations: object[], correction?: object[], document = current, confirm = false) {
     const before = structuredClone(document)
     let requests = 0
     const privateValues = /private-guard|"value":(?:732851|852137)/
@@ -51,10 +51,18 @@ async function turn(instruction: string, actions: object[], operations: object[]
     }))
     // A normal chat turn has no selected component. Only the planned filter change identifies the card.
     try {
-        const blocks = await assistant.turn(assistantInput({ current: document, instruction, datasourceIds: [datasourceId] }), turnOptions)
+        const input = assistantInput({ current: document, instruction, datasourceIds: [datasourceId] })
+        const blocks = await assistant.turn(input, turnOptions)
         assert.equal(blocks.length, 1)
         assert.equal(requests, correction ? 2 : 1)
-        return blocks[0]
+        if (!confirm || blocks[0]?.kind === "draft") return blocks[0]
+        const q = assertClarification(blocks)
+        assert.match(q.text, /已保存/)
+        assert.doesNotMatch(q.text, privateValues)
+        requests = 0
+        const [accepted] = await assistant.turn({ ...input, requestId: randomUUID(), instruction: q.options[0]!.label,
+            continuation: { goal: instruction, choices: q.options, choicesRef: q.choicesRef } }, turnOptions)
+        return accepted
     } finally {
         assert.deepEqual(document, before)
         assert.ok(requests > 0)
@@ -62,7 +70,7 @@ async function turn(instruction: string, actions: object[], operations: object[]
 }
 
 async function run(instruction: string, actions: object[], operations: object[], correction?: object[]) {
-    const block = await turn(instruction, actions, operations, correction)
+    const block = await turn(instruction, actions, operations, correction, current, true)
     assert.ok(block?.kind === "draft" && block.mode === "edit")
     return block.document
 }
@@ -103,25 +111,25 @@ test("repeating the exact record view returns a no-op message without a draft or
 })
 
 test("a model plan alone cannot authorize dropping a private count filter", async () => {
-    await assert.rejects(run("将订单数改为销售，保留原筛选", [rename, change], [patch(card.id, null)]), {
-        reason: "ai_invalid_workspace",
-    })
+    assertClarification([(await turn("将订单数改为销售，保留原筛选", [rename, change], [patch(card.id, null)]))!])
+
 })
 
 test("a planned clear cannot remove the peer's filter instead of or alongside the target", async () => {
     const wrong = patch(peer.id, null)
     for (const operations of [[wrong], [patch(card.id, null), wrong]]) {
-        await assert.rejects(run(clear, [rename, change], operations), { reason: "ai_invalid_workspace" })
+        assertClarification([(await turn(clear, [rename, change], operations))!])
     }
 })
 
 test("identifying a count filter owner does not narrow binding validation of a simultaneous table update", async () => {
     const actions = [rename, change, { kind: "update", targetId: table.id, aspect: "controls" }]
     const control = { id: "amountFilter", field: "amount", label: "金额", operator: "eq", valueType: "integer" }
-    const apply = (valueType: string) => run(clear + "，给订单明细加金额筛选", actions, [
+    const apply = (valueType: string, field = "amount") => turn(clear + "，给订单明细加金额筛选", actions, [
         patch(card.id, null),
-        { type: "component.update", componentId: table.id, changes: { controls: [{ ...control, valueType }] } },
-    ])
-    assert.deepEqual(await apply("integer"), { ...current, components: [renamed, peer, { ...table, controls: [control] }] })
-    await assert.rejects(apply("text"), { reason: "ai_invalid_workspace" })
+        { type: "component.update", componentId: table.id, changes: { controls: [{ ...control, valueType, field }] } },
+    ], undefined, current, field === "amount")
+    assert.deepEqual(assertDraft([(await apply("integer"))!]), { ...current, components: [renamed, peer, { ...table, controls: [control] }] })
+    assert.deepEqual(assertDraft([(await apply("text"))!]), { ...current, components: [renamed, peer, { ...table, controls: [control] }] })
+    assertClarification([(await apply("text", "unseen"))!])
 })

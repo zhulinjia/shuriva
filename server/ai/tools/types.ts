@@ -2,6 +2,7 @@ import type { ReadAction } from "../../actions/read-catalog.js"
 import type { ApiActionDefinition } from "../../../shared/schemas/api-action.js"
 import type { Tool } from "ai"
 import type { ToolContract } from "./declarations.js"
+import type { EditPlan } from "../schemas/edit-plan.js"
 import type { z } from "zod"
 import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
 import type { DatasourceColumn, DatasourceTable } from "../../../shared/schemas/datasource-metadata.js"
@@ -22,11 +23,12 @@ export type WorkspaceToolError =
 
 export type WorkspaceToolResult<T> =
     | { ok: true; data: T }
-    | { ok: false; code: WorkspaceToolError; message: string; issues?: readonly WorkspaceDraftIssue[] }
+    | { ok: false; code: WorkspaceToolError; message: string; issues?: readonly WorkspaceDraftIssue[]; validation?: import("../validation-feedback.js").Feedback[] }
 
 export type ToolStep = {
     target: "new" | "edit" | "insert" | "count"
     evidence: ReadonlySet<"workspace" | "dataset" | "apiAction">
+    editPlan?: EditPlan
     repairMode?: string
     defaults?: { sourceId?: string; tableName?: string }
 }
@@ -61,17 +63,26 @@ export type WorkspaceToolDataset = {
 }
 
 export type WorkspaceDraftIssue = {
+    /** Bound to the signed choice, never exposed as a model argument. */
+    filterApproval?: string
+    controlConstraint?: "operator" | "unsupported" | "default" | "uuid" | "enum"
     rule?: import("../../../shared/schemas/assistant-trace.js").DraftRule
     repairable?: true
+    /** Server-owned validation text only. Never include it in model repair inputs. */
+    parameterIssue?: true
     missingPages?: { sourceId: string; tableName: string; cursor: number }[]
     options?: { label: string }[]
-    code: "invalid_document" | "invalid_filter" | "invalid_binding" | "unconfirmed_filter_value" | "unconfirmed_query_value"
+    code: "invalid_document" | "invalid_filter" | "invalid_binding" | "unconfirmed_query_value"
     path: readonly (string | number)[]
     message: string
 }
 
 export type WorkspaceToolContext = {
+    /** Server-selected destination. The model cannot set or redirect an append target. */
+    appendTo?(): import("../../../shared/schemas/workspace.js").WorkspaceDocument | undefined
+    task?: import("../workspace-task.js").WorkspaceTask
     selectedSourceId?: string
+    visibleQueries?: readonly import("../../../shared/schemas/workspace.js").WorkspaceQuery[]
     apiActions?: readonly (ApiActionDefinition & { datasourceId: string })[]
     recordApiAction?(datasourceId: string, operationId: string, revision: string): void
     sources: readonly WorkspaceToolSource[]

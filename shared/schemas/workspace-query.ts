@@ -25,11 +25,23 @@ export const filterSchema = z
 
 export const fixedFiltersSchema = z.array(filterSchema).max(WORKSPACE_QUERY_FILTER_LIMIT)
 export const workspaceAggregateFunctions = ["sum", "avg", "count", "countDistinct", "min", "max"] as const
-const aggregateSchema = z.strictObject({
+export const fieldAggregateSchema = z.strictObject({
     fn: z.enum(workspaceAggregateFunctions),
     field: identifier.describe("源字段或已确认的关联字段别名。count 统计非空值数量，countDistinct 统计该字段去重后的非空值数量。"),
     as: identifier,
 })
+const aggregateSchema = z.discriminatedUnion("fn", [
+    fieldAggregateSchema,
+    z.strictObject({
+        fn: z.literal("countRows").describe("统计行数，包含字段为空的行。"),
+        field: z.literal("*"),
+        as: identifier,
+    }),
+])
+
+export function isAdditiveAggregate(fn: z.infer<typeof aggregateSchema>["fn"] | undefined) {
+    return fn === "sum" || fn === "count" || fn === "countRows"
+}
 
 const storedQuerySchema = z
     .object({

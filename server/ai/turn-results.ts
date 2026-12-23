@@ -1,5 +1,5 @@
 import type { z } from "zod"
-import type { AssistantBlock, EvidenceBlock } from "../../shared/schemas/assistant-turn.js"
+import { MAX_ASSISTANT_BLOCKS, type AssistantBlock, type EvidenceBlock } from "../../shared/schemas/assistant-turn.js"
 import type { CandidateBlock } from "./candidates.js"
 import { aiFailure } from "./failure.js"
 import { ServiceError } from "../errors.js"
@@ -19,16 +19,17 @@ export class TurnResults {
         return Array.from(this.#items.values(), ({ observation }) => observation)
     }
 
-    // A new preview has exactly one server-owned candidate. Narrative and evidence
+    // A preview has exactly one server-owned candidate. Narrative and evidence
     // are optional. Never let an invented citation supply content or replace it.
     deliver(blocks: z.infer<typeof finishTurnSchema>["blocks"], accepted?: CandidateBlock): AssistantBlock[] {
+        const output = this.expand(blocks, accepted)
+        if (output.length > MAX_ASSISTANT_BLOCKS) throw aiFailure("ai_invalid_response")
+        return output
+    }
+
+    private expand(blocks: z.infer<typeof finishTurnSchema>["blocks"], accepted?: CandidateBlock): AssistantBlock[] {
         const question = blocks.find(b => b.kind === "question")
         if (!accepted && !question) return this.finish(blocks)
-        if (accepted && accepted.mode !== "create") {
-            const output = this.finish(blocks)
-            if (!output.includes(accepted)) throw aiFailure("ai_invalid_reference")
-            return output
-        }
         if (accepted) blocks = blocks.filter(b => b.kind !== "question")
         try {
             const output = this.finish(blocks)

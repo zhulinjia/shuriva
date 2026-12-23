@@ -59,6 +59,10 @@ const noTools = async () => { throw new Error("An isolated editor proposal must 
 test("DeepSeek plans with scoped handles and writes using output names, repair never receives the previous candidate", async (t) => {
     enable(t)
     const tickets = new TransformTickets()
+    const period = { field: "posted", range: { type: "fixed", from: "1997-11-15", to: "1997-11-16" } }
+    const dated = workspaceDocumentSchema.parse({ ...current, components: [{ ...table, title: "Ledger 1997-11-15", period,
+        columns: [...table.columns, { field: "name", label: "Name 1997-11-16" }] }, detail] })
+    const input = assistantInput({ current: dated, datasourceIds: [datasourceId], instruction })
     const bodies: string[] = []
     const plans: Planner[] = []
     t.mock.method(globalThis, "fetch", async (_url: RequestInfo | URL, init: RequestInit) => {
@@ -78,7 +82,7 @@ test("DeepSeek plans with scoped handles and writes using output names, repair n
         assert.equal(prompt.purpose, "write_transform")
         assert.deepEqual(tools, ["write_transform"])
         assert.deepEqual(prompt.inputs, [
-            { name: "email", type: "text", label: "邮箱" }, { name: "name", type: "text" }, { name: "visible", type: "text" },
+            { name: "email", type: "text", label: "邮箱" }, { name: "name", type: "text", label: "指定时段" }, { name: "visible", type: "text" },
         ])
         const guidance = body.tools[0].function.description
         assert.match(guidance, /按 name/)
@@ -89,7 +93,9 @@ test("DeepSeek plans with scoped handles and writes using output names, repair n
         assert.doesNotMatch(raw, /private-first-candidate|private-replacement|accounts-table|private-filter|private-label|private-key/)
         return Response.json(chatToolReply({ source: prompt.diagnostic ? second : source }, "write_transform"))
     })
-    const assistant = new WorkspaceAssistant(sources, () => new ConfiguredWorkspaceModel({
+    const datedSources = { ...sources, describe: async () => ({ ...await sources.describe(),
+        tables: [{ name: "accounts", columns: [...columns, { name: "posted", type: "DATE" }] }] }) }
+    const assistant = new WorkspaceAssistant(datedSources, () => new ConfiguredWorkspaceModel({
         provider: "deepseek", apiKey: "local-only", model: "deepseek-chat", baseUrl: "https://local.invalid",
     }), { transformTickets: tickets })
     let proposal: TransformProposal | undefined
@@ -114,7 +120,7 @@ test("DeepSeek plans with scoped handles and writes using output names, repair n
     assert.deepEqual(repaired.candidate.spec, proposal.candidate.spec)
     assert.equal(repaired.candidate.componentId, proposal.candidate.componentId)
     assert.equal(bodies.length, 3)
-    assert.ok(bodies.every((body) => !/private-filter|private-label|private-key|local-only/.test(body)))
+    assert.ok(bodies.every((body) => !/private-filter|private-label|private-key|local-only|1997-11-1[56]/.test(body)))
     assert.match(bodies[2]!, /syntax_invalid/)
     await assert.rejects(tickets.repair(request, actor, new AbortController().signal))
     await assert.rejects(tickets.repair({ ...request, ref: repaired.ref }, actor, new AbortController().signal))
@@ -144,6 +150,79 @@ test("without negotiation, candidate receiver, both switches or an authorized ta
     }
 })
 
+test("native private tools reject invalid arguments inside their private context", async t => {
+    enable(t)
+    const calls = new Map<string, number>()
+    t.mock.method(globalThis, "fetch", async (_url: RequestInfo | URL, init: RequestInit) => {
+        const body = String(init.body)
+        assert.doesNotMatch(body, /private-unused-value/)
+        const name = body.includes('"name":"plan_transform"') ? "plan_transform" : "propose_business_rule"
+        calls.set(name, (calls.get(name) ?? 0) + 1)
+        return Response.json(chatToolReply({ source: "private-unused-value" }, name))
+    })
+    const assistant = new WorkspaceAssistant(sources, () => new ConfiguredWorkspaceModel({
+        provider: "deepseek", apiKey: "local-only", model: "deepseek-chat", baseUrl: "https://local.invalid",
+    }), { transformTickets: new TransformTickets() })
+    const creation = assistantInput({ instruction: "给字段增加业务说明", datasourceIds: [datasourceId] })
+    for (const task of [input, creation]) {
+        const [question] = await assistant.turn(task, { ...options, onProposal: () => assert.fail("unexpected proposal") })
+        assert.ok(question?.kind === "question" && question.privateContext && question.choicesRef,
+            JSON.stringify({ surface: task.surface, kind: question?.kind, text: question?.kind === "question" ? question.text : undefined }))
+        assert.doesNotMatch(question.text, /private-unused-value/)
+    }
+    assert.ok((calls.get("plan_transform") ?? 0) >= 2)
+    assert.ok((calls.get("propose_business_rule") ?? 0) >= 1)
+})
+
+test("native script planning and generation use precise private feedback without replaying rejected code", async t => {
+    enable(t)
+    const requests: string[] = []
+    t.mock.method(globalThis, "fetch", async (_url: RequestInfo | URL, init: RequestInit) => {
+        const raw = String(init.body)
+        assert.doesNotMatch(raw, /private-|bad-ref_/)
+        const body = JSON.parse(raw)
+        const prompt = JSON.parse(body.messages.at(-1).content)
+        requests.push(prompt.purpose)
+        if (prompt.purpose === "edit_plan") {
+            if (requests.length === 1) return Response.json(chatToolReply({ targetRef: "bad-ref_", scope: "row", output: "text" }, "plan_transform"))
+            assert.deepEqual(prompt.validation[0].path, ["targetRef"])
+            return Response.json(chatToolReply({ targetRef: ref(prompt, "email"), scope: "row", output: "text" }, "plan_transform"))
+        }
+        assert.equal(prompt.purpose, "write_transform")
+        assert.deepEqual(body.tools.map((tool: { function: { name: string } }) => tool.function.name), ["write_transform"])
+        if (requests.length === 3) return Response.json(chatToolReply({ source: "private-code\0" }, "write_transform"))
+        assert.deepEqual(prompt.validation[0].path, ["source"])
+        return Response.json(chatToolReply({ source }, "write_transform"))
+    })
+    const assistant = new WorkspaceAssistant(sources, () => new ConfiguredWorkspaceModel({
+        provider: "deepseek", apiKey: "local-only", model: "deepseek-chat", baseUrl: "https://local.invalid",
+    }), { transformTickets: new TransformTickets() })
+    let proposal: TransformProposal | undefined
+    const [block] = await assistant.turn(input, { ...options, onProposal: value => { proposal = value } })
+    assert.deepEqual(requests, ["edit_plan", "edit_plan", "write_transform", "write_transform"])
+    assert.equal(proposal?.candidate.spec.target, "email")
+    assert.equal(proposal?.candidate.source, source)
+    assert.ok(block?.kind === "text" && block.privateContext)
+})
+
+test("a script correction cannot switch away from the first valid target", async t => {
+    enable(t)
+    let calls = 0
+    const assistant = new WorkspaceAssistant(sources, () => ({
+        request: noTools,
+        async planEdit(context) {
+            const prompt = context as Planner
+            assert.equal(prompt.purpose, "edit_plan")
+            calls++
+            return toolCall("plan_transform", { targetRef: ref(prompt, calls === 1 ? "email" : "name"),
+                scope: "row", output: calls === 1 ? "number" : "text" })
+        },
+    }), { transformTickets: new TransformTickets() })
+    const [question] = await assistant.turn(input, { ...options, onProposal: () => assert.fail("unexpected candidate") })
+    assert.ok(question?.kind === "question" && question.privateContext)
+    assert.equal(calls, 2)
+})
+
 test("invalid targets or model-supplied input lists fail before writing any source", async (t) => {
     enable(t)
     const attempts = [
@@ -161,11 +240,14 @@ test("invalid targets or model-supplied input lists fail before writing any sour
             async planEdit(context) {
                 calls++
                 const p = context as Planner
+                assert.equal(p.purpose, "edit_plan")
+                if (calls > 1) assert.ok("validation" in p)
                 return toolCall("plan_transform", { targetRef: ref(p, "email"), scope: "row", output: "text", ...unsafe(p) })
             },
         }), { transformTickets: new TransformTickets() })
-        await assert.rejects(assistant.turn(input, { ...options, onProposal: () => assert.fail("unexpected candidate") }))
-        assert.equal(calls, 1)
+        const [question] = await assistant.turn(input, { ...options, onProposal: () => assert.fail("unexpected candidate") })
+        assert.ok(question?.kind === "question" && question.privateContext && question.choicesRef)
+        assert.equal(calls, 2)
     }
 })
 
@@ -357,6 +439,7 @@ test("chart proposals can read the full query by name but cannot target non-axis
                     return toolCall("plan_transform", { targetRef: ref(p, target), scope: "page", output: "number" })
                 }
                 const prompt = context as { purpose: string; inputs: { name: string }[] }
+                assert.equal(target, "signupCount")
                 assert.equal(prompt.purpose, "write_transform")
                 assert.deepEqual(prompt.inputs.map((input) => input.name), fields)
                 assert.ok(prompt.inputs.every((input) => !("slot" in input)))
@@ -370,8 +453,9 @@ test("chart proposals can read the full query by name but cannot target non-axis
             assert.equal(calls, 2)
             assert.deepEqual(proposal?.candidate.spec, { version: 1, kind: "browser-js", target, scope: "page", output: "number" })
         } else {
-            await assert.rejects(response)
-            assert.equal(calls, 1)
+            const [question] = await response
+            assert.ok(question?.kind === "question" && question.privateContext && question.choicesRef)
+            assert.equal(calls, 2)
             assert.equal(proposal, undefined)
         }
     }
@@ -458,7 +542,7 @@ test("a complete replacement in the same scope uses current fields without askin
     }
 })
 
-test("a partial follow-up cannot silently change the previously approved row scope", async (t) => {
+test("a replacement proposal follows structured intent and never changes the approved row scope", async (t) => {
     enable(t)
     const document = structuredClone(current)
     const component = document.components[0]!
@@ -469,7 +553,7 @@ test("a partial follow-up cannot silently change the previously approved row sco
         bindingFingerprint: transformFingerprint(component, query, spec, "sqlite", resolveQueryTable(query, tables, "sqlite")) }
     component.transforms = [binding]
     const editor = { kind: "saved" as const, document, localRevision: 0, workspaceId: randomUUID(), revision: 1 }
-    for (const discardEvidence of [undefined, "杜撰的同意", "完整替换旧逻辑"]) {
+    for (const existingIntent of [undefined, "preserve_unknown", "full_replacement"]) {
         let generated = 0
         let offered = 0
         const assistant = new WorkspaceAssistant(sources, () => ({
@@ -479,19 +563,19 @@ test("a partial follow-up cannot silently change the previously approved row sco
                 if (p.purpose === "edit_plan") {
                     assert.ok(!JSON.stringify(p).includes(binding.digest))
                     return toolCall("plan_transform", { targetRef: ref(p, "email"), output: "text", scope: "value",
-                        existingIntent: "full_replacement", discardEvidence })
+                        existingIntent })
                 }
                 generated++
                 return toolCall("write_transform", { source })
             },
         }), { transformTickets: new TransformTickets() })
-        const approved = discardEvidence === "完整替换旧逻辑"
-        const blocks = await assistant.turn({ ...input, editor, instruction: approved
-            ? "完整替换旧逻辑，只显示邮箱前两位" : "只把空值显示成暂无，其余照旧" },
-        { ...options, onProposal: () => { offered++ } })
-        assert.equal(blocks[0]?.kind, approved ? "text" : "question")
-        assert.equal(generated, Number(approved))
-        assert.equal(offered, Number(approved))
+        const replace = existingIntent === "full_replacement"
+        const blocks = await assistant.turn({ ...input, editor, instruction: "只显示邮箱前两位" },
+            { ...options, onProposal: () => { offered++ } })
+        assert.equal(blocks[0]?.kind, replace ? "text" : "question")
+        assert.equal(generated, Number(replace))
+        assert.equal(offered, Number(replace))
+        assert.deepEqual(component.transforms, [binding])
     }
 })
 

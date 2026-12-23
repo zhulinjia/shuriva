@@ -80,9 +80,12 @@ test("the workflow prompt advertises just the registered tools and reserves actu
     const system = messages.find(({ role }) => role === "system")!.content
     assert.equal(system, markdown.trim())
     assert.match(system, /工作流程/)
-    assert.doesNotMatch(system, /fixture_info|candidateSchemas":|test-key|query_dataset|propose_workspace|periods?|支付订单|最近\s*7\s*天/)
+    assert.doesNotMatch(system, /requirements|reviewed:true/)
+    assert.match(system, /重新规划/)
+    assert.match(system, /validation.*path.*reason/)
+    assert.doesNotMatch(system, /fixture_info|candidateSchemas":|test-key|query_dataset|propose_workspace|\bperiods?\b|支付订单|最近\s*7\s*天/)
     const planner = await readFile(new URL("../../server/ai/prompts/edit-plan.md", import.meta.url), "utf8")
-    assert.doesNotMatch(planner, /query_dataset|describe_dataset|get_business_rules|periods?|支付订单/)
+    assert.doesNotMatch(planner, /query_dataset|describe_dataset|get_business_rules|\bperiods?\b|支付订单/)
     const { toolCatalog, finish, ...requestContext } = JSON.parse(messages.find(({ role }) => role === "user")!.content)
     assert.deepEqual(toolCatalog.map((item: { name: string }) => item.name), ["fixture_info"])
     assert.ok(finish)
@@ -121,10 +124,10 @@ test("DeepSeek metadata reads are deduplicated and run serially, mixed calls nev
         ...[read("unknown", {}), read("finish_turn", { blocks: [{ kind: "text", text: "提前结束" }] }),
             read("query_dataset", { sourceId: id, tableName: "a", mode: "count" }),
             read("propose_workspace", { mode: "create", candidate: {} }), read("describe_dataset", {})]
-            .map((invalid) => batch(describe("a"), invalid)),
+            .flatMap((invalid) => [batch(describe("a"), invalid), batch(describe("a"), invalid)]),
         chatToolReply({ sourceId: id, tableName: "a" }, "describe_dataset"),
         chatToolReply({ sourceId: id, tableName: "a", mode: "count", title: "x".repeat(160) }, "query_dataset"),
-        chatToolReply({ sourceId: id, tableName: "a", mode: "count", title: "记录数" }, "query_dataset"),
+        chatToolReply({ fix1: "记录数" }, "repair_workspace"),
     ]
     const requests: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
@@ -143,11 +146,53 @@ test("DeepSeek metadata reads are deduplicated and run serially, mixed calls nev
     assert.equal((await run())[0]?.kind, "question")
     assert.deepEqual(events.splice(0), ["describe_dataset", "describe_dataset"])
     assert.deepEqual(JSON.parse(requests[1]!).results.map((result: { data: { name: string } }) => result.data.name), ["a", "b"])
-    for (let i = 0; i < 5; i++) await assert.rejects(run(), { reason: "ai_invalid_tool_call" })
+    for (let i = 0; i < 5; i++) {
+        assert.equal((await run())[0]?.kind, "question")
+        assert.ok(JSON.parse(requests.at(-1)!).invalidStep)
+    }
     assert.deepEqual(events, [])
-    assert.equal((await run())[0]?.kind, "draft")
-    assert.equal(JSON.parse(requests.at(-1)!).queryCorrection, "invalid_arguments")
+    const [corrected] = await run()
+    assert.ok(corrected?.kind === "draft")
+    assert.equal(corrected.document.components[0]?.title, "记录数")
+    assert.equal(corrected.document.queries[0]?.table, "a")
+    const { validation } = JSON.parse(requests.at(-1)!)
+    assert.deepEqual(validation[0].path, ["title"])
+    assert.match(validation[0].reason, /120/)
+    assert.ok(!requests.at(-1)!.includes("x".repeat(160)))
     assert.equal(replies.length, 0)
+})
+
+test("a native query with conflicting arguments is corrected before execution, with no rejected arguments replayed", async t => {
+    const id = randomUUID()
+    const target = { sourceId: id, tableName: "people" }
+    const replies = [
+        chatToolReply(target, "describe_dataset"),
+        chatToolReply({ ...target, mode: "count", title: "rejected-marker", measure: { fn: "sum", field: "id" } }, "query_dataset"),
+        chatToolReply({ ...target, mode: "count", title: "rejected-marker" }, "query_dataset"),
+    ]
+    const sent: string[] = []
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+        sent.push(JSON.parse(String(init.body)).messages.at(-1).content)
+        return Response.json(replies.shift())
+    })
+    const assistant = new WorkspaceAssistant({
+        getPublic: () => ({ id, name: "测试", engine: "sqlite" }), isScopeCurrent: () => true,
+        describe: async () => ({ preferences: emptyDatasourcePreferences(), warnings: [],
+            tables: [{ name: target.tableName, columns: [{ name: "id", type: "INTEGER" }] }] }),
+    }, () => new ConfiguredWorkspaceModel({ ...config, provider: "deepseek" }))
+    const events: string[] = []
+    const [draft] = await assistant.turn(assistantInput({ datasourceIds: [id], instruction: "统计全部人数" }), {
+        ...turnOptions, onToolEvent: event => events.push(event.tool),
+    })
+    assert.equal(sent.length, 3)
+    const { validation } = JSON.parse(sent[2]!)
+    assert.equal(validation[0].code, "custom")
+    assert.deepEqual(validation[0].path, ["measure"])
+    assert.doesNotMatch(sent[2]!, /rejected-marker/)
+    assert.deepEqual(events, ["describe_dataset", "query_dataset", "query_dataset"])
+    assert.ok(draft?.kind === "draft")
+    assert.equal(draft.document.components[0]?.title, "rejected-marker")
+    assert.deepEqual(draft.document.queries[0]?.filters, [])
 })
 
 test("DeepSeek native tools bind omissions and request only a rejected property without resending the proposal", async t => {
@@ -158,10 +203,11 @@ test("DeepSeek native tools bind omissions and request only a rejected property 
     ] as const
     const replies = [
         chatToolReply({}, "describe_dataset"),
+        chatToolReply({ category: "component" }, "list_workspace_capabilities"),
         chatToolReply({ mode: "create", candidate: {
             version: 2, description: "private-proposal-marker", queries: [{}],
             components: ranges.map((range, index) => ({
-                type: "count", period: { range }, layout: { width: index === 1 ? 3 : "quarter" },
+                type: "count", period: { field: "created_at", range }, layout: { width: index === 1 ? 3 : "quarter" },
             })),
         } }, "propose_workspace"),
         chatToolReply({ fix1: "quarter" }, "repair_workspace"),
@@ -181,11 +227,10 @@ test("DeepSeek native tools bind omissions and request only a rejected property 
         datasourceIds: [id], instruction: "显示今天、昨天、最近7天、最近30天的订单统计",
     }), turnOptions)
     assert.ok(draft?.kind === "draft")
-    assert.equal(requests.length, 3)
+    assert.equal(requests.length, 4)
     assert.doesNotMatch(requests.join(""), /private-proposal-marker/)
-    const { tools } = JSON.parse(requests[2]!)
-    assert.equal(tools.length, 1)
-    assert.equal(tools[0].function.name, "repair_workspace")
+    const { tools } = JSON.parse(requests[3]!)
+    assert.deepEqual(tools.map((item: { function: { name: string } }) => item.function.name), ["repair_workspace", "replan", "finish_turn"])
     assert.match(tools[0].function.parameters.properties.fix1.description, /components\.1\.layout\.width/)
     assert.deepEqual(draft.document.components.map(c => c.type === "count" && c.period?.range), ranges)
     assert.ok(draft.document.components.every(c => c.layout?.width === "quarter"))
@@ -227,7 +272,7 @@ test("a missing structured step gets one bounded reminder without replaying the 
     assert.equal(block?.kind, "text")
     assert.equal(requests.length, 2)
     assert.equal(JSON.parse(JSON.parse(requests[1]!).messages[1].content).missingStep, true)
-    await assert.rejects(assistant.turn(input, turnOptions), { reason: "ai_invalid_tool_call" })
+    assert.equal((await assistant.turn(input, turnOptions))[0]?.kind, "question")
     assert.equal(requests.length, 4)
     assert.ok(!requests.join("").includes(marker))
 })

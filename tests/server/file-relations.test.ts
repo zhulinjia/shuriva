@@ -15,7 +15,7 @@ import { buildAiMetadata } from "../../server/datasources/ai-metadata.js"
 import { assertFileRelations, previewFileRelation } from "../../server/datasources/files/relations.js"
 import { fileDatasourcePath } from "../../server/datasources/files/snapshot.js"
 import { validateWorkspaceBindings } from "../../server/workspaces/runtime-validation.js"
-import { assistantInput, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, turnOptions } from "../fixtures/assistant-input.js"
 import { createFixture, tablePreview, WRITE_HEADERS } from "./fixture.js"
 
 const relation = {
@@ -144,19 +144,21 @@ test("only confirmed same-source file relationships execute and remain valid acr
             assert.ok(!JSON.stringify(context).includes("amount"))
             if (results.length < 2) return { kind: "call", tool: "describe_dataset",
                 args: { sourceId: id, tableName: results.length ? "customers" : "orders" } }
-            assert.equal(results.length, 2)
+            if (results.length === 2) return { kind: "call", tool: "list_workspace_capabilities", args: { category: "component" } }
+            assert.equal(results.length, 3)
             return { kind: "call", tool: "propose_workspace", args: { mode: "create",
                 candidate: { ...document, queries: [{ ...collision, orderBy: undefined }] } } }
         },
     }))
-    await assert.rejects(restricted.turn(assistantInput({ datasourceIds: [id], instruction: "展示客户名称" }), turnOptions),
-        { reason: "ai_invalid_workspace" })
+    assertClarification(await restricted.turn(assistantInput({ datasourceIds: [id], instruction: "展示客户名称" }), turnOptions))
+
     const generate = async (changeSnapshot: boolean) => {
         const steps = [
             { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "orders" } },
             { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "customers" } },
+            { kind: "call", tool: "list_workspace_capabilities", args: { category: "component" } },
             { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate: document } },
-            { kind: "finish", blocks: [{ kind: "draft", ref: "r3" }] },
+            { kind: "finish", blocks: [{ kind: "draft", ref: "r4" }] },
         ]
         let calls = 0
         const assistant = new WorkspaceAssistant(sources, () => ({
@@ -175,7 +177,7 @@ test("only confirmed same-source file relationships execute and remain valid acr
         try {
             return await assistant.turn(assistantInput({ datasourceIds: [id], instruction: "订单表显示客户名称" }), turnOptions)
         } finally {
-            assert.equal(calls, changeSnapshot ? 2 : 4)
+            assert.equal(calls, changeSnapshot ? 2 : 5)
         }
     }
     assert.deepEqual(await generate(false), [{ kind: "draft", mode: "create", document }])

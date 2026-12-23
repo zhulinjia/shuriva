@@ -5,7 +5,7 @@ import type { ApiComponentRequest, ApiPageResult } from "@shared/schemas/api-wor
 import { readApiComponent } from "@/services/api/api-workspace"
 import { ApiError } from "@/services/api/http"
 import { clearWorkspaceSelections, onWorkspaceResultsReset, workspaceListQuery } from "../../queries"
-import { getQueryFailure, type QueryContext } from "./use-workspace-component"
+import { getQueryFailure, invalidatesSource, type QueryContext } from "./use-workspace-component"
 
 type Read = {
     request: ApiComponentRequest
@@ -55,7 +55,8 @@ export function useApiPage(context: QueryContext, componentId: string, capabilit
                     if (problem.code === "workspace_revision_conflict") {
                         void client.invalidateQueries({ queryKey: workspaceListQuery.queryKey })
                     }
-                    if ([401, 403, 404, 409].includes(problem.status)) clearWorkspaceSelections(client, datasourceId)
+                    if (invalidatesSource(problem)) clearWorkspaceSelections(client, datasourceId, "source")
+                    else if ([401, 404, 409].includes(problem.status)) clearWorkspaceSelections(client, datasourceId)
                 }
                 display(undefined)
                 fail(problem)

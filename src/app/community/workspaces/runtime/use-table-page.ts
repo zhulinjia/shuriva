@@ -110,7 +110,7 @@ export function useTablePage(context: QueryContext, componentId: string, params:
             ...(initial && { ...blank, status: "loading" as const, pending: true }),
             retained: Boolean(previous),
             ...(previous && {
-                rows: previous.rows, defaultHidden: previous.defaultHidden, disabledFields: previous.disabledFields,
+                rows: previous.rows, defaultHidden: previous.defaultHidden, filterOptions: previous.filterOptions, disabledFields: previous.disabledFields,
                 hasMore: previous.hasMore, updatedAt: previous.updatedAt, versionDisplay: previous.versionDisplay, transforms: previous.transforms,
                 pending: result.pending || emptyPage, refreshing: result.refreshing || emptyPage,
                 failure: result.pending ? undefined : result.failure,

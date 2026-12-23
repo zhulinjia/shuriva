@@ -8,10 +8,9 @@ import { DatasourceService } from "../../server/datasources/service.js"
 import { redactFilters, restoreFilters } from "../../server/ai/workspace-filter-values.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { ServiceError } from "../../server/errors.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { assistantResponseSchema } from "../../shared/schemas/assistant-turn.js"
-import { assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
@@ -50,7 +49,8 @@ test("HTTP schema then people: records are filtered, distinct, private and paged
         components: [{ id: "list", type: "table", title: "名单", queryId: "people" }],
     }
     const proposal = toolCall("propose_workspace", { mode: "create", presentation: "live", candidate })
-    const steps = [describe, show, toolCall("list_datasets", {}), describe, proposal, finishDraft("r3"), describe, show]
+    const steps = [describe, show, toolCall("list_datasets", {}), describe,
+        toolCall("list_workspace_capabilities", { category: "component" }), proposal, finishDraft("r4"), describe, show]
     const sent: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
         sent.push(String(init.body))
@@ -78,15 +78,15 @@ test("HTTP schema then people: records are filtered, distinct, private and paged
     assert.equal((await page(0, "")).statusCode, 401)
     assert.equal((await page(1_000_001)).statusCode, 400)
     assert.equal((await post("assistant/records-page", { requestId: randomUUID(), pageRef: "expired" })).statusCode, 404)
-    assert.equal(sent.length, 6)
+    assert.equal(sent.length, 7)
     const created = await post("workspaces", draft.document)
     assert.equal(created.statusCode, 201, created.body)
     const { id: workspaceId, revision } = created.json()
     const reopened = await post("workspaces/" + workspaceId + "/query", { revision, componentId: "list" })
     assert.deepEqual(reopened.json(), firstPage.json())
-    assert.equal(sent.length, 6)
+    assert.equal(sent.length, 7)
     assert.equal((await post("assistant/turns", { ...input, requestId: randomUUID() })).statusCode, 200)
-    assert.equal(sent.length, 8)
+    assert.equal(sent.length, 9)
     assert.doesNotMatch(sent.join(""), /query_records|internal_note|personal-|restricted-private/)
     assert.equal((await saveScope(1, ["stage"])).statusCode, 200)
     for (const offset of [0, 1]) {
@@ -96,10 +96,9 @@ test("HTTP schema then people: records are filtered, distinct, private and paged
     }
 })
 
-function scenario(engine: "mysql" | "sqlite" = "sqlite", type = "TEXT", instruction = "列出符合条件的对象") {
+function scenario(engine: "mysql" | "sqlite" = "sqlite", type = "TEXT", instruction = "列出符合条件的对象", field = "key_" + randomUUID()) {
     const sourceId = randomUUID()
     const tableName = "events_" + randomUUID()
-    const field = "key_" + randomUUID()
     const target = { sourceId, tableName }
     const plan = { id: "q", datasourceId: sourceId, table: tableName, fields: [field], limit: 1 }
     const input = assistantInput({ instruction, datasourceIds: [sourceId] })
@@ -140,39 +139,43 @@ function scenario(engine: "mysql" | "sqlite" = "sqlite", type = "TEXT", instruct
     return { run, state, field }
 }
 
-test("only observed authorized projections and grounded filters can reach the database", async () => {
+test("only observed authorized projections and typed filters can reach the database", async () => {
     const { run, state, field } = scenario()
     const filter = (field: string) => ({ filters: [{ field, operator: "eq", value: "unknown" }] })
     for (const args of [
         { datasourceId: randomUUID() }, { fields: ["hidden"] }, filter("hidden"), { fields: ["extra_39"] },
         { fields: [field, field] }, { limit: 201 }, { sql: "raw" }, { lookup: {} }, { offset: -1 }, { aggregates: [{ fn: "count", as: "n", field: "hidden" }], fields: ["n"] },
     ]) {
-        await assert.rejects(run(args).response, ServiceError)
+        assertClarification(await run(args).response)
     }
-    const [question] = await run(filter(field)).response
-    assert.ok(question?.kind === "question" && question.text.includes(field))
-    assert.doesNotMatch(question.text, /unknown/)
-    await assert.rejects(run({}, { skipDescribe: true }).response, ServiceError)
+    const [draft] = await run(filter(field)).response
+    assert.ok(draft?.kind === "draft")
+    assert.deepEqual(draft.document.queries[0]?.filters, filter(field).filters)
+    assertClarification(await run({}, { skipDescribe: true }).response)
     await assert.rejects(run({}, { changeSchema: true }).response, { reason: "ai_source_scope_changed" })
     assert.equal(state.queries, 0)
 })
 
 test("record filters respect the same field types and exact integer limits as saved queries", async () => {
-    for (const [type, value] of [["TEXT", 0], ["BIGINT", "9007199254740993"]] as const) {
+    for (const [type, value] of [["TEXT", 0], ["BIGINT", "18446744073709551616"], ["BIGINT", Number.MAX_SAFE_INTEGER + 1]] as const) {
         const { run, state, field } = scenario("mysql", type, "查值为 " + value + " 的记录")
-        await assert.rejects(run({ filters: [{ field, operator: "eq", value }] }).response, {
-            reason: "ai_invalid_workspace",
-        })
+        assertClarification(await run({ filters: [{ field, operator: "eq", value }] }).response)
         assert.equal(state.queries, 0)
     }
+    const value = "9007199254740993"
+    const { run, field } = scenario("mysql", "BIGINT", "查值为 " + value + " 的记录")
+    const [draft] = await run({ filters: [{ field, operator: "eq", value }] }).response
+    assert.ok(draft?.kind === "draft" && draft.document.queries[0]?.filters[0]?.value === value)
 })
 
-test("an explicit literal in a natural question can be used without accepting a substring of the requested value", async () => {
-    const { run, state, field } = scenario("sqlite", "TEXT", "我想查查有哪些充值的人")
+test("fixed literals are validated without comparing a substring against the instruction", async () => {
+    const { run, state, field } = scenario("sqlite", "TEXT", "我想查查有哪些「充值」的人")
     const filter = (value: string) => ({ filters: [{ field, operator: "eq", value }] })
-    assert.equal((await run(filter("充")).response)[0]?.kind, "question")
-    assert.equal(state.queries, 0)
-    assert.equal((await run(filter("充值")).response)[0]?.kind, "draft")
+    for (const value of ["充", "充值", "另一个值"]) {
+        const [draft] = await run(filter(value)).response
+        assert.ok(draft?.kind === "draft")
+        assert.deepEqual(draft.document.queries[0]?.filters, filter(value).filters)
+    }
     assert.equal(state.queries, 0)
 })
 
@@ -213,26 +216,23 @@ test("aggregate filter tokens stay on their original measure and cannot be moved
     assert.throws(() => restoreFilters(other, values))
 })
 
-test("presentation cannot bypass literal checks for raw rows, groups or automatic table defaults", async () => {
+test("the submitted constants survive layout, grouped and default-value compilation", async () => {
     const { run, state, field } = scenario()
-    const named = scenario("sqlite", "TEXT", "默认状态已审核")
-    assert.equal((await named.run({}, { defaultValue: "已审核" }).response)[0]?.kind, "draft")
-    assert.equal((await named.run({}, { defaultValue: "已审" }).response)[0]?.kind, "question")
-    for (const instruction of ["不要默认状态已审核", "默认状态不要设为已审核", "do not default to PAID"]) {
-        const negative = scenario("sqlite", "TEXT", instruction)
-        const defaultValue = instruction.includes("PAID") ? "PAID" : "已审核"
-        const [reply] = await negative.run({}, { defaultValue }).response
-        assert.equal(reply?.kind, "question")
+    for (const instruction of ["使用默认值", "默认状态不要设为已审核", "do not default to PAID"]) {
+        const source = scenario("sqlite", "TEXT", instruction, "stage")
+        const [reply] = await source.run({}, { defaultValue: "PAID" }).response
+        assert.ok(reply?.kind === "draft")
+        const table = reply.document.components[0]
+        assert.ok(table?.type === "table" && table.controls?.[0]?.defaultValue === "PAID")
     }
     const grouped = { groupBy: [field], filters: [{ field, operator: "eq", value: "guess" }] }
     for (const item of [
         run({ filters: grouped.filters }, { layout: true }),
         run(grouped, { layout: true }),
-        scenario().run({}, { defaultValue: "guess" }),
     ]) {
-        const [question] = await item.response
-        assert.ok(question?.kind === "question")
-        assert.doesNotMatch(question.text, /guess/)
+        const [draft] = await item.response
+        assert.ok(draft?.kind === "draft")
+        assert.deepEqual(draft.document.queries[0]?.filters, grouped.filters)
     }
     assert.equal(state.queries, 0)
 })

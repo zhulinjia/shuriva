@@ -11,7 +11,6 @@ import type { StructureOperation } from "../workspaces/editing/schemas/operation
 import type { EditPlan } from "./schemas/edit-plan.js"
 import { compileViewPlan } from "./view-plan.js"
 import { sameChartData } from "./chart-config.js"
-import { withinToolInputLimit } from "./workspace-tools.js"
 
 type Action = EditPlan["actions"][number]
 type Component = WorkspaceDocument["components"][number]
@@ -178,7 +177,6 @@ export function compilePresentation(document: WorkspaceDocument, { actions }: Ed
     if (issue) return issue
     if (isDeepStrictEqual(draft, document)) return { kind: "text" as const, refs: [], text: "当前展示已符合要求，未重复保存。" }
     const args = { mode: "operations", presentation: "live", candidate: { operations } }
-    if (!withinToolInputLimit(args)) return question("本轮变更过多，请缩小组件范围。")
     return { kind: "call" as const, tool: "propose_workspace", args }
 }
 

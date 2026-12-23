@@ -5,7 +5,6 @@ import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { editRestriction, supportsEdit, updateProperties, type EditCapability } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { chartTypeIssue } from "../../shared/schemas/workspace-blocks/chart.js"
 import type { EditPlan } from "./schemas/edit-plan.js"
-import { sameChartData } from "./chart-config.js"
 
 function clarify(text: string) {
     return { kind: "question" as const, text, options: [] }
@@ -18,7 +17,7 @@ function checkedAspect(aspect: string): aspect is EditCapability {
     return checked.has(aspect)
 }
 
-function viewConflict(document: WorkspaceDocument, item: WorkspaceDocument["components"][number],
+function viewConflict(item: WorkspaceDocument["components"][number],
     action: EditPlan["actions"][number], actions: EditPlan["actions"]) {
     if (action.kind === "changeView" && action.title && actions.some((a) =>
         a.kind === "rename" && a.targetId === item.id && a.title !== action.title)) {
@@ -29,19 +28,6 @@ function viewConflict(document: WorkspaceDocument, item: WorkspaceDocument["comp
             a.kind === "update" && (a.aspect === "series" || a.aspect === "analysis") && a.targetId === item.id)
         const issue = chartTypeIssue({ ...item, chartType: action.chartType })
         if (issue && !adjustingData) return clarify(issue + "请确认要保留的指标和分组。")
-    }
-    if (action.kind === "changeView" && item.type === "chart" && action.chartType !== item.chartType) {
-        // Resolve competing goals against the original bindings, independent of action order.
-        const peers = document.components.filter((other) => sameChartData(item, other))
-        if (actions.some((a) => a.kind === "addView" &&
-            (a.chartType === action.chartType || a.chartType === item.chartType) && peers.some((peer) => peer.id === a.targetId))) {
-            return clarify("这组数据同时要求新增和替换图表。请确认是保留两种图形，还是只切换原图？")
-        }
-        if (peers.some((peer) => peer.type === "chart" && peer.chartType === action.chartType &&
-            !actions.some((a) => (a.kind === "remove" || (a.kind === "changeView" && a.chartType !== peer.chartType)) &&
-                a.targetId === peer.id))) {
-            return clarify("这组数据已有目标图形。要保留现有两张图，还是只保留目标图形？")
-        }
     }
 }
 
@@ -69,7 +55,7 @@ export function preflightEdit(document: WorkspaceDocument, { actions }: EditPlan
             action.kind === "resize" || action.kind === "formatField") && !supportsEdit(item, action.kind, document)) {
             return clarify("所选组件不支持该操作，请确认要调整的目标。")
         }
-        const conflict = viewConflict(document, item, action, actions)
+        const conflict = viewConflict(item, action, actions)
         if (conflict) return conflict
         if (action.kind === "addView" || action.kind === "copy") continue
         if (action.kind === "update" && !updateProperties(item, action.aspect).length &&
@@ -113,19 +99,12 @@ export function checkDetailBinding(document: WorkspaceDocument, tableId: string,
     }
 }
 
-// Give the planner one opportunity to resolve contradictory roles before compiling an edit.
+// A component's capabilities constrain an action. Its title is opaque user data.
 export function planConflict(document: WorkspaceDocument | null | undefined, { actions }: EditPlan) {
     if (!document) return
     for (const action of actions) {
-        if (action.kind !== "update" && action.kind !== "rename") continue
+        if (action.kind !== "update" || action.aspect !== "analysis") continue
         const item = document.components.find(c => c.id === action.targetId)
-        if (!item) continue
-        if (action.kind === "update" && action.aspect === "analysis" && item.type !== "chart") {
-            return { reason: "chart_analysis_only", targetId: item.id, aspect: item.type === "table" ? "recordView" : "presentation" }
-        }
-        if (action.kind === "rename" && item.type === "table" && (
-            actions.some(a => a.kind === "update" && a.aspect === "recordView" && a.targetId === item.id) ||
-            item.recordView && document.queries.find(q => q.id === item.queryId)?.fields.includes(action.title)
-        )) return { reason: "record_title", targetId: item.id, aspect: "recordView" }
+        if (item && item.type !== "chart") return { reason: "chart_analysis_only", targetId: item.id }
     }
 }

@@ -33,7 +33,7 @@ export type QueryContext = {
     document: WorkspaceDocument
 }
 
-function invalidatesSource(error: ApiError) {
+export function invalidatesSource(error: ApiError) {
     return error.status === 403 || error.code === "workspace_field_unavailable" || error.code === "workspace_source_unavailable" ||
         error.code === "workspace_source_changed" || error.code === "file_source_changed"
 }
@@ -56,7 +56,7 @@ export function inspectionReader(client: QueryClient, context: QueryContext, com
         catch (error) {
             // Another device may revoke access without sending a local source notification.
             if (!signal.aborted && generation === browserSession.generation && scopeRejected(error) && !localBindingFailure(error)) {
-                resetWorkspaceResults(client, context.datasourceId)
+                resetWorkspaceResults(client, context.datasourceId, invalidatesSource(error) ? "source" : "results")
             }
             throw error
         }
@@ -163,6 +163,7 @@ export function useWorkspaceComponent(
         dayRevision, today, calendar,
         grain: result.data && "grain" in result.data ? result.data.grain : undefined,
         defaultHidden: result.data?.defaultHidden,
+        filterOptions: result.data && "filterOptions" in result.data ? result.data.filterOptions : undefined,
         disabledFields: result.data?.disabledFields,
         versionDisplay: scope.kind === "version" ? result.data?.versionDisplay ?? [] : undefined,
         hasMore: result.data?.hasMore === true,

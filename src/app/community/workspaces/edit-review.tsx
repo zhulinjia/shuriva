@@ -2,9 +2,9 @@ import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import type { EditReview } from "./review-workspace-edit"
 
-export function EditReviewDialog({ review, onClose }: { review: EditReview; onClose: () => void }) {
+export function EditReviewDialog({ review, onClose }: { review: EditReview; onClose: (accepted: boolean) => void }) {
     return (
-        <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
+        <Dialog open onOpenChange={(open) => { if (!open) onClose(false) }}>
             <DialogContent>
                 <DialogHeader>
                     <DialogTitle>确认工作台变更</DialogTitle>
@@ -14,10 +14,10 @@ export function EditReviewDialog({ review, onClose }: { review: EditReview; onCl
                     {review.changes.map((change, index) => <li key={index}>{change}</li>)}
                 </ul>
                 <DialogFooter>
-                    <Button variant="outline" onClick={onClose}>保留当前草稿</Button>
+                    <Button variant="outline" onClick={() => onClose(false)}>保留当前草稿</Button>
                     <Button onClick={() => {
                         review.apply()
-                        onClose()
+                        onClose(true)
                     }}>确认并保存</Button>
                 </DialogFooter>
             </DialogContent>

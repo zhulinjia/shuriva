@@ -2,6 +2,9 @@ import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
 import { SourceDescriptions } from "../../server/ai/source-descriptions.js"
+import { prepareSources } from "../../server/ai/generation-sources.js"
+import { aiFailure } from "../../server/ai/failure.js"
+import { defaultAssistantLimits } from "../../server/ai/assistant-limits.js"
 import { DESCRIPTION_BATCH_SIZE, type DescriptionGenerator, type DescriptionTarget } from "../../server/ai/schemas/source-descriptions.js"
 import { groupColumns } from "../../server/datasources/metadata.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
@@ -62,10 +65,75 @@ test("only authorized identifiers and normalized types leave the source; human n
     assert.deepEqual(saved.access, existing.access)
     assert.ok(saved.tables[0] && existing.tables[0])
     assert.equal(saved.tables[0].description, "private-note")
-    assert.deepEqual(saved.tables[0].columns, [...existing.tables[0].columns, { name: "id", description: "说明 1" }])
+    assert.deepEqual(saved.tables[0].columns, [...existing.tables[0].columns, { name: "id", description: "说明 1", origin: "ai" }])
     const noop = use(async () => { throw Error("unnecessary model request") })
     assert.equal((await noop.fill(id, undefined, () => {}, signal)).fields, 0)
     assert.equal((await read()).preferences.revision, saved.revision)
+})
+
+test("generated notes remain outside server binding metadata until explicitly edited", async t => {
+    const { sources, use, id, read } = await setup(t)
+    async function check() {
+        const scope = await prepareSources(sources, new Set([id]), signal)
+        return scope.bindings.get(id)!.tables.find(t => t.name === "records")!.columns.find(c => c.name === "status")!.description
+    }
+    assert.equal(await check(), undefined)
+    const model = use(async targets => ({ descriptions: targets.map(({ index }) => ({ index, text: "A9 表示已登记（待核实）" })) }))
+    await model.fill(id, undefined, () => {}, signal)
+    assert.equal(await check(), undefined)
+    const { preferences } = await read()
+    const status = preferences.tables.find(t => t.name === "records")!.columns.find(c => c.name === "status")!
+    assert.equal(status.origin, "ai")
+    status.origin = "user"
+    const unchanged = await sources.updateMetadata(id, preferences)
+    assert.equal(await check(), undefined)
+    status.description = "已核实 A9 表示已登记"
+    await sources.updateMetadata(id, { ...preferences, revision: unchanged.revision })
+    assert.equal(await check(), status.description)
+})
+
+test("description repairs return only checked indices and schema hints, then atomically save a valid batch", async t => {
+    const { id, use, read } = await setup(t)
+    let requests = 0
+    const fill = use(async (targets, _, beforeSend, correction) => {
+        beforeSend(512)
+        assert.equal((await read()).preferences.revision, 0)
+        requests++
+        if (requests === 1) {
+            assert.equal(correction, undefined)
+            return { descriptions: targets.map(() => ({ index: 1, text: "private-output" })) }
+        }
+        assert.doesNotMatch(JSON.stringify(correction), /private-output|private-row/)
+        if (requests === 2) {
+            assert.equal(correction?.path, "descriptions.index")
+            assert.deepEqual(correction?.duplicate, [1])
+            assert.deepEqual(correction?.missing, targets.slice(1).map(t => t.index))
+            throw aiFailure("ai_invalid_response")
+        }
+        assert.equal(correction?.path, "descriptions")
+        return valid(targets)
+    })
+    await fill.fill(id, undefined, () => {}, signal)
+    assert.equal(requests, 3)
+    assert.equal((await read()).preferences.revision, 1)
+})
+
+test("description correction uses configured request, repair and byte limits", async t => {
+    const { id, sources, read } = await setup(t)
+    for (const limits of [{ repairs: 0 }, { modelRequests: 1 }, { requestKiB: 1 }]) {
+        let calls = 0
+        const generate: DescriptionGenerator = async (_, __, beforeSend) => {
+            beforeSend(900)
+            calls++
+            return {}
+        }
+        const model = new SourceDescriptions(sources, () => ({ version: "test", generate }), { ...defaultAssistantLimits, ...limits })
+        await assert.rejects(model.fill(id, undefined, () => {}, signal), {
+            reason: "requestKiB" in limits ? "ai_tool_budget_exhausted" : "ai_invalid_response",
+        })
+        assert.equal(calls, 1)
+        assert.equal((await read()).preferences.revision, 0)
+    }
 })
 
 test("an oversized database comment protects only its own target", () => {

@@ -40,16 +40,27 @@ export const workspaceResultsKey = (datasourceId: string) => ["live-workspace-qu
 
 // A reset also invalidates pages still visible while a replacement query is pending.
 // Cancelling an individual query (for example, typing a new filter) does not.
-const resetListeners = new Set<(client: QueryClient, datasourceId: string) => void>()
+type SourceReset = "source" | "rule"
+type ResetReason = "results" | SourceReset
+type ResetListener = (client: QueryClient, datasourceId: string, reason: ResetReason) => void
+const resetListeners = new Set<ResetListener>()
 
-export function onWorkspaceResultsReset(listener: (client: QueryClient, datasourceId: string) => void) {
+export function onWorkspaceResultsReset(listener: ResetListener) {
     resetListeners.add(listener)
     return () => { resetListeners.delete(listener) }
 }
 
-export function resetWorkspaceResults(client: QueryClient, id: string) {
+// Row writes and stale workspace revisions invalidate displayed results, not
+// the source permissions and structure that an assistant conversation relies on.
+export function onSourceScopeReset(listener: (client: QueryClient, datasourceId: string, reason: SourceReset) => void) {
+    return onWorkspaceResultsReset((client, id, reason) => {
+        if (reason !== "results") listener(client, id, reason)
+    })
+}
+
+export function resetWorkspaceResults(client: QueryClient, id: string, reason: ResetReason = "results") {
     void client.resetQueries({ queryKey: workspaceResultsKey(id) })
-    clearWorkspaceSelections(client, id)
+    clearWorkspaceSelections(client, id, reason)
 }
 
 export function rejectWorkspaceResults(client: QueryClient, id: string) {
@@ -64,11 +75,11 @@ export function rejectWorkspaceResults(client: QueryClient, id: string) {
     // Cancel pre-revocation requests, including pending page transitions. Only
     // mounted, enabled siblings are read again under the current permissions.
     void client.resetQueries({ queryKey, predicate: query => query.state.status !== "error" })
-    clearWorkspaceSelections(client, id)
+    clearWorkspaceSelections(client, id, "source")
 }
 
-export function clearWorkspaceSelections(client: QueryClient, id: string) {
-    for (const listener of resetListeners) listener(client, id)
+export function clearWorkspaceSelections(client: QueryClient, id: string, reason: ResetReason = "results") {
+    for (const listener of resetListeners) listener(client, id, reason)
 }
 
 export const schemaQueryKey = (id: string) => ["datasource-schema", id] as const
@@ -88,10 +99,10 @@ export function subscribeToSourceChanges(client: QueryClient) {
             void client.resetQueries({ queryKey: connectionCheckKey(message.id) })
             void client.invalidateQueries({ queryKey: datasourceListQuery.queryKey })
             void client.resetQueries({ queryKey: schemaQueryKey(message.id) })
-            resetWorkspaceResults(client, message.id)
+            resetWorkspaceResults(client, message.id, "source")
             return
         }
-        if (message.kind !== "descriptions") resetWorkspaceResults(client, message.id)
+        if (message.kind !== "descriptions") resetWorkspaceResults(client, message.id, message.kind === "rule" ? "rule" : "source")
         void client.invalidateQueries({ queryKey: schemaQueryKey(message.id) })
     }
     return () => channel.close()
@@ -105,14 +116,14 @@ export function updateSourcePreferencesCache(client: QueryClient, source: Public
     const accessChanged = JSON.stringify(previous?.preferences.access) !== JSON.stringify(preferences.access)
     const rulesChanged = JSON.stringify(previous?.preferences.semantics) !== JSON.stringify(preferences.semantics)
     if (relationsChanged || scopeChanged || accessChanged || rulesChanged) {
-        resetWorkspaceResults(client, source.id)
+        resetWorkspaceResults(client, source.id, "source")
     }
     if (previous) client.setQueryData(queryKey, { ...previous, preferences })
     if (accessChanged || rulesChanged || relationsChanged) void client.invalidateQueries({ queryKey })
     notifySourceChange(client, source.id)
 }
 
-type Change = "preferences" | "removed" | "connection" | "descriptions" | "grant"
+type Change = "preferences" | "removed" | "connection" | "descriptions" | "grant" | "rule"
 
 export function notifySourceChange(client: QueryClient, id: string, kind: Change = "preferences") {
     // Metadata revisions affect write grants even when a description edit leaves query results valid.
@@ -132,10 +143,10 @@ function broadcast(id: string, kind: Change, table?: string) {
     }
 }
 
-export function refreshSourceContent(client: QueryClient, id: string, kind: "preferences" | "connection" = "preferences") {
+export function refreshSourceContent(client: QueryClient, id: string, kind: "preferences" | "connection" | "rule" = "preferences") {
     // After a replacement or rebind, the previous table list and revision cannot be reused.
     void client.resetQueries({ queryKey: schemaQueryKey(id) })
-    resetWorkspaceResults(client, id)
+    resetWorkspaceResults(client, id, kind === "rule" ? "rule" : "source")
     if (kind === "connection") {
         void client.resetQueries({ queryKey: connectionCheckKey(id) })
         void client.invalidateQueries({ queryKey: datasourceListQuery.queryKey })

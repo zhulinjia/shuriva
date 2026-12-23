@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { displayScope } from "../../server/ai/display-scope.js"
-import { confirmedDateRange } from "../../server/ai/time-evidence.js"
+import { publicTimeCaptions } from "../../server/ai/time-projection.js"
 import { describeForModel } from "../../server/ai/candidate-editor.js"
 import { planningContext } from "../../server/ai/planning-context.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
@@ -53,15 +53,18 @@ const change = (time: object) => ({ type: "component.update", componentId: chart
 const action = { kind: "update", targetId: chart.id, aspect: "time" } as const
 const privateValues = /2025-02-01|2025-02-28|private-value/
 
-test("month and day evidence determines fixed dates while day numbers alone remain relative", () => {
-    const range = { type: "fixed", from: "2025-04-10", to: "2025-04-30" } as const
-    const request = { instruction: "查询4月10号到30号", today: "2025-12-01" }
-    assert.equal(confirmedDateRange(range, request), true)
-    assert.equal(confirmedDateRange(range, { ...request, today: "2026-01-01" }), false)
-    assert.equal(confirmedDateRange(range, { ...request, instruction: "查10号到30号" }), false)
-    assert.equal(confirmedDateRange(range, { ...request, instruction: "改为条形图" }, range), true)
-    assert.equal(confirmedDateRange({ ...range, from: "2024-02-01", to: "2024-02-29" },
-        { instruction: "只要2024年2月" }), true)
+test("fixed ranges must be executable dates in chronological order", () => {
+    for (const range of [{ ...custom.range, from: "2025-02-29" }, { ...custom.range, from: "2025-03-01" }, { type: "fixed" }]) {
+        const invalid = { ...original, components: [{ ...chart, time: { ...custom, range } }] }
+        assert.equal(workspaceDocumentSchema.safeParse(invalid).success, false)
+    }
+})
+
+test("date redaction protects captions in different languages without masking structural identifiers", () => {
+    const binding = { table: "events_2025", fields: ["rank_2025"], id: "series_2025" }
+    for (const title of ["February 2025", "2025年二月", "2025/02/01"]) {
+        assert.deepEqual(publicTimeCaptions(original, { title, binding }), { title: "指定时段", binding })
+    }
 })
 
 test("saved periods and their captions are private on both planning and replacement", async () => {
@@ -129,14 +132,15 @@ test("a preset drops private bounds, but unrelated updates and complete replacem
     }
 })
 
-test("new custom ranges require stated calendar dates, including when attaching to an existing query", async () => {
+test("custom dates follow the structured plan for both new and existing queries", async () => {
     const execute = async (instruction: string) => {
         const assistant = new WorkspaceAssistant(source, () => ({
             async request(input) {
                 const { results } = input as MockContext
                 if (!results.length) return toolCall("describe_dataset", { sourceId: id, tableName: "data" })
                 if (results.length > 1) return finishDraft(results[1]!.ref)
-                return toolCall("propose_workspace", { mode: "create", candidate: {
+                return toolCall("propose_workspace", { mode: "create",
+                    candidate: {
                     version: 2, title: "统计", queries: [query], components: [chart],
                 } })
             },
@@ -147,9 +151,9 @@ test("new custom ranges require stated calendar dates, including when attaching 
     const accepted = await execute("2025年2月1日到2025年2月28日，按周统计，缺失补零")
     assert.ok(accepted?.kind === "draft")
     assert.deepEqual(accepted.document.components[0], chart)
-    const denied = await execute("按周统计")
-    assert.ok(denied?.kind === "question")
-    assert.doesNotMatch(denied.text, privateValues)
+    const equivalent = await execute("按周统计")
+    assert.ok(equivalent?.kind === "draft")
+    assert.deepEqual(equivalent.document.components[0], chart)
     const assistant = new WorkspaceAssistant(source, () => ({
         async request() {
             const component = { ...chart, id: "another" }
@@ -157,7 +161,9 @@ test("new custom ranges require stated calendar dates, including when attaching 
                 candidate: { operations: [{ type: "component.add", component }] } })
         },
     }))
-    assert.equal((await assistant.turn(assistantInput(task), turnOptions))[0]?.kind, "question")
+    const [added] = await assistant.turn(assistantInput(task), turnOptions)
+    assert.ok(added?.kind === "draft")
+    assert.deepEqual(added.document.components.at(-1), { ...chart, id: "another" })
 })
 
 test("a different time scope is not a duplicate view, and a planned copy can reuse the original custom interval", async () => {

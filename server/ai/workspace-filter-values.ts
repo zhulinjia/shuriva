@@ -1,10 +1,14 @@
 import { isDeepStrictEqual } from "node:util"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 
 type Value = WorkspaceQuery["filters"][number]["value"]
 type ProtectedValue = { binding: string; value: Value; field: string; kind: string; owner: string }
 const PREFIX = "__SHURIVA_FILTER_"
+
+export function protectedFilterToken(value: Value) {
+    return typeof value === "string" && value.includes(PREFIX) ? value : undefined
+}
 
 // Row filters, aggregate thresholds, card filters and control defaults have distinct token namespaces.
 function mapValues(document: WorkspaceDocument, convert: (value: Value, binding: string, field: string, kind: string, owner: string) => Value): WorkspaceDocument {
@@ -21,7 +25,8 @@ function mapValues(document: WorkspaceDocument, convert: (value: Value, binding:
             having: query.having.map((filter) => {
                 const aggregate = query.aggregates?.find(({ as }) => as === filter.field)
                 // An identical alias can point at a different input after a relation or projection edit.
-                const dependencies = new Set([aggregate?.field, query.timeBucket?.field, ...(query.groupBy ?? [])])
+                const dependencies = new Set([query.timeBucket?.field, ...(query.groupBy ?? [])])
+                if (aggregate && aggregate.fn !== "countRows") dependencies.add(aggregate.field)
                 const linked = query.lookup?.fields.filter(({ as }) => dependencies.has(as))
                     .sort((a, b) => a.as < b.as ? -1 : a.as > b.as ? 1 : 0)
                 const definition = JSON.stringify([aggregate, query.groupBy, query.timeBucket,
@@ -122,56 +127,50 @@ export function replayPageDefaults(redacted: ReturnType<typeof redactFilters>, p
     return next
 }
 
-// Only an instruction about the condition can release its protected value.
-function conditionEdit(clauses: string[], field: string): "remove" | "replace" | undefined {
-    const escaped = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    const name = "(?<![a-zA-Z0-9_])" + escaped + "(?![a-zA-Z0-9_])"
-    const condition = "(?:固定\\s*)?(?:筛选(?:条件)?|过滤(?:条件)?|条件|默认值)"
-    const subject = name + "\\s*(?:的\\s*)?" + condition
-    // Anchor removal to the condition. A following possessive names a property of it.
-    const remove = new RegExp("^(?:请)?(?:删除|移除|清除|清空|去掉|取消)\\s*(?:字段\\s*)?" + subject + "(?:[吧了])?$|^(?:please\\s+)?(?:remove|clear|delete)\\s+(?:the\\s+)?" + name + "\\s+filter$", "i")
-    const replace = new RegExp("^(?:请)?(?:将|把)?" + subject + "\\s*(?:替换为|改为|改成|换成|设为|设置为)|^(?:please\\s+)?(?:replace|change)\\s+(?:the\\s+)?" + name + "\\s+filter\\s+(?:to|with)\\s", "i")
-    for (const clause of clauses) {
-        if (remove.test(clause)) return "remove"
-        if (replace.test(clause)) return "replace"
-    }
+// Compare the actual protected bindings after applying the edit. This is a
+// request for consent, not an authorization inferred from a user's wording.
+// Never send previous literals, opaque tokens or the digest to the model.
+function filterDigest(parts: readonly unknown[]) {
+    return createHash("sha256").update(JSON.stringify(parts)).digest("base64url")
 }
 
+export type ProtectedChange = { digest: string; message: string }
+
 export function restoreFilters(document: WorkspaceDocument, values: Map<string, ProtectedValue>,
-    edit?: { instruction: string; targetComponentId?: string },
+    edit?: { targetComponentId?: string; review: (change: ProtectedChange) => void },
 ): WorkspaceDocument {
     if (JSON.stringify(mapValues(document, () => "")).includes(PREFIX)) throw new Error("Misplaced protected value")
     const used = new Set<string>()
-    const replacements = new Map<string, number>()
-    const restored = mapValues(document, (value, binding, field, kind, owner) => {
-        if (typeof value !== "string" || !value.includes(PREFIX)) {
-            const key = JSON.stringify([kind, owner, field])
-            replacements.set(key, (replacements.get(key) ?? 0) + 1)
+    const additions: string[] = []
+    const restored = mapValues(document, (value, binding) => {
+        const token = protectedFilterToken(value)
+        if (!token) {
+            additions.push(JSON.stringify([binding, value]))
             return value
         }
-        const original = values.get(value)
-        if (!original || original.binding !== binding || used.has(value)) throw new Error("Invalid protected value")
-        used.add(value)
+        const original = values.get(token)
+        if (!original || original.binding !== binding || used.has(token)) throw new Error("Invalid protected value")
+        used.add(token)
         return original.value
     })
-    const clauses = (edit?.instruction ?? "").split(/[，,。;；！？!?]/).map((clause) => clause.trim()).filter((clause) =>
-        !/不要|不能|不可|勿|禁止|保留|保持|不变|do not|don't|keep|preserve/i.test(clause),
-    )
-    const all = clauses.some((clause) => /^(?:请)?(?:清除|移除|清空|删除)(?:所有|全部)(?:固定)?(?:筛选(?:条件)?|过滤(?:条件)?|条件)$|^(?:please )?clear all filters$/i.test(clause))
+    const affected: string[] = []
+    const names: string[] = []
     for (const [token, original] of values) {
         if (used.has(token)) continue
-        if (original.kind === "sql") throw new Error("Missing protected SQL")
-        const action = conditionEdit(clauses, original.field)
-        const card = original.kind === "count" && original.owner === edit?.targetComponentId
-        const replacementKey = JSON.stringify([original.kind, original.owner, original.field])
-        const count = replacements.get(replacementKey) ?? 0
-        const changeCount = clauses.some((clause) => /只统计|只计算|仅统计|改为统计|\bonly count\b/i.test(clause))
-        if ((action === "replace" || (card && changeCount)) && count > 0) {
-            replacements.set(replacementKey, count - 1)
-            continue
+        if (!edit || original.kind === "sql" || (edit.targetComponentId &&
+            (original.kind !== "count" || original.owner !== edit.targetComponentId))) {
+            throw new Error("Missing protected value")
         }
-        const clearCard = card && clauses.some((clause) => /^(?:请)?(?:清空|移除|清除|删除)(?:卡片|本卡|专属|的|全部|所有)*(?:筛选(?:条件)?|过滤(?:条件)?|条件)$/.test(clause))
-        if (action !== "remove" && !all && !clearCard) throw new Error("Missing protected value")
+        // Use stable bindings and original values only inside the server-side
+        // digest. Distinguish even two predicates on the same field and owner.
+        affected.push(JSON.stringify([original.binding, original.value]))
+        const role = original.kind === "control" || original.kind === "page" ? "默认值" : "筛选条件"
+        names.push("「" + original.owner + " · " + original.field + "」的" + role)
+    }
+    if (affected.length && edit) {
+        const action = additions.length ? "调整" : "移除"
+        const digest = filterDigest(["protected", affected.sort(), additions.sort()])
+        edit.review({ digest, message: "本次将" + action + "已保存的" + names.join("、") + "。是否继续？" })
     }
     return restored
 }

@@ -4,7 +4,7 @@ import type { WorkspaceTableColumn } from "@shared/schemas/workspace"
 
 export type SearchProps = {
     fields: readonly string[]
-    columns?: readonly WorkspaceTableColumn[]
+    columns?: readonly (WorkspaceTableColumn & { filter?: import("@shared/schemas/workspace-results").FilterOption })[]
     value?: TableQueryParams
     fixedCount?: number
     onChange: (value?: TableQueryParams) => void

@@ -37,6 +37,18 @@ test("an attempt blocked before dispatch does not count as traffic", () => {
     assert.equal(trace.events.length, 1)
 })
 
+test("turn totals include validated traffic after the event buffer is full", () => {
+    const trace = new TurnTrace(input, randomUUID())
+    for (let i = 0; i < MAX_TRACE_EVENTS; i++) trace.record({ kind: "stage", stage: "model" })
+    trace.record({ kind: "model", purpose: "step", action: "call", bytes: 123, observations: 0,
+        elapsedMs: 1, inputTokens: 19, outputTokens: 6 })
+    trace.record({ kind: "tool", tool: "describe_dataset", code: "ok", elapsedMs: 1 })
+    let report: AssistantTrace | undefined
+    trace.finish(value => { report = value }, "question")
+    assert.equal(report?.events.length, MAX_TRACE_EVENTS)
+    assert.partialDeepStrictEqual(report, { calls: 1, tools: 1, bytes: 123, inputTokens: 19, outputTokens: 6, incomplete: true })
+})
+
 test("trace preserves missing usage, caps events and isolates sink failures", () => {
     const run = new TurnTrace(input, randomUUID())
     for (let i = 0; i <= MAX_TRACE_EVENTS; i++) run.record({ kind: "stage", stage: "model" })

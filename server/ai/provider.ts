@@ -42,7 +42,7 @@ function classifyProviderFailure(error: unknown, signal: AbortSignal): ServiceEr
         if (status !== undefined && status >= 400) return aiFailure("ai_request_rejected")
         if (status !== undefined && status >= 200 && status < 300) return aiFailure("ai_invalid_response")
     }
-    if (chain.some((item) => NoObjectGeneratedError.isInstance(item) || NoOutputGeneratedError.isInstance(item))) {
+    if (chain.some((item) => ToolChoiceViolationError.isInstance(item) || NoObjectGeneratedError.isInstance(item) || NoOutputGeneratedError.isInstance(item))) {
         return aiFailure("ai_invalid_response")
     }
     return aiFailure("ai_connection_failed")
@@ -111,7 +111,7 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
     }
 
     request(context: unknown, options: WorkspaceModelOptions) {
-        return this.send(context, options, !options.requireCall)
+        return this.send(context, options, true)
     }
 
     private async send(context: unknown, { signal, beforeSend, tools, onTokens, onDispatch }: WorkspaceModelOptions, allowFinish: boolean) {
@@ -187,14 +187,14 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
 
 /** The provider can return indexed text only. No query tools or tool executors are registered. */
 export function descriptionGenerator(config: AiConfig, policy?: ModelPolicy): DescriptionGenerator {
-    return async (targets, signal, beforeSend) => {
+    return async (targets, signal, beforeSend, correction) => {
         const name = "fill_descriptions"
         const { settleUsage, ...transport } = createModelRequest(config, { policy, beforeSend, maxOutputTokens: 4096 })
         try {
             const result = await generateText({
                 ...transport,
                 system: SOURCE_DESCRIPTIONS_PROMPT,
-                prompt: JSON.stringify({ purpose: "source_descriptions", targets }),
+                prompt: JSON.stringify({ purpose: "source_descriptions", targets, correction }),
                 maxRetries: 0,
                 abortSignal: signal,
                 tools: { [name]: { description: "按编号提交中文说明", inputSchema: generatedDescriptionsSchema } },

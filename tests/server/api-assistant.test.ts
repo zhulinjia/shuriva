@@ -48,9 +48,11 @@ for (const engine of ["rest", "graphql"] as const) {
         const evidence = await ask(task.instruction)
         assert.ok(evidence?.kind === "evidence" && evidence.isApi)
         assert.ok(!evidence.columns.includes("主键顺序"))
+        const expected = { fields: ["name"] }
         steps.push(describe, toolCall("query_dataset", { ...target, mode: "rows", fields: ["name"] }))
         const list = await ask("给我看看目录里的名称")
         assert.ok(list?.kind === "draft")
+        assert.deepEqual(list.document.queries[0]?.fields, expected.fields)
         const binding = { revision: revisions.directory }
         assert.deepEqual(list.document.queries[0]?.api, binding)
         const componentId = list.document.components[0]!.id
@@ -79,9 +81,12 @@ for (const engine of ["rest", "graphql"] as const) {
         assert.equal(insert({ ...dataset, api: binding }), undefined)
         const candidate = { version: 2, title: "目录详情", queries: [dataset],
             components: [{ type: "detail", title: "目录资料", id: "item", queryId: "q" }] }
-        steps.push(describe, toolCall("propose_workspace", { mode: "create", candidate }), finishDraft("r2"))
+        steps.push(describe, toolCall("list_workspace_capabilities", { category: "component" }),
+            toolCall("propose_workspace", { mode: "create", candidate }), finishDraft("r3"))
         const detail = await ask("以详情形式展示目录名称")
         assert.ok(detail?.kind === "draft")
+        assert.equal(detail.document.components[0]?.type, "detail")
+        assert.deepEqual(detail.document.queries[0]?.fields, expected.fields)
         assert.deepEqual(detail.document.queries[0]?.api, binding)
         const saved = await post("workspaces", edited.document)
         assert.equal(saved.statusCode, 201, saved.body)

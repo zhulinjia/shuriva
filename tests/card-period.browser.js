@@ -22,9 +22,14 @@ export default async function cardPeriod(page, origin) {
     await button("发送").click()
     const reply = await (await response).json()
     assert.deepEqual(reply.blocks?.map(b => b.kind), ["draft"])
+    const counts = [["今天", 1], ["昨天", 1], ["最近 7 天", 3], ["最近 30 天", 4]]
+    const titles = counts.map(([period]) => "成功支付订单统计 · " + period)
+    const draft = reply.blocks[0].document
+    assert.deepEqual(draft.components.map(c => c.title), titles)
+    assert.deepEqual(draft.queries[0].filters, [{ field: "state", operator: "eq", value: "PAID" }])
     const verify = async () => {
-        for (const [name, value] of [["今天", 1], ["昨天", 1], ["最近 7 天", 3], ["最近 30 天", 4]]) {
-            await page.getByRole("region", { name, exact: true }).getByText(String(value), { exact: true }).waitFor()
+        for (const [index, [, value]] of counts.entries()) {
+            await page.getByRole("region", { name: titles[index], exact: true }).getByText(String(value), { exact: true }).waitFor()
         }
     }
     await verify()

@@ -2,4 +2,4 @@
 
 - targetRef 使用 transformTargets 里目标字段的 ref。inputOnly 仅可读取。hasRule 表示已有规则，明确要求替换才可提案。算法不明确时不应覆盖。
 - scope 选择满足需求的最小范围。value 接收原值，row 接收同一行，page 接收当前已加载的结果。后两者动态包含当前查询的可读输入。output 按字段要求，either 需确定一种类型。
-- existing 表示已有脚本，无法取得旧逻辑。必须标明 existingIntent。只有用户完整重述新算法才能选择 full_replacement。处理范围或返回类型改变时，discardEvidence 必须逐字引用用户明确允许舍弃原逻辑的内容。不能用局部调整代替此授权。
+- existing 表示已有脚本，无法取得旧逻辑。必须标明 existingIntent。只有用户完整重述新算法才能选择 full_replacement。提案需要用户试运行和确认，生成建议不会更改已有脚本。

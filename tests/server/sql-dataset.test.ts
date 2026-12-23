@@ -141,7 +141,7 @@ test("assistant edits cannot read, transfer or silently replace a protected SQL 
     for (const change of [{ table: "other" }, { fields: ["id"] }, { datasourceId: randomUUID() }, { sql: "SELECT id FROM records" }]) {
         const edited = structuredClone(current)
         Object.assign(edited.queries[0]!, change)
-        assert.throws(() => restoreFilters(edited, values, { instruction: "删除所有筛选" }))
+        assert.throws(() => restoreFilters(edited, values, { review() { assert.fail("SQL cannot be released by a filter confirmation") } }))
     }
 })
 

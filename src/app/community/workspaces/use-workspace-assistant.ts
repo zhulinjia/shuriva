@@ -3,19 +3,21 @@ import { workspaceSourceIds } from "@shared/workspace-sources"
 import { useTransformProposal } from "./runtime/transforms/use-proposal"
 import { refocusSubview } from "@shared/recent-edits"
 import { useQueryClient } from "@tanstack/react-query"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react"
+import { onSourceScopeReset } from "../queries"
 import type { HistoryAction } from "@shared/schemas/workspace-requests"
 import type { OnEditSaved } from "./use-workspace-draft"
 import { createStore } from "zustand/vanilla"
-import type { Instructions, WorkspaceInputs } from "./workspace-inputs"
+import { tableReselection, type EditorDialogue, type Instructions, type WorkspaceInputs } from "./workspace-inputs"
 import { MAX_ASSISTANT_DATASOURCES, type AssistantBlock, type AssistantTurn } from "@shared/schemas/assistant-turn"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import type { AiMessage } from "./ai-sidebar"
+import { editorHistory, privateExchange, type CreationAnswer } from "./creation-history"
 import { displayEdit } from "./display-feedback"
 import { styleChanges } from "./table-edit-review"
 import type { EditReview } from "./review-workspace-edit"
 import { useAssistantContext } from "./use-assistant-context"
-import { useAssistantTurn, type AssistantReply } from "./use-assistant-turn"
+import { activeContinuation, sameSourceSelection, useAssistantTurn, type AssistantReply } from "./use-assistant-turn"
 
 const initialMessages: AiMessage[] = [
     { role: "assistant", text: "可以查看表结构、查询记录或提出修改。修改会自动保存，可以连续调整。" },
@@ -37,11 +39,12 @@ function liveFeedback(candidate: DraftBlock, previous: WorkspaceDocument | null)
     return additions.length ? `已添加「${additions.map((item) => item.title).join("、")}」。` : "查询已更新。"
 }
 
-function replyMessages(reply: AssistantReply, previous: WorkspaceDocument | null, target?: string): AiMessage[] {
+function replyMessages(reply: AssistantReply, previous: WorkspaceDocument | null, target?: string, privateEdit = false): AiMessage[] {
     const text = target ? `「${target}」 ${reply.instruction}` : reply.instruction
-    const messages: AiMessage[] = [{ role: "user", text, run: { requestId: reply.requestId, traceId: reply.traceId } }]
     const blocks = reply.blocks.filter((block) => block.kind !== "draft")
     const candidate = reply.blocks.find((block) => block.kind === "draft")
+    const transient = privateEdit || privateExchange({ ...reply, blocks }) || candidate?.document.queries.some(q => q.sql)
+    const messages: AiMessage[] = [{ role: "user", text, transient, run: { requestId: reply.requestId, traceId: reply.traceId } }]
     if (blocks.length) messages.push({ role: "assistant", reply: { ...reply, blocks } })
     else if (candidate?.presentation === "live") messages.push({ role: "assistant", text: liveFeedback(candidate, previous) })
     return messages
@@ -58,10 +61,15 @@ type AssistantOptions = {
     sourceNames: ReadonlyMap<string, string>
     initialSourceIds?: string[]
     aiModel?: AssistantTurn["aiModel"]
+    modelScope: string
+    modelIssue?: string
     revision?: number
     dirty: boolean
     localRevision: number
-    initialAnswer?: AssistantReply
+    initialAnswer?: CreationAnswer
+    resumed?: EditorDialogue
+    choice?: EditorDialogue["choice"]
+    onForgetHistory?: () => void
     savingOrRefreshing: boolean
     editingLocked: boolean
     editBlocked?: string
@@ -104,26 +112,77 @@ function editorScope(draft: WorkspaceDocument | null, targetId: string | null, s
 function useConversation(options: AssistantOptions) {
     const client = useQueryClient()
     const {
-        inputs, workspaceId, revision, localRevision, initialAnswer,
-        draft, sourceNames, initialSourceIds, aiModel, savingOrRefreshing, editingLocked, editBlocked, onExpand,
+        inputs, workspaceId, revision, localRevision, modelScope,
+        draft, sourceNames, initialSourceIds, savingOrRefreshing, editingLocked, editBlocked, onExpand,
     } = options
+    const initialAnswer = options.initialAnswer?.reply
     // A reopened workspace follows the current bindings. Never widen an explicit source selection.
     const [explicitIds, setSelectedIds] = useState(initialSourceIds)
     const selectedIds = explicitIds ?? boundSources(draft)
     const [targetId, setTargetId] = useState<string | null>(null)
     const [instructions, setInstructions] = useInstructions(inputs, workspaceId)
     const instructionRef = useRef<HTMLTextAreaElement>(null)
-    const [messages, setMessages] = useState<AiMessage[]>(() => initialAnswer ? replyMessages(initialAnswer, null) : initialMessages)
+    const [history, setHistory] = useState(() => options.initialAnswer?.history ?? options.resumed?.history ?? [])
+    const [messages, setMessages] = useState<AiMessage[]>(() => initialAnswer ? replyMessages(initialAnswer, null) :
+        history.length ? [] : options.resumed?.thread.dialogueRef ?
+            [{ role: "assistant", text: "可以继续本页对话。发送时会重新核对数据源权限。" }] : initialMessages)
     const [separate, setSeparate] = useState<DraftBlock | null>(null)
     const [liveDraft, setLiveDraft] = useState(() => initialAnswer?.blocks.some(
         (block) => block.kind === "draft" && block.presentation === "live",
     ) ?? false)
     const [review, setReview] = useState<EditReview | null>(null)
-    const turnScope = JSON.stringify([selectedIds, aiModel, targetId, workspaceId, revision, localRevision])
+    const turnScope = JSON.stringify([selectedIds, modelScope, targetId, workspaceId, revision, localRevision])
     const proposal = useTransformProposal(turnScope)
-    const turn = useAssistantTurn(turnScope, initialAnswer?.conversationId)
+    const turn = useAssistantTurn(turnScope, initialAnswer ?? options.resumed?.thread)
     const scope = (id?: string, version?: number, local?: number) => JSON.stringify([selectedIds, targetId, id, version, local])
-    const context = useAssistantContext(scope(workspaceId, revision, options.dirty ? localRevision : undefined), JSON.stringify(aiModel ?? null), undefined, "edit", turn.newConversation)
+    const currentScope = scope(workspaceId, revision, options.dirty ? localRevision : undefined)
+    const previousInstruction = options.initialAnswer?.previousInstruction
+    const resumed = options.resumed?.context
+    const initial = resumed?.warning?.expiredLabel ? {
+        scope: currentScope, model: modelScope, goal: "", awaitingAnswer: false, warning: resumed.warning,
+    } : resumed ?? (previousInstruction ? {
+        scope: currentScope, model: modelScope, goal: "", awaitingAnswer: false, previousInstruction,
+    } : undefined)
+    const context = useAssistantContext(currentScope, modelScope, initial, "edit", () => {
+        turn.newConversation()
+        setHistory([])
+        setMessages(initialMessages)
+        if (!workspaceId) inputs.rememberCreation({ prompt: "", sourceIds: selectedIds, choice: options.choice })
+        options.onForgetHistory?.()
+    })
+    const thread = turn.thread
+    const resume = context.resume
+    const choice = options.choice
+    const beganAsDraft = useRef(!workspaceId)
+    useLayoutEffect(() => {
+        const transcript = editorHistory(history, messages)
+        if (workspaceId) {
+            if (beganAsDraft.current) {
+                inputs.rememberCreation({ prompt: "", sourceIds: [] })
+                beganAsDraft.current = false
+            }
+            inputs.rememberEditor(workspaceId, thread && { thread, history: transcript, sourceIds: selectedIds, context: resume, choice })
+        } else if (beganAsDraft.current && (thread || initialAnswer)) {
+            const scope = JSON.stringify(selectedIds)
+            inputs.rememberCreation({ prompt: "", sourceIds: selectedIds, choice, thread,
+                context: { scope, model: modelScope, history: transcript, goal: "", awaitingAnswer: false,
+                    warning: tableReselection(resume) } })
+        }
+    }, [inputs, workspaceId, thread, history, messages, selectedIds, resume, choice, initialAnswer, modelScope])
+    const resetSource = useEffectEvent((id: string, reason: "source" | "rule") => {
+        if (!selectedIds.includes(id) && !turn.thread?.sourceIds.includes(id)) return
+        turn.resetSource(reason)
+        context.forgetSource()
+        proposal.dismiss()
+        setHistory(reason === "rule" ? editorHistory(history, messages) : [])
+        setMessages(reason === "rule" ? [] : initialMessages)
+        setReview(null)
+        setSeparate(null)
+        if (reason !== "rule") options.onForgetHistory?.()
+    })
+    useLayoutEffect(() => onSourceScopeReset((owner, id, reason) => {
+        if (owner === client) resetSource(id, reason)
+    }), [client])
     const busy = savingOrRefreshing || turn.processing || !!review || !!separate
     const resetGeneration = turn.reset
     const { target, tooManyRequired, needsSources, selectionHint } = editorScope(draft, targetId, selectedIds, sourceNames)
@@ -131,15 +190,18 @@ function useConversation(options: AssistantOptions) {
 
     function selectTarget(id: string | null) {
         if (busy || editingLocked || editBlocked || proposal.current) return
-        setTargetId(id)
-        context.clear()
+        if (id !== targetId) {
+            setTargetId(id)
+            context.clear()
+            resetGeneration()
+        }
         onExpand()
-        resetGeneration()
         requestAnimationFrame(() => instructionRef.current?.focus())
     }
 
     return {
-        instructions, setInstructions, instructionRef, messages, setMessages, selectedIds, setSelectedIds,
+        instructions, setInstructions, instructionRef, messages, setMessages, history, selectedIds, setSelectedIds,
+        freezeMessages() { setHistory(editorHistory(history, messages)); setMessages([]) },
         targetId, target, setTargetId, selectTarget, busy, turn, proposal, scope, context, client,
         separate, setSeparate, liveDraft, setLiveDraft, review, setReview, tooManyRequired, needsSources, selectionHint,
     }
@@ -163,7 +225,7 @@ function submitTurn(options: AssistantOptions, conversation: Conversation, instr
     void turn.submit({
         surface: "edit",
         instruction: text,
-        continuation: target && (context.next?.objectRef || context.next?.pageRef) ? undefined : context.next,
+        continuation: target && (context.next?.objectRef || context.next?.pageRef) ? undefined : activeContinuation(context.next, context.reply),
         datasourceIds: selectedIds,
         aiModel,
         editor: workspaceId && revision !== undefined ? { ...editor, kind: "saved", workspaceId, revision, recent: !target && !context.next?.objectRef ? context.recent : undefined } : { ...editor, kind: "newDraft" },
@@ -186,10 +248,10 @@ function submitTurn(options: AssistantOptions, conversation: Conversation, instr
         const display = editing ? displayEdit(draft, candidate.document) : undefined
         const styles = editing ? styleChanges(draft, candidate.document) : []
         const presentationEdit = !!display || styles.length > 0
-        // An edit proposal can carry optimistic model prose. For private column
-        // edits show only the request until the write acknowledges the actual diff.
-        const visible = presentationEdit ? { ...answer, blocks: [] } : editing ? answer : reply
-        setMessages((current) => [...current, ...replyMessages(visible, draft, target?.title)])
+        // Never present optimistic completion prose before review and the save receipt.
+        const visible = editing ? { ...answer, blocks: [] } : reply
+        setMessages((current) => [...current, ...replyMessages(visible, draft, target?.title,
+            presentationEdit || privateExchange(answer) || !!candidate?.document.queries.some(q => q.sql))])
         if (!candidate) {
             const only = reply.blocks.length === 1 && reply.blocks[0]
             const recent = only && only.kind === "text" && only.subviewOwnerId && workspaceId && revision !== undefined &&
@@ -205,7 +267,7 @@ function submitTurn(options: AssistantOptions, conversation: Conversation, instr
             return
         }
         reviewAssistantEdit({
-            candidate, display, styles, text, context, draft, revision, workspaceId, client, scope,
+            candidate, answer, display, styles, text, context, draft, revision, workspaceId, client, scope,
             target, targetId, sourceNames, onApply, clearSubmitted, setMessages, setLiveDraft, setReview,
         })
     }, context.invalidate)
@@ -219,13 +281,16 @@ function instructionForm(options: AssistantOptions, conversation: Conversation) 
     } = conversation
     const blocked = editBlocked ?? (tooManyRequired
         ? `工作台绑定的数据源超过 ${MAX_ASSISTANT_DATASOURCES} 个，暂不支持用 AI 整体修改。`
-        : !aiModel ? "请选择可用的生成模型。" : undefined)
+        : undefined)
+    const modelIssue = !aiModel ? options.modelIssue ?? "请选择可用的生成模型。" : undefined
     return {
         script: proposal.current && { checking: proposal.current.checking, dismiss: proposal.dismiss },
         context,
         instructions, targetId,
         updateInstruction: (value: string) => setInstructions((previous) => updateInstruction(previous, targetId, value)),
         messages,
+        hasThread: !!turn.thread,
+        creationHistory: conversation.history,
         instructionRef,
         targetTitle: target?.title,
         onClearTarget: () => selectTarget(null),
@@ -234,8 +299,8 @@ function instructionForm(options: AssistantOptions, conversation: Conversation) 
         pendingRequestId: turn.pendingRequestId,
         onCancel: turn.cancel,
         disabled: !!blocked || editingLocked || savingOrRefreshing || !!review || !!proposal.current,
-        error: blocked ?? (needsSources ? selectionHint : turn.error),
-        diagnostic: blocked || needsSources ? undefined : turn.diagnostic,
+        error: blocked ?? turn.error ?? modelIssue ?? (needsSources ? selectionHint : null),
+        diagnostic: blocked ? undefined : turn.diagnostic,
         onEditAfterError: turn.error ? turn.reset : undefined,
         onChooseSources,
         onSubmit: (instruction: string, clear: () => void) => submitTurn(options, conversation, instruction, clear),
@@ -265,9 +330,17 @@ export function useWorkspaceAssistant(options: AssistantOptions) {
         review,
         separate,
         dismissSeparate: () => setSeparate(null),
-        dismissReview: () => setReview(null),
+        dismissReview(accepted: boolean) {
+            setReview(null)
+            if (!accepted) setMessages(current => [...current, { role: "assistant", text: "已取消本次修改，草稿保持不变。" }])
+        },
         selectedIds,
         onConfirmSources(ids: string[]) {
+            if (sameSourceSelection(selectedIds, ids)) {
+                setSelectedIds(selectedIds)
+                return
+            }
+            conversation.freezeMessages()
             context.clear()
             setSelectedIds(ids)
             resetGeneration()
@@ -292,8 +365,7 @@ export function useWorkspaceAssistant(options: AssistantOptions) {
             setInstructions(new Map())
             setSelectedIds(undefined)
             context.clear()
-            setMessages(initialMessages)
-            turn.newConversation()
+            setMessages(current => [...current, { role: "assistant", text: "已放弃草稿，继续使用已保存的工作台。" }])
         },
     }
 }

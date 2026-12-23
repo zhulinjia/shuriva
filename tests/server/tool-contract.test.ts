@@ -2,7 +2,9 @@ import { strict as assert } from "node:assert"
 import { test } from "node:test"
 import { z } from "zod"
 import { asSchema } from "ai"
-import { WorkspaceTools, MAX_WORKSPACE_TOOL_CALLS } from "../../server/ai/workspace-tools.js"
+import { defaultAssistantLimits } from "../../server/ai/assistant-limits.js"
+import { TurnBudget } from "../../server/ai/model-budget.js"
+import { WorkspaceTools } from "../../server/ai/workspace-tools.js"
 import { ConfiguredWorkspaceModel } from "../../server/ai/provider.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { declarations } from "../../server/ai/tools/declarations.js"
@@ -41,13 +43,14 @@ test("global instructions and transport remain independent of the installed work
 
 test("an extension uses the same validation, isolation, cancellation and budget as built-ins", () => {
     const controller = new AbortController()
-    const registry = new WorkspaceTools({ ...options, signal: controller.signal }, [extension])
+    const budget = new TurnBudget({ ...defaultAssistantLimits, toolCalls: 8 })
+    const registry = new WorkspaceTools({ ...options, signal: controller.signal, budget }, [extension])
     assert.equal(registry.tools[extension.name]?.execute, undefined)
     assert.equal(new WorkspaceTools(options).tools[extension.name], undefined)
     assert.throws(() => new WorkspaceTools(options, [extension, extension]))
     assert.throws(() => new WorkspaceTools(options, [{ ...extension, name: "finish_turn" }]))
     assert.equal(registry.run(extension.name, { calendar: "a", extra: 1 }).ok, false)
-    for (let i = 1; i < MAX_WORKSPACE_TOOL_CALLS; i++) assert.deepEqual(registry.run(extension.name, { calendar: "a" }), extension.execute())
+    for (let i = 1; i < budget.limits.toolCalls!; i++) assert.deepEqual(registry.run(extension.name, { calendar: "a" }), extension.execute())
     assert.equal(registry.remainingCalls, 0)
     assert.equal(registry.run(extension.name, { calendar: "a" }).ok, false)
     controller.abort()
@@ -100,7 +103,7 @@ test("a new read can be selected from the live catalog without changes to the pr
         const model = new ConfiguredWorkspaceModel({ provider, baseUrl: "https://model.test", model: "test", apiKey: "test-internal-key" })
         const decision = await model.request({}, { signal: options.signal, tools: registry.tools, beforeSend() {} })
         assert.deepEqual(decision, expected)
-        assert.equal(registry.remainingCalls, MAX_WORKSPACE_TOOL_CALLS)
+        assert.equal(registry.remainingCalls, Infinity)
         const serialized = requests.at(-1)!
         assert.ok(serialized.includes(extension.description))
         const body = JSON.parse(serialized)

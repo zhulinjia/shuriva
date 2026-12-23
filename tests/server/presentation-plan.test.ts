@@ -79,22 +79,25 @@ test("reusing an authorized chart and changing an unrelated column width needs n
     assert.deepEqual(result.document.components[0], current.components[0])
 })
 
-test("chart preservation and replacement conflicts cannot depend on action order or partial presentation edits", async () => {
+test("adding and replacing views executes each explicit action regardless of existing chart types", async () => {
     const change = { kind: "changeView", targetId: "c", chartType: "bar" }
     const name = { ...rename, targetId: "t" }
     for (const chartType of ["line", "bar"]) {
         const add = { kind: "addView", targetId: "c", chartType }
         for (const actions of [[add, change], [change, add], [name, add, change], [change, name, add]]) {
-            assert.equal((await run(actions))?.kind, "question")
+            const result = await run(actions)
+            assert.ok(result?.kind === "draft")
+            const charts = result.document.components.filter(c => c.type === "chart")
+            assert.deepEqual(charts.map(c => c.chartType), ["bar", chartType])
         }
     }
     const both = await run([name, { ...change, kind: "addView" }])
     assert.ok(both?.kind === "draft" && both.document.version === 2)
-    assert.equal((await run([change], both.document))?.kind, "question")
+    assert.equal((await run([change], both.document))?.kind, "draft")
     const bar = both.document.components.find((c) => c.type === "chart" && c.chartType === "bar")
     assert.ok(bar)
     assert.equal((await run([name, { ...change, kind: "addView" },
-        { ...change, targetId: bar.id, chartType: "line" }], both.document))?.kind, "question")
+        { ...change, targetId: bar.id, chartType: "line" }], both.document))?.kind, "draft")
     assert.equal((await run([name, change]))?.kind, "draft")
 })
 
@@ -104,7 +107,9 @@ test("replaying placement followed by a second view does not move the original p
     const first = await run(actions)
     assert.ok(first?.kind === "draft" && first.document.version === 2)
     assert.deepEqual(first.document.components.map((c) => c.type), ["metric", "chart", "chart", "table"])
-    assert.equal((await run(actions, first.document))?.kind, "text")
+    const second = await run(actions, first.document)
+    assert.ok(second?.kind === "draft")
+    assert.equal(second.document.components.filter(c => c.type === "chart").length, 3)
     for (const position of ["start", "end", "after"]) {
         const place = { kind: "place", position, targetId: "t", ...(position === "after" && { anchorId: "c" }) }
         assert.equal((await run([place, { kind: "addView", targetId: "c", chartType: "bar", position }]))?.kind, "question")

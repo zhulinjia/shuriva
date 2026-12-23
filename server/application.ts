@@ -18,6 +18,7 @@ import { CreateOperations } from "./create-operation.js"
 import { AiSettingsStore } from "./ai/config-store.js"
 import { SourceDescriptions } from "./ai/source-descriptions.js"
 import { ConfiguredWorkspaceModel, descriptionGenerator, testAiConnection } from "./ai/provider.js"
+import { readAssistantLimits } from "./ai/assistant-limits.js"
 import { WorkspaceAssistant } from "./ai/service.js"
 import { LogCenter } from "./operations/log-center.js"
 import { TurnDiagnostics } from "./ai/turn-diagnostics.js"
@@ -116,12 +117,13 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
 function createAssistant(storage: Storage, modelPolicy: ModelPolicy, sources: ReturnType<typeof createDatasourceModule>["sources"],
     catalog: ReadActionCatalog, transformTickets: TransformTickets, workspaces: WorkspaceService, workspaceStore: WorkspaceStore) {
     const settings = new AiSettingsService(new AiSettingsStore(storage), (config, signal) => testAiConnection(config, signal, modelPolicy))
+    const limits = readAssistantLimits()
     const descriptions = new SourceDescriptions(sources, () => {
         const { version, config } = settings.activeModel()
         return { version, generate: descriptionGenerator(config, modelPolicy) }
-    })
+    }, limits)
     const assistant = new WorkspaceAssistant(sources, (selection) => new ConfiguredWorkspaceModel(settings.select(selection), undefined, undefined, modelPolicy), {
-        catalog, transformTickets,
+        catalog, transformTickets, limits,
         assertTransformRevision(workspace) { if (workspace) workspaces.assertRevision(workspace.id, workspace.revision) },
         assertSavedEditor(editor, negotiated) {
             workspaces.assertRevision(editor.workspaceId, editor.revision)

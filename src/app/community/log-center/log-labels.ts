@@ -15,7 +15,7 @@ export function surfaceLabel(item: TraceSummary) {
 }
 
 export const resultLabel = {
-    answer: "已回答", draft: "已生成", proposal: "已提案", question: "需要澄清", failed: "失败", cancelled: "已取消",
+    answer: "已回答", draft: "已生成", proposal: "已提案", question: "需要澄清", blocked: "任务未完成", failed: "失败", cancelled: "已取消",
 }
 export const providers = { deepseek: "DeepSeek", openai: "OpenAI", anthropic: "Anthropic", custom: "自定义" }
 export function modelLabel(row: Pick<TraceSummary, "provider" | "model">) {
@@ -29,19 +29,22 @@ const failureLabel = {
 }
 const decisions = {
     model_question: "模型发起澄清", missing_step: "未收到有效步骤", missing_edit: "未得到可用的编辑方案",
-    destination: "需要确认操作目标", empty_search: "多次检索无结果，需要选择数据表", repeat_read: "重复读取了相同信息，需要补充说明",
+    destination: "需要确认操作目标", empty_search: "多次检索无结果，需要选择数据表", repeat_read: "重复读取了相同信息",
     reuse: "复用之前的读取结果", repair: "尝试修复方案", correction: "补充查询依据", retry: "重新请求模型",
-    validation: "校验未通过，系统请求确认", target: "超出当前编辑目标", other_question: "需要澄清，具体原因未记录",
+    invalid_step: "工具选择或参数无效", invalid_reference: "结果引用无效",
+    turn_limit: "本轮处理达到上限", draft_only: "已交付校验通过的草稿，省略补充说明",
+    validation: "校验未通过", target: "超出当前编辑目标", other_question: "需要澄清，具体原因未记录",
+    duplicate_question: "重复询问了同一问题", no_progress: "连续操作未能推进任务",
 }
 const actions = {
     call: "选择工具", metadata: "批量读取结构", question: "请求澄清", finish: "提交结果",
     invalid: "无效响应", error: "调用未完成", script: "生成脚本",
 }
 const purposes = { step: "模型", plan: "编辑规划", labels: "字段命名", script: "脚本提案" }
-const selectedTool = { ...toolLabel, plan_workspace: "规划修改", plan_transform: "规划脚本", name_fields: "命名字段", write_transform: "编写脚本", repair_workspace: "修正方案属性" }
+const selectedTool = { ...toolLabel, plan_workspace: "规划修改", plan_transform: "规划脚本", name_fields: "命名字段", write_transform: "编写脚本", repair_workspace: "修正方案属性", replan: "重新规划" }
 const issues = {
     invalid_document: "工作台结构不符合要求", invalid_filter: "筛选条件无效", invalid_binding: "数据绑定无效",
-    unconfirmed_filter_value: "筛选值待确认", unconfirmed_query_value: "查询值待确认",
+    unconfirmed_query_value: "查询值待确认",
 }
 const rules = {
     invalid_type: "缺少属性或类型不符", invalid_value: "取值不在允许范围", invalid_union: "结构不匹配",
@@ -58,7 +61,7 @@ export function resultReason(report: AssistantTrace) {
         }
         return stageLabel[report.stage] + " · " + reason
     }
-    if (report.outcome === "question") {
+    if (report.outcome === "question" || report.outcome === "blocked") {
         const last = report.events.findLast(({ event }) => event.kind === "decision" &&
             !["repair", "correction", "retry", "reuse"].includes(event.reason))?.event
         if (last?.kind === "decision") return decisions[last.reason]

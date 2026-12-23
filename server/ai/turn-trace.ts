@@ -20,6 +20,12 @@ export class TurnTrace {
     private readonly events: AssistantTrace["events"] = []
     private readonly identity: Pick<TraceSummary, "traceId" | "requestId" | "conversationId" | "surface" | "workspaceId" | "startedAt" | "provider" | "model">
     private stage: TraceSummary["stage"] = "input"
+    // The event buffer is bounded independently of the lifetime totals.
+    private calls = 0
+    private tools = 0
+    private bytes = 0
+    private inputTokens: number | undefined = 0
+    private outputTokens: number | undefined = 0
     private incomplete = false
     private closed = false
 
@@ -38,6 +44,15 @@ export class TurnTrace {
             if (!parsed.success) { this.incomplete = true; return }
             const event = parsed.data
             if (event.kind === "stage") this.stage = event.stage
+            if (event.kind === "tool") this.tools++
+            if (event.kind === "model" && event.bytes > 0) {
+                this.calls++
+                this.bytes += event.bytes
+                for (const key of ["inputTokens", "outputTokens"] as const) {
+                    const sum = this[key]
+                    this[key] = sum === undefined || event[key] === undefined ? undefined : sum + event[key]
+                }
+            }
             if (this.events.length === MAX_TRACE_EVENTS) { this.incomplete = true; return }
             this.events.push({ at: this.elapsed(), event })
         } catch {
@@ -55,16 +70,12 @@ export class TurnTrace {
                 if (this.events.length < MAX_TRACE_EVENTS) this.events.push({ at: this.elapsed(), event: { kind: "decision", reason: "other_question" } })
                 else this.incomplete = true
             }
-            const models = this.events.flatMap(({ event }) => event.kind === "model" && event.bytes > 0 ? [event] : [])
-            const calls = models.length
-            const total = (key: "inputTokens" | "outputTokens") => calls &&
-                models.every(m => m[key] !== undefined) ? models.reduce((sum, m) => sum + (m[key] ?? 0), 0) : undefined
             sink(assistantTraceSchema.parse({
                 ...this.identity, elapsedMs: this.elapsed(), stage: this.stage, outcome, failure, release: releaseVersion,
                 promptVersion, events: this.events, incomplete: this.incomplete,
-                calls, tools: this.events.filter(({ event }) => event.kind === "tool").length,
-                inputTokens: total("inputTokens"), outputTokens: total("outputTokens"),
-                bytes: models.reduce((sum, m) => sum + m.bytes, 0), repair: usage?.repair ?? "none",
+                calls: this.calls, tools: this.tools, bytes: this.bytes,
+                inputTokens: this.calls ? this.inputTokens : undefined,
+                outputTokens: this.calls ? this.outputTokens : undefined, repair: usage?.repair ?? "none",
             }))
         } catch {
             // A failed telemetry write must not change the response or cause a model retry.

@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert"
 import { test } from "node:test"
 import Database from "better-sqlite3"
 import { ConfiguredWorkspaceModel } from "../../server/ai/provider.js"
-import { assistantInput, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, assistantInput, turnOptions } from "../fixtures/assistant-input.js"
 import { WorkspaceAssistant, type TurnOptions } from "../../server/ai/service.js"
 import { createApplication } from "../../server/application.js"
 import { ServiceError } from "../../server/errors.js"
@@ -79,19 +79,16 @@ function editAssistant(
     return assistant
 }
 
-function editedDraft(...args: Parameters<typeof editAssistant>) {
-    return turnDraft(editAssistant(...args), args[1])
+function runEdit(...args: Parameters<typeof editAssistant>) {
+    return runTurn(editAssistant(...args), args[1])
 }
 
-async function turnDraft(
+async function runTurn(
     assistant: WorkspaceAssistant,
     task: Parameters<typeof assistantInput>[0],
     options: Partial<TurnOptions> = {},
 ) {
-    const blocks = await assistant.turn(assistantInput(task), { ...turnOptions, ...options })
-    const candidate = blocks.find((block) => block.kind === "draft")
-    assert.ok(candidate)
-    return candidate.document
+    return assistant.turn(assistantInput(task), { ...turnOptions, ...options })
 }
 
 test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draft bindings before final validation", async (t) => {
@@ -125,6 +122,10 @@ test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draf
             assert.deepEqual(user.components, [{ id: "orders", type: "table", title: "订单" }])
             return nativeReply(body, toolCall(0, "plan_workspace", { actions: [{ kind: "workspace", aspect: "title" }] }))
         }
+        if (invalid === "source" && user.validation?.[0]?.code === "unavailable_binding") {
+            assert.ok(!JSON.stringify(user).includes(services.id))
+            return nativeReply(body, toolCall(3, "finish_turn", { blocks: [{ kind: "question", text: "请确认数据来源。", options: [] }] }))
+        }
         const target = { sourceId: invalid === "source" ? services.id : sales.id, tableName: "sales_orders" }
         if (!result(user, "list_datasets")) return nativeReply(body, toolCall(1, "list_datasets", {}))
         if (!result(user, "describe_dataset")) return nativeReply(body, toolCall(2, "describe_dataset", target))
@@ -142,12 +143,12 @@ test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draf
         return nativeReply(body, toolCall(5, "propose_workspace", { mode: "replace", candidate }))
     })
     const observed: string[] = []
-    const run = () => turnDraft(assistant, {
+    const run = () => runTurn(assistant, {
         instruction: "只把工作台标题改成已审核的销售记录。",
         datasourceIds: [sales.id],
         current,
     }, { onToolEvent: ({ tool, code }) => observed.push(`${tool}:${code}`) })
-    const generated = await run()
+    const generated = assertDraft(await run())
     assert.equal(generated.title, "已审核的销售记录")
     assert.deepEqual(generated.queries, current.queries)
     assert.deepEqual(observed, [
@@ -170,13 +171,13 @@ test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draf
     assert.ok(discovery)
     assert.doesNotMatch(JSON.stringify(discovery.data), /"(versions|minimumDocumentVersion)":/)
     invalid = "source"
-    await assert.rejects(run(), { reason: "ai_invalid_tool_call" })
+    assertClarification(await run())
     assert.equal(observed.at(-1), "describe_dataset:scope_restricted")
-    assert.equal(requests.length, 9)
+    assert.equal(requests.length, 10)
     invalid = "field"
-    await assert.rejects(run(), { reason: "ai_invalid_workspace" })
+    assertClarification(await run())
     assert.equal(observed.at(-1), "propose_workspace:invalid_draft")
-    assert.equal(requests.length, 15)
+    assert.equal(requests.length, 17)
     assert.ok(!JSON.stringify(requests).includes("warehouse_note"))
     assert.ok(!JSON.stringify(requests).includes("protected-example-value"))
     assert.ok(!JSON.stringify(requests).includes(config.apiKey))
@@ -198,15 +199,13 @@ test("OpenAI toolbox bounds unknown tool calls and preserves the previously save
         if (planning) return nativeReply(body, toolCall(0, "plan_workspace", { actions: [{ kind: "workspace", aspect: "title" }] }))
         return nativeReply(body, toolCall(1, "unregistered_tool", {}))
     })
-    await assert.rejects(
-        turnDraft(assistant, {
+    assertClarification(await runTurn(assistant, {
             instruction: "修改订单记录表标题",
             datasourceIds: [sales.id],
             current: saved.document,
-        }),
-        (error: unknown) => error instanceof ServiceError && error.reason === "ai_invalid_tool_call",
-    )
-    assert.deepEqual(requests, ["plan", "edit"])
+        }))
+
+    assert.deepEqual(requests, ["plan", "edit", "edit"])
     assert.deepEqual(workspaces.requireWorkspace(saved.id), saved)
 })
 
@@ -219,14 +218,12 @@ test("a batch of model tool calls is rejected before executing any one of them",
             tool_calls: Array.from({ length: 12 }, (_, index) => toolCall(index, "list_datasets", {})),
         }, "tool_calls"),
     )
-    await assert.rejects(
-        turnDraft(assistant, { instruction: "查看订单数据集", datasourceIds: [sales.id] }, {
+    assertClarification(await runTurn(assistant, { instruction: "查看订单数据集", datasourceIds: [sales.id] }, {
             onToolEvent: ({ code }) => observed.push(code),
-        }),
-        (error: unknown) => error instanceof ServiceError && error.reason === "ai_invalid_tool_call",
-    )
+        }))
+
     assert.deepEqual(observed, [])
-    assert.equal(fetch.mock.callCount(), 1)
+    assert.equal(fetch.mock.callCount(), 2)
 })
 
 test("a date range draft starts unfiltered and rejects new placeholders and duplicated controls", async (t) => {
@@ -260,26 +257,31 @@ test("a date range draft starts unfiltered and rejects new placeholders and dupl
         if (!result(context, "describe_dataset")) {
             return nativeReply(body, toolCall(1, "describe_dataset", { sourceId: services.id, tableName: query.table }))
         }
+        if (!result(context, "list_workspace_capabilities")) {
+            return nativeReply(body, toolCall(2, "list_workspace_capabilities", { category: "component" }))
+        }
         const accepted = result(context, "propose_workspace")
-        if (accepted) return nativeReply(body, toolCall(3, "finish_turn", { blocks: [{ kind: "draft", ref: accepted.ref }] }))
-        return nativeReply(body, toolCall(2, "propose_workspace", { mode: "create", candidate }))
+        if (accepted) return nativeReply(body, toolCall(4, "finish_turn", { blocks: [{ kind: "draft", ref: accepted.ref }] }))
+        return nativeReply(body, toolCall(3, "propose_workspace", { mode: "create", candidate }))
     })
-    const generate = (diagnostics: unknown[]) => turnDraft(assistant, {
+    const generate = (diagnostics: unknown[]) => runTurn(assistant, {
         instruction: "显示订阅编号和到期日期，用户可自行选择起止日期。",
         datasourceIds: [services.id],
     }, { onDraftRejected: (issues) => diagnostics.push(...issues) })
     for (const [invalid, issue] of [
-        [invalidPlaceholder, { code: "invalid_filter", path: ["queries", 0, "filters", 0, "value"] }],
+        [invalidPlaceholder, { code: "invalid_binding", path: ["queries", "filters", "value"] }],
         [invalidDuplicate, { code: "invalid_document", path: ["components", 0, "controls", 1] }],
-        [invalidControlType, { code: "invalid_binding", path: ["components", "controls"] }],
     ]) {
         candidate = invalid
         const diagnostics: unknown[] = []
-        await assert.rejects(generate(diagnostics), { reason: "ai_invalid_workspace" })
+        assertClarification(await generate(diagnostics))
         assert.deepEqual(diagnostics[0], issue)
     }
+    candidate = invalidControlType
+    const [corrected] = assertDraft(await generate([])).components
+    assert.ok(corrected?.type === "table" && corrected.controls?.[0]?.valueType === "date")
     candidate = draft
-    const valid = await generate([])
+    const valid = assertDraft(await generate([]))
     const initialRows = await executeWorkspaceComponent(sources, valid, component.id)
     assert.deepEqual(initialRows.map((row) => row.subscription_code).sort(), ["SUB-0", "SUB-1", "SUB-2", "SUB-3"])
     const filteredRows = await executeWorkspaceComponent(sources, valid, component.id, {
@@ -323,11 +325,11 @@ test("editing a saved draft preserves its protected values and existing controls
         return nativeReply(body, toolCall(2, "propose_workspace", { mode: "replace", candidate: renamed }))
     })
 
-    const updated = await turnDraft(assistant, {
+    const updated = assertDraft(await runTurn(assistant, {
         instruction: "只修改标题",
         datasourceIds: [services.id],
         current,
-    })
+    }))
     assert.deepEqual(updated, { ...current, title: "新订阅表" })
 })
 
@@ -346,7 +348,7 @@ test("narrowing AI visibility between model requests stops the next outbound req
     })
 
     await assert.rejects(
-        turnDraft(assistant, { instruction: "查看订单", datasourceIds: [sales.id] }),
+        runTurn(assistant, { instruction: "查看订单", datasourceIds: [sales.id] }),
         (error: unknown) => error instanceof ServiceError && error.code === "conflict" && error.reason === "ai_source_scope_changed",
     )
     assert.equal(fetch.mock.callCount(), 1)
@@ -362,11 +364,13 @@ test("removing a selected source before the model completes rejects its draft", 
     }
     const fetch = t.mock.method(globalThis, "fetch", async () => {
         await sources.remove(sales.id)
-        return completion({ content: null, tool_calls: [toolCall(1, "propose_workspace", { mode: "create", candidate: draft })] }, "tool_calls")
+        return completion({ content: null, tool_calls: [toolCall(1, "propose_workspace", {
+            mode: "create", candidate: draft,
+        })] }, "tool_calls")
     })
 
     await assert.rejects(
-        turnDraft(assistant, { instruction: "查看订单", datasourceIds: [sales.id] }),
+        runTurn(assistant, { instruction: "查看订单", datasourceIds: [sales.id] }),
         (error: unknown) => error instanceof ServiceError && error.code === "conflict" && error.reason === "ai_source_scope_changed",
     )
     assert.equal(fetch.mock.callCount(), 1)
@@ -408,26 +412,31 @@ test("targeted count edits preflight the same bounded patch that is applied on f
         if (accepted) return nativeReply(body, toolCall(3, "finish_turn", { blocks: [{ kind: "draft", ref: accepted.ref }] }))
         return nativeReply(body, toolCall(2, "propose_workspace", { mode: "count", candidate: patch }))
     })
-    const draft = await turnDraft(assistant, input, { onToolEvent: ({ code }) => events.push(code) })
+    const draft = assertDraft(await runTurn(assistant, input, { onToolEvent: ({ code }) => events.push(code) }))
     assert.deepEqual(events, ["ok", "ok"])
     assert.deepEqual(draft, { ...current, components: current.components.map((c) => c.id === "alert" ? { ...c, ...patch } : c) })
 
     const inputError = (e: unknown) => e instanceof ServiceError && e.code === "invalid_input"
-    await assert.rejects(turnDraft(assistant, { ...input, targetComponentId: "absent" }), inputError)
+    await assert.rejects(runTurn(assistant, { ...input, targetComponentId: "absent" }), inputError)
     assert.equal(calls, 3)
 
-    const invalidOutput = (e: unknown) => e instanceof ServiceError && e.reason === "ai_invalid_workspace"
     for (const invalid of [current, { filtersFrom: {} }, { queryId: "orders" }, { display: { type: "threshold-alert", props: { threshold: -1 } } }]) {
-        await assert.rejects(editedDraft(sources, input, () => invalid), invalidOutput)
+        assertClarification(await runEdit(sources, input, () => invalid))
     }
-    await assert.rejects(editedDraft(sources, input, (item) => {
+    assertClarification(await runEdit(sources, input, (item) => {
         const { query } = item as { query: { filters: unknown[] } }
         return { filters: [query.filters[0]] }
-    }), invalidOutput)
+    }))
     const filter = { field: "fulfillment_state", operator: "eq", value: "paid" }
-    const run = (instruction: string) => editedDraft(sources, { ...input, instruction }, () => ({ filters: [filter] }))
-    await assert.rejects(run("只统计 unpaid"), { reason: "ai_unconfirmed_filter_value" })
-    const filtered = await run("只统计 paid")
+    const run = (instruction: string) => runEdit(sources, { ...input, instruction }, () => ({ filters: [filter] }))
+    assertClarification(await run("只统计 unpaid"))
+    const model = editAssistant(sources, input, () => ({ filters: [filter] }))
+    const pending = assertClarification(await runTurn(model, { ...input, instruction: "只统计 paid" }))
+    assert.doesNotMatch(pending.text, /private-/)
+    const filtered = assertDraft(await model.turn({
+        ...assistantInput({ ...input, instruction: pending.options[0]!.label }),
+        continuation: { goal: "只统计 paid", choices: pending.options, choicesRef: pending.choicesRef },
+    }, turnOptions))
     assert.deepEqual(filtered, { ...current, components: current.components.map((c) => c.id === "alert" ? { ...c, filters: [filter] } : c) })
 })
 
@@ -443,7 +452,7 @@ test("whole-workspace editing keeps protected filter values bound to their own c
     })
     const input = { instruction: "修改标题", current, datasourceIds: [sales.id] }
     const run = (misplace: boolean) =>
-        editedDraft(sources, input, (context) => {
+        runEdit(sources, input, (context) => {
             const data = context as typeof current
             assert.ok(!JSON.stringify(data).includes("private-"))
             const [first, second] = data.components
@@ -451,11 +460,11 @@ test("whole-workspace editing keeps protected filter values bound to their own c
             if (misplace) [first.filters, second.filters] = [second.filters, first.filters]
             return { ...data, title: "新标题" }
         })
-    assert.deepEqual(await run(false), { ...current, title: "新标题" })
-    await assert.rejects(run(true), (e: unknown) => e instanceof ServiceError && e.reason === "ai_invalid_workspace")
+    assert.deepEqual(assertDraft(await run(false)), { ...current, title: "新标题" })
+    assertClarification(await run(true))
 })
 
-test("AI count conditions require field-compatible values grounded in the instruction or matching column note", async (t) => {
+test("AI count conditions check value types independently of the instruction and column notes", async (t) => {
     const { storage, createSqliteFile } = await createFixture(t)
     const file = createSqliteFile("test", [])
     const db = new Database(file)
@@ -481,32 +490,32 @@ test("AI count conditions require field-compatible values grounded in the instru
             targeted ? { filters } : { ...current, components: [{ ...current.components[0], filters }] },
             { sourceId: source.id, tableName: "payments" },
         )
-        if (value !== null) return turnDraft(assistant, task)
         return assistant.turn(assistantInput(task), turnOptions)
     }
-    const unknownValue = (e: unknown) => e instanceof ServiceError && e.reason === "ai_unconfirmed_filter_value"
     for (const value of [0, false]) {
-        await assert.rejects(run("label", value, "只统计待付款"), (e: unknown) => e instanceof ServiceError && e.reason === "ai_invalid_workspace")
+        assertClarification(await run("label", value, "只统计待付款"))
     }
     for (const targeted of [true, false]) {
-        await assert.rejects(run("code", 0, "只统计待付款", targeted), unknownValue)
-        await assert.rejects(run("settled", false, "只统计待付款", targeted), unknownValue)
-        await assert.rejects(run("label", "", "只统计待付款", targeted), unknownValue)
-        await assert.rejects(run("label", " ", "只统计待付款", targeted), unknownValue)
-        for (const [message, operator] of [["只统计待付款", "eq"], ["只统计空字符串", "eq"], ["只统计非空", "eq"], ["只统计为空", "ne"]] as const) {
-            const blocks = await run("label", null, message, targeted, operator)
-            assert.ok(Array.isArray(blocks) && blocks.length === 1 && blocks[0]?.kind === "question")
-            assert.ok(blocks[0].choicesRef && blocks[0].options[0]?.label.includes(operator === "ne" ? "非空" : "为空"))
+        for (const [field, value] of [["code", 0], ["settled", false], ["label", ""], ["label", " "], ["code", 2]] as const) {
+            const [card] = assertDraft(await run(field, value, "只统计待付款", targeted)).components
+            assert.ok(card?.type === "count")
+            assert.deepEqual(card.filters, [{ field, value, operator: "eq" }])
         }
-        await assert.rejects(run("code", 2, "只统计 20、-2、1.2 和 A2", targeted), unknownValue)
+        for (const operator of ["eq", "ne"]) {
+            const [card] = assertDraft(await run("label", null, "只统计待付款", targeted, operator)).components
+            assert.ok(card?.type === "count")
+            assert.deepEqual(card.filters, [{ field: "label", operator, value: null }])
+        }
     }
-    await run("code", 0, "状态码等于 0")
-    await run("code", "9007199254740993", "状态码等于 9007199254740993")
-    await run("settled", false, "付款标记为 false")
-    await run("documented_code", 0, "只统计待付款")
-    await run("documented_flag", false, "只统计待付款")
-    await run("label", "", "只统计空字符串")
-    for (const blocks of [await run("label", null, "只统计字段为 SQL NULL 的记录"), await run("label", null, "只统计字段非空的记录", true, "ne")]) {
+    assertDraft(await run("code", 0, "documented_code 等于 0"))
+    assertDraft(await run("code", 0, "code 等于0"))
+    assertDraft(await run("code", "9007199254740993", "状态码等于 9007199254740993"))
+    assertDraft(await run("settled", false, "付款标记为 false"))
+    assertDraft(await run("documented_code", 0, "只统计待付款"))
+    assertDraft(await run("documented_flag", false, "只统计待付款"))
+    assertDraft(await run("label", "", "只统计空字符串"))
+    assertDraft(await run("label", "", "label = ''"))
+    for (const blocks of [await run("label", null, "label IS NULL"), await run("label", null, "label IS NOT NULL", true, "ne")]) {
         assert.ok(Array.isArray(blocks) && blocks[0]?.kind === "draft")
     }
 })

@@ -115,7 +115,8 @@ test("SQLite recomputes chart groups over the filtered source rows before HAVING
     assert.deepEqual(page, { rows: [
         row("2026-01-01 00:00:00", 1, 20), row("2026-01-01 22:00:00", 1, 40), row("2026-01-01 23:00:00", 1, 30),
     ], hasMore: false })
-    assert.deepEqual((await post(url + "/query", { ...request, componentId: "list" })).json(), dailyPage)
+    assert.deepEqual((await post(url + "/query", { ...request, componentId: "list" })).json(),
+        { ...dailyPage, filterOptions: [{ field: "period", date: true }] })
     assert.deepEqual((await post(url + "/query", request, { "x-shuriva-page-info": "0" })).json(), { rows: original.rows })
     const historical = await post(url + "/versions/query", {
         ...request, targetRevision: 0, params: { chart: { ...range, unit: "quarter" } },

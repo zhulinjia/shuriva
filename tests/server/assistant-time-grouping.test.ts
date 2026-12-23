@@ -34,7 +34,7 @@ test("creation and incremental additions bind the single declared time dimension
     const current = workspaceDocumentSchema.parse({ version: 2, title: "流水",
         queries: [{ id: "list", datasourceId: id, table, fields: ["seq", "started"] }],
         components: [{ type: "table", id: "original", queryId: "list", title: "流水" }] })
-    for (const query of [timeline, { ...timeline, groupBy: ["started"] }]) {
+    for (const query of [timeline, { ...timeline, groupBy: ["day"] }]) {
         const result = await scriptedDraft(sources, { current, instruction: "保留流水，另加按日趋势", datasourceIds: [id] },
             "operations", () => ({ operations: [
                 { type: "query.add", query }, { type: "component.add", component: line, beforeId: "original" },
@@ -47,7 +47,7 @@ test("creation and incremental additions bind the single declared time dimension
 })
 
 test("never infer undeclared dimensions or correct unrelated queries", () => {
-    for (const patch of [{ timeBucket: undefined }, { groupBy: ["seq"] }, { groupBy: ["started", "seq"] },
+    for (const patch of [{ timeBucket: undefined }, { groupBy: ["started"] }, { groupBy: ["seq"] }, { groupBy: ["started", "seq"] },
         { fields: ["day", "events", "seq"] }, { fields: ["day", "day"] }, { distinct: true },
         { timeBucket: { field: "started", as: "day", unit: "invalid" } }, { sql: "SELECT 1" }]) {
         const query = { ...timeline, ...patch }

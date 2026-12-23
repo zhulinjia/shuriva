@@ -9,7 +9,7 @@ import { prepareSources } from "../../server/ai/generation-sources.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { querySchema, workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const sourceId = randomUUID()
 const other = randomUUID()
@@ -26,7 +26,6 @@ const candidate = {
 const inspect = (id = sourceId) => toolCall("list_workspace_capabilities", { sourceId: id, category: "action" })
 const fields = (id = sourceId, cursor = 0) => toolCall("describe_dataset", { sourceId: id, tableName: table, cursor })
 const signal = new AbortController().signal
-const invalid = { reason: "ai_invalid_workspace" }
 const revoked = { reason: "ai_source_scope_changed" }
 
 function fixture(warnings: { code: string; message: string }[] = []) {
@@ -79,29 +78,27 @@ function fixture(warnings: { code: string; message: string }[] = []) {
                 return toolCall("propose_workspace", { mode: current ? "replace" : "create", candidate: draft })
             },
         }), { catalog })
-        const [result] = await assistant.turn(assistantInput({
+        return assistant.turn(assistantInput({
             datasourceIds: [sourceId, other], current,
             instruction: current ? "重新核实操作和列表" : "生成售后列表，可以导出当前页、在测试服务申请退款和修改客服备注",
         }), turnOptions)
-        assert.ok(result?.kind === "draft" && result.document.version === 2)
-        return result.document
     }
     return { sources, catalog, download, request, preferences, propose }
 }
 
 test("one ordinary table can carry three distinct references without handing execution parameters to the model", async () => {
     const { propose, sources, catalog } = fixture()
-    const document = await propose(candidate)
+    const document = assertDraft(await propose(candidate))
     assert.deepEqual(document.actions?.map((item) => "keyField" in item ? item.keyField : undefined), [undefined, "serial", "serial"])
     assert.equal(new Set(document.actions?.map((item) => item.bindingFingerprint)).size, 3)
     const references = describeForModel(document)
     assert.deepEqual("actions" in references && references.actions, candidate.actions)
-    const edit = await propose({ ...references, title: "新标题" }, [toolCall("describe_workspace", {})], document)
+    const edit = assertDraft(await propose({ ...references, title: "新标题" }, [toolCall("describe_workspace", {})], document))
     assert.deepEqual(edit.actions, document.actions)
     const resized = { ...references, queries: [{ ...query, limit: 10 }] }
-    await assert.rejects(propose(resized, [fields()], document), invalid)
-    await assert.rejects(propose(resized, [inspect()], document), invalid)
-    assert.deepEqual((await propose(resized, [inspect(), fields()], document)).actions, document.actions)
+    assertClarification(await propose(resized, [fields()], document))
+    assertClarification(await propose(resized, [inspect()], document))
+    assert.deepEqual((assertDraft(await propose(resized, [inspect(), fields()], document))).actions, document.actions)
     const selection = { sourceId, tableName: table }
     const input = assistantInput({ instruction: "编辑", datasourceIds: [sourceId], current: document })
     assert.throws(() => prepareEditor(input.editor, selection), { reason: "ai_binding_unavailable" })
@@ -112,13 +109,13 @@ test("one ordinary table can carry three distinct references without handing exe
 test("none of the advertised operations can be dispatched through the model's tool channel", async () => {
     const { propose } = fixture()
     for (const { operation } of candidate.actions) {
-        await assert.rejects(propose(candidate, [inspect(), toolCall(operation, {})]), { reason: "ai_invalid_tool_call" })
+        assertClarification(await propose(candidate, [inspect(), toolCall(operation, {})]))
     }
 })
 
 async function removalFixture() {
     const { propose, catalog, sources } = fixture()
-    const current = await propose({ ...candidate, actions: [page, refund] })
+    const current = assertDraft(await propose({ ...candidate, actions: [page, refund] }))
     const original = structuredClone(current)
     const remove = { kind: "removeAction", targetId: refund.trigger.componentId, actionId: refund.id }
     async function plan(actions: object[]) {
@@ -171,7 +168,7 @@ test("a mismatched table, unknown action or mixed plan cannot remove an operatio
 
 test("editing a separate selected source hides the original action bindings and preserves them even after revocation", async () => {
     const { sources, catalog, propose, request } = fixture()
-    const current = await propose(candidate)
+    const current = assertDraft(await propose(candidate))
     current.queries.push({ ...current.queries[0]!, id: "second", datasourceId: other, fields: ["summary"] })
     current.components.push({ type: "table", id: "other", queryId: "second", title: "独立列表" })
     request.enabled = false
@@ -202,33 +199,33 @@ test("editing a separate selected source hides the original action bindings and 
 
 test("new actions require their own source's catalog and the observed columns, even when the old query already projects them", async () => {
     const { propose } = fixture()
-    const current = await propose({ ...candidate, actions: [] }, [fields()])
+    const current = assertDraft(await propose({ ...candidate, actions: [] }, [fields()]))
     for (const action of [page, refund]) {
         const draft = { ...candidate, actions: [action] }
         for (const calls of [[fields()], [inspect()], [inspect(other), fields()], [inspect(), fields(other)],
             [toolCall("list_workspace_capabilities", { category: "query" }), fields()]]) {
-            await assert.rejects(propose(draft, calls, current), invalid)
+            assertClarification(await propose(draft, calls, current))
         }
-        await assert.rejects(propose({ ...draft, actions: [action, { ...action, id: "second" }] }), invalid)
+        assertClarification(await propose({ ...draft, actions: [action, { ...action, id: "second" }] }))
         for (const extra of [{ keyField: "serial" }, { key: 12 }, { url: "https://example.invalid" },
             { bindingFingerprint: "b".repeat(64) }, { version: 2 }, { label: "已退款" }]) {
-            await assert.rejects(propose({ ...draft, actions: [{ ...action, ...extra }] }), invalid)
+            assertClarification(await propose({ ...draft, actions: [{ ...action, ...extra }] }))
         }
     }
-    await assert.rejects(propose({ ...candidate, actions: [{ ...page, trigger: refund.trigger }] }), invalid)
-    await assert.rejects(propose({ ...candidate, actions: [{ ...refund, trigger: page.trigger }] }), invalid)
-    await assert.rejects(propose({ ...candidate, actions: [page], queries: [{ ...query, fields: ["memo"] }] }), invalid)
-    await assert.rejects(propose({ ...candidate, actions: [refund], queries: [{ ...query, fields: ["summary"] }] }), invalid)
-    await assert.rejects(propose({ ...candidate, queries: [{ ...query, datasourceId: other }] }, [inspect(), fields(other)]), invalid)
+    assertClarification(await propose({ ...candidate, actions: [{ ...page, trigger: refund.trigger }] }))
+    assertClarification(await propose({ ...candidate, actions: [{ ...refund, trigger: page.trigger }] }))
+    assertClarification(await propose({ ...candidate, actions: [page], queries: [{ ...query, fields: ["memo"] }] }))
+    assertClarification(await propose({ ...candidate, actions: [refund], queries: [{ ...query, fields: ["summary"] }] }))
+    assertClarification(await propose({ ...candidate, queries: [{ ...query, datasourceId: other }] }, [inspect(), fields(other)]))
 })
 
 test("export only needs the authorized projection, and refund cannot borrow the export's observed fields", async () => {
     const { propose, download, preferences, sources, catalog } = fixture()
     download.columns = ["summary", "field35"]
-    const current = await propose({ ...candidate, actions: [] })
+    const current = assertDraft(await propose({ ...candidate, actions: [] }))
     const draft = { ...candidate, actions: [page] }
-    await propose(draft, [inspect(), fields(sourceId, 1)], current)
-    await assert.rejects(propose({ ...draft, actions: [page, refund] }, [inspect(), fields(sourceId, 1)], current), invalid)
+    assertDraft(await propose(draft, [inspect(), fields(sourceId, 1)], current))
+    assertClarification(await propose({ ...draft, actions: [page, refund] }, [inspect(), fields(sourceId, 1)], current))
     preferences.aiScope = { mode: "selected", tables: [{ name: table, columns: ["memo"] }] }
     const scope = await prepareSources(sources, new Set([sourceId]), signal, undefined, catalog)
     assert.doesNotMatch(JSON.stringify(scope.toolSources()), /summary|serial|field35|file\.export|refund\.request|support\.note\.update/)
@@ -237,17 +234,17 @@ test("export only needs the authorized projection, and refund cannot borrow the 
 test("each grant is checked again at delivery and a changed binding needs fresh evidence", async () => {
     for (const name of ["download", "request"] as const) {
         const f = fixture()
-        const current = await f.propose(candidate)
+        const current = assertDraft(await f.propose(candidate))
         const grant = f[name]
         grant.revision++
-        await assert.rejects(f.propose(candidate, [fields()], current), invalid)
-        await assert.rejects(f.propose(candidate, [inspect()], current), invalid)
-        const renewed = await f.propose(candidate, [inspect(), fields()], current)
+        assertClarification(await f.propose(candidate, [fields()], current))
+        assertClarification(await f.propose(candidate, [inspect()], current))
+        const renewed = assertDraft(await f.propose(candidate, [inspect(), fields()], current))
         const changed = renewed.actions?.filter((item, index) => item.bindingFingerprint !== current.actions?.[index]?.bindingFingerprint)
         assert.deepEqual(changed?.map((item) => item.operation), [name === "download" ? page.operation : refund.operation])
         await assert.rejects(f.propose(candidate, [inspect(), fields()], renewed, () => { grant.enabled = false }), revoked)
         await assert.rejects(f.propose(candidate, [], renewed), { reason: "ai_binding_unavailable" })
-        await assert.rejects(f.propose(candidate), invalid)
+        assertClarification(await f.propose(candidate))
     }
 })
 
@@ -297,7 +294,7 @@ test("partial metadata suppresses all saved operations even when read tools can 
         const serialized = JSON.stringify(scope.toolSources())
         assert.match(serialized, /data\.query/)
         assert.doesNotMatch(serialized, /private metadata warning|file\.export|refund\.request|support\.note\.update/)
-        await assert.rejects(propose(candidate), invalid)
+        assertClarification(await propose(candidate))
     }
 })
 
@@ -327,7 +324,7 @@ test("a new grant's scope field must be observed this turn even when the project
         }), { catalog })
         return assistant.turn(assistantInput({ instruction: "新增两项操作", datasourceIds: [sourceId], current }), turnOptions)
     }
-    await assert.rejects(propose(false), invalid)
+    assertClarification(await propose(false))
     const [edit] = await propose(true)
     assert.ok(edit?.kind === "draft" && edit.document.version === 2)
     assert.equal(edit.document.actions?.length, 2)

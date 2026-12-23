@@ -5,7 +5,7 @@ import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput, finishDraft, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, scriptedTurn, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const other = randomUUID()
@@ -33,7 +33,6 @@ test("a partial editor cannot filter a query shared with another component", () 
 })
 
 test("projection, sort, fixed filters, controls and card filters need actual field evidence even on the same table", async () => {
-    const invalid = { reason: "ai_invalid_workspace" }
     for (const patch of [
         { queries: [{ ...query, fields: ["unused"] }] },
         { queries: [{ ...query, orderBy: { field: "unused", direction: "asc" } }] },
@@ -41,11 +40,11 @@ test("projection, sort, fixed filters, controls and card filters need actual fie
         { components: [{ ...table, controls: [{ id: "u", field: "unused", label: "Search", operator: "eq", valueType: "text" }] }, count] },
         { components: [table, { ...count, filters: [filter] }] },
     ]) {
-        await assert.rejects(scriptedDraft(sources, task, "replace", () => ({ ...current, ...patch })), invalid)
+        assertClarification(await scriptedTurn(sources, task, "replace", () => ({ ...current, ...patch })))
     }
-    await assert.rejects(scriptedDraft(sources, { ...task, targetComponentId: "num" }, "count", () => ({ filters: [filter] })), invalid)
+    assertClarification(await scriptedTurn(sources, { ...task, targetComponentId: "num" }, "count", () => ({ filters: [filter] })))
     const operations = [{ type: "query.addFilter", queryId: query.id, filter }]
-    await assert.rejects(scriptedDraft(sources, task, "operations", () => ({ operations })), invalid)
+    assertClarification(await scriptedTurn(sources, task, "operations", () => ({ operations })))
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(context) {
             const { results } = context as MockContext
@@ -101,8 +100,22 @@ test("a continuation goal cannot authorize removal of a protected filter or supp
     const run = (goal: string, instruction: string) => assistant.turn({
         ...assistantInput({ ...task, current: original, targetComponentId: "num", instruction }), continuation: { goal },
     }, turnOptions)
-    await assert.rejects(run("清除全部筛选。", "只改标题，不要改筛选"), { reason: "ai_invalid_workspace" })
-    const [draft] = await run("列出这些表", "清除全部筛选")
+    assertClarification(await run("清除全部筛选。", "只改标题，不要改筛选"))
+    const confirmation = assertClarification(await run("列出这些表", "清除全部筛选"))
+    const response = {
+        ...assistantInput({ ...task, current: original, targetComponentId: "num", instruction: confirmation.options[0]!.label }),
+        continuation: { goal: "清除全部筛选", choices: confirmation.options, choicesRef: confirmation.choicesRef },
+    }
+    assertClarification(await run("清除全部筛选", response.instruction))
+    await assert.rejects(assistant.turn(response, { ...turnOptions, session: "another" }), { reason: "ai_source_scope_changed" })
+    await assert.rejects(assistant.turn({ ...response, conversationId: randomUUID() }, turnOptions), { reason: "ai_source_scope_changed" })
+    assert.ok(response.editor?.kind === "newDraft")
+    await assert.rejects(assistant.turn({ ...response, editor: { ...response.editor, localRevision: 1 } }, turnOptions),
+        { reason: "ai_source_scope_changed" })
+    const declined = await assistant.turn({ ...response, instruction: confirmation.options[1]!.label }, turnOptions)
+    assert.equal(declined[0]?.kind, "text")
+    assert.equal(declined.some(block => block.kind === "draft"), false)
+    const [draft] = await assistant.turn(response, turnOptions)
     assert.ok(draft?.kind === "draft")
     const card = draft.document.components[1]
     assert.ok(card?.type === "count")
@@ -169,7 +182,7 @@ test("a confirmed table limits evidence without replacing the workspace across c
     assert.equal(list.queryId, card.queryId)
     assert.equal(draft.document.queries.find((q) => q.id === card.queryId)?.datasourceId, id)
     observed = false
-    await assert.rejects(complete(), { reason: "ai_invalid_workspace" })
+    assertClarification(await complete())
     observed = true
     for (const attempt of [
         [tableOp], [{ ...queryOp, query: { ...query, datasourceId: other } }, tableOp],
@@ -177,11 +190,11 @@ test("a confirmed table limits evidence without replacing the workspace across c
         [queryOp, tableOp, { type: "layout.update", componentId: "hidden", width: "half" }],
     ]) {
         operations = attempt
-        await assert.rejects(complete(), { reason: "ai_invalid_workspace" })
+        assertClarification(await complete())
     }
 })
 
-test("explicit earlier literals can ground a new count filter, without accepting invented storage values", async () => {
+test("a new count filter preserves the submitted code across different continuation wording", async () => {
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(context) {
             const { results } = context as MockContext
@@ -196,7 +209,9 @@ test("explicit earlier literals can ground a new count filter, without accepting
     }, turnOptions)
     assert.equal((await run("只统计 unused = PAID"))[0]?.kind, "draft")
     assert.equal((await run("做一张计数卡", "只统计 unused = PAID"))[0]?.kind, "draft")
-    await assert.rejects(run("做一张计数卡", "只统计已支付"), { reason: "ai_unconfirmed_filter_value" })
+    const card = assertDraft(await run("做一张计数卡", "只统计已支付")).components[1]
+    assert.ok(card?.type === "count")
+    assert.deepEqual(card.filters, [{ ...filter, value: "PAID" }])
 })
 
 test("incremental queries require evidence, preserve private settings and retire only deleted owners", async () => {
@@ -204,20 +219,20 @@ test("incremental queries require evidence, preserve private settings and retire
         ...current, queries: [{ ...query, filters: [filter] }],
         components: [{ ...table, columns: [{ field: "id", hint: "private" }] }, { ...count, filters: [filter] }],
     })
-    const run = (operations: object[]) => scriptedDraft(sources, { ...task, current: original }, "operations", (input) => {
+    const run = (operations: object[]) => scriptedTurn(sources, { ...task, current: original,
+        instruction: "调整组件，保留其余组件的原始设置" }, "operations", (input) => {
         assert.doesNotMatch(JSON.stringify(input), /private|"open"/)
         return { operations }
     })
     const add = { type: "component.add", component: { ...table, id: "extra", queryId: "other" }, beforeId: "main" }
     const addQuery = { type: "query.add", query: { ...query, id: "other" } }
-    const invalid = { reason: "ai_invalid_workspace" }
     for (const changes of [{ fields: ["unknown"] }, { datasourceId: other }, { table: "another" }]) {
-        await assert.rejects(run([{ ...addQuery, query: { ...addQuery.query, ...changes } }, add]), invalid)
+        assertClarification(await run([{ ...addQuery, query: { ...addQuery.query, ...changes } }, add]))
     }
-    const expanded = await run([addQuery, add])
+    const expanded = assertDraft(await run([addQuery, add]))
     assert.deepEqual(expanded.components.slice(1), original.components)
     assert.deepEqual(expanded.queries[0], original.queries[0])
     const remove = { type: "component.remove", componentId: "num" }
-    assert.deepEqual(await run([remove]), { ...original, components: [original.components[0]] })
-    await assert.rejects(run([remove, addQuery, add]), invalid)
+    assert.deepEqual(assertDraft(await run([remove])), { ...original, components: [original.components[0]] })
+    assertClarification(await run([remove, addQuery, add]))
 })

@@ -35,6 +35,7 @@ test("invalid deployment settings fail before server startup can upgrade a v10 i
     for (const [name, value] of [
         ["SHURIVA_ORIGIN", "http://private.invalid"], ["SHURIVA_AI_DAILY_REQUESTS", ""],
         ["SHURIVA_AI_ALLOWED_ORIGINS", "https://private.invalid/path"],
+        ["SHURIVA_AI_TOOL_CALLS", "private.invalid"],
     ] as const) {
         writeFileSync(join(directory, ".env"), name + "=" + value + "\n")
         const env: NodeJS.ProcessEnv = {

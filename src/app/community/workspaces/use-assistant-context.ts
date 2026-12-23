@@ -1,7 +1,8 @@
 import { useState } from "react"
-import type { AssistantContinuation, EvidenceBlock, RecentEdits } from "@shared/schemas/assistant-turn"
+import { MAX_ASSISTANT_INSTRUCTION } from "@shared/assistant-limits"
+import { taskBlocker, type AssistantContinuation, type EvidenceBlock, type RecentEdits } from "@shared/schemas/assistant-turn"
 import type { AssistantReply } from "./use-assistant-turn"
-import { privateExchange, recordExchange, userHint, type CreationExchange } from "./creation-history"
+import { privateExchange, recordExchange, taskHint, type CreationExchange } from "./creation-history"
 
 type Selection = { label: string; ref: string; fromChoice: boolean }
 
@@ -19,15 +20,14 @@ export type ResumeContext = {
     pageRef?: string
     warning?: { message: string; expiredLabel?: string }
     history?: readonly CreationExchange[]
-    conversationId?: string
 }
 
 type View = Omit<ResumeContext, "reply"> & { reply?: AssistantReply; receipt?: string }
 
 function readOnlyHistory(view?: View): ResumeContext | undefined {
     if (!view?.history?.length) return
-    const { scope, model, history, conversationId } = view
-    return { scope, model, history, conversationId, goal: "", awaitingAnswer: false }
+    const { scope, model, history } = view
+    return { scope, model, history, goal: "", awaitingAnswer: false }
 }
 
 // Only the current question can restore controls. Earlier exchanges are read-only text.
@@ -45,7 +45,7 @@ function firstPage(reply: AssistantReply) {
 }
 
 function continuation(view: View | undefined, surface: "create" | "edit"): AssistantContinuation | undefined {
-    if (!view || view.warning) return
+    if (!view || view.warning?.expiredLabel) return
     const { reply, goal, selected, pageRef } = view
     const privateReply = reply?.blocks.find((block) => (block.kind === "question" || block.kind === "text") && block.privateContext)
     if (privateReply) {
@@ -56,6 +56,12 @@ function continuation(view: View | undefined, surface: "create" | "edit"): Assis
             return { objectRef: view.confirmed?.ref, choices: privateReply.options, choicesRef: privateReply.choicesRef }
         }
         return view.previousInstruction ? { previousInstruction: view.previousInstruction } : undefined
+    }
+    // An interruption has no answer to collect. The server resumes the sealed
+    // task on request, after rechecking its scope and workspace revision.
+    if (reply && taskBlocker(reply.blocks)) {
+        const objectRef = selected?.ref ?? view.confirmed?.ref
+        return objectRef ? { objectRef } : pageRef ? { pageRef } : undefined
     }
     const previousInstruction = !selected || selected.ref === view.confirmed?.ref ? view.previousInstruction : undefined
     const task = { goal, clarification: view.clarification, previousInstruction }
@@ -89,20 +95,18 @@ function continuation(view: View | undefined, surface: "create" | "edit"): Assis
 export type AssistantContext = ReturnType<typeof useAssistantContext>
 const noHistory: readonly CreationExchange[] = []
 
-function afterRuleSaved(current: View | undefined, requestId?: string) {
-    if (!current?.confirmed || current.reply?.requestId !== requestId) return current
-    return { ...current, selected: undefined, confirmed: undefined }
-}
-
 export function useAssistantContext(scope: string, model: string, initial?: ResumeContext, surface: "create" | "edit" = "create", newConversation?: () => void) {
     const [state, setState] = useState<View | undefined>(initial)
     if (state && state.scope !== scope) setState(undefined)
-    else if (state && !state.warning && state.model !== model) {
+    else if (state && state.model !== model) {
         // Keep the user's task and explicit selection, never the previous model's reply or options.
-        const { goal, clarification, awaitingAnswer, selected, confirmed } = state
-        setState(goal && (awaitingAnswer || selected || confirmed) ? { scope, model, goal, clarification, awaitingAnswer, selected, confirmed } : undefined)
+        const { goal, clarification, awaitingAnswer, selected, confirmed, warning, history } = state
+        const base = { scope, model, history, goal: "", awaitingAnswer: false }
+        if (warning?.expiredLabel) setState({ ...base, warning })
+        else setState(goal && (awaitingAnswer || selected || confirmed)
+            ? { ...base, goal, clarification, awaitingAnswer, selected, confirmed } : base)
     }
-    const view = state?.scope === scope && (state.model === model || state.warning) ? state : undefined
+    const view = state?.scope === scope && state.model === model ? state : undefined
     const reply = view?.reply?.blocks.length ? view.reply : undefined
     const next = continuation(view, surface)
     function select(label: string, ref?: string, fromChoice = false) {
@@ -115,18 +119,22 @@ export function useAssistantContext(scope: string, model: string, initial?: Resu
         history: view?.history ?? noHistory,
         receipt: view?.receipt,
         ruleSaved(receipt: string) {
-            if (surface === "create") setState({ scope, model, goal: "", awaitingAnswer: false, receipt })
-            else setState(current => afterRuleSaved(current, reply?.requestId))
+            setState({ scope, model, history: view?.history, goal: "", awaitingAnswer: false, receipt })
         },
         warning: view?.warning,
-        invalidate(reason = "") {
+        invalidate(reason = "", tableTarget?: string) {
             setState((current) => {
-                if (!current || current.reply?.requestId !== view?.reply?.requestId) return current
-                const expiredLabel = current.selected?.label ?? current.confirmed?.label ?? current.warning?.expiredLabel
-                if (!expiredLabel && !reason) return undefined
+                if (current?.reply?.requestId !== view?.reply?.requestId) return current
+                if (!current && !tableTarget) return current
+                const expiredLabel = current?.selected?.label ?? current?.confirmed?.label ?? current?.warning?.expiredLabel ?? tableTarget
+                // Keep the read-only transcript and an unfinished user task. Never
+                // replay options, evidence, edits or private instructions after a refresh.
+                const pending = !!current?.awaitingAnswer && !!current.goal && !(current.reply && privateExchange(current.reply))
                 return {
-                    scope, model, goal: current.goal, awaitingAnswer: false,
-                    warning: { message: reason, expiredLabel },
+                    scope, model, history: current?.history,
+                    goal: pending ? current.goal : "", clarification: pending ? current.clarification : undefined,
+                    awaitingAnswer: pending,
+                    warning: expiredLabel || reason ? { message: reason, expiredLabel } : undefined,
                 }
             })
         },
@@ -141,9 +149,9 @@ export function useAssistantContext(scope: string, model: string, initial?: Resu
         },
         remember(response: AssistantReply) {
             const confirmed = view?.selected ?? view?.confirmed
-            const awaitingAnswer = response.blocks.some((block) => block.kind === "question")
+            const awaitingAnswer = !taskBlocker(response.blocks) && response.blocks.some((block) => block.kind === "question")
             const record = surface === "create" ? {
-                history: recordExchange(view?.history ?? noHistory, response), conversationId: response.conversationId,
+                history: recordExchange(view?.history ?? noHistory, response),
             } : undefined
             if (response.blocks.some((block) => (block.kind === "text" || block.kind === "question") && block.privateContext)) {
                 const proposal = response.blocks.some(block => block.kind === "text" && block.ruleProposal)
@@ -157,25 +165,24 @@ export function useAssistantContext(scope: string, model: string, initial?: Resu
             let previousInstruction = awaitingAnswer && next?.objectRef === confirmed?.ref ? next?.previousInstruction : undefined
             // Keep submitted clarifications only while another question is pending.
             const supplement = view?.clarification ? view.clarification + "\n" + response.instruction : response.instruction
-            if (!awaitingAnswer && view?.awaitingAnswer && response.blocks.some((block) => block.kind === "text")) {
-                // A prose reply can still be a follow-up. Retain the user task
-                // and answer as a single bounded hint, never as confirmed values.
-                const hint = [next?.previousInstruction, goal, supplement].filter(Boolean).join("\n")
-                previousInstruction = hint.length <= 8000 ? hint : goal
-            }
             const pageRef = firstPage(response)
-            if (surface === "create" && !view?.awaitingAnswer && (!pageRef || confirmed) && !privateExchange(response) &&
+            if ((!pageRef || confirmed) && !privateExchange(response) &&
                 response.blocks.some(block => block.kind === "text") && !awaitingAnswer) {
-                previousInstruction = userHint(next?.previousInstruction, response.instruction)
+                previousInstruction = taskHint(next, response.instruction)
             }
             let clarification: string | undefined
             if (awaitingAnswer && view?.awaitingAnswer) {
                 if (view.selected?.fromChoice || response.instruction === goal) clarification = view.clarification
-                else clarification = supplement.length <= 8000 ? supplement : response.instruction
+                else clarification = supplement.length <= MAX_ASSISTANT_INSTRUCTION ? supplement : response.instruction
             }
             setState({ ...record, scope, model, reply: response, recent: confirmed ? undefined : view?.recent, goal, previousInstruction, clarification, awaitingAnswer, confirmed, pageRef })
         },
         clear() { setState(readOnlyHistory(view)) },
+        changeSources(ids: string[]) {
+            const prior = readOnlyHistory(view)
+            setState(prior && { ...prior, scope: JSON.stringify(ids) })
+        },
+        forgetSource() { setState(undefined) },
         startOver() { setState(undefined); newConversation?.() },
         select,
         edited() {

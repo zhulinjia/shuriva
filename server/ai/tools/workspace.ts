@@ -1,5 +1,5 @@
 import { WORKSPACE_DOCUMENT_VERSION } from "../../../shared/schemas/workspace.js"
-import { proposalParameters } from "../schemas/proposal-parameters.js"
+import { additionParameters, proposalParameters, updateParameters } from "../schemas/proposal-parameters.js"
 import { proposalSchema, workspaceDescriptionSchema } from "../schemas/workspace-tool-input.js"
 import type { WorkspaceToolDefinition } from "./types.js"
 
@@ -16,13 +16,17 @@ export const describeWorkspace = {
 
 export const proposeWorkspace = {
     name: "propose_workspace",
-    description: `创建包含图表、多组件或交互的工作台，或修改已有工作台。create 新建、replace 完整替换，两者的 candidate.version 必须为 ${WORKSPACE_DOCUMENT_VERSION}。operations 为已有页面提交增量，count 仅编辑选中计数卡。新建只读页面可省略标题和组件 ID，只有一个查询时可省略组件的 queryId。每个查询须有输出字段和组件引用，仅供普通计数卡使用的投影可由服务端补齐。同源关联和操作绑定须先核实能力及字段。只读接口使用来源、接口标识 table 和已核实的输出字段，绑定由服务端补齐。沿用已有输出时复用查询。时间轴图表用 time.range，用户明确指定分组粒度时才填 time.unit。其他数据组件用 period 绑定源表日期和时间范围。同一口径的多个时段共用查询，每张卡设置一个时段。数据库独立新增使用专属普通查询，table.form.standalone 取 form（直接录入）或 button（点击录入），operations 仅 insert，写入须用户逐次确认。统计字段按分组键和聚合别名绑定。查询结果用 live。遵守 editPlan，remainingOperationsOnly 仅补齐剩余部分。insertion 只追加新查询及组件，placement 取 start 或 end。repair 只修正反馈项，保持原模式与目标。`,
+    description: `create 新建复杂页面，replace 整页替换，candidate.version 必须为 ${WORKSPACE_DOCUMENT_VERSION}。operations 增量编辑，count 仅改选中计数卡。只读新建可省略标题、组件 ID 和单查询的 queryId。查询须被组件引用并提供输出，只读新建纯计数可省略投影。同源关联、操作和接口先核实能力与字段，接口 table 填接口标识，服务端补绑定。复用已有查询。记录总数用 count 卡绑定普通明细查询，不加 aggregates。metric 绑定聚合别名，新增卡片仅在唯一聚合时可省略 field。时间轴用 time.range，明确粒度才填 time.unit，其余组件用 period 绑定日期字段和范围。数据库独立新增用专属普通查询，table.form.standalone 取 form 或 button，operations 仅 insert，逐次人工确认。查询结果用 live。遵守 editPlan，remainingOperationsOnly 只补余项，insertion 只追加新查询及组件，placement 取 start 或 end。repair 保持模式和目标。`,
     inputSchema: proposalSchema,
     // Preserved document bindings and owner-compiled details are never generic proposal inputs.
-    rawInput: { omitOptional: ["subview", "api"] },
-    parametersForStep({ target, evidence, repairMode }) {
+    rawInput: { omitOptional: ["subview", "api"], compact: true, controlIntents: true, inferMetricField: true },
+    parametersForStep({ target, evidence, repairMode, editPlan }) {
         const { operations, replacement, count, initial, editing } = proposalParameters
         const creation = evidence.has("apiAction") ? proposalParameters.withApiActions : proposalParameters.creation
+        if (target === "edit" && editPlan && (repairMode === "operations" || (!repairMode && evidence.size))) {
+            const focused = additionParameters(editPlan) ?? updateParameters(editPlan)
+            if (focused) return focused
+        }
         if (repairMode === "operations") return operations
         if (repairMode === "create") return creation
         if (repairMode === "replace") return replacement

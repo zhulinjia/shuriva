@@ -9,7 +9,7 @@ const fingerprint = z.string().regex(/^[0-9a-f]{16}$/)
 const tool = assistantToolEventSchema.shape.tool
 // Only public contract keys and array positions may be retained in diagnostics.
 export const draftPropertySchema = z.enum([
-    "*", "startDay", "endDay", "toDate", "throughToday", "count", "mode", "changes", "component", "query", "pageFilters", "panel", "kpi", "periods", "ranges", "valueFormat", "xFormat",
+    "*", "startDay", "endDay", "toDate", "throughToday", "count", "mode", "changes", "component", "query", "pageFilters", "panel", "kpi", "threshold", "baseline", "recordView", "periods", "ranges", "valueFormat", "xFormat",
     "editPlan", "fieldLabels", "layout", "width", "order", "pin", "hidden", "wrap", "align", "group", "hint",
     "precision", "currency", "scale", "timeZone", "dictionary", "rules", "color", "when", "scope", "join", "compareField", "values", "bold", "icon",
     "version", "title", "description", "queries", "components", "id", "datasourceId", "table", "fields", "metricId",
@@ -27,10 +27,17 @@ export const draftRuleSchema = z.enum([
     "invalid_type", "invalid_value", "invalid_union", "invalid_format", "too_small", "too_big", "unrecognized_keys", "custom",
 ])
 export type DraftRule = z.infer<typeof draftRuleSchema>
-export const traceOutcomeSchema = z.enum(["draft", "question", "answer", "proposal", "cancelled", "failed"])
+export const traceOutcomeSchema = z.enum(["draft", "question", "answer", "proposal", "blocked", "cancelled", "failed"])
+// Only the server may classify an interruption. No rejected payload enters the public reason.
+export const blockedReasonSchema = z.enum([
+    "validation", "invalid_step", "invalid_reference", "missing_step", "missing_edit",
+    "turn_limit", "repeat_read", "no_progress", "duplicate_question",
+])
+export type BlockedReason = z.infer<typeof blockedReasonSchema>
 export const traceDecisionSchema = z.enum([
-    "model_question", "missing_step", "missing_edit", "destination", "empty_search", "repeat_read",
-    "reuse", "repair", "correction", "retry", "validation", "target", "other_question",
+    ...blockedReasonSchema.options,
+    "model_question", "destination", "empty_search", "draft_only",
+    "reuse", "repair", "correction", "retry", "target", "other_question",
 ])
 export const traceEventSchema = z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("stage"), stage: assistantErrorSchema.shape.stage }),
@@ -42,7 +49,7 @@ export const traceEventSchema = z.discriminatedUnion("kind", [
     z.strictObject({
         kind: z.literal("model"), purpose: z.enum(["plan", "labels", "step", "script"]),
         action: z.enum(["call", "metadata", "question", "finish", "invalid", "error", "script"]),
-        tool: tool.or(z.enum(["plan_workspace", "plan_transform", "name_fields", "write_transform", "repair_workspace"])).optional(), elapsedMs: count, bytes: count, observations: count,
+        tool: tool.or(z.enum(["plan_workspace", "plan_transform", "name_fields", "write_transform", "repair_workspace", "replan"])).optional(), elapsedMs: count, bytes: count, observations: count,
         inputTokens: count.optional(), outputTokens: count.optional(),
     }),
     assistantToolEventSchema.extend({
@@ -53,7 +60,7 @@ export const traceEventSchema = z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("decision"), reason: traceDecisionSchema }),
     z.strictObject({
         kind: z.literal("rejection"), issues: count, path: issuePath.optional(), rule: draftRuleSchema.optional(),
-        code: z.enum(["invalid_document", "invalid_filter", "invalid_binding", "unconfirmed_filter_value", "unconfirmed_query_value"]),
+        code: z.enum(["invalid_document", "invalid_filter", "invalid_binding", "unconfirmed_query_value"]),
     }),
 ])
 export type TraceEvent = z.infer<typeof traceEventSchema>

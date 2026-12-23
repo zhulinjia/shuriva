@@ -22,7 +22,7 @@ export function completeTimeGrouping(value: unknown) {
     const query = querySchema.safeParse(value).data
     if (!query?.timeBucket || !query.aggregates || query.api || query.sql || query.distinct || query.lookup) return value
     const { as, field } = query.timeBucket
-    if (as === field || query.groupBy && (query.groupBy.length !== 1 || query.groupBy[0] !== field)) return value
+    if (as === field || query.groupBy) return value
     const outputs = new Set([as, ...query.aggregates.map(measure => measure.as)])
     if (outputs.size !== query.aggregates.length + 1 || outputs.size !== query.fields.length ||
         !query.fields.every(name => outputs.delete(name))) return value

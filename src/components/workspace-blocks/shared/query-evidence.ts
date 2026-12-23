@@ -4,6 +4,7 @@ import { decimal } from "../../../../shared/decimal.js"
 import { aggregateLabels } from "./query-description.js"
 
 function measure(fn: NonNullable<WorkspaceQuery["aggregates"]>[number]["fn"], field: string) {
+    if (fn === "countRows") return "行计数，包含空值所在行"
     if (fn === "count") return field + " 非空计数，重复值分别计算"
     if (fn === "countDistinct") return field + " 非空去重计数，相同值只计一次"
     return field + " " + aggregateLabels[fn]

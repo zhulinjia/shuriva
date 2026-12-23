@@ -6,13 +6,13 @@ import { getLookupMatchField } from "../../shared/file-lookup.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { CompiledQuery, Datasource, QueryParameter, QueryResultMode, TableInfo } from "./contracts.js"
 import type { resolveChartLink } from "./chart-link.js"
-import { datasourceFieldType } from "./field-capabilities.js"
+import { controlField } from "./field-capabilities.js"
 import { alignedTimeSql } from "./dialects/aligned-time.js"
 import { periodBoundary, zonedTimestamp } from "./dialects/sql.js"
-import { invalidParams, parseFilterValue } from "./filter-values.js"
+import { comparisonValue, invalidParams } from "./filter-values.js"
 import { resolveQueryContext, type QueryOptions } from "./query-context.js"
 import type { QueryRelation } from "./query-relations.js"
-import { containsSql, ruleSql, tableConditions } from "./table-query.js"
+import { comparisonParameter, containsSql, ruleSql, tableConditions } from "./table-query.js"
 
 export { validateChartQuery } from "./query-context.js"
 export { quoteIdentifier } from "./dialects/sql.js"
@@ -94,6 +94,10 @@ function queryExpressions({ query, dialect, relation, related, chart, alignment,
         } else expressions.set(as, dialect.timeBucket(columnExpression(field), chart?.unit ?? unit ?? "day"))
     }
     for (const { field, fn, as } of query.aggregates ?? []) {
+        if (fn === "countRows") {
+            expressions.set(as, "COUNT(*)")
+            continue
+        }
         const column = columnExpression(field)
         expressions.set(as, fn === "countDistinct" ? `COUNT(DISTINCT ${column})` : `${functions[fn]}(${column})`)
     }
@@ -101,26 +105,25 @@ function queryExpressions({ query, dialect, relation, related, chart, alignment,
     return { columnExpression, expression, targetFields, expressions, selectParams, align }
 }
 
-function queryPredicates({ engine, dataset, dialect, outputTable }: ResolvedQuery, expression: (field: string) => string, selectParams: QueryParameter[]) {
+function queryPredicates({ engine, dataset, dialect }: ResolvedQuery, expression: (field: string) => string, selectParams: QueryParameter[]) {
     const parameters: QueryParameter[] = dataset?.parameters ?? selectParams
     const bind = (value: QueryParameter) => {
         parameters.push(value)
         return dialect.parameter(parameters.length)
     }
-    const predicate = (filter: Filter, aggregate: boolean, field = expression(filter.field)) => {
+    const predicate = (filter: Filter, table: TableInfo, field = expression(filter.field)) => {
         validateFilterOperands(filter)
         const { operator, value } = filter
         if (value === null) return operator === "eq" ? `${field} IS NULL` : `${field} IS NOT NULL`
-        const column = aggregate && outputTable.columns.find((item) => item.name === filter.field)
-        const type = column && datasourceFieldType(column.type, engine)
-        if (aggregate && (!type || (operator === "contains" && type !== "text"))) invalidParams("聚合条件与字段类型不符。")
+        const column = table.columns.find((item) => item.name === filter.field)
+        const type = column && controlField(column.type, engine)
+        if (!column || !type || (operator === "contains" && type.kind !== "text")) invalidParams("筛选条件与字段类型不符。")
         if (operator === "contains") return containsSql({ dialect, bind }, field, String(value))
-        const typed = type && !(type === "text" && value === "") ? parseFilterValue(value, type, engine) : value
-        const parameter = bind(typed)
-        // SQLite aggregates have no affinity, so exact numeric text must be converted on the parameter side.
-        const cast = (engine === "sqlite" || engine === "file") && typeof typed === "string" &&
-            (type === "integer" || type === "number")
-        return `${field} ${operators[operator]} ${cast ? `CAST(${parameter} AS NUMERIC)` : parameter}`
+        const typed = comparisonValue(value, column, type, engine, operator)
+        const numeric = type.kind === "integer" || type.kind === "number"
+        const parameter = comparisonParameter(typed, numeric, { engine, bind })
+        const target = type.kind === "datetime" ? dialect.day(field) : field
+        return `${target} ${operators[operator]} ${parameter}`
     }
     return { bind, predicate, parameters }
 }
@@ -139,7 +142,7 @@ function queryBody(resolved: ResolvedQuery, { expression, columnExpression, sele
         const row = rowPredicate(access, tables.find(t => t.name === relation.toTable)!, engine, bind, "t.")
         from += ` AS s LEFT JOIN ${physical(relation.toTable)} AS t ON ${on}` + (row ? " AND " + row : "")
     }
-    function condition(filter: WorkspaceQuery["filters"][number], field?: string) {
+    function condition(filter: Filter, field?: string, input: TableInfo = resolved.inputTable) {
         const bound = resolved.bounds.get(filter)
         if (bound) {
             const column = field ?? columnExpression(filter.field)
@@ -149,8 +152,7 @@ function queryBody(resolved: ResolvedQuery, { expression, columnExpression, sele
             const right = periodBoundary(engine, { ...bound, instant: new Date(bound.gap.end) }, column, ">=", bind)
             return `(${base} AND (${left} OR ${right}))`
         }
-        return predicate(filter, !!dataset && filter.operator !== "contains" &&
-            outputTable.columns.some(column => column.name === filter.field && ["number", "integer"].includes(datasourceFieldType(column.type, engine) ?? "")), field)
+        return predicate(filter, input, field)
     }
     const where = query.filters.map(filter => condition(filter))
     if (align) where.push(...align.exclusions(bind))
@@ -167,7 +169,7 @@ function queryBody(resolved: ResolvedQuery, { expression, columnExpression, sele
             const bucket = dialect.timeBucket(field(column.name), range.clock ? "second" : "day")
             conditions.push(`${bucket} >= ${bind(range.from)} AND ${bucket} ${range.final ? "<=" : "<"} ${bind(range.until)}`)
         } else {
-            conditions.push(ruleSql({ field: column.name, operator: "eq", exact: true, values: [value] }, column.type,
+            conditions.push(ruleSql({ field: column.name, operator: "eq", exact: true, values: [value] }, column,
                 { dialect, bind, engine, expression: field }))
         }
     }
@@ -176,13 +178,14 @@ function queryBody(resolved: ResolvedQuery, { expression, columnExpression, sele
     if (related) {
         from += " AS s"
         const { keyField, childField, parentTable } = related.relation
+        const parent = tables.find(t => t.name === parentTable)!
         const key = `p.${quote(keyField)}`
         const conditions = [
             `${key} = s.${quote(childField)}`,
             `${key} = ${bind(related.key)}`,
-            ...related.filters.map((filter) => condition(filter, `p.${quote(filter.field)}`)),
+            ...related.filters.map((filter) => condition(filter, `p.${quote(filter.field)}`, parent)),
         ]
-        const row = rowPredicate(access, tables.find(t => t.name === parentTable)!, engine, bind, "p.")
+        const row = rowPredicate(access, parent, engine, bind, "p.")
         if (row) conditions.push(row)
         where.push(`EXISTS (SELECT 1 FROM ${physical(parentTable)} AS p WHERE ${conditions.join(" AND ")})`)
     }
@@ -194,7 +197,7 @@ function queryBody(resolved: ResolvedQuery, { expression, columnExpression, sele
     // Group by the validated output position, without rebinding the CASE.
     if (query.groupBy?.length) from += " GROUP BY " + query.groupBy.map(name =>
         align && query.timeBucket?.as === name ? query.fields.indexOf(name) + 1 : expression(name)).join(", ")
-    const having = query.having?.map((filter) => predicate(filter, true)) ?? []
+    const having = query.having?.map((filter) => predicate(filter, outputTable)) ?? []
     if (options && grouped) having.push(...tableConditions(options, outputTable, context))
     if (having.length) from += ` HAVING ${having.join(" AND ")}`
     return { from, parameters }
@@ -202,11 +205,16 @@ function queryBody(resolved: ResolvedQuery, { expression, columnExpression, sele
 
 // Only adjust the session when converting an instant into a calendar label.
 // Never change the execution environment of a saved SQL statement.
-function needsCalendarZone({ engine, inputTable, outputTable, query, linked, options }: ResolvedQuery) {
+function needsCalendarZone({ engine, inputTable, outputTable, query, linked, options, related, tables, bounds }: ResolvedQuery) {
     if (query.sql || engine !== "mysql" && engine !== "postgresql") return false
     const zoned = (table: TableInfo, name: string) => table.columns.some(c => c.name === name && zonedTimestamp(engine, c.type))
+    const dayFilter = (table: TableInfo, filters: Filter[]) =>
+        filters.some(filter => filter.value !== null && !bounds.has(filter) && zoned(table, filter.field))
     return query.timeBucket && zoned(inputTable, query.timeBucket.field) ||
         linked?.range && zonedTimestamp(engine, linked.column.type) ||
+        dayFilter(inputTable, query.filters) || query.having && dayFilter(outputTable, query.having) ||
+        linked && dayFilter(inputTable, linked.filters) ||
+        related && dayFilter(tables.find(table => table.name === related.relation.parentTable)!, related.filters) ||
         options?.where?.groups.some(group => group.rules.some(rule => !rule.exact && zoned(outputTable, rule.field)))
 }
 

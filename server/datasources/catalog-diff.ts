@@ -6,6 +6,8 @@ const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(va
 export function tableFingerprint(table: DatasourceTable) {
     return digest([table.name, table.partitioned ? "partitioned" : table.kind, table.columns.map(c => [
         c.name, c.type, c.nullable, c.primaryKeyPosition, c.generated, c.hasDefault, c.indexed, c.unique,
+        ...(c.unsigned || c.precision != null || c.scale != null || c.maxLength || c.enumValues
+            ? [c.unsigned, c.precision, c.scale, c.maxLength, c.enumValues] : []),
     ]), (table.relations ?? []).map(r => JSON.stringify([r.toSchema, r.toTable, r.sameDatasource, r.mappings])).sort()])
 }
 

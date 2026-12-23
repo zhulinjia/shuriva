@@ -6,8 +6,9 @@ import { ReadActionCatalog, type ReadAction } from "../actions/read-catalog.js"
 import { labelSources } from "../../shared/datasource-labels.js"
 import { createHash } from "node:crypto"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
+import type { BusinessRule, BusinessRuleProposal } from "../../shared/schemas/source-semantics.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
-import { aiTableGuards, buildAiMetadata, completeKeyTables } from "../datasources/ai-metadata.js"
+import { aiTableGuards, bindingTables, buildAiMetadata, completeKeyTables } from "../datasources/ai-metadata.js"
 import { metricBinding } from "../datasources/business-metric.js"
 import type { DatasourceService } from "../datasources/service.js"
 import { ServiceError } from "../errors.js"
@@ -33,11 +34,13 @@ function assertVersions(sources: GenerationSources, versions: Iterable<SourceVer
 }
 
 type GenerationSource = Omit<WorkspaceBindingSource, "relations"> & {
+    validationTables: WorkspaceBindingSource["tables"]
     apiActions?: DatasourceSchema["apiActions"]
     id: string
     name: string
     metadataRevision: number
     ruleTargets: Map<string, string>
+    dialogueRules: ReturnType<typeof dialogueRules>
     fileRevision?: number
     relations: ReturnType<typeof buildAiMetadata>["relations"]
     relationHash: string
@@ -67,6 +70,27 @@ function isTruncated(warnings: readonly string[]) {
 
 function digest(value: unknown) {
     return createHash("sha256").update(JSON.stringify(value)).digest("base64url")
+}
+
+function ruleContent(table: string, rule: BusinessRule | BusinessRuleProposal) {
+    const { field, label, fingerprint, description, unit, aliases, dictionary, timeZone } = rule
+    return digest([table, field, label, fingerprint, description, unit, aliases, dictionary, timeZone])
+}
+
+// Only a single confirmed append can bridge two revisions for public conversation.
+// All physical metadata, access policy (including row scope) and prior rules must
+// still match. Only hashes of the private metadata survive preparation.
+function dialogueRules(schema: DatasourceSchema, tables: WorkspaceBindingSource["tables"]) {
+    const { revision, semantics = [], ...settings } = schema.preferences
+    const base = digest([settings, schema.tables, schema.warnings, schema.fileRevision, schema.apiActions])
+    const last = semantics.at(-1)
+    const table = last && tables.find(t => t.name === last.table)
+    const current = last?.field ? table?.columns.find(c => c.name === last.field)?.businessRules : table?.businessRules
+    const prior = last?.status === "confirmed" && !last.metric && !last.displayScale && current?.some(rule => rule.label === last.label) ? {
+        before: digest([base, revision, semantics.slice(0, -1)]), content: ruleContent(last.table, last),
+        table: last.table, field: last.field, label: last.label,
+    } : undefined
+    return { next: digest([base, revision + 1, semantics]), prior }
 }
 
 export function savedSqlKey(query: WorkspaceQuery) {
@@ -130,7 +154,9 @@ export async function prepareSources(
         const apiActions = !target && isApiEngine(source.engine) ? schema.apiActions?.filter(action => action.ai) : undefined
         if (!tables.length && !apiActions?.length) warnings.push({ name: source.name, message: "没有可供 AI 使用的表和字段，请检查所选范围。" })
         const access = validationAccess(schema.preferences.access, schema.tables, source.engine)
+        const validationTables = bindingTables(schema.tables, tables)
         metadata.set(id, {
+            validationTables,
             apiActions,
             validateMetric: metricBinding(schema, schema.preferences, source.engine),
             ...aiTableGuards(schema.tables, tables),
@@ -140,10 +166,12 @@ export async function prepareSources(
             name: source.name,
             engine: source.engine,
             metadataRevision: schema.preferences.revision,
+            dialogueRules: dialogueRules(schema, tables),
             fileRevision: schema.fileRevision,
             tables,
             relations,
-            relationHash: digest(target?.sqlKey ? allowed : allowed.relations),
+            relationHash: digest([target?.sqlKey ? allowed : allowed.relations,
+                validationTables.flatMap(t => t.columns.filter(c => c.enumValues).map(c => [t.name, c.name, c.enumValues]))]),
             primaryKeyTables: completeKeyTables(schema.tables, tables),
             warnings: codes.length || !schema.warnings.length ? codes : ["incomplete_metadata"],
         })
@@ -186,7 +214,8 @@ export class GenerationScope {
                 this.#actionGrants.push({ sourceId, operation, stamp })
             }
         }
-        this.bindings = new Map([...metadata].filter(([id]) => this.supports(id, "data.query")))
+        this.bindings = new Map([...metadata].filter(([id]) => this.supports(id, "data.query"))
+            .map(([id, source]) => [id, { ...source, tables: source.validationTables }]))
         this.warnings = warnings.map(({ name, message }) => `「${name}」${message}`)
         this.modelWarnings = [...new Set(warnings.map(({ message }) => `部分数据源${message}`))]
         this.#sources = sources
@@ -247,6 +276,23 @@ export class GenerationScope {
         }
         hash.update(JSON.stringify(this.#actionGrants))
         return hash.digest("base64url")
+    }
+
+    // Never use this comparison for evidence, interactive references or execution.
+    dialogueRule(sourceId: string, proposal?: BusinessRuleProposal) {
+        const source = this.#metadata.get(sourceId)
+        if (!source) return
+        const change = proposal ? {
+            before: source.dialogueRules.next, content: ruleContent(proposal.tableName, proposal),
+            table: proposal.tableName, field: proposal.field, label: proposal.label,
+        } : source.dialogueRules.prior
+        if (!change) return
+        const { table, field, label } = change
+        if (!this.getDataset(sourceId, table)) return
+        const sources = [...this.#metadata.values()].map(item => [item.id, item.engine, item.name,
+            item.id === sourceId ? change.before : item.dialogueRules.next])
+        const stamp = digest([this.target, this.#actionGrants, sources, sourceId, change.content])
+        return { stamp, table, field, label }
     }
 
     async assertStructureCurrent(signal: AbortSignal) {

@@ -16,7 +16,7 @@ import {
 } from "../../shared/schemas/browser-transform.js"
 import { workspaceDocumentSchema, workspaceProposalSchema } from "../../shared/schemas/workspace.js"
 import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
-import { assistantInput, finishDraft, type MockContext, scriptedDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, scriptedTurn, assistantInput, finishDraft, type MockContext, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 const datasourceId = randomUUID()
@@ -185,9 +185,9 @@ test("query tools, mixed edit batches and full model drafts cannot inject privat
     const proposed = { ...table, columns: [column] }
     for (const mode of ["create", "replace"] as const) {
         const task = { current: mode === "replace" ? current : undefined, instruction: "姓名列宽改为 180", datasourceIds: [datasourceId] }
-        const propose = (item: object) => scriptedDraft(sources, task, mode, () => doc(item), query.table)
-        assert.deepEqual(await propose(proposed), workspaceDocumentSchema.parse(doc(proposed)))
-        await assert.rejects(propose({ ...proposed, transforms }), { reason: "ai_invalid_workspace" })
+        const propose = (item: object) => scriptedTurn(sources, task, mode, () => doc(item), query.table)
+        assert.deepEqual(assertDraft(await propose(proposed)), workspaceDocumentSchema.parse(doc(proposed)))
+        assertClarification(await propose({ ...proposed, transforms }))
     }
 })
 
@@ -215,16 +215,16 @@ test("ordinary AI edits preserve the hidden binding and cannot transfer it to a 
             },
         }))
         const blocks = await assistant.turn({ ...assistantInput(task), editor }, { ...turnOptions, transformProtocol: true })
-        return blocks.find((block) => block.kind === "draft")?.document
+        return blocks
     }
     const expected = workspaceDocumentSchema.parse(doc({ ...rename, transforms: [privateBinding] }, detail))
-    assert.deepEqual(await propose(rename), expected)
-    await assert.rejects(propose({ ...rename, id: "another" }), { reason: "ai_invalid_workspace" })
-    await assert.rejects(propose({ ...rename, transforms: [privateBinding] }), { reason: "ai_invalid_workspace" })
+    assert.deepEqual(assertDraft(await propose(rename)), expected)
+    assertClarification(await propose({ ...rename, id: "another" }))
+    assertClarification(await propose({ ...rename, transforms: [privateBinding] }))
     const hidden = { ...rename, columns: [{ field: "status", hidden: true }] }
-    assert.deepEqual(await propose(hidden), workspaceDocumentSchema.parse(doc({ ...hidden, transforms: [privateBinding] }, detail)))
-    await assert.rejects(propose({ ...rename, columns: [{ field: "name", hidden: true }] }), { reason: "ai_invalid_workspace" })
-    await assert.rejects(propose({ type: "component.remove", componentId: component.id }, "operations"), { reason: "ai_invalid_workspace" })
+    assert.deepEqual(assertDraft(await propose(hidden)), workspaceDocumentSchema.parse(doc({ ...hidden, transforms: [privateBinding] }, detail)))
+    assertClarification(await propose({ ...rename, columns: [{ field: "name", hidden: true }] }))
+    assertClarification(await propose({ type: "component.remove", componentId: component.id }, "operations"))
     assert.equal(component.title, table.title)
 })
 

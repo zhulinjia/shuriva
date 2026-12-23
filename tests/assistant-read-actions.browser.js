@@ -101,6 +101,7 @@ export default async function readActions(page, origin) {
     await editor.fill(instruction)
     const first = await propose()
     await review.getByRole("button", { name: "保留当前草稿" }).click()
+    await page.getByText("已取消本次修改，草稿保持不变。").waitFor()
     await child.getByRole("alert").waitFor()
     assert.equal(await editor.inputValue(), instruction)
     assert.deepEqual(await (await page.request.get(url)).json(), saved)

@@ -12,7 +12,7 @@ const capabilities = {
         operators: workspaceFilterOperators,
         matching: "单个标识符或完整值用 eq。contains 会额外命中前后还有字符的记录，仅适合明确的子串检索。",
         features: [
-            "field_projection", "fixed_filters", "sorting", "pagination", "groupBy", ...workspaceAggregateFunctions, "having", "timeBucket", "period", "count.periods",
+            "field_projection", "fixed_filters", "sorting", "pagination", "groupBy", ...workspaceAggregateFunctions, "countRows", "having", "timeBucket", "period", "count.periods",
         ],
     },
     component: workspaceBlockCapabilities,
@@ -24,7 +24,7 @@ const capabilities = {
 
 export const listWorkspaceCapabilities = {
     name: "list_workspace_capabilities",
-    description: "查看所选数据源的查询、组件、交互、编辑和操作能力及限制。可按 sourceId 和类别筛选。",
+    description: "复杂组件、多表、关系或操作才需要。指定 category 获取对应能力。单表列表、搜索筛选、分组或多时段统计直接提交结构化查询。",
     inputSchema: listCapabilitiesInputSchema,
     execute({ category, sourceId }, { sources, recordAction, describeSql }) {
         const selected = sourceId ? sources.filter(({ id }) => id === sourceId) : sources

@@ -13,6 +13,12 @@ import type { ColumnRow, KeyRow } from "../metadata.js"
 
 type MysqlDatasource = Extract<Datasource, { engine: "mysql" }>
 
+const fieldDetails = `c.data_type AS data_type,
+          c.numeric_precision AS numeric_precision, c.numeric_scale AS numeric_scale,
+          c.character_maximum_length AS max_length,
+          (c.data_type IN ('tinyint','smallint','mediumint','int','bigint','decimal') AND c.column_type LIKE '% unsigned%') AS is_unsigned,
+          CASE WHEN c.data_type = 'enum' AND CHAR_LENGTH(c.column_type) <= 4096 THEN c.column_type END AS enum_labels`
+
 export function createMysqlPool(source: MysqlDatasource, snapshot = false) {
     const { host, port, database, user, password, ssl } = source.config
     // mysql2 does not reliably pass IP literals to its TLS identity check.
@@ -59,7 +65,7 @@ export async function describeMysql(source: MysqlDatasource, pool?: Pool, detail
         const basic = async () => {
             const [rows] = await connection.execute<(ColumnRow & RowDataPacket)[]>(
                 {
-                    sql: `SELECT c.table_name AS table_name, c.column_name AS column_name, c.data_type AS data_type,
+                    sql: `SELECT c.table_name AS table_name, c.column_name AS column_name, ${fieldDetails},
           (COALESCE(c.generation_expression, '') <> '') AS is_generated,
           t.table_type AS table_type FROM information_schema.columns c
           LEFT JOIN information_schema.tables t ON t.table_schema=c.table_schema AND t.table_name=c.table_name
@@ -75,7 +81,7 @@ export async function describeMysql(source: MysqlDatasource, pool?: Pool, detail
         try {
             const [columns] = await connection.execute<(ColumnRow & RowDataPacket)[]>(
                 {
-                    sql: `SELECT c.table_name AS table_name, c.column_name AS column_name, c.data_type AS data_type,
+                    sql: `SELECT c.table_name AS table_name, c.column_name AS column_name, ${fieldDetails},
           c.is_nullable AS is_nullable, t.table_type AS table_type,
           (c.column_default IS NOT NULL) AS has_default, (COALESCE(c.generation_expression, '') <> '') AS is_generated,
           EXISTS(SELECT 1 FROM information_schema.statistics s WHERE s.table_schema=c.table_schema

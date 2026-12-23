@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import assert from "node:assert/strict"
 import test from "node:test"
-import { matchesPlan, redundantViews } from "../../server/ai/edit-result.js"
+import { matchesPlan } from "../../server/ai/edit-result.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const before = workspaceDocumentSchema.parse({
@@ -18,9 +18,12 @@ const after = workspaceDocumentSchema.parse({ ...before, components: [line, { ..
 const plan = { actions: [{ kind: "addView" as const, targetId: "line", chartType: "bar" as const }] }
 test("a repeated view cannot hide omitted work in a multi-action plan", () => {
     const duplicate = { ...before, components: [...before.components, { ...line, id: "duplicate" }] }
-    assert.ok(redundantViews(before, duplicate, { actions: [{ kind: "other" }] }))
-    assert.ok(!redundantViews(before, duplicate, { actions: [{ kind: "add", count: 2, outputs: ["bar", "metric"] }] }))
-    assert.ok(!redundantViews(before, duplicate, { actions: [...plan.actions, { kind: "add", outputs: ["bar"] }] }))
+    const view = { kind: "addView", targetId: "line", chartType: "line", position: "end" } as const
+    assert.ok(matchesPlan(before, duplicate, { actions: [view] }))
+    assert.ok(!matchesPlan(before, before, { actions: [view] }))
+    assert.ok(!matchesPlan(before, duplicate, { actions: [view, view] }))
+    assert.ok(!matchesPlan(before, duplicate, { actions: [{ ...view, position: "start" }] }))
+    assert.ok(!matchesPlan(before, duplicate, { actions: [...plan.actions, { kind: "add", outputs: ["bar"] }] }))
 })
 
 test("a detail drawer does not create an extra position in a planned move", () => {
@@ -53,7 +56,7 @@ test("the final graph must preserve the original display, data and unrelated set
     const duplicate = workspaceDocumentSchema.parse({ ...after, queries: [...after.queries, other],
         components: [line, table, { ...bar, queryId: other.id }] })
     assert.ok(!matchesPlan(before, duplicate, plan))
-    assert.ok(!matchesPlan(before, duplicate, { actions: [{ kind: "add", outputs: ["bar"] }] }))
+    assert.ok(matchesPlan(before, duplicate, { actions: [{ kind: "add", outputs: ["bar"] }] }))
     assert.ok(!matchesPlan(before, { ...after, queries: [{ ...other, id: "q", limit: 3 }] }, plan))
 })
 

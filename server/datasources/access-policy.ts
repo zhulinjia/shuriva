@@ -123,6 +123,8 @@ export function guardRead(access: SourceAccess, query: WorkspaceQuery, relation?
     const check = (name: string, use: Use) => {
         const derived = query.aggregates?.find(a => a.as === name)
         if (derived) {
+            // COUNT(*) reads authorized rows, never a column named "*".
+            if (derived.fn === "countRows") return
             const f = input(derived.field, "aggregate")
             if ((use === "filter" && f?.filter === false) || (use === "sort" && f?.sort === false)) restricted()
             return
@@ -138,6 +140,7 @@ export function guardRead(access: SourceAccess, query: WorkspaceQuery, relation?
         check(field, "aggregate")
     }
     for (const { field, fn } of query.aggregates ?? []) {
+        if (fn === "countRows") continue
         const policy = input(field, "aggregate")
         if (policy?.read === false && (fn === "min" || fn === "max")) restricted()
     }
@@ -156,7 +159,9 @@ export function tableCapabilities(access: SourceAccess, query: WorkspaceQuery, p
     const filter: string[] = []
     const sort: string[] = []
     for (const field of query.fields) {
-        const origin = query.aggregates?.find(a => a.as === field)?.field ?? (query.timeBucket?.as === field ? query.timeBucket.field : field)
+        const measure = query.aggregates?.find(a => a.as === field)
+        if (measure?.fn === "countRows") continue
+        const origin = measure?.field ?? (query.timeBucket?.as === field ? query.timeBucket.field : field)
         const mapped = query.lookup?.fields.find(f => f.as === origin)
         const sql = projection.dataset?.origins.get(field)
         const table = sql?.table ?? (mapped ? projection.relation?.toTable : query.table)
@@ -201,7 +206,9 @@ export function canUseOutput(access: SourceAccess | undefined, query: WorkspaceQ
         const inputs = projection?.dataset?.dependencies
         return !!inputs && [...inputs].every(([name, fields]) => permitted(name, fields))
     }
-    const origin = query.aggregates?.find(a => a.as === field)?.field ?? (query.timeBucket?.as === field ? query.timeBucket.field : field)
+    const measure = query.aggregates?.find(a => a.as === field)
+    if (measure?.fn === "countRows") return permitted(query.table, [])
+    const origin = measure?.field ?? (query.timeBucket?.as === field ? query.timeBucket.field : field)
     const other = query.lookup?.fields.find(f => f.as === origin)
     if (other) return !!projection?.relation && permitted(projection.relation.toTable, [other.field])
     return permitted(query.table, [origin])

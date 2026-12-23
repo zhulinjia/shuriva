@@ -1,8 +1,7 @@
 import { getWorkspacePrimaryKey } from "../../shared/datasource-metadata.js"
 import type { DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
-import { datasourceFieldType } from "../datasources/field-capabilities.js"
+import { controlField, datasourceFieldType } from "../datasources/field-capabilities.js"
 import { isApiEngine } from "../../shared/schemas/datasource.js"
-import { supportsWorkspaceControl } from "../../shared/workspace-controls.js"
 import { WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
@@ -12,7 +11,7 @@ import { validateFilterOperands, resolveQueryTable } from "../datasources/query.
 import { isDateTime } from "../datasources/query-binding.js"
 import { resolveRowsRelation } from "../datasources/related-rows.js"
 import { ServiceError } from "../errors.js"
-import { invalidParams, validateFixedFilters } from "../datasources/filter-values.js"
+import { comparisonValue, invalidParams, validateFixedFilters } from "../datasources/filter-values.js"
 import { validateDisplayBinding, type DisplayBindingMode } from "./display-binding.js"
 import { validateTransformBindings } from "./transform-policy.js"
 import { allowField, canUseOutput, guardJoin, guardRead, policyTable, restricted } from "../datasources/access-policy.js"
@@ -41,6 +40,13 @@ export function resolveBindingTable(query: WorkspaceQuery, source: WorkspaceBind
     return resolveQueryTable(query, source.tables, source.engine, source.relations, source.reservedLookupNames?.get(query.table), "", source.access)
 }
 
+// Preserve the public error code while distinguishing aggregate operands from row filters.
+export class InvalidHavingOperand extends ServiceError {
+    constructor(error: ServiceError, readonly queryId: string, readonly position: number) {
+        super(error.code, error.message, error.reason)
+    }
+}
+
 export function validateQueryBinding(query: WorkspaceQuery, sources: WorkspaceBindingSources, countFilters?: WorkspaceQuery["filters"], binding?: ComponentBinding) {
     const source = sources.get(query.datasourceId)
     if (!source) throw new ServiceError("invalid_input", "工作台使用的数据源不在可用范围内。", "workspace_source_unavailable")
@@ -58,7 +64,6 @@ export function validateQueryBinding(query: WorkspaceQuery, sources: WorkspaceBi
     }
     try {
         query.filters.forEach(validateFilterOperands)
-        query.having?.forEach(validateFilterOperands)
     } catch {
         throw new ServiceError("invalid_input", "包含筛选需要文本，空值仅支持等于和不等于。", "workspace_invalid_filter_operand")
     }
@@ -67,7 +72,17 @@ export function validateQueryBinding(query: WorkspaceQuery, sources: WorkspaceBi
         guardRead(source.access, query, resolved.relation)
     }
     validateFixedFilters(query.filters, resolved.inputTable, source.engine, countFilters)
-    if (query.having?.length) validateFixedFilters(query.having, resolved.outputTable, source.engine)
+    query.having?.forEach((filter, position) => {
+        try {
+            validateFilterOperands(filter)
+            validateFixedFilters([filter], resolved.outputTable, source.engine)
+        } catch (error) {
+            if (error instanceof ServiceError && error.reason === "workspace_invalid_filter_operand") {
+                throw new InvalidHavingOperand(error, query.id, position)
+            }
+            throw error
+        }
+    })
     return { source, ...resolved }
 }
 
@@ -79,14 +94,16 @@ function validateControls(
     const columns = new Map(table.columns.map((column) => [column.name, column]))
     for (const control of controls) {
         const field = columns.get(control.field)
-        const actualType = field && datasourceFieldType(field.type, engine)
-        if (!actualType || actualType !== control.valueType || !supportsWorkspaceControl(control.operator, actualType)) {
+        const actual = field && controlField(field.type, engine)
+        if (!actual || actual.valueType !== control.valueType || !actual.operators.includes(control.operator) ||
+            (control.defaultValue !== undefined && (control.operator !== "eq" || actual.valueType !== "text"))) {
             throw new ServiceError(
                 "invalid_input",
                 "筛选控件必须绑定到可用字段，且筛选方式与数据库字段类型一致。",
                 "workspace_invalid_control_binding",
             )
         }
+        if (control.defaultValue !== undefined && field) comparisonValue(control.defaultValue, field, actual, engine, "eq")
     }
 }
 

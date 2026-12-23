@@ -7,7 +7,7 @@ import { createApplication } from "../../server/application.js"
 import type { Datasource, TableInfo } from "../../server/datasources/contracts.js"
 import { compileQuery, resolveQueryTable } from "../../server/datasources/query.js"
 import { querySchema } from "../../shared/schemas/workspace.js"
-import { scriptedDraft } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, scriptedTurn } from "../fixtures/assistant-input.js"
 import { createFixture } from "./fixture.js"
 
 const name = "settled_events"
@@ -79,11 +79,11 @@ test("countDistinct counts non-null identities once per group and requires AI ac
     const { sources, id } = await eventSource(t)
     const query = counts(id)
     const task = { datasourceIds: [id], instruction: "统计参与人数和事件数" }
-    const propose = () => scriptedDraft(sources, task, "create", () => ({
+    const propose = () => scriptedTurn(sources, task, "create", () => ({
         version: 2, title: "参与人数", queries: [query],
         components: query.fields.map((field) => ({ type: "metric", id: field, title: field, field, queryId: query.id })),
     }), name)
-    const draft = await propose()
+    const draft = assertDraft(await propose())
     assert.deepEqual(await sources.execute(draft.queries[0]!), [{ people: 3, events: 8 }])
     assert.deepEqual(await sources.execute({ ...query, filters: plan(id).filters }), [{ people: 2, events: 4 }])
     const empty = await sources.execute({ ...query, filters: [{ field: "event_id", operator: "lt", value: 0 }] })
@@ -98,7 +98,7 @@ test("countDistinct counts non-null identities once per group and requires AI ac
     assert.deepEqual(unassigned, [{ outcome: "unassigned", people: 0, events: 2 }])
     const { preferences } = await sources.describe(id)
     await sources.updateMetadata(id, { ...preferences, aiScope: { mode: "selected", tables: [{ name, columns: ["event_id"] }] } })
-    await assert.rejects(propose(), { reason: "ai_invalid_workspace" })
+    assertClarification(await propose())
 })
 
 function engines(id: string): Datasource[] {

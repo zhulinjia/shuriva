@@ -6,7 +6,7 @@ import type { GenerationSources } from "../../server/ai/generation-sources.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { sqlProposalBlockSchema, type AssistantTurn } from "../../shared/schemas/assistant-turn.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const sourceId = randomUUID()
 const target = { sourceId, tableName: "ledger" }
@@ -61,6 +61,19 @@ test("validate_query exposes only result metadata and a verified advanced SELECT
     assert.deepEqual(validation?.data, { operation: "select", table: "ledger", fields: ["id", "ranking"] })
     assert.doesNotMatch(JSON.stringify(contexts), /hidden_column|DENSE_RANK/)
     assert.ok(tools.has("validate_query") && tools.has("propose_sql"))
+})
+
+test("the validated SELECT survives unchanged and a SQL repair cannot switch operation", async () => {
+    const unchecked = toolCall("propose_sql", { sourceId, sql: ranking, title: "排名" })
+    const { result, contexts } = run([describe, unchecked])
+    const [draft] = await result
+    assert.ok(draft?.kind === "draft" && draft.document.queries[0]?.sql === ranking)
+    assert.equal(contexts.length, 2)
+    assert.doesNotMatch(JSON.stringify(contexts), /DENSE_RANK/)
+    const switched = run([describe, validate("SELECT hidden_column FROM ledger"), query("DELETE FROM ledger WHERE id=1")])
+    assert.equal((await switched.result)[0]?.kind, "question")
+    const opposite = run([describe, validate("DELETE FROM ledger WHERE hidden_column=1"), query(ranking)])
+    assert.equal((await opposite.result)[0]?.kind, "question")
 })
 
 test("a repeated SQL check reuses its result without a new tool call or implicit write proposal", async () => {
@@ -135,8 +148,11 @@ test("all three mutations stop at the SQL proposal, with no execution or confirm
         assert.doesNotMatch(JSON.stringify(contexts), /executionId|affectedRows|confirmation/)
     }
     for (const tool of ["execute_sql", "database.execute", "confirm_sql"]) {
-        const { result } = run([describe, toolCall(tool, { sourceId, sql: "DELETE FROM ledger", confirmed: true })])
-        await assert.rejects(result, { reason: "ai_invalid_tool_call" })
+        const forbidden = toolCall(tool, { sourceId, sql: "DELETE FROM ledger", confirmed: true })
+        const { result, contexts } = run([describe, forbidden, forbidden])
+        assertClarification(await result)
+        assert.equal(contexts.length, 3)
+        assert.doesNotMatch(JSON.stringify(contexts), /DELETE FROM ledger|confirmed/)
     }
 })
 
@@ -246,8 +262,8 @@ test("reusing protected SQL does not donate its predicate columns to fresh queri
     assert.doesNotMatch(JSON.stringify(reuse.contexts), /attr_38/)
     for (const step of [edit(fresh), edit(fresh, "start"), edit([...fresh, shared], "start")]) {
         for (const before of [[workspace], [workspace, describe]]) {
-            const rejected = run([...before, step], turn)
-            await assert.rejects(rejected.result, { reason: "ai_invalid_workspace" })
+            const rejected = run([...before, step, { kind: "finish", blocks: [{ kind: "question", text: "需要改用哪些可见列？" }] }], turn)
+            assertClarification(await rejected.result)
             assert.doesNotMatch(JSON.stringify(rejected.contexts), /attr_38/)
         }
         const verified = run([workspace, toolCall("describe_dataset", { ...target, cursor: 40 }), step], turn)

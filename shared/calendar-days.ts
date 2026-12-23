@@ -147,10 +147,3 @@ export function rangeLabel(range?: TimeRange) {
 export function describePeriod(period?: Period) {
     return period ? period.field + " · " + rangeLabel(period.range) : "不限时段"
 }
-
-export function periodTitle(card: { title: string; period?: Period }, next?: Period | null) {
-    const normalize = (title: string) => title.replace(/\s+/gu, "")
-    const automatic = (range?: TimeRange) => range?.type === "fixed" ? "指定时段" : rangeLabel(range)
-    if (!card.period || ![automatic(card.period.range), rangeLabel(card.period.range)].some(label => normalize(label) === normalize(card.title))) return card.title
-    return automatic(next?.range)
-}

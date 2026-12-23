@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { describeForModel, prepareEditor } from "../../server/ai/candidates.js"
-import { unconfirmedChartValues } from "../../server/ai/chart-config.js"
+import { validateRetainedValues } from "../../server/ai/chart-config.js"
 import { displayScope } from "../../server/ai/display-scope.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
@@ -120,7 +120,7 @@ test("repeating the same KPI baseline is a successful no-op with no new draft", 
     assert.ok(block?.kind === "text" && block.text.includes("未重复保存"))
 })
 
-test("invented KPI values prompt for evidence on both full-workspace and targeted count edits", async () => {
+test("submitted KPI numbers apply equally on full-workspace and targeted count edits", async () => {
     for (const settings of [{ target: 25 }, { baseline: 25 }, { warning: { operator: "gt", value: 25 } }]) {
         for (const targeted of [true, false]) {
             const assistant = new WorkspaceAssistant(source, () => ({
@@ -133,28 +133,27 @@ test("invented KPI values prompt for evidence on both full-workspace and targete
                 },
             }))
             const [block] = await assistant.turn(assistantInput({
-                ...task, instruction: "优化指标卡，保留最近 25 天", targetComponentId: targeted ? count.id : undefined,
+                ...task, instruction: "按计划调整指标", targetComponentId: targeted ? count.id : undefined,
             }), turnOptions)
-            assert.ok(block?.kind === "question")
-            assert.match(block.text, /目标值|基准值|预警值/)
-            assert.doesNotMatch(block.text, privateValues)
+            assert.ok(block?.kind === "draft")
+            const changed = block.document.components[targeted ? 1 : 0]
+            assert.ok(changed && "kpi" in changed)
+            assert.deepEqual(changed.kpi, { ...kpi, ...settings })
+            assert.deepEqual(block.document.components[targeted ? 0 : 1], current.components[targeted ? 0 : 1])
         }
     }
 })
 
-test("multiple cards cannot borrow the first named target, baseline or warning", () => {
+test("multiple cards can use distinct or identical target amounts", () => {
     const config = (second: number) => workspaceDocumentSchema.parse({ ...current, components: [
         { ...metric, title: "金额", kpi: { target: 100, baseline: 80, warning: { operator: "gt", value: 110 } } },
         { ...metric, id: "score", field: "qty", title: "积分", kpi: { target: second, baseline: 120, warning: { operator: "lt", value: 60 } } },
     ] })
-    const request = { instruction: "金额目标100，积分目标200，金额基准80，积分基准120，金额高于110预警，积分低于60预警" }
-    assert.equal(unconfirmedChartValues(config(200), null, request), undefined)
-    assert.deepEqual(unconfirmedChartValues(config(100), null, request)?.path, ["components", 1, "kpi", "target"])
+    for (const amount of [100, 200]) assert.equal(validateRetainedValues(config(amount), null), undefined)
 })
 
-test("retained KPI evidence is bound to the original field, source, count filters and warning direction", () => {
-    const request = { instruction: "调整展示" }
-    assert.equal(unconfirmedChartValues(current, current, request), undefined)
+test("retained KPI settings stay bound to the original field, source, count filters and warning direction", () => {
+    assert.equal(validateRetainedValues(current, current), undefined)
     const changed = [
         { ...current, components: [{ ...metric, field: "qty" }, count, table] },
         { ...current, queries: [{ ...query, datasourceId: randomUUID() }] },
@@ -162,8 +161,9 @@ test("retained KPI evidence is bound to the original field, source, count filter
         { ...current, components: [metric, { ...count, kpi: { ...kpi, warning: { ...kpi.warning, operator: "gt" } } }, table] },
     ]
     for (const input of changed) {
-        const issue = unconfirmedChartValues(workspaceDocumentSchema.parse(input), current, request)
-        assert.equal(issue?.code, "unconfirmed_query_value")
+        const issue = validateRetainedValues(workspaceDocumentSchema.parse(input), current)
+        assert.equal(issue?.code, "invalid_binding")
+        assert.equal(issue.repairable, true)
         assert.equal(issue.path[2], "kpi")
     }
 })

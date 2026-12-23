@@ -12,11 +12,20 @@ const rows = z.custom<WorkspaceQueryRow[]>((value) =>
     Array.isArray(value) && value.every((row) => row !== null && typeof row === "object" && !Array.isArray(row)),
 )
 
+const filterOptionSchema = z.strictObject({
+    field: z.string().min(1).max(255),
+    date: z.literal(true).optional(),
+    equalityOnly: z.literal(true).optional(),
+    values: z.array(z.string().min(1).max(128)).min(1).max(64).optional(),
+})
+export type FilterOption = z.infer<typeof filterOptionSchema>
+
 export const workspaceQueryResultSchema = z.object({
     rows,
     calendar: calendarBoundsSchema.optional(),
     transformRead: transformReadSchema.optional(),
     defaultHidden: z.array(z.string()).optional(),
+    filterOptions: z.array(filterOptionSchema).optional(),
     disabledFields: z.object({ filter: z.array(z.string()), sort: z.array(z.string()) }).optional(),
     hasMore: z.unknown().optional().transform((value) => value === true),
 })

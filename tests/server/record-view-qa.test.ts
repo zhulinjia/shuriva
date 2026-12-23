@@ -2,8 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { describeForModel } from "../../server/ai/candidates.js"
-import { confirmedWarning } from "../../server/ai/chart-thresholds.js"
-import { retainChartConfig, unconfirmedChartValues } from "../../server/ai/chart-config.js"
+import { retainChartConfig, validateRetainedValues } from "../../server/ai/chart-config.js"
 import { displayScope } from "../../server/ai/display-scope.js"
 import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
 import { changedBindingQueries } from "../../server/workspaces/bindings.js"
@@ -117,37 +116,13 @@ test("AI sees an alert's shape but not its stored threshold and can retain it on
     assert.deepEqual(restored, input)
     const edit = prepareWorkspaceEdit(input, { operations: [{ type: "component.rename", componentId: table.id, title: "新名称" }] })
     assert.ok(edit)
-    assert.equal(unconfirmedChartValues(edit.document, input, { instruction: "修改标题" }), undefined)
+    assert.equal(validateRetainedValues(edit.document, input), undefined)
     const changed = prepareWorkspaceEdit(input, { operations: [{
         type: "component.update", componentId: table.id, changes: { recordView: { ...alert, threshold: 23 } },
     }] })
     assert.ok(changed)
-    for (const instruction of ["展示 23 条", "预警值 23", "低于 23 时预警", "不要高于 23 时预警", "金额超过 24 时预警"]) {
-        assert.equal(unconfirmedChartValues(changed.document, input, { instruction })?.code, "unconfirmed_query_value")
-    }
-    assert.equal(unconfirmedChartValues(changed.document, input, { instruction: "金额高于 23 时预警" }), undefined)
-})
-
-test("strict alert evidence accepts business nouns without guessing amounts, inequalities or stale answers", () => {
-    for (const noun of ["会员", "客户", "活跃订阅", "订单"]) {
-        const instruction = "切换到预警，列出积分大于 0 的" + noun + "。"
-        assert.ok(confirmedWarning({ instruction }, "gt", 0))
-        assert.ok(!confirmedWarning({ instruction }, "gt", 1))
-    }
-    const goal = "超过 0 时预警"
-    for (const instruction of ["大于等于 0 的会员", "大于或等于 0", ">=0", "大于0.5的订单", "大于0元的订单", "不大于 0",
-        "大于0且大于2", "低于 0", "取消预警", "修改预警值为 2", "2", "不多于 0", "金额不超出 0 的订单"]) {
-        assert.equal(confirmedWarning({ instruction, goal }, "gt", 0), false, instruction)
-    }
-    assert.ok(!confirmedWarning({ instruction: "不少于 0" }, "lt", 0))
-    const multiple = { instruction: "充值高于 100 则预警，积分低于 50 则预警" }
-    assert.ok(confirmedWarning(multiple, "gt", 100, undefined, ["充值"]))
-    assert.ok(confirmedWarning(multiple, "lt", 50, undefined, ["积分"]))
-    assert.ok(!confirmedWarning(multiple, "gt", 100, undefined, ["积分"]))
-    assert.ok(!confirmedWarning({ instruction: "积分高于10的记录预警，金额预警为500" }, "gt", 10, undefined, ["金额"]))
-    assert.ok(confirmedWarning({ instruction: "2", goal }, "gt", 2))
-    assert.ok(confirmedWarning({ instruction: "余额不足 0 的会员" }, "lt", 0))
-    assert.ok(confirmedWarning({ instruction: "超过 0.25 元的订单" }, "gt", 25, { format: "currency", scale: "cents" }))
+    assert.equal(validateRetainedValues(changed.document, input), undefined)
+    assert.ok(!workspaceDocumentSchema.safeParse({ ...input, components: [{ ...table, recordView: { ...alert, threshold: "23" } }] }).success)
 })
 
 test("an alert cannot silently reuse a private threshold on a different existing query", () => {
@@ -159,7 +134,8 @@ test("an alert cannot silently reuse a private threshold on a different existing
     const next = workspaceDocumentSchema.parse({
         ...original, components: original.components.map(c => c.id === table.id ? { ...c, queryId: other.id } : c),
     })
-    const issue = unconfirmedChartValues(next, original, { instruction: "把预警绑定到归档表" })
-    assert.equal(issue?.code, "unconfirmed_query_value")
+    const issue = validateRetainedValues(next, original)
+    assert.equal(issue?.code, "invalid_binding")
+    assert.equal(issue.repairable, true)
     assert.deepEqual(issue.path, ["components", 0, "recordView", "threshold"])
 })

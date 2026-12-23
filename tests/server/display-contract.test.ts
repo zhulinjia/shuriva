@@ -19,7 +19,7 @@ import { workspaceDocumentSchema, workspaceProposalSchema } from "../../shared/s
 import { displayPlanSchema, type DisplayPlan, type DisplayRule } from "../../shared/schemas/workspace-blocks/display-plan.js"
 import { versionPreviewSchema } from "../../shared/schemas/workspace-versions.js"
 import { losesTableSettings } from "../../src/app/community/workspaces/table-edit-review.js"
-import { assistantInput, finishDraft, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, scriptedTurn, assistantInput, finishDraft, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const datasourceId = randomUUID()
 const query = { id: "q", datasourceId, table: "items", fields: ["email", "status"] }
@@ -76,9 +76,9 @@ test("ordinary create and replace proposals reject private plans through the ass
     for (const mode of ["create", "replace"] as const) {
         const current = mode === "replace" ? parse(plain) : undefined
         const task = { current, instruction: "设置明细表的邮箱列宽为 200", datasourceIds: [datasourceId] }
-        const propose = (column: object) => scriptedDraft(sources, task, mode, () => raw({ ...column, width: 200 }), query.table)
-        assert.deepEqual(await propose(plain), parse({ ...plain, width: 200 }))
-        await assert.rejects(propose(configured), { reason: "ai_invalid_workspace" })
+        const propose = (column: object) => scriptedTurn(sources, task, mode, () => raw({ ...column, width: 200 }), query.table)
+        assert.deepEqual(assertDraft(await propose(plain)), parse({ ...plain, width: 200 }))
+        assertClarification(await propose(configured))
     }
 })
 
@@ -89,7 +89,7 @@ test("a rename must not replace the table ID and silently discard its rules in a
     const safe = await scriptedDraft(sources, task, "replace", () => rename(table.id))
     assert.equal(losesTableSettings(current, safe), false)
     assert.deepEqual(displayChanges(current, safe), { version: 1, columns: [] })
-    await assert.rejects(scriptedDraft(sources, task, "replace", () => rename("other")), { reason: "ai_invalid_workspace" })
+    assertClarification(await scriptedTurn(sources, task, "replace", () => rename("other")))
     assert.equal(losesTableSettings(current, workspaceDocumentSchema.parse(rename("other"))), true)
     assert.equal(losesTableSettings(current, parse(plain)), true)
 })

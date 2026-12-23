@@ -2,6 +2,8 @@ import type { Dispatch, SetStateAction } from "react"
 import type { QueryClient } from "@tanstack/react-query"
 import { subviewOf } from "@shared/workspace-subviews"
 import { recordEdit } from "@shared/recent-edits"
+import { MAX_ASSISTANT_INSTRUCTION } from "@shared/assistant-limits"
+import { taskHint } from "./creation-history"
 import type { AssistantBlock } from "@shared/schemas/assistant-turn"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import type { StoredWorkspace } from "@shared/schemas/workspace-response"
@@ -10,6 +12,7 @@ import { workspaceResultsKey } from "../queries"
 import type { AiMessage } from "./ai-sidebar"
 import type { AssistantContext } from "./use-assistant-context"
 import type { OnEditSaved } from "./use-workspace-draft"
+import type { AssistantReply } from "./use-assistant-turn"
 import { selectedCountFeedback } from "./count-draft-changes"
 import { currentPageError, displayEdit, savedDisplayFeedback } from "./display-feedback"
 import { styleChanges } from "./table-edit-review"
@@ -18,6 +21,7 @@ import { leavesSubview, requiresBindingReview, reviewWorkspaceEdit, type EditRev
 
 type Edit = {
     candidate: Extract<AssistantBlock, { kind: "draft" }>
+    answer: AssistantReply
     display: ReturnType<typeof displayEdit>
     styles: ReturnType<typeof styleChanges>
     text: string
@@ -59,8 +63,8 @@ function rememberEdit(edit: Edit, recentView: ReturnType<typeof changedSubview>,
         }
         return
     }
-    if (targetId) return
-    const task = [context.next?.goal, context.next?.clarification, text].filter(Boolean).join("\n")
+    const scoped = context.next?.objectRef || context.next?.pageRef
+    const task = taskHint(scoped ? { goal: context.next?.goal, clarification: context.next?.clarification } : context.next, text)
     const changes = saved.document.components.flatMap((item) => {
         const before = draft.components.find(({ id }) => id === item.id)
         const view = subviewOf(item)
@@ -72,17 +76,18 @@ function rememberEdit(edit: Edit, recentView: ReturnType<typeof changedSubview>,
         return []
     })
     const hint = changes.length ? task + "\n上次实际保存：" + changes.join("，") : task
-    const recent = recordEdit(draft, saved, context.next?.objectRef ? undefined : context.recent)
-    context.committed(scope(saved.id, saved.revision), hint.length <= 8000 ? hint : text, recent)
+    const recent = recordEdit(draft, saved, scoped ? undefined : context.recent)
+    const previousInstruction = (scoped && !context.next?.goal) || document.queries.some(q => q.sql)
+        ? undefined : hint.length <= MAX_ASSISTANT_INSTRUCTION ? hint : task
+    context.committed(scope(saved.id, saved.revision), previousInstruction, recent)
 }
 
 function applyEdit(edit: Edit, recentView: ReturnType<typeof changedSubview>) {
     const {
-        candidate: { document }, draft, context, workspaceId, revision, target, display, styles,
+        candidate: { document }, draft, workspaceId, revision, target, display, styles,
         client, setMessages, setLiveDraft, onApply, clearSubmitted,
     } = edit
     const view = subviewOf(recentView)
-    context.clear()
     if (display && display.action !== "mixed") {
         const readScope = workspaceId && revision !== undefined
             ? { kind: "saved", version: { id: workspaceId, revision } }
@@ -96,15 +101,21 @@ function applyEdit(edit: Edit, recentView: ReturnType<typeof changedSubview>) {
         }
     }
     setLiveDraft(true)
-    const changed = onApply(document, saved => rememberEdit(edit, recentView, saved))
+    const changed = onApply(document, saved => {
+        rememberEdit(edit, recentView, saved)
+        if (display || styles.length) return
+        const feedback = view ? `已更新「${document.components.find(c => c.id === view.ownerId)?.title}」的明细。点击${view.event === "point" ? "图表数据点" : "查看明细"}即可打开${view.mode === "drawer" ? "侧边栏" : "弹窗"}。`
+            : target && draft.components.some(item => item.id === target.id && item.type === "count")
+                ? selectedCountFeedback(draft, document, target.id) : "修改已保存。"
+        setMessages(current => {
+            const next = [...current]
+            if (edit.answer.blocks.length) next.push({ role: "assistant", reply: edit.answer })
+            next.push({ role: "assistant", text: feedback })
+            return next
+        })
+    })
     clearSubmitted()
-    if (changed && (display || styles.length)) return
-    const feedback = !changed
-        ? "工作台配置没有变化。"
-        : view ? `已更新「${document.components.find(c => c.id === view.ownerId)?.title}」的明细。点击${view.event === "point" ? "图表数据点" : "查看明细"}即可打开${view.mode === "drawer" ? "侧边栏" : "弹窗"}。`
-        : target && draft.components.some(item => item.id === target.id && item.type === "count")
-            ? selectedCountFeedback(draft, document, target.id) : "修改已应用。"
-    setMessages((current) => [...current, { role: "assistant", text: feedback }])
+    if (!changed) setMessages(current => [...current, { role: "assistant", text: "工作台配置没有变化。" }])
 }
 
 export function reviewAssistantEdit(edit: Edit) {
@@ -112,7 +123,7 @@ export function reviewAssistantEdit(edit: Edit) {
     const { document } = candidate
     const recentView = changedSubview(draft, document)
     const apply = () => applyEdit(edit, recentView)
-    const reviewStyle = styles.length > 0 && !candidate.styleConfirmed && !display
+    const reviewStyle = styles.length > 0 && !display
     const last = context.recent?.turns[0]
     const leaving = last?.length === 1 && last[0]?.subviewId && leavesSubview(draft, document, last[0].subviewId)
     if (leaving || reviewStyle || display?.action === "mixed" || requiresBindingReview(draft, document)) {

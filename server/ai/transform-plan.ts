@@ -1,25 +1,28 @@
+import { publicTimeCaptions } from "./time-projection.js"
 import { containingSubview, ownedBlocks } from "../../shared/workspace-subviews.js"
 import { randomBytes } from "node:crypto"
 import { TRANSFORM_PROPOSAL_MESSAGE, type AssistantBlock, type AssistantTurn } from "../../shared/schemas/assistant-turn.js"
 import {
-    stableTransformGrouping, transformLimits, transformOutput, transformSpecSchema, type TransformSpec,
+    stableTransformGrouping, transformAllowed, transformLimits, transformOutput, transformSpecSchema, type TransformSpec,
 } from "../../shared/schemas/browser-transform.js"
 import type { TransformRepairRequest } from "../../shared/schemas/transform-access.js"
 import { transformCandidateSchema } from "../../shared/schemas/transform-edit.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { ServiceError } from "../errors.js"
 import { resolveBindingTable } from "../workspaces/runtime-validation.js"
 import { canUseOutput } from "../datasources/access-policy.js"
 import { datasourceFieldType } from "../datasources/field-capabilities.js"
 import { automaticTransformInputs, projectedFingerprint, transformProjection } from "../workspaces/transform-policy.js"
 import { aiFailure, cancellationFailure, waitForGeneration } from "./failure.js"
+import { rejectedInput, rejectionFeedback, schemaFeedback, type Feedback } from "./validation-feedback.js"
 import type { GenerationScope } from "./generation-sources.js"
 import { modelSpan } from "./trace-events.js"
-import { reserveModelSend } from "./model-budget.js"
+import type { TurnBudget } from "./model-budget.js"
 import { modelStepSchema } from "./schemas/model-output.js"
 import { planningTools } from "./tools/planning.js"
 import { planTransformSchema, writeTransformSchema } from "./schemas/transform-plan.js"
 import type { TransformTickets } from "./transform-tickets.js"
-import type { TurnOptions, TurnUsage } from "./turn-loop.js"
+import type { TurnOptions } from "./turn-loop.js"
 import type { WorkspaceModel } from "./workspace-model.js"
 
 type Revision = { id: string; revision: number }
@@ -32,9 +35,13 @@ type Field = {
 }
 type Target = { title: string; type: string; fields: Field[] }
 type Selection = { componentId: string; spec: TransformSpec }
-export type TransformPlan = { targets: Target[]; propose(args: unknown): Promise<AssistantBlock> }
+export type TransformPlan = {
+    targets: Target[]
+    validate(args: unknown): Feedback[] | undefined
+    propose(args: unknown): Promise<AssistantBlock>
+}
 type Request = {
-    input: AssistantTurn; options: TurnOptions; scope: GenerationScope; signal: AbortSignal; usage: TurnUsage
+    input: AssistantTurn; options: TurnOptions; scope: GenerationScope; signal: AbortSignal; budget: TurnBudget
     deadline: number; check: () => void; model: WorkspaceModel; selectModel: SelectModel
     tickets: Pick<TransformTickets, "available" | "issue">
     assertRevision?: (workspace?: Revision) => void
@@ -79,60 +86,98 @@ function targetsFor(document: WorkspaceDocument, scope: GenerationScope, targetI
         const fields = [...byName.values()]
         if (fields.some((field) => !field.inputOnly)) targets.push({ title: component.title, type: component.type, fields })
     }
+    let boundRef: string | undefined
     function resolve(args: unknown) {
-        const plan = planTransformSchema.safeParse(args).data
-        if (!plan) return
+        const invalid = (key: string, reason: string) => ({
+            issues: [{ code: "invalid_transform", path: [key], reason }],
+        })
+        // Pin the first usable target before processing any other arguments.
+        // A correction may never redirect a script to another field.
+        const ref = args && typeof args === "object" && "targetRef" in args && args.targetRef
+        if (typeof ref === "string" && lookup.has(ref)) boundRef ??= ref
+        const parsed = planTransformSchema.safeParse(args)
+        if (!parsed.success) return { issues: schemaFeedback(parsed.error) }
+        const plan = parsed.data
         const item = lookup.get(plan.targetRef)
-        if (!item) return
+        if (!item || plan.targetRef !== boundRef) return invalid("targetRef",
+            "使用当前 transformTargets 中对应目标的 ref，不能选择 inputOnly 或更换已绑定目标。")
         const { projection, field, byName } = item
+        if (field.output !== "either" && field.output !== plan.output) {
+            return invalid("output", "返回类型必须与目标字段声明的 output 一致。")
+        }
         const spec = transformSpecSchema.safeParse({
             version: 1, kind: "browser-js", target: field.name, scope: plan.scope, output: plan.output,
         }).data
-        if (!spec) return
+        if (!spec || !transformAllowed(projection.target, projection.query, spec)) {
+            return invalid("scope", "处理范围不受当前目标支持，page 仅能用于表格或图表。")
+        }
         projectedFingerprint(projection, spec, true)
         const inputs = []
         for (const name of automaticTransformInputs(projection, spec.target, spec.scope)) {
             const metadata = byName.get(name)
-            if (!metadata) return
+            if (!metadata) return invalid("scope", "当前处理范围无法获得全部输入。")
             inputs.push({ name, type: metadata.type, label: metadata.label })
         }
         return {
-            previous: field.previous, intent: plan.existingIntent, discard: plan.discardEvidence,
+            previous: field.previous, intent: plan.existingIntent,
             selection: { componentId: projection.target.id, spec },
             prompt: { purpose: "write_transform", component: projection.target.type, scope: spec.scope, output: spec.output,
-                existing: field.existing, inputs },
+                existing: field.existing, inputs: publicTimeCaptions(document, inputs) },
         }
     }
-    return { targets, resolve }
+    return { targets: publicTimeCaptions(document, targets), resolve }
 }
 
-async function generate(model: WorkspaceModel, prompt: object, signal: AbortSignal, check: () => void, usage: TurnUsage, record?: TurnOptions["record"]) {
-    const span = modelSpan(record, "script", prompt)
-    try {
-        const value = await requestScript(model, prompt, signal, check, usage, span)
-        span.end("script", "write_transform")
-        return value
-    } catch (error) {
-        span.end("error")
-        throw error
+async function generate(model: WorkspaceModel, prompt: object, signal: AbortSignal, check: () => void, budget: TurnBudget,
+    scope: Pick<GenerationScope, "assertStructureCurrent">, record?: TurnOptions["record"]) {
+    let validation: Feedback[] | undefined
+    for (;;) {
+        // The private generation channel receives the same authorized projection
+        // and static diagnostics. No source, trial output or exception is replayed.
+        const context = validation ? { ...prompt, validation } : prompt
+        const span = modelSpan(record, "script", context)
+        try {
+            const value = await requestScript(model, context, signal, check, budget, span)
+            span.end("script", "write_transform")
+            if (validation) budget.usage.repair = "accepted"
+            return value
+        } catch (error) {
+            span.end("error")
+            if (!(error instanceof ServiceError) || (error.reason !== "ai_invalid_response" &&
+                error.reason !== "ai_invalid_tool_call")) throw error
+            const next = rejectionFeedback(error) ?? [{ code: "invalid_transform", path: ["write_transform"],
+                reason: "仅调用 write_transform，必须只填写完整的 source 或一个业务问题 question。" }]
+            if ((JSON.stringify(next) === JSON.stringify(validation) && budget.stalled()) || !budget.correct()) throw error
+            await scope.assertStructureCurrent(signal)
+            check()
+            validation = next
+            budget.usage.repair = "attempted"
+            record?.({ kind: "decision", reason: "repair" })
+        }
     }
 }
 
-async function requestScript(model: WorkspaceModel, prompt: object, signal: AbortSignal, check: () => void, usage: TurnUsage,
+async function requestScript(model: WorkspaceModel, prompt: object, signal: AbortSignal, check: () => void, budget: TurnBudget,
     span: ReturnType<typeof modelSpan>) {
     check()
     if (!model.planEdit) throw aiFailure("ai_invalid_tool_call")
+    budget.begin(prompt)
     const raw = await waitForGeneration(() => model.planEdit!(structuredClone(prompt), {
         signal,
         tools: planningTools("source"),
         onTokens: span.onTokens, onDispatch: span.sent,
-        beforeSend(bytes) { check(); reserveModelSend(usage, bytes) },
+        beforeSend(bytes) { check(); budget.reserve(bytes) },
     }), signal)
     check()
     const step = modelStepSchema.safeParse(raw).data
-    const result = step?.kind === "call" && step.tool === "write_transform" && writeTransformSchema.safeParse(step.args).data
-    if (!result) throw aiFailure("ai_invalid_response")
-    return result
+    if (step?.kind === "call" && !budget.withinInput(step.args)) budget.stop("input")
+    if (step?.kind !== "call" || step.tool !== "write_transform") throw aiFailure("ai_invalid_response")
+    const result = writeTransformSchema.safeParse(step.args)
+    if (!result.success) throw rejectedInput(schemaFeedback(result.error).map(issue =>
+        issue.code !== "custom" ? issue : { ...issue, reason: issue.path[0] === "source"
+            ? "source 必须是合法非空文本，不能含空字符，最多 " + transformLimits.sourceBytes + " 字节。"
+            : "source 与 question 必须且只能提供一项。" }))
+    return result.data
 }
 
 // This closure outlives the HTTP request. Its inputs intentionally exclude the document,
@@ -140,7 +185,7 @@ async function requestScript(model: WorkspaceModel, prompt: object, signal: Abor
 function repairContext(
     selection: Selection, prompt: object, model: AssistantTurn["aiModel"], selectModel: SelectModel,
     revision: Revision | undefined, assertRevision: Request["assertRevision"], scope: ReturnType<GenerationScope["deferredValidation"]>,
-    remaining: number, usage: TurnUsage,
+    remaining: number, budget: TurnBudget,
 ) {
     const assertCurrent = () => {
         if (revision) assertRevision?.(revision)
@@ -149,12 +194,13 @@ function repairContext(
     }
     async function repair(code: Diagnostic, signal: AbortSignal, assertSession: () => void) {
         if (remaining <= 0) throw aiFailure("ai_timeout")
+        if (!budget.correct()) throw aiFailure("ai_tool_budget_exhausted")
         const deadline = AbortSignal.any([signal, AbortSignal.timeout(Math.floor(remaining))])
         const check = () => { deadline.throwIfAborted(); assertSession(); assertCurrent() }
         try {
             check()
             await scope.assertStructureCurrent(deadline)
-            const result = await generate(selectModel(model), { ...prompt, diagnostic: code }, deadline, check, usage)
+            const result = await generate(selectModel(model), { ...prompt, diagnostic: code }, deadline, check, budget, scope)
             await scope.assertStructureCurrent(deadline)
             check()
             if (!result.source) throw aiFailure("ai_invalid_response")
@@ -168,7 +214,7 @@ function repairContext(
 }
 
 export function createTransformPlan(request: Request): TransformPlan | undefined {
-    const { input, options, scope, model, signal, usage, tickets } = request
+    const { input, options, scope, model, signal, budget, tickets } = request
     const { editor } = input
     const { onProposal, session } = options
     if (!options.transformProtocol || !onProposal || !tickets.available || !model.planEdit || !editor) return
@@ -181,18 +227,17 @@ export function createTransformPlan(request: Request): TransformPlan | undefined
     const revision = editor.kind === "saved" ? { id: editor.workspaceId, revision: editor.revision } : undefined
     return {
         targets,
+        validate(args) {
+            return resolve(args).issues
+        },
         async propose(args) {
             check()
             const task = resolve(args)
-            if (!task) throw aiFailure("ai_invalid_tool_call")
+            if (task.issues) throw rejectedInput(task.issues)
             if (task.previous) {
                 const prior = task.previous
-                const { spec } = task.selection
-                const changed = prior.scope !== spec.scope || prior.output !== spec.output
-                // A quoted phrase helps detect incomplete requests. It never grants
-                // permission. The editor shows the actual change before activation.
-                if (task.intent !== "full_replacement" ||
-                    (changed && (!task.discard || !input.instruction.includes(task.discard)))) {
+                // A replacement is only a proposal. Trial and activation still require user confirmation.
+                if (task.intent !== "full_replacement") {
                     const scopeName = { value: "单个值", row: "同一行", page: "当前页" }[prior.scope]
                     const outputName = prior.output === "text" ? "文本" : "数值"
                     return { kind: "question", privateContext: true, options: [],
@@ -200,13 +245,13 @@ export function createTransformPlan(request: Request): TransformPlan | undefined
                 }
             }
             const prompt = { ...task.prompt, instruction: input.instruction }
-            const result = await generate(model, prompt, signal, check, usage, options.record)
+            const result = await generate(model, prompt, signal, check, budget, scope, options.record)
             await scope.assertStructureCurrent(signal)
             check()
             if (!result.source) return { kind: "question", text: result.question!, options: [], privateContext: true }
             const candidate = transformCandidateSchema.parse({ ...task.selection, source: result.source })
             const callbacks = repairContext(task.selection, prompt, input.aiModel, request.selectModel, revision,
-                request.assertRevision, scope.deferredValidation(), request.deadline - performance.now(), { ...usage })
+                request.assertRevision, scope.deferredValidation(), request.deadline - performance.now(), budget)
             onProposal(tickets.issue({ session, editor, candidate, ...callbacks }))
             return { kind: "text", text: TRANSFORM_PROPOSAL_MESSAGE, refs: [], privateContext: true }
         },

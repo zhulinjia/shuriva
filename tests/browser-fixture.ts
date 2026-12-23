@@ -15,6 +15,7 @@ import { fixtureServiceId, seedModelService } from "./fixtures/model-service.js"
 import { AiSettingsStore } from "../server/ai/config-store.js"
 import { relatedStep } from "./fixtures/related-assistant.js"
 import { analyticsStep } from "./fixtures/analytics-assistant.js"
+import { orderPeriodModel, seedPeriodOrders } from "./fixtures/order-periods.js"
 import { chatToolReply } from "./fixtures/chat-tool-reply.js"
 import { seedStoreOrders, storeOrderWorkspace } from "./fixtures/store-orders.js"
 import { browserApiResponse, browserApiStep } from "./fixtures/api-browser.js"
@@ -31,7 +32,8 @@ else delete process.env.SHURIVA_BROWSER_TRANSFORMS_AI
 const dir = resolve(process.env.SHURIVA_BROWSER_FIXTURE_DIR)
 // Time rules are resolved on the server. Keep these isolated charts on the same test calendar as their pages.
 const scenario = process.env.SHURIVA_BROWSER_SCENARIO
-if (scenario === "chart-workflow.browser.js" || scenario === "chart-settings.browser.js" || scenario === "chart-analysis.browser.js") {
+const periodModel = scenario === "order-periods.browser.js" ? orderPeriodModel() : undefined
+if (periodModel || scenario === "chart-workflow.browser.js" || scenario === "chart-settings.browser.js" || scenario === "chart-analysis.browser.js") {
     mock.timers.enable({ apis: ["Date"], now: new Date(scenario === "chart-workflow.browser.js" ? "2025-01-09T12:00:00" : "2026-05-03T12:00:00") })
 }
 const path = join(dir, "records.sqlite")
@@ -85,6 +87,7 @@ if (process.env.SHURIVA_BROWSER_SCENARIO === "assistant-subview.browser.js") {
     ordersDb.exec("UPDATE orders SET placed_day = '2026-06-09' WHERE id = 10")
 }
 seedStoreOrders(ordersDb)
+if (periodModel) seedPeriodOrders(ordersDb)
 ordersDb.close()
 const metadataPath = join(dir, "metadata-sample.sqlite")
 if (!existsSync(metadataPath)) {
@@ -210,6 +213,7 @@ const provider = createServer((request, response) => {
         }
         const context = JSON.parse(input.messages[1]!.content) as {
             purpose?: string
+            toolCatalog?: { name: string }[]
             targets?: { index: number; table: string; field?: string }[]
             transformTargets?: { title: string; fields: { name: string; ref: string }[] }[]
             inputs?: { name: string }[]
@@ -219,6 +223,7 @@ const provider = createServer((request, response) => {
             invalidPlan?: string
             groups?: { fields: { field: string; ref: string }[] }[]
             instruction: string
+            dialogue?: { user?: string; assistant?: string; draft?: boolean }[]
             goal?: string
             sources: { id: string; name: string }[]
             clarification?: string
@@ -248,6 +253,11 @@ const provider = createServer((request, response) => {
             return
         }
         generationRequests++
+        if (periodModel) {
+            const reply = periodModel.reply(context, body)
+            response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply))
+            return
+        }
         if (providerOffline) {
             response.writeHead(503).end()
             return
@@ -256,13 +266,57 @@ const provider = createServer((request, response) => {
             response.writeHead(200, { "content-type": "application/json" })
             response.end(JSON.stringify(chatToolReply(action, "assistant_step")))
         }
-        const call = (tool: string, args: unknown) => step({ kind: "call", tool, args })
+        const call = (tool: string, args: unknown) => {
+            // Request the component contract before generating a complex draft.
+            // A correction remains limited to its own advertised tools.
+            if (tool === "propose_workspace" && context.toolCatalog?.some(t => t.name === "list_workspace_capabilities") &&
+                !context.toolCatalog.some(t => t.name === tool) && !context.results.some(r => r.tool === "list_workspace_capabilities")) {
+                return step({ kind: "call", tool: "list_workspace_capabilities", args: { category: "component" } })
+            }
+            return step({ kind: "call", tool, args })
+        }
+        if (scenario === "assistant-controls.browser.js") {
+            const create = "查看订单明细，可以搜索订单号和编号"
+            const edit = "再加一个订单状态筛选，保留原来的搜索"
+            if (/SO-\d{2}/u.test(input.messages[1]!.content)) throw new Error("Order rows reached the model")
+            if (context.purpose === "edit_plan") {
+                return call("plan_workspace", { actions: [{ kind: "update", targetId: "list", aspect: "controls" }] })
+            }
+            const target = { sourceId: context.sources[0]?.id, tableName: "orders" }
+            const search = [
+                { field: "reference", intent: "search", label: "搜索订单号" },
+                { field: "id", intent: "search", label: "搜索编号" },
+            ]
+            if (context.instruction === edit && !context.results.length) return call("describe_workspace", {})
+            if (!context.results.some(item => item.tool === "describe_dataset")) return call("describe_dataset", target)
+            if (context.instruction === create) {
+                return call("query_dataset", {
+                    ...target, mode: "rows", fields: ["id", "reference", "status"], title: "订单明细",
+                    orderBy: { field: "id", direction: "asc" }, limit: 20, controls: search,
+                })
+            }
+            if (context.instruction !== edit || !context.dialogue?.some(turn => turn.user === create && turn.draft)) {
+                throw new Error("Expected the order search request in the editor")
+            }
+            return call("propose_workspace", {
+                mode: "operations", presentation: "live", candidate: { operations: [{
+                    type: "component.update", componentId: "list", changes: {
+                        controls: [
+                            { field: "reference", operator: "contains", label: "搜索订单号" },
+                            { field: "id", operator: "eq", label: "搜索编号" },
+                            { field: "status", intent: "filter", label: "订单状态" },
+                        ],
+                    },
+                }] },
+            })
+        }
         if (apiAssistant) {
             if (/fixture-api|secretCode|row-only|private-value|upstream-private|"api":\{"revision"/.test(input.messages[1]!.content)) {
                 response.writeHead(400).end()
                 return
             }
-            return step(browserApiStep(context))
+            const action = browserApiStep(context)
+            return "tool" in action ? call(action.tool, action.args) : step(action)
         }
         if (transformAI) {
             // Keep only operation names. Never copy actual model inputs into test logs.
@@ -400,6 +454,14 @@ const provider = createServer((request, response) => {
         const propose = (candidate: unknown, mode = context.current ? "replace" : "create") =>
             call("propose_workspace", { mode, candidate })
         const latest = context.results.at(-1)
+        if (context.instruction === "统计去重人数，给我两种口径") {
+            return step({ kind: "finish", blocks: [{ kind: "text", text: "可以只看已支付订单，也可以按全部订单去重。", refs: [] }] })
+        }
+        if (context.instruction === "核对本页统计口径") {
+            const remembered = context.dialogue?.some(t => t.user === "统计去重人数，给我两种口径" &&
+                t.assistant?.includes("按全部订单去重")) && context.dialogue.some(t => t.user === "第二种，创建记录工作台" && t.draft)
+            return step({ kind: "finish", blocks: [{ kind: "text", text: remembered ? "全部订单，人数去重。" : "没有先前的统计口径。", refs: [] }] })
+        }
         // Scripted turns for the isolated browser scenarios only.
         const related = relatedStep(context)
         if (related) return step(related)
@@ -455,13 +517,14 @@ const provider = createServer((request, response) => {
                 components: [{ type: "table", title: "记录明细", layout: { width: "private-invalid-width" } }],
             })
         }
-        if (context.instruction === "尝试补齐记录标题" || context.instruction === "连续两次缺少记录标题") {
+        if (context.instruction === "尝试补齐记录标题" || context.instruction === "连续缺少记录标题") {
             const datasourceId = context.sources[0]?.id
+            if (context.toolCatalog?.length === 1 && context.toolCatalog[0]?.name === "replan") return call("replan", {})
             const marker = "fixture-rejected-candidate-never-replay"
             const mismatch = () => step({ kind: "finish", blocks: [{ kind: "text", text: "修正协议不符合预期。", refs: [] }] })
             if (body.includes(marker)) return mismatch()
             if (latest?.tool === "propose_workspace") {
-                if (latest.ref !== "r3") return mismatch()
+                if (latest.ref !== "r4") return mismatch()
                 return step({ kind: "finish", blocks: [{ kind: "draft", ref: latest.ref }] })
             }
             if (!latest && !context.repair) return call("describe_dataset", { sourceId: datasourceId, tableName: "records" })
@@ -613,7 +676,8 @@ const provider = createServer((request, response) => {
             return
         }
         if (context.instruction.includes("门店订单")) {
-            propose(storeOrderWorkspace(datasourceId))
+            call("propose_workspace", { mode: "create", candidate: storeOrderWorkspace(datasourceId),
+            })
             return
         }
         if (context.instruction.includes("订单") && /告警|阈值/.test(context.instruction)) {
@@ -721,7 +785,7 @@ if (
     (configuredAi.provider === "custom" && configuredAi.defaultModel === "test-model" && configuredAi.apiKey === "test-only-key")
 ) {
     seedModelService(storage, {
-        provider: "custom",
+        provider: periodModel ? "deepseek" : "custom",
         revision: configuredAi?.revision ?? 0,
         baseUrl: `http://127.0.0.1:${address.port}/v1`,
         model: "test-model",
@@ -765,6 +829,7 @@ for (const operation of ["revoke", "restore"]) {
     })
 }
 app.get("/test-info", async () => ({ path, metadataPath, catalogPath, paymentPath, relatedPath, unexpectedRequests,
+    ...(periodModel && { requestBytes: periodModel.requestBytes }),
     ...(localApi && { dispatched }),
     provider: `http://127.0.0.1:${address.port}/v1`, generationRequests, ...(transformAI && { transformSteps }) }))
 const url = await listenForBrowser(options => app.listen(options))

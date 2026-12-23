@@ -7,7 +7,7 @@ import { editPlanSchema } from "../../server/ai/schemas/edit-plan.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const sources = {
@@ -86,6 +86,6 @@ test("a second view cannot replace the table, alter its query or bind a copied q
 
 test("table addView requires explicit axes bound to the retained SQL output", async () => {
     for (const invalid of [{ ...chart, yField: undefined }, { ...chart, yField: "amount" }, { ...chart, xField: "day" }]) {
-        await assert.rejects(run(invalid), { reason: "ai_invalid_workspace" })
+        assertClarification(await run(invalid))
     }
 })

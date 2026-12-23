@@ -3,13 +3,13 @@ import { updateProperties } from "../../shared/schemas/workspace-blocks/capabili
 import { sameComponentUpdate } from "../workspaces/editing/structure.js"
 import { workspaceOperationsSchema } from "../workspaces/editing/schemas/operations.js"
 import { mergeInsertion } from "../workspaces/editing/insertion.js"
-import { unconfirmedChartValues } from "./chart-config.js"
+import { validateRetainedValues } from "./chart-config.js"
 import type { ActionReference } from "../../shared/schemas/action-binding.js"
 import { WORKSPACE_DOCUMENT_VERSION, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import type { AssistantBlock } from "../../shared/schemas/assistant-turn.js"
 import { getWorkspaceComponentBinding } from "../workspaces/runtime-validation.js"
 import type { BindingEvidence } from "./binding-evidence.js"
-import { checkDraft, unconfirmedQueryValue, type DraftRequest } from "./draft-validation.js"
+import { checkDraft, unconfirmedSql, type DraftRequest } from "./draft-validation.js"
 import type { GenerationScope } from "./generation-sources.js"
 import type { Proposal } from "./schemas/workspace-tool-input.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
@@ -156,7 +156,7 @@ export function validateCandidate(context: Context, proposal: Proposal, probe = 
     const create = mode === "create"
     const plannedCounts = plan?.actions.flatMap(action =>
         action.kind === "update" && action.aspect === "countFilters" ? [action.targetId] : [])
-    const checked = checkDraft(
+    const validation = checkDraft(
         prepared.document,
         create ? redactFilters(undefined) : protectedDraft,
         scope.bindings,
@@ -165,7 +165,13 @@ export function validateCandidate(context: Context, proposal: Proposal, probe = 
         target,
         !create && !insertion && !remainder && plannedCounts?.length === 1 ? plannedCounts[0] : undefined,
     )
-    if ("issues" in checked) return checked.issues
+    // A protected change remains blocked. Verify all proposed bindings and
+    // literals first so normal repair happens before the user is asked.
+    let checked
+    if ("issues" in validation) {
+        if (!validation.pending) return validation.issues
+        checked = validation.pending
+    } else checked = validation
     const document = restoreBindings(checked.document, mode, current, references, scope)
     if (Array.isArray(document)) return document
     if (!insertion && (mode === "replace" || target?.type === "structure") && editor.original && losesParentConstraint(editor.original, document)) {
@@ -174,9 +180,10 @@ export function validateCandidate(context: Context, proposal: Proposal, probe = 
     const retained = create || insertion ? undefined : editor.original
     const issues = verifyEvidence(context, document, create ? null : current, proposal, previous, retained)
     if (issues) return issues
-    const question = unconfirmedChartValues(document, retained ?? null, request, plan) ??
-        unconfirmedQueryValue(checked.proposed, protectedDraft.values, scope.bindings, request, count?.component.id)
+    const question = validateRetainedValues(document, retained ?? null) ??
+        unconfirmedSql(checked.proposed, protectedDraft.values, scope.bindings)
     if (question) return clarify(question, target, probe)
+    if ("issues" in validation) return validation.issues
     const result = insertion ? mergeInsertion(remainder ?? editor.original, document, insertion.placement)
         : !create && remainder ? restoreUntouched(remainder, document) : document
     if (!result) return invalidTarget()

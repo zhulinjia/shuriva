@@ -1,7 +1,7 @@
 import { assistantToolEventSchema, type AssistantDiagnostics } from "../../shared/schemas/assistant-diagnostics.js"
 import { assistantErrorSchema } from "../../shared/schemas/assistant-error.js"
-import type { AssistantTurn, AssistantResponse } from "../../shared/schemas/assistant-turn.js"
-import { TurnTrace, type TraceSink } from "./turn-trace.js"
+import { taskBlocker, type AssistantTurn, type AssistantResponse } from "../../shared/schemas/assistant-turn.js"
+import { TurnTrace, type TraceSink, type TraceWriter } from "./turn-trace.js"
 import { traceFailure } from "./trace-events.js"
 import type { TurnUsage } from "./turn-loop.js"
 import type { WorkspaceToolEvent } from "./tools/types.js"
@@ -35,13 +35,25 @@ export class TurnDiagnostics {
         const save: TraceSink = report => this.save(report, draft)
         const timeline = new TurnTrace(input, traceId, input.conversationId)
         let counters: TurnUsage | undefined
+        let lastDecision: string | undefined
+        const record: TraceWriter = event => {
+            if (event.kind === "decision") lastDecision = event.reason
+            timeline.record(event)
+        }
         return {
-            record: timeline.record,
+            record,
             usage(usage: TurnUsage) { counters = usage },
-            complete: ({ blocks, proposal }: AssistantResponse) => {
+            complete: ({ blocks, proposal }: AssistantResponse): "blocked" | "question" | "succeeded" => {
+                const reason = taskBlocker(blocks)
+                if (reason) {
+                    if (reason !== lastDecision) record({ kind: "decision", reason })
+                    timeline.finish(save, "blocked", counters)
+                    return "blocked"
+                }
                 const outcome = blocks.some(b => b.kind === "question") ? "question" : blocks.some(b => b.kind === "draft") ? "draft"
                     : proposal || blocks.some(b => b.kind === "sql" || (b.kind === "text" && b.ruleProposal)) ? "proposal" : "answer"
                 timeline.finish(save, outcome, counters)
+                return outcome === "question" ? "question" : "succeeded"
             },
             fail: (state: "cancelled" | "failed", error: unknown) => {
                 timeline.finish(save, state, counters, state === "failed" ? traceFailure(error) : undefined)

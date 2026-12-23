@@ -48,12 +48,12 @@ export function describeSubview(document: WorkspaceDocument, ownerId: string) {
 type ViewHint = { ownerId: string; fields?: string[]; columns?: ReturnType<typeof publicColumns> }
 
 // Compact the disposable projection only. Never send a partial list of fields as if it were complete.
-export function fitSubviewContext(plan: { components: { subview?: ViewHint | null }[] }, focus?: string) {
+export function fitSubviewContext(plan: { components: { subview?: ViewHint | null }[] }, focus?: string, planBytes = PLAN_BYTES) {
     const views = plan.components.flatMap(item => item.subview ? [item.subview] : [])
     if (!views.length) return
     const bytes = (value: object) => Buffer.byteLength(JSON.stringify(value))
     let size = bytes(plan)
-    if (size <= PLAN_BYTES) return
+    if (size <= planBytes) return
     const others = views.filter(v => v.ownerId !== focus)
     const selected = views.filter(v => v.ownerId === focus)
     for (const group of [others, selected]) {
@@ -66,7 +66,7 @@ export function fitSubviewContext(plan: { components: { subview?: ViewHint | nul
                 } else if (part === "columns") delete view.columns
                 else delete view.fields
                 size += bytes(view) - before
-                if (size <= PLAN_BYTES) return
+                if (size <= planBytes) return
             }
         }
     }
@@ -123,8 +123,9 @@ async function columnPatches(table: Table, fields: string[], action: ColumnActio
     const patches = new Map(action.columns?.map(column => [column.field, column]))
     if (action.columns?.some(c => !fields.includes(c.field))) return
     if (action.language === "zh") {
-        const labels = new Map(table.columns?.map(c => [c.field, c.label]))
-        const pending = fields.filter(field => !/\p{Script=Han}/u.test(patches.get(field)?.label ?? labels.get(field) ?? field))
+        // Only an explicit label in this plan can fill a slot. Do not infer
+        // the language of output keys or send previous private captions.
+        const pending = fields.filter(field => !patches.get(field)?.label)
             .map((field, index) => ({ field, ref: "f" + (index + 1) }))
         if (pending.length) {
             const prompt = { purpose: table.subview ? "subview_labels" : "table_labels", language: "zh", groups: [{ fields: pending }] }

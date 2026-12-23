@@ -1,7 +1,8 @@
 import type { GenerationSources } from "../../server/ai/generation-sources.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { randomUUID } from "node:crypto"
-import type { AssistantTurn } from "../../shared/schemas/assistant-turn.js"
+import assert from "node:assert/strict"
+import type { AssistantBlock, AssistantTurn } from "../../shared/schemas/assistant-turn.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 
 type Task = { instruction: string; datasourceIds: string[]; current?: WorkspaceDocument; targetComponentId?: string }
@@ -17,6 +18,14 @@ export function assistantInput(
 }
 export const turnOptions = { session: "test-session", assertCurrent() {} }
 
+export function assertClarification(blocks: AssistantBlock[]) {
+    assert.equal(blocks.length, 1)
+    const [question] = blocks
+    assert.ok(question?.kind === "question" && question.choicesRef && question.text.trim())
+    assert.doesNotMatch(question.text, /ai_invalid_|ai_query_|ai_tool_/)
+    return question
+}
+
 export function toolCall(tool: string, args: object) {
     return { kind: "call", tool, args }
 }
@@ -26,7 +35,7 @@ export function finishDraft(ref: string) {
     return { kind: "finish", blocks: [{ kind: "draft", ref }] }
 }
 
-export async function scriptedDraft(
+export async function scriptedTurn(
     sources: GenerationSources,
     task: Task,
     mode: "create" | "replace" | "operations" | "count",
@@ -43,8 +52,16 @@ export async function scriptedDraft(
             return toolCall("propose_workspace", { mode, candidate: output(last?.data) })
         },
     }))
-    const blocks = await assistant.turn(assistantInput(task), turnOptions)
+    return assistant.turn(assistantInput(task), turnOptions)
+}
+
+export async function scriptedDraft(...params: Parameters<typeof scriptedTurn>) {
+    return assertDraft(await scriptedTurn(...params))
+}
+
+export function assertDraft(blocks: AssistantBlock[]) {
     const draft = blocks.find((block) => block.kind === "draft")
-    if (!draft) throw new Error("Expected a validated draft")
+    assert.ok(draft, "Expected a validated draft")
+    assert.equal(draft.document.version, 2)
     return draft.document
 }

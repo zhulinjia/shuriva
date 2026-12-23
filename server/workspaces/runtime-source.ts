@@ -3,7 +3,7 @@ import { hasAccessPolicy } from "../../shared/schemas/source-access.js"
 import { validationAccess } from "../datasources/access-policy.js"
 import { metricBinding } from "../datasources/business-metric.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { buildAiMetadata, completeKeyTables } from "../datasources/ai-metadata.js"
+import { bindingTables, buildAiMetadata, completeKeyTables } from "../datasources/ai-metadata.js"
 import { getQueryRelations } from "../datasources/query.js"
 import type { DatasourceService } from "../datasources/service.js"
 import { ServiceError } from "../errors.js"
@@ -38,7 +38,7 @@ export function bindingMetadata(source: ReadSource, scoped: boolean, requireComp
         schema.preferences.aiScope.excludedTables?.length || schema.preferences.aiScope.excluded?.length || hasAccessPolicy(schema.preferences.access))
         ? buildAiMetadata(schema, schema.preferences, source.engine, id)
         : undefined
-    const tables = restricted?.tables ?? schema.tables
+    const tables = restricted ? bindingTables(schema.tables, restricted.tables) : schema.tables
     const relations = restricted?.relations ?? getQueryRelations(schema.tables, schema.preferences.relations, source.engine, id)
     const reservedLookupNames = restricted && new Map(schema.tables.map((table) => [
         table.name, new Set(table.columns.map(({ name }) => name.toLowerCase())),

@@ -26,6 +26,8 @@ export function TableHeaderTools({
     const visible = layout.visible
     const page = { fullPage, rows: fullPage ? result.rows : [], selected: selection.selected, visibleFields: visible.map(column => column.field) }
     const searchable = visible.map(c => c.field).filter(field => !result.disabledFields?.filter.includes(field))
+    const hints = new Map(result.filterOptions?.map(option => [option.field, option]))
+    const filterColumns = layout.columns.map(c => ({ ...c, filter: hints.get(c.field) }))
     return (
         <div className="@container/table-header flex flex-wrap items-center gap-1.5 border-b px-3 py-2 max-[540px]:px-2">
             <div className="min-w-0 flex-1">
@@ -47,7 +49,7 @@ export function TableHeaderTools({
                         if (view && !views.some((item) => item.name === view.name)) state.selectView()
                         commitTable({ ...component, views: views.length ? views : undefined })
                     })} />
-                {!!searchable.length && <TableSearch key={view?.name ?? ""} fields={searchable} columns={layout.columns}
+                {!!searchable.length && <TableSearch key={view?.name ?? ""} fields={searchable} columns={filterColumns}
                     fixedCount={fixedCount} value={state.options} onChange={state.apply} />}
                 {toolbar?.(page)}
                 {state.options?.sorts && (

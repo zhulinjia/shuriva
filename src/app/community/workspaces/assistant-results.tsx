@@ -63,7 +63,7 @@ function useEvidencePages(initial: EvidenceBlock, controls?: Interactions) {
     function select(label: string, ref: string) {
         context?.select(label, ref)
         // While resolving a table question, let the user confirm the original request without retyping it.
-        const pending = context?.reply?.blocks.some((item) => item.kind === "question" && !item.options.length)
+        const pending = context?.reply?.blocks.some((item) => item.kind === "question" && !item.blocked && !item.options.length)
         if (pending && controls?.inputEmpty && context?.next?.goal) controls.onFill(context.next.goal)
         else controls?.onSelect()
     }
@@ -169,7 +169,7 @@ export function AssistantResults({ blocks, controls, conversation = false }: { b
                     <strong className="text-label">{block.operation.toUpperCase()} · {block.table}</strong>
                     <SqlButton proposal={block} />
                 </div>
-                if (block.kind === "question" && controls) {
+                if (block.kind === "question" && !block.blocked && controls) {
                     return (
                         <div key={index} className="space-y-2">
                             <p className="whitespace-pre-wrap">{block.text}</p>
@@ -197,19 +197,19 @@ export function AssistantSelection({ context, disabled, conversation = false }: 
     if (expired) {
         return (
             <div role="alert" className="flex flex-wrap items-center gap-2 py-1.5 text-label text-warning">
-                <span className="min-w-0 flex-1 wrap-anywhere">「{expired}」已失效。清除后将使用当前勾选的数据源。</span>
+                <span className="min-w-0 flex-1 wrap-anywhere">「{expired}」已失效。清除后将使用当前勾选的数据源，请重新指定目标表。</span>
                 <Button type="button" size="xs" variant="outline" disabled={disabled} onClick={context.clear}>清除选择</Button>
             </div>
         )
     }
     if (context.warning) return <p role="alert" className="text-label text-warning">{context.warning.message}</p>
-    if (!context.next || (conversation && !context.selected)) return null
+    if (!context.next || (conversation && !context.selected && (context.reply || !context.next.goal))) return null
     const hint = !context.reply && context.next.goal ? `继续原需求「${context.next.goal}」` : "可继续补充需求，或另起问题"
     return (
         <div className="flex min-w-0 flex-wrap items-center gap-2 py-1.5 text-caption text-muted-foreground">
             <span className="min-w-0 flex-1 wrap-anywhere">
                 <span>{context.selected ? `已选择 ${context.selected.label}` : hint}</span>
-                {!conversation && context.next.clarification && <span className="block">已补充「{context.next.clarification}」</span>}
+                {(!conversation || !context.reply) && context.next.clarification && <span className="block">已补充「{context.next.clarification}」</span>}
             </span>
             <Button type="button" size="xs" variant="ghost" disabled={disabled} onClick={context.selected ? context.clear : context.startOver}>
                 {context.selected ? "清除选择" : "另起问题"}

@@ -5,10 +5,9 @@ import { ReadActionCatalog, type ReadAction } from "../../server/actions/read-ca
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { prepareSources } from "../../server/ai/generation-sources.js"
 import { WorkspaceTools } from "../../server/ai/workspace-tools.js"
-import { ServiceError } from "../../server/errors.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { queryOperation, querySchema, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const ready = randomUUID()
 const limited = randomUUID()
@@ -69,11 +68,11 @@ test("discovery provides versioned bindings, never authorizes an unseen or disab
     assert.ok(block?.kind === "draft" && block.presentation === "live")
     assert.deepEqual(block.document.queries[0]?.operation, queryOperation)
     assert.equal(workspaceDocumentSchema.safeParse({ ...draft, version: 1 }).success, false)
-    await assert.rejects(withCandidate(draft, false), ServiceError)
-    await assert.rejects(withCandidate(draft, true, new ReadActionCatalog(["schema.describe"])), ServiceError)
-    await assert.rejects(withCandidate({ ...draft, queries: [{ ...query, datasourceId: limited }] }), ServiceError)
+    assertClarification(await withCandidate(draft, false))
+    assertClarification(await withCandidate(draft, true, new ReadActionCatalog(["schema.describe"])))
+    assertClarification(await withCandidate({ ...draft, queries: [{ ...query, datasourceId: limited }] }))
     for (const operation of [{ id: "data.update", version: 1 }, { id: "data.query", version: 2 }, { ...queryOperation, sql: "raw" }]) {
         assert.equal(querySchema.safeParse({ ...query, operation }).success, false)
-        await assert.rejects(withCandidate({ ...draft, queries: [{ ...query, operation }] }), ServiceError)
+        assertClarification(await withCandidate({ ...draft, queries: [{ ...query, operation }] }))
     }
 })
