@@ -1,16 +1,24 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { checkDraft } from "../../server/ai/draft-validation.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
-import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { redactFilters } from "../../server/ai/workspace-filter-values.js"
 import { applyOperations, matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { workspaceOperationsSchema } from "../../server/workspaces/editing/schemas/operations.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const datasourceId = randomUUID()
-const query = { id: "q", datasourceId, table: "orders", fields: ["id", "state", "name"] }
+const query = {
+    id: "q",
+    datasourceId,
+    table: "orders",
+    fields: ["id", "state", "name"],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT id, state, name FROM orders",
+}
 const displayPlan = { version: 1, rules: [{
     id: "flag", when: { op: "text.eq", input: { op: "cell" }, expected: "private-match" },
     then: { op: "literal", value: "private-label" },
@@ -31,7 +39,7 @@ const update = (changes: object, componentId = list.id) => ({ type: "component.u
 const sources = (filter = true) => new Map([[datasourceId, {
     engine: "sqlite" as const, primaryKeyTables: [],
     tables: [{ name: query.table, columns: query.fields.map(name => ({ name, type: name === "id" ? "INTEGER" : "TEXT" })) }],
-    access: { tables: [{ name: query.table, columns: [{ name: "state", filter }] }] },
+    access: { version: 3 as const, tables: [{ name: query.table, columns: query.fields.filter(name => filter || name !== "state").map(readableField) }] },
 }]])
 
 test("column edits compose with structural updates and replay exactly, preserving private presentation and hidden fields", () => {
@@ -68,7 +76,8 @@ test("column edits compose with structural updates and replay exactly, preservin
 
 test("single column target survives, private display plans cannot be introduced or replaced in either syntax", () => {
     const single = prepareWorkspaceEdit(before, { operations: [patch] })
-    assert.equal(single?.target.type, "table.columns")
+    assert.equal(single?.target.type, "structure")
+    assert.deepEqual(single?.target.operations, [patch])
     assert.ok(single && matchesEdit(before, single.document, single.target))
     const forged = workspaceDocumentSchema.parse(single.document)
     const table = forged.components[0]!
@@ -83,20 +92,16 @@ test("single column target survives, private display plans cannot be introduced 
     }
 })
 
-test("field appends require the standalone evidence path even if the combined batch would otherwise be valid", () => {
+test("appending a field requires an explicit replacement of the SQL projection", () => {
     const standalone = workspaceDocumentSchema.parse({ ...before, components: [list] })
     const append = { ...patch, columns: [{ field: "extra", width: 200 }], appendFields: ["extra"] }
     const combined = [append, update({ recordView })]
-    const single = prepareWorkspaceEdit(standalone, { operations: [append] })
-    assert.deepEqual(single?.target, { type: "table.columns", componentId: list.id, appendFields: ["extra"] })
-    const shared = prepareWorkspaceEdit(before, { operations: [append] })
-    assert.ok(shared && matchesEdit(before, shared.document, shared.target))
-    const [table, count] = workspaceDocumentSchema.parse(shared.document).components
-    assert.ok(table?.type === "table" && count?.type === "count")
-    assert.equal(table.queryId, query.id)
-    assert.deepEqual(table.columns?.find(c => c.field === "state")?.displayPlan, displayPlan)
-    assert.deepEqual(shared.document.queries.find(q => q.id === count.queryId)?.fields, query.fields)
-    assert.deepEqual(shared.document.queries.find(q => q.id === table.queryId)?.fields, [...query.fields, "extra"])
+    assert.equal(prepareWorkspaceEdit(standalone, { operations: [append] }), undefined)
+    const replacement = { ...query, fields: [...query.fields, "extra"], sql: "SELECT id, state, name, extra FROM orders" }
+    const edit = prepareWorkspaceEdit(standalone, { operations: [{ type: "query.replace", query: replacement }] })
+    assert.deepEqual(edit?.document.queries[0]?.fields, replacement.fields)
+    assert.equal(edit?.document.queries[0]?.sql, replacement.sql)
+    assert.deepEqual(before.queries[0]?.fields, query.fields)
     for (const operations of [combined, [...combined].reverse(), [patch, append], [update({ appendFields: ["extra"] })]]) {
         assert.equal(workspaceOperationsSchema.safeParse({ operations }).success, false)
         assert.equal(prepareWorkspaceEdit(standalone, { operations }), undefined)
@@ -117,7 +122,7 @@ test("mixed edits stay on projected table fields and cannot hide the final visib
 })
 
 test("combined controls undergo live binding checks and retain protected default ownership", () => {
-    const request = { instruction: "修改列宽和筛选控件" }
+    const request = {}
     const redacted = redactFilters(before)
     const edit = prepareWorkspaceEdit(redacted.current, { operations: [patch, update({ controls: [control] })] })
     assert.ok(edit)

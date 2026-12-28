@@ -167,18 +167,18 @@ test("unversioned services and noncanonical resource aliases cannot acquire a gr
     assert.equal(invalid.refunds, undefined)
     assert.deepEqual(invalid.workspaces.requireWorkspace(f.saved.id).enabledActionIds, ["csv"])
     assert.equal(protocol, "idempotent-refund-status-v1")
-    const tables = (await invalid.sources.describe(f.sourceId)).tables
+    const { tables, preferences: { access } } = await invalid.sources.describe(f.sourceId)
     const resourceId = "acdabcca-e1fd-4c1a-ac67-27bc38639bcb"
     const query = f.candidate.queries[0]!
     f.refunds[0]!.resourceId = resourceId
     const valid = createApplication(f.storage, undefined, f.workflows)
     f.resources.defer(() => valid.close())
     const ref = f.candidate.actions[1]!
-    valid.catalog.bind(ref, query, tables)
+    valid.catalog.bind(ref, query, tables, access)
     const filters = Array.from({ length: 20 }, () => ({ field: "id", operator: "eq" as const, value: 1 }))
-    assert.throws(() => valid.catalog.bind(ref, { ...query, filters }, tables))
+    assert.throws(() => valid.catalog.bind(ref, { ...query, filters }, tables, access))
     f.refunds[0]!.resourceId = resourceId.toUpperCase()
-    assert.throws(() => valid.catalog.bind(ref, query, tables))
+    assert.throws(() => valid.catalog.bind(ref, query, tables, access))
     assert.equal(f.sandbox.calls.posts, 0)
 })
 

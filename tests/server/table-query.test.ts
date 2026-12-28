@@ -37,8 +37,16 @@ test("table reads apply server filters, sort priority and page size without broa
     const datasourceId = await createSource(cookie, "test", path)
     const headers = { ...WRITE_HEADERS, cookie, "x-shuriva-page-info": "1" }
     const query = {
-        id: "records", table: "records", datasourceId, fields: ["id", "name", "status", "amount", "placed"],
-        filters: [{ field: "scope", operator: "eq", value: "visible" }], limit: 1,
+        id: "records",
+        table: "records",
+        datasourceId,
+        fields: ["id", "name", "status", "amount", "placed"],
+        filters: [],
+        limit: 1,
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT id, name, status, amount, placed FROM records WHERE scope = :p0",
+        identity: "id",
+        parameters: {"p0":"visible"},
     }
     const table = {
         id: "table", title: "Records", type: "table", queryId: "records",
@@ -120,8 +128,8 @@ test("table reads apply server filters, sort priority and page size without broa
     ]) assert.equal((await read(wrong)).statusCode, 400)
 
     const grouped = {
-        ...query, fields: ["status", "total"], groupBy: ["status"],
-        aggregates: [{ fn: "sum", field: "amount", as: "total" }], having: [{ field: "total", operator: "gt", value: 11 }],
+        ...query, fields: ["status", "total"], identity: undefined,
+        sql: "SELECT status, SUM(amount) AS total FROM records WHERE scope = :p0 GROUP BY status HAVING SUM(amount) > 11",
     }
     const aggregated = await post(endpoint + "/preview", {
         document: { ...document, queries: [grouped], components: [table] }, componentId,
@@ -155,8 +163,14 @@ test("table options bound search, sorting, filters and action inputs", () => {
 test("SQL dialects bind values in order and sort by output names before the unique key", () => {
     const id = randomUUID()
     const query = querySchema.parse({
-        id: "q", datasourceId: id, table: "items", fields: ["id", "score", "label"],
-        filters: [{ field: "id", operator: "gt", value: 0 }],
+        id: "q",
+        datasourceId: id,
+        table: "items",
+        fields: ["id", "score", "label"],
+        filters: [],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT id, score, label FROM items WHERE id > :p0",
+        parameters: {"p0":0},
     })
     const tables = [{ name: "items", columns: [
         { name: "id", type: "integer", primaryKeyPosition: 1 }, { name: "score", type: "integer" }, { name: "label", type: "text" },
@@ -169,7 +183,7 @@ test("SQL dialects bind values in order and sort by output names before the uniq
     for (const engine of ["postgresql", "mysql"] as const) {
         const { sql, parameters } = compileQuery({ id, name: "db", engine, config }, query, tables, "rows", [], { table })
         assert.deepEqual(parameters, [0, "%!%!_!!%", "%!%!_!!%", 21, 22])
-        assert.match(sql.replaceAll("`", '"'), /ORDER BY "score" DESC, "label" ASC, "id" LIMIT 7 OFFSET 0$/)
+        assert.match(sql.replaceAll("`", '"'), /ORDER BY "score" DESC, "label" ASC, .*"id".* LIMIT 7 OFFSET 0$/)
         const total = compileQuery({ id, name: "db", engine, config }, query, tables, "tableTotal", [], { table })
         assert.deepEqual(total.parameters, parameters)
         assert.match(total.sql, /COUNT\(\*\)/)
@@ -187,7 +201,7 @@ test("in-flight reads only share identical table runtime parameters", async () =
     const reads = new SharedReads({
         getPublic: () => ({ id: datasourceId, name: "db", engine: "sqlite" }),
         describe: async () => ({
-            tables: [], warnings: [], preferences: { revision: 1, aiScope: { mode: "all", tables: [] }, relations: [], tables: [] },
+            tables: [], warnings: [], preferences: { revision: 1, access: { version: 3, tables: [] }, relations: [], tables: [] },
         }),
         execute: async (_, __, options) => {
             requests++

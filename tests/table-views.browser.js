@@ -11,8 +11,16 @@ export default async function tableViews(page, origin) {
         headers,
         data: {
             version: 2, title: "视图验收",
-            queries: [{ id: "records", datasourceId: source.id, table: "records", fields: ["id", "name", "status"], limit: 1,
-                orderBy: { field: "id", direction: "asc" } }],
+            queries: [{
+                id: "records",
+                datasourceId: source.id,
+                table: "records",
+                fields: ["id", "name", "status"],
+                limit: 1,
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, name, status FROM records ORDER BY id ASC",
+                identity: "id",
+            }],
             components: [{ id: "list", type: "table", title: "记录列表", queryId: "records", columns: [
                 { field: "name", label: "姓名" }, { field: "status", label: "状态", format: "badge" },
             ] }],

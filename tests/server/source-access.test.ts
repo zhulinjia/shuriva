@@ -1,3 +1,4 @@
+import { nativeQuery } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { setImmediate } from "node:timers/promises"
@@ -38,6 +39,21 @@ test("a connection edited by another application cannot silently reuse the previ
     await access.describe(changed, false)
     assert.notEqual(connections[0], connections[1])
     await access.close()
+})
+
+test("all three read operations check the stored connection before dispatching to a pool", async t => {
+    const connect = t.mock.method(Pool.prototype, "connect", async () => emptyClient)
+    const access = new SourceAccess({ dataDir: "" })
+    t.after(() => access.close())
+    const source = postgres("checked")
+    const changed = { ...source, config: { ...source.config, database: "changed" } }
+    const query = { sql: "SELECT 1", parameters: [] }
+    for (const operation of [() => access.describe(changed), () => access.prepare(changed, query), () => access.execute(changed, query)]) {
+        await access.describe(source, false)
+        const count = connect.mock.callCount()
+        await assert.rejects(operation(), { code: "conflict", reason: "workspace_source_changed" })
+        assert.equal(connect.mock.callCount(), count)
+    }
 })
 
 test("each application owns its pools and shutdown joins in-progress releases", async (t) => {
@@ -153,7 +169,7 @@ test("deleting a source during schema discovery prevents a query from reopening 
         release() {},
     }))
     const { id } = await sources.create({ name: "records", engine: "postgresql", config })
-    const query = sources.execute({ id: "q", datasourceId: id, table: "records", fields: ["id"], filters: [], limit: 1, offset: 0 })
+    const query = sources.execute(nativeQuery(id, "SELECT id FROM records", "records", ["id"], { limit: 1 }))
     await reading.wait
     await sources.remove(id)
     resume.signal()

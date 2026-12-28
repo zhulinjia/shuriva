@@ -16,7 +16,7 @@ function temporaryTarget(): NoteTarget {
         writer: { user: "note_writer", password: "write-only" },
         verifier: { user: "note_verifier", password: "verify-only" },
         resourceId, table: "members", keyField: "id", versionField: "version", noteField: "note",
-        scopeField: "scope", scopeValue: "enabled", filters: [],
+        filters: [],
     }
 }
 
@@ -38,7 +38,7 @@ test("note pilot rejects non-fixture targets, absent credentials and ambiguous p
     }
     const cases: Partial<NoteTarget>[] = [
         { writer: source.config }, { verifier: target.writer }, { writer: { ...target.writer, password: "" } },
-        { resourceId: randomUUID() }, { table: "界".repeat(22) }, { noteField: "note\0" }, { scopeValue: "" },
+        { resourceId: randomUUID() }, { table: "界".repeat(22) }, { noteField: "note\0" }, { versionField: "" },
         { filters: [{ field: "id", operator: "gt", value: 0 }] }, { filters: [{ field: "note", operator: "eq", value: null }] },
     ]
     for (const override of cases) {

@@ -8,13 +8,13 @@ import { resolveQueryTable } from "../../server/datasources/query-binding.js"
 import { validateWorkspaceBindings } from "../../server/workspaces/runtime-validation.js"
 import { automaticTransformInputs, projectedFingerprint, transformProjection } from "../../server/workspaces/transform-policy.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import type { FieldAccess } from "../../shared/schemas/source-access.js"
+import { testAccess } from "../fixtures/native-query.js"
 import { exportRequestSchema, refundRequestSchema } from "../../shared/schemas/workflow.js"
 import { chartLinkBudget, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { workflowPageParams } from "../../src/app/community/workspaces/runtime/workflow-page.js"
 import { pivotAxes, recordPage } from "../../src/components/workspace-blocks/records/record-page.js"
 import { tableDecisions } from "../../src/components/workspace-blocks/table/cells/display-page.js"
-import { assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { assistantInput, finishDraft, fixturePrepareRead, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const columns = [
@@ -24,21 +24,22 @@ const columns = [
 const table = { name: "orders", kind: "table" as const, columns }
 const sources = {
     getPublic: () => ({ id, name: "订单", engine: "sqlite" as const }), isScopeCurrent: () => true,
-    describe: async () => ({ warnings: [], preferences: emptyDatasourcePreferences(), tables: [table] }),
+    describe: async () => ({ warnings: [], preferences: { ...emptyDatasourcePreferences(), access: testAccess([table]) }, tables: [table] }),
+    prepareRead: fixturePrepareRead,
 }
-const rows = { id: "rows", datasourceId: id, table: table.name, fields: columns.map(c => c.name) }
+const rows = { id: "rows", datasourceId: id, table: table.name, fields: columns.map(c => c.name), operation: { id: "data.query", version: 2 }, sql: "SELECT id, zone, channel, amount FROM orders" }
 const list = { id: "list", title: "订单", queryId: rows.id, type: "table" }
 const current = workspaceDocumentSchema.parse({ version: 2, title: "日报", queries: [rows], components: [list] })
 const chart = { id: "extra", type: "chart", title: "金额", queryId: rows.id, chartType: "bar", xField: "zone", yField: "amount" }
 
-const fixed = { field: "amount", operator: "gte", value: 3 }
-const byZone = { ...rows, id: "zones", fields: ["zone", "total"], groupBy: ["zone"], filters: [fixed],
-    aggregates: [{ fn: "sum", field: "amount", as: "total" }] }
+const byZone = { ...rows, id: "zones", fields: ["zone", "total"], inputs: ["amount"],
+    sql: "SELECT zone, SUM(amount) AS total FROM orders WHERE amount >= 3 GROUP BY zone",
+    annotations: { dimensions: ["zone"], measures: [{ fn: "sum", field: "amount", as: "total" }] } }
 const summaryChart = { ...chart, queryId: byZone.id, yField: "total", pageFilters: [
     { id: "amounts", field: "amount", label: "金额", operator: "range", valueType: "integer" },
 ] }
 const pivot = { ...list, recordView: { kind: "pivot", rowField: "zone", columnField: "channel", valueField: "total" } }
-const matrix = { ...byZone, id: rows.id, fields: ["zone", "channel", "total"], groupBy: ["zone", "channel"] }
+const matrix = { ...byZone, id: rows.id, fields: ["zone", "channel", "total"], sql: "SELECT zone, channel, SUM(amount) AS total FROM orders WHERE amount >= 3 GROUP BY zone, channel", annotations: { ...byZone.annotations, dimensions: ["zone", "channel"] } }
 const report = workspaceDocumentSchema.parse({
     ...current, queries: [byZone, matrix], components: [summaryChart, pivot],
 })
@@ -79,45 +80,38 @@ test("pivot axes accept consistent script labels but never expose original keys 
     assert.equal(pivotAxes(expired)(0, target), undefined)
 })
 
-test("a pivot honors both group fields and its own aggregate and script permissions", () => {
-    const validate = (...fields: FieldAccess[]) => validateWorkspaceBindings(report, new Map([[id, {
+test("a pivot and a script use the same authorized SQL dependencies", () => {
+    const validate = (denied?: string) => validateWorkspaceBindings(report, new Map([[id, {
         engine: "sqlite" as const, tables: [table], primaryKeyTables: [table],
-        access: { tables: [{ name: table.name, columns: fields }] },
+        access: testAccess([{ ...table, columns: columns.filter(c => c.name !== denied) }]),
     }]]))
-    assert.doesNotThrow(() => validate({ name: "id", filter: false }))
-    for (const field of [
-        { name: "zone", filter: false }, { name: "channel", filter: false },
-        { name: "amount", aggregate: false }, { name: "amount", filter: false },
-    ]) assert.throws(() => validate(field), { code: "forbidden" })
+    assert.doesNotThrow(() => validate("id"))
+    for (const field of ["zone", "channel", "amount"]) assert.throws(() => validate(field), { code: "forbidden" })
     const component = report.components[1]
     assert.ok(component?.type === "table")
     const query = report.queries[1]!
     const projection = resolveQueryTable(query, [table], "sqlite")
-    const access = { tables: [{ name: table.name, columns: [{ name: "amount", script: false }] }] }
+    const access = testAccess([table])
     const scope = transformProjection(component, query, "sqlite", projection,
-        field => canUseOutput(access, query, field, "script", projection))
+        field => canUseOutput(access, query, field, projection))
     const spec = { version: 1, kind: "browser-js", target: "channel", scope: "row", output: "text" } as const
     assert.doesNotThrow(() => projectedFingerprint(scope, spec))
-    assert.deepEqual(automaticTransformInputs(scope, spec.target, spec.scope), ["channel", "zone"])
+    assert.deepEqual(automaticTransformInputs(scope, spec.target, spec.scope), ["channel", "zone","total"])
     assert.doesNotThrow(() => projectedFingerprint(scope, { ...spec, target: "zone" }))
-    assert.throws(() => projectedFingerprint(scope, { ...spec, target: "total" }), { reason: "workspace_transform_binding" })
+    assert.doesNotThrow(() => projectedFingerprint(scope, { ...spec, target: "total" }))
+    assert.throws(() => projectedFingerprint(scope, { ...spec, target:"amount" }),{reason:"workspace_transform_binding"})
 })
 
 test("saved pivot searches reserve only their own predicates unless opened as private chart details", () => {
     const view = { name: "查找区域", columns: [{ field: "zone", order: 0 }], options: { search: { fields: ["zone"], value: "A" } } }
-    const page = (n: number, privateTable = false) => workspaceDocumentSchema.safeParse({
-        ...current, queries: [byZone, { ...matrix, filters: Array(n).fill(fixed) }],
-        components: [summaryChart, { ...summaryChart, id: "second", pageFilters: undefined }, { ...pivot, views: [view],
-            ...(privateTable && { subview: { ownerId: summaryChart.id, event: "point", mode: "drawer", title: "指标详情" } }) }],
+    const page = (privateTable = false) => workspaceDocumentSchema.parse({
+        ...current, queries:[byZone,matrix],
+        components:[summaryChart,{ ...summaryChart, id:"second",pageFilters:undefined },{ ...pivot,views:[view],
+            ...(privateTable && { subview:{ownerId:summaryChart.id,event:"point",mode:"drawer",title:"指标详情"} }) }],
     })
-    const independent = page(19)
-    assert.ok(independent.success)
-    assert.equal(chartLinkBudget(independent.data, list.id), 0)
-    assert.ok(!page(20).success)
-    const exact = page(15, true)
-    assert.ok(exact.success)
-    assert.equal(chartLinkBudget(exact.data, list.id), 4)
-    assert.ok(!page(16, true).success)
+    assert.equal(chartLinkBudget(page(),list.id),0)
+    assert.equal(chartLinkBudget(page(true),list.id),3)
+    assert.equal(workspaceDocumentSchema.safeParse({...page(),queries:[byZone,{...matrix,filters:[{field:"amount",operator:"gte",value:3}]}]}).success,false)
 })
 
 test("workflow parameters emitted after clearing a filter pass both wire schemas and never drop active restrictions", () => {

@@ -1,3 +1,4 @@
+import { testAccess, readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -15,7 +16,32 @@ const csv = (name: string, data: string) => ({ name, content: Buffer.from(data).
 const orders = csv("orders.csv", '\uFEFF订单,客户编码,金额,备注\r\nA,001,25.5,"blue,green"\r\nB,002,12.5,"line1\nline2"\r\nC,099,3.5,\r\n')
 const selection = (fileIndex: number, sheet: string, mode: "add" | "replace" = "add") => ({ fileIndex, sheet, table: sheet, mode })
 
-test("rule confirmation cannot cross a CSV replacement that preserves the table fingerprint", async t => {
+test("the initial import grants only chosen destination names, and a replacement cannot restore a revoked column", async t => {
+    const { app, login } = await createFixture(t)
+    const headers = { ...WRITE_HEADERS, cookie: await login() }
+    const created = await app.inject({ method: "POST", url: "/api/file-import", headers, payload: {
+        name: "sample", files: [csv("a.csv", "id,amount\n1,34"), csv("b.csv", "other\n3")],
+        tables: [{ ...selection(0, "a"), table: "renamed" }],
+    } })
+    assert.equal(created.statusCode, 201, created.body)
+    const base = "/api/datasources/" + created.json().id
+    const read = async () => datasourceSchemaResponse.parse((await app.inject({ url: base + "/schema", headers })).json())
+    const { preferences, tables, fileRevision } = await read()
+    assert.deepEqual(tables.map(t => t.name), ["renamed"])
+    assert.deepEqual(preferences.access, testAccess(tables))
+    const access = { version: 3, tables: [{ name: "renamed", columns: [readableField("id")] }] }
+    const saved = await app.inject({ method: "PUT", url: base + "/metadata", headers,
+        payload: { ...preferences, expectedFileRevision: fileRevision, access } })
+    assert.equal(saved.statusCode, 200, saved.body)
+    const replaced = await app.inject({ method: "POST", url: base + "/file-import", headers, payload: {
+        revision: fileRevision, files: [csv("a.csv", "id,amount,extra\n2,35,1"), csv("b.csv", "other\n3")],
+        tables: [{ ...selection(0, "a", "replace"), table: "renamed" }, selection(1, "b")],
+    } })
+    assert.equal(replaced.statusCode, 200, replaced.body)
+    assert.deepEqual((await read()).preferences.access, access)
+})
+
+test("a metadata edit cannot cross a CSV replacement that preserves the table fingerprint", async t => {
     const { app, login } = await createFixture(t)
     const headers = { ...WRITE_HEADERS, cookie: await login() }
     const files = (value: string) => [csv("orders.csv", "status,price\n" + value + ",1")]
@@ -27,10 +53,9 @@ test("rule confirmation cannot cross a CSV replacement that preserves the table 
     const before = await read()
     const fingerprint = before.tables[0]?.fingerprint
     assert.ok(fingerprint)
-    const rule = { id: randomUUID(), table: "orders", field: "status", label: "订单状态", aliases: ["销售状态"],
-        description: "订单当前所处的阶段", status: "confirmed", fingerprint }
+    const tables = [{ name: "orders", description: "", columns: [{ name: "status", description: "订单当前所处的阶段" }] }]
     const save = (expectedFileRevision?: number) => app.inject({ method: "PUT", url: url + "/metadata", headers,
-        payload: { ...before.preferences, expectedFileRevision, semantics: [rule] } })
+        payload: { ...before.preferences, expectedFileRevision, tables } })
 
     const replaced = await app.inject({ method: "POST", url: url + "/file-import", headers,
         payload: { revision: before.fileRevision, files: files("new"), tables: [selection(0, "orders", "replace")] } })
@@ -46,7 +71,7 @@ test("rule confirmation cannot cross a CSV replacement that preserves the table 
     assert.equal(stale.json().code, "file_revision_conflict")
     assert.deepEqual((await read()).preferences, after.preferences)
     assert.equal((await save(after.fileRevision)).statusCode, 200)
-    assert.deepEqual((await read()).preferences.semantics, [rule])
+    assert.equal((await read()).preferences.tables[0]?.columns[0]?.description, "订单当前所处的阶段")
 })
 
 test("file parser slots belong to one instance and are reusable after failed jobs", async () => {
@@ -122,32 +147,33 @@ test("file import previews real CSV/XLSX, selects sheets, preserves identifiers,
     const relation = { id: randomUUID(), fromTable: "orders", toTable: "customers", description: "", mappings: [{ from: "客户编码", to: "编码" }] }
     const latest = (await fixture.app.inject({ method: "GET", url: `/api/datasources/${id}/schema`, headers })).json()
     const prefs = await fixture.app.inject({ method: "PUT", url: `/api/datasources/${id}/metadata`, headers,
-        payload: { ...latest.preferences, expectedFileRevision: latest.fileRevision, relations: [relation] } })
+        payload: { ...latest.preferences, access: testAccess(latest.tables), expectedFileRevision: latest.fileRevision, relations: [relation] } })
     assert.equal(prefs.statusCode, 200, prefs.body)
     const query = {
         id: "orders", datasourceId: id, table: "orders", fields: ["订单", "CustomerName"],
-        lookup: { relationId: relation.id, fields: [{ field: "姓名", as: "CustomerName" }] },
+        operation: { id: "data.query", version: 2 }, sql: 'SELECT o."订单", c."姓名" AS "CustomerName" FROM orders o LEFT JOIN customers c ON o."客户编码" = c."编码"',
     }
     const workspace = await post("/api/workspaces", {
         version: 2, title: "销售", queries: [query],
         components: [{ id: "list", type: "table", title: "订单", queryId: "orders" }],
     })
     assert.equal(workspace.statusCode, 201, workspace.body)
-    const aliasConflict = await update([csv("orders.csv", "订单,客户编码,金额,备注,customername\nA,001,25.5,hello,existing")],
+    const addedColumn = await update([csv("orders.csv", "订单,客户编码,金额,备注,customername\nA,001,25.5,hello,existing")],
         [selection(0, "orders", "replace")], 2)
-    assert.equal(aliasConflict.statusCode, 409)
-    assert.match(aliasConflict.json().error, /CustomerName/)
-    const afterConflict = await post("/api/workspaces/preview", { document: workspace.json().document, componentId: "list" })
-    assert.equal(afterConflict.statusCode, 200, afterConflict.body)
-    assert.equal(afterConflict.json().rows.length, 3)
-    assert.equal(afterConflict.json().rows[0].CustomerName, "王五")
-    const badKeys = await update([csv("customers.csv", "编码,姓名\n001,王五\n001,赵六")], [selection(0, "customers", "replace")], 2)
+    assert.equal(addedColumn.statusCode, 200, addedColumn.body)
+    // The explicit projection still resolves the alias to the joined column.
+    const afterAddition = await post("/api/workspaces/preview", { document: workspace.json().document, componentId: "list" })
+    assert.equal(afterAddition.statusCode, 200, afterAddition.body)
+    assert.equal(afterAddition.json().rows.length, 1)
+    assert.equal(afterAddition.json().rows[0].CustomerName, "王五")
+    assert.doesNotMatch(afterAddition.body, /existing/)
+    const badKeys = await update([csv("customers.csv", "编码,姓名\n001,王五\n001,赵六")], [selection(0, "customers", "replace")], 3)
     assert.ok([400, 409].includes(badKeys.statusCode), badKeys.body)
     assert.deepEqual(names(), ["王五", "李四"])
-    const addition = await update([csv("stores.csv", "店铺\n甲")], [selection(0, "stores")], 2)
+    const addition = await update([csv("stores.csv", "店铺\n甲")], [selection(0, "stores")], 3)
     assert.equal(addition.statusCode, 200, addition.body)
-    assert.equal(addition.json().fileRevision, 3)
-    const repeatedSheet = await update([orders], ["copies", "more"].map((table) => ({ ...selection(0, "orders"), table })), 3)
+    assert.equal(addition.json().fileRevision, 4)
+    const repeatedSheet = await update([orders], ["copies", "more"].map((table) => ({ ...selection(0, "orders"), table })), 4)
     assert.equal(repeatedSheet.statusCode, 400)
 })
 
@@ -180,9 +206,11 @@ test("workspace saves recheck snapshots and relation metadata after async schema
     const { sources, workspaces, fileImports } = createApplication(storage)
     const tables = [selection(0, "orders")]
     const { id } = await fileImports.create({ name: "销售", files: [orders], tables })
+    const snapshot = await sources.describe(id)
+    await sources.updateMetadata(id, { ...snapshot.preferences, access: testAccess(snapshot.tables) })
     const document = workspaceDocumentSchema.parse({
         version: 2, title: "销售",
-        queries: [{ id: "orders", datasourceId: id, table: "orders", fields: ["订单"] }],
+        queries: [{ id: "orders", datasourceId: id, table: "orders", fields: ["订单"], operation: { id: "data.query", version: 2 } as const, sql: "SELECT \"订单\" FROM orders" }],
         components: [{ id: "list", type: "table", title: "订单", queryId: "orders" }],
     })
     const saved = await workspaces.create(document)
@@ -257,6 +285,8 @@ test("initial all-empty columns learn their first concrete type and tiny nonzero
         tables: [selection(0, "month", "replace")],
         revision: 1,
     })
+    const snapshot = await sources.describe(id)
+    await sources.updateMetadata(id, { ...snapshot.preferences, access: testAccess(snapshot.tables) })
     const result = await sources.execute({
         id: "q",
         datasourceId: id,
@@ -265,6 +295,8 @@ test("initial all-empty columns learn their first concrete type and tiny nonzero
         limit: 1,
         offset: 0,
         filters: [],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT qty, tiny FROM month",
     })
     assert.deepEqual(result, [{ qty: 20, tiny }])
 })

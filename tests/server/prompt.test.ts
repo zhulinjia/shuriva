@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert"
 import { randomUUID } from "node:crypto"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
 import { readFile } from "node:fs/promises"
 import { test } from "node:test"
 import { z } from "zod"
@@ -79,13 +79,15 @@ test("the workflow prompt advertises just the registered tools and reserves actu
     const markdown = await readFile(new URL("../../server/ai/prompts/workspace-prompt.md", import.meta.url), "utf8")
     const system = messages.find(({ role }) => role === "system")!.content
     assert.equal(system, markdown.trim())
-    assert.match(system, /工作流程/)
-    assert.doesNotMatch(system, /requirements|reviewed:true/)
-    assert.match(system, /重新规划/)
+    assert.match(system, /自主选择对象与步骤/)
+    assert.match(system, /delivery.*requirements/)
+    assert.doesNotMatch(system, /reviewed:true/)
+    assert.match(system, /replan/)
+    assert.match(system, /原生只读 SQL/)
     assert.match(system, /validation.*path.*reason/)
-    assert.doesNotMatch(system, /fixture_info|candidateSchemas":|test-key|query_dataset|propose_workspace|\bperiods?\b|支付订单|最近\s*7\s*天/)
+    assert.doesNotMatch(system, /fixture_info|candidateSchemas":|test-key|query_dataset|\bperiods\b|支付订单|最近\s*7\s*天/)
     const planner = await readFile(new URL("../../server/ai/prompts/edit-plan.md", import.meta.url), "utf8")
-    assert.doesNotMatch(planner, /query_dataset|describe_dataset|get_business_rules|\bperiods?\b|支付订单/)
+    assert.doesNotMatch(planner, /query_dataset|describe_dataset|\bperiods\b|支付订单/)
     const { toolCatalog, finish, ...requestContext } = JSON.parse(messages.find(({ role }) => role === "user")!.content)
     assert.deepEqual(toolCatalog.map((item: { name: string }) => item.name), ["fixture_info"])
     assert.ok(finish)
@@ -112,7 +114,8 @@ test("an invalid assistant envelope is a response format error, unknown tools re
 test("DeepSeek metadata reads are deduplicated and run serially, mixed calls never start", async (t) => {
     const id = randomUUID()
     const read = (name: string, args: object) => chatToolReply(args, name).choices[0]!.message.tool_calls[0]!
-    const describe = (tableName: string) => read("describe_dataset", { sourceId: id, tableName })
+    const delivery = { goal: "create", requirements: [{ requirement: "统计人数" }] }
+    const describe = (tableName: string) => read("describe_dataset", { sourceId: id, tableName, delivery })
     const batch = (...calls: ReturnType<typeof read>[]) => {
         const reply = chatToolReply({}, "unused")
         reply.choices[0]!.message.tool_calls = calls.map((call, index) => ({ ...call, id: "call_" + index }))
@@ -122,21 +125,35 @@ test("DeepSeek metadata reads are deduplicated and run serially, mixed calls nev
         batch(describe("a"), describe("a"), describe("b")),
         chatToolReply({ blocks: [{ kind: "question", text: "请选择统计范围" }] }, "finish_turn"),
         ...[read("unknown", {}), read("finish_turn", { blocks: [{ kind: "text", text: "提前结束" }] }),
-            read("query_dataset", { sourceId: id, tableName: "a", mode: "count" }),
+            read("propose_sql", { destination: "create", sourceId: id, sql: "SELECT id FROM a" }),
             read("propose_workspace", { mode: "create", candidate: {} }), read("describe_dataset", {})]
-            .flatMap((invalid) => [batch(describe("a"), invalid), batch(describe("a"), invalid)]),
-        chatToolReply({ sourceId: id, tableName: "a" }, "describe_dataset"),
-        chatToolReply({ sourceId: id, tableName: "a", mode: "count", title: "x".repeat(160) }, "query_dataset"),
-        chatToolReply({ fix1: "记录数" }, "repair_workspace"),
+            .flatMap((invalid) => Array.from({ length: 3 }, () => batch(describe("a"), invalid))),
+        chatToolReply({ sourceId: id, tableName: "a", delivery }, "describe_dataset"),
+        chatToolReply({ mode: "create", candidate: {
+            version: 2, title: "统计", description: "private-proposal-marker",
+            queries: [{ id: "q", datasourceId: id, sql: "SELECT id FROM a" }],
+            components: [{ id: "c", type: "count", queryId: "q", title: "记录数", layout: { width: 3 } }],
+        } }, "propose_workspace"),
+        chatToolReply({ revision: 1, edits: [{ op: "set", path: ["candidate","components",0,"layout","width"], value: "quarter" }] }, "repair_proposal"),
     ]
     const requests: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
-        requests.push(JSON.parse(String(init.body)).messages[1].content)
+        const body = JSON.parse(String(init.body))
+        const prompt = body.messages[1].content
+        requests.push(prompt)
+        if (JSON.parse(prompt).purpose === "explain_failure") {
+            assert.deepEqual(body.tools.map((entry: { function: { name: string } }) => entry.function.name), ["finish_turn"])
+            assert.doesNotMatch(prompt, /SELECT|sourceId|results|提前结束/)
+            const text = JSON.parse(prompt).failedCheck?.batch ? "我把需要分开的操作同时提交了，整批未执行，可以分步重试。"
+                : "任务声明未通过核对，未执行读取。可重新生成。"
+            return Response.json(chatToolReply({ blocks: [{ kind: "explanation", text }] }, "finish_turn"))
+        }
         return Response.json(replies.shift())
     })
     const assistant = new WorkspaceAssistant({
         getPublic: () => ({ id, name: "测试", engine: "sqlite" as const }), isScopeCurrent: () => true,
-        describe: async () => ({ preferences: emptyDatasourcePreferences(), warnings: [],
+        prepareRead: fixturePrepareRead,
+        describe: async () => fixtureSchema({ warnings: [],
             tables: ["a", "b"].map((name) => ({ name, columns: [{ name: "id", type: "INTEGER" }] })) }),
     }, () => new ConfiguredWorkspaceModel({ ...config, provider: "deepseek" }))
     const events: string[] = []
@@ -147,8 +164,18 @@ test("DeepSeek metadata reads are deduplicated and run serially, mixed calls nev
     assert.deepEqual(events.splice(0), ["describe_dataset", "describe_dataset"])
     assert.deepEqual(JSON.parse(requests[1]!).results.map((result: { data: { name: string } }) => result.data.name), ["a", "b"])
     for (let i = 0; i < 5; i++) {
-        assert.equal((await run())[0]?.kind, "question")
-        assert.ok(JSON.parse(requests.at(-1)!).invalidStep)
+        const [block] = await run()
+        assert.ok(block?.kind === "text" && block.modelText && block.blocked === "no_progress")
+        const failure = JSON.parse(requests.at(-1)!)
+        assert.equal(failure.purpose, "explain_failure")
+        assert.ok(JSON.parse(requests.at(-2)!).validation?.length)
+        // Only the pure read batch reaches delivery declaration validation.
+        if (i === 4) assert.equal(failure.failedCheck.section, "delivery")
+        else {
+            assert.equal(failure.failedCheck.batch.executed, false)
+            assert.equal(failure.failedCheck.batch.mode, "single")
+            assert.match(block.text, /整批未执行/)
+        }
     }
     assert.deepEqual(events, [])
     const [corrected] = await run()
@@ -156,19 +183,18 @@ test("DeepSeek metadata reads are deduplicated and run serially, mixed calls nev
     assert.equal(corrected.document.components[0]?.title, "记录数")
     assert.equal(corrected.document.queries[0]?.table, "a")
     const { validation } = JSON.parse(requests.at(-1)!)
-    assert.deepEqual(validation[0].path, ["title"])
-    assert.match(validation[0].reason, /120/)
-    assert.ok(!requests.at(-1)!.includes("x".repeat(160)))
+    assert.deepEqual(validation[0].path, ["candidate", "components", 0, "layout", "width"])
+    assert.doesNotMatch(requests.at(-1)!, /private-proposal-marker/)
     assert.equal(replies.length, 0)
 })
 
-test("a native query with conflicting arguments is corrected before execution, with no rejected arguments replayed", async t => {
+test("a native query with an unavailable output is corrected before execution, with no rejected arguments replayed", async t => {
     const id = randomUUID()
     const target = { sourceId: id, tableName: "people" }
     const replies = [
-        chatToolReply(target, "describe_dataset"),
-        chatToolReply({ ...target, mode: "count", title: "rejected-marker", measure: { fn: "sum", field: "id" } }, "query_dataset"),
-        chatToolReply({ ...target, mode: "count", title: "rejected-marker" }, "query_dataset"),
+        chatToolReply({ ...target, delivery: { goal: "create", requirements: [{ requirement: "列出所有人员编号" }] } }, "describe_dataset"),
+        chatToolReply({ destination: "create", sourceId: id, sql: "SELECT unseen FROM people", title: "rejected-marker" }, "propose_sql"),
+        chatToolReply({ destination: "create", sourceId: id, sql: "SELECT id FROM people", title: "已修正" }, "propose_sql"),
     ]
     const sent: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
@@ -177,21 +203,21 @@ test("a native query with conflicting arguments is corrected before execution, w
     })
     const assistant = new WorkspaceAssistant({
         getPublic: () => ({ id, name: "测试", engine: "sqlite" }), isScopeCurrent: () => true,
-        describe: async () => ({ preferences: emptyDatasourcePreferences(), warnings: [],
+        prepareRead: fixturePrepareRead,
+        describe: async () => fixtureSchema({ warnings: [],
             tables: [{ name: target.tableName, columns: [{ name: "id", type: "INTEGER" }] }] }),
     }, () => new ConfiguredWorkspaceModel({ ...config, provider: "deepseek" }))
     const events: string[] = []
-    const [draft] = await assistant.turn(assistantInput({ datasourceIds: [id], instruction: "统计全部人数" }), {
+    const [draft] = await assistant.turn(assistantInput({ datasourceIds: [id], instruction: "列出所有人员编号" }), {
         ...turnOptions, onToolEvent: event => events.push(event.tool),
     })
     assert.equal(sent.length, 3)
     const { validation } = JSON.parse(sent[2]!)
-    assert.equal(validation[0].code, "custom")
-    assert.deepEqual(validation[0].path, ["measure"])
+    assert.deepEqual(validation[0].path, ["sql"])
     assert.doesNotMatch(sent[2]!, /rejected-marker/)
-    assert.deepEqual(events, ["describe_dataset", "query_dataset", "query_dataset"])
+    assert.deepEqual(events, ["describe_dataset", "propose_sql", "propose_sql"])
     assert.ok(draft?.kind === "draft")
-    assert.equal(draft.document.components[0]?.title, "rejected-marker")
+    assert.equal(draft.document.queries[0]?.sql, "SELECT id FROM people")
     assert.deepEqual(draft.document.queries[0]?.filters, [])
 })
 
@@ -202,15 +228,15 @@ test("DeepSeek native tools bind omissions and request only a rejected property 
         { type: "rolling", unit: "day", count: 7 }, { type: "rolling", unit: "day", count: 30 },
     ] as const
     const replies = [
-        chatToolReply({}, "describe_dataset"),
+        chatToolReply({ delivery: { goal: "create", requirements: [{ requirement: "生成统计工作台" }] } }, "describe_dataset"),
         chatToolReply({ category: "component" }, "list_workspace_capabilities"),
         chatToolReply({ mode: "create", candidate: {
-            version: 2, description: "private-proposal-marker", queries: [{}],
+            version: 2, description: "private-proposal-marker", queries: [{ sql: "SELECT id FROM orders" }],
             components: ranges.map((range, index) => ({
                 type: "count", period: { field: "created_at", range }, layout: { width: index === 1 ? 3 : "quarter" },
             })),
         } }, "propose_workspace"),
-        chatToolReply({ fix1: "quarter" }, "repair_workspace"),
+        chatToolReply({ revision: 1, edits: [{ op: "set", path: ["candidate","components",1,"layout","width"], value: "quarter" }] }, "repair_proposal"),
     ]
     const requests: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
@@ -219,7 +245,8 @@ test("DeepSeek native tools bind omissions and request only a rejected property 
     })
     const assistant = new WorkspaceAssistant({
         getPublic: () => ({ id, name: "测试", engine: "sqlite" }), isScopeCurrent: () => true,
-        describe: async () => ({ preferences: emptyDatasourcePreferences(), warnings: [], tables: [{ name: "orders", columns: [
+        prepareRead: fixturePrepareRead,
+        describe: async () => fixtureSchema({ warnings: [], tables: [{ name: "orders", columns: [
             { name: "id", type: "INTEGER" }, { name: "created_at", type: "DATETIME" },
         ] }] }),
     }, () => new ConfiguredWorkspaceModel({ ...config, provider: "deepseek" }))
@@ -230,13 +257,15 @@ test("DeepSeek native tools bind omissions and request only a rejected property 
     assert.equal(requests.length, 4)
     assert.doesNotMatch(requests.join(""), /private-proposal-marker/)
     const { tools } = JSON.parse(requests[3]!)
-    assert.deepEqual(tools.map((item: { function: { name: string } }) => item.function.name), ["repair_workspace", "replan", "finish_turn"])
-    assert.match(tools[0].function.parameters.properties.fix1.description, /components\.1\.layout\.width/)
+    const names = tools.map((item: { function: { name: string } }) => item.function.name)
+    assert.ok(names.includes("repair_proposal") && names.includes("replan") && names.includes("finish_turn"))
+    assert.ok(names.includes("propose_workspace"))
+    assert.deepEqual(JSON.parse(JSON.parse(requests[3]!).messages[1].content).editable, [["candidate","components",1,"layout","width"]])
     assert.deepEqual(draft.document.components.map(c => c.type === "count" && c.period?.range), ranges)
     assert.ok(draft.document.components.every(c => c.layout?.width === "quarter"))
 })
 
-test("a broken native proposal can be requested again, a well-formed illegal operation cannot", async (t) => {
+test("native transport rejects malformed JSON but preserves parsed arguments for the tool validator", async (t) => {
     const broken = chatToolReply({}, "propose_workspace")
     broken.choices[0]!.message.tool_calls[0]!.function.arguments = '{"mode":"operations","candidate":'
     const denied = chatToolReply({ mode: "unregistered" }, "propose_workspace")
@@ -244,15 +273,15 @@ test("a broken native proposal can be requested again, a well-formed illegal ope
     t.mock.method(globalThis, "fetch", async () => Response.json(replies.shift()))
     const model = new ConfiguredWorkspaceModel({ ...config, provider: "deepseek" })
     const options = { ...modelOptions, tools: { propose_workspace: { ...tool, inputSchema: z.strictObject({ mode: z.literal("operations") }) } } }
-    await assert.rejects(model.request(context, options), { reason: "ai_invalid_response" })
     await assert.rejects(model.request(context, options), { reason: "ai_invalid_tool_call" })
+    assert.deepEqual(await model.request(context, options), { kind: "call", tool: "propose_workspace", args: { mode: "unregistered" } })
 })
 
 test("a missing structured step gets one bounded reminder without replaying the provider's text", async (t) => {
     const marker = "ignored-model-text"
     const omitted = { choices: [{ index: 0, message: { role: "assistant", content: marker }, finish_reason: "stop" }] }
     const answer = chatToolReply({ blocks: [{ kind: "text", text: "收到" }] }, "finish_turn")
-    const replies = [omitted, answer, omitted, omitted]
+    const replies = [omitted, answer, omitted, omitted, omitted]
     const requests: string[] = []
     t.mock.method(globalThis, "fetch", async (_input: unknown, init: RequestInit) => {
         requests.push(String(init.body))
@@ -261,9 +290,10 @@ test("a missing structured step gets one bounded reminder without replaying the 
     const id = randomUUID()
     const assistant = new WorkspaceAssistant({
         getPublic: () => ({ id, engine: "sqlite", name: "测试来源" }),
-        describe: async () => ({
+        prepareRead: fixturePrepareRead,
+        describe: async () => fixtureSchema({
             tables: [{ name: "records", columns: [{ name: "id", type: "INTEGER" }] }],
-            preferences: emptyDatasourcePreferences(), warnings: [],
+            warnings: [],
         }),
         isScopeCurrent: () => true,
     }, () => new ConfiguredWorkspaceModel({ ...config, provider: "deepseek" }))
@@ -271,9 +301,9 @@ test("a missing structured step gets one bounded reminder without replaying the 
     const [block] = await assistant.turn(input, turnOptions)
     assert.equal(block?.kind, "text")
     assert.equal(requests.length, 2)
-    assert.equal(JSON.parse(JSON.parse(requests[1]!).messages[1].content).missingStep, true)
+    assert.ok(JSON.parse(JSON.parse(requests[1]!).messages[1].content).validation?.length)
     assert.equal((await assistant.turn(input, turnOptions))[0]?.kind, "question")
-    assert.equal(requests.length, 4)
+    assert.equal(requests.length, 5)
     assert.ok(!requests.join("").includes(marker))
 })
 
@@ -300,7 +330,7 @@ test("an SDK step cannot execute a registered operation, auto-continue, or retry
     assert.equal(fetch.mock.callCount(), 1)
 })
 
-test("prompt comparison uses one decision protocol for both variants and never exposes saved filter values", async (t) => {
+test("prompt comparison uses one decision protocol for both variants and includes authorized SQL parameters without business rows", async (t) => {
     const { directory, storage } = await createFixture(t)
     const { sources } = createApplication(storage)
     t.after(() => sources.close())
@@ -313,7 +343,8 @@ test("prompt comparison uses one decision protocol for both variants and never e
         const messages: { role: string; content: string }[] = JSON.parse(body).messages
         const input = JSON.parse(messages.find(({ role }) => role === "user")!.content)
         const plan = { actions: [{ kind: "workspace", aspect: "title" }] }
-        if (input.purpose === "edit_plan") return Response.json(chatToolReply(toolCall("plan_workspace", plan), "assistant_step"))
+        if (input.purpose === "edit_plan") return Response.json(chatToolReply(toolCall("plan_workspace",
+            { ...plan, delivery: { goal: "edit", requirements: [{ requirement: input.instruction }] } }), "assistant_step"))
         assert.deepEqual(input.editPlan, plan)
         const step = input.results.length === 0 ? toolCall("describe_workspace", {}) : toolCall("propose_workspace", {
             mode: "operations", candidate: { operations: [{ type: "workspace.rename", title: "订单待核查" }] },
@@ -331,6 +362,7 @@ test("prompt comparison uses one decision protocol for both variants and never e
     assert.equal(requests.length, 6)
     for (const serialized of requests) {
         assert.ok(serialized.includes(sample.input.instruction))
-        assert.ok(!serialized.includes("ORD-001"))
+        assert.ok(serialized.includes("ORD-001"))
+        assert.doesNotMatch(serialized, /ORD-002/)
     }
 })

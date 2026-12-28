@@ -1,3 +1,4 @@
+import { nativeQuery, testAccess } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -9,8 +10,8 @@ import { manageComponent } from "../../src/app/community/workspaces/component-ma
 
 const source = randomUUID()
 const doc = workspaceDocumentSchema.parse({
-    version: 2, title: "表", queries: [{ id: "q", datasourceId: source, table: "records", fields: ["id", "name", "cost"],
-        filters: [{ field: "id", operator: "gt", value: 2 }] }],
+    version: 2, title: "表", queries: [nativeQuery(source, "SELECT id, name, cost FROM records WHERE id > :after", "records", ["id", "name", "cost"],
+        { identity: "id", parameters: { after: 2 } })],
     components: [{ type: "table", id: "t", title: "表", queryId: "q", columns: [
         { field: "name", label: "姓名" }, { field: "cost", label: "金额（元）", format: "number", scale: "cents" },
     ] }],
@@ -22,13 +23,12 @@ test("detail setup requires an authorized, projected single key", () => {
         preferences: emptyDatasourcePreferences(), warnings: [], tables: [{ name: "records", kind: "table",
             columns: [{ name: "id", type: "int", primaryKeyPosition: 1, nullable: false }], relations: [] }],
     }
+    schema.preferences.access = testAccess(schema.tables)
     assert.equal(detailIdentity(schema, query), "id")
     assert.equal(detailIdentity(schema, { ...query, fields: ["name"] }), undefined)
-    for (const restriction of [{ mask: "partial" as const }, { read: false }, { filter: false }]) {
-        schema.preferences.access = { tables: [{ name: "records", columns: [{ name: "id", ...restriction }] }] }
-        assert.equal(detailIdentity(schema, query), undefined)
-    }
-    schema.preferences.access = undefined
+    schema.preferences.access = { version: 3, tables: [] }
+    assert.equal(detailIdentity(schema, query), undefined)
+    schema.preferences.access = testAccess(schema.tables)
     schema.tables[0]!.columns.push({ name: "name", type: "text", primaryKeyPosition: 2 })
     assert.equal(detailIdentity(schema, query), undefined)
 })

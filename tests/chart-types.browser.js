@@ -1,3 +1,4 @@
+import { grantFixture } from "./fixtures/browser-access.js"
 import assert from "node:assert/strict"
 
 export default async function chartTypes(page, origin) {
@@ -10,22 +11,24 @@ export default async function chartTypes(page, origin) {
     await post("/api/auth/login", { username: "admin", password: "shuriva" })
     const { paymentPath } = await (await page.request.get(origin + "/test-info")).json()
     const source = await post("/api/datasources", { name: "支付验收库", engine: "sqlite", config: { path: paymentPath } })
-    const base = { datasourceId: source.id, table: "payments", limit: 100 }
+    await grantFixture(page, origin, source.id)
+    const base = { operation: { id: "data.query", version: 2 }, datasourceId: source.id, table: "payments", limit: 100 }
     const count = { fn: "count", field: "payment_id", as: "attempts" }
     const sum = { fn: "sum", field: "amount", as: "total" }
     const states = {
-        ...base, id: "states", fields: ["state", "attempts", "total"], groupBy: ["state"],
-        aggregates: [count, sum], orderBy: { field: "attempts", direction: "desc" },
+        ...base, id: "states", fields: ["state", "attempts", "total"], sql: "SELECT state, COUNT(payment_id) AS attempts, SUM(amount) AS total FROM payments GROUP BY state ORDER BY attempts DESC",
+        annotations: { dimensions: ["state"], measures: [count, sum] },
     }
     const daily = {
-        ...base, id: "daily", fields: ["period", "attempts", "total"], groupBy: ["period"],
-        timeBucket: { field: "paid_at", as: "period", unit: "day" },
-        aggregates: [count, sum], orderBy: { field: "period", direction: "asc" },
+        ...base, id: "daily", fields: ["period", "attempts", "total"], timeAxis: { field: "paid_at", as: "period", unit: "day" },
+        sql: "SELECT DATE(paid_at) AS period, COUNT(payment_id) AS attempts, SUM(amount) AS total FROM payments GROUP BY DATE(paid_at) ORDER BY period",
+        annotations: { dimensions: ["period"], measures: [count, sum] },
     }
     const queries = [
         states, { ...states, id: "limited", limit: 1 }, daily,
-        { ...daily, id: "byState", fields: ["period", "state", "attempts"], groupBy: ["period", "state"], aggregates: [count] },
-        { ...base, id: "payments", fields: ["payment_id", "amount"], orderBy: { field: "payment_id", direction: "asc" } },
+        { ...daily, id: "byState", fields: ["period", "state", "attempts"], sql: "SELECT DATE(paid_at) AS period, state, COUNT(payment_id) AS attempts FROM payments GROUP BY DATE(paid_at), state ORDER BY period",
+            annotations: { dimensions: ["period", "state"], measures: [count] } },
+        { ...base, id: "payments", fields: ["payment_id", "amount"], identity: "payment_id", sql: "SELECT payment_id, amount FROM payments ORDER BY payment_id" },
     ]
     const group = { queryId: "states", xField: "state", yField: "attempts" }
     const days = { queryId: "daily", xField: "period", yField: "attempts" }

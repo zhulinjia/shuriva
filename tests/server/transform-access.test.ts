@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test, { type TestContext } from "node:test"
@@ -207,7 +208,7 @@ test("activation belongs to the session, component, digest, source generation an
     assert.equal((await access("renew", { leases: [lease] }, other)).statusCode, 409)
     assert.equal((await access("renew", { leases: [lease] })).json().instanceId, instanceId)
     const changed = await app.inject({ method: "PUT", url: "/api/datasources/" + sourceId + "/metadata",
-        headers: { ...WRITE_HEADERS, cookie }, payload: { revision: 0, tables: [], relations: [], aiScope: { mode: "all", tables: [] } } })
+        headers: { ...WRITE_HEADERS, cookie }, payload: { revision: 1, tables: [], relations: [], access: { version: 3, tables: [{ name: "records", columns: ["id","name","status"].map(readableField) }] } } })
     assert.equal(changed.statusCode, 200, changed.body)
     assert.equal((await access("renew", { leases: [lease] })).statusCode, 409)
     assert.equal((await access("run", { ...input, confirmed: true })).statusCode, 409)

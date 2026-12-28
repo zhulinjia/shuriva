@@ -1,18 +1,13 @@
+import { grantFixture } from "./fixtures/browser-access.js"
+import { createChartSource } from "./fixtures/chart-source.js"
 import assert from "node:assert/strict"
 
 export default async function chartSeries(page, origin) {
-    const headers = { origin, "x-shuriva-request": "1" }
-    const post = async (path, data) => {
-        const response = await page.request.post(origin + path, { headers, data })
-        assert.ok(response.ok(), await response.text())
-        return response.json()
-    }
-    await post("/api/auth/login", { username: "admin", password: "shuriva" })
-    const { paymentPath } = await (await page.request.get(origin + "/test-info")).json()
-    const source = await post("/api/datasources", { name: "支付验收库", engine: "sqlite", config: { path: paymentPath } })
+    const { headers, post, source } = await createChartSource(page, origin)
+    await grantFixture(page, origin, source.id)
     const base = {
-        datasourceId: source.id, table: "payments", timeBucket: { field: "paid_at", as: "period", unit: "day" },
-        orderBy: { field: "period", direction: "asc" }, limit: 100,
+        datasourceId: source.id, table: "payments", timeAxis: { field: "paid_at", as: "period", unit: "day" },
+        operation: { id: "data.query", version: 2 }, limit: 100,
     }
     const count = { fn: "count", field: "payment_id", as: "attempts" }
     const sum = { fn: "sum", field: "amount", as: "total" }
@@ -32,10 +27,10 @@ export default async function chartSeries(page, origin) {
     const data = {
         version: 2, title: "支付趋势",
         queries: [
-            { ...base, id: "daily", fields: ["period", "attempts", "total", "largest"], groupBy: ["period"],
-                aggregates: [count, sum, { fn: "max", field: "amount", as: "largest" }] },
-            { ...base, id: "by_state", fields: ["period", "state", "attempts", "total"], groupBy: ["period", "state"],
-                aggregates: [count, sum] },
+            { ...base, id: "daily", fields: ["period", "attempts", "total", "largest"], sql: "SELECT DATE(paid_at) AS period, COUNT(payment_id) AS attempts, SUM(amount) AS total, MAX(amount) AS largest FROM payments GROUP BY DATE(paid_at) ORDER BY period",
+                annotations: { dimensions: ["period"], measures: [count, sum, { fn: "max", field: "amount", as: "largest" }] } },
+            { ...base, id: "by_state", fields: ["period", "state", "attempts", "total"], sql: "SELECT DATE(paid_at) AS period, state, COUNT(payment_id) AS attempts, SUM(amount) AS total FROM payments GROUP BY DATE(paid_at), state ORDER BY period",
+                annotations: { dimensions: ["period", "state"], measures: [count, sum] } },
         ],
         components: [measures, states],
     }

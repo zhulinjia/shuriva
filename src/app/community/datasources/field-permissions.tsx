@@ -1,130 +1,121 @@
 import { useState } from "react"
-import { Ellipsis, Search, SlidersHorizontal } from "lucide-react"
-import { resolveField, type FieldAccess } from "@shared/schemas/source-access"
-import { sensitiveName } from "@shared/source-sensitivity"
-import type { DatasourceColumn } from "@shared/schemas/datasource-metadata"
+import type { FieldAnalysis } from "@shared/schemas/datasource-metadata"
+import { tablePolicy } from "@shared/schemas/source-access"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { FieldBatch } from "./field-batch"
-import { FieldDefaults } from "./field-defaults"
-import { addedPermissions, changeFieldAi, changeFields, chooseMode, fieldMode, presets, type FieldContext, type Mode } from "./field-permission-model"
-import { FieldSettings, PresetOptions, type EditingField } from "./field-settings"
-import { selectStyle, type TableSettings } from "./source-settings-types"
+import { NativeSelect } from "@/components/ui/native-select"
+import { autoAllowsAiValues } from "@shared/datasource-metadata"
+import { restoreRecommendations, selectColumns, type FieldContext } from "./field-permission-model"
+import type { TableSettings } from "./source-settings-types"
 
-function FieldPermissionRow({ column, context, select, setAi, setEditing }: {
-    column: DatasourceColumn
-    context: FieldContext
-    select: (column: DatasourceColumn, mode: Mode) => void
-    setAi: (names: string[], allow: boolean) => void
-    setEditing: (editing: EditingField) => void
-}) {
-    const { columns, inspect } = context
-    const { name } = column
-    const raw = columns.get(name)
-    const { aiEligible, ai } = inspect(column)
-    const mode = fieldMode(raw)
-    return <tr className="hover:bg-muted/30">
-        <th scope="row" className="px-3 py-2 text-label font-medium wrap-anywhere">
-            {name}
-            {sensitiveName(name) && <span className="ml-1 inline-block rounded bg-warning-soft px-1 text-xs text-warning">疑似敏感</span>}
-            {column.generated && <span className="ml-1 inline-block text-xs text-muted-foreground">生成列</span>}
-            {raw?.write === false && mode === "inherit" && <span className="ml-1 inline-block text-xs text-muted-foreground">禁写</span>}
-        </th>
-        <td className="px-1 py-1.5">
-            <select aria-label={name + " 访问策略"} className={selectStyle + " w-full max-w-44 text-label " +
-                (mode === "inherit" ? "border-transparent bg-transparent text-muted-foreground hover:border-input" : "")}
-                value={mode} onChange={e => select(column, e.target.value as Mode)}>
-                <PresetOptions inherit="继承默认" />
-                <option value="custom">自定义</option>
-            </select>
-        </td>
-        <td className="text-center">
-            <label className="flex min-h-9 items-center justify-center" title={aiEligible ? "允许 AI 使用字段结构" : "受表或字段权限限制"}>
-                <input type="checkbox" className="size-4 accent-primary" aria-label={name + " AI"}
-                    disabled={!aiEligible} checked={ai}
-                    onChange={e => setAi([name], e.target.checked)} />
-            </label>
-        </td>
-        <td className="text-center">
-            <Button size="icon-sm" variant="ghost" title="字段设置" aria-label={name + " 字段设置"}
-                onClick={() => setEditing({ column, initial: raw })}><Ellipsis /></Button>
-        </td>
-    </tr>
+function Recommendation({ analysis }: { analysis?: FieldAnalysis }) {
+    if (!analysis) return <span className="text-xs text-muted-foreground">未分析</span>
+    const status = { normal: "普通", sensitive: "敏感", uncertain: "不确定" }[analysis.sensitivity]
+    return <details className="text-xs leading-5 text-muted-foreground">
+        <summary className="cursor-pointer">
+            <span className={analysis.sensitivity !== "normal" ? "text-warning" : undefined}>{status}</span>
+            {autoAllowsAiValues(analysis) ? " · 默认开放取值" : " · 默认关闭取值"}
+        </summary>
+        <p>{analysis.businessRole} · {analysis.reason}</p>
+    </details>
 }
 
-export function FieldPermissions({ context, version, ...settings }: TableSettings & { context: FieldContext; version: string }) {
-    const { table, change } = settings
-    const { columns, rule } = context
+export function FieldPermissions({ table, context, current, preferences, change }: TableSettings & { context: FieldContext }) {
     const [search, setSearch] = useState("")
-    const [filter, setFilter] = useState("全部")
-    const [editing, setEditing] = useState<EditingField>()
-    const [batch, setBatch] = useState<"select" | "sensitive">()
-    const [defaults, setDefaults] = useState(false)
-    const term = search.trim().toLowerCase()
-    const matches = table.columns.filter(c => c.name.toLowerCase().includes(term))
-    const sensitive = matches.filter(c => sensitiveName(c.name))
-    const fields = filter === "疑似敏感" ? sensitive : filter === "已自定义" ? matches.filter(c => columns.has(c.name) || context.excluded.has(c.name)) : matches
-    const base = rule?.fieldDefault ?? "standard"
-    function setAi(names: string[], allow: boolean) {
-        change(value => changeFieldAi(value, table.name, names, allow))
+    const [filter, setFilter] = useState("all")
+    const notes = preferences.tables.find(item => item.name === table.name)
+    const fields = new Map(notes?.columns.map(column => [column.name, column]))
+    const manual = new Set(context.rule?.columns.filter(c => c.permissionOrigin === "user").map(c => c.name))
+    const saved = new Set(tablePolicy(current.preferences.access, table.name)?.columns.map(c => c.name))
+    const term = search.trim().toLocaleLowerCase()
+    const rows = table.columns.map(column => {
+        const note = fields.get(column.name)
+        const analysis = note?.analysis
+        const access = context.inspect(column)
+        const overridden = manual.has(column.name)
+        const restorable = access.readable && saved.has(column.name) && analysis &&
+            (overridden || access.allowAiValues !== autoAllowsAiValues(analysis))
+        return { name: column.name, description: note?.description || column.comment, analysis,
+            manual: overridden, restorable, ...access }
+    }).filter(row => {
+        if (term && !row.name.toLocaleLowerCase().includes(term) && !row.description?.toLocaleLowerCase().includes(term)) return false
+        switch (filter) {
+            case "all": return true
+            case "unassessed": return !row.analysis
+            case "values": return row.allowAiValues
+            case "manual": return row.manual
+            default: return row.analysis?.sensitivity === filter
+        }
+    })
+    const readable = rows.filter(row => row.readable)
+    const enabled = readable.filter(row => row.allowAiValues)
+    const restorable = readable.filter(row => row.restorable)
+    const restore = (names: string[]) => change(previous => restoreRecommendations(previous, table.name, names))
+
+    function toggle(names: string[], key: "read" | "values", enabled: boolean) {
+        change(previous => ({ ...previous, access: selectColumns(previous.access, table.name, names, key, enabled) }))
     }
-    function set(changes: Map<string, FieldAccess | undefined>) {
-        change(value => ({ ...value, access: changeFields(value.access, table.name, changes) }))
+
+    function group(key: "read" | "values", label: string, names: string[], count: number) {
+        const all = names.length > 0 && count === names.length
+        return <label className="flex items-center gap-1">
+            <input type="checkbox" aria-label={"当前结果全部" + label} disabled={!names.length || !context.available}
+                className="size-4 accent-primary" checked={all}
+                ref={input => { if (input) input.indeterminate = !all && count > 0 }}
+                onChange={event => toggle(names, key, event.target.checked)} />
+            {label}
+        </label>
     }
-    function select(column: DatasourceColumn, mode: Mode) {
-        const { name } = column
-        const previous = columns.get(name)
-        const initial = mode === "custom" ? previous : chooseMode(name, mode, previous)
-        const before = resolveField(base, name, previous)
-        const after = resolveField(base, name, initial)
-        if (mode === "custom" || fieldMode(previous) === "custom" || column.generated || addedPermissions(before, after).length) {
-            setEditing({ column, initial })
-        } else set(new Map([[name, initial]]))
-    }
-    return <div className="min-w-0">
-        <div className="flex flex-wrap items-center justify-between gap-1 px-3 pt-2">
-            <h4 className="text-sm font-medium">字段权限<span className="ml-3 text-xs font-normal text-muted-foreground">
-                默认 · {presets[base]}</span></h4>
-            <div className="flex flex-wrap items-center gap-1">
-                <Button size="sm" variant="ghost" onClick={() => setDefaults(true)}><SlidersHorizontal />管理默认策略</Button>
-                <Button size="sm" variant="outline" disabled={!fields.length} onClick={() => setBatch("select")}>批量设置</Button>
-            </div>
+
+    return <section aria-label="字段权限" className="px-3 py-2">
+        <div className="flex flex-wrap items-center gap-2 pb-2">
+            <Input type="search" className="min-w-32 flex-1 basis-36 sm:max-w-56" aria-label="搜索权限字段" placeholder="搜索字段或说明"
+                value={search} onChange={event => setSearch(event.target.value)} />
+            <NativeSelect aria-label="筛选权限字段" value={filter} onChange={event => setFilter(event.target.value)}>
+                <option value="all">全部字段</option>
+                <option value="sensitive">敏感</option>
+                <option value="uncertain">不确定</option>
+                <option value="unassessed">未分析</option>
+                <option value="normal">普通</option>
+                <option value="values">已开放取值</option>
+                <option value="manual">手动设置</option>
+            </NativeSelect>
+            <Button size="sm" variant="outline" disabled={!restorable.length}
+                title="仅应用当前结果中已保存读取权限且已分析的字段，会替换手动设置。保存后生效。"
+                onClick={() => restore(restorable.map(row => row.name))}>应用 AI 推荐（{restorable.length}）</Button>
         </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
-            <div className="relative min-w-36 flex-1 @min-[580px]:max-w-56">
-                <Search className="absolute top-2 left-2.5 size-4 text-muted-foreground" aria-hidden />
-                <Input type="search" className="pl-8" value={search} aria-label="筛选权限字段" placeholder="搜索字段"
-                    onChange={e => setSearch(e.target.value)} />
-            </div>
-            <div className="flex items-center gap-0.5 rounded-md bg-muted p-0.5">
-                {["全部", "已自定义", "疑似敏感"].map(option =>
-                    <button key={option} type="button" aria-pressed={filter === option} onClick={() => setFilter(option)}
-                        className="rounded px-2 py-1 text-xs text-muted-foreground hover:text-foreground aria-pressed:bg-card aria-pressed:text-foreground aria-pressed:shadow-xs">
-                        {option}{option === "疑似敏感" && " " + sensitive.length}
-                    </button>)}
-            </div>
-        </div>
-        {filter === "疑似敏感" && !!fields.length && <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-warning-soft px-3 py-2 text-xs">
-            <span>仅根据字段名称标记。建议禁止访问无业务用途的敏感字段。</span>
-            <Button size="sm" variant="outline" onClick={() => setBatch("sensitive")}>批量禁止访问</Button>
-        </div>}
+        <p className="pb-2 text-xs leading-5 text-muted-foreground">
+            当前 {rows.length} 列 · 可读 {readable.length} · AI 取值 {enabled.length} · 敏感 {rows.filter(r => r.analysis?.sensitivity === "sensitive").length} · 未分析 {rows.filter(r => !r.analysis).length}
+        </p>
         <table aria-label="字段权限" className="w-full table-fixed text-left text-sm">
-            <thead className="sticky top-0 z-10 bg-muted text-xs"><tr>
-                <th className="px-3 py-2 font-medium">字段</th>
-                <th className="w-28 px-1 font-medium @min-[520px]:w-[35%]">访问策略</th>
-                <th className="w-14 text-center font-medium @min-[520px]:w-24">AI 使用</th>
-                <th className="w-10 text-center font-medium @min-[520px]:w-16">操作</th>
-            </tr></thead>
-            <tbody className="divide-y">
-                {fields.map(column => <FieldPermissionRow key={column.name} column={column} context={context}
-                    select={select} setAi={setAi} setEditing={setEditing} />)}
-            </tbody>
+            <thead className="sticky top-0 bg-muted text-xs">
+                <tr>
+                    <th className="px-2 py-2 font-medium">字段</th>
+                    <th className="w-16 pl-2 font-medium">{group("read", "读取", rows.map(r => r.name), readable.length)}</th>
+                    <th className="w-20 pl-2 font-medium">{group("values", "AI 取值", readable.map(r => r.name), enabled.length)}</th>
+                </tr>
+            </thead>
+            <tbody>{rows.map(row => <tr key={row.name} className="border-b hover:bg-muted/30">
+                <th scope="row" className="px-2 py-2 font-normal wrap-anywhere">
+                    <div className="flex flex-wrap items-center gap-x-2">
+                        <span className="font-medium">{row.name}</span>
+                        {row.description && <span className="line-clamp-1 text-xs text-muted-foreground" title={row.description}>{row.description}</span>}
+                    </div>
+                    <div className="flex flex-wrap items-start gap-x-2">
+                        <Recommendation analysis={row.analysis} />
+                        {row.restorable &&
+                            <Button variant="link" size="xs" className="h-5 px-0" aria-label={row.name + " 恢复 AI 推荐"}
+                                onClick={() => restore([row.name])}>恢复推荐</Button>}
+                    </div>
+                </th>
+                <td className="pl-2 align-middle"><input type="checkbox" className="block size-4 accent-primary" disabled={!context.available}
+                    aria-label={row.name + " 允许读取"} checked={row.readable}
+                    onChange={event => toggle([row.name], "read", event.target.checked)} /></td>
+                <td className="pl-2 align-middle"><input type="checkbox" className="block size-4 accent-primary" disabled={!row.readable}
+                    aria-label={row.name + " AI 取值"} checked={row.allowAiValues}
+                    onChange={event => toggle([row.name], "values", event.target.checked)} /></td>
+            </tr>)}</tbody>
         </table>
-        {!fields.length && <p className="p-4 text-center text-sm text-muted-foreground">没有匹配的字段</p>}
-        {editing && <FieldSettings version={version} {...editing} context={context} close={() => setEditing(undefined)}
-            apply={value => { set(new Map([[editing.column.name, value]])); setEditing(undefined) }} />}
-        {batch && <FieldBatch version={version} context={context} fields={fields} sensitive={batch === "sensitive"}
-            close={() => setBatch(undefined)} set={set} setAi={setAi} />}
-        {defaults && <FieldDefaults version={version} {...settings} close={() => setDefaults(false)} />}
-    </div>
+        {!rows.length && <p className="py-3 text-muted-foreground">没有匹配的字段。</p>}
+    </section>
 }

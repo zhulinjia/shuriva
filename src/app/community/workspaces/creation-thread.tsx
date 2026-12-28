@@ -2,10 +2,13 @@ import { ArrowDown, LoaderCircle } from "lucide-react"
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react"
 import { BrandGlyph } from "@/components/layout/brand-glyph"
 import { Button } from "@/components/ui/button"
-import { AssistantRunDetails, PendingAssistantRun } from "./assistant-diagnostic"
+import { AssistantActivityList, AssistantRunDetails, PendingAssistantRun } from "./assistant-diagnostic"
 import { AssistantResults, AssistantText } from "./assistant-results"
+import { AssistantNotices } from "./assistant-recovery"
+import { TaskSummary } from "./task-progress"
+import { DictionaryConfirmation } from "./dictionary-confirmation"
 import type { AssistantContext } from "./use-assistant-context"
-import type { AssistantReply } from "./use-assistant-turn"
+import type { CreationExchange } from "./creation-history"
 
 type Props = {
     context: AssistantContext
@@ -13,11 +16,12 @@ type Props = {
     prompt: string
     hasTableTarget: boolean
     onSelect: () => void
+    onRevise: () => void
     onFill: (value: string, fromReference?: boolean) => void
 }
 
 function Exchange({ question, children, run }: {
-    question: string; children: ReactNode; run?: AssistantReply
+    question: string; children: ReactNode; run?: Pick<CreationExchange, "traceId" | "activity"> & { requestId: string }
 }) {
     return (
         <article className="min-w-0">
@@ -30,41 +34,45 @@ function Exchange({ question, children, run }: {
             <div className="flex items-center gap-2 text-primary">
                 <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-primary text-primary-foreground"><BrandGlyph /></span>
                 <span className="text-card-title font-semibold">Shuriva</span>
-                {run && <AssistantRunDetails requestId={run.requestId} traceId={run.traceId} />}
+                {run?.traceId && <AssistantRunDetails requestId={run.requestId} traceId={run.traceId} />}
             </div>
             <div className="mt-2 min-w-0 text-[15px] leading-7 wrap-anywhere sm:pl-9 sm:text-base sm:leading-[1.8]
                 [&_code]:rounded-md [&_code]:bg-muted [&_code]:px-1.5 [&_code]:py-0.5 [&_code]:text-[0.91em]">
+                <AssistantActivityList activity={run?.activity} />
                 {children}
             </div>
         </article>
     )
 }
 
-function History({ context, pendingId, prompt, hasTableTarget, onSelect, onFill }: Props) {
+function History({ context, pendingId, prompt, hasTableTarget, onSelect, onRevise, onFill }: Props) {
     const { history, reply } = context
     return <>
         {history.map(entry => entry.id !== reply?.requestId && (
-            <Exchange key={entry.id} question={entry.question}>
+            <Exchange key={entry.id} question={entry.question} run={{ requestId: entry.id, traceId: entry.traceId, activity: entry.activity }}>
                 <AssistantText conversation text={entry.answer} />
             </Exchange>
         ))}
         {reply && (
             <Exchange key={reply.requestId} question={reply.instruction} run={reply}>
-                <AssistantResults conversation blocks={reply.blocks} controls={{
-                    context, disabled: !!pendingId, hasTableTarget, inputEmpty: !prompt, onSelect, onFill,
+                <AssistantNotices feedback={reply.feedback} />
+                <AssistantResults conversation delivered={reply.delivered} blocks={reply.blocks} controls={{
+                    context, disabled: !!pendingId, hasTableTarget, onSelect, onFill,
                 }} />
-            </Exchange>
-        )}
-        {context.receipt && (
-            <Exchange question="">
-                <p role="status" className="text-success">{context.receipt}</p>
+                {reply.feedback?.dictionaryProposal && <DictionaryConfirmation proposal={reply.feedback.dictionaryProposal}
+                    disabled={!!pendingId || !!context.warning} />}
+                <TaskSummary progress={reply.feedback?.taskProgress} onFill={pendingId || !reply.dialogueRef ? undefined : text => {
+                    context.edited()
+                    onFill(prompt.trim() && !context.suggestion ? prompt.trim() + "\n" + text : text)
+                }} />
             </Exchange>
         )}
         {pendingId && (
             <Exchange key={pendingId} question={prompt.trim()}>
-                <div role="status" className="flex items-center gap-2 text-muted-foreground">
+                <div role="status" className="flex flex-wrap items-center gap-2 text-muted-foreground">
                     <LoaderCircle className="size-4 motion-safe:animate-spin" aria-hidden="true" />
                     <PendingAssistantRun requestId={pendingId} />
+                    <Button type="button" size="xs" variant="outline" onClick={onRevise}>停止并修改需求</Button>
                 </div>
             </Exchange>
         )}

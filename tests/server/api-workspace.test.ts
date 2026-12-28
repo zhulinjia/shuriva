@@ -1,3 +1,4 @@
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -10,7 +11,7 @@ test("an unavailable HTTP source does not interrupt sibling database components 
     const db = await createSource(headers.cookie, "本地来源", createSqliteFile("local", ["local-only"]))
     const base = documentFor(db)
     const payload = { ...base, version: 2,
-        queries: [...base.queries, { id: "api", datasourceId: id, api: { revision: revisions.directory }, table: "directory", fields: ["name"] }],
+        queries: [...base.queries, { id: "api", datasourceId: id, operation: queryOperation, api: { revision: revisions.directory }, table: "directory", fields: ["name"] }],
         components: [...base.components, { id: "remote", type: "table", title: "远端", queryId: "api" }],
     }
     const post = (route: string, payload: object) => app.inject({ method: "POST", url: "/api/workspaces" + route, headers, payload })
@@ -36,7 +37,7 @@ test("REST components preserve binding provenance on draft, saved and historic r
     source.operations[0]!.fields.push({ key: "quantity", path: ["quantity"], type: "integer" },
         { key: "extra", path: ["extra"], type: "string", ai: false })
     const { id, revisions, url } = await save()
-    const query = { id: "q", datasourceId: id, table: "directory", fields: ["name", "quantity"], api: { revision: revisions.directory } }
+    const query = { id: "q", datasourceId: id, operation: queryOperation, table: "directory", fields: ["name", "quantity"], api: { revision: revisions.directory } }
     const doc = { version: 2, title: "业务数据", queries: [query], components: [
         { type: "table", title: "目录", queryId: "q", id: "list" },
         { type: "metric", title: "数量", field: "quantity", queryId: "q", id: "card" },
@@ -96,7 +97,7 @@ test("GraphQL projection routes through server-owned selections and reports inco
     const { id, revisions } = await save({ ...source, engine: "graphql", operations: [op],
         schema: "type Item { name: String code: Int } type Query { item: Item }" })
     const payload = { title: "明细", version: 2, components: [{ id: "view", type: "table", title: "目录", queryId: "q" }],
-        queries: [{ id: "q", datasourceId: id, table: op.id, fields: ["name"], api: { revision: revisions[op.id] } }] }
+        queries: [{ id: "q", datasourceId: id, operation: queryOperation, table: op.id, fields: ["name"], api: { revision: revisions[op.id] } }] }
     const created = await app.inject({ method: "POST", headers, url: "/api/workspaces", payload })
     assert.equal(created.statusCode, 201, created.body)
     const { id: workspace, revision } = created.json()

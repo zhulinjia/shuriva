@@ -21,7 +21,14 @@ const phone: WorkspaceTableColumn = {
 }
 const columns = [phone, email]
 const document = workspaceDocumentSchema.parse({
-    version: 2, title: "业务", queries: [{ id: "q", datasourceId, table: "people", fields: ["phone", "email"] }],
+    version: 2, title: "业务", queries: [{
+        id: "q",
+        datasourceId,
+        table: "people",
+        fields: ["phone", "email"],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT phone, email FROM people",
+    }],
     components: [{ id: "people", title: "会员", type: "table", queryId: "q", columns }],
 })
 const query = document.queries[0]!
@@ -65,7 +72,7 @@ test("manual and AI previews, the live table and history budget every projected 
         assert.deepEqual(displayPage([{ ...email, hidden: false }, phone], over.rows), page)
         const marks = versionMarks(document, "people", over.rows)
         assert.deepEqual(marks, [{ field: "email", marks: ["dash"] }, { field: "phone", marks: ["unavailable"] }])
-        const history = displayPage([{ field: "phone" }, { field: "email", hidden: false }], over.rows, undefined, marks)
+        const history = displayPage([{ field: "phone" }, { field: "email", hidden: false }], over.rows, marks)
         assert.equal(history.get("phone")?.[0]?.kind, "error")
         assert.deepEqual(history.get("email")?.[0], { kind: "text", value: "-", ruleId: "" })
     } finally {

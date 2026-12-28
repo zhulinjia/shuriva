@@ -1,5 +1,5 @@
 import { getWorkspacePrimaryKey } from "../../../../shared/datasource-metadata.js"
-import { rowScopeType } from "../../../../shared/row-scope.js"
+import { textOrNumericType } from "../../../../shared/field-types.js"
 import type { DatasourceSchema } from "../../../../shared/schemas/datasource-metadata.js"
 import type { WorkspaceDocument, WorkspaceQuery } from "../../../../shared/schemas/workspace.js"
 import { sectionsSchema } from "../../../../shared/schemas/workspace-blocks/statistics.js"
@@ -14,9 +14,9 @@ export type Entry = Section["fields"][number] & { group: string }
 export function detailIdentity(schema: DatasourceSchema, query: WorkspaceQuery) {
     const table = schema.tables.find(t => t.name === query.table)
     const key = table && getWorkspacePrimaryKey(table)
-    if (schema.warnings.length || !table || !key || !rowScopeType(key.type) || !query.fields.includes(key.name)) return
+    if (schema.warnings.length || !table || !key || !(["integer", "text"] as const).some(kind => kind === textOrNumericType(key.type)) || !query.fields.includes(key.name)) return
     const access = fieldContext(table, schema.preferences, false).inspect(key)
-    if (access.readable && !access.field?.mask && access.field?.filter !== false) return key.name
+    if (access.readable) return key.name
 }
 
 export function detailEntries(item: Extract<Component, { type: "detail" | "table" }>, query: WorkspaceQuery): Entry[] {

@@ -7,7 +7,7 @@ import { ResultBuffer } from "../result-rows.js"
 import type { RowDataPacket } from "mysql2"
 import type { Pool } from "mysql2/promise"
 import type { SchemaRead } from "../../../shared/schemas/datasource-metadata.js"
-import type { CompiledQuery, Datasource, QueryRow } from "../contracts.js"
+import type { CompiledQuery, Datasource, PreparedRead, QueryRow } from "../contracts.js"
 import { addWarning, applyKeys, groupColumns, MAX_COLUMNS, MAX_KEYS } from "../metadata.js"
 import type { ColumnRow, KeyRow } from "../metadata.js"
 
@@ -123,6 +123,30 @@ export async function describeMysql(source: MysqlDatasource, pool?: Pool, detail
             return schema
         }
     })
+}
+
+export function prepareMysql(pool: Pool, query: CompiledQuery, signal?: AbortSignal): Promise<PreparedRead> {
+    return withConnection(pool, signal, connection => new Promise<PreparedRead>((resolve, reject) => {
+        connection.prepare(query.sql, (error, statement) => {
+            if (error) return reject(error)
+            try {
+                // mysql2's callback statement exposes the server descriptors at runtime.
+                if (!("columns" in statement) || !Array.isArray(statement.columns) ||
+                    !("parameters" in statement) || !Array.isArray(statement.parameters)) {
+                    throw new ServiceError("unavailable", "当前 MySQL 驱动未返回预编译结果描述。")
+                }
+                const columns = statement.columns.map((field: mysql.FieldPacket) => ({
+                    name: field.name, type: field.columnType == null ? undefined : String(field.columnType),
+                }))
+                // In this driver prepare also populates the connection's statement cache.
+                // unprepare evicts the entry and closes the same handle before rollback.
+                connection.unprepare(query.sql)
+                resolve({ columns, parameterCount: statement.parameters.length })
+            } catch (err) {
+                reject(err)
+            }
+        })
+    }))
 }
 
 export function executeMysql(pool: Pool, query: CompiledQuery, signal?: AbortSignal): Promise<QueryRow[]> {

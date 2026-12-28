@@ -14,16 +14,33 @@ export default async function workspaceFilterbar(page, origin) {
     const second = await source("独立支付库", relatedPath)
     const pageFilters = [{ id: "paymentState", label: "支付状态", field: "state", operator: "eq", valueType: "text" }]
     const rows = {
-        id: "orders", datasourceId: first.id, table: "payments", fields: ["state", "amount"],
-        orderBy: { field: "amount", direction: "asc" }, limit: 1,
+        id: "orders",
+        datasourceId: first.id,
+        table: "payments",
+        fields: ["state", "amount"],
+        limit: 1,
+        operation: { id: "data.query", version: 2 },
+        sql: "SELECT state, amount FROM payments ORDER BY amount ASC",
     }
     const total = {
-        id: "sum", datasourceId: first.id, table: "payments", fields: ["total"],
-        aggregates: [{ fn: "sum", field: "amount", as: "total" }],
+        id: "sum",
+        datasourceId: first.id,
+        table: "payments",
+        fields: ["total"],
+        inputs: ["state"],
+        operation: { id: "data.query", version: 2 },
+        sql: "SELECT SUM(amount) AS total FROM payments",
+        annotations: { measures: [{ fn: "sum", field: "amount", as: "total" }] },
     }
     const other = {
-        id: "other", datasourceId: second.id, table: "payments", fields: ["id", "state"],
-        filters: [{ field: "amount", operator: "gte", value: 120 }],
+        id: "other",
+        datasourceId: second.id,
+        table: "payments",
+        fields: ["id", "state"],
+        filters: [],
+        operation: { id: "data.query", version: 2 },
+        sql: "SELECT id, state FROM payments WHERE amount >= :p0",
+        parameters: {"p0":120},
     }
     const saved = await post("/api/workspaces", {
         version: 2, title: "跨来源页面筛选", queries: [rows, total, other],

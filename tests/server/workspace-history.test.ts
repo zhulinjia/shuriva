@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test, { type TestContext } from "node:test"
@@ -7,7 +8,6 @@ import { getQueryRelations } from "../../server/datasources/query.js"
 import { resolveRowsRelation } from "../../server/datasources/related-rows.js"
 import { DatasourceService } from "../../server/datasources/service.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema, workspaceProposalSchema } from "../../shared/schemas/workspace.js"
 import { workspaceResponseSchema } from "../../shared/schemas/workspace-response.js"
 import { VERSION_READ_HEADER, versionPreviewSchema, versionQueryPageSchema, workspaceVersionsSchema } from "../../shared/schemas/workspace-versions.js"
@@ -91,9 +91,9 @@ test("version preview renders only the selected layout and executes its original
     const fingerprint = "b".repeat(64)
     const original = workspaceDocumentSchema.parse({
         ...document, title: "Original", description,
-        queries: [{ ...document.queries[0], filters: [{ field: "name", operator: "eq", value: fixed }] }, {
-            ...document.queries[0], id: "totals", groupBy: ["status"], fields: ["status", "amount"],
-            aggregates: [{ fn: "count", field: "id", as: "amount" }], having: [{ field: "amount", operator: "gt", value: 0 }],
+        queries: [{ ...document.queries[0], sql: "SELECT id, name, status FROM records WHERE name = :name", parameters: { name: fixed } }, {
+            ...document.queries[0], id: "totals", fields: ["status", "amount"], identity: undefined,
+            sql: "SELECT status, COUNT(id) AS amount FROM records GROUP BY status HAVING COUNT(id) > 0",
         }],
         components: [{
             ...document.components[0], columns: [{ field: "status", label: "状态", format: "badge" }],
@@ -150,9 +150,11 @@ test("version preview renders only the selected layout and executes its original
     assert.equal((await preview(id, "query", { revision, targetRevision: revision, componentId: "table" })).statusCode, 200)
     const [table, count, aggregate, current] = executions.mock.calls.map(({ arguments: [query] }) => query)
     assert.equal(table!.offset, 2)
-    assert.deepEqual(table!.filters.map(({ value }) => value), [fixed, initial])
-    assert.deepEqual(count!.filters.map(({ value }) => value), [fixed, card, initial])
-    assert.deepEqual(aggregate!.having, original.queries[1]!.having)
+    assert.deepEqual(table!.parameters, { name: fixed })
+    assert.deepEqual(table!.filters.map(({ value }) => value), [initial])
+    assert.deepEqual(count!.parameters, { name: fixed })
+    assert.deepEqual(count!.filters.map(({ value }) => value), [card, initial])
+    assert.deepEqual(aggregate!.sql, original.queries[1]!.sql)
     assert.deepEqual(current!.filters, [])
     assert.deepEqual(await read(id), saved)
     assert.deepEqual(snapshots.all(id), before)
@@ -194,7 +196,7 @@ test("version layout redacts sensitive display names and free-text placeholders 
 test("version reads reject untrusted layouts, stale baselines and historical queries outside the current scope", async (t) => {
     const { app, headers, document, create, read, update, preview } = await historyFixture(t)
     const first = await create(document)
-    const limited = { ...document, queries: document.queries.map((query) => ({ ...query, fields: ["id"] })) }
+    const limited = { ...document, queries: document.queries.map((query) => ({ ...query, fields: ["id"], sql: "SELECT id FROM records" })) }
     const saved = await update(first.id, first.revision, { document: limited })
     const target = { revision: saved.revision, targetRevision: first.revision }
     const executions = t.mock.method(DatasourceService.prototype, "execute")
@@ -210,11 +212,11 @@ test("version reads reject untrusted layouts, stale baselines and historical que
     const datasourceId = document.queries[0]!.datasourceId
     const changed = await app.inject({
         method: "PUT", headers, url: `/api/datasources/${datasourceId}/metadata`,
-        payload: { revision: 0, aiScope: { mode: "selected", tables: [{ name: "records", columns: ["id"] }] }, tables: [], relations: [] },
+        payload: { revision: 1, access: { version: 3, tables: [{ name: "records", columns: [readableField("id")] }] }, tables: [], relations: [] },
     })
     assert.equal(changed.statusCode, 200, changed.body)
     const denied = await preview(saved.id, "query", { ...target, componentId: "table" })
-    assert.equal(denied.statusCode, 400, denied.body)
+    assert.ok([400,403].includes(denied.statusCode), denied.body)
     assert.equal(executions.mock.callCount(), 0)
     const allowed = await preview(saved.id, "query", { ...target, targetRevision: saved.revision, componentId: "table" })
     assert.equal(allowed.statusCode, 200, allowed.body)
@@ -226,7 +228,7 @@ test("version summaries exclude documents and filter values, and only the reques
     const privateFilter = randomUUID()
     const filtered = {
         ...document, title: "Filtered", queries: document.queries.map((query) => ({
-            ...query, filters: [{ field: "name", operator: "eq", value: privateFilter }],
+            ...query, sql: "SELECT id, name, status FROM records WHERE name = :name", parameters: { name: privateFilter },
         })),
     }
     const first = await create({ initialDocument: document, document: filtered })
@@ -468,7 +470,7 @@ test("a restored table relationship requires confirmation and is validated again
     const relationId = randomUUID()
     try {
         await sources.updateMetadata(datasourceId, {
-            ...emptyDatasourcePreferences(),
+            ...(await sources.describe(datasourceId)).preferences,
             relations: [{ id: relationId, fromTable: "entries", toTable: "records", mappings: [{ from: "record_id", to: "id" }], description: "" }],
         })
         const schema = await sources.describe(datasourceId)
@@ -480,7 +482,7 @@ test("a restored table relationship requires confirmation and is validated again
         const document = workspaceDocumentSchema.parse({ ...documentFor(datasourceId), version: 2 })
         const initialDocument = workspaceDocumentSchema.parse({
             ...document,
-            queries: [...document.queries, { id: "entries", table: "entries", datasourceId, fields: ["id"] }],
+            queries: [...document.queries, { id: "entries", table: "entries", datasourceId, fields: ["id"], operation: { id: "data.query", version: 2 } as const, sql: "SELECT id FROM entries" }],
             components: [...document.components, { type: "table", queryId: "entries", id: "items", title: "Entries", rowsFrom }],
         })
         const saved = await create({ document, initialDocument })

@@ -10,7 +10,15 @@ export default async function detailSetup(page, origin) {
     await post("/api/auth/login", { username: "admin", password: "shuriva" })
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const workspace = await post("/api/workspaces", { version: 2, title: "详情设置",
-        queries: [{ id: "q", datasourceId: source.id, table: "records", fields: ["id", "name"] }],
+        queries: [{
+            id: "q",
+            datasourceId: source.id,
+            table: "records",
+            fields: ["id", "name"],
+            operation: { id: "data.query", version: 2 },
+            sql: "SELECT id, name FROM records",
+            identity: "id",
+        }],
         components: [{ id: "t", title: "名单", type: "table", queryId: "q" }] })
     const button = name => page.getByRole("button", { name, exact: true })
     const choose = name => page.getByRole("menuitem", { name, exact: true }).click()

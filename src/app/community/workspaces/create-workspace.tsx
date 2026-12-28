@@ -8,18 +8,20 @@ import { onSourceScopeReset } from "../queries"
 import { Button } from "@/components/ui/button"
 import { useLocation } from "react-router"
 import { CreateEntry, type CreateFeedback } from "@/components/create/create-entry"
+import { selectedTable } from "./assistant-controls"
 import { useAssistantContext } from "./use-assistant-context"
 import { MobileNavigation } from "../layout/community-sidebar"
 import { AssistantDiagnostic } from "./assistant-diagnostic"
+import { AssistantRecovery } from "./assistant-recovery"
 import { AssistantSelection } from "./assistant-results"
 import { CreationThread } from "./creation-thread"
-import { privateExchange, taskHint, type CreationAnswer } from "./creation-history"
+import { restoredHistory, resumedMessage, type CreationAnswer } from "./creation-history"
 import type { AssistantBlock, AssistantTurn } from "@shared/schemas/assistant-turn"
 import { AiModelSelect } from "../ai/ai-model-select"
 import { useAiModelSelection } from "../ai/use-ai-model-selection"
 import { useConfirmedTask, useSourceSelection, type SourceRequest } from "./use-creation-sources"
 import type { WorkspaceInputs } from "./workspace-inputs"
-import { activeContinuation, instructionLimitIssue, sameSourceSelection, useAssistantTurn } from "./use-assistant-turn"
+import { instructionLimitIssue, sameSourceSelection, useAssistantTurn } from "./use-assistant-turn"
 import { CreateSetupDialog, type SetupAction } from "./create-setup-dialog"
 
 type Props = {
@@ -46,10 +48,14 @@ function useCreation(inputs: WorkspaceInputs) {
     const [typed, setTyped] = useState(start.prompt)
     const prompt = context.suggestion ?? typed
     const [subject, setSubject] = useState(start.subject)
-    if (sources.changed && subject) setSubject(undefined)
+    const [limited, setLimited] = useState(!!start.limited)
+    if (sources.changed && subject) {
+        if (limited) context.invalidate("", "上次选择的表")
+        setSubject(undefined)
+    }
     useLayoutEffect(() => {
-        inputs.rememberCreation({ draftId, prompt: typed, sourceIds: sources.selectedIds, choice: aiModel.choice, context: context.resume, subject, thread: turn.thread })
-    }, [inputs, draftId, typed, sources.selectedIds, aiModel.choice, context.resume, subject, turn.thread])
+        inputs.rememberCreation({ draftId, prompt: typed, sourceIds: sources.selectedIds, choice: aiModel.choice, context: context.resume, subject, limited, thread: turn.thread })
+    }, [inputs, draftId, typed, sources.selectedIds, aiModel.choice, context.resume, subject, limited, turn.thread])
     const inputRef = useRef<HTMLTextAreaElement>(null)
     useLayoutEffect(() => {
         if (start.subject) inputRef.current?.focus()
@@ -60,16 +66,15 @@ function useCreation(inputs: WorkspaceInputs) {
         setFeedback(null)
     }
     const [setup, setSetup] = useState<SetupAction | SourceRequest | null>(null)
-    const resetSource = useEffectEvent((id: string, reason: "source" | "rule") => {
+    const resetSource = useEffectEvent((id: string) => {
         if (!sources.selectedIds.includes(id) && !turn.thread?.sourceIds.includes(id)) return
-        turn.resetSource(reason)
-        if (reason === "rule") context.clear()
-        else context.forgetSource()
+        turn.resetSource(sources.selectedIds.includes(id))
+        context.forgetSource(limited && !!subject)
         setSubject(undefined)
         if (setup && typeof setup === "object") setSetup("picker")
     })
-    useLayoutEffect(() => onSourceScopeReset((owner, id, reason) => {
-        if (owner === client) resetSource(id, reason)
+    useLayoutEffect(() => onSourceScopeReset((owner, id) => {
+        if (owner === client) resetSource(id)
     }), [client])
     const modelKey = JSON.stringify(aiModel.current?.value ?? null)
     if (setup && typeof setup === "object" && (sources.changed || setup.instruction !== prompt.trim() || setup.modelKey !== modelKey)) {
@@ -87,17 +92,19 @@ function useCreation(inputs: WorkspaceInputs) {
         details: <AssistantDiagnostic diagnostic={turn.diagnostic} />,
     } : null
 
+    const consultation = !!turn.thread?.sourceIssue || !!context.warning?.expiredLabel || (!!subject && sources.selectedIds.length !== 1) ||
+        (!!turn.thread && (sources.changed || !sources.selectedIds.length))
     return {
-        sources, aiModel, modelRef, modelKey, turn, context, prompt, subject, setSubject, inputRef,
+        consultation, sources, aiModel, modelRef, modelKey, turn, context, prompt, subject, setSubject, limited, setLimited, inputRef,
         updatePrompt, setup, setSetup, openSources, feedback, setFeedback, issue, turnError,
     }
 }
 
 type Creation = ReturnType<typeof useCreation>
 
-function creationGuidance({ sources, aiModel, issue }: Creation) {
+function creationGuidance({ sources, aiModel, issue, consultation }: Creation) {
     if (sources.offline || aiModel.providers.fetchStatus === "paused") return "当前离线，仍可填写需求。恢复连接后请核对数据源和模型。"
-    if (sources.changed) return "原选择已变化，请重新选择数据源。已填写的需求会保留。"
+    if (consultation) return "当前可以继续对话。重新选择可用范围后才能查询或创建工作台。"
     if (sources.status || issue) return "可以先写下需求，稍后再发送。"
     if (!sources.entries.length) return aiModel.current
         ? "请先添加数据源，再发送需求。"
@@ -110,8 +117,9 @@ function creationGuidance({ sources, aiModel, issue }: Creation) {
 }
 
 function submitCreation(prompt: string, creation: Creation, { inputs, onCreated }: Props) {
-    const { turn, context, aiModel, subject, sources, modelRef, setFeedback, setSetup, openSources, issue, updatePrompt } = creation
-    if (context.warning?.expiredLabel) return
+    const { turn, context, aiModel, subject, limited, sources, modelRef, setFeedback, setSetup, openSources, issue, updatePrompt } = creation
+    if (turn.processing) return
+    const { consultation } = creation
     const instruction = prompt.trim()
     const limitIssue = instructionLimitIssue(instruction)
     setFeedback(null)
@@ -119,9 +127,9 @@ function submitCreation(prompt: string, creation: Creation, { inputs, onCreated 
         setFeedback({ action: "prompt", message: "先描述你想完成的业务任务，再发送。" })
     } else if (limitIssue) {
         setFeedback({ action: "prompt", message: limitIssue })
-    } else if (!sources.selectedIds.length) {
+    } else if (!sources.selectedIds.length && !consultation) {
         setSetup({ instruction, modelKey: creation.modelKey })
-    } else if (sources.status) {
+    } else if (sources.status && !consultation) {
         openSources()
     } else if (issue) {
         setFeedback("model")
@@ -130,34 +138,30 @@ function submitCreation(prompt: string, creation: Creation, { inputs, onCreated 
         setSetup("model")
     } else {
         const model = aiModel.current.value
-        const useTarget = !context.next?.pageRef && !context.next?.objectRef && sources.selectedIds[0]
-        const input = {
-            instruction,
-            // Signed page references already bind the source and table selected in the structure browser.
-            resumeTable: useTarget && subject === true ? true as const : undefined,
-            tableTarget: useTarget && typeof subject === "string" ? { sourceId: useTarget, tableName: subject } : undefined,
-            datasourceIds: sources.selectedIds, aiModel: model, continuation: activeContinuation(context.next, context.reply),
+        const sourceId = (limited || !context.selected) && sources.selectedIds[0]
+        const subjectTable = sourceId && typeof subject === "string" ? { sourceId, tableName: subject } : undefined
+        const input = consultation ? { consultation: true as const, datasourceIds: sources.selected.map(source => source.id) } : {
+            resumeTable: sourceId && limited && subject === true ? true as const : undefined,
+            tableTarget: limited ? subjectTable : undefined,
+            focus: limited && subject ? undefined : context.focus ?? subjectTable,
+            datasourceIds: sources.selectedIds, continuation: context.next,
         }
-        void turn.submit({ surface: "create", ...input }, (response) => {
+        void turn.submit({ surface: "create", aiModel: model, instruction, ...input }, (response) => {
             const draft = response.blocks.find((block) => block.kind === "draft")
             if (draft) {
                 inputs.rememberCreation({ prompt: "", sourceIds: [] })
-                // The new editor already knows the draft. Carry only the user's
-                // current task. An SQL draft can echo a pasted statement or its literals.
-                const scoped = subject || context.next?.objectRef || context.next?.pageRef
-                const restricted = draft.document.queries.some(query => query.sql)
-                    || (context.reply && privateExchange(context.reply))
-                    || privateExchange({ ...response, blocks: response.blocks.filter(block => block !== draft) })
-                const previousInstruction = scoped || restricted ? undefined : taskHint(context.next, instruction)
-                onCreated(draft, { reply: response, history: context.history, previousInstruction }, sources.selectedIds, model)
+                const selected = limited && subject ? selectedTable(subject, sources.selectedIds[0]) :
+                    context.selected?.limited ? { ...context.selected, fromChoice: false } : undefined
+                onCreated(draft, { reply: response, history: restoredHistory(context.history, response.transcript), selected }, sources.selectedIds, model)
             } else {
+                if (!limited && !consultation) creation.setSubject(undefined)
                 context.remember(response)
                 updatePrompt("")
             }
         }, () => {
-            context.invalidate("", subject === true ? "上次选择的表" : subject)
+            context.invalidate("", limited ? subject === true ? "上次选择的表" : subject : undefined)
             creation.setSubject(undefined)
-        })
+        }, context.rememberFailure)
     }
 }
 
@@ -169,11 +173,13 @@ function useSourceConfirmation(creation: Creation, props: Props) {
     })
 
     return (ids: string[]) => {
-        if (sameSourceSelection(sources.selectedIds, ids)) return
+        const unchanged = sameSourceSelection(sources.selectedIds, ids)
+        if (!unchanged || turn.thread?.sourceIssue) turn.confirmSources()
+        if (unchanged) return
         if (setup && typeof setup === "object" && ids.length && !sources.selectedIds.length) {
             confirm(setup, ids)
         }
-        context.changeSources(ids)
+        context.changeSources(ids, creation.limited && !!creation.subject)
         setSubject(undefined)
         sources.setSelectedIds(ids)
     }
@@ -204,16 +210,18 @@ export function CreateWorkspace(props: Props) {
     const creation = useCreation(inputs)
     const confirmSources = useSourceConfirmation(creation, props)
     const {
-        sources, aiModel, modelRef, turn, context, prompt, subject, setSubject, inputRef,
+        sources, aiModel, modelRef, turn, context, prompt, subject, setSubject, limited, setLimited, inputRef,
         updatePrompt, setSetup, openSources, feedback, setFeedback, issue, turnError,
     } = creation
-    const chatting = !!(context.reply || context.receipt || context.history.length || turn.pendingRequestId || turn.thread?.dialogueRef)
-    const resumed = !context.history.length && !context.reply && !context.receipt && !turn.pendingRequestId && turn.thread?.dialogueRef
+    // A failed first send may have an id for retry tracking but no exchange to display yet.
+    const chatting = !!(context.reply || context.history.length || turn.pendingRequestId ||
+        turn.thread?.dialogueRef || turn.thread?.sourceIssue || context.warning?.expiredLabel)
+    const resumed = !context.history.length && !context.reply && !turn.pendingRequestId && turn.thread?.dialogueRef
     return (
         <>
             <CreateEntry
                 navigation={<MobileNavigation />}
-                conversationNotice={resumed ? "可以继续本页对话。发送时会重新核对数据源权限。" : undefined}
+                conversationNotice={resumed ? resumedMessage : undefined}
                 guidance={creationGuidance(creation)}
                 apiControl={<ApiActionLauncher sources={sources.selectedIds.length ? sources.selected : sources.entries}
                     disabled={turn.processing} apply={onManualCreated} />}
@@ -222,7 +230,11 @@ export function CreateWorkspace(props: Props) {
                 selection={<>
                     {subject && !context.selected && (
                         <div className="flex items-center gap-2 py-1 text-label">
-                            <span className="truncate">目标表 · {subject === true ? "上次选择的表" : subject}</span>
+                            <span className="truncate">{limited ? "仅限此表" : "本轮关注"} · {subject === true ? "上次选择的表" : subject}</span>
+                            {subject !== true && <Button type="button" variant="outline" size="xs" disabled={turn.processing}
+                                aria-pressed={limited} onClick={() => { context.release(); setLimited(!limited); inputRef.current?.focus() }}>
+                                {limited ? "解除限制" : "仅限此表"}
+                            </Button>}
                             <Button type="button" variant="ghost" size="xs" disabled={turn.processing} onClick={() => {
                                 setSubject(undefined)
                                 context.clear()
@@ -230,10 +242,23 @@ export function CreateWorkspace(props: Props) {
                             }}>移除目标表</Button>
                         </div>
                     )}
-                    <AssistantSelection context={context} disabled={turn.processing} conversation={chatting} />
+                    <AssistantSelection context={context} disabled={turn.processing} />
+                    <AssistantRecovery context={context} sourceIssue={turn.thread?.sourceIssue} failure={turn.diagnostic}
+                        disabled={turn.processing} onSources={openSources}
+                        retry={creation.consultation || sources.status || !aiModel.current || issue ? undefined : {
+                            prompt,
+                            fill(value) {
+                                updatePrompt(value)
+                                inputRef.current?.focus()
+                            },
+                            send: value => submitCreation(value, creation, props),
+                        }} />
+                    {creation.consultation && <p role="status" className="text-label text-muted-foreground">
+                        当前仅可对话，重新选择可用范围后才能查询或创建工作台。
+                    </p>}
                 </>}
-                onPromptChange={(value, origin) => {
-                    if (origin === "input") context.edited()
+                onPromptChange={value => {
+                    context.edited()
                     updatePrompt(value)
                 }}
                 selectedSources={sources.selected}
@@ -247,7 +272,7 @@ export function CreateWorkspace(props: Props) {
                         ref={modelRef}
                         variant="compact"
                         disabled={turn.processing}
-                        recovery={turn.action}
+                        recovery={turn.action ?? context.reply?.feedback?.action}
                         setSelection={(value) => {
                             aiModel.setSelection(value)
                             setFeedback(null)
@@ -261,19 +286,22 @@ export function CreateWorkspace(props: Props) {
                 onOpenSources={openSources}
                 onAddSource={() => setSetup("source")}
                 onSubmit={value => submitCreation(value, creation, props)}
-                retry={!!turn.diagnostic?.retryable}
-                submitDisabled={!!context.warning?.expiredLabel || (!!subject && sources.selectedIds.length !== 1)}
+                retry={!!prompt.trim() && !!turn.diagnostic?.retryable}
                 onCancel={turn.cancel}
                 onStartOver={() => {
-                    context.startOver()
-                    setSubject(undefined)
+                    context.startOver(subject === true)
+                    if (!limited || subject === true) setSubject(undefined)
                     setFeedback(null)
                     inputRef.current?.focus()
                 }}
                 conversation={chatting && <SqlHost value={{ ...sqlTargets(sources.entries, sources.selectedIds),
                     disabled: turn.processing, apply: onManualCreated }}>
                     <CreationThread context={context} pendingId={turn.pendingRequestId} prompt={prompt}
-                        hasTableTarget={!!subject} onSelect={() => inputRef.current?.focus()}
+                        hasTableTarget={limited && !!subject} onSelect={() => inputRef.current?.focus()}
+                        onRevise={() => {
+                            turn.cancel()
+                            requestAnimationFrame(() => inputRef.current?.focus())
+                        }}
                         onFill={(label, fromReference) => {
                             updatePrompt(fromReference ? "" : label)
                             inputRef.current?.focus()

@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util"
 import type { Period, TimeRange } from "../../shared/schemas/time-range.js"
 import type { ChartTime } from "../../shared/schemas/workspace-blocks/chart.js"
 import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
-import type { EditPlan } from "./schemas/edit-plan.js"
+import type { EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
 import type { Proposal } from "./schemas/workspace-tool-input.js"
 import { privateDates, containsPrivateDate } from "./time-evidence.js"
 
@@ -33,6 +33,7 @@ export function publicTimeCaptions<T extends object>(document: WorkspaceDocument
     if (!dates.size) return visible
     function mask(node: object) {
         for (const [key, value] of Object.entries(node)) {
+            if (key === "queries") continue
             if (captions.has(key) && typeof value === "string" && containsPrivateDate(value, dates)) Reflect.set(node, key, hidden)
             else if (value && typeof value === "object") mask(value)
         }
@@ -94,7 +95,7 @@ export function restoreViewRanges(current: WorkspaceDocument, candidate: Proposa
 
 export function sameBucket(before?: WorkspaceQuery, after?: WorkspaceQuery) {
     return before && after && before.datasourceId === after.datasourceId && before.table === after.table &&
-        isDeepStrictEqual(before.timeBucket, after.timeBucket) && isDeepStrictEqual(before.lookup, after.lookup)
+        isDeepStrictEqual(before.timeAxis, after.timeAxis) && before.sql === after.sql
 }
 
 function restoreTime(value: unknown, current: WorkspaceDocument, queries: (WorkspaceQuery | undefined)[]) {
@@ -118,8 +119,11 @@ function restoreTime(value: unknown, current: WorkspaceDocument, queries: (Works
 export function restoreProjectedTime(current: WorkspaceDocument, candidate: Proposal["candidate"], queries: (WorkspaceQuery | undefined)[]) {
     if (!Array.isArray(candidate.components)) return candidate
     const dates = privateDates(current)
-    const replacement = dates.size ? structuredClone(candidate) : candidate
+    // A binding named :title or :label is a SQL parameter, never a caption.
+    // Keep the complete query array outside the caption restoration pass.
+    const { queries: _queries, ...surface } = candidate
+    const replacement = dates.size ? structuredClone(surface) : surface
     if (dates.size) restoreCaptions(replacement, current, dates)
     const components = (replacement.components as unknown[]).map(raw => restoreTime(raw, current, queries))
-    return { ...replacement, components }
+    return { ...candidate, ...replacement, components }
 }

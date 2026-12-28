@@ -4,7 +4,9 @@ export type AssistantLimits = {
     toolCalls: number | null
     modelRequests: number | null
     timeoutSeconds: number
-    repairs: number
+    repairs: number | null
+    inputTokens: number | null
+    outputTokens: number | null
     stallLimit: number
     promptKiB: number
     requestKiB: number
@@ -18,7 +20,9 @@ export const defaultAssistantLimits: AssistantLimits = Object.freeze({
     toolCalls: null,
     modelRequests: null,
     timeoutSeconds: 90,
-    repairs: 2,
+    repairs: null,
+    inputTokens: null,
+    outputTokens: null,
     stallLimit: 2,
     promptKiB: 128,
     requestKiB: 1024,
@@ -31,6 +35,8 @@ export const assistantLimitEnvironment = {
     toolCalls: "SHURIVA_AI_TOOL_CALLS",
     modelRequests: "SHURIVA_AI_MODEL_REQUESTS",
     timeoutSeconds: "SHURIVA_AI_TIMEOUT_SECONDS",
+    inputTokens: "SHURIVA_AI_INPUT_TOKENS",
+    outputTokens: "SHURIVA_AI_OUTPUT_TOKENS",
     repairs: "SHURIVA_AI_REPAIRS",
     stallLimit: "SHURIVA_AI_STALL_LIMIT",
     promptKiB: "SHURIVA_AI_PROMPT_KIB",
@@ -45,7 +51,7 @@ export function readAssistantLimits(env: NodeJS.ProcessEnv = process.env): Assis
     for (const key of Object.keys(assistantLimitEnvironment) as (keyof AssistantLimits)[]) {
         const name = assistantLimitEnvironment[key]
         const value = env[name]
-        if (value === undefined) continue
+        if (value === undefined || key === "repairs" && !value.trim()) continue
         const parsed = Number(value)
         if (!/^\d+$/.test(value) || !Number.isSafeInteger(parsed) || (parsed === 0 && key !== "repairs")) {
             throw new ModelConfigError(name + (key === "repairs" ? " 必须为非负安全整数。" : " 必须为正安全整数。"))

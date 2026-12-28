@@ -1,24 +1,24 @@
 import assert from "node:assert/strict"
 import { compileDataset } from "../../server/datasources/sql/select.js"
-import { list, literal, node, parseStatement, type Node } from "../../server/datasources/sql/syntax.js"
+import { list, literal, node, parseRead, type Node } from "../../server/datasources/sql/syntax.js"
 import { ServiceError } from "../../server/errors.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { ReleaseDataset } from "./release-data.js"
 
-type Reference = Partial<WorkspaceQuery> & { fields: string[] }
-
-function conditions(input: unknown): WorkspaceQuery["filters"] {
+function conditions(input: unknown, query: WorkspaceQuery): WorkspaceQuery["filters"] {
     if (!input) return []
     const expr = node(input)
     assert.equal(expr.type, "binary_expr")
-    if (expr.operator === "AND") return [...conditions(expr.left), ...conditions(expr.right)]
+    if (expr.operator === "AND") return [...conditions(expr.left, query), ...conditions(expr.right, query)]
     const operators = { "=": "eq", "<": "lt", ">=": "gte" } as const
     const op = expr.operator
     assert.ok(op === "=" || op === "<" || op === ">=")
     const column = node(expr.left)
     assert.equal(column.type, "column_ref")
-    const value = literal(expr.right)
-    return [{ field: String(column.column), operator: operators[op], value }]
+    const right = node(expr.right)
+    const value = right.type === "param" ? query.parameters?.[String(right.value)] : literal(right)
+    assert.notEqual(value, undefined)
+    return [{ field: String(column.column), operator: operators[op], value: value! }]
 }
 
 function dimension(expression: Node) {
@@ -34,64 +34,54 @@ function dimension(expression: Node) {
 
 // Compare the supported analytical shapes by their physical inputs and operations.
 // Only the normal component runtime can execute the candidate. The reference SQL never includes model input.
-export function sqlFields(d: ReleaseDataset, actual: WorkspaceQuery, expected: Reference) {
+export function sqlFields(d: ReleaseDataset, actual: WorkspaceQuery, expected: WorkspaceQuery) {
     try {
-        return readShape(d, actual, expected)
+        const reference = readShape(d, expected)
+        const candidate = readShape(d, actual)
+        assert.deepEqual(candidate.shape, reference.shape)
+        const fields = expected.fields.map(field => {
+            const source = reference.outputs.get(field)
+            const result = [...candidate.outputs].find(([, value]) => value === source)
+            assert.ok(result)
+            return result[0]
+        })
+        assert.deepEqual([...actual.fields].sort(), [...fields].sort())
+        return fields
     } catch (error) {
-        // A valid, more general query can fall outside the reference task's simple SQL shapes.
-        // Keep runtime, provider and authorization failures outside this comparison.
         if (error instanceof ServiceError && error.reason === "sql_invalid") assert.fail("SQL 结构与基准任务不匹配。")
         throw error
     }
 }
 
-function readShape(d: ReleaseDataset, actual: WorkspaceQuery, expected: Reference) {
-    assert.ok(actual.sql)
+function readShape(d: ReleaseDataset, query: WorkspaceQuery) {
+    assert.ok(query.sql)
     const { tables, relations } = d.metadata
-    const compiled = compileDataset(actual.sql, tables, "sqlite", relations)
-    const statement = parseStatement(actual.sql)
+    const compiled = compileDataset(query.sql, tables, "sqlite", relations, "", undefined, query.parameters)
+    const statement = parseRead(query.sql, "sqlite")
     assert.ok(!statement.with && !statement._next && !statement.having)
     assert.equal(compiled.table.name, d.table)
-    assert.deepEqual([...compiled.relations], expected.lookup ? [d.relationId] : [])
-    const columns = list(statement.columns).map(c => node(c))
-    const aliases = new Map<string, string>()
-    const metric = expected.aggregates?.[0]
-    for (const column of columns) {
+    assert.equal(query.offset, 0)
+    const outputs = new Map<string, string>()
+    for (const item of list(statement.columns)) {
+        const column = node(item)
         const expr = node(column.expr)
         const alias = String(column.as ?? expr.column)
-        if (expr.type === "aggr_func") {
-            assert.ok(metric && !expr.over)
-            const arg = node(expr.args)
-            const fn = metric.fn === "countDistinct" ? "COUNT" : metric.fn.toUpperCase()
-            assert.equal(String(expr.name).toUpperCase(), fn)
-            assert.equal(!!arg.distinct, metric.fn === "countDistinct")
-            const operand = node(arg.expr)
-            const countRows = fn === "COUNT" && metric.field === d.code && operand.type === "star"
-            assert.ok(countRows || (operand.type === "column_ref" && operand.column === metric.field))
-            aliases.set(metric.as, alias)
-        } else {
-            const source = compiled.origins.get(alias)
-            if (source?.table === d.people) {
-                const field = expected.lookup?.fields[0]
-                assert.ok(field && source.field === field.field)
-                aliases.set(field.as, alias)
-            } else aliases.set(String(dimension(expr)), alias)
-        }
+        const origin = compiled.origins.get(alias)
+        const metric = compiled.annotations?.measures?.find(m => m.as === alias)
+        if (metric) {
+            // The fixture's business code is a non-null primary key.
+            const key = metric.fn === "count" && metric.field === d.code ? "countRows:*" : metric.fn + ":" + metric.field
+            outputs.set(alias, key)
+        } else if (origin) outputs.set(alias, origin.table + "." + origin.field)
+        else outputs.set(alias, d.table + "." + String(dimension(expr)))
     }
-    const output = expected.fields.map(field => {
-        const name = aliases.get(field)
-        assert.ok(name)
-        return name
-    })
-    assert.deepEqual([...actual.fields].sort(), [...output].sort())
-    const groups = statement.groupby ? list(node(statement.groupby).columns).map(input => dimension(node(input))) : []
-    if (metric) assert.deepEqual(groups, expected.groupBy)
-    else if (expected.distinct) assert.ok(statement.distinct || (groups.length === 1 && groups[0] === expected.fields[0]))
-    else assert.equal(groups.length, 0)
-    const filters = [...conditions(statement.where), ...actual.filters]
-    const orderBy = actual.orderBy ?? compiled.order[0]
-    if (expected.orderBy) assert.deepEqual(orderBy, { ...expected.orderBy, field: aliases.get(expected.orderBy.field) })
-    const limit = statement.limit ? Number(literal(list(node(statement.limit).value, 1)[0])) : actual.limit
-    if (expected.limit) assert.equal(Math.min(actual.limit, limit), expected.limit)
-    return { fields: output, filters }
+    const groups = compiled.annotations?.dimensions?.map(field => outputs.get(field))
+    const unique = !!compiled.annotations?.unique || (!compiled.annotations?.measures && groups?.length === 1)
+    const filters = [...conditions(statement.where, query), ...query.filters].sort((a, b) => a.field.localeCompare(b.field))
+    const order = query.orderBy ?? compiled.order[0]
+    const limit = statement.limit ? Number(literal(list(node(statement.limit).value, 1)[0])) : query.limit
+    return { outputs, shape: {
+        relations: [...compiled.relations], filters, unique, groups: unique ? undefined : groups,
+        order: order && { ...order, field: outputs.get(order.field) }, limit: Math.min(query.limit, limit),
+    } }
 }

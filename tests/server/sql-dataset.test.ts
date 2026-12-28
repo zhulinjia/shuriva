@@ -1,7 +1,9 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import Database from "better-sqlite3"
+import { queryBindingChange } from "../../shared/workspace-binding-changes.js"
 import { redactFilters, restoreFilters } from "../../server/ai/workspace-filter-values.js"
 import type { Datasource, TableInfo } from "../../server/datasources/contracts.js"
 import { compileQuery, getQueryRelations, resolveQueryTable } from "../../server/datasources/query.js"
@@ -32,7 +34,13 @@ const sql = `WITH totals AS (
 ) SELECT area, total, DENSE_RANK() OVER (ORDER BY total DESC) AS position_no
 FROM totals ORDER BY total DESC`
 const query = querySchema.parse({
-    id: "q", datasourceId: source.id, table: "sales", fields: ["area", "total", "position_no"], sql, limit: 1,
+    id: "q",
+    datasourceId: source.id,
+    table: "sales",
+    fields: ["area", "total", "position_no"],
+    sql,
+    limit: 1,
+    operation: { id: "data.query", version: 2 } as const,
 })
 
 function openData() {
@@ -85,8 +93,8 @@ test("CTE expansion binds every occurrence in SQL order and preserves quoted val
     assert.doesNotMatch(result.sql, /fine|next|40/)
     assert.deepEqual(db.prepare(result.sql).all(...result.parameters), [{ id: 3, tag: "it's; fine" }, { id: 3, tag: "next" }])
     const postgres = compileDataset(text, tables, "postgresql")
-    assert.deepEqual(postgres.sql.match(/\$\d+/g), ["$1", "$2", "$3", "$4"])
-    assert.deepEqual(postgres.parameters, result.parameters)
+    assert.deepEqual(postgres.sql.match(/\$\d+/g), ["$1", "$2", "$3", "$2"])
+    assert.deepEqual(postgres.parameters, ["it's; fine", 40, "next"])
     assert.deepEqual(compileDataset(text, tables, "mysql").parameters, result.parameters)
 })
 
@@ -130,19 +138,31 @@ function report(id: string, value: string) {
     })
 }
 
-test("assistant edits cannot read, transfer or silently replace a protected SQL definition", () => {
+test("visible SQL changes are distinguished from private filter restoration and cannot bypass binding checks", () => {
     const value = randomUUID()
     const original = report(source.id, value)
     const { current, values } = redactFilters(original)
     assert.ok(current)
-    assert.ok(!JSON.stringify(current).includes(value))
-    assert.doesNotMatch(JSON.stringify(current), /SELECT/)
+    assert.equal(current.queries[0]?.sql, original.queries[0]?.sql)
+    assert.match(current.queries[0]!.sql!, new RegExp(value))
+    const schema: TableInfo[] = [{ name: "records", columns: [
+        { name: "id", type: "INTEGER", primaryKeyPosition: 1 }, { name: "name", type: "TEXT" }, { name: "status", type: "TEXT" },
+    ] }]
+    const compile = (doc: typeof current) => compileQuery(source, doc.queries[0]!, schema)
+    assert.doesNotThrow(() => compile(current))
     assert.deepEqual(restoreFilters({ ...current, title: "Renamed" }, values), { ...original, title: "Renamed" })
-    for (const change of [{ table: "other" }, { fields: ["id"] }, { datasourceId: randomUUID() }, { sql: "SELECT id FROM records" }]) {
+    for (const change of [{ table: "other" }, { fields: ["id"] }, { datasourceId: randomUUID() }]) {
         const edited = structuredClone(current)
         Object.assign(edited.queries[0]!, change)
-        assert.throws(() => restoreFilters(edited, values, { review() { assert.fail("SQL cannot be released by a filter confirmation") } }))
+        const restored = restoreFilters(edited, values, { review() { assert.fail("SQL cannot be released by a filter confirmation") } })
+        assert.throws(() => compile(restored))
     }
+    const fresh = structuredClone(current)
+    fresh.queries[0]!.sql = "SELECT id, name, status FROM records"
+    assert.equal(queryBindingChange(current.queries[0]!, fresh.queries[0]!), "修改了 SQL 查询")
+    const proposed = restoreFilters(fresh, values, { review() { assert.fail("Replacement must use SQL review") } })
+    assert.deepEqual(proposed, fresh)
+    assert.ok(!JSON.stringify(proposed).includes(value))
 })
 
 test("preview, save, update and history read the correct SQL revision and hide private literals in layout", async (t) => {
@@ -183,7 +203,8 @@ test("preview, save, update and history read the correct SQL revision and hide p
     assert.deepEqual(workspaceResponseSchema.parse(restored.json()).document, document)
     const restricted = await app.inject({
         method: "PUT", headers, url: `/api/datasources/${id}/metadata`,
-        payload: { revision: 0, aiScope: { mode: "selected", tables: [{ name: "records", columns: ["id"] }] }, tables: [], relations: [] },
+        payload: { revision: 1, access: { version: 3, tables: [{ name: "records", columns: [readableField("id")] }] },
+            tables: [], relations: [] },
     })
     assert.equal(restricted.statusCode, 200, restricted.body)
     const hidden = querySchema.parse({ ...document.queries[0], fields: ["id"], sql: "SELECT id FROM records WHERE name IS NOT NULL" })

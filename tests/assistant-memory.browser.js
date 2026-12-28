@@ -18,8 +18,9 @@ export default async function assistantMemory(page, origin) {
         const pending = page.waitForResponse(origin + "/api/assistant/turns")
         await control.press("Enter")
         const response = await pending
-        assert.ok(response.ok(), String(response.status()))
         const body = await response.json()
+        assert.ok(response.ok(), `${response.status()} ${body.code} ${body.stage} ${body.error}`)
+        await button("取消请求").waitFor({ state: "hidden" })
         const input = response.request().postDataJSON()
         assert.ok(body.dialogueRef)
         assert.ok(!body.dialogueRef.includes(goal))
@@ -35,7 +36,7 @@ export default async function assistantMemory(page, origin) {
     const second = await send(home, answer)
     assert.equal(second.input.dialogueRef, first.body.dialogueRef)
     assert.equal(second.input.conversationId, first.input.conversationId)
-    await button("打开实时预览").waitFor()
+    await page.getByRole("cell", { name: "Alpha", exact: true }).waitFor()
     const expand = button("查看 AI 对话与模型")
     if (await expand.isVisible()) await expand.click()
     const verify = async () => {
@@ -48,7 +49,7 @@ export default async function assistantMemory(page, origin) {
     }
     const draft = await verify()
     assert.equal(draft.dialogueRef, second.body.dialogueRef)
-    assert.equal(draft.continuation.previousInstruction, goal + "\n" + answer)
+    assert.equal(draft.continuation, undefined)
     // A definitive validation refusal leaves the draft open for the next turn.
     await page.route(origin + "/api/workspaces", route => route.fulfill({ status: 400, json: {
         code: "workspace_invalid_control_binding", error: "控件与字段类型不匹配。",
@@ -72,15 +73,18 @@ export default async function assistantMemory(page, origin) {
     await verify()
     await page.reload()
     await button("展开 AI").click()
-    await verify()
+    assert.ok((await verify()).restoreHistory)
+    await page.getByText(goal, { exact: true }).waitFor()
     await send(editor, "列出这些表")
     await button("选择 验收测试库 · records").click()
+    await button("仅限此表").click()
     await button("清除选择").waitFor()
     await page.reload()
     await button("展开 AI").click()
     await page.getByText(/上次选择的表.*已失效/).waitFor()
     await editor.fill(check)
-    assert.ok(await button("发送").isDisabled())
+    assert.ok(await button("发送").isEnabled())
+    await page.getByText(/当前仅可对话/).waitFor()
     await button("清除选择").click()
     assert.equal((await verify()).continuation, undefined)
     await button("新对话").click()
@@ -98,7 +102,7 @@ export default async function assistantMemory(page, origin) {
     await send(home, goal)
     await page.getByText(/也可以按全部订单去重/).waitFor()
     await page.reload()
-    const notice = page.getByText("可以继续本页对话。发送时会重新核对数据源权限。", { exact: true })
+    const notice = page.getByText("发送时将尝试恢复本页对话，并重新核对数据源权限。", { exact: true })
     const title = page.getByRole("heading", { name: "新建工作台", exact: true })
     await notice.waitFor()
     for (const width of [1280, 375, 320]) {

@@ -1,21 +1,28 @@
+import { quoteIdentifier } from "../datasources/dialects/sql.js"
+import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 
 export type FieldComponent = Exclude<WorkspaceDocument["components"][number], { type: "placeholder" }>
 type Rename = (field: string) => string
 
 // Only field positions are visited. Titles, filter values, aliases and display text are never rewritten.
+export function projectionSql(query: WorkspaceQuery, engine: DatasourceEngine) {
+    const quote = (name: string) => quoteIdentifier(name, engine)
+    return "SELECT " + query.fields.map(quote).join(", ") + " FROM " + quote(query.table)
+}
+
+// Only exact direct projections can be rebuilt without changing SQL semantics.
+export function directProjection(query: WorkspaceQuery, engine: DatasourceEngine) {
+    if (!query.sql || query.timeAxis || query.parameters || query.annotations) return false
+    if (query.sql === projectionSql(query, engine)) return true
+    return [...query.fields, query.table].every(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) &&
+        query.sql === "SELECT " + query.fields.join(", ") + " FROM " + query.table
+}
+
 export function visitQueryFields(query: WorkspaceQuery, rename: Rename) {
-    const aliases = new Set([...query.aggregates ?? [], ...query.lookup?.fields ?? []].map(item => item.as))
-    if (query.timeBucket) aliases.add(query.timeBucket.as)
-    const physical = (field: string) => aliases.has(field) ? field : rename(field)
-    query.fields = query.fields.map(physical)
-    if (query.groupBy) query.groupBy = query.groupBy.map(physical)
-    if (query.timeBucket) query.timeBucket.field = rename(query.timeBucket.field)
-    if (query.orderBy) query.orderBy.field = physical(query.orderBy.field)
-    for (const filter of query.filters) filter.field = physical(filter.field)
-    for (const aggregate of query.aggregates ?? []) {
-        if (aggregate.fn !== "countRows") aggregate.field = rename(aggregate.field)
-    }
+    query.fields = query.fields.map(rename)
+    if (query.inputs) query.inputs = query.inputs.map(rename)
+    if (query.identity) query.identity = rename(query.identity)
 }
 
 export function visitDisplayFields(item: FieldComponent, rename: Rename) {
@@ -52,6 +59,12 @@ export function visitDisplayFields(item: FieldComponent, rename: Rename) {
 
 function visitView(view: NonNullable<Extract<FieldComponent, { type: "table" }>["recordView"]>, rename: Rename) {
     if ("titleField" in view) view.titleField = rename(view.titleField)
+    if (view.kind === "cards" || view.kind === "list") {
+        if (view.subtitleField) view.subtitleField = rename(view.subtitleField)
+        if (view.statusField) view.statusField = rename(view.statusField)
+        if (view.emphasis) view.emphasis = view.emphasis.map(rename)
+        for (const section of view.sections ?? []) section.fields = section.fields.map(rename)
+    }
     if ("dateField" in view) view.dateField = rename(view.dateField)
     if ("valueField" in view) view.valueField = rename(view.valueField)
     if (view.kind === "kanban") view.groupField = rename(view.groupField)
@@ -65,8 +78,8 @@ function visitView(view: NonNullable<Extract<FieldComponent, { type: "table" }>[
     }
 }
 
-export function automaticRepair(document: WorkspaceDocument, query: WorkspaceQuery, items: FieldComponent[]) {
-    if (query.api || query.sql || query.metricId || query.lookup) return false
+export function automaticRepair(document: WorkspaceDocument, query: WorkspaceQuery, items: FieldComponent[], engine: DatasourceEngine) {
+    if (!directProjection(query, engine)) return false
     const ids = new Set(items.map(item => item.id))
     if (document.actions?.some(action => ids.has(action.trigger.componentId))) return false
     if (document.components.some(item => item.type === "table" && item.rowsFrom && ids.has(item.rowsFrom.componentId)
@@ -85,6 +98,5 @@ export function queryDependencies(query: WorkspaceQuery, item: FieldComponent) {
     if (item.type === "count") for (const filter of item.filters ?? []) collect(filter.field)
     if (item.type === "table") for (const control of item.controls ?? []) collect(control.field)
     for (const control of item.pageFilters ?? []) collect(control.field)
-    for (const linked of query.lookup?.fields ?? []) fields.delete(linked.as)
     return fields
 }

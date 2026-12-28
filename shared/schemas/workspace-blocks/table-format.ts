@@ -17,6 +17,9 @@ export const tableFormatLabels = {
 
 export const tableTones = ["gray", "blue", "green", "red", "orange", "gold", "purple"] as const
 export type TableTone = (typeof tableTones)[number]
+export const tableToneLabels: Record<TableTone, string> = {
+    gray: "灰色", blue: "蓝色", green: "绿色", red: "红色", orange: "橙色", gold: "金色", purple: "紫色",
+}
 const color = z.enum(tableTones)
 const scalar = z.union([z.string().max(400), z.number().finite(), z.boolean()])
 const mapping = z.strictObject({ value: scalar, label: z.string().trim().min(1).max(120), color: color.optional() })
@@ -55,15 +58,44 @@ const rule = z.strictObject({
 export type TableFormatCondition = z.infer<typeof condition>
 export type TableFormatRule = z.infer<typeof rule>
 
-export const tableCurrencies = ["CNY", "USD", "EUR", "GBP", "JPY", "HKD"] as const
-export const tableScales = ["unit", "cents", "wan", "percent"] as const
+const maxTablePrecision = 12
+export const tablePrecisions = Array.from({ length: maxTablePrecision + 1 }, (_, index) => index)
+
+const currencies = {
+    CNY: { symbol: "¥", precision: 2 },
+    USD: { symbol: "$", precision: 2 },
+    EUR: { symbol: "€", precision: 2 },
+    GBP: { symbol: "£", precision: 2 },
+    JPY: { symbol: "JP¥", precision: 0 },
+    HKD: { symbol: "HK$", precision: 2 },
+} as const
+export const defaultCurrency = "CNY" satisfies keyof typeof currencies
+export const tableCurrencies = Object.keys(currencies) as readonly (keyof typeof currencies)[]
+// decimalPlaces shifts the decimal point without converting the source to a float.
+export const displayScales = {
+    unit: { label: "原单位", decimalPlaces: 0, suffix: "", description: "原值" },
+    cents: { label: "分转元", decimalPlaces: 2, suffix: "" },
+    wan: { label: "元转万元", decimalPlaces: 4, suffix: "万", chart: "万" },
+    percent: { label: "百分数（50 = 50%）", decimalPlaces: 0, suffix: "", summary: "已是百分数", description: "已经是百分数（50 表示 50%）" },
+} as const
+type Scale = keyof typeof displayScales
+export const tableScales = Object.keys(displayScales) as readonly Scale[]
+const scaleDescription = Object.values(displayScales).map(item => "description" in item ? item.description : item.label).join("、") + "。"
+
+export function scaleLabel(scale: Scale, surface: "table" | "chart" | "summary", format?: TableFormatOptions["format"]) {
+    const item = displayScales[scale]
+    if (surface === "summary") return "summary" in item ? item.summary : item.label
+    if (scale === "unit" && format === "percent") return "比例（0.5 = 50%）"
+    return surface === "chart" && "chart" in item ? item.chart : item.label
+}
+
 export const tableTimeZones = ["UTC", "Asia/Shanghai", "local"] as const
 
 export const formatOptionsShape = {
     format: z.enum(tableColumnFormats).optional(),
-    precision: z.number().int().min(0).max(12).optional(),
+    precision: z.number().int().min(0).max(maxTablePrecision).optional(),
     currency: z.enum(tableCurrencies).optional(),
-    scale: z.enum(tableScales).optional().describe("原值、分转元、元转万元、已经是百分数（50 表示 50%）。"),
+    scale: z.enum(tableScales).optional().describe(scaleDescription),
     timeZone: z.enum(tableTimeZones).optional(),
     dictionary: z.array(mapping).max(100)
         .refine((items) => new Set(items.map(({ value }) => String(value))).size === items.length, "字典原值不能重复。").optional(),
@@ -71,6 +103,11 @@ export const formatOptionsShape = {
 }
 const formatOptions = z.strictObject(formatOptionsShape)
 export type TableFormatOptions = z.infer<typeof formatOptions>
+
+export function currencyDisplay({ currency = defaultCurrency, precision }: Pick<TableFormatOptions, "currency" | "precision">) {
+    const unit = currencies[currency]
+    return { currency, symbol: unit.symbol, precision: precision ?? unit.precision }
+}
 
 export function compatibleScale({ scale, format }: TableFormatOptions) {
     if (!scale || scale === "unit") return true

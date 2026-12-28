@@ -26,7 +26,7 @@ function ApiFields({ op, update }: Props) {
             function patch(value: Partial<typeof field>) {
                 const next = { ...field, ...value }
                 update({ fields: fields.map((f, j) => i === j ? next : f),
-                    identity: op.identity === field.key ? next.mask ? undefined : next.key || undefined : op.identity })
+                    identity: op.identity === field.key ? next.key || undefined : op.identity })
             }
             return <div key={i} className="grid min-w-0 gap-1.5 rounded-lg bg-muted/50 p-2">
                 <div className="grid grid-cols-[minmax(0,1fr)_5.75rem_auto] items-center gap-1">
@@ -52,8 +52,6 @@ function ApiFields({ op, update }: Props) {
                 <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
                     <label className="flex items-center gap-1"><input type="checkbox" checked={field.ai !== false}
                         onChange={event => patch({ ai: event.target.checked })} />AI 可见结构</label>
-                    <label className="flex items-center gap-1"><input type="checkbox" checked={!!field.mask}
-                        onChange={event => patch({ mask: event.target.checked })} />脱敏</label>
                     <label className="flex items-center gap-1"><input type="checkbox" checked={!!field.nullable}
                         onChange={event => patch({ nullable: event.target.checked })} />允许空值</label>
                 </div>
@@ -62,7 +60,7 @@ function ApiFields({ op, update }: Props) {
         {!!fields.length && <label className={inputClasses}>记录标识
             <NativeSelect className="w-full" value={op.identity ?? ""} onChange={event => update({ identity: event.target.value || undefined })}>
                 <option value="">未指定</option>
-                {fields.filter(f => f.key && !f.mask).map((f, i) => <option key={i} value={f.key}>{f.label || f.key}</option>)}
+                {fields.filter(f => f.key).map((f, i) => <option key={i} value={f.key}>{f.label || f.key}</option>)}
             </NativeSelect>
         </label>}
     </section>

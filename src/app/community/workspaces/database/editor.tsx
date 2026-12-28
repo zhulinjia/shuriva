@@ -16,13 +16,13 @@ import { Approval, Rows } from "./approval"
 
 type Proposal = Extract<AssistantBlock, { kind: "sql" }>
 
-type Draft = { key: string; title: string; datasourceId: string; sql: string }
+type Draft = { key: string; title: string; datasourceId: string; sql: string; parameters?: Proposal["parameters"] }
 
 function statements(document?: Host["document"]): Draft[] {
     if (!document) return []
     return [
         ...document.queries.flatMap(q => q.sql ? [{
-            key: "q/" + q.id, datasourceId: q.datasourceId, sql: q.sql,
+            key: "q/" + q.id, datasourceId: q.datasourceId, sql: q.sql, parameters: q.parameters,
             title: document.components.find(c => c.type !== "placeholder" && c.queryId === q.id)?.title ?? q.table,
         }] : []),
         ...(document.sqlActions ?? []).map(a => ({ ...a, key: "a/" + a.id })),
@@ -36,7 +36,7 @@ function useStatementDraft({ host, proposal, close }: EditorProps) {
     const saved = statements(doc)
     const blank = { key: "", title: "", datasourceId: host.selected ?? host.sources.keys().next().value ?? "", sql: "" }
     const [draft, setDraft] = useState<Draft>(proposal ?
-        { ...blank, datasourceId: proposal.sourceId, sql: proposal.sql, title: proposal.table } : blank)
+        { ...blank, datasourceId: proposal.sourceId, sql: proposal.sql, parameters: proposal.parameters, title: proposal.table } : blank)
     const { key, title, datasourceId, sql } = draft
     const action = key.startsWith("a/")
     const id = key.slice(2)
@@ -103,7 +103,7 @@ export default function Editor(props: EditorProps) {
                         <div className="grid min-w-0 items-end gap-2 sm:grid-cols-2">
                             <label className="grid min-w-0 gap-1 text-label">数据源
                                 <NativeSelect className="w-full min-w-0" value={datasourceId} disabled={!!key || !!proposal}
-                                    onChange={e => change({ ...draft, datasourceId: e.target.value })}>
+                                    onChange={e => change({ ...draft, datasourceId: e.target.value, parameters: undefined })}>
                                     {[...host.sources].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
                                 </NativeSelect>
                             </label>
@@ -117,6 +117,7 @@ export default function Editor(props: EditorProps) {
                         <Textarea className="min-h-32 max-h-56 font-mono text-sm" aria-label="SQL 语句" maxLength={8192}
                             placeholder="输入单条 SQL，列出要查询的字段…" spellCheck={false} value={sql}
                             onChange={e => change({ ...draft, sql: e.target.value })} />
+                        {draft.parameters && <pre className="max-h-32 overflow-auto whitespace-pre-wrap wrap-anywhere text-xs">{JSON.stringify(draft.parameters, null, 2)}</pre>}
                         <div className="flex flex-wrap items-center justify-end gap-2">
                             {action && <Button variant="ghost" className="mr-auto text-destructive" onClick={() => saveAction(true)}>移除模板</Button>}
                             {summary?.kind === "mutation" && <Button variant="ghost" onClick={() => run("permissions")}>表权限</Button>}

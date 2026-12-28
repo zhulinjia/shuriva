@@ -10,7 +10,7 @@ import { createDatasourceModule } from "../../server/datasources/module.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { apiFixture, operation } from "../fixtures/api-origin.js"
 
-const privateData = /private|masked|unlisted|127\.0\.0\.1|credential|revision|[0-9a-f]{64}|controlOperators|graphqlField/i
+const privateData = /private|unlistedField|unlisted|127\.0\.0\.1|credential|revision|[0-9a-f]{64}|controlOperators|graphqlField/i
 
 async function setup(t: TestContext) {
     const { calls, storage, source, save } = await apiFixture(t, () => ({ items: [{ name: "private-row" }] }))
@@ -22,7 +22,7 @@ async function setup(t: TestContext) {
             constants: { privateCommand: "private-value" },
             fields: [
                 { key: "name", type: "string", path: ["privateName"], label: "联系人姓名" },
-                { key: "masked", type: "string", path: ["masked"], mask: true },
+                { key: "unlistedField", type: "string", path: ["unlistedField"], ai: false },
                 { key: "privateField", type: "string", path: ["secret"], ai: false, label: "不对外字段" },
             ],
             inputs: [{ key: "privateCommand", type: "string" },
@@ -96,7 +96,7 @@ test("interface row proposals carry no credentials or revision, and reject SQL-o
         const rows = { ...target, mode: "rows", fields: ["name"] }
         assert.equal(session.run("query_dataset", rows).ok, false)
         assert.ok(session.run("describe_dataset", target).ok)
-        const proposal = session.forStep("propose_workspace").propose_workspace!
+        const proposal = session.forStep().propose_workspace!
         assert.doesNotMatch(JSON.stringify(asSchema(proposal.inputSchema).jsonSchema), /"api":|"revision":/)
         assert.ok(session.run("query_dataset", rows).ok)
         for (const change of [

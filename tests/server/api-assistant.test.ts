@@ -10,7 +10,8 @@ import { planningCapabilities } from "../../shared/schemas/workspace-blocks/capa
 import { createDatasourceModule } from "../../server/datasources/module.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { prepareSources } from "../../server/ai/generation-sources.js"
-import { bindApiReferences } from "../../server/ai/api-bindings.js"
+import { bindReadInputs } from "../../server/ai/proposal-queries.js"
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 
 for (const engine of ["rest", "graphql"] as const) {
     test(engine + " assistant can discover, bind and edit a saved operation without seeing private state", async t => {
@@ -31,7 +32,8 @@ for (const engine of ["rest", "graphql"] as const) {
         const task = { datasourceIds: [id], instruction: "查一下目录结构" }
         seedModelService(storage, { provider: "custom", baseUrl: "https://example.test", apiKey: "fixture", model: "test-model" })
         const target = { sourceId: id, tableName: query.id }
-        const describe = toolCall("describe_dataset", target)
+        const describe = (goal: "create" | "answer", requirement: string) =>
+            toolCall("describe_dataset", { ...target, delivery: { goal, requirements: [{ requirement }] } })
         const sent: string[] = []
         const steps: unknown[] = []
         t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
@@ -44,24 +46,26 @@ for (const engine of ["rest", "graphql"] as const) {
             assert.equal(response.statusCode, 200, response.body)
             return assistantResponseSchema.parse(response.json()).blocks[0]
         }
-        steps.push(describe, { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] })
+        steps.push(describe("answer", task.instruction), { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] })
         const evidence = await ask(task.instruction)
         assert.ok(evidence?.kind === "evidence" && evidence.isApi)
         assert.ok(!evidence.columns.includes("主键顺序"))
         const expected = { fields: ["name"] }
-        steps.push(describe, toolCall("query_dataset", { ...target, mode: "rows", fields: ["name"] }))
+        steps.push(describe("create", "给我看看目录里的名称"), toolCall("query_dataset", { ...target, mode: "rows", fields: ["name"] }))
         const list = await ask("给我看看目录里的名称")
         assert.ok(list?.kind === "draft")
         assert.deepEqual(list.document.queries[0]?.fields, expected.fields)
         const binding = { revision: revisions.directory }
         assert.deepEqual(list.document.queries[0]?.api, binding)
         const componentId = list.document.components[0]!.id
-        steps.push(toolCall("plan_workspace", { actions: [{ kind: "rename", targetId: componentId, title: "当前目录" }] }))
+        steps.push(toolCall("plan_workspace", { delivery: { goal: "edit", requirements: [{ requirement: "把表格改名为当前目录" }] },
+            actions: [{ kind: "rename", targetId: componentId, title: "当前目录" }] }))
         const edited = await ask("把表格改名为当前目录", list.document)
         assert.ok(edited?.kind === "draft", edited?.kind)
         assert.equal(edited.document.components[0]?.title, "当前目录")
         assert.deepEqual(edited.document.queries, list.document.queries)
-        steps.push(toolCall("plan_workspace", { actions: [{ kind: "rename", targetId: componentId, title: "授权目录" }] }))
+        steps.push(toolCall("plan_workspace", { delivery: { goal: "edit", requirements: [{ requirement: "调整当前块的标题" }] },
+            actions: [{ kind: "rename", targetId: componentId, title: "授权目录" }] }))
         const scoped = await ask("调整当前块的标题", edited.document, componentId)
         assert.ok(scoped?.kind === "draft")
         assert.equal(scoped.document.components[0]?.title, "授权目录")
@@ -75,13 +79,13 @@ for (const engine of ["rest", "graphql"] as const) {
         const { sources } = createDatasourceModule(storage, new WorkspaceStore(storage))
         t.after(() => sources.close())
         const scope = await prepareSources(sources, new Set([id]), new AbortController().signal)
-        const insert = (value: unknown) => bindApiReferences({ mode: "operations",
-            candidate: { operations: [{ type: "query.add", query: value }] } }, scope)
-        assert.deepEqual(insert(dataset)?.candidate.operations, [{ type: "query.add", query: { ...dataset, api: binding } }])
-        assert.equal(insert({ ...dataset, api: binding }), undefined)
+        const insert = (value: unknown) => bindReadInputs({ mode: "operations",
+            candidate: { operations: [{ type: "query.add", query: value }] } }, scope.bindings)
+        assert.deepEqual(insert(dataset).proposal.candidate.operations, [{ type: "query.add", query: { ...dataset, operation: queryOperation, limit: 50, api: binding } }])
+        assert.ok(insert({ ...dataset, api: binding }).issues.length)
         const candidate = { version: 2, title: "目录详情", queries: [dataset],
             components: [{ type: "detail", title: "目录资料", id: "item", queryId: "q" }] }
-        steps.push(describe, toolCall("list_workspace_capabilities", { category: "component" }),
+        steps.push(describe("create", "以详情形式展示目录名称"), toolCall("list_workspace_capabilities", { category: "component" }),
             toolCall("propose_workspace", { mode: "create", candidate }), finishDraft("r3"))
         const detail = await ask("以详情形式展示目录名称")
         assert.ok(detail?.kind === "draft")

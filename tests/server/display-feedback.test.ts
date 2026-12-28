@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { QueryClient, QueryObserver } from "@tanstack/react-query"
+import { duplicateComponent } from "../../shared/duplicate-component.js"
+import { prepareDisplayWrite } from "../../server/workspaces/display-write.js"
 import { currentPageError, displayEdit, savedDisplayFeedback } from "../../src/app/community/workspaces/display-feedback.js"
 import { losesTableSettings, styleChanges } from "../../src/app/community/workspaces/table-edit-review.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
@@ -9,7 +11,7 @@ import type { DisplayRule } from "../../shared/schemas/workspace-blocks/display-
 
 const datasourceId = randomUUID()
 const workspaceId = randomUUID()
-const query = { id: "q", datasourceId, table: "people", fields: ["email"] }
+const query = { id: "q", datasourceId, table: "people", fields: ["email"], operation: { id: "data.query", version: 2 } as const, sql: "SELECT email FROM people" }
 const table = { id: "people", title: "会员", queryId: "q", type: "table" }
 const rule = (id: string = randomUUID(), expected = "private-condition", value = "private-result"): DisplayRule => ({
     id, when: { op: "text.eq", input: { op: "cell" }, expected }, then: { op: "literal", value },
@@ -34,21 +36,48 @@ test("only a verified saved display change produces a private continuation with 
     const result = savedDisplayFeedback(proposal, edit, [], saved, workspaceId, 5)
     assert.ok(result.verified)
     assert.match(result.message, /会员.*email.*已保存.*仅影响本表显示与复制.*原值.*表头/)
-    assert.equal(result.previousInstruction, "display-rule:" + JSON.stringify(["people", "email", official.id]))
+    assert.deepEqual(result.recentRule, { componentId: "people", field: "email", ruleId: official.id })
     assert.doesNotMatch(JSON.stringify(result), /private-condition|private-result/)
     for (const wrong of [{ id: randomUUID() }, { revision: 5 }, { document: initial },
         { document: withRules(rule(official.id, "private-condition", "wrong")) }]) {
         const rejected = savedDisplayFeedback(proposal, edit, [], { ...saved, ...wrong }, workspaceId, 5)
         assert.equal(rejected.verified, false)
-        assert.equal(rejected.previousInstruction, undefined)
+        assert.equal(rejected.recentRule, undefined)
         assert.doesNotMatch(rejected.message, /已保存|已应用/)
     }
     const revised = withRules(rule(official.id, "private-condition", "changed"))
     const replacement = displayEdit(saved.document, revised)
     assert.equal(replacement?.action, "replace")
     const next = savedDisplayFeedback(revised, replacement, [], { ...saved, revision: 7, document: revised }, workspaceId, 6)
-    assert.equal(next.previousInstruction, result.previousInstruction)
+    assert.deepEqual(next.recentRule, result.recentRule)
     assert.doesNotMatch(JSON.stringify(next), /private-condition|changed/)
+})
+
+test("only a new copy accepts server-assigned display rule identities while all conditions and source IDs stay exact", () => {
+    const original = withRules(rule(), rule(randomUUID(), "second"))
+    const first = original.components[0]
+    assert.ok(first?.type === "table" && first.columns?.[0]?.displayPlan)
+    first.columns[0].displayPlan.bindingFingerprint = "a".repeat(43)
+    const proposal = structuredClone(original)
+    duplicateComponent(proposal, proposal.components[0]!)
+    const edit = displayEdit(original, proposal)
+    assert.equal(edit?.action, "mixed")
+    const document = prepareDisplayWrite(proposal, original)
+    const [source, copy] = document.components
+    assert.ok(source?.type === "table" && source.columns?.[0]?.displayPlan)
+    assert.ok(copy?.type === "table" && copy.columns?.[0]?.displayPlan)
+    const plan = copy.columns[0].displayPlan
+    plan.bindingFingerprint = "b".repeat(43)
+    const saved = { id: workspaceId, revision: 3, document }
+    const verify = () => savedDisplayFeedback(proposal, edit, [], saved, workspaceId, 2, original)
+    assert.equal(savedDisplayFeedback(proposal, edit, [], saved, workspaceId, 2).verified, false)
+    assert.ok(verify().verified)
+    assert.doesNotMatch(JSON.stringify(verify()), /private-/)
+    plan.rules.reverse()
+    assert.equal(verify().verified, false)
+    plan.rules.reverse()
+    source.columns[0].displayPlan.rules[0]!.id = randomUUID()
+    assert.equal(verify().verified, false)
 })
 
 test("isolated removal keeps the other rules and clears the continuation, unlike table, field or extra setting loss", () => {
@@ -63,7 +92,7 @@ test("isolated removal keeps the other rules and clears the continuation, unlike
     const result = savedDisplayFeedback(removed, deletion, [], { id: workspaceId, revision: 4, document: removed }, workspaceId, 3)
     assert.ok(result.verified)
     assert.match(result.message, /移除/)
-    assert.equal(result.previousInstruction, undefined)
+    assert.equal(result.recentRule, undefined)
     assert.equal(losesTableSettings(after, removed), true)
     assert.equal(displayEdit(before, removed)?.action, "mixed")
     assert.equal(displayEdit(before, { ...after, title: "also changed" })?.action, "mixed")
@@ -82,7 +111,7 @@ test("plain formatting plus gray conditions and dictionary entries never claim a
     const feedback = savedDisplayFeedback(styled, undefined, styles, { id: workspaceId, revision: 1, document: styled })
     assert.match(feedback.message, /会员.*email.*灰色标记.*字典映射/)
     assert.doesNotMatch(JSON.stringify(feedback), /替换|private-/)
-    assert.equal(feedback.previousInstruction, undefined)
+    assert.equal(feedback.recentRule, undefined)
     assert.equal(displayEdit(before, styled), undefined)
     assert.deepEqual(styleChanges(before, documentFor([{ field: "email", format: "badge", label: "邮箱" }])), [])
 })

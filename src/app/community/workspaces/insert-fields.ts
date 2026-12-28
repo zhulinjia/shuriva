@@ -1,7 +1,7 @@
-import { getWorkspacePrimaryKey } from "../../../../shared/datasource-metadata.js"
+import { blocksRecordWrites, getWorkspacePrimaryKey } from "../../../../shared/datasource-metadata.js"
 import type { RecordForm } from "../../../../shared/schemas/database.js"
 import type { DatasourceSchema } from "../../../../shared/schemas/datasource-metadata.js"
-import { isPlainRowsQuery, type WorkspaceDocument, type WorkspaceQuery } from "../../../../shared/schemas/workspace.js"
+import { hasRowIdentity, type WorkspaceDocument, type WorkspaceQuery } from "../../../../shared/schemas/workspace.js"
 import { fieldContext } from "../datasources/field-permission-model.js"
 
 type Table = Extract<WorkspaceDocument["components"][number], { type: "table" }>
@@ -9,22 +9,22 @@ export type InsertField = RecordForm["fields"][number]
 
 export function insertChoices(schema: DatasourceSchema, query: WorkspaceQuery, table: Table) {
     const target = schema.tables.find(t => t.name === query.table)
-    const unavailable = "此来源或表不支持申请新增，请检查数据源设置。"
+    const unavailable = "此来源或表不支持记录操作，请检查数据源设置。"
     if (schema.warnings.length) return "来源结构不完整，请重新读取。"
-    if (schema.fileRevision || target?.kind !== "table" || target.api || target.partitioned ||
-        table.queryId !== query.id || table.form?.standalone || !isPlainRowsQuery(query)) return unavailable
+    if (schema.fileRevision || !target || target.api || blocksRecordWrites(target) ||
+        table.queryId !== query.id || table.rowsFrom || table.subview || table.form?.standalone || !hasRowIdentity(query)) return unavailable
     const context = fieldContext(target, schema.preferences, false)
-    if (!context.available || context.rule?.insert === false) return unavailable
+    if (!context.available) return unavailable
     const key = getWorkspacePrimaryKey(target)
-    if (!key || key.nullable !== false || !query.fields.includes(key.name)) {
+    if (!key || key.nullable !== false || key.name !== query.identity) {
         return "表格需要包含数据库的非空单列主键。请先核对查询字段。"
     }
     const access = context.inspect(key)
-    if (!access.readable || access.field?.mask) return "需要读取未脱敏的主键，请先核对数据源权限。"
+    if (!access.readable) return "需要允许读取主键，请先核对数据源权限。"
     const choices = target.columns.flatMap(column => {
         const field = column.name
-        const { readable, field: rule } = context.inspect(column)
-        if (!query.fields.includes(field) || column.generated || !readable || rule?.mask || rule?.write === false) return []
+        const { readable } = context.inspect(column)
+        if (!query.fields.includes(field) || column.generated || !readable) return []
         const display = table.columns?.find(c => c.field === field)
         // Record forms submit raw source values. A converted column heading is not an input unit.
         const converted = display?.scale && display.scale !== "unit"

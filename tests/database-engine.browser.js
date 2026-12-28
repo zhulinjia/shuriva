@@ -18,8 +18,15 @@ export default async function databaseEngine(page, origin) {
     const created = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
             version: 2, title: "数据库编辑",
-            queries: [{ id: "q", datasourceId: source.id, table: "records", fields: ["id", "name", "status"],
-                orderBy: { field: "id", direction: "asc" } }],
+            queries: [{
+                id: "q",
+                datasourceId: source.id,
+                table: "records",
+                fields: ["id", "name", "status"],
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, name, status FROM records ORDER BY id ASC",
+                identity: "id",
+            }],
             components: [{ id: "table", type: "table", title: "原始记录", queryId: "q" }],
         },
     })

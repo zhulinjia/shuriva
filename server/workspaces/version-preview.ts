@@ -1,5 +1,4 @@
 import { compileDisplayPlan, DisplayPageBudget } from "../../shared/display-plan/evaluate.js"
-import { getLookupMatchField } from "../../shared/file-lookup.js"
 import { statisticFields } from "../../shared/schemas/workspace-blocks/statistic-labels.js"
 import type { WorkspaceQueryRow } from "../../shared/schemas/workspace-results.js"
 import type { VersionQueryRequest } from "../../shared/schemas/workspace-requests.js"
@@ -28,6 +27,11 @@ function sanitizeChart(component: Extract<Component, { type: "chart" }>) {
 }
 
 function sanitizeTable(component: Extract<Component, { type: "table" }>, columns: VersionDisplayColumn[]) {
+    const view = component.recordView
+    if (view?.kind === "alert") delete component.recordView
+    if (view?.kind === "cards" || view?.kind === "list") {
+        for (const section of view.sections ?? []) section.title = versionLabel(section.title)
+    }
     if (!component.form?.standalone) delete component.form
     else for (const field of component.form.fields) if (field.label) field.label = versionLabel(field.label)
     delete component.views
@@ -37,7 +41,7 @@ function sanitizeTable(component: Extract<Component, { type: "table" }>, columns
         if (column.label) column.label = versionLabel(column.label)
         if (column.group) column.group = versionLabel(column.group)
         delete column.hint
-        // Historical conditions and lookup literals must not become a second source of record values.
+        // Historical SQL and parameter values must not become a second source of record values.
         delete column.dictionary
         delete column.rules
         if (column.displayPlan) {
@@ -80,8 +84,8 @@ export function versionLayout(source: WorkspaceDocument) {
     const filterCounts = document.queries.map(({ id, filters }) => ({ id, count: filters.length }))
     for (const query of document.queries) {
         query.filters = []
-        delete query.having
-        delete query.sql
+        delete query.parameters
+        if (query.sql) query.sql = "[受保护的查询]"
     }
     sanitizeStatisticLabels(document)
     for (const component of document.components) {
@@ -91,7 +95,6 @@ export function versionLayout(source: WorkspaceDocument) {
             if (control.defaultValue !== undefined) hasDefaults = true
             delete control.defaultValue
         }
-        if (component.type === "table" && component.recordView?.kind === "alert") delete component.recordView
         if ((component.type === "count" || component.type === "metric") && component.kpi) {
             delete component.kpi
         }
@@ -119,7 +122,7 @@ export function versionLayout(source: WorkspaceDocument) {
 }
 
 // Community's authenticated owner can preview the effects on authorized outputs only.
-// Never compute on a probe row, a missing field or an unmatched lookup.
+// Never compute on a probe row, a missing field.
 export function versionMarks(document: WorkspaceDocument, componentId: string, rows: WorkspaceQueryRow[]): VersionDisplay {
     const table = document.components.find((item) => item.id === componentId)
     if (table?.type !== "table") return []
@@ -133,10 +136,8 @@ export function versionMarks(document: WorkspaceDocument, componentId: string, r
             columns.push({ field, marks: rows.map(() => "unavailable") })
             continue
         }
-        const match = query.lookup?.fields.some(({ as }) => as === field) ? getLookupMatchField(query.fields) : undefined
-        const decisions = compileDisplayPlan(displayPlan).page(rows.map((row) => match && row[match] !== 1 ? undefined : row[field]), budget)
-        columns.push({ field, marks: decisions.map((decision, index) => {
-            if (match && rows[index]?.[match] === 0) return "inherit"
+        const decisions = compileDisplayPlan(displayPlan).page(rows.map((row) => row[field]), budget)
+        columns.push({ field, marks: decisions.map((decision) => {
             if (decision.kind === "inherit") return "inherit"
             if (decision.kind === "error") return "unavailable"
             return decision.value === "-" ? "dash" : "custom"

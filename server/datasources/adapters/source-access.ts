@@ -2,11 +2,18 @@ import { isDeepStrictEqual } from "node:util"
 import type { SchemaRead } from "../../../shared/schemas/datasource-metadata.js"
 import { ServiceError } from "../../errors.js"
 import type { Storage } from "../../storage.js"
-import type { CompiledQuery, Datasource, DatasourceAccess, QueryRow } from "../contracts.js"
-import { createMysqlPool, describeMysql, executeMysql } from "./mysql.js"
-import { createPostgresPool, describePostgres, executePostgres } from "./postgresql.js"
-import { describeSqlite, executeSqlite } from "./sqlite.js"
+import type { CompiledQuery, Datasource, DatasourceAccess, PreparedRead, QueryRow } from "../contracts.js"
+import { createMysqlPool, describeMysql, executeMysql, prepareMysql } from "./mysql.js"
+import { createPostgresPool, describePostgres, executePostgres, preparePostgres } from "./postgresql.js"
+import { describeSqlite, executeSqlite, prepareSqlite } from "./sqlite.js"
+import { preflightError } from "./preflight.js"
 import { SqliteQueue } from "./sqlite-queue.js"
+
+type ReadDriver = {
+    describe(detailed: boolean): Promise<SchemaRead>
+    prepare(query: CompiledQuery): Promise<PreparedRead>
+    execute(query: CompiledQuery): Promise<QueryRow[]>
+}
 
 function pooled<S extends Datasource, P>(cache: Map<string, P>, source: S, open: (source: S) => P): P {
     const existing = cache.get(source.id)
@@ -48,34 +55,62 @@ export class SourceAccess implements DatasourceAccess {
         }
     }
 
-    async describe(source: Datasource, detailed = true, signal?: AbortSignal): Promise<SchemaRead> {
-        const closing = this.checkConnection(source)
-        if (closing) return closing
+    // Bind a single checked operation. Pools and queues live on the application,
+    // never on the short-lived adapter or its captured cancellation signal.
+    private driver(source: Datasource, operation: keyof ReadDriver, signal?: AbortSignal): ReadDriver {
         switch (source.engine) {
             case "file":
             case "sqlite": {
                 const queue = pooled(this.sqliteQueues, source, () => new SqliteQueue())
-                return queue.run(() => describeSqlite(source, this.storage, detailed, signal), signal)
+                return {
+                    describe: detailed => queue.run(() => describeSqlite(source, this.storage, detailed, signal), signal),
+                    prepare: query => queue.run(() => prepareSqlite(source, query, this.storage, signal), signal),
+                    execute: query => queue.run(() => executeSqlite(source, query, this.storage, signal), signal),
+                }
             }
-            case "postgresql": return describePostgres(source, pooled(this.postgresPools, source, createPostgresPool), detailed, signal)
-            case "mysql": return describeMysql(source, pooled(this.mysqlPools, source, createMysqlPool), detailed, signal)
-            default: throw new ServiceError("forbidden", "该来源不支持数据库结构读取。")
+            case "postgresql": {
+                const pool = pooled(this.postgresPools, source, createPostgresPool)
+                return {
+                    describe: detailed => describePostgres(source, pool, detailed, signal),
+                    prepare: query => preparePostgres(pool, query, signal),
+                    execute: query => executePostgres(pool, query, signal),
+                }
+            }
+            case "mysql": {
+                const pool = pooled(this.mysqlPools, source, createMysqlPool)
+                return {
+                    describe: detailed => describeMysql(source, pool, detailed, signal),
+                    prepare: query => prepareMysql(pool, query, signal),
+                    execute: query => executeMysql(pool, query, signal),
+                }
+            }
+            default: throw new ServiceError("forbidden", operation === "describe"
+                ? "该来源不支持数据库结构读取。" : "该来源不支持数据库查询。")
+        }
+    }
+
+    async describe(source: Datasource, detailed = true, signal?: AbortSignal): Promise<SchemaRead> {
+        return this.checkConnection(source) ?? this.driver(source, "describe", signal).describe(detailed)
+    }
+
+    async prepare(source: Datasource, query: CompiledQuery, signal?: AbortSignal): Promise<PreparedRead> {
+        const closing = this.checkConnection(source)
+        if (closing) return closing
+        signal?.throwIfAborted()
+        try {
+            const result = await this.driver(source, "prepare", signal).prepare(query)
+            if (!result.columns.length || result.parameterCount !== undefined && query.parameters.length !== result.parameterCount) {
+                throw new ServiceError("invalid_input", "数据库预检的返回列或参数数量不匹配，请核对 SELECT 与占位符。", "sql_invalid")
+            }
+            return result
+        } catch (error) {
+            signal?.throwIfAborted()
+            throw preflightError(error)
         }
     }
 
     async execute(source: Datasource, query: CompiledQuery, signal?: AbortSignal): Promise<QueryRow[]> {
-        const closing = this.checkConnection(source)
-        if (closing) return closing
-        switch (source.engine) {
-            case "file":
-            case "sqlite": {
-                const queue = pooled(this.sqliteQueues, source, () => new SqliteQueue())
-                return queue.run(() => executeSqlite(source, query, this.storage, signal), signal)
-            }
-            case "postgresql": return executePostgres(pooled(this.postgresPools, source, createPostgresPool), query, signal)
-            case "mysql": return executeMysql(pooled(this.mysqlPools, source, createMysqlPool), query, signal)
-            default: throw new ServiceError("forbidden", "该来源不支持数据库查询。")
-        }
+        return this.checkConnection(source) ?? this.driver(source, "execute", signal).execute(query)
     }
 
     release(id: string): Promise<void> {

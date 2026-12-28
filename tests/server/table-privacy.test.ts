@@ -3,14 +3,21 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { retainPrivateColumns } from "../../server/ai/table-presentation.js"
-import { describeForModel } from "../../server/ai/candidates.js"
+import { describeForModel } from "../../server/ai/candidate-editor.js"
 import { storedWorkspaceDocumentSchema } from "../../shared/schemas/workspace-response.js"
 import { versionLayout } from "../../server/workspaces/version-preview.js"
 import { losesTableSettings } from "../../src/app/community/workspaces/table-edit-review.js"
 
 const original = workspaceDocumentSchema.parse({
     version: 2, title: "记录",
-    queries: [{ id: "q", datasourceId: randomUUID(), table: "items", fields: ["x", "y", "z"] }],
+    queries: [{
+        id: "q",
+        datasourceId: randomUUID(),
+        table: "items",
+        fields: ["x", "y", "z"],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT x, y, z FROM items",
+    }],
     components: [{
         id: "t", type: "table", queryId: "q", title: "列表",
         views: [{ name: "private-view", columns: [{ field: "x", order: 0 }], options: { search: { fields: ["x"], value: "private-search" } } }],
@@ -26,20 +33,26 @@ test("private view searches and display literals never enter model descriptions 
     assert.match(JSON.stringify(original), /private-search/)
 })
 
-test("removing an unrelated field preserves the view and private formatting on the same source", () => {
-    const proposal = workspaceDocumentSchema.parse(describeForModel(original))
+function rebind(fields = original.queries[0]!.fields) {
+    const context = describeForModel(original)
+    // The visible SQL belongs to the authorized definition, unlike private view and formatting values.
+    assert.equal(context.queries[0]?.sql, original.queries[0]?.sql)
+    assert.doesNotMatch(JSON.stringify(context), /private-/)
+    return workspaceDocumentSchema.parse({ ...context, queries: [{ ...original.queries[0], fields,
+        sql: "SELECT " + fields.join(", ") + " FROM items" }] })
+}
+
+test("only unchanged bindings retain private views and formatting", () => {
+    const proposal = rebind()
     retainPrivateColumns(original, proposal)
     assert.equal(losesTableSettings(original, proposal), false)
-    const smaller = workspaceDocumentSchema.parse(describeForModel(original))
-    smaller.queries[0]!.fields = ["x", "y"]
+    const smaller = rebind(["x", "y"])
     retainPrivateColumns(original, smaller)
     const table = workspaceDocumentSchema.parse(smaller).components[0]!
     assert.equal(table.type, "table")
-    for (const token of ["private-search", "private-match", "private-hint", "private-id"]) {
-        assert.ok(JSON.stringify(table).includes(token))
-    }
-    assert.equal(losesTableSettings(original, smaller), false)
-    const different = workspaceDocumentSchema.parse(describeForModel(original))
+    assert.doesNotMatch(JSON.stringify(table), /private-/)
+    assert.equal(losesTableSettings(original, smaller), true)
+    const different = rebind()
     different.queries[0]!.datasourceId = randomUUID()
     retainPrivateColumns(original, different)
     assert.doesNotMatch(JSON.stringify(different), /private-/)
@@ -47,8 +60,7 @@ test("removing an unrelated field preserves the view and private formatting on t
 })
 
 test("losing a field used in a saved search still requires review", () => {
-    const replacement = workspaceDocumentSchema.parse(describeForModel(original))
-    replacement.queries[0]!.fields = ["y", "z"]
+    const replacement = rebind(["y", "z"])
     retainPrivateColumns(original, replacement)
     assert.equal(losesTableSettings(original, replacement), true)
 })

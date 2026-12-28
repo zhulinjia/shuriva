@@ -1,23 +1,96 @@
-import { MAX_ASSISTANT_INSTRUCTION } from "@shared/assistant-limits"
-import type { AssistantReply } from "./use-assistant-turn"
-import type { AiMessage } from "./ai-sidebar"
+import type { AssistantBlock, AssistantError, AssistantResponse, AssistantTurn } from "@shared/schemas/assistant-turn"
+import type { Selection } from "./assistant-controls.js"
 
-// Only this text projection can move between the creation page and the editor.
+export type AssistantThread = {
+    conversationId: string; dialogueRef?: string; sourceIds: string[]; sealedTable?: string | true
+    events?: AssistantTurn["events"]; eventVersion?: number; restoreHistory?: true
+    sourceIssue?: "sources_restricted" | "sources_unavailable"
+}
+export type ConversationEvent = NonNullable<AssistantTurn["events"]>[number]
+export function appendEvent(thread: AssistantThread, event: ConversationEvent): AssistantThread {
+    return { ...thread, events: [...(thread.events ?? []), event].slice(-32), eventVersion: (thread.eventVersion ?? 0) + 1 }
+}
+
+// Use an in-memory sequence, since a full queue replaces old items without growing.
+export function eventsAfterSubmit(current?: AssistantThread, submitted?: AssistantThread) {
+    const added = (current?.eventVersion ?? 0) - (submitted?.eventVersion ?? 0)
+    return added > 0 ? current?.events?.slice(-added) : undefined
+}
+
+// Keep a failed source selection separate from the transient alert. A text-only
+// consultation cannot demonstrate that the source is available again.
+export function failedThread(thread: AssistantThread, failure?: Pick<AssistantError, "stage" | "code" | "dialogueRef">,
+    submitted?: AssistantThread): AssistantThread {
+    let event: ConversationEvent = "failed"
+    if (failure?.code === "ai_source_scope_changed") event = "scope_changed"
+    else if (failure?.stage === "sources" && failure.code !== "workspace_revision_conflict" && failure.code !== "ai_dialogue_unavailable") {
+        event = ["ai_sources_restricted", "ai_binding_unavailable", "forbidden"].includes(failure.code)
+            ? "sources_restricted" : "sources_unavailable"
+    }
+    const sourceIssue = event === "sources_restricted" || event === "sources_unavailable" ? event : thread.sourceIssue
+    return failure?.dialogueRef
+        ? { ...thread, sourceIssue, dialogueRef: failure.dialogueRef, events: eventsAfterSubmit(thread, submitted) }
+        : appendEvent({ ...thread, sourceIssue }, event)
+}
+
+export function reloadThread({ conversationId, dialogueRef, sourceIds, events, sourceIssue }: AssistantThread) {
+    return { conversationId, dialogueRef, sourceIds, events, sourceIssue }
+}
+
+export function confirmedSources(thread: AssistantThread) {
+    return appendEvent({ ...thread, sourceIssue: undefined }, "scope_changed")
+}
+
+export type AssistantReply = AssistantThread & {
+    requestId: string; traceId: string; instruction: string
+    canReuseInstruction?: boolean
+    activity?: AssistantResponse["activity"]; transcript?: AssistantResponse["transcript"]
+    blocks: AssistantBlock[]; feedback?: AssistantResponse["feedback"]; delivered: boolean
+}
+export type AiMessage = { role: "user" | "assistant"; text: string; transient?: boolean; run?: { requestId: string; traceId?: string; activity?: AssistantResponse["activity"] } }
+    | { role: "assistant"; reply: AssistantReply }
+
+// Only safe text, identifiers and activity can move between creation and the editor.
 // Never retain result rows, action payloads or interactive references here.
-export type CreationExchange = { id: string; question: string; answer: string }
-export type CreationAnswer = { reply: AssistantReply; history: readonly CreationExchange[]; previousInstruction?: string }
+export type CreationExchange = NonNullable<AssistantResponse["transcript"]>[number] & { traceId?: string }
+export type CreationAnswer = { reply: AssistantReply; history: readonly CreationExchange[]; selected?: Selection }
+export const resumedMessage = "发送时将尝试恢复本页对话，并重新核对数据源权限。"
+export function modelNote(delivered?: boolean, blocked?: string) {
+    if (blocked) return "本轮未完成 · 模型说明"
+    return delivered ? "模型说明" : "模型说明 · 本轮没有执行查询或保存修改"
+}
 
 export function privateExchange(reply: AssistantReply) {
-    return reply.blocks.some(block => block.kind === "sql" || block.kind === "draft"
-        || (block.kind === "text" && (block.ruleProposal || block.privateContext))
-        || (block.kind === "question" && block.privateContext))
+    return !!reply.feedback?.taskProgress?.privateContext || reply.blocks.some(block => block.kind === "sql" || block.kind === "draft"
+        || ((block.kind === "text" || block.kind === "question") && block.privateContext))
+}
+
+function publicText(reply: AssistantReply) {
+    const parts = reply.blocks.flatMap(block => (block.kind === "text" || block.kind === "question") && !block.privateContext
+        ? block.modelText ? [modelNote(reply.delivered, block.blocked), block.text] : [block.text] : [])
+    return [...(reply.feedback?.notices ?? []), ...parts]
+}
+
+// Restoration can span a restricted consultation, then a return to the original scope.
+// The server determines which earlier messages are safe. Locally visible turns may
+// already exist with fuller text and diagnostics, including an unacknowledged failure.
+export function restoredHistory(history: readonly CreationExchange[], transcript?: AssistantReply["transcript"]) {
+    if (!transcript) return history
+    const local = new Map(history.map(entry => [entry.id, entry]))
+    const restored = transcript.map(entry => {
+        const current = local.get(entry.id)
+        local.delete(entry.id)
+        return current ?? entry
+    })
+    return [...restored, ...local.values()]
 }
 
 export function recordExchange(history: readonly CreationExchange[], reply: AssistantReply): readonly CreationExchange[] {
-    if (privateExchange(reply)) return history
-    const parts = reply.blocks.flatMap(block => block.kind === "text" || block.kind === "question" ? [block.text] : [])
-    const exchange = { id: reply.requestId, question: reply.instruction, answer: parts.join("\n\n") || "已查看数据源结构。" }
-    return [...history, exchange]
+    const hidden = privateExchange(reply)
+    const parts = hidden ? ["本轮涉及私有内容，未保留提问和回复。"] : publicText(reply)
+    const exchange = { id: reply.requestId, traceId: reply.traceId, activity: reply.activity,
+        question: hidden ? "" : reply.instruction, answer: parts.join("\n\n") || "已返回可查看的结果。" }
+    return [...restoredHistory(history, reply.transcript), exchange]
 }
 
 // Only read-only prose survives leaving an editor. Interactive blocks are
@@ -27,31 +100,19 @@ export function editorHistory(history: readonly CreationExchange[], messages: re
     let current: CreationExchange | undefined
     for (const message of messages) {
         if (message.role === "user") {
-            current = message.run && !message.transient ? { id: message.run.requestId, question: message.text, answer: "" } : undefined
-            if (current) entries.push(current)
+            current = undefined
+            if (!message.run) continue
+            const { requestId: id, traceId, activity } = message.run
+            if (message.transient) {
+                if (activity?.length) entries.push({ id, traceId, activity, question: "", answer: "本轮涉及私有内容，未保留提问和回复。" })
+                continue
+            }
+            current = { id, traceId, activity, question: message.text, answer: "" }
+            entries.push(current)
         } else if (current) {
-            const prose = "reply" in message ? message.reply.blocks.flatMap(b =>
-                (b.kind === "text" || b.kind === "question") && !b.privateContext ? [b.text] : []) : [message.text]
+            const prose = "reply" in message ? publicText(message.reply) : [message.text]
             current.answer = [current.answer, ...prose].filter(Boolean).join("\n\n")
         }
     }
     return entries
-}
-
-// Continuation hints come exclusively from submitted user text. They are never
-// reconstructed from the transcript or promoted to confirmed filter values.
-export function userHint(previous: string | undefined, instruction: string) {
-    if (!previous || previous === instruction) return instruction
-    const combined = previous + "\n" + instruction
-    if (combined.length <= MAX_ASSISTANT_INSTRUCTION) return combined
-    // This short hint supplements the server's dialogue, never cut a statement in half.
-    const first = previous.split("\n", 1)[0]
-    return first && first.length + instruction.length < MAX_ASSISTANT_INSTRUCTION ? first + "\n" + instruction : instruction
-}
-
-export function taskHint(task: import("@shared/schemas/assistant-turn").AssistantContinuation | undefined, text: string) {
-    let hint = task?.previousInstruction
-    if (hint?.startsWith("display-rule:")) hint = undefined
-    for (const line of [task?.goal, task?.clarification, text]) if (line) hint = userHint(hint, line)
-    return hint ?? text
 }

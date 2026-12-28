@@ -7,15 +7,14 @@ import { schemaQueryKey } from "../queries"
 import type { SourceSettings, TableSettings } from "./source-settings-types"
 import { SourceImpactButton } from "./source-impact"
 
-export function StructureChanges({ id, current, preferences, change, hasDraft, stale }: SourceSettings & { stale: TableAccess[] }) {
+export function StructureChanges({ id, current, change, hasDraft, stale }: Omit<SourceSettings, "preferences"> & { stale: TableAccess[] }) {
     const client = useQueryClient()
     const catalog = current.catalog
     const accept = useMutation({
         mutationFn: (version: string) => acceptStructure(id, version),
         onSuccess: () => client.invalidateQueries({ queryKey: schemaQueryKey(id) }),
     })
-    const missing = preferences.semantics?.filter(r => !current.tables.some(t => t.name === r.table)) ?? []
-    if (!catalog || (catalog.version === catalog.baseline && !stale.length && !missing.length)) return null
+    if (!catalog || (catalog.version === catalog.baseline && !stale.length)) return null
     return <section className="space-y-2 border-b bg-muted/35 px-4 py-2 text-sm wrap-anywhere">
         <div className="flex flex-wrap items-center justify-between gap-2">
             <strong>{!catalog.complete ? "结构读取不完整" : !catalog.baseline ? "尚未建立结构基准" : "数据结构变更"}</strong>
@@ -35,19 +34,14 @@ export function StructureChanges({ id, current, preferences, change, hasDraft, s
             const table = current.tables.find(t => t.name === rule.name)
             const exists = (name: string) => table?.columns.some(c => c.name === name)
             return <div key={rule.name} className="flex flex-wrap items-center gap-2">
-                <p role="alert">「{rule.name}」权限无法匹配，已暂停读取。请为更名后的字段重新设置限制，再保存。</p>
+                <p role="alert">「{rule.name}」权限无法匹配，已暂停读取。请为更名后的字段重新选择权限，再保存。</p>
                 <Button size="sm" variant="outline" disabled={!catalog.complete} onClick={() => change(prev => ({
-                    ...prev, access: { ...prev.access, tables: prev.access!.tables.flatMap(t => t.name !== rule.name ? [t] : !table ? [] : [{
-                        ...t, columns: t.columns?.filter(c => exists(c.name)), row: t.row && exists(t.row.field) ? t.row : undefined,
+                    ...prev, access: { ...prev.access, tables: prev.access.tables.flatMap(t => t.name !== rule.name ? [t] : !table ? [] : [{
+                        ...t, columns: t.columns.filter(c => exists(c.name)),
                     }]) },
                 }))}>移除失效权限项</Button>
             </div>
         })}
-        {missing.map(rule => <div className="flex flex-wrap items-center gap-2" key={rule.id}>
-            <span>「{rule.table}」规则已暂停 · {rule.label}</span>
-            <Button variant="outline" size="sm" disabled={!catalog.complete}
-                onClick={() => change(prev => ({ ...prev, semantics: prev.semantics?.filter(r => r.id !== rule.id) }))}>移除失效规则</Button>
-        </div>)}
         {accept.isError && <p role="alert">结构可能已变化，请刷新后重新核对。</p>}
     </section>
 }
@@ -58,7 +52,8 @@ function RelationSuggestion({ settings, item }: { settings: SuggestionSettings; 
     const { id, change, access, relations, hasDraft } = settings
     const pair = item.mappings[0]!
     const check = useMutation({ mutationFn: () => checkRelation(id, item), gcTime: 0 })
-    const ready = [item.fromTable, item.toTable].every(name => access?.tables.some(t => t.name === name && t.profile))
+    const ready = [[item.fromTable, pair.from], [item.toTable, pair.to]].every(([name, field]) =>
+        access.tables.some(table => table.name === name && table.columns.some(column => column.name === field)))
     const present = relations.some(r => r.fromTable === item.fromTable && r.toTable === item.toTable &&
         r.mappings.length === 1 && r.mappings[0]?.from === pair.from && r.mappings[0]?.to === pair.to)
     const stats = check.data
@@ -70,7 +65,7 @@ function RelationSuggestion({ settings, item }: { settings: SuggestionSettings; 
             <Button size="sm" disabled={present} onClick={() => change(prev => ({
                 ...prev, relations: [...prev.relations, { ...item, description: "", id: crypto.randomUUID() }],
             }))}>{present ? "已添加" : "确认关联"}</Button>
-            {!ready && <span className="text-xs text-muted-foreground">抽样前请在两张表的「权限与分析 → 字段分析」中开启分析并保存。</span>}
+            {!ready && <span className="text-xs text-muted-foreground">请先允许读取两侧的关联字段并保存。</span>}
         </div>
         {check.isError && <p role="alert">验证失败，请检查两侧字段权限和类型。</p>}
         {stats && !hasDraft && <p role="status">抽样 {stats.sampled} 条 · 匹配 {stats.matched} · 未匹配 {stats.unmatched} · 空值 {stats.nulls}</p>}

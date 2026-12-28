@@ -10,7 +10,8 @@ import { createApplication } from "../../server/application.js"
 import { createApp } from "../../server/app.js"
 import { createStorage } from "../../server/storage.js"
 import type { ExportGrant, RefundGrant, Sandbox, WorkflowPilot } from "../../server/actions/workflow-policy.js"
-import { querySchema, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { nativeQuery, testAccess } from "./native-query.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { WRITE_HEADERS } from "../server/fixture.js"
 
 export const pageAction = {
@@ -52,18 +53,20 @@ export async function workflowFixture(t: TestContext, sandbox?: Omit<Sandbox, "g
     try {
         const source = await seed.sources.create({ engine: "sqlite", name: "结算验收库", config: { path } })
         const sourceId = source.id
-        const base = { sourceId, table: "payments", scope: "all" as const, enabled: true, revision: 1 }
+        const base = { sourceId, table: "payments", enabled: true, revision: 1 }
         grants.push({ ...base, columns: ["id", "buyer"] })
         if (sandbox) refunds.push({ ...base, keyField: "id", resourceId: randomUUID() })
-        const query = querySchema.parse({
-            id: "records", datasourceId: sourceId, table: "payments", fields: ["id", "buyer", "internal"],
-            limit: options?.oversizedExport ? 6 : 2, orderBy: { field: "id", direction: "asc" },
+        const query = nativeQuery(sourceId, "SELECT id, buyer, internal FROM payments ORDER BY id", "payments", ["id", "buyer", "internal"], {
+            id: "records", identity: "id",
+            limit: options?.oversizedExport ? 6 : 2,
         })
-        const tables = (await seed.sources.describe(sourceId)).tables
+        const { preferences, tables } = await seed.sources.describe(sourceId)
+        const access = testAccess(tables)
+        await seed.sources.updateMetadata(sourceId, { ...preferences, access })
         const refs = sandbox ? [pageAction, requestAction] : [pageAction]
         const candidate = { version: 2, title: "结算验收", queries: [query],
             components: [{ type: "table", id: "list", title: "支付记录", queryId: "records" }], actions: refs }
-        const document = workspaceDocumentSchema.parse({ ...candidate, actions: refs.map((ref) => seed.catalog.bind(ref, query, tables)) })
+        const document = workspaceDocumentSchema.parse({ ...candidate, actions: refs.map((ref) => seed.catalog.bind(ref, query, tables, access)) })
         const saved = await seed.workspaces.create(document)
         return { storage, sourceId, path, db, grants, refunds, workflows, saved, resources, candidate, directory }
     } finally { await seed.close() }

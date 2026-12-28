@@ -48,7 +48,8 @@ export default async function runScenario(page, origin) {
             button(main, "发送").click(),
         ])
         assert(generated.ok(), "Fixture generation failed: HTTP " + generated.status())
-        await button(main, "打开实时预览").click()
+        const initialCalls = (await (await view.request.get(origin + "/test-info")).json()).generationRequests
+        assert(initialCalls === 2, `Expected describe_dataset and propose_workspace, got ${initialCalls} model calls`)
         await expectCount(10)
         assert(await status.inputValue() === "open", "Generated default filter must be visible")
         await button(main, "清空页面筛选").click()
@@ -205,7 +206,7 @@ export default async function runScenario(page, origin) {
         await cell("SO-11").waitFor()
 
         const finalInfo = await (await view.request.get(origin + "/test-info")).json()
-        assert(finalInfo.generationRequests === 3, "Filtering, pagination, retry and reopening must not call the model")
+        assert(finalInfo.generationRequests === initialCalls, "Filtering, pagination, retry and reopening must not call the model")
         assert(errors.length === 0, errors.join("\n"))
         return { counts: [12, 10, 9, 0], threshold: 10, modelRequests: finalInfo.generationRequests, savedAndReopened: true, recoveredQuery: true }
     } finally {

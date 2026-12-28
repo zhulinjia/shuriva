@@ -1,5 +1,5 @@
 import { hashKey, type QueryClient } from "@tanstack/react-query"
-import { displayChanges } from "@shared/display-plan/document"
+import { displayChanges, displayColumns } from "@shared/display-plan/document"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import { workspaceQueryPageSchema } from "@shared/schemas/workspace-results"
 import { displayPage, displayPageIssue } from "../../../components/workspace-blocks/table/cells/display-page.js"
@@ -80,7 +80,7 @@ export function currentPageError(
     const page = workspaceQueryPageSchema.safeParse(state.data)
     if (!page.success || !page.data.rows.length) return
     const columns = table?.columns ?? []
-    const decisions = displayPage(columns, page.data.rows, query.lookup, undefined, query.fields)
+    const decisions = displayPage(columns, page.data.rows, undefined, query.fields)
     const reason = displayPageIssue(columns, decisions, column.field)
     if (reason) return label + "未通过检查。" + reason + "未应用本次修改。"
 }
@@ -89,8 +89,8 @@ export function currentPageError(
 // including the order and IDs of previous rules, before publishing a success message.
 export function savedDisplayFeedback(
     expected: WorkspaceDocument, edit: DisplayEdit | undefined, styles: string[],
-    saved: Saved, workspaceId?: string, revision?: number,
-): { message: string; verified: boolean; previousInstruction?: string } {
+    saved: Saved, workspaceId?: string, revision?: number, beforeCopy?: WorkspaceDocument,
+): { message: string; verified: boolean; recentRule?: import("@shared/schemas/assistant-turn").AssistantContinuation["recentRule"] } {
     const mismatch = { verified: false, message: "无法核实本次保存结果，请刷新工作台后检查显示设置。" }
     if ((workspaceId && saved.id !== workspaceId) || saved.revision !== (revision ?? 0) + 1) return mismatch
     const candidate = structuredClone(expected)
@@ -106,15 +106,28 @@ export function savedDisplayFeedback(
         }
         if (hashKey([candidate]) !== hashKey([saved.document])) return mismatch
         const id = edit.action === "remove" ? undefined : plan?.rules[edit.index]?.id
-        const previousInstruction = id && "display-rule:" + JSON.stringify([edit.componentId, edit.field, id])
+        const recentRule = id ? { componentId: edit.componentId, field: edit.field, ruleId: id } : undefined
         const action = { add: "新增", replace: "修改", remove: "移除" }[edit.action]
         const counts = plan ? "当前页命中数见表头。" : ""
         return {
-            verified: true, previousInstruction,
+            verified: true, recentRule,
             message: label + "已" + action + "显示规则，已保存。仅影响本表显示与复制，详情、查询和已授权导出仍使用原值。" + counts,
         }
     }
+    if (beforeCopy && edit?.action === "mixed") {
+        // Copies, including their owned tables, receive fresh rule identities.
+        // Keep the source and all rule content in the full comparison below.
+        const stored = displayColumns(saved.document)
+        for (const [key, { componentId, plan }] of displayColumns(candidate)) {
+            if (beforeCopy.components.some(item => item.id === componentId)) continue
+            const persisted = stored.get(key)?.plan
+            if (!persisted?.bindingFingerprint || persisted.rules.length !== plan.rules.length) return mismatch
+            plan.bindingFingerprint = persisted.bindingFingerprint
+            plan.rules.forEach((rule, i) => { rule.id = persisted.rules[i]!.id })
+        }
+    }
     if (hashKey([candidate]) !== hashKey([saved.document])) return mismatch
+    if (beforeCopy) return { verified: true, message: "副本及其显示规则已保存，原组件保持不变。" }
     const details = edit ? "工作台变更已保存，相关列的显示规则已改变。" : "已保存。" + styles.join("。") + "。"
     return { verified: true, message: details }
 }

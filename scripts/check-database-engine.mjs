@@ -3,7 +3,7 @@ import { join } from "node:path"
 import { startMysql, startPostgres, temporaryDirectory } from "./temporary-databases.mjs"
 import { createStorage } from "../dist-server/server/storage.js"
 import { createApplication } from "../dist-server/server/application.js"
-import { querySchema } from "../dist-server/shared/schemas/workspace-query.js"
+import { grantFixture, readFixture } from "./live-fixtures.mjs"
 
 async function check(engine, bin) {
     const resources = new AsyncDisposableStack()
@@ -30,6 +30,7 @@ async function check(engine, bin) {
         const after = await app.sources.describeCatalog(datasourceId)
         assert.deepEqual(after.catalog.changed, ["entries"])
         await app.sources.acceptCatalog(datasourceId, after.catalog.version, () => {})
+        await grantFixture(app.sources, datasourceId, ["entries"])
         const caller = { session: "local-test", assertCurrent() {} }
         const database = app.database
         const grant = { operations: ["insert", "update", "delete"], columns: ["id", "code", "amount"], maxRows: 3 }
@@ -47,8 +48,9 @@ async function check(engine, bin) {
             await assert.rejects(database.execute(approval, caller))
         }
         await run("INSERT INTO entries(id, code, amount) VALUES (1,'a',2),(2,'b',4)", 2)
-        const query = querySchema.parse({ id: "r", datasourceId, table: "entries", fields: ["id", "position_no"],
+        const query = readFixture({ id: "r", datasourceId, table: "entries", fields: ["id", "position_no"],
             sql: "WITH part AS (SELECT id, amount FROM entries WHERE amount>0) SELECT id, ROW_NUMBER() OVER (ORDER BY amount DESC) AS position_no FROM part ORDER BY position_no" })
+        await app.sources.prepareRead(query)
         const read = async () => (await app.sources.execute(query)).map(row => Number(row.id))
         assert.deepEqual(await read(), [2, 1])
         await run("UPDATE entries SET amount=9 WHERE id=1", 1)
@@ -90,10 +92,7 @@ async function check(engine, bin) {
         await admin.query("CREATE TABLE orders (id INTEGER PRIMARY KEY, entry_id INTEGER, state VARCHAR(16))")
         await admin.query("INSERT INTO orders VALUES (1,1,'ready'), (2,2,'ready'), (3,NULL,'ready')")
         await admin.query(mysql ? "GRANT SELECT ON acceptance.orders TO 'reader'@'127.0.0.1'" : "GRANT SELECT ON orders TO reader")
-        await app.sources.updateMetadata(datasourceId, { ...schema.preferences, access: { tables: [
-            { name: "entries", profile: true, row: { field: "id", value: 1 } },
-            { name: "orders", profile: true, row: { field: "state", value: "ready" } },
-        ] } })
+        await grantFixture(app.sources, datasourceId, ["entries", "orders"])
         const profile = await app.sources.profile(datasourceId, { table: "orders", field: "state" })
         assert.deepEqual(profile.candidates, ["ready"])
         const verified = await app.sources.validateRelation(datasourceId, {
@@ -103,16 +102,15 @@ async function check(engine, bin) {
         if (!mysql) {
             await admin.query("CREATE TABLE private_orders () INHERITS (orders)")
             await admin.query("INSERT INTO private_orders VALUES (4, 1, 'ready')")
-            const parent = querySchema.parse({ id: "parent", datasourceId, table: "orders", fields: ["id"] })
+            const parent = readFixture({ id: "parent", datasourceId, table: "orders", fields: ["id"], sql: "SELECT id FROM orders" })
             assert.equal((await app.sources.execute(parent)).length, 3)
-            assert.equal((await app.sources.execute({ ...parent, sql: "SELECT id FROM orders" })).length, 3)
             assert.equal((await app.sources.profile(datasourceId, { table: "orders", field: "state" })).sampled, 3)
             assert.equal((await app.sources.validateRelation(datasourceId, {
                 fromTable: "orders", toTable: "entries", mappings: [{ from: "entry_id", to: "id" }],
             })).sampled, 3)
             await admin.query("CREATE TABLE partitions (id int) PARTITION BY RANGE(id)")
             await admin.query("GRANT SELECT ON partitions TO reader")
-            await assert.rejects(app.sources.execute({ ...parent, table: "partitions" }), { code: "forbidden" })
+            await assert.rejects(app.sources.execute({ ...parent, table: "partitions", sql: "SELECT id FROM partitions" }), { code: "forbidden" })
             console.log("PostgreSQL inheritance isolated and partitioned parent denied")
         }
         console.log(engine, "schema, local profiling and scoped relationship OK")

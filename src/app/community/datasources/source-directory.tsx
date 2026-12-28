@@ -14,8 +14,9 @@ import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/compone
 import { MobileNavigation } from "../layout/community-sidebar"
 import { datasourceListQuery, workspaceListQuery, workspaceTrashQuery } from "../queries"
 import { useReportPending } from "../use-report-dirty"
-import { useSourceDescriptions } from "./use-source-descriptions"
+import { analyzingFields, useSourceDescriptions } from "./use-source-descriptions"
 import { DescriptionAction, DescriptionStatus } from "./source-descriptions"
+import { SourceAction } from "./source-action"
 import { useSourceRemoval } from "./use-source-removal"
 import { engineName } from "./source-display"
 import { ConnectionSheet, ConnectionStatus } from "./connection-sheet"
@@ -31,7 +32,7 @@ type Props = {
     onSelect: (source: PublicDatasource) => void
 }
 
-const columns = "grid grid-cols-[minmax(0,1fr)_4rem_6rem] items-center gap-2 px-3 @min-[620px]:grid-cols-[minmax(0,1fr)_13%_14%_20%_9rem] @min-[620px]:px-5"
+const columns = "grid grid-cols-[minmax(0,1fr)_4rem_6rem] items-center gap-2 px-3 @min-[620px]:grid-cols-[minmax(0,1fr)_13%_14%_20%_6rem] @min-[620px]:px-5"
 const dateFormat = new Intl.DateTimeFormat("zh-CN", {
     year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false,
 })
@@ -145,13 +146,14 @@ type Directory = ReturnType<typeof useDirectory>
 
 const noWorkspaces: WorkspaceSummary[] = []
 const DirectoryRow = memo(function DirectoryRow({
-    item, draft, disabled, onSelect, label, highlighted, filling, workspaces, removing, edit, remove,
+    item, draft, disabled, onSelect, label, highlighted, filling, analyzing, workspaces, removing, edit, remove,
 }: Pick<Props, "disabled" | "onSelect"> & Pick<Directory, "edit" | "remove"> & {
     item: ListedDatasource
     draft: boolean
     label: string
     highlighted: boolean
     filling?: boolean
+    analyzing: boolean
     workspaces?: WorkspaceSummary[]
     removing: boolean
 }) {
@@ -162,7 +164,7 @@ const DirectoryRow = memo(function DirectoryRow({
     return <li className={columns + " group relative py-3 hover:bg-muted/40 focus-within:bg-muted/40 " +
         (highlighted ? "bg-success-soft" : "")}>
         <button type="button" aria-label={api ? "查看接口" : "查看结构"} aria-describedby={"source-" + item.id}
-            disabled={disabled || filling}
+            disabled={disabled || analyzing}
             className="flex min-w-0 items-center gap-3 text-left text-sm after:absolute after:inset-0 focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring"
             onClick={() => onSelect(item)}>
             <EngineMark engine={engineName[item.engine]} size="lg" />
@@ -185,18 +187,16 @@ const DirectoryRow = memo(function DirectoryRow({
         <span className="hidden text-xs tabular-nums text-muted-foreground @min-[620px]:inline">{time}</span>
         <div className="relative flex items-center justify-end gap-1">
             {!api && <DescriptionAction id={item.id} label={label} draft={draft} disabled={disabled || removing} />}
-            {database && <Button variant="ghost" size="icon-sm" aria-label={"连接设置 " + label}
-                className="text-muted-foreground" title={draft ? "请先保存该数据源的修改" : "连接设置"}
+            {database && <SourceAction action="连接设置" source={label} hint={draft ? "请先保存该数据源的修改" : undefined}
                 disabled={disabled || removing || filling || draft} onClick={() => edit(item.id)}>
                 <Settings2 aria-hidden />
-            </Button>}
-            <Button className="relative text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                variant="ghost" size="icon-sm" title="删除数据源" aria-label={"删除数据源 " + label}
+            </SourceAction>}
+            <SourceAction action="删除数据源" source={label} destructive
                 disabled={disabled || removing || filling} onClick={() => remove(item, label, draft)}>
                 <Trash2 aria-hidden />
-            </Button>
+            </SourceAction>
         </div>
-        {!api && <DescriptionStatus id={item.id} />}
+        {!api && <DescriptionStatus id={item.id} allowResume={!draft && !disabled && !removing} />}
     </li>
 })
 
@@ -239,7 +239,8 @@ function DirectoryList({ directory, options, refreshButton }: {
         </div>
         {rows.length ? <ul aria-label="已连接的数据源" className="min-h-0 divide-y overflow-y-auto overscroll-contain">
             {rows.map(item => <DirectoryRow key={item.id} item={item} draft={dirtyIds.has(item.id)}
-                label={labels.get(item.id) ?? item.name} highlighted={notice?.id === item.id} filling={progress.get(item.id)?.busy}
+                label={labels.get(item.id) ?? item.name} highlighted={notice?.id === item.id}
+                filling={progress.get(item.id)?.busy} analyzing={analyzingFields(progress.get(item.id))}
                 workspaces={summaries.isSuccess ? related.get(item.id) ?? noWorkspaces : undefined}
                 removing={removal.pending} edit={edit} remove={remove} disabled={disabled} onSelect={onSelect} />)}
         </ul> : <p className="px-3 py-10 text-center text-sm text-muted-foreground">
@@ -278,10 +279,7 @@ export const SourceDirectory = memo(function SourceDirectory(props: Props) {
                 <Database aria-hidden className="size-7 text-muted-foreground" />
                 <h2 className="font-medium">还没有数据源</h2>
                 <p className="text-sm text-muted-foreground">连接数据库或 API，或导入 CSV、Excel 文件。</p>
-                <div className="flex items-center gap-2">
-                    {addButton}
-                    {refreshButton}
-                </div>
+                {addButton}
             </div> : <DirectoryList directory={directory} options={props} refreshButton={refreshButton} />}
     </section>
 })

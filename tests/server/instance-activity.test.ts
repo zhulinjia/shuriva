@@ -19,7 +19,7 @@ test("only authenticated clients see coarse HTTP outcomes, no business input or 
     assert.equal(result.statusCode, 200, result.body)
     const report = activitySchema.parse(result.json())
     assert.deepEqual(report.events.map(({ kind, status }) => [kind, status]), [
-        ["grant", 400], ["datasource", 201], ["login", 200], ["access", 401],
+        ["grant", 400], ["metadata", 200], ["datasource", 201], ["login", 200], ["access", 401],
     ])
     assert.equal(report.sessions, 1)
     assert.equal(report.databaseUnknown + report.apiUnresolved, 0)

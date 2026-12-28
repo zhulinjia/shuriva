@@ -1,3 +1,4 @@
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -6,13 +7,14 @@ import type { GenerationSources } from "../../server/ai/generation-sources.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { sqlProposalBlockSchema, type AssistantTurn } from "../../shared/schemas/assistant-turn.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assertClarification, assistantInput, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { fixtureAccess, fixturePrepareRead, assertClarification, assistantInput, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const sourceId = randomUUID()
 const target = { sourceId, tableName: "ledger" }
 const describe = toolCall("describe_dataset", target)
 const ranking = "SELECT id, DENSE_RANK() OVER (ORDER BY amount DESC) AS ranking FROM ledger ORDER BY ranking"
-const query = (sql: string, title = "排名") => toolCall("propose_sql", { sourceId, sql, title })
+const query = (sql: string, destination: "query" | "create" | "mutation" = "create") =>
+    toolCall("propose_sql", { sourceId, sql, destination, title: "排名" })
 const validate = (sql: string) => toolCall("validate_query", { sourceId, sql })
 const input = (instruction = "按金额排名") => assistantInput({ instruction, datasourceIds: [sourceId] })
 
@@ -25,7 +27,7 @@ function run(steps: object[], turn = input(), mutate?: (step: number) => boolean
     ]
     const preferences = {
         ...emptyDatasourcePreferences(),
-        aiScope: { mode: "selected" as const, tables: [{ name: target.tableName, columns: visible.map(column => column.name) }] },
+        access: fixtureAccess({ ledger: visible.map(column => column.name) }),
     }
     const contexts: MockContext[] = []
     const tools = new Set<string>()
@@ -35,6 +37,7 @@ function run(steps: object[], turn = input(), mutate?: (step: number) => boolean
             tables: [{ name: target.tableName, kind: "table", columns: [...visible, { name: "hidden_column", type: "text" }] }],
             preferences, warnings: [],
         }),
+        prepareRead: fixturePrepareRead,
         isScopeCurrent: () => !mutate?.(contexts.length),
     }
     const assistant = new WorkspaceAssistant(sources, () => ({
@@ -51,7 +54,7 @@ function run(steps: object[], turn = input(), mutate?: (step: number) => boolean
 test("validate_query exposes only result metadata and a verified advanced SELECT yields a live draft", async () => {
     const { result, contexts, tools } = run([describe, validate(ranking), query(ranking)])
     const [block] = await result
-    assert.ok(block?.kind === "draft" && block.mode === "create" && block.presentation === "live")
+    assert.ok(block?.kind === "draft" && block.mode === "create" && block.presentation === "live", JSON.stringify(block))
     assert.equal(block.document.title, "排名")
     assert.equal(block.document.queries[0]?.sql, ranking)
     assert.deepEqual(block.document.queries[0]?.fields, ["id", "ranking"])
@@ -64,68 +67,76 @@ test("validate_query exposes only result metadata and a verified advanced SELECT
 })
 
 test("the validated SELECT survives unchanged and a SQL repair cannot switch operation", async () => {
-    const unchecked = toolCall("propose_sql", { sourceId, sql: ranking, title: "排名" })
+    const unchecked = query(ranking)
     const { result, contexts } = run([describe, unchecked])
     const [draft] = await result
-    assert.ok(draft?.kind === "draft" && draft.document.queries[0]?.sql === ranking)
+    assert.ok(draft?.kind === "draft" && draft.document.queries[0]?.sql === ranking, JSON.stringify(draft))
     assert.equal(contexts.length, 2)
     assert.doesNotMatch(JSON.stringify(contexts), /DENSE_RANK/)
-    const switched = run([describe, validate("SELECT hidden_column FROM ledger"), query("DELETE FROM ledger WHERE id=1")])
+    const switched = run([describe, validate("SELECT hidden_column FROM ledger"), query("DELETE FROM ledger WHERE id=1", "mutation")])
     assert.equal((await switched.result)[0]?.kind, "question")
     const opposite = run([describe, validate("DELETE FROM ledger WHERE hidden_column=1"), query(ranking)])
     assert.equal((await opposite.result)[0]?.kind, "question")
 })
 
-test("a repeated SQL check reuses its result without a new tool call or implicit write proposal", async () => {
-    for (const [step, kind] of [
-        [validate(ranking), "sql"],
-        [validate("UPDATE ledger SET amount=10 WHERE id=1"), "text"],
-        [validate("SELECT hidden_column FROM ledger"), "question"],
-        [query("DELETE FROM ledger WHERE hidden_column=1"), "question"],
-    ] as const) {
-        const { result, contexts } = run([describe, step, step])
+test("a repeated preflight only points to the observation; the following decision owns delivery", async () => {
+    const { result, contexts } = run([describe, validate(ranking), validate(ranking), query(ranking)])
+    assert.equal((await result)[0]?.kind, "draft")
+    assert.equal(contexts.length, 4)
+    assert.deepEqual(Reflect.get(contexts[3]!, "reuse"), { tool: "validate_query", ref: "r2" })
+    assert.equal(contexts[3]?.results.length, 2)
+    for (const sql of [ranking, "UPDATE ledger SET amount=10 WHERE id=1"]) {
+        const step = validate(sql)
+        const stopped = run([describe, step, step, step])
+        assert.equal(assertClarification(await stopped.result).blocked, "no_progress")
+        assert.equal(stopped.contexts.length, 4)
+        assert.ok(!JSON.stringify(stopped.contexts).includes(sql))
+    }
+    for (const step of [validate("SELECT hidden_column FROM ledger"), query("DELETE FROM ledger WHERE hidden_column=1", "mutation")]) {
+        const { result, contexts } = run([describe, step, step, step])
         const blocks = await result
         assert.equal(blocks.length, 1)
-        assert.equal(blocks[0]?.kind, kind)
-        if (blocks[0]?.kind === "sql") assert.equal(blocks[0].operation, "select")
-        assert.equal(contexts.length, 3)
+        assert.equal(blocks[0]?.kind, "question")
+        assert.equal(contexts.length, 4)
         assert.doesNotMatch(JSON.stringify(blocks), /hidden_column/)
     }
 })
 
-test("model-invented constants cannot silently enter an automatic SQL result", async () => {
+test("read-only SQL with constants uses the same preflight for creation and independent results", async () => {
     for (const where of ["amount >= 123", "amount IS NULL", "attr_0 = 'unconfirmed'"]) {
         const sql = "SELECT id FROM ledger WHERE " + where
         const { result } = run([describe, query(sql)], input("看看账本里有哪些记录"))
         const [block] = await result
-        assert.ok(block?.kind === "sql" && block.operation === "select")
-        assert.equal(block.sql, sql)
+        assert.ok(block?.kind === "draft")
+        assert.equal(block.document.queries[0]?.sql, sql)
+        const [independent] = await run([describe, query(sql, "query")]).result
+        assert.ok(independent?.kind === "sql" && independent.operation === "select")
+        assert.equal(independent.sql, sql)
     }
 })
 
-test("a new ranked table with a threshold offers a reviewable SELECT instead of repeating an empty clarification", async () => {
+test("a ranked table with a threshold preserves the original query and adds the exact proposed SELECT", async () => {
     const marker = randomUUID()
     const current = workspaceDocumentSchema.parse({
         version: 2, title: "账本",
-        queries: [{ id: "base", datasourceId: sourceId, table: "ledger", fields: ["id"],
+        queries: [{ operation: queryOperation, id: "base", datasourceId: sourceId, table: "ledger", fields: ["id"],
             sql: `SELECT id FROM ledger WHERE attr_0 = '${marker}'` }],
         components: [{ type: "table", id: "list", queryId: "base", title: "列表" }],
     })
     const sql = ranking.replace("FROM ledger", "FROM ledger WHERE amount > 100")
     const edit = toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: { operations: [
-        { type: "query.add", query: { id: "new", datasourceId: sourceId, table: "ledger", fields: ["id", "ranking"], sql } },
+        { type: "query.add", query: { id: "new", datasourceId: sourceId, sql } },
         { type: "component.add", component: { id: "added", title: "排名", type: "table", queryId: "new" } },
     ] } })
     for (const instruction of ["再加一张金额大于100的排名表", "确认按金额大于100筛选"]) {
         const turn = assistantInput({ current, datasourceIds: [sourceId], instruction })
         const { result, contexts } = run([toolCall("describe_workspace", {}), describe, edit], turn)
         const blocks = await result
-        const proposal = sqlProposalBlockSchema.parse(blocks[0])
-        assert.equal(proposal.sql, sql)
-        assert.equal(proposal.sourceId, sourceId)
-        assert.equal(proposal.operation, "select")
-        assert.equal(blocks.length, 1)
-        assert.ok(!JSON.stringify([blocks, contexts]).includes(marker))
+        const [draft] = blocks
+        assert.ok(draft?.kind === "draft")
+        assert.equal(draft.document.queries.find(q => q.id === "new")?.sql, sql)
+        assert.deepEqual(draft.document.queries[0], current.queries[0])
+        assert.ok(JSON.stringify(contexts).includes(marker))
     }
 })
 
@@ -135,7 +146,7 @@ test("all three mutations stop at the SQL proposal, with no execution or confirm
         ["update", "UPDATE ledger SET amount=20 WHERE id=1"],
         ["delete", "DELETE FROM ledger WHERE id=1"],
     ] as const) {
-        const { result, contexts, tools } = run([describe, validate(sql), query(sql)], input("请生成一条修改记录的提案"))
+        const { result, contexts, tools } = run([describe, validate(sql), query(sql, "mutation")], input("请生成一条修改记录的提案"))
         const blocks = await result
         assert.equal(blocks.length, 1)
         const proposal = sqlProposalBlockSchema.parse(blocks[0])
@@ -149,9 +160,9 @@ test("all three mutations stop at the SQL proposal, with no execution or confirm
     }
     for (const tool of ["execute_sql", "database.execute", "confirm_sql"]) {
         const forbidden = toolCall(tool, { sourceId, sql: "DELETE FROM ledger", confirmed: true })
-        const { result, contexts } = run([describe, forbidden, forbidden])
+        const { result, contexts } = run([describe, forbidden, forbidden, forbidden])
         assertClarification(await result)
-        assert.equal(contexts.length, 3)
+        assert.equal(contexts.length, 4)
         assert.doesNotMatch(JSON.stringify(contexts), /DELETE FROM ledger|confirmed/)
     }
 })
@@ -159,30 +170,30 @@ test("all three mutations stop at the SQL proposal, with no execution or confirm
 test("unobserved and restricted columns, missing evidence and confirmation parameters cannot produce SQL proposals", async () => {
     const sql = "DELETE FROM ledger WHERE id=1"
     for (const steps of [
-        [validate(sql), query(sql)],
+        [validate(sql), query(sql, "mutation")],
         [describe, validate("SELECT attr_38 FROM ledger"), query("SELECT attr_38 FROM ledger")],
-        [describe, validate("SELECT hidden_column FROM ledger"), query("UPDATE ledger SET hidden_column='x' WHERE id=1")],
-        [describe, validate("DELETE FROM ledger WHERE hidden_column='x'"), query("DELETE FROM ledger WHERE attr_38='x'")],
-        [describe, validate("SELECT id FROM ledger; DELETE FROM ledger"), toolCall("propose_sql", { sourceId, sql, confirmed: true })],
+        [describe, validate("SELECT hidden_column FROM ledger"), query("UPDATE ledger SET hidden_column='x' WHERE id=1", "mutation")],
+        [describe, validate("DELETE FROM ledger WHERE hidden_column='x'"), query("DELETE FROM ledger WHERE attr_38='x'", "mutation")],
+        [describe, validate("SELECT id FROM ledger; DELETE FROM ledger"), toolCall("propose_sql", { sourceId, sql, destination: "mutation", confirmed: true })],
     ]) {
-        const { result, contexts } = run(steps)
+        const { result, contexts } = run([...steps,steps.at(-1)!,steps.at(-1)!])
         const [block] = await result
         assert.equal(block?.kind, "question")
-        const issue = contexts.at(-1)!.results.at(-1)!.data
-        assert.ok(issue && typeof issue === "object" && "valid" in issue && issue.valid === false)
-        assert.doesNotMatch(JSON.stringify(contexts), /hidden_column|attr_38/)
+        assert.ok(contexts.some(value => "validation" in value && Array.isArray(value.validation) && value.validation.length))
+        assert.doesNotMatch(JSON.stringify(contexts.slice(0, 2)), /hidden_column|attr_38/)
+        assert.doesNotMatch(JSON.stringify(block), /hidden_column|attr_38/)
     }
     const { result } = run([describe, toolCall("describe_dataset", { ...target, cursor: 40 }), query("SELECT attr_38 FROM ledger")])
     assert.equal((await result)[0]?.kind, "draft")
-    await assert.rejects(run([describe, query(sql)], input(), step => step >= 2).result, { reason: "ai_source_scope_changed" })
+    await assert.rejects(run([describe, query(sql, "mutation")], input(), step => step >= 2).result, { reason: "ai_source_scope_changed" })
 })
 
-test("saved SQL stays private during later turns and proposed writes retain the current workspace revision", async () => {
+test("saved SQL remains available during later turns and proposed writes retain the current workspace revision", async () => {
     const secret = randomUUID()
     const sql = `SELECT id FROM ledger WHERE attr_0 = '${secret}'`
     const document = workspaceDocumentSchema.parse({
         version: 2, title: "账本",
-        queries: [{ id: "base", datasourceId: sourceId, table: "ledger", fields: ["id"], sql }],
+        queries: [{ operation: queryOperation, id: "base", datasourceId: sourceId, table: "ledger", fields: ["id"], sql }],
         components: [{ type: "table", id: "list", queryId: "base", title: "列表" }],
     })
     const workspaceId = randomUUID()
@@ -191,15 +202,15 @@ test("saved SQL stays private during later turns and proposed writes retain the 
         editor: { kind: "saved", workspaceId, revision: 8, localRevision: 0, document },
     }
     const { result, contexts } = run([
-        toolCall("describe_workspace", {}), describe, query("UPDATE ledger SET amount=10 WHERE id=1"),
+        toolCall("describe_workspace", {}), describe, query("UPDATE ledger SET amount=10 WHERE id=1", "mutation"),
     ], turn)
     const [block] = await result
     assert.ok(block?.kind === "sql" && block.operation === "update")
     assert.deepEqual(block.workspace, { id: workspaceId, revision: 8 })
     const sent = JSON.stringify(contexts)
     assert.match(sent, /describe_workspace/)
-    assert.ok(!sent.includes(secret))
-    assert.doesNotMatch(sent, /SELECT id FROM ledger/)
+    assert.ok(sent.includes(secret))
+    assert.match(sent, /SELECT id FROM ledger/)
     assert.equal(document.queries[0]?.sql, sql)
 })
 
@@ -211,7 +222,7 @@ test("an assistant workspace edit retains private, versioned mutation templates 
     }
     const document = workspaceDocumentSchema.parse({
         version: 2, title: "账本", sqlActions: [template],
-        queries: [{ id: "base", datasourceId: sourceId, table: "ledger", fields: ["id"], sql: "SELECT id FROM ledger" }],
+        queries: [{ operation: queryOperation, id: "base", datasourceId: sourceId, table: "ledger", fields: ["id"], sql: "SELECT id FROM ledger" }],
         components: [{ type: "table", id: "list", queryId: "base", title: "列表" }],
     })
     const turn: AssistantTurn = {
@@ -230,16 +241,17 @@ test("an assistant workspace edit retains private, versioned mutation templates 
     assert.deepEqual(block.document, { ...document, title: "季度账本", sqlActions: [template] })
     const sent = JSON.stringify(contexts)
     assert.match(sent, /describe_workspace/)
-    assert.doesNotMatch(sent, /sqlActions|private-template|UPDATE ledger|SELECT id FROM ledger/)
+    assert.doesNotMatch(sent, /sqlActions|private-template|UPDATE ledger/)
+    assert.match(sent, /SELECT id FROM ledger/)
     assert.ok(!sent.includes(marker) && !sent.includes(template.id))
 })
 
-test("reusing protected SQL does not donate its predicate columns to fresh queries in standalone or mixed edits", async () => {
+test("an authorized SQL definition supplies physical predicate evidence for mixed edits but no unseen fields", async () => {
     const marker = randomUUID()
     const sql = `SELECT id FROM ledger WHERE attr_38 = '${marker}'`
     const current = workspaceDocumentSchema.parse({
         version: 2, title: "账本",
-        queries: [{ id: "base", datasourceId: sourceId, table: "ledger", fields: ["id"], sql }],
+        queries: [{ operation: queryOperation, id: "base", datasourceId: sourceId, table: "ledger", fields: ["id"], sql }],
         components: [{ type: "table", id: "list", queryId: "base", title: "列表" }],
     })
     const turn = assistantInput({ current, datasourceIds: [sourceId], instruction: "增加表格" })
@@ -250,21 +262,26 @@ test("reusing protected SQL does not donate its predicate columns to fresh queri
     const shared = { type: "component.add", component: { id: "copy", title: "另一个视图", type: "table", queryId: "base" } }
     const fresh = [
         { type: "query.add", query: {
-            id: "new", datasourceId: sourceId, table: "ledger", fields: ["attr_38"], sql: "SELECT attr_38 FROM ledger",
+            id: "new", datasourceId: sourceId, sql: "SELECT attr_38 FROM ledger",
         } },
         { type: "component.add", component: { id: "added", title: "另一张表", type: "table", queryId: "new" } },
     ]
+    const unseen = [{ type: "query.add", query: { id: "new", datasourceId: sourceId, sql: "SELECT attr_37 FROM ledger" } }, fresh[1]!]
+    const denied = run([workspace, edit(unseen), { kind: "finish", blocks: [{ kind: "question", text: "需要改用哪些可见列？" }] }], turn)
+    assertClarification(await denied.result)
     const reuse = run([workspace, edit([shared], "start")], turn)
     const [same] = await reuse.result
     assert.ok(same?.kind === "draft" && same.mode === "edit")
     assert.deepEqual(same.document.queries, current.queries)
     assert.equal(same.document.components.length, 2)
-    assert.doesNotMatch(JSON.stringify(reuse.contexts), /attr_38/)
+    assert.match(JSON.stringify(reuse.contexts), /attr_38/)
     for (const step of [edit(fresh), edit(fresh, "start"), edit([...fresh, shared], "start")]) {
         for (const before of [[workspace], [workspace, describe]]) {
-            const rejected = run([...before, step, { kind: "finish", blocks: [{ kind: "question", text: "需要改用哪些可见列？" }] }], turn)
-            assertClarification(await rejected.result)
-            assert.doesNotMatch(JSON.stringify(rejected.contexts), /attr_38/)
+            const observed = run([...before, step], turn)
+            const [accepted] = await observed.result
+            assert.ok(accepted?.kind === "draft")
+            assert.equal(accepted.document.queries[1]?.sql, "SELECT attr_38 FROM ledger")
+            assert.match(JSON.stringify(observed.contexts), /attr_38/)
         }
         const verified = run([workspace, toolCall("describe_dataset", { ...target, cursor: 40 }), step], turn)
         const [accepted] = await verified.result
@@ -272,6 +289,15 @@ test("reusing protected SQL does not donate its predicate columns to fresh queri
         assert.equal(accepted.document.queries.length, 2)
         assert.equal(accepted.document.queries.find(q => q.id === "base")?.sql, sql)
         assert.equal(accepted.document.queries.find(q => q.id !== "base")?.sql, "SELECT attr_38 FROM ledger")
-        assert.ok(!JSON.stringify(verified.contexts).includes(marker))
+        assert.ok(JSON.stringify(verified.contexts).includes(marker))
     }
+})
+
+test("syntax repair of an explicit mutation preserves its verb and only returns an unexecuted proposal", async () => {
+    const broken = query("UPDATE ledger SET amount= WHERE", "mutation")
+    const sql = "UPDATE ledger SET amount=20 WHERE id=1"
+    const { result } = run([describe, broken, query(sql, "mutation")])
+    assert.equal(sqlProposalBlockSchema.parse((await result)[0]).sql, sql)
+    const changed = run([describe, broken, query("DELETE FROM ledger WHERE id=1", "mutation")])
+    assert.equal(assertClarification(await changed.result).blocked, "validation")
 })

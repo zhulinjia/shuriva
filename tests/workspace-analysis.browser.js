@@ -3,18 +3,19 @@ import { names, openRecordViews } from "./record-view-fixture.js"
 
 export default async function workspaceAnalysis(page, origin) {
     const grouped = {
-        fields: ["team", "stage", "total"], groupBy: ["team", "stage"],
-        aggregates: [{ fn: "sum", field: "amount", as: "total" }],
+        fields: ["team", "stage", "total"], sql: "SELECT team, stage, SUM(amount) AS total FROM tasks GROUP BY team, stage",
+        annotations: { dimensions: ["team", "stage"], measures: [{ fn: "sum", field: "amount", as: "total" }] },
     }
     const pivot = { kind: "pivot", rowField: "team", columnField: "stage", valueField: "total" }
     const insight = { kind: "insight", valueField: "amount" }
     const above = { kind: "alert", valueField: "amount", operator: "gt", threshold: 42 }
     const below = { ...above, operator: "lt", threshold: 31 }
     // Only North/Open and South/Done remain, so no intersection repeats even when one axis collides.
-    const sparse = { ...grouped, filters: [{ field: "amount", operator: "lt", value: 30 }] }
+    const sparse = { ...grouped, sql: "SELECT team, stage, SUM(amount) AS total FROM tasks WHERE amount < :max GROUP BY team, stage",
+        parameters: { max: 30 } }
     const alias = (field, values) => [{ field, dictionary: values.map(value => ({ value, label: "相同标签" })) }]
     const mapped = {
-        query: { fields: ["id", "name", "amount"] },
+        query: { fields: ["id", "name", "amount"], sql: "SELECT id, name, amount FROM tasks", identity: "id" },
         columns: [{ field: "amount", format: "dictionary",
             dictionary: [11, 31, 42, 58, 75].map(value => ({ value, label: "分级展示" })) }],
     }

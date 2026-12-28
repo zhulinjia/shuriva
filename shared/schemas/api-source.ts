@@ -17,7 +17,7 @@ export const apiInputSchema = z.strictObject({
 })
 export const apiFieldSchema = z.strictObject({
     key: apiKeySchema, label: label.optional(), path: apiPathSchema, type: valueType, ai: z.boolean().optional(),
-    nullable: z.boolean().optional(), mask: z.boolean().optional(),
+    nullable: z.boolean().optional(),
 })
 export const apiPageSchema = z.strictObject({
     kind: z.enum(["none", "page", "offset", "cursor"]),
@@ -44,14 +44,14 @@ export const apiOperationSchema = z.strictObject({
     const keys = new Set(op.inputs.map(i => i.key))
     if (kind !== "none" && (!position || !size || !keys.has(position) || !keys.has(size) || position === size ||
         kind === "cursor" && !next?.length)) reject("分页需要位置、数量参数和对应的返回路径。")
-    if (op.identity && !op.fields.some(f => f.key === op.identity && !f.mask)) reject("标识必须为可读取字段。")
+    if (op.identity && !op.fields.some(f => f.key === op.identity)) reject("标识必须为可读取字段。")
     if (op.order) {
         const { field, direction, allowed } = op.order
         const accepts = (key: string, values: string[]) => op.inputs.some(input => input.key === key &&
             input.type === "string" && !input.required && !input.list &&
             values.every(v => !input.choices || input.choices.includes(v)))
         if (op.kind !== "read" || field === direction || !accepts(field, allowed) || !accepts(direction, ["asc", "desc"]) ||
-            allowed.some(k => !op.fields.some(f => f.key === k && !f.mask))) {
+            allowed.some(k => !op.fields.some(f => f.key === k))) {
             reject("排序仅适用于查询，请选择两个可选的文本参数，分别接受可排序字段和 asc、desc。")
         }
     }

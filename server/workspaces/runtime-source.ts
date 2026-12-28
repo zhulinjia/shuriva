@@ -1,7 +1,5 @@
 import { subviewOf } from "../../shared/workspace-subviews.js"
-import { hasAccessPolicy } from "../../shared/schemas/source-access.js"
-import { validationAccess } from "../datasources/access-policy.js"
-import { metricBinding } from "../datasources/business-metric.js"
+import { effectiveAccess, validationAccess } from "../datasources/access-policy.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { bindingTables, buildAiMetadata, completeKeyTables } from "../datasources/ai-metadata.js"
 import { getQueryRelations } from "../datasources/query.js"
@@ -9,7 +7,7 @@ import type { DatasourceService } from "../datasources/service.js"
 import { ServiceError } from "../errors.js"
 import type { WorkspaceBindingSource } from "./runtime-validation.js"
 
-export type WorkspaceSources = Pick<DatasourceService, "getPublic" | "describe" | "execute"> & Partial<Pick<DatasourceService, "isScopeCurrent" | "policy">>
+export type WorkspaceSources = Pick<DatasourceService, "getPublic" | "describe" | "execute"> & Partial<Pick<DatasourceService, "isScopeCurrent" | "policy" | "prepareRead">>
 
 export async function readBindingSource(sources: WorkspaceSources, id: string, signal?: AbortSignal) {
     const source = sources.getPublic(id)
@@ -34,23 +32,17 @@ export function bindingMetadata(source: ReadSource, scoped: boolean, requireComp
     }
     // A saved binding belongs to the administrator. New draft bindings must still be
     // available to the assistant at preview, on every page, and at save time.
-    const restricted = scoped && (schema.preferences.aiScope.mode === "selected" ||
-        schema.preferences.aiScope.excludedTables?.length || schema.preferences.aiScope.excluded?.length || hasAccessPolicy(schema.preferences.access))
+    const restricted = scoped
         ? buildAiMetadata(schema, schema.preferences, source.engine, id)
         : undefined
     const tables = restricted ? bindingTables(schema.tables, restricted.tables) : schema.tables
     const relations = restricted?.relations ?? getQueryRelations(schema.tables, schema.preferences.relations, source.engine, id)
-    const reservedLookupNames = restricted && new Map(schema.tables.map((table) => [
-        table.name, new Set(table.columns.map(({ name }) => name.toLowerCase())),
-    ]))
     return {
         engine: source.engine,
-        validateMetric: metricBinding(schema, schema.preferences, source.engine),
-        access: validationAccess(schema.preferences.access, schema.tables, source.engine),
+        access: (scoped ? validationAccess : effectiveAccess)(schema.preferences.access, schema.tables),
         tables,
         primaryKeyTables: partial ? [] : restricted ? completeKeyTables(schema.tables, tables) : schema.tables,
         relations,
         warnings: schema.warnings.map(({ code }) => code),
-        reservedLookupNames,
     }
 }

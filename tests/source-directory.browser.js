@@ -28,8 +28,11 @@ export default async function sourceDirectory(page, origin) {
     release()
     await page.getByText("还没有数据源").waitFor()
     assert.equal(await button("添加数据源").count(), 1)
+    assert.equal(await button("刷新列表").count(), 0)
+    await button("添加数据源").click()
+    await page.getByRole("dialog", { name: "添加数据源" }).waitFor()
     state = "offline"
-    await button("刷新列表").click()
+    await page.reload()
     await page.getByText("读取失败，请重试。", { exact: false }).waitFor()
     assert.ok(!await page.getByText("还没有数据源").isVisible())
     state = "ready"
@@ -49,7 +52,7 @@ export default async function sourceDirectory(page, origin) {
         await filter.selectOption(engine)
         assert.equal(await rows.count(), 1)
         assert.ok(await rows.getByText(engine + " route").isVisible())
-        assert.equal(await rows.getByRole("button", { name: /AI 补全/ }).count(), 0)
+        assert.equal(await rows.getByRole("button", { name: /AI 分析与补全/ }).count(), 0)
         assert.equal(await rows.getByRole("button", { name: "查看接口" }).count(), 1)
     }
     await filter.selectOption("")

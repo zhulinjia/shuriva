@@ -1,15 +1,14 @@
 import { aiFailure } from "./failure.js"
 import { applyDisplayEdit, completeDisplayAction, displayFeedback, type PendingDisplay } from "./display-edit.js"
 import type { DisplayReferences } from "./display-scope.js"
-import { bindApiReferences } from "./api-bindings.js"
-import { completeTimeGrouping, mapProposalQueries } from "./proposal-queries.js"
+import { bindReadInputs } from "./proposal-queries.js"
 import { matchesDisplayEdit } from "./display-result.js"
 import { planSubview, planTableColumns, respectsOwnership, scopedAction, type NameColumns } from "./subview-plan.js"
-import { checkDetailBinding, checkScatterBindings, planConflict, preflightEdit } from "./edit-preflight.js"
-import { isolateAppendTarget } from "../workspaces/editing/operations.js"
-import { workspaceOperationsSchema, type StructureOperation, type WorkspaceOperation } from "../workspaces/editing/schemas/operations.js"
+import { checkDetailBinding, checkScatterBindings, planConflict, preflightEdit } from "../workspaces/editing/edit-preflight.js"
+import { replayOperationsSchema, workspaceOperationsSchema, type StructureOperation, type WorkspaceOperation } from "../workspaces/editing/schemas/operations.js"
 import { restoreViewRanges } from "./time-projection.js"
-import { compileComposition, compilePresentation, compileRowDetail } from "./presentation-plan.js"
+import { retainRecordTitles } from "./table-presentation.js"
+import { compileComposition, compilePresentation, compileRowDetail } from "../workspaces/editing/presentation-plan.js"
 import { prepareStatisticLabels } from "./statistic-labels.js"
 import { assertOrdinaryTransformWrite } from "../workspaces/transform-policy.js"
 import { displayChanges } from "../../shared/display-plan/document.js"
@@ -17,24 +16,31 @@ import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/sc
 import type { AssistantBlock } from "../../shared/schemas/assistant-turn.js"
 import { ServiceError } from "../errors.js"
 import { getWorkspaceComponentBinding, validateWorkspaceComponentBinding } from "../workspaces/runtime-validation.js"
-import { BindingEvidence } from "./binding-evidence.js"
+import { BindingEvidence, rootBindings } from "./binding-evidence.js"
 import type { DraftRequest } from "./draft-validation.js"
 import type { GenerationScope } from "./generation-sources.js"
+import type { FieldInspections } from "./field-inspections.js"
+import type { DeliveryTarget } from "./schemas/delivery-target.js"
 import type { Proposal } from "./schemas/workspace-tool-input.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 import { isDeepStrictEqual } from "node:util"
-import { additionScope, matchesAddition, missingDisplayProbe, prepareWorkspaceEdit } from "./workspace-edit.js"
+import { reviewWorkspaceEdit } from "../workspaces/editing/workspace-edit.js"
 import { matchesPlan } from "./edit-result.js"
-import { compileViewPlan } from "./view-plan.js"
-import type { EditPlan } from "./schemas/edit-plan.js"
+import { compileViewPlan } from "../workspaces/editing/view-plan.js"
+import type { EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
 import { invalidTarget } from "./candidate-bindings.js"
 import { mergeSubviewScope, validateEditor, type Editor } from "./candidate-editor.js"
-import { presentationProbe, validateCandidate, type CandidateBlock } from "./candidate-validation.js"
+import { hiddenLayoutIssue, validateCandidate, type CandidateBlock } from "./candidate-validation.js"
+import { compileReadInput } from "./proposal-queries.js"
 import { WorkspaceTask } from "./workspace-task.js"
+import { prepareCandidateReads } from "./prepare-reads.js"
+import { restoreTarget, targetQuestion } from "./targeted-edit.js"
 import { bindControls } from "./control-plan.js"
+import { draftIssue } from "./validation-feedback.js"
+import { queryPaths } from "./candidate-paths.js"
+import { duplicateComponent } from "../../shared/duplicate-component.js"
+import { isRecordTable } from "../../shared/record-layout.js"
 
-export { describeForModel, prepareEditor, publicRecordView, validateEditor } from "./candidate-editor.js"
-export type { CandidateBlock } from "./candidate-validation.js"
 
 /** Keep the candidate private. The model can only cite the result of a successful validation. */
 export class Candidates {
@@ -53,17 +59,71 @@ export class Candidates {
         return this.#plan
     }
     #plan?: EditPlan
-    #presentationRetry?: { baseline: WorkspaceDocument; issues: readonly WorkspaceDraftIssue[] }
-    #retryScope?: ReturnType<typeof additionScope>
     accepted?: CandidateBlock
+    #paths = new Map<string, (string | number)[]>()
+    #pending?: CandidateBlock
     displayQuestion?: Pick<PendingDisplay, "partial">
     filterQuestion?: string
 
-    constructor(editor: Editor, scope: GenerationScope, request: DraftRequest) {
+    constructor(editor: Editor, scope: GenerationScope, request: DraftRequest, onDescribe?: (ok: boolean) => void) {
         this.#editor = editor
         this.#scope = scope
         this.#request = request
-        this.task = new WorkspaceTask(request, scope, this.evidence, editor.protectedDraft.current ?? undefined)
+        this.task = new WorkspaceTask(scope, this.evidence, editor.protectedDraft.current ?? undefined, onDescribe)
+    }
+
+    reviewBaseline() {
+        return this.#editor.original
+    }
+
+    reportTargets(draft: CandidateBlock) {
+        const { projection, remainder, original } = this.#editor
+        const prior = new Set(remainder?.components.map(c => c.id))
+        const visible = new Set(original && rootBindings(original).components.map(c => c.id))
+        return new Set(rootBindings(draft.document).components.flatMap(c => {
+            if (c.type === "placeholder") return []
+            if (draft.mode === "edit" && (projection ? projection.component.id !== c.id : prior.has(c.id) && !visible.has(c.id))) return []
+            return [c.id]
+        }))
+    }
+
+    // Selected edits carry no form in the proposal. Use the protected binding
+    // locally to check row-edit availability without widening the model's scope.
+    recordForm(table: Extract<WorkspaceDocument["components"][number], { type: "table" }>, baseline = false) {
+        const { projection } = this.#editor
+        if (!projection) return { form: table.form, targeted: false }
+        const { component } = projection
+        const form = component.type === "table" && component.id === table.id ? component.form : undefined
+        const action = baseline ? undefined : this.#plan?.actions[0]
+        if (form && action?.kind === "rowEdit" && action.targetId === table.id) {
+            return { form: { ...form, updateEntry: action.enabled ? "both" as const : "toolbar" as const }, targeted: true }
+        }
+        return { form, targeted: true }
+    }
+
+    // Only complete SELECT definitions from the server's authorized dialogue
+    // projection count as evidence. Never infer a binding from text or fragments.
+    recordHistory(items: unknown) {
+        if (!Array.isArray(items)) return
+        for (const item of items as unknown[]) {
+            if (!item || typeof item !== "object" || !("query" in item) || !item.query || typeof item.query !== "object") continue
+            const query = compileReadInput({ ...item.query, id: "history" }, this.#scope.bindings, [])
+            if (!("diagnostic" in query)) this.evidence.recordDefinition(query, this.#scope.bindings)
+        }
+    }
+
+    recordVisibleQueries(projection: unknown) {
+        const current = this.#editor.protectedDraft.current
+        if (!current || !projection || typeof projection !== "object") return
+        const definitions: unknown[] = "queries" in projection && Array.isArray(projection.queries) ? projection.queries
+            : "query" in projection ? [projection.query] : [projection]
+        for (const query of rootBindings(current).queries) {
+            if (query.sql && definitions.some(item => item && typeof item === "object" &&
+                "id" in item && item.id === query.id && "datasourceId" in item && item.datasourceId === query.datasourceId &&
+                "sql" in item && item.sql === query.sql)) {
+                this.evidence.recordDefinition(query, this.#scope.bindings)
+            }
+        }
     }
 
     restart() {
@@ -71,9 +131,7 @@ export class Candidates {
         this.#expected = undefined
         this.#prefix = undefined
         this.#plan = undefined
-        this.#presentationRetry = undefined
-        this.#retryScope = undefined
-        this.task.restart()
+        this.#pending = undefined
     }
 
     displayFeedback(plan: EditPlan, refs: DisplayReferences, pending?: PendingDisplay) {
@@ -113,23 +171,28 @@ export class Candidates {
         return this.accepted
     }
 
-    async editScopedBlock(plan: EditPlan, nameColumns: NameColumns): Promise<AssistantBlock> {
+    async editScopedBlock(plan: EditPlan, nameColumns: NameColumns, signal: AbortSignal): Promise<AssistantBlock> {
         const { original, remainder, count } = this.#editor
         const action = scopedAction(plan.actions)
         const clarify = { kind: "question" as const, text: "请单独指定要查看明细的图表或指标卡，保留其他组件。", options: [] }
         if (this.accepted || count || !original) return clarify
         if (!action) return plan.actions.length === 1 ? clarify :
             { ...clarify, text: "这些设置的目标不同或互相冲突，请确认要调整的表格和设置。未保存任何修改。" }
-        const table = action?.kind === "tableColumns" ? await planTableColumns(original, action, nameColumns) : undefined
+        const full = this.#editor.projection?.full ?? remainder ?? original
+        const table = action?.kind === "tableColumns" ? await planTableColumns(original, action, nameColumns, full) : undefined
         if (table?.componentId) {
             const { componentId, columns } = table
             if (table.unchanged) return { kind: "text", refs: [], text: "表格已按此配置，未重复保存。" }
             this.#plan = { actions: [{ kind: "update", targetId: componentId, aspect: "columns" }] }
-            this.propose({ mode: "operations", presentation: "live",
+            const issues = this.propose({ mode: "operations", presentation: "live",
                 candidate: { operations: [{ type: "table.columns", componentId, columns }] } })
-            return this.accepted ?? { ...clarify, text: "列设置与当前表格不匹配，请核对目标列和格式。" }
+            const issue = this.#pending ? (await this.prepare(signal))[0] : issues[0]
+            if (issue?.path[0] === "editPlan" && issue.path[1] === "unchanged") {
+                return { kind: "text", refs: [], text: "表格已按此配置，未重复保存。" }
+            }
+            return this.accepted ?? { ...clarify, text: issue?.diagnostic?.reason ?? "列设置与当前表格不匹配，请核对目标列和格式。" }
         }
-        const result = action?.kind === "subview" ? await planSubview(original, action, this.#scope, nameColumns) : table?.document
+        const result = action?.kind === "subview" ? await planSubview(original, action, this.#scope, nameColumns, full) : table?.document
         if (!result) return { ...clarify, text: "请指定一张已有表格和它的输出列。未修改其他组件。" }
         if ("kind" in result) return result
         if (isDeepStrictEqual(result, original) && action?.kind === "tableColumns") return { kind: "text", refs: [], subviewOwnerId: action.targetId,
@@ -139,8 +202,59 @@ export class Candidates {
         }
         const document = remainder ? mergeSubviewScope(remainder, original, result) : result
         if (!document) return clarify
-        this.accepted = { kind: "draft", mode: "edit", presentation: "live", document }
-        return this.accepted
+        // Private detail projections are built exclusively from verified identifiers.
+        const draft: CandidateBlock = { kind: "draft", mode: "edit", presentation: "live", document }
+        const failed = await prepareCandidateReads(this.#scope, draft, remainder ?? original, signal)
+        if (failed) return { ...clarify, text: failed.issue.message }
+        this.accepted = draft
+        return draft
+    }
+
+    async copyRecords(plan: EditPlan, signal: AbortSignal): Promise<AssistantBlock | undefined> {
+        const { original, projection, remainder } = this.#editor
+        const action = plan.actions.find(a => a.kind === "copy" && original?.components.some(c => c.id === a.targetId && c.type === "table"))
+        if (!original || action?.kind !== "copy") return
+        const document = structuredClone(original)
+        const table = document.components.find(c => c.id === action.targetId)
+        const query = table?.type === "table" && document.queries.find(q => q.id === table.queryId)
+        if (this.accepted || projection || remainder || plan.actions.length !== 1 || !table ||
+            !query || !isRecordTable(table, query) || table.layout?.hidden) {
+            return { kind: "question", text: "请在完整工作台中单独选择一张可见的普通记录表、卡片或列表进行复制。", options: [] }
+        }
+        const { copies, targetId } = duplicateComponent(document, table)
+        // An AI copy must not create additional write entry points.
+        for (const copy of copies) if (copy.type === "table") delete copy.form
+        const hidden = hiddenLayoutIssue(document, original)
+        if (hidden) return { kind: "question", text: hidden.message, options: [] }
+        const parsed = workspaceDocumentSchema.safeParse(document)
+        const previous = new Map(document.queries.map(query => [query.id, query]))
+        if (!parsed.success || validateEditor({ ...this.#editor, original: parsed.data, previous }, this.#scope).length) {
+            return { kind: "question", text: "无法独立复制此组件，请检查组件数量、查询及关联设置。", options: [] }
+        }
+        assertOrdinaryTransformWrite(original, parsed.data, true)
+        const draft: CandidateBlock = { kind: "draft", mode: "edit", presentation: "live", document: parsed.data,
+            reuse: { kind: "copy", sourceId: table.id, targetId } }
+        const failed = await prepareCandidateReads(this.#scope, draft, original, signal)
+        if (failed) return { kind: "question", text: failed.issue.message, options: [] }
+        this.accepted = draft
+        return draft
+    }
+
+    toggleRowEdit(plan: EditPlan): AssistantBlock {
+        const { projection } = this.#editor
+        const [action] = plan.actions
+        if (this.accepted || !projection || plan.actions.length !== 1 || action?.kind !== "rowEdit" ||
+            action.targetId !== projection.component.id || projection.context.rowEdit === undefined) return targetQuestion()
+        if (projection.context.rowEdit === action.enabled) {
+            return { kind: "text", refs: [], text: "行编辑入口已按此配置，未重复保存。" }
+        }
+        const draft: CandidateBlock = { kind: "draft", mode: "edit", presentation: "live", document: projection.document }
+        const result = restoreTarget(projection, draft, plan)
+        if (result.kind !== "draft") return result
+        validateWorkspaceComponentBinding(getWorkspaceComponentBinding(result.document, action.targetId), this.#scope.bindings)
+        this.#plan = plan
+        this.accepted = draft
+        return draft
     }
 
     // Remove a single reference locally. Never let the model resubmit the table, its query or other actions.
@@ -165,22 +279,6 @@ export class Candidates {
         return planConflict(this.#editor.protectedDraft.current, plan)
     }
 
-    planFeedback(plan: EditPlan) {
-        return plan.actions.map((action, index) => {
-            const path = ["actions", index]
-            if (action.kind === "add" && action.count && action.count !== action.outputs.length)
-                return { path: [...path, "count"], code: "output_count", reason: "count 与 outputs 的长度必须一致。" }
-            if ("targetId" in action && action.targetId) {
-                const item = this.task.visibleComponent(action.targetId)
-                if (!item) return { path: [...path, "targetId"], code: "unknown_target", reason: "目标不可用，请引用当前可见组件编号。" }
-                const query = this.task.visibleComponentQuery(action.targetId)
-                if ("field" in action && typeof action.field === "string" && !query?.fields.includes(action.field))
-                    return { path: [...path, "field"], code: "unknown_field", reason: "该字段不在目标查询的可见输出中，请核对字段名。" }
-            }
-            return { path, code: "unsupported_action", reason: "目标不支持该操作或操作组合不一致，检查组件类型、字段和可用操作。" }
-        })
-    }
-
     preparePlan(plan: EditPlan) {
         this.#plan = undefined
         this.#prefix = undefined
@@ -197,7 +295,7 @@ export class Candidates {
             if (plan.actions.length !== 1) {
                 return { kind: "question" as const, text: "这次是否只修改统计字段的显示名，保留其他内容？", options: [] }
             }
-            return prepareStatisticLabels(protectedDraft.current, labels, this.#request.instruction)
+            return prepareStatisticLabels(protectedDraft.current, labels, this.#editor.projection?.full ?? remainder ?? original)
         }
         // Tables have no chosen axes to clone. Let the normal proposal bind the
         // requested fields, then verify query identity, placement and preservation.
@@ -211,9 +309,10 @@ export class Candidates {
         if (!presentation) return compileViewPlan(protectedDraft.current, plan)
         if (presentation.kind === "call" || presentation.kind === "partial") {
             const partial = presentation.kind === "partial" ? presentation : undefined
-            const edit = presentation.kind === "call" ? prepareWorkspaceEdit(original, presentation.args.candidate)
-                : presentation.operations.length ? prepareWorkspaceEdit(original, { operations: presentation.operations }) : { document: original }
-            if (!edit) return { kind: "question" as const, text: "这些操作无法一起应用，原工作台已保留。请确认需要调整的组件。", options: [] }
+            const edit = presentation.kind === "call" ? reviewWorkspaceEdit(original, presentation.args.candidate)
+                : presentation.operations.length ? reviewWorkspaceEdit(original, { operations: presentation.operations }) : { document: original }
+            if ("issue" in edit) return { kind: "question" as const, text: edit.issue.reason, options: [] }
+            if (!partial && "unchanged" in edit && edit.unchanged) return { kind: "text" as const, refs: [], text: "本次设置与当前配置相同，未重复保存。" }
             if (rowDetail) {
                 const issue = checkDetailBinding(edit.document, rowDetail.targetId, this.#scope.bindings)
                 if (issue) return issue
@@ -228,24 +327,41 @@ export class Candidates {
         if (presentation.kind !== "partial") return presentation
     }
 
-    propose(input: Proposal): readonly WorkspaceDraftIssue[] {
+    propose(input: Proposal, inspections?: FieldInspections, staged = false): readonly WorkspaceDraftIssue[] {
+        if (input.independent && input.mode !== "create") return [draftIssue("invalid_document", ["independent"],
+            "独立结果只能用 create 模式，不能同时修改当前工作台。")]
         if (this.accepted) return invalidTarget()
         const current = this.#editor.protectedDraft.current ?? undefined
-        const bound = bindControls(input, current,
-            () => this.evidence.project(this.#scope.bindings, input.mode === "create" ? undefined : current))
-        if (bound.issue) return [bound.issue]
-        let proposal = bindApiReferences(bound.proposal, this.#scope)
-        if (!proposal) return [{ code: "invalid_binding", path: ["queries"], message: "接口只需填写已核实的来源、操作标识和输出字段。请移除自行附加的接口配置。" }]
-        proposal = mapProposalQueries(proposal, completeTimeGrouping)
+        this.#pending = undefined
+        const known = this.evidence.project(this.#scope.bindings, input.mode === "create" ? undefined : current)
+        const reads = bindReadInputs(input, known, current)
+        if (reads.issues.length) return reads.issues
+        const bound = bindControls(reads.proposal, current, () => this.#scope.bindings)
+        if (bound.issues) return bound.issues
+        let proposal = current ? retainRecordTitles(bound.proposal, current) : bound.proposal
         const visible = this.#editor.remainder ? undefined : this.#editor.protectedDraft.current
         if (visible && this.#plan && proposal.mode === "operations") {
             proposal = { ...proposal, candidate: restoreViewRanges(visible, proposal.candidate, this.#plan) }
         }
-        if (this.#retryScope && (proposal.mode !== "operations" || !matchesAddition(this.#retryScope, proposal.candidate, visible))) return invalidTarget()
-        const batch = proposal.mode === "operations" ? workspaceOperationsSchema.safeParse(proposal.candidate).data : undefined
+        const schema = staged ? replayOperationsSchema : workspaceOperationsSchema
+        const batch = proposal.mode === "operations" ? schema.safeParse(proposal.candidate).data : undefined
+        if (batch && current && inspections) {
+            const mapped = inspections.bindEdits(current, batch.operations)
+            if (mapped === "mismatch") return [draftIssue("invalid_binding", ["operations"],
+                "字典映射的查询来源或字段已变化，请保留原组件、原输出列和授权来源。")]
+            if (mapped === "bound") proposal = { ...proposal, candidate: batch }
+        }
+        const projection = this.#editor.projection
+        if (projection && batch?.operations.some(op => "componentId" in op && op.componentId !== projection.component.id ||
+            op.type === "component.update" && Object.hasOwn(op.changes, "form"))) {
+            const question = targetQuestion()
+            if (question.kind === "question") {
+                return [{ code: "invalid_binding", path: ["target"], targetBlocked: true, message: question.text }]
+            }
+        }
+        let submittedPositions: Map<number, number> | undefined
         if (this.#prefix) {
-            if (!batch || batch.placement) return [{ code: "invalid_document", path: ["editPlan"], repairable: true,
-                message: "请只提交剩余的组件设置操作。" }]
+            if (!batch || batch.placement) return [draftIssue("invalid_document", ["editPlan"], "请只提交剩余的组件设置操作。")]
             // Providers may repeat a change already compiled from the plan, even
             // using the standalone rename syntax. Only elide identical writes.
             const { operations, concrete } = this.#prefix
@@ -256,35 +372,26 @@ export class Candidates {
                 return !operations.some(prior => isDeepStrictEqual(prior, op))
             })
             if (!pending.length) return invalidTarget()
+            submittedPositions = new Map(pending.map((op, i) => [operations.length + i, batch.operations.indexOf(op)]))
             proposal = { ...proposal, candidate: { operations: [...operations, ...pending] } }
         }
-        // Rebind the private filter tokens on a server-built baseline before replay.
-        const op = batch?.operations.length === 1 && batch.operations[0]
-        const original = !this.#prefix && !this.#editor.remainder && this.#editor.original
-        const isolated = original && op && op.type === "table.columns" && op.appendFields
-            ? isolateAppendTarget(original, op.componentId) : undefined
-        const context = { editor: this.#editor, scope: this.#scope, request: this.#request, evidence: this.evidence, plan: this.#plan }
-        const checked = validateCandidate(context, proposal, false, isolated)
-        if (Array.isArray(checked)) return this.retry(proposal, checked, visible, context)
-        return this.accept(proposal, checked, isolated, batch?.operations)
+        const context = { editor: this.#editor, scope: this.#scope, request: this.#request, evidence: this.evidence, plan: this.#plan, submittedPositions, staged }
+        const checked = validateCandidate(context, proposal, input, batch?.operations)
+        if (Array.isArray(checked)) return checked
+        const operation = batch?.operations[0]
+        if (operation?.type === "component.update" && operation.changes.recordEdit?.kind === "borrow") {
+            checked.reuse = { ...operation.changes.recordEdit, targetId: operation.componentId }
+        }
+        return this.accept(checked, batch?.operations)
     }
 
-    private accept(proposal: Proposal, checked: CandidateBlock, isolated: WorkspaceDocument | undefined,
+    private accept(checked: CandidateBlock,
         operations?: WorkspaceOperation[]): WorkspaceDraftIssue[] {
-        if (this.#presentationRetry) {
-            const { baseline, issues } = this.#presentationRetry
-            const masked = presentationProbe({ ...proposal, candidate: { ...checked.document } }, issues)
-            // The provider can drop a free-text description instead of replaying rejected input.
-            if (masked && !checked.document.description && !issues.some(issue => issue.path[0] === "description")) {
-                masked.candidate.description = baseline.description
-            }
-            if (!masked || !isDeepStrictEqual(masked.candidate, baseline)) return invalidTarget()
-        }
         const before = this.#editor.original
-        const baseline = isolated ?? this.#prefix?.base ?? before
+        const baseline = this.#prefix?.base ?? before
         if (this.#prefix?.concrete.actions.length &&
             compilePresentation(checked.document, this.#prefix.concrete)?.kind !== "text") {
-            return [{ code: "invalid_document", path: ["editPlan"], repairable: true, message: "候选操作覆盖了其他已指定的调整。" }]
+            return [draftIssue("invalid_document", ["editPlan"], "候选操作覆盖了其他已指定的调整。")]
         }
         if (before && checked.mode === "edit") {
             try {
@@ -302,40 +409,37 @@ export class Candidates {
         if (this.#expected) {
             if (checked.mode !== "edit" || !isDeepStrictEqual(this.#expected, checked.document)) return invalidTarget()
         } else if (this.#plan && baseline && checked.mode === "edit" && !matchesPlan(baseline, checked.document, this.#plan, operations)) {
-            return [{ code: "invalid_document", path: ["editPlan"], repairable: true, message: "实际变化与本轮意图不符。" }]
+            return [draftIssue("invalid_document", ["editPlan"], "实际变化与提交的编辑计划不符。请核实目标和操作范围。")]
         }
-        this.accepted = checked
+        this.#paths = queryPaths(operations ?? [], this.#editor.remainder ?? before, checked.document)
+        this.#pending = checked
         return []
     }
 
-    private retry(proposal: Proposal, checked: WorkspaceDraftIssue[], visible: WorkspaceDocument | null | undefined,
-        context: Parameters<typeof validateCandidate>[0]): WorkspaceDraftIssue[] {
-        // Retry a malformed aggregate projection once. Never let a correction
-        // switch datasets, remove a condition or mutate an existing component.
-        if (proposal.mode === "operations" && !this.#retryScope && checked.length === 1 &&
-            checked[0]?.code === "invalid_binding" && isDeepStrictEqual(checked[0].path, ["queries"])) {
-            this.#retryScope = additionScope(proposal.candidate, visible)
-            if (this.#retryScope) return [{ ...checked[0], path: ["queries", "aggregates"], repairable: true }]
+    // No proposal result, reference or summary can observe a partial preflight.
+    async prepare(signal: AbortSignal, inspections?: FieldInspections, targets?: readonly DeliveryTarget[]): Promise<WorkspaceDraftIssue[]> {
+        const pending = this.#pending
+        this.#pending = undefined
+        if (!pending) return invalidTarget()
+        if (pending.mode === "create" && inspections?.creation) {
+            const document = await inspections.bind(pending.document, signal, targets)
+            if (!document) return [draftIssue("invalid_document", ["components"], "取值字典与展示列配置冲突，请核对目标列和格式。")]
+            pending.document = document
         }
-        if (proposal.mode === "operations" && !this.#retryScope && checked[0]?.code === "invalid_document" &&
-            (this.#editor.remainder || proposal.candidate.placement)) {
-            const scope = additionScope(proposal.candidate, visible)
-            const complete = scope && missingDisplayProbe(proposal.candidate)
-            if (complete) {
-                const preflight = validateCandidate(context, { ...proposal, candidate: complete }, true)
-                if (Array.isArray(preflight)) {
-                    const question = preflight.find((issue) => issue.code === "unconfirmed_query_value")
-                    return question ? [question] : checked
-                }
-                this.#retryScope = scope
-                return [{ ...checked[0], path: ["components", "queryId"], repairable: true }]
+        // A selected component cannot replace a shared query, including via a full document.
+        // Reject scope violations before preparing SQL.
+        if (this.#editor.projection) {
+            const result = restoreTarget(this.#editor.projection, pending)
+            if (result.kind === "question") {
+                return [{ code: "invalid_binding", path: ["target"], targetBlocked: true, message: result.text }]
             }
         }
-        const probe = presentationProbe(proposal, checked)
-        if (!probe || this.#presentationRetry) return checked
-        const validated = validateCandidate(context, probe, true)
-        if (Array.isArray(validated)) return checked
-        this.#presentationRetry = { baseline: validated.document, issues: checked }
-        return checked.map((issue) => ({ ...issue, repairable: true }))
+        const result = await prepareCandidateReads(this.#scope, pending, this.#editor.remainder ?? this.#editor.original, signal, this.#paths)
+        if (result) {
+            return result.issues
+        }
+        this.accepted = pending
+        return []
     }
+
 }

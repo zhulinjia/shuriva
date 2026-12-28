@@ -1,4 +1,3 @@
-import { categoricalName, sensitiveName } from "../../shared/source-sensitivity.js"
 import type { FieldProfile } from "../../shared/schemas/source-insights.js"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import type { QueryRow } from "./contracts.js"
@@ -6,13 +5,12 @@ import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import { effectiveAccess, allowField, policyTable, restricted } from "./access-policy.js"
 
 export function requireAnalysis(schema: DatasourceSchema, table: string, field: string, engine: DatasourceEngine) {
-    const rule = policyTable(effectiveAccess(schema.preferences.access, schema.tables, engine), table)
+    const rule = policyTable(effectiveAccess(schema.preferences.access, schema.tables), table)
     const target = schema.tables.find(t => t.name === table)
     const column = target?.columns.find(c => c.name === field)
-    if (!rule?.profile || !column || !target || sensitiveName(field) ||
-        (target.kind !== "table" && !(target.kind === "view" && rule.read === true))) restricted()
-    allowField(rule, field, "filter")
-    allowField(rule, field, "aggregate")
+    if (!column || !target || engine === "rest" || engine === "graphql" ||
+        (target.kind !== "table" && target.kind !== "view")) restricted()
+    allowField(rule, field)
     return { target, column }
 }
 
@@ -22,7 +20,7 @@ export function summarizeField(rows: QueryRow[], field: string, numeric: boolean
     const sensitive = values.some(v => typeof v === "number" ? /^\d{10,19}$/.test(String(Math.abs(v))) : typeof v === "string" &&
         (/@|\d{7}|(?:\d{1,3}\.){3}\d{1,3}|[a-f\d]{16}|\+?\d[\d ()-]{8,}\d|https?:|bearer\s|[A-Za-z0-9_-]{24}/i.test(v)))
     const candidates: string[] = []
-    if (!sensitive && categoricalName(field) && distinct.size <= 12 && values.length > distinct.size &&
+    if (!sensitive && distinct.size <= 12 && values.length > distinct.size &&
         [...distinct].every(v => /^[\p{L}\d _-]{1,32}$/u.test(String(v)) && String(v).trim())) {
         const counts = new Map<string, number>()
         for (const value of values) counts.set(String(value), (counts.get(String(value)) ?? 0) + 1)

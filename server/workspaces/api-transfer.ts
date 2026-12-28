@@ -10,7 +10,7 @@ import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js
 import { canTransferFrom } from "../../shared/workspace-api-transfer.js"
 import { singleResultIssue } from "../../shared/api-result.js"
 import { isRowsMetadataComplete, type ReadActionCatalog } from "../actions/read-catalog.js"
-import { canUseOutput, effectiveAccess } from "../datasources/access-policy.js"
+import { effectiveAccess } from "../datasources/access-policy.js"
 import type { QueryRow, TableInfo } from "../datasources/contracts.js"
 import { datasourceFieldType } from "../datasources/field-capabilities.js"
 import type { DatasourceService } from "../datasources/service.js"
@@ -82,7 +82,7 @@ export class ApiTransfers {
             const policy = tablePolicy(access, query.table)
             for (const name of visible) {
                 const field = fieldPolicy(policy, name)
-                if (field?.defaultVisible === false || !canUseOutput(access, query, name, "export")) continue
+                if (!field) continue
                 const column = table.columns.find(c => c.name === name)
                 const type = column && datasourceFieldType(column.type, engine)
                 if (type && type !== "date") types.set(name, type === "text" ? "string" : type)
@@ -116,7 +116,7 @@ export class ApiTransfers {
         const schema = await this.sources.describe(id, signal)
         const table = schema.tables.find(t => t.name === query.table)
         if (!table || !isRowsMetadataComplete(schema.warnings.map(w => w.code))) deny()
-        const access = effectiveAccess(schema.preferences.access, schema.tables, source.engine)
+        const access = effectiveAccess(schema.preferences.access, schema.tables)
         validateWorkspaceComponentBinding(component, new Map([[id, {
             engine: source.engine, tables: schema.tables, primaryKeyTables: schema.tables, access,
         }]]), "stored")

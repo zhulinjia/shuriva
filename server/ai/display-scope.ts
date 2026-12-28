@@ -9,23 +9,40 @@ import type { DisplayCondition } from "../../shared/schemas/workspace-blocks/dis
 type DisplayReference = { componentId: string; field: string; ruleId: string; recent?: boolean }
 export type DisplayReferences = ReadonlyMap<string, DisplayReference>
 
+function protectTable(item: Extract<WorkspaceDocument["components"][number], { type: "table" }>, protect: (value: unknown) => void) {
+    if (item.recordView?.kind === "cards" || item.recordView?.kind === "list") {
+        for (const section of item.recordView.sections ?? []) protect(section.title)
+    }
+    if (item.recordView?.kind === "alert") protect(item.recordView.threshold)
+    for (const row of item.controls ?? []) protect(row.defaultValue)
+    for (const column of item.columns ?? []) {
+        protect(column.group)
+        for (const entry of column.dictionary ?? []) {
+            protect(entry.value)
+            protect(entry.label)
+        }
+        for (const rule of column.rules ?? []) for (const condition of rule.when) {
+            protect(condition.value)
+            for (const value of condition.values ?? []) protect(value)
+        }
+    }
+}
+
 // This map lives for one checked turn only. A later edit gets new, unrelated handles,
 // even for the same session, workspace, revision and field.
-export function displayScope(document: WorkspaceDocument | undefined, continuation?: AssistantContinuation, full = document) {
+export function displayScope(document: WorkspaceDocument | undefined, continuation?: AssistantContinuation, full = document,
+    extraPrivate: Iterable<unknown> = []) {
     const refs = new Map<string, DisplayReference>()
     const displayRules: { targetId: string; field: string; position: number; ruleRef: string; recent?: true }[] = []
-    const previous = continuation?.previousInstruction
-    const hint = previous?.startsWith("display-rule:") ? previous : undefined
+    let totalRules = 0
+    const hint = continuation?.recentRule
     const dates = privateDates(full)
     const literals = new Set(dates)
     function protect(value: unknown) {
         if (value != null && value !== "") literals.add(String(value).toLowerCase())
     }
-    for (const query of full?.queries ?? []) {
-        protect(query.sql)
-        for (const row of query.filters) protect(row.value)
-        for (const row of query.having ?? []) protect(row.value)
-    }
+    for (const value of extraPrivate) protect(value)
+    for (const query of full?.queries ?? []) for (const row of query.filters) protect(row.value)
     function collect(test: DisplayCondition) {
         if ("items" in test) test.items.forEach(collect)
         else if (test.op !== "isEmpty") literals.add(test.expected.toLowerCase())
@@ -41,20 +58,7 @@ export function displayScope(document: WorkspaceDocument | undefined, continuati
     }
     if (full) for (const item of full.components) {
         if (item.type === "count") for (const row of item.filters ?? []) protect(row.value)
-        if (item.type === "table") {
-            for (const row of item.controls ?? []) protect(row.defaultValue)
-            for (const column of item.columns ?? []) {
-                for (const entry of column.dictionary ?? []) {
-                    protect(entry.value)
-                    protect(entry.label)
-                }
-                for (const rule of column.rules ?? []) for (const condition of rule.when) {
-                    protect(condition.value)
-                    for (const value of condition.values ?? []) protect(value)
-                }
-            }
-        }
-        if (item.type === "table" && item.recordView?.kind === "alert") literals.add(String(item.recordView.threshold))
+        if (item.type === "table") protectTable(item, protect)
         if (item.type !== "placeholder") for (const control of item.pageFilters ?? []) {
             if (control.defaultValue !== undefined) literals.add(control.defaultValue.toLowerCase())
         }
@@ -73,8 +77,13 @@ export function displayScope(document: WorkspaceDocument | undefined, continuati
         const item = document.components.find(c => c.id === componentId)
         if (item && containingSubview(document, item)) continue
         for (const [index, rule] of plan.rules.entries()) {
-            const recent = hint === "display-rule:" + JSON.stringify([componentId, field, rule.id])
-            if (displayRules.length >= 96 && !recent) continue
+            const recent = hint?.componentId === componentId && hint.field === field && hint.ruleId === rule.id
+            totalRules++
+            if (displayRules.length >= 96) {
+                if (!recent) continue
+                // Keep the recent rule in a full directory without leaving a usable stale reference.
+                refs.delete(displayRules.pop()!.ruleRef)
+            }
             const ruleRef = randomBytes(9).toString("base64url")
             refs.set(ruleRef, { componentId, field, ruleId: rule.id, recent })
             displayRules.push({ targetId: componentId, field, position: index + 1, ruleRef, ...(recent && { recent: true as const }) })
@@ -83,7 +92,7 @@ export function displayScope(document: WorkspaceDocument | undefined, continuati
     const short = new Set([...literals].filter((s) => /^[a-z0-9_]{1,3}$/.test(s)))
     for (const token of short) literals.delete(token)
     function project(text?: string) {
-        if (!text || text.startsWith("display-rule:")) return
+        if (!text) return
         const lower = text.toLowerCase()
         const numbers = lower.normalize("NFKC").replace(/(?<=\d),(?=\d{3}(?:\D|$))/gu, "")
         // "0" and "A" may be private constants on their own, but the digits of
@@ -124,5 +133,16 @@ export function displayScope(document: WorkspaceDocument | undefined, continuati
         }
         return masked.replace(/[\s…]/gu, "") && project(masked)
     }
-    return { displayRules: displayRules.length ? displayRules : undefined, refs, project, history }
+    return { displayRules: displayRules.length ? displayRules : undefined,
+        displayRulesOmitted: totalRules - displayRules.length || undefined, refs, project, history }
+}
+
+// A specialist receives only a requirement from the current plan. Drop an unsafe
+// requirement as a whole so a partly hidden rule can never become executable.
+export function taskRequirement(document: WorkspaceDocument, requirement?: string) {
+    if (!requirement) return
+    const privateInputs = document.queries.flatMap(query => [
+        query.datasourceId, query.sql, ...Object.values(query.parameters ?? {}),
+    ])
+    return displayScope(undefined, undefined, document, privateInputs).project(requirement)
 }

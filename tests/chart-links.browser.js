@@ -1,3 +1,4 @@
+import { grantFixture } from "./fixtures/browser-access.js"
 import assert from "node:assert/strict"
 
 export default async function chartLinks(page, origin) {
@@ -10,22 +11,24 @@ export default async function chartLinks(page, origin) {
     await post("/api/auth/login", { username: "admin", password: "shuriva" })
     const { paymentPath, relatedPath } = await (await page.request.get(origin + "/test-info")).json()
     const source = await post("/api/datasources", { name: "支付验收库", engine: "sqlite", config: { path: paymentPath } })
+    await grantFixture(page, origin, source.id)
     const other = await post("/api/datasources", { name: "另一个支付库", engine: "sqlite", config: { path: relatedPath } })
-    const base = { datasourceId: source.id, table: "payments", limit: 100 }
-    const filters = [{ field: "amount", operator: "gte", value: 600 }]
+    const base = { operation: { id: "data.query", version: 2 }, datasourceId: source.id, table: "payments", limit: 100 }
     const groups = {
-        ...base, id: "states", fields: ["state", "attempts"], groupBy: ["state"],
-        aggregates: [{ fn: "count", field: "payment_id", as: "attempts" }], orderBy: { field: "attempts", direction: "desc" },
+        ...base, id: "states", fields: ["state", "attempts"], sql: "SELECT state, COUNT(payment_id) AS attempts FROM payments GROUP BY state ORDER BY attempts DESC",
+        annotations: { dimensions: ["state"], measures: [{ fn: "count", field: "payment_id", as: "attempts" }] },
     }
     const amounts = {
-        ...base, id: "amounts", fields: ["period", "total"], filters, groupBy: ["period"],
-        timeBucket: { field: "paid_at", as: "period", unit: "day" },
-        aggregates: [{ fn: "sum", field: "amount", as: "total" }], orderBy: { field: "period", direction: "asc" },
+        ...base, id: "amounts", fields: ["period", "total"], timeAxis: { field: "paid_at", as: "period", unit: "day" },
+        sql: "SELECT DATE(paid_at) AS period, SUM(amount) AS total FROM payments WHERE amount >= :min GROUP BY DATE(paid_at) ORDER BY period",
+        parameters: { min: 600 }, annotations: { dimensions: ["period"], measures: [{ fn: "sum", field: "amount", as: "total" }] },
     }
     const rows = {
-        ...base, id: "payments", fields: ["payment_id", "state", "amount"], filters, orderBy: { field: "amount", direction: "asc" }, limit: 1,
+        ...base, id: "payments", fields: ["payment_id", "state", "amount"], identity: "payment_id",
+        sql: "SELECT payment_id, state, amount FROM payments WHERE amount >= :min ORDER BY amount", parameters: { min: 600 }, limit: 1,
     }
-    const details = { ...base, id: "details", fields: ["payment_id", "user_id", "state", "amount"] }
+    const details = { ...base, id: "details", fields: ["payment_id", "user_id", "state", "amount"],
+        identity: "payment_id", sql: "SELECT payment_id, user_id, state, amount FROM payments" }
     const states = {
         id: "status", title: "状态分布", type: "chart", chartType: "bar", queryId: "states",
         xField: "state", yField: "attempts", layout: { width: "half" },

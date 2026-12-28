@@ -1,3 +1,4 @@
+import { fixtureAccess, grantFixture } from "./fixtures/browser-access.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { readFile } from "node:fs/promises"
@@ -14,12 +15,13 @@ export default async function readActions(page, origin) {
     })
     assert.ok(created.ok())
     const { id } = await created.json()
+    await grantFixture(page, origin, id)
     const source = origin + "/api/datasources/" + id
     const relationId = randomUUID()
     async function map(from) {
-        const { preferences } = await (await page.request.get(source + "/schema")).json()
+        const { preferences, tables } = await (await page.request.get(source + "/schema")).json()
         const relation = { id: relationId, description: "", fromTable: "payments", toTable: "members", mappings: [{ from, to: "id" }] }
-        const result = await page.request.put(source + "/metadata", { headers, data: { ...preferences, relations: [relation] } })
+        const result = await page.request.put(source + "/metadata", { headers, data: { ...preferences, access:fixtureAccess(tables),relations: [relation] } })
         assert.ok(result.ok(), await result.text())
     }
 
@@ -42,14 +44,18 @@ export default async function readActions(page, origin) {
         await button("确认选择").click()
         const field = page.getByRole("textbox", { name: "描述你想完成的业务任务" })
         await field.fill(text)
+        const next = page.waitForResponse(origin + "/api/assistant/turns")
         await field.press("Enter")
+        const body = await (await next).json()
+        assert.ok(body.blocks?.some(block => block.kind === "draft"),JSON.stringify(body))
         await members.getByRole("cell", { name: "小林" }).first().waitFor()
     }
     async function save() {
         const request = page.waitForResponse((r) => r.url() === origin + "/api/workspaces" && r.request().method() === "POST")
         // The preview rows remain visible during the first read of the saved version.
         const parentRead = page.waitForResponse((response) =>
-            /\/api\/workspaces\/[^/]+\/query$/.test(response.url()) && response.request().postDataJSON()?.componentId === "members")
+            /\/api\/workspaces\/[^/]+\/query$/.test(response.url()) && response.request().postDataJSON()?.componentId === "members" &&
+            response.request().headers()["x-shuriva-page-info"] !== "total")
         await button("保存工作台").click()
         const response = await request
         assert.ok(response.ok())
@@ -82,9 +88,20 @@ export default async function readActions(page, origin) {
     const saved = await save()
     await button("查看关联记录：1").waitFor()
     assert.equal(saved.document.components[1].rowsFrom.relationId, relationId)
-    await map("referrer_id")
     await button("查看关联记录：1").click()
-    await child.getByRole("alert").getByText(/重新绑定/).waitFor()
+    await child.getByRole("cell", { name: "130", exact: true }).waitFor()
+    await child.getByText("共 3 条", { exact: true }).waitFor()
+    await button("查看关联记录：1").click()
+    await child.getByText(/请先在/).waitFor()
+    await map("referrer_id")
+    const changedMapping = page.waitForResponse(response => response.url() === origin + "/api/workspaces/" + saved.id + "/query"
+        && response.request().postDataJSON().componentId === "payments")
+    await button("查看关联记录：1").click()
+    const failed = await changedMapping
+    assert.equal(failed.status(), 400, await failed.text())
+    assert.equal((await failed.json()).rows, undefined)
+    await child.getByRole("alert").waitFor()
+    assert.match(await child.getByRole("alert").innerText(), /重新绑定/)
     const url = origin + "/api/workspaces/" + saved.id
     const review = page.getByRole("dialog", { name: "确认工作台变更" })
     const editor = page.getByLabel("描述工作台需求", { exact: true })

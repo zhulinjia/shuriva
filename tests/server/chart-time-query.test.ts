@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
@@ -7,7 +8,7 @@ import type { Datasource, TableInfo } from "../../server/datasources/contracts.j
 import { compileQuery } from "../../server/datasources/query.js"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "../../shared/schemas/browser-transform.js"
 import { TRANSFORM_READ_HEADER } from "../../shared/schemas/transform-access.js"
-import { chartQueryParamsSchema, chartTimeUnits, querySchema, type ChartQueryParams } from "../../shared/schemas/workspace-query.js"
+import { queryOperation, chartQueryParamsSchema, chartTimeUnits, querySchema, type ChartQueryParams } from "../../shared/schemas/workspace-query.js"
 import { VERSION_READ_HEADER, versionQueryPageSchema } from "../../shared/schemas/workspace-versions.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
@@ -24,12 +25,14 @@ const row = (period: string, people: number, total: number) => ({ period, people
 
 function daily(datasourceId: string) {
     return querySchema.parse({
-        id: "orders", table: "orders", datasourceId, fields: ["period", "people", "total"],
-        filters: [{ field: "state", operator: "eq", value: "paid" }],
-        timeBucket: { unit: "day", field: "placed", as: "period" }, groupBy: ["period"],
-        aggregates: [{ fn: "countDistinct", field: "buyer", as: "people" }, { fn: "sum", field: "amount", as: "total" }],
-        having: [{ field: "total", operator: "gte", value: 10 }],
-        orderBy: { field: "period", direction: "asc" }, limit: 2,
+        id: "orders", table: "orders", datasourceId, fields: ["period", "people", "total"], operation: queryOperation,
+        inputs: ["placed", "buyer", "state"],
+        sql: `SELECT DATE(placed) AS period, COUNT(DISTINCT buyer) AS people, SUM(amount) AS total
+            FROM orders WHERE state = :state GROUP BY DATE(placed) HAVING SUM(amount) >= 10 ORDER BY period`,
+        parameters: { state: "paid" },
+        timeAxis: { unit: "day", field: "placed", as: "period" },
+        annotations: { dimensions: ["period"], measures: [{ fn: "countDistinct", field: "buyer", as: "people" }, { fn: "sum", field: "amount", as: "total" }] },
+        limit: 2,
     })
 }
 
@@ -66,7 +69,7 @@ async function setup(t: TestContext) {
         components: [chart, { id: "list", type: "table", title: "订单表", queryId: query.id }],
     }
     const initialDocument = {
-        ...document, queries: [{ ...query, filters: [...query.filters, { field: "buyer", operator: "eq", value: 1 }] }],
+        ...document, queries: [{ ...query, sql: query.sql!.replace("GROUP BY", "AND buyer = 1 GROUP BY") }],
     }
     const saved = await post(root, { document, initialDocument })
     assert.equal(saved.statusCode, 201, saved.body)
@@ -146,7 +149,7 @@ test("chart options reject raw fields, unauthenticated or stale reads, foreign b
         assert.equal(response.statusCode, 400, response.body)
         assert.doesNotMatch(response.body, /"rows"|99999/)
     }
-    for (const extra of [{ offset: 1 }, { table: { pageSize: 20 } }, { orderBy: query.orderBy }, { controls: { x: 1 } }]) {
+    for (const extra of [{ offset: 1 }, { table: { pageSize: 20 } }, { orderBy: { field: "period", direction: "asc" } }, { controls: { x: 1 } }]) {
         assert.equal((await post(path, { ...request, params: { ...params, ...extra } })).statusCode, 400)
     }
     const preview = (change: object, xField = chart.xField) => post(root + "/preview", {
@@ -154,18 +157,18 @@ test("chart options reject raw fields, unauthenticated or stale reads, foreign b
         params: { chart: day }, componentId: chart.id,
     })
     assert.equal((await preview({}, "total")).statusCode, 400)
-    assert.equal((await preview({ timeBucket: undefined, groupBy: ["placed"], fields: ["placed", "people", "total"] }, "placed")).statusCode, 400)
-    assert.equal((await preview({ filters: Array(19).fill(query.filters[0]) })).statusCode, 400)
-    assert.equal((await preview({ filters: Array(18).fill(query.filters[0]) })).statusCode, 200)
+    assert.equal((await preview({ timeAxis: undefined, annotations: { ...query.annotations, dimensions: ["placed"] }, fields: ["placed", "people", "total"] }, "placed")).statusCode, 400)
+    assert.equal((await preview({ filters: [{ field: "state", operator: "eq", value: "paid" }] })).statusCode, 400)
+    assert.equal((await preview({ parameters: { state: "paid" } })).statusCode, 200)
     const scope = await app.inject({
         method: "PUT", headers, url: "/api/datasources/" + query.datasourceId + "/metadata",
-        payload: { revision: 0, tables: [], relations: [], aiScope: { mode: "selected", tables: [
-            { name: query.table, columns: ["buyer", "amount", "state", "placed"] },
+        payload: { revision: 1, tables: [], relations: [], access: { version: 3, tables: [
+            { name: query.table, columns: ["buyer", "amount", "state", "placed"].map(readableField) },
         ] } },
     })
     assert.equal(scope.statusCode, 200, scope.body)
-    const hidden = await preview({ timeBucket: { ...query.timeBucket, field: "secret" } })
-    assert.equal(hidden.statusCode, 400, hidden.body)
+    const hidden = await preview({ timeAxis: { ...query.timeAxis, field: "secret" } })
+    assert.equal(hidden.statusCode, 403, hidden.body)
     assert.doesNotMatch(hidden.body, /"rows"|99999/)
 })
 
@@ -180,7 +183,7 @@ test("a regrouped chart cannot issue or reuse a browser script grant for its ori
     const ask = { [TRANSFORM_READ_HEADER]: "1", [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL }
     const grouped = document.queries[0]!
     const autoTable = await post(root + "/preview", {
-        document: { ...document, queries: [{ ...grouped, timeBucket: { field: "placed", as: "period" } }],
+        document: { ...document, queries: [{ ...grouped, timeAxis: { field: "placed", as: "period" } }],
             components: [{ ...document.components[1], period: { field: "placed", range: day.range } }] },
         componentId: "list",
     }, ask)
@@ -250,7 +253,7 @@ test("time SQL uses validated units, bound dates and one stable group expression
         assert.deepEqual(aligned.parameters.filter(p => typeof p === "string" && / \d\d:00:00$/.test(p)), [
             "2026-01-01 08:00:00", "2026-01-01 09:00:00", "2026-01-01 10:00:00",
         ])
-        assert.equal(aligned.parameters.at(-1), "10")
+        assert.equal(aligned.parameters.at(-1), 10)
         if (source.engine === "postgresql") {
             assert.deepEqual([...aligned.sql.matchAll(/\$(\d+)/g)].map(m => Number(m[1])),
                 aligned.parameters.map((_, i) => i + 1))
@@ -263,18 +266,19 @@ test("time SQL uses validated units, bound dates and one stable group expression
                 return source.engine === "mysql" ? [instant.getTime() / 1000] as (number | string)[]
                     : source.engine === "sqlite" ? [instant.toISOString(), date] : [date]
             })
-            assert.deepEqual(parameters, ["paid", ...bounds, "10"])
+            assert.deepEqual(parameters, [...bounds, "paid", 10])
             assert.ok(!sql.includes(day.range.from))
             const normalized = sql.replaceAll("`", '"')
-            const group = normalized.match(/ GROUP BY (.+) HAVING /)?.[1]
-            assert.ok(group && normalized.includes(group + ' AS "period"'))
+            assert.match(normalized, / GROUP BY 1 HAVING /)
+            const group = normalized.match(/FROM \(SELECT (.+?) AS "period"/)?.[1]
+            assert.ok(group)
             groups.add(group)
-            assert.match(normalized, /ORDER BY "period" ASC LIMIT 3 OFFSET 0$/)
+            assert.match(normalized, /ORDER BY "period" ASC.*LIMIT 3 OFFSET 0$/)
             if (source.engine === "postgresql") {
-                assert.match(normalized, /WHERE "state" = \$1 AND "placed" >= \$2 AND "placed" < \$3 GROUP BY/)
-                assert.match(normalized, /HAVING SUM\("amount"\) >= \$4/)
+                assert.match(normalized, /WHERE "placed" >= \$1 AND "placed" < \$2.*WHERE \("orders"\."state" = \$3/)
+                assert.match(normalized, /HAVING \(SUM\("orders"\."amount"\) >= .*\$4/)
             } else {
-                assert.match(normalized, /WHERE "state" = \? AND .*"placed".* >= .* AND .*"placed".* < .* GROUP BY/)
+                assert.match(normalized, /WHERE .*"placed".* >= .* AND .*"placed".* < .*WHERE \("orders"\."state" = \?\) GROUP BY/)
             }
         }
         assert.equal(groups.size, chartTimeUnits.length)

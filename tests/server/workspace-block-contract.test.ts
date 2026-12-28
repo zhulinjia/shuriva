@@ -11,7 +11,7 @@ import { interactiveDocument, workspaceDocumentSchema, workspaceProposalSchema }
 test("component discovery describes exactly the block types supported by proposals and interactive workspaces", () => {
     const context = { sources: [], getDataset: () => undefined }
     const result = listWorkspaceCapabilities.execute({ category: "component" }, context)
-    assert.ok(result.ok)
+    assert.ok(result.ok && "capabilities" in result.data)
     assert.deepEqual(result.data.capabilities, { component: workspaceBlockCapabilities })
     for (const schema of [workspaceProposalSchema, interactiveDocument]) {
         const types = schema.shape.components.element.options.map((block) => block.shape.type.value)
@@ -25,7 +25,15 @@ test("component discovery describes exactly the block types supported by proposa
 })
 
 test("only the current workspace format can be submitted or read from storage", () => {
-    const query = { id: "q", datasourceId: randomUUID(), table: "records", fields: ["id"] }
+    const query = {
+        id: "q",
+        datasourceId: randomUUID(),
+        table: "records",
+        fields: ["id"],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT id FROM records",
+        identity: "id",
+    }
     const table = { type: "table", title: "记录", id: "t", queryId: query.id }
     const legacy = { title: table.title, version: 1, queries: [query], components: [table] }
     for (const schema of [storedWorkspaceDocumentSchema, workspaceDocumentSchema, workspaceProposalSchema]) {
@@ -47,7 +55,8 @@ test("AI proposals accept relation references only and persisted tables require 
     const document = (rowsFrom: typeof reference) => ({
         title: "关联列表",
         version: 2,
-        queries: ["parent", "child"].map((id) => ({ id, datasourceId, table: id, fields: ["id"] })),
+        queries: ["parent", "child"].map(id => ({ id, datasourceId, table: id, fields: ["id"], identity: "id",
+            operation: { id: "data.query", version: 2 }, sql: "SELECT id FROM " + id })),
         components: [parent, { type: "table", title: "子表", id: "c", queryId: "child", rowsFrom }],
     })
     assert.equal(workspaceProposalSchema.safeParse(document(reference)).success, true)

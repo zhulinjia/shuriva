@@ -27,7 +27,11 @@ try {
   }
   parentPort?.postMessage({ outcome: "ok" })
 } catch (error) {
-  parentPort?.postMessage({ outcome: error instanceof ServiceError ? error.code : "unexpected" })
+  // Distinguish a lost source during schema validation from unrelated conflicts.
+  const outcome = error instanceof ServiceError
+    ? error.reason ? error.code + ":" + error.reason : error.code
+    : "unexpected"
+  parentPort?.postMessage({ outcome })
 } finally {
   storage.close()
 }

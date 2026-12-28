@@ -33,8 +33,8 @@ export function ownedTable<T extends Component>(document: { components: readonly
 export function canInspect(item: Component, document: Scope) {
     if (item.type !== "chart" && item.type !== "count" && item.type !== "metric" || blockOwner(item)) return false
     const base = document.queries.find(q => q.id === item.queryId)
-    if (!base || base.api || base.sql || base.lookup || base.having?.length) return false
-    if (item.type === "chart") return base.groupBy?.length === 1 && base.groupBy[0] === item.xField &&
+    if (!base || base.api) return false
+    if (item.type === "chart") return base.annotations?.dimensions?.length === 1 && base.annotations?.dimensions[0] === item.xField &&
         !("splitBy" in item && item.splitBy) && !("transforms" in item && item.transforms?.length)
     return true
 }
@@ -68,11 +68,11 @@ export function subviewIssue(document: Scope, id: string) {
     })) return "同一入口最多包含六个子组件，标题和打开方式必须一致。"
     const base = document.queries.find(q => q.id === owner.queryId)
     const query = document.queries.find(q => q.id === child.queryId)
-    if (!base || !query || base.sql || query.sql || base.lookup || query.lookup || base.having?.length ||
+    if (!base || !query || base.api || query.api ||
         query.datasourceId !== base.datasourceId || query.table !== base.table ||
         document.components.some(c => c.type !== "placeholder" && c.id !== child.id && c.queryId === child.queryId &&
             !(c.type === "detail" && c.rowFrom?.componentId === child.id))) return "子视图需要同源同表的独立查询。"
-    if (owner.type === "chart" && (base.groupBy?.length !== 1 || base.groupBy[0] !== owner.xField ||
+    if (owner.type === "chart" && (base.annotations?.dimensions?.length !== 1 || base.annotations?.dimensions[0] !== owner.xField ||
         owner.splitBy || owner.transforms?.length)) return "只有单一分组且未转换的图表可打开分组明细。"
     if (document.components.some(c => c.type === "detail" && c.rowFrom?.componentId === id &&
         (event === "inspect" || c.queryId !== child.queryId || c.transforms?.length))) return "行详情需要沿用分组明细的原查询。"

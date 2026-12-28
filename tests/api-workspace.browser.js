@@ -20,7 +20,7 @@ export default async function apiWorkspace(page, origin) {
     async function mount(source) {
         const { id } = await send("datasources/api", { source: { auth: { kind: "none" }, ...source }, revision: 0 })
         const { revisions } = await send("datasources/" + id + "/api", undefined, "GET")
-        return table => ({ id: table, table, datasourceId: id, fields: ["name", "quantity"], api: { revision: revisions[table] }, limit: 2 })
+        return table => ({ id: table, operation: { id: "data.query", version: 2 }, table, datasourceId: id, fields: ["name", "quantity"], api: { revision: revisions[table] }, limit: 2 })
     }
     const rest = await mount({ name: "本地接口", engine: "rest", endpoint, operations: [
         { ...base, id: "directory", path: "/list", name: "目录", automatic: true, inputs: [
@@ -145,7 +145,7 @@ export default async function apiWorkspace(page, origin) {
     assert.deepEqual((await info()).dispatched, [])
     await mount({ name: "保留字段策略", endpoint, engine: "rest", operations: [
         { ...base, id: "probe", name: "字段识别", path: "/single", automatic: true, fields: [
-            { key: "label", type: "string", path: ["name"], mask: true, ai: false, label: "名称" },
+            { key: "label", type: "string", path: ["name"], ai: false, label: "名称" },
         ] },
     ] })
     await checkDiscovery(page, origin)
@@ -172,6 +172,6 @@ async function checkDiscovery(page, origin) {
     assert.equal(await edit.getByLabel("字段名 1", { exact: true }).inputValue(), "label")
     assert.equal(await edit.getByLabel("字段显示名 1").inputValue(), "名称")
     assert.equal(await edit.getByLabel("字段名 2", { exact: true }).inputValue(), "quantity")
-    assert.equal(await edit.getByRole("checkbox", { name: "脱敏", checked: true }).count(), 2)
+    assert.equal(await edit.getByRole("checkbox", { name: "脱敏" }).count(), 0)
     assert.equal(await edit.getByRole("checkbox", { name: /AI 可见结构|允许 AI 发现|启用接口|允许自动读取/, checked: true }).count(), 0)
 }

@@ -1,23 +1,40 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { tableColumnFormats } from "../../shared/schemas/workspace-blocks/table-format.js"
+import { valueFormatSchema } from "../../shared/schemas/workspace-blocks/value-format.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { WorkspaceTools } from "../../server/ai/workspace-tools.js"
+import { defaultAssistantLimits } from "../../server/ai/assistant-limits.js"
+import { compilePresentation } from "../../server/workspaces/editing/presentation-plan.js"
+import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
+import { assistantInput, fixturePrepareRead, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const source = {
     getPublic: () => ({ id, name: "test", engine: "sqlite" as const }),
     isScopeCurrent: () => true,
+    prepareRead: fixturePrepareRead,
     describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+        preferences: { ...emptyDatasourcePreferences(), access: { version: 3 as const, tables: [{ name: "data", columns: ["day", "total"].map(readableField) }] } }, warnings: [],
         tables: [{ name: "data", columns: [{ name: "day", type: "DATE" }, { name: "total", type: "INTEGER" }] }],
     }),
 }
 const current = workspaceDocumentSchema.parse({
-    version: 2, title: "统计", queries: [{ id: "q", datasourceId: id, table: "data", fields: ["day", "total"],
-        filters: [{ field: "day", operator: "eq", value: "2026-11-19" }] }],
+    version: 2, title: "统计", queries: [{
+        id: "q",
+        datasourceId: id,
+        table: "data",
+        fields: ["day", "total"],
+        filters: [],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT day, total FROM data WHERE day = :p0",
+        parameters: {"p0":"2026-11-19"},
+    }],
     components: [
         { id: "c", title: "趋势", type: "chart", chartType: "line", queryId: "q", xField: "day", yField: "total" },
         { id: "m", title: "指标", type: "metric", queryId: "q", field: "total" },
@@ -30,7 +47,13 @@ const current = workspaceDocumentSchema.parse({
 async function run(actions: object[], document = current) {
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), /private-|2026-11-19|queryId|datasourceId/)
+            assert.ok(input && typeof input === "object" && "bindings" in input && "queries" in input)
+            const { bindings, queries, ...prompt } = input
+            assert.deepEqual(bindings, [{
+                queryId: "q", sourceId: id, tableName: "data", componentIds: document.components.map(c => c.id),
+            }])
+            assert.deepEqual(queries, document.queries.map(({ id, datasourceId, sql, parameters, limit }) => ({ id, datasourceId, sql, parameters, limit })))
+            assert.doesNotMatch(JSON.stringify(prompt), /private-|2026-11-19|queryId|datasourceId|"sql"|"parameters"|SELECT day/)
             return toolCall("plan_workspace", { actions })
         },
         async request() { throw Error("The provider cannot replan explicit presentation actions") },
@@ -42,6 +65,71 @@ async function run(actions: object[], document = current) {
 const display = { format: "currency", currency: "CNY", precision: 2, scale: "wan" }
 const rename = { kind: "rename", targetId: "c", title: "每日趋势" }
 const amount = { kind: "formatField", role: "value", targetId: "m", display }
+const column = { kind: "formatField", role: "column", targetId: "t", field: "day" }
+
+test("table format plans, direct operations and column patches share the published formats", () => {
+    for (const contract of ["plan.formatField", "operation.column.format"]) {
+        const tools = new WorkspaceTools({ signal: new AbortController().signal, sources: [], getDataset: () => undefined })
+        const help = tools.run("list_workspace_capabilities", { contract })
+        assert.ok(help.ok && JSON.stringify(help.data).includes(JSON.stringify(tableColumnFormats)))
+    }
+    for (const format of tableColumnFormats) {
+        const display = { format }
+        const plan = editPlanSchema.parse({ actions: [{ ...column, display }] })
+        const proposal = compilePresentation(current, plan)
+        assert.ok(proposal?.kind === "call", format)
+        const direct = { type: "column.format", componentId: "t", field: "day", display }
+        assert.deepEqual(proposal.args.candidate.operations, [direct])
+        const edited = prepareWorkspaceEdit(current, proposal.args.candidate)
+        const patch = { type: "table.columns", componentId: "t", columns: [{ field: "day", format }] }
+        assert.ok(edited && workspaceDocumentSchema.safeParse(edited.document).success, format)
+        assert.deepEqual(edited.document, prepareWorkspaceEdit(current, { operations: [patch] })?.document)
+        for (const role of ["value", "series", "x"]) {
+            const action = { ...column, role, display }
+            assert.equal(editPlanSchema.safeParse({ actions: [action] }).success, valueFormatSchema.safeParse(display).success)
+        }
+    }
+})
+
+test("table-specific plans replace stale options but preserve the query and unrelated column settings", async () => {
+    const stamp = { format: "datetimeMinute", timeZone: "Asia/Shanghai" }
+    const progress = { format: "progress", precision: 2 }
+    const result = await run([{ ...column, display: stamp }, { ...column, field: "total", display: progress }])
+    assert.ok(result?.kind === "draft")
+    assert.deepEqual(result.document.queries, current.queries)
+    const table = result.document.components[2]
+    assert.ok(table?.type === "table")
+    assert.deepEqual(table.columns, [
+        { field: "total", label: "总额", width: 90, hint: "private-note", ...progress },
+        { field: "day", ...stamp },
+    ])
+})
+
+test("format-only edits reject unrelated payloads, existing mappings and incompatible aggregates", () => {
+    const edit = (display: object, document = current) => prepareWorkspaceEdit(document, {
+        operations: [{ type: "column.format", componentId: "t", field: "day", display }],
+    })
+    for (const extra of [{ timeZone: "UTC" }, { scale: "cents" }, { precision: 1 }, { rules: [] }, { dictionary: [] },
+        { displayPlan: {} }, { script: "private" }]) {
+        const display = { format: "badge", ...extra }
+        assert.equal(editPlanSchema.safeParse({ actions: [{ ...column, display }] }).success, false)
+        assert.equal(edit(display), undefined)
+    }
+    const document = structuredClone(current)
+    const table = document.components[2]
+    assert.ok(table?.type === "table" && table.columns)
+    table.columns.push({ field: "day", dictionary: [{ value: "private", label: "private" }] })
+    assert.equal(edit({ format: "badge" }, document), undefined)
+    table.columns[1] = { field: "day", rules: [{ when: [{ operator: "isEmpty" }], color: "red" }],
+        displayPlan: { version: 1, rules: [{ id: "private-rule", when: { op: "text.eq", input: { op: "cell" }, expected: "private" },
+            then: { op: "literal", value: "private-label" } }] } }
+    const updated = edit({ format: "badge" }, document)?.document.components[2]
+    assert.ok(updated?.type === "table")
+    assert.deepEqual(updated.columns?.[1], { ...table.columns[1], format: "badge" })
+    const grouped = structuredClone(current)
+    grouped.queries[0]!.annotations = { dimensions: ["day"] }
+    assert.equal(edit({ format: "maskedPhone" }, grouped), undefined)
+})
 
 test("one atomic presentation plan handles shared queries, titles, formatting, width and ordering", async () => {
     const actions = [rename, amount, { ...amount, targetId: "c" }, { ...amount, targetId: "t", role: "column", field: "total" },
@@ -141,8 +229,10 @@ test("ambiguous or unsupported requests, contradictory writes and malformed retr
         async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "add", outputs: ["metric"] }] }) },
         async request() { attempts++; return {} },
     }))
-    assert.equal((await broken.turn(input, turnOptions))[0]?.kind, "question")
-    assert.equal(attempts, 2)
+    const blocked = await broken.turn(input, turnOptions)
+    assert.equal(blocked.length, 1)
+    assert.partialDeepStrictEqual(blocked[0], { kind: "question", blocked: "no_progress" })
+    assert.equal(attempts, 1 + defaultAssistantLimits.stallLimit)
 })
 
 test("a planned addition on an existing query ends at the first accepted proposal even without live presentation", async () => {

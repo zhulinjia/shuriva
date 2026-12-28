@@ -55,10 +55,7 @@ export class WorkspaceReferenceIndex {
             this.#insert.run(id, action.datasourceId, action.operationId, null)
         }
         for (const query of document.queries) {
-            const aliases = [...(query.lookup?.fields ?? []), ...(query.aggregates ?? [])]
-            if (query.timeBucket) aliases.push(query.timeBucket)
-            if (!aliases.length) this.#insert.run(id, query.datasourceId, query.table, null)
-            for (const { as } of aliases) this.#insert.run(id, query.datasourceId, query.table, as)
+            this.#insert.run(id, query.datasourceId, query.table, null)
         }
         this.#complete.run(id)
     }
@@ -115,9 +112,4 @@ export class WorkspaceReferenceIndex {
         `).all(cursor, datasourceId, limit))
     }
 
-    lookupAliases(datasourceId: string) {
-        return this.read(() => this.#db.prepare<[string], { tableName: string; alias: string }>(
-            "SELECT table_name AS tableName, alias FROM workspace_references WHERE datasource_id = ? AND alias IS NOT NULL",
-        ).all(datasourceId))
-    }
 }

@@ -17,18 +17,11 @@ function needsText(condition: DisplayCondition): boolean {
 
 // Presentation follows the actual projection. A user relation can retain its public
 // id after its destination or key mapping changes, and an aggregate can reuse an alias.
-export function columnOrigin(query: WorkspaceQuery, field: string, { inputTable, relation }: Projection) {
-    if (query.sql) return [field, "sql", createHash("sha256").update(query.sql).digest("hex")]
-    const aggregate = query.aggregates?.find((item) => item.as === field)
-    if (aggregate?.fn === "countRows") return [field, aggregate.fn]
-    const bucket = query.timeBucket?.as === field ? query.timeBucket : undefined
-    const input = aggregate?.field ?? bucket?.field ?? field
-    const lookup = query.lookup?.fields.find((item) => item.as === input)
-    const inputType = inputTable.columns.find((item) => item.name === input)?.type
-    const mapping = lookup && relation && [
-        relation.id, relation.fromTable, relation.toTable, relation.mappings.map(({ from, to }) => [from, to]), lookup.field,
-    ]
-    return [field, aggregate?.fn, bucket?.unit, input, inputType, mapping]
+export function columnOrigin(query: WorkspaceQuery, field: string, projection: Projection) {
+    const origin = projection.dataset?.origins.get(field)
+    // Keep the reserved slot stable for saved display and script binding fingerprints.
+    return [field, origin?.table, origin?.field, createHash("sha256")
+        .update(JSON.stringify([query.sql, query.api, query.timeAxis, null])).digest("hex")]
 }
 
 export function validateDisplayBinding(
@@ -45,8 +38,8 @@ export function validateDisplayBinding(
         } catch (error) {
             throw new ServiceError("invalid_input", error instanceof Error ? error.message : "请检查列显示规则顺序。", "workspace_display_overlap")
         }
-        const dimensions = query.aggregates?.some((item) => item.as === field)
-            ? query.groupBy?.map((key) => columnOrigin(query, key, projection)) : undefined
+        const dimensions = query.annotations?.measures?.some((item) => item.as === field)
+            ? query.annotations?.dimensions?.map((key) => columnOrigin(query, key, projection)) : undefined
         const fingerprint = createHash("sha256").update(JSON.stringify([
             component.id, component.rowsFrom?.componentId, component.rowsFrom?.mappingFingerprint,
             query.id, engine, query.datasourceId, query.table, column.type, columnOrigin(query, field, projection), dimensions,

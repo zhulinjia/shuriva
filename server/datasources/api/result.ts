@@ -70,7 +70,7 @@ function project(value: unknown, f: ApiField) {
     if (f.type === "integer" ? !Number.isSafeInteger(value) : typeof value !== f.type) upstream()
     if (typeof value === "number" && (!Number.isFinite(value) || Number.isInteger(value) && !Number.isSafeInteger(value))) upstream()
     if (typeof value === "string" && value.length > 65536) upstream()
-    return f.mask ? "•••" : value as string | number | boolean
+    return value as string | number | boolean
 }
 
 export function projectResponse(op: ApiOperation, body: unknown, selected: string[], limit: number) {

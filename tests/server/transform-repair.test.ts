@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test, { type TestContext } from "node:test"
+import { enableTransformProposals } from "../fixtures/transform-ai.js"
 import { TransformTickets } from "../../server/ai/transform-tickets.js"
 import { transformKey } from "../../server/workspaces/transform-access.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
@@ -28,19 +29,8 @@ function deferredCandidate() {
     return { promise, resolve }
 }
 
-function enabled(t: TestContext) {
-    for (const name of ["SHURIVA_BROWSER_TRANSFORMS", "SHURIVA_BROWSER_TRANSFORMS_AI"]) {
-        const previous = process.env[name]
-        process.env[name] = "1"
-        t.after(() => {
-            if (previous === undefined) delete process.env[name]
-            else process.env[name] = previous
-        })
-    }
-}
-
 function fixture(t: TestContext) {
-    enabled(t)
+    enableTransformProposals(t)
     const tickets = new TransformTickets()
     const input = { editor, session: actor.session, candidate, assertCurrent() {}, repair: async () => fixed }
     const repair = (ref: string) => tickets.repair({ ref, code: "syntax_invalid" }, actor, new AbortController().signal)
@@ -174,7 +164,7 @@ test("explicit trial and hand edits retire feedback before a worker can receive 
 })
 
 test("real Community routes share trial authority, reject extra data and support idempotent cancellation", async (t) => {
-    enabled(t)
+    enableTransformProposals(t)
     const { app, storage, login, createSource, createSqliteFile } = await createFixture(t)
     const cookie = await login()
     const other = await login()

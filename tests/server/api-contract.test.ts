@@ -3,24 +3,23 @@ import test from "node:test"
 import { randomUUID } from "node:crypto"
 import { apiOperationSchema, apiSourceSchema } from "../../shared/schemas/api-source.js"
 import { querySchema, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { queryModel } from "../../shared/schemas/workspace-query.js"
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import { resolveQueryTable } from "../../server/datasources/query-binding.js"
 import { validateQueryBinding } from "../../server/workspaces/runtime-validation.js"
 import { describeStatement } from "../../server/ai/tools/propose-sql.js"
 
 const id = randomUUID()
 const revision = "d".repeat(64)
-const q = { id: "a", datasourceId: id, table: "users", fields: ["name"], api: { revision } }
+const q = { operation: queryOperation, id: "a", datasourceId: id, table: "users", fields: ["name"], api: { revision } }
 const op = { id: "users", name: "名单", kind: "read", method: "GET", enabled: true, ai: true, automatic: false,
     path: "/users", inputs: [], result: [], fields: [{ key: "name", type: "string", path: ["name"] }], page: { kind: "none" } }
 
 test("the saved wire representation stays stable while each query family exposes its own options", () => {
     const stored = querySchema.parse(q)
     assert.deepEqual(stored, { ...q, limit: 50, offset: 0, filters: [] })
-    assert.deepEqual(queryModel(stored), { kind: "api", query: { ...q, limit: 50 } })
     const base = { ...stored, api: undefined }
-    assert.equal(queryModel(base).kind, "structured")
-    assert.equal(queryModel({ ...base, sql: "SELECT name FROM users" }).kind, "sql")
+    assert.ok(!querySchema.safeParse(base).success)
+    assert.ok(querySchema.safeParse({ ...base, sql: "SELECT name FROM users" }).success)
     const tables = [{ name: q.table, columns: [{ name: "name", type: "TEXT" }], api: {
         revision, automatic: false, pagination: "none" as const, total: false, inputs: [], sort: [],
     } }]
@@ -31,7 +30,7 @@ test("the saved wire representation stays stable while each query family exposes
         assert.throws(() => resolveQueryTable(base, tables, engine))
     }
     assert.throws(() => resolveQueryTable(stored, tables, "sqlite"))
-    assert.throws(() => resolveQueryTable({ ...base, sql: "SELECT name FROM users", groupBy: ["name"] }, tables, "sqlite"))
+    assert.ok(!querySchema.safeParse({ ...base, sql: "SELECT name FROM users", groupBy: ["name"] }).success)
 })
 
 test("API operations require explicit identity, pagination inputs and a manual write path", () => {

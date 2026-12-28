@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
@@ -45,7 +46,7 @@ async function setup(t: TestContext) {
     const datasourceId = await createSource(headers.cookie, "订单", path)
     const url = "/api/datasources/" + datasourceId
     const metadata = async () => (await app.inject({ url: url + "/schema", headers })).json<DatasourceSchema>()
-    const configure = async (policy: Partial<Pick<DatasourceSchema["preferences"], "access" | "aiScope">>) => {
+    const configure = async (policy: Partial<Pick<DatasourceSchema["preferences"], "access">>) => {
         const { preferences } = await metadata()
         const updated = await app.inject({
             method: "PUT", headers, url: url + "/metadata",
@@ -53,9 +54,11 @@ async function setup(t: TestContext) {
         })
         assert.equal(updated.statusCode, 200, updated.body)
     }
-    const restrict = (...names: string[]) => configure({
-        access: { tables: [{ name: "orders", columns: names.map(name => ({ name, script: false })) }] },
-    })
+    const restrict = async (...names: string[]) => {
+        const { tables } = await metadata()
+        await configure({ access: { version: 3, tables: tables.map(t => ({ name: t.name, columns:
+            t.columns.filter(c => t.name !== "orders" || !names.includes(c.name)).map(c => readableField(c.name)) })) } })
+    }
     await restrict("notes")
     const { tables, preferences } = await metadata()
     const relations = getQueryRelations(tables, preferences.relations, "sqlite", datasourceId)
@@ -64,16 +67,25 @@ async function setup(t: TestContext) {
     const mapping = resolveRowsRelation(datasourceId, "sqlite", tables, relations, relationId)
     assert.ok(mapping)
     const { keyField, keyType, childField, mappingFingerprint } = mapping
-    const base = { datasourceId, table: "orders" }
-    const rows = { ...base, id: "rows", fields: ["id", "zone", "placed", "label", "amount", "notes", "hidden"] }
+    const base = { datasourceId, table: "orders", operation: { id: "data.query", version: 2 } }
+    const rows = { ...base, id: "rows", fields: ["id", "zone", "placed", "label", "amount", "hidden"],
+        identity: "id", sql: "SELECT id, zone, placed, label, amount, hidden FROM orders" }
     const sum = { fn: "sum", field: "amount", as: "total" }
-    const groups = { ...base, id: "groups", fields: ["zone", "total"], groupBy: ["zone"], aggregates: [sum] }
-    const dates = {
-        ...groups, id: "dates", fields: ["bucket", "total"], groupBy: ["bucket"],
-        timeBucket: { field: "placed", as: "bucket", unit: "day" },
+    const groups = { ...base, id: "groups", fields: ["zone", "total"], annotations: { dimensions: ["zone"], measures: [sum] },
+        sql: "SELECT zone, SUM(amount) AS total FROM orders GROUP BY zone" }
+    const dates = { ...groups, id: "dates", fields: ["bucket", "total"], annotations: { dimensions: ["bucket"], measures: [sum] },
+        sql: "SELECT DATE(placed) AS bucket, SUM(amount) AS total FROM orders GROUP BY DATE(placed)",
+        timeAxis: { field: "placed", as: "bucket", unit: "day" } }
+    const totals = { ...base, id: "totals", fields: ["bucket"], inputs: ["zone"], sql: "SELECT SUM(amount) AS bucket FROM orders",
+        annotations: { measures: [{ ...sum, as: "bucket" }] } }
+    const lines = {
+        datasourceId,
+        table: "lines",
+        id: "items",
+        fields: ["order_id", "zone", "label"],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT order_id, zone, label FROM lines",
     }
-    const totals = { ...base, id: "totals", fields: ["bucket"], aggregates: [{ ...sum, as: "bucket" }] }
-    const lines = { datasourceId, table: "lines", id: "items", fields: ["order_id", "zone", "label"] }
     const chart = {
         id: "zones", type: "chart", title: "区域", chartType: "bar", queryId: groups.id,
         xField: "zone", yField: "total",
@@ -95,7 +107,7 @@ async function setup(t: TestContext) {
             { id: "details", title: "详情", type: "detail", queryId: rows.id, rowFrom: { componentId: table.id, keyField } },
             { id: "lines", title: "明细", type: "table", queryId: lines.id,
                 rowsFrom: { componentId: table.id, relationId, keyField, keyType, childField, mappingFingerprint } },
-            { ...table, id: "editor", form: { keyField, operations: ["update"], fields: [{ field: "label", label: "标签" }] } },
+            { ...table, id: "editor", form: { keyField, operations: ["update"], updateEntry: "toolbar", fields: [{ field: "label", label: "标签" }] } },
             { ...table, id: "independent" },
         ],
     })
@@ -120,7 +132,9 @@ async function setup(t: TestContext) {
     const trial = (componentId: string, read: string, spec: TransformSpec) =>
         access("trial", { componentId, read, spec, source, confirmed: true })
     const put = (payload: object) => app.inject({ method: "PUT", url: workspace, headers, payload })
-    return { document, read, token, trial, access, put, restrict, configure, revision, workspaceId: id }
+    return { document, read, token, trial, access, put, restrict, configure, revision, workspaceId: id,
+        query: (payload: object) => post(workspace + "/query",payload),
+    }
 }
 
 async function savedSource(t: TestContext) {
@@ -142,10 +156,10 @@ async function savedSource(t: TestContext) {
     return { load, read, run, configure }
 }
 
-test("a saved script remains readable when the administrator excludes its table from AI only", async t => {
+test("a saved script remains readable when the administrator disables AI value access", async t => {
     const { load, configure, read, run } = await savedSource(t)
     const old = await read()
-    await configure({ aiScope: { mode: "all", tables: [], excludedTables: ["orders"] } })
+    await configure({ access: { version: 3, tables: [{ name: "orders", columns: ["id","zone","placed","label","amount","notes","hidden"].map(name => ({ ...readableField(name), permissionOrigin: "user" })) }, { name: "lines", columns: ["order_id","zone","label"].map(readableField) }] } })
     assert.equal((await run(old)).statusCode, 409)
     const fresh = await run(await read())
     assert.equal(fresh.statusCode, 200, fresh.body)
@@ -155,18 +169,13 @@ test("a saved script remains readable when the administrator excludes its table 
     assert.deepEqual(loaded.json(), { source })
 })
 
-test("revoking script or read permission still blocks access to an existing script's source", async t => {
+test("revoking an input refuses a previously authorized script", async t => {
     const { load, read, run, configure } = await savedSource(t)
-    for (const restriction of [{ read: false }, { script: false }, { mask: "full" as const }]) {
-        await configure({ access: { tables: [{ name: "orders", columns: [{ name: "label", ...restriction }] }] } })
-        const loaded = await load()
-        assert.ok([400, 403, 409].includes(loaded.statusCode), JSON.stringify(restriction))
-        assert.doesNotMatch(loaded.body, /opaque bytes|private note|suppressed/)
-        if (!("read" in restriction)) {
-            const denied = await run(await read())
-            assert.ok([400, 403, 409].includes(denied.statusCode), JSON.stringify(restriction))
-            assert.doesNotMatch(denied.body, /opaque bytes|private note|suppressed/)
-        }
+    const old = await read()
+    await configure({ access: { version: 3, tables: [] } })
+    for (const response of [await load(), await run(old)]) {
+        assert.ok([400, 403, 409].includes(response.statusCode))
+        assert.doesNotMatch(response.body, /opaque bytes|private note|suppressed/)
     }
 })
 
@@ -235,7 +244,7 @@ test("independent display scripts may format keys and page filter fields while p
 })
 
 test("confirmed bindings survive switching page filters and selected rows, with fresh per-read fields and revocable leases for each component", async t => {
-    const { document, token, trial, access, read, put, revision, restrict } = await setup(t)
+    const { document, token, trial, access, read, put, revision, restrict, query } = await setup(t)
     let current = document
     let version = revision
     const west = { controls: { zone: "West" } }
@@ -275,8 +284,11 @@ test("confirmed bindings survive switching page filters and selected rows, with 
     await restrict("notes", "amount")
     assert.equal((await access("renew", { leases: [lease] })).statusCode, 409)
     assert.equal((await access("run", { ...key, read: previous, confirmed: true })).statusCode, 409)
-    const next = await token("list", east, version)
-    const fresh = await access("run", { ...key, read: next, confirmed: true })
-    assert.equal(fresh.statusCode, 200, fresh.body)
-    assert.deepEqual(transformRunResponseSchema.parse(fresh.json()).fields, ["label", "id", "zone", "placed"])
+    const blocked = await query({ componentId:"list", params:east, revision:version })
+    assert.equal(blocked.statusCode,403)
+    assert.doesNotMatch(blocked.body,/first|second|transformRead|opaque bytes/)
+    await restrict("notes")
+    const fresh = await access("run",{ ...key, read:await token("list",east,version), confirmed:true })
+    assert.equal(fresh.statusCode,200,fresh.body)
+    assert.deepEqual(transformRunResponseSchema.parse(fresh.json()).fields,["label","id","zone","placed","amount"])
 })

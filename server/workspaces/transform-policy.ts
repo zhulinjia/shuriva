@@ -1,3 +1,4 @@
+import { directProjection } from "./field-bindings.js"
 import { createHash } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { hasTransforms, transformAllowed, type TransformSpec } from "../../shared/schemas/browser-transform.js"
@@ -67,8 +68,8 @@ export function transformProjection(component: Target, query: WorkspaceQuery, en
         : component.type === "table" ? component.rowsFrom
         : component.type === "detail" ? component.rowFrom : component.field
     const origin = [
-        component.id, component.type, role, query.id, engine, query.datasourceId, query.table, query.distinct === true,
-        query.groupBy?.map((key) => columnOrigin(query, key, projection)),
+        component.id, component.type, role, query.id, engine, query.datasourceId, query.table, query.annotations?.unique === true,
+        query.annotations?.dimensions?.map((key) => columnOrigin(query, key, projection)),
     ]
     // A short-lived read retains only the authorized shape. Never keep rows,
     // private conditions, content rules, dictionaries, credentials or source code.
@@ -79,10 +80,13 @@ export function transformProjection(component: Target, query: WorkspaceQuery, en
     ) } : component.type === "chart" ? { ...common, type: "chart", chartType: component.chartType,
         xField: component.xField, yField: component.yField }
         : component.type === "metric" ? { ...common, type: "metric", field: component.field } : { ...common, type: "detail" }
+    // A plain direct projection may reorder or omit siblings without changing
+    // the target. Keep the full SQL binding for all other expressions.
+    const plain = directProjection(query, engine)
     const fields = new Map(projection.outputTable.columns.flatMap(({ name, type }) =>
-        allowed(name) && (datasourceFieldType(type, engine) || isDateTime(type)) ? [[name, [type, columnOrigin(query, name, projection)]] as const] : []))
+        allowed(name) && (datasourceFieldType(type, engine) || isDateTime(type)) ? [[name, [type, plain ? [name, query.table, name] : columnOrigin(query, name, projection)]] as const] : []))
     const { id, datasourceId, table, fields: names, limit, offset } = query
-    return { origin, target, fields, display, query: { id, datasourceId, table, fields: names, limit, offset, filters: [] } }
+    return { origin, target, fields, display, query: { id, datasourceId, operation: query.operation, table, fields: names, limit, offset, filters: [], timeAxis: query.timeAxis } }
 }
 
 export function automaticTransformInputs(projection: ReturnType<typeof transformProjection>, target: string, scope: TransformSpec["scope"]) {

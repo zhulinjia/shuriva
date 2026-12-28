@@ -53,8 +53,9 @@ test("time settings require a time dimension and a validated custom interval", (
     const verify = (time: object, timed = true) => workspaceDocumentSchema.safeParse({
         title: "统计", version: 2, components: [{ ...component, time }],
         queries: [{ id: "q", datasourceId: "11111111-1111-4111-8111-111111111111", table: "users", fields: ["period", "visitors"],
-            groupBy: ["period"], aggregates: [{ fn: "countDistinct", field: "id", as: "visitors" }],
-            timeBucket: timed ? { field: "ts", as: "period", unit: "day" } : undefined }],
+            operation: { id: "data.query", version: 2 },
+            sql: "SELECT DATE(ts) AS period, COUNT(DISTINCT id) AS visitors FROM users GROUP BY DATE(ts)",
+            timeAxis: timed ? { field: "ts", as: "period", unit: "day" } : undefined }],
     }).success
     const time = { range: { type: "rolling", unit: "day", count: 15 } }
     assert.ok(verify(time))

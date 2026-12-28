@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test, { type TestContext } from "node:test"
@@ -46,8 +47,10 @@ async function fixture(t: TestContext) {
     }
     const metadata = (revision: number, relations: object[], narrow = false) => app.inject({
         method: "PUT", headers, url: "/api/datasources/" + sourceId + "/metadata",
-        payload: { revision, tables: [], relations, aiScope: narrow
-            ? { mode: "selected", tables: [{ name: "records", columns: ["id"] }] } : { mode: "all", tables: [] } },
+        payload: { revision: revision + 1, tables: [], relations, access: { version: 3, tables: [
+            { name: "records", columns: (narrow ? ["id"] : ["id", "name", "status"]).map(readableField) },
+            ...(relations.length ? ["first", "second"].map(name => ({ name, columns: ["id","title"].map(readableField) })) : []),
+        ] } },
     })
     return { app, headers, root, post, put, update, create, withRules, base, metadata, path,
         secondSource: () => createSource(cookie, "Another", createSqliteFile("another", [])) }
@@ -112,7 +115,7 @@ test("display checks use the final projection, visit all conditions and reject c
     rule.when = { op: "any", items: [{ op: "isEmpty", input: { op: "cell" } }, rule.when] }
     assert.equal((await post(withRules([rule], "id"))).json().code, "workspace_display_type")
     const grouped = withRules([rule])
-    grouped.queries[0] = { ...base.queries[0]!, fields: ["total"], aggregates: [{ fn: "count", field: "name", as: "total" }] }
+    grouped.queries[0] = { ...base.queries[0]!, fields: ["total"], identity: undefined, sql: "SELECT COUNT(name) AS total FROM records" }
     const column = grouped.components[0]!
     assert.ok(column.type === "table" && column.columns)
     column.columns[0]!.field = "total"
@@ -120,7 +123,7 @@ test("display checks use the final projection, visit all conditions and reject c
     firstPlan(grouped).rules[0]!.when = { op: "isEmpty", input: { op: "cell" } }
     const aggregate = await create(grouped)
     const altered = structuredClone(aggregate.document)
-    altered.queries[0]!.aggregates![0]!.fn = "countDistinct"
+    altered.queries[0]!.sql = "SELECT COUNT(DISTINCT name) AS total FROM records"
     assert.equal((await update(aggregate, altered)).json().code, "workspace_display_binding")
     const saved = await create(withRules([textRule("first"), textRule("second")]))
     const reversed = structuredClone(saved.document)
@@ -157,7 +160,8 @@ test("unchanged lookup alias and relation ID cannot mask a changed mapping durin
     const configured = await metadata(0, [relation])
     assert.equal(configured.statusCode, 200, configured.body)
     const document = withRules([textRule()])
-    document.queries[0]!.lookup = { relationId: relation.id, fields: [{ field: "title", as: "linked" }] }
+    delete document.queries[0]!.identity
+    document.queries[0]!.sql = "SELECT r.id, r.name, r.status, f.title AS linked FROM records r LEFT JOIN first f ON r.id = f.id"
     document.queries[0]!.fields.push("linked")
     const table = document.components[0]!
     assert.ok(table.type === "table" && table.columns)
@@ -167,15 +171,15 @@ test("unchanged lookup alias and relation ID cannot mask a changed mapping durin
     assert.equal(remapped.statusCode, 200, remapped.body)
     const reads = t.mock.method(DatasourceService.prototype, "execute")
     const request = { revision: saved.revision, componentId: "table" }
-    assert.equal((await post(request, root + "/" + saved.id + "/query")).json().code, "workspace_display_binding")
+    assert.equal((await post(request, root + "/" + saved.id + "/query")).json().code, "sql_invalid")
     assert.equal((await post({ ...request, targetRevision: 1 }, root + "/" + saved.id + "/versions/query")).json().code,
-        "workspace_display_binding")
+        "sql_invalid")
     const changed = structuredClone(saved.document)
     firstPlan(changed).rules[0]!.then.value = "Changed"
-    assert.equal((await update(saved, changed)).json().code, "workspace_display_binding")
+    assert.equal((await update(saved, changed)).json().code, "sql_invalid")
     delete firstPlan(changed).bindingFingerprint
     const preview = await post({ document: changed, baseline: { id: saved.id, revision: saved.revision }, componentId: "table" }, root + "/preview")
-    assert.equal(preview.json().code, "workspace_display_binding")
+    assert.equal(preview.json().code, "sql_invalid")
     assert.equal(reads.mock.callCount(), 0)
 })
 

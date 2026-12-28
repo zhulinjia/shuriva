@@ -13,7 +13,6 @@ export type CompiledQuery = {
     calendarZone?: string
     sql: string
     parameters: QueryParameter[]
-    masks?: ReadonlyMap<string, "partial" | "full">
     resultBudget?: "tableExport"
 }
 // Only the saved-table export service can request a full read. A JSON request cannot supply this key.
@@ -35,8 +34,12 @@ export type { QueryRow }
 
 export type QueryExecutionOptions = { signal?: AbortSignal; pageInfo?: boolean }
 
+/** A statement description never includes business values or rows. */
+export type PreparedRead = { columns: { name: string; type?: string }[]; parameterCount?: number }
+
 export type DatasourceAccess = {
     describe(source: Datasource, detailed?: boolean, signal?: AbortSignal): Promise<SchemaRead>
+    prepare?(source: Datasource, query: CompiledQuery, signal?: AbortSignal): Promise<PreparedRead>
     execute(source: Datasource, query: CompiledQuery, signal?: AbortSignal): Promise<QueryRow[]>
     release(id: string): Promise<void>
     close(): Promise<void>
@@ -44,5 +47,4 @@ export type DatasourceAccess = {
 
 export type WorkspaceReferences = {
     usesDatasource(id: string): boolean
-    lookupAliases(id: string): { tableName: string; alias: string }[]
 }

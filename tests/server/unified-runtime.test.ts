@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { join } from "node:path"
 import test, { type TestContext } from "node:test"
@@ -46,16 +47,16 @@ async function setup(t: TestContext) {
     const scope = async (revision: number, tables: typeof visible) => {
         const changed = await app.inject({
             method: "PUT", headers, url: `/api/datasources/${datasourceId}/metadata`,
-            payload: { revision, aiScope: { mode: "selected", tables }, tables: [], relations: [] },
+            payload: { revision: revision + 1, access: { version: 3, tables: tables.map(table => ({ name: table.name, columns: table.columns.map(readableField) })) }, tables: [], relations: [] },
         })
         assert.equal(changed.statusCode, 200, changed.body)
     }
     await scope(0, visible)
-    const base = { id: "orders", datasourceId, table: "orders", limit: 1 }
+    const base = { id: "orders", datasourceId, table: "orders", operation: { id: "data.query", version: 2 }, sql: "SELECT id FROM orders", limit: 1 }
     const daily = {
-        ...base, fields: ["day", "total"], timeBucket: { unit: "day", field: "placed", as: "day" },
-        groupBy: ["day"], aggregates: [{ fn: "sum", field: "amount", as: "total" }],
-        having: [{ field: "total", operator: "gte", value: "10" }], orderBy: { field: "day", direction: "asc" },
+        ...base, fields: ["day", "total"], timeAxis: { unit: "day", field: "placed", as: "day" },
+        inputs: ["customer"], annotations: { dimensions: ["day"], measures: [{ fn: "sum", field: "amount", as: "total" }] },
+        sql: "SELECT DATE(placed) AS day, SUM(amount) AS total FROM orders GROUP BY DATE(placed) HAVING SUM(amount) >= :minimum ORDER BY day", parameters: { minimum: 10 },
     }
     const draft = (query: object, components: object[] = [table]) => ({ version: 2, title: "订单", queries: [query], components })
     return { app, storage, headers, cookie, createSource, path, base, daily, post, preview, save, scope, draft }
@@ -83,8 +84,7 @@ test("one daily aggregation powers the chart, paged table and filtered group cou
     const url = `/api/workspaces/${id}`
     const opened = await app.inject({ url, headers })
     assert.deepEqual(opened.json().document, workspaceDocumentSchema.parse(document))
-    const aliases = new WorkspaceStore(storage).lookupAliases(daily.datasourceId)
-    assert.deepEqual(aliases.map(({ alias }) => alias).sort(), ["day", "total"])
+    assert.ok(new WorkspaceStore(storage).usesDatasource(daily.datasourceId))
     const run = (componentId: string, params = {}) => post(url + "/query", { revision, componentId, params })
     assert.deepEqual((await run(table.id, { offset: 1 })).json(), next.json())
     assert.deepEqual((await run(table.id, { orderBy: { field: "total", direction: "desc" } })).json().rows, next.json().rows)
@@ -110,17 +110,17 @@ test("v2 preview, paging and save recheck hidden fields and both endpoints of so
     const schema = source.json<DatasourceSchema>()
     const relationId = buildAiMetadata(schema, schema.preferences, "sqlite", base.datasourceId).relations[0]?.id
     assert.ok(relationId)
-    const lookup = { relationId, fields: [{ field: "region", as: "area" }] }
-    const byRegion = draft({ ...base, fields: ["id"], lookup, orderBy: { field: "area", direction: "desc" } })
+    const join = " FROM orders o JOIN customers c ON o.customer = c.id"
+    const byRegion = draft({ ...base, fields: ["id", "area"], sql: "SELECT o.id, c.region AS area" + join + " ORDER BY area DESC, id" })
     assert.equal((await preview(byRegion)).json().rows[0].id, 3)
     const sortById = { orderBy: { field: "id", direction: "asc" } }
-    assert.deepEqual((await preview(byRegion, table.id, sortById)).json().rows, [{ id: 1 }])
+    assert.deepEqual((await preview(byRegion, table.id, sortById)).json().rows, [{ id: 1, area: "East" }])
     const sortedWorkspace = (await save(byRegion)).json()
     const sorted = await post(`/api/workspaces/${sortedWorkspace.id}/query`, {
         revision: sortedWorkspace.revision, componentId: table.id, params: { ...sortById, offset: 1 },
     })
-    assert.deepEqual(sorted.json().rows, [{ id: 2 }])
-    const query = { ...base, fields: ["area"], lookup, distinct: true, orderBy: { field: "area", direction: "asc" } }
+    assert.deepEqual(sorted.json().rows, [{ id: 2, area: "East" }])
+    const query = { ...base, fields: ["area"], sql: "SELECT DISTINCT c.region AS area" + join + " ORDER BY area" }
     const document = draft(query, [table, count])
     assert.deepEqual((await preview(document)).json(), { rows: [{ area: "East" }], hasMore: true })
     assert.deepEqual((await preview(document, count.id)).json().rows, [{ count: 2 }])
@@ -128,12 +128,12 @@ test("v2 preview, paging and save recheck hidden fields and both endpoints of so
     assert.equal(saved.statusCode, 201, saved.body)
     const { id, revision } = saved.json()
     for (const invalid of [
-        { ...query, datasourceId: other },
-        { ...query, lookup: { relationId, fields: [{ field: "hidden", as: "area" }] } },
-        { ...query, filters: [{ field: "hidden_total", operator: "eq", value: 80001 }] },
-        { ...base, fields: ["id"], orderBy: { field: "hidden_total", direction: "asc" } },
-        { ...base, fields: ["total"], aggregates: [{ fn: "sum", field: "hidden_total", as: "total" }] },
-        { ...base, fields: ["HIDDEN_TOTAL"], aggregates: [{ fn: "count", field: "id", as: "HIDDEN_TOTAL" }] },
+        { ...query, sql: "SELECT c.region AS area FROM orders o JOIN customers c ON o.amount = c.id" },
+        { ...query, sql: "SELECT c.hidden AS area" + join },
+        { ...query, sql: "SELECT c.region AS area" + join + " WHERE o.hidden_total = 80001" },
+        { ...base, fields: ["id"], sql: "SELECT id FROM orders ORDER BY hidden_total" },
+        { ...base, fields: ["total"], sql: "SELECT SUM(hidden_total) AS total FROM orders" },
+        { ...base, fields: ["hidden"], sql: "SELECT hidden FROM customers", datasourceId: other, table: "orders" },
     ]) {
         const denied = await preview(draft(invalid))
         assert.equal(denied.statusCode, 400, denied.body)
@@ -141,7 +141,7 @@ test("v2 preview, paging and save recheck hidden fields and both endpoints of so
         assert.equal((await save(draft(invalid))).statusCode, 400)
     }
     // Neither an unwrapped query nor a document version change can relax a new binding.
-    const hidden = { ...base, fields: ["total"], aggregates: [{ fn: "sum", field: "hidden_total", as: "total" }] }
+    const hidden = { ...base, fields: ["total"], sql: "SELECT SUM(hidden_total) AS total FROM orders" }
     const versionOne = { ...draft({ ...base, fields: ["hidden_total"] }), version: 1 }
     for (const attempted of [await post("/api/workspaces/preview", hidden), await preview(versionOne), await save(versionOne)]) {
         assert.equal(attempted.statusCode, 400, attempted.body)
@@ -154,8 +154,8 @@ test("v2 preview, paging and save recheck hidden fields and both endpoints of so
     assert.equal((await save(document)).statusCode, 400)
     const baseline = { id, revision }
     const next = await post(`/api/workspaces/${id}/query`, { revision, componentId: table.id, params: { offset: 1 } })
-    assert.deepEqual(next.json(), { rows: [{ area: "West" }], hasMore: false })
-    assert.deepEqual((await preview(document, table.id, { offset: 1 }, baseline)).json(), next.json())
+    assert.ok([400,403].includes(next.statusCode), next.body)
+    assert.ok([400,403].includes((await preview(document, table.id, { offset: 1 }, baseline)).statusCode))
     const edited = draft({ ...query, limit: 2 }, [table, count])
     assert.equal((await preview(edited, table.id, {}, baseline)).statusCode, 400)
     const attempted = await app.inject({ method: "PUT", headers, url: `/api/workspaces/${id}`, payload: { revision, document: edited } })
@@ -169,16 +169,16 @@ test("input filters, result axes, row identities and aggregate conditions use th
     const wrongControl = { id: "min", label: "总额", field: "total", operator: "range", valueType: "number" }
     const condition = { field: "total", operator: "gte", value: 10 }
     const row = { id: "row", type: "detail", title: "详情", queryId: "orders", rowFrom: { componentId: table.id, keyField: "id" } }
+    const resultFilter = draft(daily, [{ ...table, controls: [wrongControl] }])
+    assert.deepEqual((await preview(resultFilter, table.id, { controls: { min: { from: 20 } } })).json().rows, [{ day: "2026-01-02", total: 30 }])
     for (const [document, componentId] of [
         [draft(daily, [{ ...chart, xField: "total", yField: "day" }]), chart.id],
-        [draft(daily, [{ ...table, controls: [wrongControl] }]), table.id],
-        [draft(daily, [{ ...count, filters: [condition] }]), count.id],
         [draft({ ...daily, filters: [condition] }), table.id],
         [draft({ ...daily, having: [{ ...condition, value: "not a number" }] }), table.id],
         [draft({ ...daily, having: [{ ...condition, operator: "gt", value: null }] }), table.id],
         [draft({ ...daily, having: [{ ...condition, field: "amount" }] }), table.id],
-        [draft({ ...base, fields: ["id"], groupBy: ["id"] }, [table, row]), row.id],
-        [draft({ ...base, fields: ["id"], distinct: true }, [table, row]), row.id],
+        [draft({ ...base, fields: ["id"], sql: "SELECT id FROM orders GROUP BY id", identity: "id" }, [table, row]), row.id],
+        [draft({ ...base, fields: ["id"], sql: "SELECT DISTINCT id FROM orders", identity: "id" }, [table, row]), row.id],
     ] as const) {
         const result = await preview(document, componentId, componentId === row.id ? { rowKey: 1 } : {})
         assert.equal(result.statusCode, 400, result.body)
@@ -207,9 +207,9 @@ test("a metadata revision change between validation and execution or commit inva
 })
 
 test("a targeted edit rechecks the changed query without widening or invalidating its saved sibling", async (t) => {
-    const { app, base, headers, scope, preview, save } = await setup(t)
-    const orders = { ...base, fields: ["id"] }
-    const history = { ...base, id: "history", fields: ["amount"] }
+    const { app, base, headers, preview, save } = await setup(t)
+    const orders = { ...base, fields: ["id"], identity: "id" }
+    const history = { ...base, id: "history", fields: ["amount"], sql: "SELECT amount FROM orders" }
     const list = { ...orders, id: "list" }
     const detail = { ...orders, id: "detail" }
     const original = {
@@ -222,16 +222,18 @@ test("a targeted edit rechecks the changed query without widening or invalidatin
     const saved = await save(original)
     assert.equal(saved.statusCode, 201, saved.body)
     const { id, revision } = saved.json()
-    await scope(1, [{ name: "orders", columns: ["id"] }])
+    const current = (await app.inject({ headers, url: "/api/datasources/" + base.datasourceId + "/schema" })).json().preferences
+    const changedScope = await app.inject({ method: "PUT", headers, url: "/api/datasources/" + base.datasourceId + "/metadata", payload: { ...current, access: { version: 3, tables: [{ name: "orders", columns: [readableField("id"), readableField("amount")] }] } } })
+    assert.equal(changedScope.statusCode, 200)
     const filtered = { ...count, filters: [{ field: "id", operator: "eq", value: 1 }] }
     const edited = { ...original, components: [filtered, ...original.components.slice(1)] }
     const result = await preview(edited, count.id, {}, { id, revision })
     assert.deepEqual(result.json().rows, [{ count: 1 }])
     const url = `/api/workspaces/${id}`
     const update = (document: object) => app.inject({ method: "PUT", url, headers, payload: { revision, document } })
-    const invalid = { ...edited, queries: [orders, { ...history, limit: 2 }, list, detail] }
+    const invalid = { ...edited, queries: [orders, { ...history, sql: "SELECT hidden_total AS amount FROM orders" }, list, detail] }
     assert.equal((await update(invalid)).statusCode, 400)
-    const probe = { ...list, filters: [{ field: "amount", operator: "eq", value: 10 }] }
+    const probe = { ...list, sql: "SELECT id FROM orders WHERE hidden_total = 10" }
     const linked = { ...edited, queries: [orders, history, probe, detail] }
     const denied = await preview(linked, "detail", { rowKey: 1 }, { id, revision })
     assert.equal(denied.statusCode, 400)

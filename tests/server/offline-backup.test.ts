@@ -42,6 +42,8 @@ async function populate(live: string) {
     const app = createApplication(storage)
     try {
         storage.db.prepare("INSERT INTO sessions VALUES (?,?)").run("old-session", Date.now() + 3600_000)
+        const history = storage.seal({ note: "fixture-private" })
+        storage.db.prepare("INSERT INTO assistant_dialogue_snapshots VALUES (?,?,?,?)").run("branch", "old-session", history, history.length)
         storage.db.prepare("INSERT INTO admin VALUES (1,?,?)").run("offline-admin", "account-secret")
         storage.db.prepare("INSERT INTO settings VALUES ('ai',?)").run(storage.seal({ note: "fixture-private" }))
         const external = join(dirname(live), "private-file.sqlite")
@@ -53,7 +55,7 @@ async function populate(live: string) {
             tables: [{ fileIndex: 0, sheet: "orders", table: "orders", mode: "add" }],
         })
         const document = workspaceDocumentSchema.parse({
-            version: 2, title: "订单", queries: [{ id: "orders", datasourceId: id, table: "orders", fields: ["id"] }],
+            version: 2, title: "订单", queries: [{ id: "orders", datasourceId: id, table: "orders", fields: ["id"], operation: { id: "data.query", version: 2 } as const, sql: "SELECT id FROM orders" }],
             components: [{ id: "table", type: "table", title: "订单", queryId: "orders" }],
         })
         const store = new WorkspaceStore(storage)
@@ -91,6 +93,7 @@ test("offline CLI preserves imported snapshots, history and key, revokes session
     const app = createApplication(storage)
     try {
         assert.equal(storage.db.prepare("SELECT COUNT(*) FROM sessions").pluck().get(), 0)
+        assert.equal(storage.db.prepare("SELECT COUNT(*) FROM assistant_dialogue_snapshots").pluck().get(), 0)
         assert.equal(storage.db.prepare("SELECT username FROM admin").pluck().get(), "offline-admin")
         const store = new WorkspaceStore(storage)
         const saved = store.requireWorkspace(workspaceId)

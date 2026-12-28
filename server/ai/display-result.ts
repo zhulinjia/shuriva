@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util"
 import { displayChanges } from "../../shared/display-plan/document.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import type { DisplayCondition } from "../../shared/schemas/workspace-blocks/display-plan.js"
-import type { EditPlan } from "./schemas/edit-plan.js"
+import type { EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
 import type { DisplayReferences } from "./display-scope.js"
 
 type Action = Extract<EditPlan["actions"][number], { kind: "displayRule" }>

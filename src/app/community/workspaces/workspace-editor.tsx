@@ -1,3 +1,4 @@
+import { WorkspaceMemoryDialog } from "./workspace-memory-dialog"
 import { TransformHost } from "./runtime/transforms/host"
 import { sessionQuery } from "../auth/session-query"
 import { labelSources } from "@shared/datasource-labels"
@@ -56,7 +57,10 @@ function editingBlockReason(document: WorkspaceDocument | null) {
 function useEditor(props: WorkspaceEditorProps) {
     const { saved, initialDocument, initialSourceIds, initialAiModel } = props
     const { onSaved, onDirtyChange } = props
-    const [sidebarView, setSidebarView] = useState<"hidden" | "prompt" | "open">(saved ? "hidden" : "prompt")
+    const feedback = props.initialAnswer?.reply.feedback
+    const [sidebarView, setSidebarView] = useState<"hidden" | "prompt" | "open">(
+        saved ? "hidden" : feedback?.taskProgress || feedback?.partial || feedback?.notices.length ? "open" : "prompt",
+    )
     const [using, setUsing] = useState(false)
     const sidebarCollapsed = using || sidebarView === "hidden"
     const toggleRef = useRef<HTMLButtonElement>(null)
@@ -68,7 +72,7 @@ function useEditor(props: WorkspaceEditorProps) {
     })
     const aiModel = useAiModelSelection(initialAiModel, !sidebarCollapsed, resumed?.choice)
     const sources = useQuery(datasourceListQuery)
-    const session = useWorkspaceDraft(saved, initialDocument, onSaved)
+    const session = useWorkspaceDraft(saved, initialDocument, onSaved, feedback?.taskReceipt)
     const scripts = useQuery({ ...sessionQuery, enabled: false }).data?.browserTransforms === true
     const { draft, dirty } = session
     const [titleInput, setTitleInput] = useState<string | null>(null)
@@ -98,6 +102,7 @@ function useEditor(props: WorkspaceEditorProps) {
         modelIssue: aiModel.issue,
         savingOrRefreshing: session.saving || session.refreshing || titleInput !== null,
         editingLocked: session.editingLocked,
+        saveError: session.saveError,
         editBlocked,
         onApply: session.applyEdit,
         onExpand: () => setSidebarView("open"),
@@ -108,7 +113,7 @@ function useEditor(props: WorkspaceEditorProps) {
     useReportPending(session.saving || dialogPending, props.onPendingChange)
 
     // Use the history refresh path only when no local changes would be replaced.
-    const readLatest = assistant.sidebar.diagnostic?.code === "workspace_revision_conflict" && session.savedId
+    const readLatest = assistant.revisionConflict && session.savedId
         && !dirty && !dialogDirty && titleInput === null && !session.editingLocked
         ? () => session.readLatest(assistant.historyApplied, true) : undefined
     const controls = editorControls({
@@ -146,7 +151,10 @@ function EditorCanvas({ editor, saved, onBack, onToggleSidebar }: {
     return (
         <div className="@container mx-auto w-full max-w-(--spacing-page) px-4 pb-3 max-[880px]:px-3">
             <WorkspaceEditorToolbar
-                session={session}
+                session={{ ...session, rename(title) {
+                    if (draft && draft.title !== title) assistant.documentEdited()
+                    session.rename(title)
+                } }}
                 using={editor.using}
                 onToggleMode={() => editor.setUsing(!editor.using)}
                 modeLocked={busy || session.saving || session.refreshing || session.editingLocked || !!assistant.proposal.current}
@@ -180,7 +188,6 @@ function EditorCanvas({ editor, saved, onBack, onToggleSidebar }: {
                 <WorkspacePreview
                     document={session.previewDocument}
                     displayTitle={draft?.title}
-                    live={assistant.liveDraft}
                     saved={session.previewSaved}
                     apiActionsEnabled={controls.apiActionsEnabled}
                     tableExportsEnabled={controls.tableExportsEnabled}
@@ -220,6 +227,8 @@ export default function WorkspaceEditor(props: WorkspaceEditorProps) {
     const sidebar = (
         <LiveAiSidebar
             {...assistant.sidebar}
+            memory={saved && <WorkspaceMemoryDialog key={saved.id} saved={saved} disabled={busy || !!assistant.proposal.current}
+                onContinue={assistant.continueTask} proposal={assistant.ruleProposal} onDismiss={assistant.clearRuleProposal} />}
             onReadLatest={editor.readLatest}
             onEditAfterError={editor.readLatest ? undefined : assistant.sidebar.onEditAfterError}
             promptOnly={sidebarView === "prompt" && !assistant.sidebar.error}
@@ -246,7 +255,7 @@ export default function WorkspaceEditor(props: WorkspaceEditorProps) {
             {assistant.separate && (
                 <SeparatePreview
                     document={assistant.separate.document}
-                    live={assistant.separate.presentation === "live"}
+                    taskReceipt={assistant.separate.taskReceipt}
                     sourceNames={sourceNames}
                     onClose={assistant.dismissSeparate}
                     onPendingChange={setDialogPending}

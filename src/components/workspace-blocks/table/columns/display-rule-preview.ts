@@ -17,7 +17,7 @@ export function previewDisplayRules(
     if (!displayPlan) return {}
     const proposed = columns.map((item) => item.field === field ? column : item)
     const budget = new DisplayPageBudget()
-    const page = displayPage(proposed, result.rows, query.lookup, undefined, query.fields, budget)
+    const page = displayPage(proposed, result.rows, undefined, query.fields, budget)
     const error = displayPageIssue(proposed, page, field)
     if (error) return { error }
     if (column.hidden) return { hint: "此列已隐藏，显示后可查看命中数。" }
@@ -36,7 +36,7 @@ export function previewDisplayRules(
     if (!rows.length) return { counts }
     // Diagnostics may use only what remains after the actual whole-page rendering.
     const single = { field, displayPlan: { version: 1 as const, rules: [target] } }
-    const matches = displayPage([single], rows, query.lookup, undefined, query.fields, budget).get(field)
+    const matches = displayPage([single], rows, undefined, query.fields, budget).get(field)
     if (!matches || matches.some((item) => item.kind === "error")) {
         return { counts, hint: "本页处理量较大，未检查前序规则重叠。" }
     }

@@ -1,5 +1,6 @@
 import { displayRuleId } from "./workspace-blocks/display-plan.js"
 import { z } from "zod"
+import { taskReceiptSchema } from "./workspace-memory.js"
 import { uuidSchema } from "./identifiers.js"
 import { transformLimits } from "./browser-transform.js"
 import { transformReadSchema } from "./transform-access.js"
@@ -19,6 +20,7 @@ const transformChanges = z.array(transformChangeSchema).min(1).max(transformLimi
 export const createWorkspaceSchema = z.union([
     workspaceDocumentSchema,
     z.strictObject({ document: workspaceDocumentSchema, initialDocument: workspaceDocumentSchema }),
+    z.strictObject({ document: workspaceDocumentSchema, initialDocument: workspaceDocumentSchema.optional(), taskReceipt: taskReceiptSchema }),
     z.strictObject({ document: workspaceDocumentSchema, initialDocument: workspaceDocumentSchema.optional(),
         transformChanges: transformChanges.refine((items) => items[0]?.action === "apply") }),
 ])
@@ -47,7 +49,8 @@ export const displayChangesSchema = z.strictObject({
 export type DisplayChanges = z.infer<typeof displayChangesSchema>
 export const updateWorkspaceSchema = z.union([
     z.strictObject({ revision, document: workspaceDocumentSchema, displayChanges: displayChangesSchema.optional(),
-        transformChanges: transformChanges.optional() }),
+        transformChanges: transformChanges.optional(), taskReceipt: taskReceiptSchema.optional() })
+        .refine(input => !input.taskReceipt || !input.transformChanges),
     workspaceHistoryRequestSchema,
 ])
 export const queryWorkspaceSchema = componentRequest.extend({ revision })

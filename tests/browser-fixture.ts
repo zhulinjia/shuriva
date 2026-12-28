@@ -9,11 +9,17 @@ import { randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import Database from "better-sqlite3"
 import { hash } from "argon2"
+import { MetadataStore } from "../server/datasources/metadata-store.js"
+import { emptyDatasourcePreferences } from "../shared/datasource-metadata.js"
+import { testAccess } from "./fixtures/native-query.js"
 import { createApp } from "../server/app.js"
 import { createStorage } from "../server/storage.js"
 import { fixtureServiceId, seedModelService } from "./fixtures/model-service.js"
 import { AiSettingsStore } from "../server/ai/config-store.js"
 import { relatedStep } from "./fixtures/related-assistant.js"
+import { browserReply } from "./fixtures/browser-replies.js"
+import { followupStep } from "./fixtures/followup-assistant.js"
+import { fixtureDelivery, fixtureReview, type ReviewContext } from "./fixtures/workspace-review.js"
 import { analyticsStep } from "./fixtures/analytics-assistant.js"
 import { orderPeriodModel, seedPeriodOrders } from "./fixtures/order-periods.js"
 import { chatToolReply } from "./fixtures/chat-tool-reply.js"
@@ -32,6 +38,7 @@ else delete process.env.SHURIVA_BROWSER_TRANSFORMS_AI
 const dir = resolve(process.env.SHURIVA_BROWSER_FIXTURE_DIR)
 // Time rules are resolved on the server. Keep these isolated charts on the same test calendar as their pages.
 const scenario = process.env.SHURIVA_BROWSER_SCENARIO
+const reply = browserReply(scenario)
 const periodModel = scenario === "order-periods.browser.js" ? orderPeriodModel() : undefined
 if (periodModel || scenario === "chart-workflow.browser.js" || scenario === "chart-settings.browser.js" || scenario === "chart-analysis.browser.js") {
     mock.timers.enable({ apis: ["Date"], now: new Date(scenario === "chart-workflow.browser.js" ? "2025-01-09T12:00:00" : "2026-05-03T12:00:00") })
@@ -85,6 +92,9 @@ if (!ordersDb.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'orders'").get()
 }
 if (process.env.SHURIVA_BROWSER_SCENARIO === "assistant-subview.browser.js") {
     ordersDb.exec("UPDATE orders SET placed_day = '2026-06-09' WHERE id = 10")
+}
+if (scenario === "field-inspection.browser.js") {
+    ordersDb.exec("UPDATE orders SET status = CASE WHEN status = 'open' THEN 'pending' ELSE 'fulfilled' END")
 }
 seedStoreOrders(ordersDb)
 if (periodModel) seedPeriodOrders(ordersDb)
@@ -211,30 +221,34 @@ const provider = createServer((request, response) => {
                 .end(JSON.stringify({ error: { message: "Test model not found" } }))
             return
         }
-        const context = JSON.parse(input.messages[1]!.content) as {
+        const context = JSON.parse(input.messages[1]!.content) as ReviewContext & {
             purpose?: string
-            toolCatalog?: { name: string }[]
-            targets?: { index: number; table: string; field?: string }[]
+            failedCheck?: { path?: (string | number)[] }
+            surface: "create" | "edit"
+            toolCatalog?: { name: string; parameters?: { required?: string[] } }[]
+            targets?: { index: number; table: string; field?: string; preserveDescription?: boolean }[]
+            values?: { index: number; value: string | number | boolean }[]
             transformTargets?: { title: string; fields: { name: string; ref: string }[] }[]
             inputs?: { name: string }[]
             diagnostic?: string
             recentEdits?: { id: string; change: string }[][]
             focus?: { ownerId: string; part: string }
-            invalidPlan?: string
             groups?: { fields: { field: string; ref: string }[] }[]
             instruction: string
             dialogue?: { user?: string; assistant?: string; draft?: boolean }[]
-            goal?: string
+            attention?: { sourceId: string; tableName: string }
             sources: { id: string; name: string }[]
-            clarification?: string
+            queries?: { id: string; sql?: string; parameters?: Record<string, unknown> }[]
             targetComponentId?: string
+            inspectionTargets?: { componentId: string; field: string; targetRef?: string; canInspect: boolean }[]
             componentScope?: { targetComponentId: string }
             current?: boolean
             page?: { tool: string; args: unknown }
             selection?: { tableName: string }
             choices?: { label: string }[]
             reuse?: { tool: string; ref: string }
-            repair?: unknown
+            revision?: number
+            editable?: unknown[][]
             results: {
                 ref: string
                 tool: string
@@ -242,9 +256,39 @@ const provider = createServer((request, response) => {
             }[]
         }
         if (context.purpose === "source_descriptions") {
-            const descriptions = context.targets?.map(({ index, table, field }) => ({ index, text: "验收说明 " + (field ?? table) }))
+            const descriptions = context.targets?.map(({ index, table, field, preserveDescription }) => {
+                const description = { index, text: "验收说明 " + (field ?? table) }
+                if (!field) return description
+                // The order probe scenario needs one unambiguous field. The wide-file scenario
+                // changes its uncertain field on reanalysis to exercise both access transitions.
+                const uncertain = scenario === "field-inspection.browser.js"
+                    ? field !== "status"
+                    : field === (preserveDescription ? "attr_40" : "attr_0")
+                const analysis = field === "email"
+                    ? { sensitivity: "sensitive", businessRole: "联系邮箱", reason: "个人联系方式" }
+                    : uncertain
+                        ? { sensitivity: "uncertain", businessRole: "其他属性", reason: "含义不清" }
+                        : { sensitivity: "normal", businessRole: "业务属性", reason: "普通信息" }
+                const dictionary = scenario === "source-dictionary.browser.js" && table === "payments" && field === "state" ||
+                    scenario === "field-inspection.browser.js" && table === "orders" && field === "status"
+                return { ...description, analysis: { ...analysis, dictionary } }
+            })
             response.writeHead(200, { "content-type": "application/json" })
             response.end(JSON.stringify(chatToolReply({ descriptions }, "fill_descriptions")))
+            return
+        }
+        if (context.purpose === "source_dictionary" && scenario === "source-dictionary.browser.js") {
+            const mappings = context.values?.map(({ index, value }) => value === "PAID"
+                ? { index, label: "支付成功", color: "green" } : { index, label: "支付失败", color: "red" })
+            response.writeHead(200, { "content-type": "application/json" })
+            response.end(JSON.stringify(chatToolReply({ mappings }, "fill_dictionary")))
+            return
+        }
+        if (context.purpose === "source_dictionary" && scenario === "field-inspection.browser.js") {
+            // Leave the recommended field unfilled until the user requests a translation in the workspace.
+            const mappings = context.values?.map(({ index }) => ({ index, label: null }))
+            response.writeHead(200, { "content-type": "application/json" })
+            response.end(JSON.stringify(chatToolReply({ mappings }, "fill_dictionary")))
             return
         }
         if (context.purpose === "connection_test") {
@@ -254,6 +298,11 @@ const provider = createServer((request, response) => {
         }
         generationRequests++
         if (periodModel) {
+            if (context.instruction.includes("工时") && context.purpose === "edit_plan") {
+                const stats = context.queries?.find(q => q.id === "stats")
+                if (stats?.sql !== "SELECT COUNT(id) AS paid_order_total FROM commerce_orders WHERE status = :p0" ||
+                    stats.parameters?.p0 !== "paid") throw new Error("The saved query definition was lost across tables")
+            }
             const reply = periodModel.reply(context, body)
             response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply))
             return
@@ -262,7 +311,16 @@ const provider = createServer((request, response) => {
             response.writeHead(503).end()
             return
         }
+        const lookup = ["请我选择", "按付款日选表", "确认当前表", "查看选定表的字段", "查下数据表结构", "再看下一页", "列出这些表", "介绍当前工作台", "重复读取记录结构", "核对本页统计口径"]
+            .includes(context.instruction)
         const step = (action: unknown) => {
+            if (context.toolCatalog?.some(t => t.parameters?.required?.includes("delivery")) &&
+                action && typeof action === "object" && "args" in action && action.args && typeof action.args === "object" &&
+                !("delivery" in action.args)) {
+                const standalone = ["另外创建客户目录", "有哪些等待充值的人", "打开订单流水明细"].includes(context.instruction)
+                const goal = lookup ? "answer" : standalone ? "create" : context.surface
+                action = { ...action, args: { ...action.args, delivery: fixtureDelivery(scenario, context.instruction, goal) } }
+            }
             response.writeHead(200, { "content-type": "application/json" })
             response.end(JSON.stringify(chatToolReply(action, "assistant_step")))
         }
@@ -275,6 +333,32 @@ const provider = createServer((request, response) => {
             }
             return step({ kind: "call", tool, args })
         }
+        if (context.purpose === "explain_failure") {
+            if (context.toolCatalog?.length || context.results || context.queries || context.editable ||
+                body.includes("fixture-rejected-candidate-never-replay")) throw new Error("Failure explanation received extra context")
+            const text = context.failedCheck?.path?.includes("title")
+                ? "我已查看记录结构，但生成的标题未通过检查，尚未生成预览。可以指定标题后再试。"
+                : "我没有生成通过检查的方案。可以缩小范围后重试。"
+            return step({ kind: "finish", blocks: [{ kind: "explanation", text }] })
+        }
+        if (context.purpose === "review_delivery") return call("review_delivery", fixtureReview(context))
+        if (scenario === "assistant-followup.browser.js") {
+            // Preserve the exact declaration choice on both metadata and edit calls.
+            return response.writeHead(200, { "content-type": "application/json" })
+                .end(JSON.stringify(chatToolReply(followupStep(context), "assistant_step")))
+        }
+        if (reply) {
+            if ("step" in reply) return step(reply.step(context))
+            const next = reply.call(context)
+            return call(next.tool, next.args)
+        }
+        if (scenario === "source-dictionary.browser.js") {
+            const target = context.inspectionTargets?.find(item => item.componentId === "list" && item.field === "state")
+            if (!target?.targetRef) throw new Error("Missing visible field for a dictionary correction")
+            const correction = { scope: "source", current: "支付成功", label: "已到账" }
+            return call("inspect_field", { targetRef: target.targetRef, mode: "distinct", correction,
+                delivery: { goal: "dictionary", requirements: [{ requirement: "更正数据源取值显示" }] } })
+        }
         if (scenario === "assistant-controls.browser.js") {
             const create = "查看订单明细，可以搜索订单号和编号"
             const edit = "再加一个订单状态筛选，保留原来的搜索"
@@ -284,16 +368,17 @@ const provider = createServer((request, response) => {
             }
             const target = { sourceId: context.sources[0]?.id, tableName: "orders" }
             const search = [
-                { field: "reference", intent: "search", label: "搜索订单号" },
-                { field: "id", intent: "search", label: "搜索编号" },
+                { field: "reference", operator: "contains", label: "搜索订单号" },
+                { field: "id", operator: "eq", label: "搜索编号" },
             ]
             if (context.instruction === edit && !context.results.length) return call("describe_workspace", {})
             if (!context.results.some(item => item.tool === "describe_dataset")) return call("describe_dataset", target)
             if (context.instruction === create) {
-                return call("query_dataset", {
-                    ...target, mode: "rows", fields: ["id", "reference", "status"], title: "订单明细",
-                    orderBy: { field: "id", direction: "asc" }, limit: 20, controls: search,
-                })
+                return call("propose_workspace", { mode: "create", presentation: "live", candidate: {
+                    version: 2, title: "订单明细",
+                    queries: [{ id: "orders", datasourceId: target.sourceId, sql: "SELECT id, reference, status FROM orders ORDER BY id", limit: 20 }],
+                    components: [{ type: "table", id: "list", title: "订单明细", queryId: "orders", controls: search }],
+                } })
             }
             if (context.instruction !== edit || !context.dialogue?.some(turn => turn.user === create && turn.draft)) {
                 throw new Error("Expected the order search request in the editor")
@@ -304,7 +389,7 @@ const provider = createServer((request, response) => {
                         controls: [
                             { field: "reference", operator: "contains", label: "搜索订单号" },
                             { field: "id", operator: "eq", label: "搜索编号" },
-                            { field: "status", intent: "filter", label: "订单状态" },
+                            { field: "status", operator: "eq", label: "订单状态" },
                         ],
                     },
                 }] },
@@ -331,7 +416,7 @@ const provider = createServer((request, response) => {
                     if (!count) return call("plan_workspace", { actions: [{ kind: "other" }] })
                     transformSteps.push("plan")
                     transformCase = "trend"
-                    return call("plan_transform", { targetRef: count.ref, scope: "value", output: "number" })
+                    return call("plan_transform", { requirement: context.instruction, targetRef: count.ref, scope: "value", output: "number" })
                 }
                 const fields = context.transformTargets?.find((t) => t.title === "验收列表")?.fields
                 const target = fields?.find((field) => field.name === "name")
@@ -341,7 +426,7 @@ const provider = createServer((request, response) => {
                     : context.instruction.includes("多个函数") ? "entry"
                     : context.instruction.includes("星号") ? "syntax" : context.instruction.includes("首字") ? "runtime"
                     : context.instruction.includes("末尾") ? "repeat" : "valid"
-                return call("plan_transform", { targetRef: target.ref, scope: transformCase === "valid" ? "row" : "value", output: "text" })
+                return call("plan_transform", { requirement: context.instruction, targetRef: target.ref, scope: transformCase === "valid" ? "row" : "value", output: "text" })
             }
             if (context.purpose === "write_transform") {
                 const expected = transformCase === "trend" ? ["total"] : transformCase === "valid" ? ["name", "id", "status"] : ["name"]
@@ -393,8 +478,19 @@ const provider = createServer((request, response) => {
             return call("name_fields", { labels: context.groups?.flatMap(({ fields }) =>
                 fields.map(({ field, ref }) => ({ ref, label: names[field] }))) })
         }
-        if (context.purpose === "edit_plan") {
+        // A metadata-only answer must not submit a workspace editing plan.
+        if (context.purpose === "edit_plan" && !lookup) {
             const plan = (...actions: object[]) => call("plan_workspace", { actions })
+            if (scenario === "record-reuse.browser.js") {
+                if (/Alpha|Beta|内部备注组|private-condition|private-result/.test(JSON.stringify(context))) throw new Error("Record details reached the planner")
+                if (context.instruction === "复制工单") return plan({ kind: "copy", targetId: "tickets" })
+                const edit = context.instruction === "把编号放到副标题"
+                    ? { kind: "place", field: "id", area: "subtitle" }
+                    : { kind: "borrow", sourceId: "contacts", fields: [
+                        { from: "customer", to: "name" }, { from: "id", to: "id" }, { from: "status", to: "status" },
+                    ] }
+                return plan({ kind: "recordEdit", targetId: "tickets", edit })
+            }
             if (context.componentScope && context.instruction === "改名为指定明细") {
                 return plan({ kind: "rename", targetId: context.componentScope.targetComponentId, title: "指定明细" })
             }
@@ -404,14 +500,13 @@ const provider = createServer((request, response) => {
             }
             if (context.focus?.ownerId === detail.targetId && context.focus.part === "subview") {
                 if (context.instruction === "里面的列表数据字段要用中文显示") {
-                    if (context.invalidPlan !== "subview_scope") return plan({ kind: "labelFields", scope: "charts", language: "zh" })
                     return plan({ ...detail, language: "zh" })
                 }
                 if (context.instruction === "把单号放第一列") {
                     return plan({ ...detail, columns: [{ field: "reference", order: 0, width: 210 }] })
                 }
                 if (context.instruction === "改页面原列表的名称") {
-                    return call("plan_workspace", { leaveSubview: true, actions: [{ kind: "rename", targetId: "mainList", title: "修改前确认" }] })
+                    return call("plan_workspace", { actions: [{ kind: "rename", targetId: "mainList", title: "修改前确认" }] })
                 }
             }
             switch (context.instruction) {
@@ -444,7 +539,7 @@ const provider = createServer((request, response) => {
                 case "用中文标题、状态标签和日期":
                 case "单号改名": return plan({ kind: "update", targetId: "list", aspect: "columns" })
                 case "按最新关系重新绑定到推荐人": return plan({ kind: "update", targetId: "payments", aspect: "binding" })
-                case "只看累计充值超过 1000 元的人": return plan({ kind: "update", targetId: "people", aspect: "query", queryChanges: { having: true } })
+                case "只看累计充值超过 1000 元的人": return plan({ kind: "update", targetId: "people", aspect: "query" })
                 case "修改工作台标题":
                 case "修改标题": return plan({ kind: "workspace", aspect: "title" })
                 case "增加图表": return plan({ kind: "add", outputs: ["bar"] })
@@ -475,13 +570,17 @@ const provider = createServer((request, response) => {
         if (context.instruction === "付款日") {
             return step({ kind: "finish", blocks: [{ kind: "question", text: "需要多长时间范围？", options: [] }] })
         }
-        if (context.instruction === "最近一周" && context.clarification === "付款日") {
+        if (context.instruction === "最近一周" && context.dialogue?.some(exchange => exchange.user === "付款日")) {
             return step({ kind: "finish", blocks: [{ kind: "text", text: "已收到日期范围。", refs: [] }] })
         }
         if (context.instruction === "打开订单流水明细") {
             const target = { sourceId: context.sources[0]?.id, tableName: "orders" }
             if (!latest) return call("describe_dataset", target)
-            return call("query_dataset", { ...target, mode: "rows", fields: ["reference", "status", "placed_day"], title: "流水明细" })
+            return call("propose_workspace", { mode: "create", presentation: "live", candidate: {
+                version: 2, title: "流水明细",
+                queries: [{ id: "flow", datasourceId: target.sourceId, sql: "SELECT reference, status, placed_day FROM orders" }],
+                components: [{ type: "table", id: "list", title: "流水明细", queryId: "flow" }],
+            } })
         }
         if (context.instruction === "用中文标题、状态标签和日期" || context.instruction === "单号改名") {
             if (latest?.tool === "propose_workspace") throw new Error("Live edit should be delivered directly")
@@ -497,24 +596,33 @@ const provider = createServer((request, response) => {
             })
         }
         if (context.instruction === "查找未命中的记录列表") {
-            if (!context.selection) return call("list_datasets", { search: "未命中的业务术语" })
-            if (!latest) return call("describe_dataset", context.selection)
-            return call("query_dataset", { ...context.selection, mode: "rows", fields: ["id"], title: "已确认的记录列表" })
+            if (!context.attention) {
+                if (!latest) return call("list_datasets", { search: "未命中的业务术语" })
+                if (context.results.length === 1) return call("list_datasets", {})
+                return step({ kind: "finish", blocks: [{ kind: "evidence", ref: latest.ref },
+                    { kind: "question", text: "要使用目录中的哪张表？" }] })
+            }
+            if (!latest) return call("describe_dataset", context.attention)
+            return call("propose_workspace", { mode: "create", presentation: "live", candidate: {
+                version: 2, title: "已确认的记录列表",
+                queries: [{ id: "records", datasourceId: context.sources[0]?.id, sql: "SELECT id FROM records" }],
+                components: [{ type: "table", id: "list", title: "已确认的记录列表", queryId: "records" }],
+            } })
         }
         if (context.instruction === "重复读取记录结构") {
             return call("describe_dataset", { sourceId: context.sources[0]?.id, tableName: "records" })
         }
         if (context.instruction === "用半页展示记录明细") {
             if (!latest) return call("describe_dataset", { tableName: "records" })
-            if (body.includes("repair_workspace")) {
-                if (!body.includes("components.0.layout.width") || body.includes("private-invalid-width")) {
+            if (context.editable) {
+                if (context.editable[0]?.join(".") !== "candidate.components.0.layout.width" || body.includes("private-invalid-width")) {
                     throw new Error("Unexpected correction disclosure")
                 }
-                return call("repair_workspace", { fix1: "half" })
+                return call("repair_proposal", { revision: context.revision, edits: [{ path: context.editable[0], op: "set", value: "half" }] })
             }
             return propose({
-                version: 2, queries: [{ table: "records", fields: ["name"] }],
-                components: [{ type: "table", title: "记录明细", layout: { width: "private-invalid-width" } }],
+                version: 2, title: "记录明细", queries: [{ id: "records", datasourceId: context.sources[0]?.id, sql: "SELECT name FROM records" }],
+                components: [{ type: "table", id: "list", queryId: "records", title: "记录明细", layout: { width: "private-invalid-width" } }],
             })
         }
         if (context.instruction === "尝试补齐记录标题" || context.instruction === "连续缺少记录标题") {
@@ -524,21 +632,20 @@ const provider = createServer((request, response) => {
             const mismatch = () => step({ kind: "finish", blocks: [{ kind: "text", text: "修正协议不符合预期。", refs: [] }] })
             if (body.includes(marker)) return mismatch()
             if (latest?.tool === "propose_workspace") {
-                if (latest.ref !== "r4") return mismatch()
+                if (!latest.ref) return mismatch()
                 return step({ kind: "finish", blocks: [{ kind: "draft", ref: latest.ref }] })
             }
-            if (!latest && !context.repair) return call("describe_dataset", { sourceId: datasourceId, tableName: "records" })
+            if (!latest && !context.editable) return call("describe_dataset", { sourceId: datasourceId, tableName: "records" })
             const candidate = {
                 version: 2, title: "",
-                queries: [{ id: "records", datasourceId, table: "records", fields: ["id", "name"], limit: 3 }],
+                queries: [{ id: "records", datasourceId, sql: "SELECT id, name FROM records", limit: 3 }],
                 components: [{ id: "list", title: "记录明细", type: "table", queryId: "records" }],
             }
-            if (!context.repair) return propose({ ...candidate, description: marker })
-            const expected = { mode: "create", issues: [{ code: "invalid_document", path: ["title"] }] }
-            if (!isDeepStrictEqual(context.repair, expected)) return mismatch()
-            return propose(context.instruction === "尝试补齐记录标题"
-                ? { ...candidate, title: "已修正的记录工作台" }
-                : { ...candidate, description: marker + "-second" })
+            if (!context.editable) return propose({ ...candidate, description: context.instruction === "连续缺少记录标题" ? marker : "本轮记录说明" })
+            if (!isDeepStrictEqual(context.editable[0], ["candidate", "title"])) return mismatch()
+            return call("repair_proposal", { revision: context.revision, edits: [{
+                path: context.editable[0], op: "set", value: context.instruction === "尝试补齐记录标题" ? "已修正的记录工作台" : "",
+            }] })
         }
         if (context.instruction === "请我选择" || context.instruction === "按付款日选表") {
             if (!latest) return call("list_datasets", {})
@@ -558,7 +665,7 @@ const provider = createServer((request, response) => {
                 kind: "question", text: "要按什么排序？", options: [{ label: "按编号" }, { label: "按名称" }],
             }] })
         }
-        if (context.instruction === "按字段编号" && context.selection && context.choices?.length === 2) {
+        if (context.instruction === "按字段编号" && context.selection && context.dialogue?.some(t => t.assistant?.includes("按编号"))) {
             return step({ kind: "finish", blocks: [{ kind: "text", text: "已收到选定对象。", refs: [] }] })
         }
         if (context.instruction === "确认当前表" && context.selection) {
@@ -567,12 +674,14 @@ const provider = createServer((request, response) => {
                 kind: "question", text: "是否继续？", options: [{ label: "当前表", ref: latest.ref + ":0" }],
             }] })
         }
-        if (context.instruction === "查看选定表的字段" && context.selection) {
-            if (!latest) return call("describe_dataset", context.selection)
+        if (context.instruction === "查看选定表的字段" && (context.selection || context.attention)) {
+            if (!latest) return call("describe_dataset", context.selection ?? context.attention)
             return step({ kind: "finish", blocks: [{ kind: "evidence", ref: latest.ref }] })
         }
-        if (context.instruction === "再看下一页" && context.page) {
-            if (!latest) return call(context.page.tool, context.page.args)
+        if (context.instruction === "再看下一页") {
+            if (!latest) return context.selection
+                ? call("describe_dataset", { ...context.selection, cursor: 40 })
+                : call("list_datasets", { cursor: 20 })
             return step({ kind: "finish", blocks: [{ kind: "evidence", ref: latest.ref }] })
         }
         if (context.instruction === "列出这些表" && context.sources.length) {
@@ -597,14 +706,14 @@ const provider = createServer((request, response) => {
                 ] })
             }
             const queries = requests.map(({ id, source, fields }) => ({
-                id, fields, table: id, datasourceId: context.sources.find(({ name }) => name === source)?.id, limit: 3,
+                id, sql: "SELECT " + fields.join(", ") + " FROM " + id, datasourceId: context.sources.find(({ name }) => name === source)?.id, limit: 3,
             }))
             const next = queries[described.length]
-            if (next) return call("describe_dataset", { sourceId: next.datasourceId, tableName: next.table })
-            return propose({
+            if (next) return call("describe_dataset", { sourceId: next.datasourceId, tableName: next.id })
+            return call("propose_workspace", { mode: "create", followUp: true, ...(separate && { independent: true }), candidate: {
                 version: 2, title: separate ? "客户目录" : "记录和客户", queries,
                 components: requests.map(({ id, title }) => ({ id, title, type: "table", queryId: id })),
-            }, "create")
+            } })
         }
         if (latest?.tool === "propose_workspace") {
             step({ kind: "finish", blocks: [{ kind: "draft", ref: latest.ref }] })
@@ -646,9 +755,8 @@ const provider = createServer((request, response) => {
         if (context.current && context.instruction === "增加图表") {
             propose({ operations: [
                 { type: "query.add", query: {
-                    id: "status_totals", datasourceId, table: "records", fields: ["status", "total"], limit: 20,
-                    groupBy: ["status"], aggregates: [{ fn: "count", field: "id", as: "total" }],
-                    orderBy: { field: "status", direction: "asc" },
+                    id: "status_totals", datasourceId, limit: 20,
+                    sql: "SELECT status, COUNT(id) AS total FROM records GROUP BY status ORDER BY status",
                 } },
                 { type: "component.add", component: {
                     id: "chart", type: "chart", chartType: "bar", title: "各状态记录数",
@@ -658,13 +766,12 @@ const provider = createServer((request, response) => {
             return
         }
         if (context.instruction.includes("文件订单")) {
-            const relation = described[0]?.data.relations?.find((item) => item.fromTable === "订单" && item.toTable === "客户")
             const document = {
                 version: 2,
                 title: "文件订单工作台",
                 queries: [{
-                    id: "orders", datasourceId, table: "订单", fields: ["订单号", "金额", "客户名称"],
-                    lookup: { relationId: relation?.id, fields: [{ field: "姓名", as: "客户名称" }] },
+                    id: "orders", datasourceId,
+                    sql: 'SELECT o."订单号", o."金额", c."姓名" AS "客户名称" FROM "订单" o LEFT JOIN "客户" c ON o."客户编号" = c."客户编码"',
                     limit: 20,
                 }],
                 components: [
@@ -676,7 +783,10 @@ const provider = createServer((request, response) => {
             return
         }
         if (context.instruction.includes("门店订单")) {
-            call("propose_workspace", { mode: "create", candidate: storeOrderWorkspace(datasourceId),
+            call("propose_workspace", { mode: "create", candidate: {
+                ...storeOrderWorkspace(datasourceId),
+                queries: [{ id: "orders", datasourceId, sql: "SELECT id, store, status FROM store_orders ORDER BY id", limit: 20 }],
+            },
             })
             return
         }
@@ -689,9 +799,9 @@ const provider = createServer((request, response) => {
                 version: 2,
                 title: "订单统计工作台",
                 queries: [{
-                    id: "orders", datasourceId, table: "orders", fields: ["id", "reference", "status", "placed_day"],
-                    orderBy: { field: "id", direction: "asc" }, limit: 5,
-                    filters: [{ field: "visible", operator: "eq", value: 1 }],
+                    id: "orders", datasourceId, limit: 5,
+                    sql: "SELECT id, reference, status, placed_day FROM orders WHERE visible = :visible ORDER BY id",
+                    parameters: { visible: 1 },
                 }],
                 components: [
                     { type: "count", id: "total", title: "订单总数", queryId: "orders", pageFilters },
@@ -721,9 +831,7 @@ const provider = createServer((request, response) => {
                 queries: [{
                     id: "records",
                     datasourceId,
-                    table: "records",
-                    fields: ["id", "name", "status"],
-                    orderBy: { field: "id", direction: "asc" },
+                    sql: "SELECT id, name, status FROM records ORDER BY id",
                     limit: 2,
                 }],
                 components: [
@@ -761,9 +869,7 @@ const provider = createServer((request, response) => {
                 {
                     id: "records",
                     datasourceId,
-                    table: "records",
-                    fields: ["id", "name", "status"],
-                    filters: [],
+                    sql: "SELECT id, name, status FROM records ORDER BY id",
                     limit: 2,
                 },
             ],
@@ -775,10 +881,18 @@ const provider = createServer((request, response) => {
 await listenForBrowser(options => once(provider.listen(options), "listening"))
 const address = provider.address()
 if (!address || typeof address === "string") throw new Error("Provider failed to listen")
-if (!storage.db.prepare("SELECT id FROM datasources WHERE name = ?").get("验收测试库"))
-    storage.db
-        .prepare("INSERT INTO datasources(id, name, engine, encrypted_config, created_at) VALUES (?, ?, 'sqlite', ?, ?)")
-        .run(randomUUID(), "验收测试库", storage.seal({ path }), new Date().toISOString())
+if (!storage.db.prepare("SELECT id FROM datasources WHERE name = ?").get("验收测试库")) {
+    const id = randomUUID()
+    storage.db.prepare("INSERT INTO datasources(id, name, engine, encrypted_config, created_at) VALUES (?, ?, 'sqlite', ?, ?)")
+        .run(id, "验收测试库", storage.seal({ path }), new Date().toISOString())
+    const db = new Database(path, { readonly: true, fileMustExist: true })
+    try {
+        const names = db.prepare<[], { name: string }>("SELECT name FROM sqlite_schema WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'").all()
+        const fields = db.prepare<[string], { name: string }>("SELECT name FROM pragma_table_xinfo(?) WHERE hidden <> 1")
+        const tables = names.map(({ name }) => ({ name, columns: fields.all(name) }))
+        new MetadataStore(storage).save(id, { ...emptyDatasourcePreferences(), access: testAccess(tables) })
+    } finally { db.close() }
+}
 const configuredAi = new AiSettingsStore(storage).read().profiles[fixtureServiceId]
 if (
     !configuredAi ||

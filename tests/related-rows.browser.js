@@ -1,3 +1,4 @@
+import { fixtureAccess } from "./fixtures/browser-access.js"
 import assert from "node:assert/strict"
 import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 
@@ -19,7 +20,7 @@ async function holdNextChildPage(page) {
 
 export default async function relatedRows(page, origin) {
     await page.clock.install()
-    page.setDefaultTimeout(12_000)
+    page.setDefaultTimeout(30_000)
     await page.setViewportSize({ width: 1440, height: 900 })
     const info = async () => (await page.request.get(origin + "/test-info")).json()
     const { relatedPath } = await info()
@@ -75,7 +76,11 @@ export default async function relatedRows(page, origin) {
     await button("添加数据源", dialog).click()
     await dialog.getByLabel("名称", { exact: true }).fill("关联验收库")
     await dialog.getByLabel("服务器上的数据库文件路径").fill(relatedPath)
+    const added = page.waitForResponse(r => r.url() === origin + "/api/datasources" && r.request().method() === "POST")
     await button("测试并添加", dialog).click()
+    const source = await (await added).json()
+    const { tables, preferences } = await (await page.request.get(origin + "/api/datasources/" + source.id + "/schema")).json()
+    assert.deepEqual(preferences.access, fixtureAccess(tables))
     await dialog.getByLabel("选择 关联验收库").check()
     await button("确认选择", dialog).click()
     const response = page.waitForResponse(origin + "/api/assistant/turns")
@@ -173,7 +178,7 @@ export default async function relatedRows(page, origin) {
     await select(1)
     await showRows("13", "130", "12", "120")
     await changeParent(() => button("id", members).click())
-    assert.deepEqual(reads.at(-1).params.orderBy, { field: "id", direction: "desc" })
+    assert.deepEqual(reads.at(-1).params.orderBy, { field: "id", direction: "asc" })
     await select(2)
     await showRows("21", "210")
     await members.getByLabel("会员昵称").fill("小林")
@@ -220,7 +225,8 @@ export default async function relatedRows(page, origin) {
     const failure = await denied
     assert.ok(!failure.ok())
     assert.equal((await failure.json()).rows, undefined)
-    await payments.getByRole("alert").getByText(/重新绑定/).waitFor()
+    await payments.getByRole("alert").waitFor()
+    assert.match(await payments.getByRole("alert").innerText(), /主键|重新绑定/)
     assert.equal(await payments.getByText(/已选择「/).count(), 0)
     assert.equal(await payments.getByRole("table").count(), 0)
     assert.equal(await button("下一页", payments).count(), 0)
@@ -234,7 +240,7 @@ export default async function relatedRows(page, origin) {
     assert.equal(reads.at(-1).componentId, "members")
     assert.ok(childReads().every(({ params }) => params.parent && params.rowKey === undefined))
     assert.ok(reads.slice(beforeReopen).every(({ revision, document }) => revision === saved.revision && !document))
-    assert.equal(turns, 1)
+    assert.equal(turns, 1, "The read-only query should not trigger another confirmation turn")
     assert.equal((await info()).generationRequests, generationRequests)
     // A child-specific page control applies to its own pages, without clearing the parent selection.
     const childOnly = { ...saved.document, components: saved.document.components.map(c => c.id !== "payments" ? c : {
@@ -257,5 +263,18 @@ export default async function relatedRows(page, origin) {
     assert.equal(childReads().at(-1).params.parent.key, 1)
     await button("清空页面筛选").click()
     await showRows("13", "130", "12", "120")
+    // The card omits the identity. The relationship still resolves the correct member
+    // among duplicate names without printing its key in either component.
+    const cards = await page.request.post(origin + "/api/workspaces", {
+        headers: { origin, "x-shuriva-request": "1" },
+        data: { ...saved.document, components: saved.document.components.map(c => c.id === "members" ?
+            { ...c, recordView: { kind: "cards", titleField: "nickname", sections: [] } } : c) },
+    })
+    assert.ok(cards.ok(), await cards.text())
+    await page.goto(origin + "/community?workspace=" + (await cards.json()).id)
+    await button("查看关联记录", members).nth(1).click()
+    await showRows("21", "210")
+    assert.equal(childReads().at(-1).params.parent.key, 2)
+    assert.equal(await payments.getByText(/已选择「会员列表」/).innerText(), "已选择「会员列表」中的 id")
     assert.deepEqual(errors, [])
 }

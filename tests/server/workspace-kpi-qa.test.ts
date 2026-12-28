@@ -1,7 +1,9 @@
+import { readableField } from "../fixtures/native-query.js"
+import { fixturePrepareRead } from "../fixtures/assistant-input.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { describeForModel, prepareEditor } from "../../server/ai/candidates.js"
+import { describeForModel, prepareEditor } from "../../server/ai/candidate-editor.js"
 import { validateRetainedValues } from "../../server/ai/chart-config.js"
 import { displayScope } from "../../server/ai/display-scope.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
@@ -12,13 +14,21 @@ import { assistantInput, scriptedDraft, toolCall, turnOptions, type MockContext 
 const id = randomUUID()
 const source = {
     getPublic: () => ({ id, name: "独立验收", engine: "sqlite" as const }),
+    prepareRead: fixturePrepareRead,
     isScopeCurrent: () => true,
     describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+        preferences: { ...emptyDatasourcePreferences(), access: { version: 3 as const, tables: [{ name: "orders", columns: ["amount", "qty"].map(readableField) }] } }, warnings: [],
         tables: [{ name: "orders", columns: [{ name: "amount", type: "INTEGER" }, { name: "qty", type: "INTEGER" }] }],
     }),
 }
-const query = { id: "q", datasourceId: id, table: "orders", fields: ["amount", "qty"] }
+const query = {
+    id: "q",
+    datasourceId: id,
+    table: "orders",
+    fields: ["amount", "qty"],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT amount, qty FROM orders",
+}
 const kpi = { target: 913471, baseline: 831257, warning: { operator: "lt", value: 721367 } }
 const privateValues = /913,?471|831,?257|721,?367/
 const metric = { type: "metric", id: "sales", title: "金额", queryId: "q", field: "amount", kpi }
@@ -47,7 +57,7 @@ test("KPI projection hides saved values and a full replacement retains threshold
     const replacement = await scriptedDraft(source, { ...task, instruction: "金额标题改为销售额" }, "replace", context => {
         assert.doesNotMatch(JSON.stringify(context), privateValues)
         const projected = context as typeof visible
-        return { ...projected, components: projected.components.map(c => c.id === "sales" ? { ...c, title: "销售额" } : c) }
+        return { ...projected, queries: projected.queries.map(({ id }) => ({ id })), components: projected.components.map(c => c.id === "sales" ? { ...c, title: "销售额" } : c) }
     })
     assert.deepEqual(replacement, { ...current, components: [{ ...metric, title: "销售额" }, count, table] })
     assert.deepEqual(current, snapshot)
@@ -68,7 +78,7 @@ test("incremental metric edits retain private settings without sending them thro
         },
     }))
     const [block] = await assistant.turn({
-        ...assistantInput(task), continuation: { previousInstruction: "目标 913,471，基准 831,257，预警 721,367" },
+        ...assistantInput(task),
     }, turnOptions)
     assert.ok(block?.kind === "draft")
     assert.deepEqual(block.document.components, [{ ...metric, kpi: { ...metric.kpi, baseline: 25 } }, count, table])
@@ -96,7 +106,9 @@ test("a misclassified chart analysis can be replanned once into a single verifie
                 aspect: steps === 1 ? "analysis" : "presentation" }] })
         },
         async request() {
-            return toolCall("propose_workspace", { mode: "count", candidate: { title: "笔数", kpi: { baseline: 25 } } })
+            return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [
+                { type: "component.update", componentId: count.id, changes: { kpi: { baseline: 25 } } },
+            ] } })
         },
     }))
     const [block] = await assistant.turn(assistantInput(task), turnOptions)
@@ -163,7 +175,8 @@ test("retained KPI settings stay bound to the original field, source, count filt
     for (const input of changed) {
         const issue = validateRetainedValues(workspaceDocumentSchema.parse(input), current)
         assert.equal(issue?.code, "invalid_binding")
-        assert.equal(issue.repairable, true)
+        assert.equal(issue.diagnostic?.stage, "binding")
+        assert.doesNotMatch(JSON.stringify(issue.diagnostic), privateValues)
         assert.equal(issue.path[2], "kpi")
     }
 })

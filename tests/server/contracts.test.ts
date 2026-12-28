@@ -88,14 +88,14 @@ test("SQLite credentials remain encrypted and query filters are parameterized", 
   })
   assert.equal(blocked.statusCode, 400)
 
-  const query = { ...documentFor(sourceId).queries[0]!, filters: [{ field: "name", operator: "contains", value: "%" }] }
+  const query = { ...documentFor(sourceId).queries[0]!, sql: "SELECT id, name, status FROM records WHERE name = :label", parameters: { label: "100%" } }
   const preview = (payload: object) => app.inject({ method: "POST", url: "/api/workspaces/preview", headers: { ...WRITE_HEADERS, cookie }, payload })
   assert.equal((await preview(query)).statusCode, 400)
   const filtered = await preview(tablePreview(query))
   assert.equal(filtered.statusCode, 200)
   assert.deepEqual(filtered.json().rows.map((row: { name: string }) => row.name), ["100%"])
 
-  const injectedValue = { ...query, filters: [{ field: "name", operator: "eq", value: "' OR 1=1 --" }] }
+  const injectedValue = { ...query, parameters: { label: "' OR 1=1 --" } }
   const result = await preview(tablePreview(injectedValue))
   assert.equal(result.statusCode, 200)
   assert.deepEqual(result.json().rows, [])
@@ -165,9 +165,12 @@ test("query compilation quotes schema-derived identifiers and parameterizes valu
     const source = { ...datasourceInputSchema.parse(input), id }
     const tableName = engine === "mysql" ? "a`b" : 'a"b'
     const fieldName = engine === "mysql" ? "c`d" : 'c"d'
+    const mark = engine === "mysql" ? "`" : '"'
+    const quote = (name: string) => mark + name.replaceAll(mark, mark + mark) + mark
     const query = querySchema.parse({
       id: "q", datasourceId: id, table: tableName, fields: [fieldName],
-      filters: [{ field: fieldName, operator: "eq", value }],
+      operation: { id: "data.query", version: 2 },
+      sql: "SELECT " + quote(fieldName) + " FROM " + quote(tableName) + " WHERE " + quote(fieldName) + " = :value", parameters: { value },
     })
     const compiled = compileQuery(source, query, [{ name: tableName, columns: [{ name: fieldName, type: "text" }] }])
     assert.deepEqual(compiled.parameters, [value])

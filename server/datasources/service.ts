@@ -1,18 +1,20 @@
+import { checkValuePolicy } from "./value-policy.js"
+import type { DictionaryAssessment } from "./dictionary-policy.js"
+import { allExportFields } from "./contracts.js"
 import { describeCompiledQuery } from "./query-details.js"
 import { isApiEngine } from "../../shared/schemas/datasource.js"
 import type { ApiService } from "./api/service.js"
-import { tablePolicy } from "../../shared/schemas/source-access.js"
+import { queryDialect } from "./dialects/sql.js"
 import { relationCheck, suggestRelations } from "./relation-insights.js"
 import { PROFILE_LIMIT, relationCheckSchema, type ProfileRequest, type SuggestedRelation } from "../../shared/schemas/source-insights.js"
 import { requireAnalysis, summarizeField } from "./field-profile.js"
-import { querySchema } from "../../shared/schemas/workspace-query.js"
+import { queryOperation, querySchema } from "../../shared/schemas/workspace-query.js"
 import { datasourceFieldType } from "./field-capabilities.js"
-import { checkAccessConfig, maskResults, restricted } from "./access-policy.js"
+import { checkAccessConfig, guardJoin } from "./access-policy.js"
 import { realpathSync } from "node:fs"
 import type { CreateOperation } from "../create-operation.js"
 import { randomUUID } from "node:crypto"
 import type { DatasourceInput, PublicDatasource } from "../../shared/schemas/datasource.js"
-import { validateBusinessRules } from "./business-metric.js"
 import { compareCatalog, snapshot, tableFingerprint } from "./catalog-diff.js"
 import type { DatasourcePreferences, DatasourceSchema, SchemaRead } from "../../shared/schemas/datasource-metadata.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
@@ -26,12 +28,15 @@ import type { FileSnapshots } from "./files/snapshot.js"
 import { relationExists } from "./metadata.js"
 import type { MetadataStore } from "./metadata-store.js"
 import { compileRead, type ReadOptions } from "./query-read.js"
+import type { InspectionTarget } from "./inspect-field.js"
+import type { SourceDictionaries } from "./source-dictionaries.js"
+import type { DictionaryMapping, DictionaryRequest, SourceDictionary } from "../../shared/schemas/source-dictionary.js"
 
 export type BindingRevisions = ReadonlyMap<string, { snapshot?: number; metadata: number }>
 export { snapshot as sourceSnapshot } from "./catalog-diff.js"
 
 type SourceCatalog = Pick<DatasourceCatalog, keyof DatasourceCatalog>
-type SourceMetadata = Pick<MetadataStore, "read" | "save" | "baseline" | "accept" | "ruleHistory">
+type SourceMetadata = Pick<MetadataStore, "initialize" | "read" | "save" | "baseline" | "accept">
 type SourceSnapshots = Pick<FileSnapshots, "revision" | "remove" | "validateRelations" | "previewRelation" | "close">
 
 export class DatasourceService {
@@ -48,6 +53,7 @@ export class DatasourceService {
         access: DatasourceAccess,
         references: Pick<WorkspaceReferences, "usesDatasource">,
         private readonly remote?: ApiService,
+        private readonly dictionaries?: SourceDictionaries,
     ) {
         this.#catalog = catalog
         this.#metadata = metadata
@@ -68,6 +74,7 @@ export class DatasourceService {
         return !!this.remote && isApiEngine(this.#catalog.getPublic(id)?.engine ?? "")
     }
     getPublic(id: string) { return this.#catalog.getPublic(id) }
+    connectionStamp(id: string) { return this.#catalog.connectionStamp(id) }
     async close() {
         this.remote?.close()
         const drained = this.#snapshots.close()
@@ -94,6 +101,7 @@ export class DatasourceService {
                 const replay = operation?.replay<PublicDatasource>()
                 if (replay) return replay
                 this.#catalog.insert(source)
+                this.#metadata.initialize(source.id, schema.tables)
                 if (!schema.warnings.length) this.#metadata.accept(source.id, snapshot(schema))
                 const saved = { id: source.id, name: source.name, engine: source.engine }
                 return operation?.complete(saved) ?? saved
@@ -111,7 +119,9 @@ export class DatasourceService {
             const fileRevision = source.engine === "file" ? this.#snapshots.revision(id) : undefined
             const schema = await this.#access.describe(source, true, signal)
             this.assertCurrent(id, preferences.revision, fileRevision)
-            return { ...schema, preferences, ...(fileRevision !== undefined && { fileRevision }) }
+            const current = { ...schema, preferences, ...(fileRevision !== undefined && { fileRevision }) }
+            const dictionaries = this.dictionaries?.summaries(source, current)
+            return dictionaries?.length ? { ...current, dictionaries } : current
         } catch (error) {
             if (error instanceof ServiceError) throw error
             throw new ServiceError("unavailable", "Datasource unavailable")
@@ -122,7 +132,9 @@ export class DatasourceService {
         const schema = await this.describe(id, signal)
         const { column } = requireAnalysis(schema, table, field, this.#catalog.requireSource(id).engine)
         const type = datasourceFieldType(column.type, this.#catalog.requireSource(id).engine)
-        const query = querySchema.parse({ id: "profile", datasourceId: id, table, fields: [field], limit: PROFILE_LIMIT })
+        const { quote } = queryDialect(this.#catalog.requireSource(id).engine)
+        const query = querySchema.parse({ id: "profile", datasourceId: id, operation: queryOperation, table,
+            sql: "SELECT " + quote(field) + " FROM " + quote(table), fields: [field], limit: PROFILE_LIMIT })
         const rows = await this.execute(query, "rows", { prepared: { id, schema }, signal })
         this.assertCurrent(id, schema.preferences.revision, schema.fileRevision)
         return summarizeField(rows, field, type === "integer" || type === "number")
@@ -153,8 +165,46 @@ export class DatasourceService {
         const suggestions = suggestRelations(schema, this.#catalog.requireSource(id).engine)
         const tables = schema.tables.map(table => ({ ...table, fingerprint: tableFingerprint(table),
             columns: table.columns.map(({ enumValues: _labels, ...column }) => column) }))
-        return { ...schema, tables, suggestions, ruleHistory: this.#metadata.ruleHistory(id),
+        return { ...schema, tables, suggestions,
             catalog: compareCatalog(schema, this.#metadata.baseline(id)) }
+    }
+
+    private async withDictionary(id: string, input: DictionaryRequest, signal: AbortSignal, write: boolean,
+        run: (dictionaries: SourceDictionaries, source: Datasource, schema: DatasourceSchema) => SourceDictionary) {
+        const dictionaries = this.dictionaries
+        if (!dictionaries || this.apiSource(id)) throw new ServiceError("forbidden", "此来源不支持字段映射。")
+        const schema = await this.describe(id, signal)
+        const current = () => {
+            signal.throwIfAborted()
+            this.assertCurrent(id, input.metadataRevision, input.fileRevision)
+            return run(dictionaries, this.#catalog.requireSource(id), schema)
+        }
+        return write ? this.#catalog.write(current) : current()
+    }
+
+    readDictionary(target: InspectionTarget, signal: AbortSignal) {
+        return this.withDictionary(target.id, target, signal, false,
+            (store, source, schema) => store.read(source, schema, target))
+    }
+
+    dictionaryCurrent(target: InspectionTarget, expected: SourceDictionary) {
+        return this.isScopeCurrent(target.id, target.metadataRevision, target.fileRevision) &&
+            !!this.dictionaries?.isCurrent(target.id, expected)
+    }
+
+    mergeDictionary(target: InspectionTarget, expected: SourceDictionary, additions: DictionaryMapping[], signal: AbortSignal,
+        check: () => void, assessment?: DictionaryAssessment) {
+        return this.withDictionary(target.id, target, signal, true, (store, source, schema) => {
+            check()
+            return store.merge(source, schema, target, expected, additions, assessment)
+        })
+    }
+
+    updateDictionary(id: string, request: DictionaryRequest, signal: AbortSignal, check: () => void) {
+        return this.withDictionary(id, request, signal, !!request.change, (store, source, schema) => {
+            check()
+            return store.manage(source, schema, request)
+        })
     }
 
     async acceptCatalog(id: string, version: string, assertCurrent: () => void) {
@@ -174,7 +224,7 @@ export class DatasourceService {
     policy(id: string) { return this.#metadata.read(id).access }
 
     async updateMetadata(id: string, preferences: DatasourcePreferences, assertCurrent?: () => void,
-        validateSchema?: (schema: DatasourceSchema) => void): Promise<DatasourcePreferences> {
+        validateSchema?: (schema: DatasourceSchema) => void, origin?: "analysis"): Promise<DatasourcePreferences> {
         if (this.apiSource(id)) throw new ServiceError("forbidden", "请在接口设置中修改说明和授权。")
         const schema = await this.describe(id)
         assertCurrent?.()
@@ -183,15 +233,15 @@ export class DatasourceService {
         const changed = preferences.relations.filter((relation) => JSON.stringify(prior.get(relation.id)) !== JSON.stringify(relation))
         if (preferences.revision !== schema.preferences.revision)
             throw new ServiceError("conflict", "数据源说明已在其他页面更新，请重新读取后再保存。")
-        if (!preferences.semantics && schema.preferences.semantics) preferences = { ...preferences, semantics: schema.preferences.semantics }
+        if (origin !== "analysis") checkValuePolicy(schema.preferences, preferences)
         const priorAccess = schema.preferences.access
-        if (!preferences.access && priorAccess) preferences = { ...preferences, access: priorAccess }
-        if (preferences.semantics) validateBusinessRules(schema, preferences, this.#catalog.requireSource(id).engine)
         if (JSON.stringify(preferences.access) !== JSON.stringify(priorAccess)) {
-            checkAccessConfig(preferences.access, schema.tables, this.#catalog.requireSource(id).engine)
+            checkAccessConfig(preferences.access, schema.tables)
         }
         if (schema.fileRevision !== undefined && changed.length) {
-            if (changed.some(r => tablePolicy(priorAccess, r.fromTable) || tablePolicy(priorAccess, r.toTable))) restricted()
+            for (const relation of changed) for (const { from, to } of relation.mappings) {
+                guardJoin(preferences.access, relation.fromTable, from, relation.toTable, to)
+            }
             await this.#snapshots.validateRelations(id, changed)
         }
         return this.#catalog.write(() => {
@@ -208,11 +258,32 @@ export class DatasourceService {
         })
     }
 
+    async prepareRead(query: WorkspaceQuery, signal?: AbortSignal, options: ReadOptions = {}, mode: QueryResultMode = "rows") {
+        if (query.api) throw new ServiceError("invalid_input", "接口查询不使用数据库预检。")
+        return this.withQuery(query, mode, { ...options, signal }, (source, compiled) =>
+            this.checkOutput(source, compiled, mode === "rows" ? query.fields : ["count"], signal))
+    }
+
+    private async checkOutput(source: Datasource, compiled: CompiledQuery, fields: readonly string[], signal?: AbortSignal) {
+        if (!this.#access.prepare) throw new ServiceError("unavailable", "当前数据库驱动不提供只读预检。")
+        const description = await this.#access.prepare(source, compiled, signal)
+        if (description.parameterCount != null && description.parameterCount !== compiled.parameters.length) {
+            throw new ServiceError("invalid_input", "SQL 参数数量与目标数据库要求不一致，请核对参数绑定。", "sql_invalid")
+        }
+        if (description.columns.length !== fields.length ||
+            description.columns.some((column, i) => column.name !== fields[i])) {
+            throw new ServiceError("invalid_input", "目标数据库返回的列名或顺序与查询绑定不一致，请使用明确且唯一的别名。", "sql_invalid")
+        }
+        return description
+    }
+
     async execute(query: WorkspaceQuery, resultMode: QueryResultMode = "rows", options: ReadOptions = {}): Promise<QueryRow[]> {
-        return this.withQuery(query, resultMode, options, async (source, compiled) => {
-            const rows = await this.#access.execute(source, compiled, options.signal)
-            if (compiled.masks) maskResults(rows, compiled.masks)
-            return rows
+        return this.withQuery(query, resultMode, options, async (source, compiled, checkCurrent) => {
+            const fields = resultMode === "rows" ? options[allExportFields] ?? query.fields : ["count"]
+            await this.checkOutput(source, compiled, fields, options.signal)
+            checkCurrent()
+            options.signal?.throwIfAborted()
+            return this.#access.execute(source, compiled, options.signal)
         })
     }
 
@@ -224,7 +295,7 @@ export class DatasourceService {
     }
 
     private async withQuery<T>(query: WorkspaceQuery, resultMode: QueryResultMode, options: ReadOptions,
-        consume: (source: Datasource, compiled: CompiledQuery) => T | Promise<T>, inspect?: (visible: boolean) => void) {
+        consume: (source: Datasource, compiled: CompiledQuery, checkCurrent: () => void) => T | Promise<T>, inspect?: (visible: boolean) => void) {
         if (query.api) throw new ServiceError("forbidden", "接口查询不能通过数据库执行。")
         const preferences = this.#metadata.read(query.datasourceId)
         const source = this.#catalog.requireSource(query.datasourceId)
@@ -242,7 +313,7 @@ export class DatasourceService {
             }
             checkCurrent()
             const compiled = compileRead(source, query, schema, preferences, resultMode, options, inspect)
-            const result = await consume(source, compiled)
+            const result = await consume(source, compiled, checkCurrent)
             checkCurrent()
             return result
         } catch (error) {
@@ -286,7 +357,7 @@ export class DatasourceService {
             throw new ServiceError("unavailable", "文件数据源暂时无法读取。")
         }
         const access = this.policy(id)
-        if (tablePolicy(access, relation.fromTable) || tablePolicy(access, relation.toTable)) restricted()
+        for (const { from, to } of relation.mappings) guardJoin(access, relation.fromTable, from, relation.toTable, to)
         const stats = await this.#snapshots.previewRelation(id, relation)
         if (!this.isScopeCurrent(id, source.revision, revision)) {
             throw new ServiceError("conflict", "文件或表关系已更新，请刷新后重新预览。", "file_source_changed")
@@ -309,6 +380,7 @@ export class DatasourceService {
             }
             if (this.#references.usesDatasource(id)) throw new ServiceError("conflict", "Datasource is used by a workspace")
             if (source.engine === "file") this.#catalog.queueCleanup(id)
+            this.dictionaries?.remove(id)
             this.#catalog.remove(id)
             return source.engine === "file"
         })

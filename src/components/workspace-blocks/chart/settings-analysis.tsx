@@ -16,8 +16,8 @@ export function AnalysisSettings({ chart, query, update }: { chart: Chart; query
         const next = { ...options, ...patch }
         update({ ...chart, analysis: Object.values(next).some((value) => value !== undefined) ? next : undefined })
     }
-    const timed = query.timeBucket?.as === chart.xField && chart.chartType !== "horizontalBar"
-    const op = query.aggregates?.find((a) => a.as === chart.yField)?.fn
+    const timed = query.timeAxis?.as === chart.xField && chart.chartType !== "horizontalBar"
+    const op = query.annotations?.measures?.find((a) => a.as === chart.yField)?.fn
     const additive = isAdditiveAggregate(op)
     const supported = !chart.transforms?.length && !chart.series && !chart.splitBy &&
         ["line", "bar", "area", "horizontalBar"].includes(chart.chartType)

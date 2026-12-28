@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { existsSync, renameSync } from "node:fs"
 import test, { type TestContext } from "node:test"
@@ -10,7 +11,7 @@ import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
 const permission: WriteGrant = {
-    operations: ["update"], columns: ["name"], scope: { field: "status", value: "private-scope" }, maxRows: 1,
+    operations: ["update"], columns: ["name"], maxRows: 1,
 }
 
 async function setup(t: TestContext) {
@@ -33,7 +34,8 @@ async function setup(t: TestContext) {
             assert.match(snapshot, /^[a-f0-9]{64}$/)
             assert.ok(editor)
             assert.ok(Number.isSafeInteger(editor.metadataRevision) && editor.metadataRevision >= 0)
-            assert.deepEqual(editor.columns.slice(0, 3).map(({ name }) => name), ["id", "name", "status"])
+            const granted = (await metadata()).access.tables.find(t => t.name === table.table)!.columns
+            assert.deepEqual(editor.columns.map(({ name }) => name), granted.map(({ name }) => name))
             assert.ok(editor.columns.every(column => column.type.length > 0))
         } else {
             assert.equal(snapshot, undefined)
@@ -154,11 +156,11 @@ test("offline SQL inspection locates an existing grant for revocation without ex
     assert.deepEqual(read(), ["before"])
 })
 
-test("a stale metadata snapshot cannot replace a grant, a field write veto prevents renewal but not revocation", async t => {
+test("a stale metadata snapshot cannot replace a grant, a revoked read grant prevents renewal but not revocation", async t => {
     const { current, request, authorize, revise, read } = await setup(t)
     const { revision } = await authorize()
     const { previous, latest } = await revise({
-        access: { tables: [{ name: "records", columns: [{ name: "name", write: false }] }] },
+        access: { version: 3, tables: [{ name: "records", columns: [readableField("id")] }] },
     })
     const outdated = await request(permission, revision, previous)
     assert.equal(outdated.statusCode, 409, outdated.body)
@@ -243,10 +245,8 @@ for (const change of ["table structure", "SQLite file identity"]) {
         assert.notEqual(renewed.snapshot, snapshot)
         assert.ok(renewed.editor)
         assert.equal(renewed.editor.metadataRevision, metadataRevision)
-        if (change === "table structure") {
-            assert.equal(renewed.editor.columns.length, 4)
-            assert.equal(renewed.editor.columns[3]?.name, "extra")
-        } else assert.deepEqual(renewed.editor.columns, editor.columns)
+        assert.deepEqual(renewed.editor.columns, editor.columns)
+        assert.ok(!renewed.editor.columns.some(column => column.name === "extra"))
         assert.deepEqual(renewed.result, { status: "none", grant: null, revision: null })
         const approved = await post("authorize", { ...request, snapshot: renewed.snapshot })
         assert.equal(approved.statusCode, 200, approved.body)

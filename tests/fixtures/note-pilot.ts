@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto"
+import { testAccess } from "./native-query.js"
 import assert from "node:assert/strict"
 import { mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -8,7 +10,7 @@ import { createApplication } from "../../server/application.js"
 import type { NoteGrant, NotePilot } from "../../server/actions/note-policy.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { createStorage } from "../../server/storage.js"
-import { assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "./assistant-input.js"
+import { assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "./assistant-input.js"
 import { startNotePostgres } from "./note-postgres.js"
 
 export const reference = {
@@ -37,16 +39,18 @@ export async function noteFixture(t: TestContext) {
     const seed = createApplication(storage, { pilot })
     try {
         const { id } = await seed.sources.create({ ...pg.source, name: "试点会员库" })
+        const schema = await seed.sources.describe(id)
+        await seed.sources.updateMetadata(id, { ...schema.preferences, access: testAccess(schema.tables) })
         const grant: NoteGrant = {
             sourceId: id, resourceId: pg.resourceId, table: "members", keyField: "id", noteField: "note",
-            versionField: "version", scopeField: "scope", scopeValue: "enabled", enabled: true, canReadDiff: true,
+            versionField: "version", enabled: true, canReadDiff: true,
             revision: 1, writer: pg.writer, verifier: pg.verifier,
         }
         grants.push(grant)
         const candidate = {
             version: 2, title: "客服备注验收",
-            queries: [{ id: "members", datasourceId: id, table: "members", fields: ["id", "nickname", "note", "version"],
-                orderBy: { field: "id", direction: "asc" } }],
+            queries: [{ id: "members", datasourceId: id, sql: "SELECT id, nickname, note, version FROM members WHERE scope = :state ORDER BY id",
+                parameters: { state: "enabled" } }],
             components: [{ type: "table", id: "people", title: "查看详情", queryId: "members" }],
             actions: [reference],
         }
@@ -64,7 +68,13 @@ export async function noteFixture(t: TestContext) {
                 return toolCall("propose_workspace", { mode: "create", candidate })
             },
         }), { catalog: seed.catalog })
-        const [draft] = await assistant.turn(assistantInput({ instruction: "创建会员工作台，支持修改客服备注", datasourceIds: [id] }), turnOptions)
+        const initial = assistantInput({ instruction: "创建会员工作台，支持修改客服备注", datasourceIds: [id] })
+        const question = assertClarification(await assistant.turn(initial, turnOptions))
+        assert.match(question.text, /enabled/)
+        const [draft] = await assistant.turn({
+            ...initial, instruction: question.options[0]!.label, requestId: randomUUID(),
+            continuation: { choices: question.options, choicesRef: question.choicesRef },
+        }, turnOptions)
         assert.ok(draft?.kind === "draft" && draft.document.version === 2 && draft.document.actions?.length === 1)
         const saved = await seed.workspaces.create(draft.document)
         assert.equal(await pg.receiptCount(), 0)

@@ -1,11 +1,10 @@
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import { PROFILE_LIMIT, type SuggestedRelation } from "../../shared/schemas/source-insights.js"
-import { canRead, fieldPolicy } from "../../shared/schemas/source-access.js"
-import { sensitiveName } from "../../shared/source-sensitivity.js"
-import { effectiveAccess, physicalTable, restricted, rowPredicate } from "./access-policy.js"
+import { fieldPolicy } from "../../shared/schemas/source-access.js"
+import { effectiveAccess, physicalTable, restricted } from "./access-policy.js"
 import { requireAnalysis } from "./field-profile.js"
-import type { CompiledQuery, Datasource, QueryParameter } from "./contracts.js"
+import type { CompiledQuery, Datasource } from "./contracts.js"
 import { sqlDialect } from "./dialects/sql.js"
 import { supportsLookup } from "./query-relations.js"
 
@@ -17,13 +16,13 @@ const key = (r: { fromTable: string; toTable: string; mappings: { from: string; 
 export function suggestRelations(schema: DatasourceSchema, engine: DatasourceEngine) {
     if (schema.warnings.length || engine === "file") return []
     let access
-    try { access = effectiveAccess(schema.preferences.access, schema.tables, engine) }
+    try { access = effectiveAccess(schema.preferences.access, schema.tables) }
     catch { return [] } // The manager must remain usable when an existing policy is stale.
     const rules = new Map(access?.tables.map(rule => [rule.name, rule]))
     const eligible = (table: string, field: string) => {
         const rule = rules.get(table)
         const col = fieldPolicy(rule, field)
-        return canRead(rule, col) && !col?.mask && col?.filter !== false && !sensitiveName(field)
+        return !!col
     }
     const existing = new Set([...schema.preferences.relations, ...schema.tables.flatMap(t => t.relations ?? [])].map(key))
     const targets = new Map<string, { table: DatasourceSchema["tables"][number]; field: string }[]>()
@@ -59,14 +58,9 @@ export function relationCheck(schema: DatasourceSchema, input: SuggestedRelation
     const { target: from } = requireAnalysis(schema, input.fromTable, pair.from, engine)
     const { target: to } = requireAnalysis(schema, input.toTable, pair.to, engine)
     if (from.kind !== "table" || to.kind !== "table" || !supportsLookup(from, to, input, engine)) restricted()
-    const { quote, parameter, selectHint, qualifier } = sqlDialect(source)
-    const parameters: QueryParameter[] = []
-    const bind = (v: QueryParameter) => parameter(parameters.push(v))
-    const left = rowPredicate(schema.preferences.access, from, engine, bind)
-    const right = rowPredicate(schema.preferences.access, to, engine, bind, "t.")
-    // Limit before the join. Put the target policy in ON to retain unmatched source rows.
+    const { quote, selectHint, qualifier } = sqlDialect(source)
     const sql = `SELECT${selectHint} COUNT(*) AS sampled, COUNT(s.k) AS present, COUNT(t.${quote(pair.to)}) AS matched
-        FROM (SELECT ${quote(pair.from)} AS k FROM ${physicalTable(engine, qualifier, from, schema.preferences.access)}${left ? " WHERE " + left : ""} LIMIT ${PROFILE_LIMIT}) s
-        LEFT JOIN ${physicalTable(engine, qualifier, to, schema.preferences.access)} t ON t.${quote(pair.to)}=s.k${right ? " AND " + right : ""}`
-    return { sql, parameters }
+        FROM (SELECT ${quote(pair.from)} AS k FROM ${physicalTable(engine, qualifier, from)} LIMIT ${PROFILE_LIMIT}) s
+        LEFT JOIN ${physicalTable(engine, qualifier, to)} t ON t.${quote(pair.to)}=s.k`
+    return { sql, parameters: [] }
 }

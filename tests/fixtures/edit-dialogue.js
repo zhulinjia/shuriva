@@ -5,7 +5,7 @@ import { isDeepStrictEqual as same } from "node:util"
 export async function checkEditDialogue(initial, send) {
     const line = initial.document.components.find((c) => c.chartType === "line")
     const sum = initial.document.components.find((c) => c.type === "metric" && initial.document.queries
-        .some((q) => q.id === c.queryId && q.aggregates?.some((a) => a.as === c.field && a.fn === "sum")))
+        .some((q) => q.id === c.queryId && q.annotations?.measures?.some((a) => a.as === c.field && a.fn === "sum")))
     if (!line || !sum || !initial.document.components.some((c) => c.chartType === "bar")) throw Error("dialogue seed")
     let current = initial
     let step = 0

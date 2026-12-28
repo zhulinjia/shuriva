@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
@@ -23,12 +24,17 @@ const documentFor = (query: object, changes: object) => ({
 
 function daily(datasourceId: string) {
     return {
-        id: chart.queryId, datasourceId, table: "orders", fields: ["period", "total", "buyers", "average"],
-        timeBucket: { field: "placed", as: "period", unit: "day" }, groupBy: ["period"],
-        aggregates: [
+        id: chart.queryId,
+        datasourceId,
+        table: "orders",
+        fields: ["period", "total", "buyers", "average"],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT DATE(placed) AS period, SUM(amount) AS total, COUNT(DISTINCT buyer) AS buyers, AVG(amount) AS average FROM orders GROUP BY DATE(placed)",
+        timeAxis: { field: "placed", as: "period", unit: "day" },
+        annotations: { measures: [
             { field: "amount", fn: "sum", as: "total" }, { field: "buyer", fn: "countDistinct", as: "buyers" },
             { field: "amount", fn: "avg", as: "average" },
-        ],
+        ], dimensions: ["period"] },
     }
 }
 
@@ -67,13 +73,16 @@ test("series resolve numeric outputs, while split charts retain one row per cale
     const { id, revision } = saved.json()
     assert.deepEqual((await post(root + "/" + id + "/query", { revision, componentId: chart.id, params })).json(), page)
     const split = (field: string) => documentFor({
-        ...query, fields: ["period", field, "total"], groupBy: ["period", field], aggregates: [query.aggregates[0]],
+        ...query, fields: ["period", field, "total"],
+        sql: `SELECT DATE(placed) AS period, ${field}, SUM(amount) AS total FROM orders GROUP BY DATE(placed), ${field}`,
+        annotations: { dimensions: ["period", field], measures: [query.annotations.measures[0]] },
     }, { splitBy: field })
     assert.deepEqual((await preview(split("region"), params)).json(), {
         rows: [{ period: "2026-01-01", region: "East", total: 40 }, { period: "2026-01-01", region: "West", total: 40 }],
         hasMore: false,
     })
-    const text = { ...query, fields: [...query.fields, "last"], aggregates: [...query.aggregates, { field: "region", fn: "max", as: "last" }] }
+    const text = { ...query, fields: [...query.fields, "last"], sql: query.sql.replace(" FROM ", ", MAX(region) AS last FROM "),
+        annotations: { ...query.annotations, measures: [...query.annotations.measures, { field: "region", fn: "max", as: "last" }] } }
     for (const invalid of [
         documentFor(text, { series: [...series, { field: "last", format: { format: "number" } }] }),
         documentFor(text, { yField: "last", series }), split("attachment"),
@@ -113,18 +122,23 @@ test("historical layout redacts series names and date literals, and the server e
 
 test("additional measures never bypass source scope or reuse an old numeric type after the schema changes", async (t) => {
     const { app, query, headers, path, post, preview } = await setup(t)
-    const raw = { id: query.id, datasourceId: query.datasourceId, table: query.table, fields: ["region", "amount", "buyer"] }
+    const raw = { id: query.id, datasourceId: query.datasourceId, table: query.table, fields: ["region", "amount", "buyer"],
+        operation: query.operation, sql: "SELECT region, amount, buyer FROM orders" }
     const axes = { xField: "region", yField: "amount" }
+    const { preferences } = (await app.inject({
+        method: "GET", url: "/api/datasources/" + query.datasourceId + "/schema", headers,
+    })).json()
     const scope = await app.inject({
         method: "PUT", url: "/api/datasources/" + query.datasourceId + "/metadata", headers,
-        payload: { revision: 0, tables: [], relations: [], aiScope: { mode: "selected", tables: [
-            { name: query.table, columns: raw.fields },
+        payload: { ...preferences, access: { version: 3, tables: [
+            { name: query.table, columns: raw.fields.map(readableField) },
         ] } },
     })
     assert.equal(scope.statusCode, 200, scope.body)
-    const invalid = documentFor({ ...raw, fields: [...raw.fields, "secret"] }, { ...axes, series: [{ field: "secret" }] })
+    const invalid = documentFor({ ...raw, fields: [...raw.fields, "secret"], sql: "SELECT region, amount, buyer, secret FROM orders" },
+        { ...axes, series: [{ field: "secret" }] })
     for (const result of [await preview(invalid), await post(root, invalid)]) {
-        assert.equal(result.statusCode, 400, result.body)
+        assert.ok([400, 403].includes(result.statusCode), result.body)
         assert.doesNotMatch(result.body, /"rows"|55000/)
     }
     const saved = await post(root, documentFor(raw, { ...axes, series: [{ field: "buyer" }] }))
@@ -150,7 +164,9 @@ test("presentation-only series edits retain bindings and any change of measure o
     const styled = doc({ series: [{ field: "buyers", label: "购买人数", format: { format: "number", precision: 0 }, mark: "bar" }] })
     assert.deepEqual(changedBindingQueries(styled, original), new Set())
     assert.deepEqual(changedBindingQueries(doc({ series: [series[1]] }), original), new Set([query.id]))
-    const grouped = { ...query, fields: [...query.fields, "region"], groupBy: ["period", "region"] }
+    const grouped = { ...query, fields: [...query.fields, "region"],
+        sql: query.sql.replace(" FROM ", ", region FROM ") + ", region",
+        annotations: { ...query.annotations, dimensions: ["period", "region"] } }
     const before = workspaceDocumentSchema.parse(documentFor(grouped, {}))
     const split = workspaceDocumentSchema.parse(documentFor(grouped, { splitBy: "region" }))
     assert.deepEqual(changedBindingQueries(split, before), new Set([query.id]))

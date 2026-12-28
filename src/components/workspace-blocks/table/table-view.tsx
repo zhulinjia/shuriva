@@ -4,7 +4,6 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { useEventCallback } from "@/components/ui/use-event-callback"
 import type { WorkspaceQuery, WorkspaceTableColumn as Column } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
-import { indexLookupFields } from "../shared/lookup-fields"
 import type { BlockConfig } from "../shared/types"
 import { useTableViewport } from "./use-table-viewport"
 import { largePageCells, useInitialRows } from "./use-initial-rows"
@@ -23,7 +22,7 @@ type TableProps = {
     fields: readonly string[]
     disabledSorts?: readonly string[]
     columns?: readonly Column[]
-    lookup?: WorkspaceQuery["lookup"]
+
     rows: readonly WorkspaceQueryRow[]
     orderBy: WorkspaceQuery["orderBy"]
     onSort?: (order: Sort, additive?: boolean) => void
@@ -140,15 +139,13 @@ const densityClasses = {
 type RowOptions = Pick<TableProps, "columns" | "rows" | "rowKeyField" | "selectedKey" | "rowAction" |
     "leadingCell" | "checked" | "snapshotAt" | "decisions" | "history" | "retained" | "transforms">
 
-type LookupFields = ReturnType<typeof indexLookupFields>
 
 // The selection and action controls update independently of the data cells.
-const RowCells = memo(function RowCells({ row, styleRow, index, visible, lookupFields, decisions, history, styles, copy, snapshotAt }: {
+const RowCells = memo(function RowCells({ row, styleRow, index, visible, decisions, history, styles, copy, snapshotAt }: {
     row: WorkspaceQueryRow
     styleRow: WorkspaceQueryRow
     index: number
     visible: readonly Column[]
-    lookupFields: LookupFields
     decisions?: DisplayPage
     history?: boolean
     snapshotAt?: number
@@ -157,12 +154,12 @@ const RowCells = memo(function RowCells({ row, styleRow, index, visible, lookupF
 }) {
     const values = useMemo(() => visible.map(column => {
         const { field } = column
-        const content = cellContent(row, column, lookupFields, decisions?.get(field)?.[index])
+        const content = cellContent(row, column, decisions?.get(field)?.[index])
         const value = content.kind === "error" ? (
             <span className="text-muted-foreground">{content.message ?? (history ? "不可预览" : "处理失败")}</span>
         ) : content.kind === "text" ? content.value : renderTableValue(styleRow[field], column, styleRow, snapshotAt)
         return { kind: content.kind, value }
-    }), [row, styleRow, index, visible, lookupFields, decisions, history, snapshotAt])
+    }), [row, styleRow, index, visible, decisions, history, snapshotAt])
 
     return visible.map(({ field }, colIndex) => {
         const { kind, value } = values[colIndex]!
@@ -194,7 +191,7 @@ const selectionColumn = { width: selectionWidth }
 
 const WorkspaceRow = memo(function WorkspaceRow({
     row, index, checked, highlighted, leadingCell, rowAction, actions, transforms, styles,
-    visible, cells, lookupFields, decisions, history, copy, snapshotAt,
+    visible, cells, decisions, history, copy, snapshotAt,
 }: Pick<RowOptions, "snapshotAt" | "leadingCell" | "rowAction" | "transforms" | "decisions" | "history"> & {
     row: WorkspaceQueryRow
     index: number
@@ -203,7 +200,6 @@ const WorkspaceRow = memo(function WorkspaceRow({
     styles?: readonly Column[]
     visible: readonly Column[]
     cells: ReturnType<typeof cellStyles>
-    lookupFields: LookupFields
     actions?: CSSProperties
     copy: boolean
 }) {
@@ -217,7 +213,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
         >
             {leadingCell && <TableCell style={selectionColumn} className="sticky left-0 z-1 bg-inherit p-0 text-center">{leadingCell(index, checked)}</TableCell>}
             <RowCells row={row} styleRow={styleRow} index={index} visible={visible} styles={cells}
-                lookupFields={lookupFields} decisions={decisions} history={history} copy={copy} snapshotAt={snapshotAt} />
+                decisions={decisions} history={history} copy={copy} snapshotAt={snapshotAt} />
             {rowAction && (
                 <TableCell style={actions} className="border-l bg-inherit px-2 py-1.5 whitespace-normal wrap-anywhere [&>div]:flex-wrap">
                     {rowAction(row)}
@@ -229,13 +225,12 @@ const WorkspaceRow = memo(function WorkspaceRow({
 
 const WorkspaceRows = memo(function WorkspaceRows({
     columns, rows, rowKeyField, selectedKey, rowAction, leadingCell, checked, decisions, history, retained, transforms, snapshotAt,
-    visible, slots, rowLayout, lookupFields, actions, density, copyColumns, write,
+    visible, slots, rowLayout, actions, density, copyColumns, write,
 }: RowOptions & {
     density: TableLayout["density"]
     visible: readonly Column[]
     slots?: ColumnPosition[]
     rowLayout: boolean
-    lookupFields: LookupFields
     actions?: CSSProperties
     copyColumns?: readonly Column[]
     write: ReturnType<typeof useClipboard>["write"]
@@ -247,14 +242,14 @@ const WorkspaceRows = memo(function WorkspaceRows({
     return (
         <TableBody ref={body} aria-busy={mounted ? true : undefined} inert={retained}
             className={rows.length ? undefined : "after:table-row after:h-(--last-body-height)"} onKeyDown={copyColumns ? (event) =>
-            handleCellKey(event, rows, copyColumns, lookupFields, write, decisions, snapshotAt) : undefined}>
+            handleCellKey(event, rows, copyColumns, write, decisions, snapshotAt) : undefined}>
             {rows.map((row, index) => {
                 const id = recordKey(row, rowKeyField)
                 const key = id !== undefined ? `record:${typeof id}:${id}` : `index:${index}`
                 if (mounted && !mounted.has(index)) return <tr key={key} aria-hidden data-pending-row className={placeholder} />
                 return <WorkspaceRow key={key} row={row} index={index} highlighted={selectedKey !== undefined && id === selectedKey}
                     checked={!!checked?.has(index)} leadingCell={leadingCell} rowAction={rowAction} actions={actions}
-                    transforms={transforms} styles={styles} visible={visible} cells={cells} lookupFields={lookupFields}
+                    transforms={transforms} styles={styles} visible={visible} cells={cells}
                     decisions={decisions} history={history} copy={!!copyColumns} snapshotAt={snapshotAt} />
             })}
         </TableBody>
@@ -264,13 +259,12 @@ const WorkspaceRows = memo(function WorkspaceRows({
 const stickyActions = position({ right: 0 })
 
 export function WorkspaceTable(props: TableProps) {
-    const { fields, columns, orderBy, sortOrders, onSort, rowAction, lookup, disabledSorts,
+    const { fields, columns, orderBy, sortOrders, onSort, rowAction, disabledSorts,
         leadingHeader, leadingCell, layout, history, copyReady, busy, retained, pageKey } = props
     const visible = layout?.visible ?? fields.map((field) => columns?.find((item) => item.field === field) ?? { field })
     const clipboard = useClipboard()
     const write = useEventCallback(clipboard.write)
     const canCopy = copyReady && !history && !busy && !retained && layout
-    const lookupFields = useMemo(() => indexLookupFields(fields, lookup), [fields, lookup])
     const leading = Boolean(leadingCell)
     const actionable = Boolean(rowAction)
     const { container, width } = useTableViewport(visible, leading, actionable, props.rows.length === 0, pageKey)
@@ -297,7 +291,7 @@ export function WorkspaceTable(props: TableProps) {
                 <WorkspaceRows columns={columns} rows={props.rows} rowKeyField={props.rowKeyField} selectedKey={props.selectedKey}
                     rowAction={rowAction} leadingCell={leadingCell} checked={props.checked} decisions={props.decisions} snapshotAt={props.snapshotAt}
                     history={history} retained={retained}
-                    transforms={props.transforms} visible={visible} slots={slots} rowLayout={rowLayout} lookupFields={lookupFields} actions={actions}
+                    transforms={props.transforms} visible={visible} slots={slots} rowLayout={rowLayout} actions={actions}
                     density={layout?.density ?? "normal"} copyColumns={canCopy ? visible : undefined} write={write} />
             </Table>
             {canCopy && clipboard.feedback && (

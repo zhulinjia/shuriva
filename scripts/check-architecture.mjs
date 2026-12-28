@@ -1,14 +1,10 @@
-import { parseSync, types } from "@babel/core"
-import { readdirSync, readFileSync } from "node:fs"
-import { posix } from "node:path"
-import { reportReview, reviewSource } from "./source-review.mjs"
-
-function localPath(file, specifier) {
-    if (specifier.startsWith("@/")) return posix.join("src", specifier.slice(2))
-    if (specifier.startsWith("@shared/")) return posix.join("shared", specifier.slice(8))
-    if (specifier.startsWith(".")) return posix.join(posix.dirname(file), specifier)
-    return specifier
-}
+import { types } from "@babel/core"
+import { readFileSync } from "node:fs"
+import { visitInputs } from "./candidate.mjs"
+import { localPath, moduleId, parseSource, reportReview, reviewSource } from "./source-review.mjs"
+import { checkTurnWrites } from "./turn-ownership.mjs"
+import { code, indexSource, sourceModule, sourceRoots } from "./source-impact.mjs"
+import { finishImpact, impactOptions } from "./impact-baseline.mjs"
 
 const serviceFiles = new Set([
     "actions/refund-service", "actions/page-export", "actions/note-service", "auth/session", "ai/service", "ai/settings-service", "datasources/service",
@@ -67,6 +63,12 @@ function violation(file, target, node) {
         return "业务模块不能反向依赖 HTTP 或应用装配"
     if (file.startsWith("server/datasources/") && /^server\/(workspaces|actions|ai)\//.test(target))
         return "数据源适配与编译不能依赖工作台、能力目录或助手"
+    if (file.startsWith("server/workspaces/") && target.startsWith("server/ai/"))
+        return "工作台校验、编辑和执行不能依赖助手会话与模型实现"
+    if (file === "server/ai/turn-loop.ts" && /^server\/(?:datasources|workspaces|actions|ai\/(?:provider|schemas|tools))\//.test(target))
+        return "会话循环只负责阶段调度，工具、模型与业务执行使用各自的接口"
+    if (file === "server/ai/provider.ts" && /^server\/(datasources|workspaces|actions)\//.test(target))
+        return "模型适配器只处理模型协议，不能调用数据源、工作台或写入能力"
     if (file.startsWith("server/actions/") && /^server\/(ai|workspaces)\//.test(target))
         return "能力目录不能反向依赖助手或工作台"
     if (/^server\/(actions|ai|workspaces)\//.test(file) && /^server\/datasources\/(catalog|metadata-store|adapters\/|files\/)/.test(target))
@@ -87,42 +89,44 @@ function violation(file, target, node) {
 // Static runtime imports can form initialization cycles. Lazy imports and type edges
 // still obey the layer rules but do not initialize the target at module load.
 const graph = new Map()
-const moduleId = (path) => path.replace(/\.[cm]?[jt]sx?$/, "")
+const options = impactOptions(process.argv.slice(2), process.env.SHURIVA_IMPACT_BASE)
 // Count callbacks as well as declarations. Size is a review signal, not a layer violation.
 const review = []
 let errors = 0
-for (const root of ["src", "server", "shared"]) {
-    for (const entry of readdirSync(root, { recursive: true })) {
-        if (!/\.[cm]?[jt]sx?$/.test(entry)) continue
-        const file = posix.join(root, entry.replaceAll("\\", "/"))
-        const imports = new Set()
-        graph.set(moduleId(file), imports)
-        const sourceText = readFileSync(file, "utf8")
-        const ast = parseSync(sourceText, {
-            configFile: false, babelrc: false, filename: file,
-            parserOpts: { plugins: ["typescript", "jsx"], createImportExpressions: true },
-        })
-        review.push(reviewSource(file, sourceText, ast))
-        types.traverseFast(ast, (node) => {
-            const source = node.type === "TSImportType" ? node.argument : node.source
-            const target = source?.type === "StringLiteral" ? source.value : undefined
-            let message
-            if (target) {
-                const dependency = localPath(file, target)
-                message = violation(file, dependency, node)
-                if ((types.isImportDeclaration(node) || types.isExportNamedDeclaration(node) || types.isExportAllDeclaration(node))
-                    && !isTypeOnly(node) && /^(src|server|shared)\//.test(dependency)) {
-                    imports.add(moduleId(dependency))
-                }
+visitInputs(".", sourceRoots, file => {
+    if (!code(file)) return
+    const imports = new Set()
+    graph.set(moduleId(file), imports)
+    const sourceText = readFileSync(file, "utf8").replaceAll("\r\n", "\n")
+    const ast = parseSource(file, sourceText)
+    checkTurnWrites(file, ast, (node, message) => {
+        console.error(`${file}:${node.loc.start.line}  ${message}`)
+        errors++
+    })
+    const analyze = options ? indexSource : reviewSource
+    review.push(analyze(file, sourceText, ast, node => {
+        const source = node.type === "TSImportType" ? node.argument : node.source
+        const target = source?.type === "StringLiteral" ? source.value : undefined
+        let message
+        if (target) {
+            const dependency = localPath(file, target)
+            message = violation(file, dependency, node)
+            if ((types.isImportDeclaration(node) || types.isExportNamedDeclaration(node) || types.isExportAllDeclaration(node))
+                && !isTypeOnly(node) && sourceModule(dependency)) {
+                imports.add(moduleId(dependency))
             }
-            else if (!ownsSchemas(file) && derivesSchema(node)) message = "在协议文件中派生 Schema，调用方直接使用命名声明"
-            if (message) {
-                console.error(`${file}:${node.loc.start.line}  ${message}${target ? ` (${target})` : ""}`)
-                errors++
-            }
-        })
-    }
-}
+        }
+        else if (/^server\/(workspaces\/editing|datasources\/sql)\//.test(file) &&
+            (types.isMemberExpression(node) || types.isOptionalMemberExpression(node)) &&
+            ["instruction", "previousInstruction", "conversationId"].includes(node.computed ? node.property.value : node.property.name))
+            message = "编辑和 SQL 执行只接收结构化提案，不依赖对话原文"
+        else if (!ownsSchemas(file) && derivesSchema(node)) message = "在协议文件中派生 Schema，调用方直接使用命名声明"
+        if (message) {
+            console.error(`${file}:${node.loc.start.line}  ${message}${target ? ` (${target})` : ""}`)
+            errors++
+        }
+    }))
+})
 const active = new Set()
 const visited = new Set()
 function checkCycles(id) {
@@ -144,4 +148,7 @@ function checkCycles(id) {
 for (const id of graph.keys()) checkCycles(id)
 reportReview(review, process.argv.includes("--details"))
 if (errors) process.exitCode = 1
-else console.log(`已检查 ${graph.size} 个源码模块的依赖边界和静态运行时循环依赖。`)
+else {
+    console.log(`已检查 ${graph.size} 个源码模块的依赖边界、会话状态写入归属和静态运行时循环依赖。`)
+    if (options) finishImpact(options, review)
+}

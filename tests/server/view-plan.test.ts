@@ -2,24 +2,33 @@ import { redactFilters, replayPageDefaults, restoreFilters } from "../../server/
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { defaultAssistantLimits } from "../../server/ai/assistant-limits.js"
+import { assistantInput, fixturePrepareRead, fixtureSchema, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const source = {
     getPublic: () => ({ id, name: "test", engine: "sqlite" as const }),
     isScopeCurrent: () => true,
-    describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+    prepareRead: fixturePrepareRead,
+    describe: async () => fixtureSchema({
+        warnings: [],
         tables: [{ name: "data", columns: [{ name: "day", type: "TEXT" }, { name: "total", type: "INTEGER" }] }],
     }),
 }
 const current = workspaceDocumentSchema.parse({
     version: 2, title: "趋势",
-    queries: [{ id: "daily", datasourceId: id, table: "data", fields: ["day", "total"],
-        filters: [{ field: "day", operator: "eq", value: "private-guard" }] }],
+    queries: [{
+        id: "daily",
+        datasourceId: id,
+        table: "data",
+        fields: ["day", "total"],
+        filters: [],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT day, total FROM data WHERE day = :p0",
+        parameters: {"p0":"private-guard"},
+    }],
     components: [
         { id: "trend", title: "统计", type: "chart", chartType: "line", queryId: "daily", xField: "day", yField: "total" },
         { id: "rows", title: "明细", type: "table", queryId: "daily" },
@@ -29,7 +38,13 @@ const current = workspaceDocumentSchema.parse({
 async function run(action: object, document = current) {
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), /private-guard|queryId|xField/)
+            assert.ok(input && typeof input === "object" && "bindings" in input && "queries" in input)
+            const { bindings, queries, ...prompt } = input
+            assert.deepEqual(bindings, [{
+                queryId: "daily", sourceId: id, tableName: "data", componentIds: document.components.map(c => c.id),
+            }])
+            assert.deepEqual(queries, document.queries.map(({ id, datasourceId, sql, parameters, limit }) => ({ id, datasourceId, sql, parameters, limit })))
+            assert.doesNotMatch(JSON.stringify(prompt), /private-guard|queryId|xField|"sql"|"parameters"|SELECT day/)
             return toolCall("plan_workspace", { actions: [action] })
         },
         async request() { throw Error("A resolved view must not be planned twice") },
@@ -49,7 +64,7 @@ test("a record view plan leaves the component title and private settings unchang
         async planEdit(input) {
             const prompt = input as { components: { recordView?: object }[]; invalidPlan?: string }
             assert.deepEqual(prompt.components[0]?.recordView, rows.recordView)
-            assert.doesNotMatch(JSON.stringify(prompt), /private-guard|private-note/)
+            assert.doesNotMatch(JSON.stringify(prompt), /private-note/)
             const change = { kind: "update", targetId: "rows", aspect: "recordView" }
             plans++
             assert.equal(prompt.invalidPlan, undefined)
@@ -89,18 +104,19 @@ test("a component title that equals an output field is not a record view instruc
 })
 
 test("a row detail is compiled from the authorized primary key and preserves the table constraints", async () => {
-    const data = { ...source, describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+    const data = { ...source, describe: async () => fixtureSchema({
+        warnings: [],
         tables: [{ name: "data", columns: [{ name: "day", type: "TEXT", primaryKeyPosition: 1 }, { name: "total", type: "INTEGER" }] }],
     }) }
     const assistant = new WorkspaceAssistant(data, () => ({
         async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "addRowDetail", targetId: "rows" }] }) },
         async request() { throw Error("No extra column selection is needed") },
     }))
-    const input = assistantInput({ current, datasourceIds: [id], instruction: "查看明细的选中行" })
+    const keyed = workspaceDocumentSchema.parse({ ...current, queries: current.queries.map(q => ({ ...q, identity: "day" })) })
+    const input = assistantInput({ current: keyed, datasourceIds: [id], instruction: "查看明细的选中行" })
     const [block] = await assistant.turn(input, turnOptions)
     assert.ok(block?.kind === "draft" && block.document.version === 2)
-    assert.deepEqual(block.document.queries, current.queries)
+    assert.deepEqual(block.document.queries, keyed.queries)
     const detail = block.document.components.at(-1)
     assert.ok(detail?.type === "detail")
     assert.deepEqual(detail.rowFrom, { componentId: "rows", keyField: "day" })
@@ -108,8 +124,8 @@ test("a row detail is compiled from the authorized primary key and preserves the
     const [denied] = await new WorkspaceAssistant(source, () => ({
         async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "addRowDetail", targetId: "rows" }] }) },
         async request() { throw Error("Missing primary key") },
-    })).turn(input, turnOptions)
-    assert.ok(denied?.kind === "question" && denied.text.includes("主键"))
+    })).turn(assistantInput({ current, datasourceIds: [id], instruction: input.instruction }), turnOptions)
+    assert.ok(denied?.kind === "question" && denied.text.includes("主键"), JSON.stringify(denied))
     const mixed = await new WorkspaceAssistant(data, () => ({
         async planEdit() { return toolCall("plan_workspace", { actions: [
             { kind: "addView", chartType: "bar", targetId: "rows" }, { kind: "addRowDetail", targetId: "rows" },
@@ -122,7 +138,7 @@ test("a row detail is compiled from the authorized primary key and preserves the
     })).turn({ ...input, instruction: "为明细添加选中行详情，并在表格下方新增柱状图" }, turnOptions)
     const combined = mixed[0]
     assert.ok(combined?.kind === "draft" && combined.document.version === 2)
-    assert.deepEqual(combined.document.queries, current.queries)
+    assert.deepEqual(combined.document.queries, keyed.queries)
     const drawer = combined.document.components.find(c => c.type === "detail")
     assert.deepEqual(drawer?.rowFrom, detail.rowFrom)
     assert.ok(combined.document.components.some(c => c.id === "bars" && c.type === "chart" && c.chartType === "bar"))
@@ -137,8 +153,11 @@ test("only an explicit addition plan permits adding a display with existing char
                 candidate: { operations: [{ type: "component.add", component }] } })
         },
     })).turn(assistantInput({ current, datasourceIds: [id], instruction: "原图也保留" }), turnOptions)
-    const [blocked] = await submit({ kind: "other" })
-    assert.ok(blocked?.kind === "question" && blocked.blocked === "validation")
+    const denied = await submit({ kind: "other" })
+    assert.equal(denied.length, 1)
+    const [blocked] = denied
+    assert.ok(blocked?.kind === "question" && blocked.blocked === "no_progress")
+    assert.match(blocked.text, /交付方式/)
     const [answer] = await submit({ kind: "add", outputs: ["line"] })
     assert.ok(answer?.kind === "draft")
     assert.deepEqual(answer.document, { ...current, components: [...current.components, { ...current.components[0], id: "redundant" }] })
@@ -156,23 +175,45 @@ test("each submitted addView action creates a distinct component, conflicting re
     const both = await submit([{ ...add, chartType: "line" }, add])
     assert.ok(both?.kind === "draft")
     assert.deepEqual(both.document.components.map((item) => item.type === "chart" ? item.chartType : item.type), ["line", "line", "bar", "table"])
-    for (const action of [add, { ...add, kind: "changeView" }, { kind: "update", targetId: "trend", aspect: "query", queryChanges: { filters: true } }]) {
+    for (const action of [add, { ...add, kind: "changeView" }, { kind: "update", targetId: "trend", aspect: "query" }]) {
         assert.equal((await submit([action, { kind: "remove", targetId: "trend" }]))?.kind, "question")
     }
 })
 
-test("a planned addition cannot be silently redirected to a standalone query", async () => {
-    let requests = 0
-    const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "add", outputs: ["table"] }] }) },
-        async request() {
-            requests++
-            return toolCall("query_dataset", { independent: true, mode: "rows", sourceId: id, tableName: "data", fields: ["day"] })
-        },
-    }))
-    const [result] = await assistant.turn(assistantInput({ current, datasourceIds: [id], instruction: "加一张表" }), turnOptions)
-    assert.equal(result?.kind, "question")
-    assert.equal(requests, 2)
+test("only an explicit SQL destination can deliver an independent query after an addition plan", async () => {
+    const statement = { sourceId: id, sql: "SELECT day FROM data WHERE total >= :minTotal", parameters: { minTotal: 4 } }
+    const original = structuredClone(current)
+    for (const explicit of [true, false]) {
+        const prompts: unknown[] = []
+        const assistant = new WorkspaceAssistant(source, () => ({
+            async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "add", outputs: ["table"] }] }) },
+            async request(context) {
+                prompts.push(context)
+                return toolCall("propose_sql", explicit ? { ...statement, destination: "query" } : statement)
+            },
+        }))
+        const blocks = await assistant.turn(assistantInput({ current, datasourceIds: [id], instruction: "加一张表" }), turnOptions)
+        assert.deepEqual(current, original)
+        assert.equal(blocks.length, 1)
+        const [result] = blocks
+        if (explicit) {
+            assert.equal(prompts.length, 1)
+            assert.ok(result?.kind === "sql" && result.operation === "select")
+            assert.equal(result.sourceId, statement.sourceId)
+            assert.equal(result.table, "data")
+            assert.equal(result.sql, statement.sql)
+            assert.deepEqual(result.parameters, statement.parameters)
+        } else {
+            assert.equal(prompts.length, 1 + defaultAssistantLimits.stallLimit)
+            for (const prompt of prompts.slice(1)) {
+                assert.partialDeepStrictEqual(prompt, { validation: [{ tool: "propose_sql", path: ["destination"] }] })
+            }
+            assert.ok(result?.kind === "question" && result.blocked === "no_progress")
+            assert.match(result.text, /交付方式/)
+            assert.doesNotMatch(result.text, /private-guard|SELECT day|destination/)
+        }
+        assert.match(JSON.stringify([prompts, blocks]), /private-guard/)
+    }
 })
 
 test("adding another display at any position preserves all queries, private filters and previously added views", async () => {
@@ -225,25 +266,46 @@ test("placement does not alter visible references during the full proposal and f
 test("a legal edit that replaces a chart instead of adding one is repaired once, or clarified without a draft", async () => {
     const wrong = { type: "component.update", componentId: "trend", changes: { chartType: "bar" } }
     const extra = { ...current.components[0], id: "bars", chartType: "bar" }
-    for (const corrected of [true, false]) {
-        let requests = 0
+    for (const outcome of ["corrected", "limited", "explain"] as const) {
+        let plans = 0
+        let submissions = 0
         const assistant = new WorkspaceAssistant(source, () => ({
-            async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "add", outputs: ["bar"] }] }) },
-            async request(input) {
-                requests++
-                assert.doesNotMatch(JSON.stringify(input), /private-guard/)
-                if (requests === 2) assert.match(JSON.stringify(input), /"path":\["editPlan"\]/)
-                const operation = corrected && requests === 2 ? { type: "component.add", component: extra } : wrong
+            async planEdit() {
+                plans++
+                return toolCall("plan_workspace", { actions: [{ kind: "add", outputs: ["bar"] }] })
+            },
+            async request(input, { tools }) {
+                assert.match(JSON.stringify(input), /private-guard/)
+                if (submissions === 2) {
+                    assert.equal(outcome, "explain")
+                    assert.deepEqual(Object.keys(tools), ["update_task_progress"])
+                    assert.partialDeepStrictEqual(input, { recovery: { phase: "plan" }, validation: [{ path: ["editPlan"] }] })
+                    return { kind: "finish", blocks: [{ kind: "explanation", text: "未能按编辑计划新增图表，原图未修改。" }] }
+                }
+                assert.ok(tools.propose_workspace)
+                if (submissions) {
+                    assert.ok(tools.replan && !tools.repair_proposal)
+                    assert.partialDeepStrictEqual(input, { validation: [{ path: ["editPlan"] }] })
+                }
+                submissions++
+                const operation = outcome === "corrected" && submissions === 2 ? { type: "component.add", component: extra } : wrong
                 return toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: { operations: [operation] } })
             },
-        }))
-        const [result] = await assistant.turn(assistantInput({ current, datasourceIds: [id], instruction: "再增加一张图" }), turnOptions)
-        assert.equal(requests, 2)
-        if (corrected) {
+        }), { limits: { ...defaultAssistantLimits, stallLimit: 1, repairs: outcome === "limited" ? 1 : null } })
+        const blocks = await assistant.turn(assistantInput({ current, datasourceIds: [id], instruction: "再增加一张图" }), turnOptions)
+        assert.equal(blocks.length, 1)
+        const [result] = blocks
+        assert.equal(plans, 1)
+        assert.equal(submissions, 2)
+        if (outcome === "corrected") {
             assert.ok(result?.kind === "draft")
+            assert.deepEqual(result.document.queries, current.queries)
             assert.deepEqual(result.document.components, [...current.components, extra])
+        } else if (outcome === "explain") {
+            assert.ok(result?.kind === "text" && result.blocked === "missing_edit")
+            assert.match(result.text, /原图未修改/)
         } else {
-            assert.ok(result?.kind === "question" && result.blocked === "validation")
+            assert.ok(result?.kind === "question" && result.blocked === "no_progress")
             assert.match(result.text, /编辑计划|修改范围/)
         }
     }

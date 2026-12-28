@@ -3,18 +3,19 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
-import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
 import { assistantInput, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const source = {
     getPublic: () => ({ id, name: "test", engine: "sqlite" as const }),
     isScopeCurrent: () => true,
-    describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+    prepareRead: fixturePrepareRead,
+    describe: async () => fixtureSchema({
+        warnings: [],
         tables: [{ name: "data", columns: [{ name: "step", type: "INTEGER" }, { name: "users", type: "INTEGER" }] }],
     }),
 }
@@ -25,7 +26,14 @@ const appearance = {
 const chart = { id: "trend", title: "分析", type: "chart", chartType: "line", queryId: "q", xField: "step", yField: "users",
     valueFormat: { format: "number", precision: 1 } }
 const original = workspaceDocumentSchema.parse({
-    version: 2, title: "图表", queries: [{ id: "q", datasourceId: id, table: "data", fields: ["step", "users"] }],
+    version: 2, title: "图表", queries: [{
+        id: "q",
+        datasourceId: id,
+        table: "data",
+        fields: ["step", "users"],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT step, users FROM data",
+    }],
     components: [{ ...chart, appearance }, { type: "table", title: "详情", queryId: "q", id: "table" }],
 })
 const task = { datasourceIds: [id], current: original, instruction: "改暖色，关闭网格，清除横轴标题" }
@@ -65,7 +73,7 @@ test("whole-document replacements and a second view retain saved captions withou
         const item = copy.components[0]!
         assert.ok(item.type === "chart")
         item.appearance = { labels: false, height: 600 }
-        return copy
+        return { ...copy,queries:copy.queries.map(({id})=>({id})) }
     })
     assert.deepEqual(replaced.components[0], { ...chart, appearance: { ...appearance, labels: false, height: 600 } })
     const assistant = new WorkspaceAssistant(source, () => ({

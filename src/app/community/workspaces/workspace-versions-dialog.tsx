@@ -108,7 +108,6 @@ function PreviewBody({ preview, sourceNames }: {
                 document={layout.data.document}
                 sourceNames={sourceNames}
                 saved={null}
-                live
                 versionScope={scope}
             />
         </>

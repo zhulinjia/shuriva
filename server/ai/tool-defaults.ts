@@ -27,15 +27,6 @@ function bindDataset(args: Args, context: WorkspaceToolContext, sourceKey: strin
     }
 }
 
-function evidence(context: WorkspaceToolContext, id: unknown, name: unknown) {
-    if (typeof id !== "string" || typeof name !== "string") return
-    const observed = context.observedColumns?.(id, name)
-    if (!observed?.size) return
-    const dataset = context.getDataset(id, name)
-    if (!dataset || dataset.api) return
-    return { columns: dataset.columns, observed }
-}
-
 function columnFields(columns: unknown) {
     if (Array.isArray(columns) && columns.length && columns.every(c => object(c) && typeof c.field === "string")) {
         return columns.map(c => c.field)
@@ -72,83 +63,30 @@ function creationDefaults(doc: Args) {
     if (!("title" in doc)) doc.title = components.length === 1 && typeof components[0]?.title === "string" ? components[0].title : "数据概览"
 }
 
-function observedMeasure(measure: Args, observed: ReadonlySet<string>) {
-    return measure.fn === "countRows" ? measure.field === "*" : typeof measure.field === "string" && observed.has(measure.field)
-}
-
-// Fill only missing projections. Explicit aggregates and fields must pass unchanged.
-function bindProjection(q: Args, bound: Args[], data: NonNullable<ReturnType<typeof evidence>>) {
-    if ("groupBy" in q || "timeBucket" in q || "having" in q || q.distinct) return
-    if (!("aggregates" in q)) {
-        if ("fields" in q) return
-        if (bound.every(c => c.type === "count")) {
-            const column = data.columns.find(c => data.observed.has(c.name) && c.capabilities?.read !== false)
-            if (column) q.fields = [column.name]
-        } else if (bound.length === 1 && bound[0]?.type === "table") {
-            const fields = columnFields(bound[0].columns)
-            if (fields) q.fields = fields
-        }
-        return
-    }
-    if (!Array.isArray(q.aggregates) || q.aggregates.length !== 1 || q.orderBy) return
-    const m: unknown = q.aggregates[0]
-    if (!object(m) || typeof m.as !== "string" || !observedMeasure(m, data.observed)) return
-    if (!("fields" in q) && bound.every(c => c.type === "metric")) q.fields = [m.as]
-}
-
-// New components may reuse a visible query. The original query and all
-// existing components remain untouched, including their private filters.
-function bindAdditions(candidate: Args, context: WorkspaceToolContext, operations: boolean) {
-    const edits = operations && Array.isArray(candidate.operations) ? candidate.operations : []
-    if (operations && edits.some(op => !object(op) || typeof op.type !== "string" ||
-        !["component.add", "query.add", "layout.update"].includes(op.type))) return
-    const queries: unknown = operations ? edits.filter(op => op.type === "query.add").map(op => op.query) : candidate.queries
-    const cards: unknown = operations ? edits.filter(op => op.type === "component.add").map(op => op.component) : candidate.components
-    if (!Array.isArray(queries) || !Array.isArray(cards) || "actions" in candidate || "apiActions" in candidate ||
-        !queries.every(object) || !cards.every(object)) return
-    const current = operations ? context.visibleQueries ?? [] : []
-    const all: Args[] = [...queries, ...current]
-    const ids = new Set(all.map(q => q.id))
-    if (ids.size !== all.length) return
-    for (const q of all) {
-        if (typeof q.id !== "string" || q.sql || q.api || q.lookup || q.metricId) continue
-        const bound = cards.filter(c => c.queryId === q.id)
-        if (!bound.length) continue
-        const isNew = queries.includes(q)
-        if (isNew) bindDataset(q, context, "datasourceId", "table")
-        const data = evidence(context, q.datasourceId, q.table)
-        if (data && isNew) bindProjection(q, bound, data)
-        for (const card of bound) {
-            if (card.type !== "metric" || "field" in card || q.groupBy || q.timeBucket ||
-                !Array.isArray(q.aggregates) || q.aggregates.length !== 1) continue
-            const measure: unknown = q.aggregates[0]
-            if (object(measure) && typeof measure.as === "string" && data &&
-                observedMeasure(measure, data.observed) && Array.isArray(q.fields) && q.fields.length === 1 &&
-                q.fields[0] === measure.as) card.field = measure.as
-        }
-    }
-}
-
 export function resolveToolDefaults(call: Call, context: WorkspaceToolContext): Call {
     const { tool } = call
     if (tool === "propose_workspace" && (call.args.mode === "create" || call.args.mode === "operations") && object(call.args.candidate)) {
         const candidate = structuredClone(call.args.candidate)
         if (call.args.mode === "create") creationDefaults(candidate)
-        bindAdditions(candidate, context, call.args.mode === "operations")
+        const queries = call.args.mode === "create" ? candidate.queries : Array.isArray(candidate.operations)
+            ? candidate.operations.flatMap(op => object(op) && (op.type === "query.add" || op.type === "query.replace") ? [op.query] : [])
+            : undefined
+        const { sourceId } = datasetDefaults(context)
+        if (sourceId && Array.isArray(queries)) for (const query of queries) {
+            if (object(query) && "sql" in query && !("datasourceId" in query)) query.datasourceId = sourceId
+        }
         return { ...call, args: { ...call.args, candidate } }
     }
-    if (tool !== "describe_dataset" && tool !== "get_business_rules" && tool !== "query_dataset") return call
+    if (tool === "propose_sql" || tool === "validate_query") {
+        const { sourceId } = datasetDefaults(context)
+        return !("sourceId" in call.args) && sourceId ? { ...call, args: { ...call.args, sourceId } } : call
+    }
+    if (tool !== "describe_dataset" && tool !== "query_dataset") return call
     const args = structuredClone(call.args)
     bindDataset(args, context, "sourceId", "tableName")
-    if (tool === "query_dataset") {
-        if (!("mode" in args)) {
-            if ("measure" in args) args.mode = "aggregate"
-            else if (("fields" in args || "columns" in args) && !("groupBy" in args || "timeBucket" in args || "periods" in args)) args.mode = "rows"
-        }
-        if (args.mode === "rows" && !("fields" in args)) {
-            const fields = columnFields(args.columns)
-            if (fields) args.fields = fields
-        }
+    if (tool === "query_dataset" && !("fields" in args)) {
+        const fields = columnFields(args.columns)
+        if (fields) args.fields = fields
     }
     return { ...call, args }
 }

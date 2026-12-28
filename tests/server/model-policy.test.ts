@@ -4,6 +4,7 @@ import { once } from "node:events"
 import { test } from "node:test"
 import { z } from "zod"
 import { ModelPolicy } from "../../server/ai/model-policy.js"
+import type { RequestSizes, TokenUsage } from "../../shared/schemas/assistant-trace.js"
 import { ConfiguredWorkspaceModel, descriptionGenerator, testAiConnection } from "../../server/ai/provider.js"
 import { aiFailure } from "../../server/ai/failure.js"
 import { assistantInput } from "../fixtures/assistant-input.js"
@@ -99,7 +100,12 @@ test("connection, descriptions, workspace planning and requests share quotas and
     const { storage } = await createFixture(t)
     const policy = new ModelPolicy(storage.db, { allowedOrigins: [origin], dailyRequests: 4, dailyTokens: 200_000 }, clock)
     const call = { kind: "call", tool: "lookup", args: {} }
-    const descriptions = { descriptions: [{ index: 1, text: "订单" }] }
+    const descriptions = { descriptions: [
+        { index: 1, text: "订单" },
+        { index: 2, text: "订单状态", analysis: {
+            sensitivity: "normal", businessRole: "订单状态", reason: "业务分类", dictionary: true,
+        } },
+    ] }
     const answers = [chatToolReply({ ok: true }, "confirm_model_connection"), chatToolReply(descriptions, "fill_descriptions"),
         chatToolReply(call, "assistant_step"), chatToolReply(call, "assistant_step")]
     const caps: number[] = []
@@ -112,7 +118,7 @@ test("connection, descriptions, workspace planning and requests share quotas and
     })
     assert.ok((await testAiConnection(config, signal, policy)).ok)
     const generate = descriptionGenerator(config, policy)
-    assert.deepEqual(await generate([{ table: "orders", index: 1 }], signal, () => {}), descriptions)
+    assert.deepEqual(await generate([{ table: "orders", index: 1 }, { table: "orders", field: "status", index: 2 }], signal, () => {}), descriptions)
     const model = new ConfiguredWorkspaceModel(config, undefined, usage => observed.push(usage.inputTokens!), policy)
     const sends: number[] = []
     const observedOptions = { ...options, onDispatch(bytes: number) { sends.push(bytes) } }
@@ -121,11 +127,54 @@ test("connection, descriptions, workspace planning and requests share quotas and
     await assert.rejects(model.request({ correction: "retry" }, observedOptions), exhausted)
     assert.equal(sends.length, 2)
     assert.ok(sends.every(bytes => bytes > 0))
-    assert.deepEqual(caps, [256, 4096, 8192, 8192])
+    // One batch may now include analysis and a reason for each of 40 fields.
+    assert.deepEqual(caps, [256, 8192, 8192, 8192])
     assert.deepEqual(observed, [11, 11])
     assert.deepEqual(policy.snapshot(), {
         day, requests: 4, tokens: 64, reserved: 0, denied: 1, dailyRequests: 4, dailyTokens: 200_000,
     })
+})
+
+test("a rejected tool choice still records provider usage once, before validation, without exposing raw provider data", async t => {
+    const { storage } = await createFixture(t)
+    const policy = new ModelPolicy(storage.db, { allowedOrigins: [origin] }, clock)
+    const network = t.mock.method(globalThis, "fetch", async () => Response.json({
+        choices: [{ index: 0, message: { role: "assistant", content: "private-response" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 20, prompt_cache_hit_tokens: 12, completion_tokens: 6,
+            completion_tokens_details: { reasoning_tokens: 4 }, private: "private-provider-extra" },
+    }))
+    const usage: TokenUsage[] = []
+    const sizes: RequestSizes[] = []
+    const model = new ConfiguredWorkspaceModel({ ...config, provider: "deepseek" }, "private-system", u => usage.push(u), policy)
+    await assert.rejects(model.request({ user: "private-goal" }, {
+        ...options, onDispatch(_, parts) { if (parts) sizes.push(parts) },
+    }), { reason: "ai_invalid_tool_call" })
+    assert.equal(network.mock.callCount(), 1)
+    assert.deepEqual(usage, [{ inputTokens: 20, outputTokens: 6, cacheReadTokens: 12,
+        cacheWriteTokens: undefined, noCacheTokens: 8, reasoningTokens: 4 }])
+    assert.equal(policy.snapshot().tokens, 26)
+    assert.equal(policy.snapshot().reserved, 0)
+    assert.equal(sizes.length, 1)
+    assert.ok(sizes[0]?.toolBytes && sizes[0]?.systemBytes && sizes[0]?.contextBytes)
+    assert.doesNotMatch(JSON.stringify({ sizes, usage }), /private-/)
+})
+
+test("missing provider details remain unknown and the local reservation never becomes reported usage", async t => {
+    const { storage } = await createFixture(t)
+    const policy = new ModelPolicy(storage.db, {}, clock)
+    const usage: TokenUsage[] = []
+    const replies = [{ prompt_tokens: 21, completion_tokens: 5 }, undefined]
+    t.mock.method(globalThis, "fetch", async () => Response.json({ ...chatToolReply({}, "lookup"), usage: replies.shift() }))
+    const model = new ConfiguredWorkspaceModel({ ...config, provider: "deepseek" }, undefined, u => usage.push(u), policy)
+    await model.request({}, options)
+    await model.request({}, options)
+    assert.equal(usage.length, 2)
+    assert.equal(usage[0]?.inputTokens, 21)
+    assert.equal(usage[0]?.cacheReadTokens, undefined)
+    assert.equal(usage[0]?.noCacheTokens, undefined)
+    assert.equal(usage[1]?.inputTokens, undefined)
+    assert.equal(usage[1]?.outputTokens, undefined)
+    assert.ok(policy.snapshot().tokens > 26)
 })
 
 test("redirect, network failure and missing usage keep a conservative charge without retaining request content", async t => {

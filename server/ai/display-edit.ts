@@ -4,7 +4,7 @@ import { changeDisplayPlan, type DisplayChange } from "../../shared/display-plan
 import { isDisplayDomain, type DisplayCondition, type DisplayPlan } from "../../shared/schemas/workspace-blocks/display-plan.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import type { DisplayReferences } from "./display-scope.js"
-import type { EditPlan } from "./schemas/edit-plan.js"
+import type { EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
 import type { Feedback } from "./validation-feedback.js"
 
 type Action = Extract<EditPlan["actions"][number], { kind: "displayRule" }>

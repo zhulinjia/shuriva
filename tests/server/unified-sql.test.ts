@@ -8,20 +8,15 @@ import { buildAiMetadata } from "../../server/datasources/ai-metadata.js"
 import type { Datasource, TableInfo } from "../../server/datasources/contracts.js"
 import { compileQuery, getQueryRelations, resolveQueryTable } from "../../server/datasources/query.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { querySchema, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import { nativeQuery, testAccess } from "../fixtures/native-query.js"
 import { createFixture } from "./fixture.js"
 
-function report(datasourceId: string, relationId: string) {
-    return querySchema.parse({
-        id: "report", datasourceId, table: "sales", fields: ["area", "total", "day", "events"], limit: 1,
-        lookup: { relationId, fields: [{ field: "region", as: "area" }] },
-        filters: [{ field: "area", operator: "eq", value: "East" }],
-        timeBucket: { unit: "day", field: "happened_at", as: "day" },
-        groupBy: ["day", "area"],
-        aggregates: [{ fn: "sum", field: "amount", as: "total" }, { fn: "count", field: "id", as: "events" }],
-        having: [{ field: "total", operator: "gte", value: "30" }],
-        orderBy: { field: "total", direction: "desc" },
-    })
+function report(datasourceId: string, composite = false) {
+    const key = composite ? "s.org = u.org AND s.unit_id = u.id" : "s.unit_id = u.id"
+    return nativeQuery(datasourceId, `SELECT u.region AS area, SUM(s.amount) AS total, DATE(s.happened_at) AS day, COUNT(s.id) AS events
+        FROM sales s LEFT JOIN units u ON ${key} WHERE u.region = :area
+        GROUP BY DATE(s.happened_at), u.region HAVING SUM(s.amount) >= 30 ORDER BY total DESC, day ASC, area ASC`,
+        "sales", ["area", "total", "day", "events"], { limit: 1, parameters: { area: "East" } })
 }
 
 test("live SQLite uses the scoped foreign key, filters before and after grouping, and counts the unpaged result", async (t) => {
@@ -47,11 +42,14 @@ test("live SQLite uses the scoped foreign key, filters before and after grouping
     const { sources } = createApplication(storage)
     try {
         const { id } = await sources.create({ name: "sales", engine: "sqlite", config: { path } })
+        const initial = await sources.describe(id)
+        await sources.updateMetadata(id, { ...initial.preferences, access: testAccess(initial.tables) })
         const schema = await sources.describe(id)
         const metadata = buildAiMetadata(schema, schema.preferences, "sqlite", id)
         const relationId = metadata.relations[0]?.id
         assert.ok(relationId)
-        const query = report(id, relationId)
+        const query = report(id)
+        await sources.prepareRead(query)
         const result = await sources.execute(query, "rows", { pageInfo: true })
         assert.deepEqual(result, [
             { area: "East", total: 30, day: "2026-01-01", events: 2 },
@@ -60,12 +58,11 @@ test("live SQLite uses the scoped foreign key, filters before and after grouping
         assert.deepEqual(Object.keys(result[0]!), query.fields)
         assert.deepEqual(await sources.execute({ ...query, offset: 1 }), result.slice(1))
         assert.deepEqual(await sources.execute({ ...query, offset: 1 }, "count"), [{ count: 2 }])
-        assert.deepEqual(await sources.execute({ ...query, having: [{ field: "events", operator: "gt", value: 9 }] }, "count"), [{ count: 0 }])
+        assert.deepEqual(await sources.execute({ ...query, sql: query.sql!.replace("SUM(s.amount) >= 30", "COUNT(s.id) > 9") }, "count"), [{ count: 0 }])
 
-        const unique = querySchema.parse({
-            id: "regions", datasourceId: id, table: "sales", lookup: query.lookup, fields: ["area"], distinct: true,
-        })
-        // Do not split a matched NULL and an unmatched lookup with a synthetic match column.
+        const unique = nativeQuery(id,
+            "SELECT DISTINCT u.region AS area FROM sales s LEFT JOIN units u ON s.unit_id = u.id ORDER BY area",
+            "sales", ["area"])
         assert.deepEqual(await sources.execute(unique), [{ area: null }, { area: "East" }, { area: "West" }])
         assert.deepEqual(await sources.execute(unique, "count"), [{ count: 3 }])
 
@@ -77,20 +74,18 @@ test("live SQLite uses the scoped foreign key, filters before and after grouping
             }],
         })
         await assert.rejects(sources.execute(query, "rows", { prepared: { id, schema } }), { reason: "workspace_source_changed" })
-        const summary = querySchema.parse({
-            id: "summary", datasourceId: id, table: "sales", fields: ["average", "lowest", "highest", "present"],
-            lookup: { relationId: preferences.relations[0]!.id, fields: [{ field: "cost", as: "unit_cost" }] },
-            aggregates: [
-                { fn: "avg", field: "unit_cost", as: "average" }, { fn: "min", field: "amount", as: "lowest" },
-                { fn: "max", field: "amount", as: "highest" }, { fn: "count", field: "unit_cost", as: "present" },
-            ],
-        })
+        const summary = nativeQuery(id, `SELECT AVG(u.cost) AS average, MIN(s.amount) AS lowest, MAX(s.amount) AS highest, COUNT(u.cost) AS present
+            FROM sales s LEFT JOIN units u ON s.unit_id = u.id`, "sales", ["average", "lowest", "highest", "present"])
         assert.deepEqual(await sources.execute(summary), [{ average: 4.6, lowest: 7, highest: 99, present: 5 }])
-        const empty = querySchema.parse({ ...summary, filters: [{ field: "id", operator: "lt", value: 0 }] })
+        const empty = { ...summary, sql: summary.sql + " WHERE s.id < 0" }
         assert.deepEqual(await sources.execute(empty), [{ average: null, lowest: null, highest: null, present: 0 }])
         assert.deepEqual(await sources.execute(empty, "count"), [{ count: 1 }])
         await sources.updateMetadata(id, { ...preferences, relations: [] })
-        await assert.rejects(sources.execute(summary), { reason: "workspace_relation_unavailable" })
+        // The database key is still valid after removal of a duplicate user relation.
+        assert.deepEqual(await sources.execute(summary), [{ average: 4.6, lowest: 7, highest: 99, present: 5 }])
+        const latest = await sources.describe(id)
+        await sources.updateMetadata(id, { ...latest.preferences, access: testAccess([latest.tables.find(t => t.name === "sales")!]) })
+        await assert.rejects(sources.execute(summary), { code: "forbidden" })
     } finally {
         await sources.close()
     }
@@ -118,38 +113,31 @@ const units: TableInfo = {
 const tables = [sales, units]
 const sqlite: Datasource = { id: datasourceId, engine: "sqlite", name: "local", config: { path: ":memory:" } }
 const relations = getQueryRelations(tables, [], sqlite.engine, datasourceId)
-const query = report(datasourceId, relations[0]!.id!)
+const query = report(datasourceId, true)
 
 test("only the complete, visible, same-source key can authorize a lookup", () => {
     const metadata = buildAiMetadata({ tables, warnings: [] }, {
         ...emptyDatasourcePreferences(),
-        aiScope: { mode: "selected", tables: [
-            { name: "sales", columns: sales.columns.map(({ name }) => name) },
-            { name: "units", columns: ["org", "id", "region"] },
-        ] },
+        access: testAccess([sales, { ...units, columns: units.columns.filter(c => c.name !== "private_value") }]),
     }, "sqlite", datasourceId)
     assert.deepEqual(metadata.relations, relations)
     assert.doesNotMatch(JSON.stringify(metadata), /private_value/)
     const resolved = resolveQueryTable(query, metadata.tables, sqlite.engine, metadata.relations)
     assert.deepEqual(resolved.outputTable.columns.map(({ name }) => name), query.fields)
-    assert.ok(!resolved.inputTable.columns.some(({ name }) => name === "total"))
-    const hidden = { ...query, lookup: { ...query.lookup!, fields: [{ field: "private_value", as: "area" }] } }
+    assert.ok(!resolved.inputTable.columns.some(({ name }) => name === "private_value"))
+    const hidden = { ...query, sql: query.sql!.replaceAll("u.region", "u.private_value") }
     assert.throws(() => resolveQueryTable(hidden, metadata.tables, sqlite.engine, metadata.relations))
     const visible = buildAiMetadata({ tables, warnings: [] }, {
         ...emptyDatasourcePreferences(),
-        aiScope: { mode: "selected", tables: [
-            { name: "sales", columns: ["id", "unit_id", "amount"] }, { name: "units", columns: ["id", "region"] },
-        ] },
+        access: testAccess([sales, { ...units, columns: units.columns.filter(c => c.name === "id" || c.name === "region") }]),
     }, "sqlite", datasourceId)
     assert.deepEqual(visible.relations, [])
     const cross = { ...sales, relations: [{ ...sales.relations![0]!, sameDatasource: false }] }
     assert.deepEqual(getQueryRelations([cross, units], [], "sqlite", datasourceId), [])
-    const other = getQueryRelations(tables, [], "sqlite", randomUUID())
-    assert.throws(() => compileQuery(sqlite, query, tables, "rows", other))
+    assert.throws(() => compileQuery({ ...sqlite, id: randomUUID() }, query, tables, "rows", relations))
     const partial = { ...relations[0]!, mappings: [{ from: "org", to: "org" }] }
     assert.throws(() => compileQuery(sqlite, query, tables, "rows", [partial]))
-    assert.throws(() => compileQuery(sqlite, query, tables, "rows", [relations[0]!, partial]))
-    assert.throws(() => resolveQueryTable(query, tables, "sqlite", relations, new Set(["total"])))
+    assert.throws(() => compileQuery(sqlite, report(datasourceId), tables, "rows", relations))
 })
 
 test("precise grouping uses the projected position, never a hidden same-name lookup column", t => {
@@ -160,15 +148,12 @@ test("precise grouping uses the projected position, never a hidden same-name loo
         INSERT INTO units VALUES (1,1,'East','same');
         INSERT INTO sales VALUES (1,1,1,31,'2026-01-02 07:20:00'), (2,1,1,32,'2026-01-02 08:10:00');`)
     const schema = [sales, { ...units, columns: [...units.columns, { name: "day", type: "text" }] }]
-    const chart = { unit: "hour", range: { type: "rolling", unit: "minute", count: 90 },
-        anchor: new Date(2026, 0, 2, 10, 0).getTime(), compare: "previous" } as const
-    const access = { tables: [{ name: "units", columns: [{ name: "day", read: false, filter: false, aggregate: false }] }] }
-    const input = querySchema.parse({ ...query, limit: 10 })
-    const plan = compileQuery(sqlite, input, schema, "rows", relations, { chart, access })
-    assert.match(plan.sql, /GROUP BY 3, t\."region"/)
+    const input = { ...query, limit: 10, sql: query.sql!.replaceAll("DATE(s.happened_at)", "STRFTIME('%Y-%m-%d %H:00:00', s.happened_at)") }
+    const plan = compileQuery(sqlite, input, schema, "rows", relations, { access: testAccess(tables) })
+    assert.match(plan.sql, /GROUP BY 3, 1/)
     assert.deepEqual(db.prepare(plan.sql).all(...plan.parameters), [
-        { area: "East", total: 32, day: "2026-01-02 09:00:00", events: 1 },
-        { area: "East", total: 31, day: "2026-01-02 08:00:00", events: 1 },
+        { area: "East", total: 32, day: "2026-01-02 08:00:00", events: 1 },
+        { area: "East", total: 31, day: "2026-01-02 07:00:00", events: 1 },
     ])
 })
 
@@ -177,46 +162,32 @@ test("all dialects quote both join endpoints, bind WHERE and HAVING separately a
     const postgres: Datasource = { ...sqlite, engine: "postgresql", config: { ...config, schema: 'a"b', port: 5432 } }
     const mysql: Datasource = { ...sqlite, engine: "mysql", config: { ...config, port: 3306 } }
     const literal = "East' OR TRUE --"
-    const input = querySchema.parse({ ...query, filters: [{ field: "area", operator: "eq", value: literal }] })
+    const input = { ...query, parameters: { area: literal } }
     for (const source of [sqlite, postgres, mysql]) {
         const { sql, parameters } = compileQuery(source, input, tables, "rows", relations, { pageInfo: true })
-        assert.deepEqual(parameters, [literal, "30"])
+        assert.deepEqual(parameters, [literal, 30])
         assert.ok(!sql.includes(literal))
-        assert.match(sql.replaceAll("`", '"'), /ORDER BY "total" DESC, "day", "area" LIMIT 2 OFFSET 0$/)
+        assert.match(sql.replaceAll("`", '"'), /ORDER BY "total" DESC, "day" ASC, "area" ASC.*LIMIT 2 OFFSET 0$/)
         if (source.engine === "postgresql") {
-            assert.match(sql, /FROM "a""b"\."sales" AS s LEFT JOIN "a""b"\."units" AS t/)
-            assert.match(sql, /WHERE t\."region" = \$1 GROUP BY CAST\(s\."happened_at" AS DATE\), t\."region" HAVING SUM\(s\."amount"\) >= \$2/)
+            assert.match(sql, /FROM ONLY "a""b"\."sales" AS "s" LEFT JOIN ONLY "a""b"\."units" AS "u"/)
+            assert.match(sql, /WHERE \("u"\."region" = \$1\) GROUP BY 3, 1 HAVING \(SUM\("s"\."amount"\) >= .*\$2/)
         }
         const card = compileQuery(source, input, tables, "count", relations)
-        assert.doesNotMatch(card.sql, /ORDER BY|OFFSET| LIMIT |lookup_matched/)
-        assert.match(card.sql, /FROM \(SELECT .+ GROUP BY .+ HAVING .+\) AS result_rows/)
+        assert.doesNotMatch(card.sql, /OFFSET| LIMIT /)
+        assert.match(card.sql, /FROM \(SELECT .+ GROUP BY .+ HAVING .+\) AS result_set/)
         assert.deepEqual(card.parameters, parameters)
         if (source.engine === "mysql") assert.match(card.sql, /^SELECT \/\*\+ MAX_EXECUTION_TIME\(5000\) \*\//)
     }
 })
 
 test("the compiler rejects invalid references, raw expressions, type errors and ambiguous derived results", () => {
-    const invalid = [
-        { sql: "select * from units" }, { distinct: true }, { groupBy: ["day", "day"] },
-        { fields: ["day", "area", "total"] }, { fields: [...query.fields, "amount"] },
-        { orderBy: { field: "id", direction: "asc" } },
-        { filters: [{ field: "events", operator: "gt", value: 1 }] },
-        { having: [{ field: "amount", operator: "gt", value: 2 }] },
-        { having: [{ field: "total", operator: "contains", value: "3" }] },
-        { having: [{ field: "events", operator: "gt", value: "two" }] },
-        { timeBucket: { field: "area", unit: "day", as: "day" } },
-        { timeBucket: { field: "amount", unit: "hour", as: "day" } },
-        { aggregates: [{ fn: "sum", field: "area", as: "total" }, query.aggregates![1]] },
-        { aggregates: [{ fn: "max", field: "events", as: "total" }, query.aggregates![1]] },
-        { aggregates: [{ fn: "count", field: "*", as: "total" }, query.aggregates![1]] },
-        { aggregates: [{ fn: "sum(amount) --", field: "amount", as: "total" }, query.aggregates![1]] },
-        ...["id", "TOTAL", "day", "AREA", "__proto__", "constructor", "\0"].map((as) => ({
-            fields: ["area", "total", "day", as], aggregates: [query.aggregates![0], { fn: "count", field: "id", as }],
-        })),
-    ]
-    for (const change of invalid) {
-        assert.throws(() => compileQuery(sqlite, { ...query, ...change } as WorkspaceQuery, tables, "rows", relations),
-            { code: "invalid_input" }, JSON.stringify(change))
-    }
-    assert.throws(() => compileQuery(sqlite, query, tables, "rows", relations, { rowIdentity: { field: "id", value: 1 } }))
+    for (const change of [
+        { sql: "SELECT * FROM units" }, { fields: ["day", "area", "total"] }, { fields: [...query.fields, "amount"] },
+        { orderBy: { field: "id", direction: "asc" as const } }, { parameters: {} },
+        { sql: query.sql!.replace("SUM(s.amount)", "SUM(u.region)") },
+        { sql: query.sql!.replace("COUNT(s.id)", "COUNT(events)") },
+        { sql: query.sql!.replace("s.unit_id = u.id", "s.unit_id = u.other") },
+        { sql: query.sql!.replace("AS events", "AS total") },
+        { sql: query.sql! + "; DELETE FROM sales" },
+    ]) assert.throws(() => compileQuery(sqlite, { ...query, ...change }, tables, "rows", relations), { code: "invalid_input" })
 })

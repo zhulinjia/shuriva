@@ -2,10 +2,10 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
 import Database from "better-sqlite3"
-import { canUseOutput, tableCapabilities } from "../../server/datasources/access-policy.js"
+import { canUseOutput } from "../../server/datasources/access-policy.js"
 import type { Datasource, TableInfo } from "../../server/datasources/contracts.js"
 import { compileQuery, resolveQueryTable } from "../../server/datasources/query.js"
-import { visitQueryFields } from "../../server/workspaces/field-bindings.js"
+import { nativeQuery, testAccess } from "../fixtures/native-query.js"
 import { querySchema, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { statisticFields } from "../../shared/schemas/workspace-blocks/statistic-labels.js"
 import { fieldMeaning } from "../../shared/schemas/workspace-blocks/value-format.js"
@@ -14,39 +14,33 @@ import { describeGrouping } from "../../src/components/workspace-blocks/shared/q
 const id = randomUUID()
 const name = "entries"
 const table: TableInfo = {
-    name, columns: ["owner", "stage", "tag", "*"].map(column => ({ name: column, type: "TEXT", nullable: true })),
+    name, columns: ["owner", "stage", "tag", "optional"].map(column => ({ name: column, type: "TEXT", nullable: true })),
 }
 const sqlite: Datasource = { id, name, engine: "sqlite", config: { path: ":memory:" } }
 const count = { fn: "countRows", field: "*", as: "total" } as const
-const query = querySchema.parse({
-    id: "q", datasourceId: id, table: name, fields: ["stage", "total"], groupBy: ["stage"], aggregates: [count],
-    filters: [{ field: "tag", operator: "eq", value: "O'Brien" }], having: [{ field: "total", operator: "gte", value: 2 }],
-    orderBy: { field: "total", direction: "desc" },
+const query = nativeQuery(id, `SELECT stage, COUNT(*) AS total FROM entries WHERE tag = :tag
+    GROUP BY stage HAVING COUNT(*) >= 2 ORDER BY total DESC`, name, ["stage", "total"], {
+    annotations: { dimensions: ["stage"], measures: [count] }, parameters: { tag: "O'Brien" },
 })
-const scope = { field: "owner", value: "approved" }
-const access = { tables: [{ name, row: scope, columns: [
-    { name: "owner", read: false }, { name: "*", read: false, aggregate: false, sort: false, filter: false, defaultVisible: false },
-] }] }
+const access = testAccess([{ name, columns: [{ name: "stage" }, { name: "tag" }] }])
 
-test("COUNT(*) applies the row scope, filters, grouping and bound HAVING to nullable data", () => {
+test("COUNT(*) applies filters, grouping and bound HAVING to nullable data", () => {
     const db = new Database(":memory:")
     try {
-        db.exec(`CREATE TABLE entries (owner TEXT, stage TEXT, tag TEXT, "*" TEXT);
+        db.exec(`CREATE TABLE entries (owner TEXT, stage TEXT, tag TEXT, optional TEXT);
             INSERT INTO entries VALUES
               ('approved',NULL,'O''Brien',NULL), ('approved',NULL,'O''Brien','x'),
               ('another',NULL,'O''Brien','y'), ('approved',NULL,'other','z'),
               ('approved','one','O''Brien','x'), ('another','one','O''Brien','y')`)
         const compiled = compileQuery(sqlite, query, [table], "rows", [], { access })
-        assert.deepEqual(db.prepare(compiled.sql).all(...compiled.parameters), [{ stage: null, total: 2 }])
-
-        const both = querySchema.parse({ ...query, fields: [...query.fields, "values_seen"],
-            aggregates: [count, { fn: "count", field: "*", as: "values_seen" }] })
+        assert.deepEqual(db.prepare(compiled.sql).all(...compiled.parameters), [{ stage: null, total: 3 }, { stage: "one", total: 2 }])
+        const both = nativeQuery(id, query.sql!.replace(" AS total", " AS total, COUNT(optional) AS values_seen"),
+            name, [...query.fields, "values_seen"], { parameters: query.parameters })
         assert.throws(() => compileQuery(sqlite, both, [table], "rows", [], { access }), { code: "forbidden" })
-        const allowed = compileQuery(sqlite, both, [table], "rows", [], { access: { tables: [{ name, row: scope }] } })
-        assert.match(allowed.sql, /COUNT\("\*"\) AS "values_seen"/)
-        assert.deepEqual(db.prepare(allowed.sql).all(...allowed.parameters), [{ stage: null, total: 2, values_seen: 1 }])
-        visitQueryFields(both, field => field === "*" ? "renamed" : field)
-        assert.deepEqual(both.aggregates?.map(item => item.field), ["*", "renamed"])
+        const allowed = compileQuery(sqlite, both, [table], "rows", [], { access: testAccess([table]) })
+        assert.deepEqual(db.prepare(allowed.sql).all(...allowed.parameters), [
+            { stage: null, total: 3, values_seen: 2 }, { stage: "one", total: 2, values_seen: 2 },
+        ])
     } finally { db.close() }
 })
 
@@ -59,29 +53,25 @@ test("row counts bind no physical column and retain the same permissions and par
     ]
     for (const source of sources) {
         const result = resolveQueryTable(query, [table], source.engine)
-        assert.deepEqual(result.outputTable.columns[1], { name: "total", type: "integer", nullable: false })
-        assert.deepEqual(tableCapabilities(access, query, result), {})
+        assert.equal(result.outputTable.columns[1]?.type, "integer")
+        assert.ok(canUseOutput(access, query, "total", result))
         const { sql, parameters } = compileQuery(source, query, [table], "rows", [], { access })
         const normalized = sql.replaceAll("`", '"')
         assert.match(normalized, /"stage", COUNT\(\*\) AS "total" FROM /)
         assert.match(normalized, /ORDER BY "total" DESC/)
-        assert.ok(normalized.includes(" HAVING COUNT(*) >= " + (source.engine === "postgresql" ? "$3" : "?")))
+        assert.ok(normalized.includes(" HAVING (COUNT(*) >= "))
         assert.doesNotMatch(sql, /approved|Brien/)
-        assert.deepEqual(parameters, ["O'Brien", "approved", 2])
-        for (const rule of [
-            { read: false }, { columns: [{ name: "tag", filter: false }] }, { columns: [{ name: "stage", aggregate: false }] },
-        ]) {
-            const denied = { tables: [{ name, ...rule }] }
+        assert.deepEqual(parameters, ["O'Brien", 2])
+        for (const denied of [testAccess([]), ...["stage", "tag"].map(field => testAccess([{ name, columns: [{ name: field }] }]))]) {
             assert.throws(() => compileQuery(source, query, [table], "rows", [], { access: denied }), { code: "forbidden" })
+            assert.equal(canUseOutput(denied, query, "total", result), false)
         }
     }
-    assert.equal(canUseOutput({ tables: [{ name, export: false }] }, query, "total", "export"), false)
 })
 
 test("a time chart can accumulate row counts without exposing a fictitious source field", () => {
-    const timed = querySchema.parse({
-        id: "time", datasourceId: id, table: name, fields: ["day", "total"], timeBucket: { field: "seen", unit: "day", as: "day" },
-        groupBy: ["day"], aggregates: [count],
+    const timed = nativeQuery(id, "SELECT DATE(seen) AS day, COUNT(*) AS total FROM entries GROUP BY DATE(seen)", name, ["day", "total"], {
+        id: "time", timeAxis: { field: "seen", unit: "day", as: "day" }, annotations: { dimensions: ["day"], measures: [count] },
     })
     const chart = {
         type: "chart", id: "trend", title: "记录数", queryId: timed.id, xField: "day", yField: "total", chartType: "line",
@@ -97,7 +87,7 @@ test("a time chart can accumulate row counts without exposing a fictitious sourc
     assert.equal(workspaceDocumentSchema.safeParse({ ...doc, components: [incompatible] }).success, false)
 })
 
-test("row counts on a confirmed lookup honor both scopes and group unmatched rows under NULL", () => {
+test("row counts on an explicit join honor the ON predicate and group unmatched rows under NULL", () => {
     const target: TableInfo = {
         name: "stages", columns: [
             { name: "code", type: "TEXT", primaryKeyPosition: 1 },
@@ -105,38 +95,35 @@ test("row counts on a confirmed lookup honor both scopes and group unmatched row
         ],
     }
     const relation = { id: randomUUID(), fromTable: name, toTable: target.name, mappings: [{ from: "stage", to: "code" }] }
-    const grouped = querySchema.parse({
-        ...query, fields: ["label", "total"], groupBy: ["label"], having: [],
-        lookup: { relationId: relation.id, fields: [{ field: "label", as: "label" }] },
-    })
-    const rule = { name: target.name, row: { field: "region", value: "local" } }
-    const compile = (aggregate: boolean) => compileQuery(sqlite, grouped, [table, target], "rows", [relation], {
-        access: { tables: [...access.tables, { ...rule, columns: [{ name: "label", aggregate }] }] },
+    const grouped = nativeQuery(id, `SELECT s.label, COUNT(*) AS total FROM entries e
+        LEFT JOIN stages s ON e.stage = s.code AND s.region = 'local' WHERE e.tag = :tag
+        GROUP BY s.label ORDER BY s.label`, name, ["label", "total"], { parameters: query.parameters })
+    const compile = (visible: boolean) => compileQuery(sqlite, grouped, [table, target], "rows", [relation], {
+        access: testAccess([table, { ...target, columns: target.columns.filter(c => visible || c.name !== "label") }]),
     })
     assert.throws(() => compile(false), { code: "forbidden" })
     const { sql, parameters } = compile(true)
-    assert.deepEqual(parameters, ["local", "O'Brien", "approved"])
+    assert.deepEqual(parameters, ["local", "O'Brien"])
     const db = new Database(":memory:")
     try {
-        db.exec(`CREATE TABLE entries (owner TEXT, stage TEXT, tag TEXT, "*" TEXT);
+        db.exec(`CREATE TABLE entries (owner TEXT, stage TEXT, tag TEXT, optional TEXT);
             CREATE TABLE stages (code TEXT PRIMARY KEY, label TEXT, region TEXT);
             INSERT INTO entries VALUES
               ('approved','a','O''Brien',NULL), ('approved','b','O''Brien',NULL),
               ('approved',NULL,'O''Brien',NULL), ('another','a','O''Brien',NULL);
             INSERT INTO stages VALUES ('a','ready','local'), ('b','hidden','external')`)
-        assert.deepEqual(db.prepare(sql).all(...parameters), [{ label: null, total: 2 }, { label: "ready", total: 1 }])
+        assert.deepEqual(db.prepare(sql).all(...parameters), [{ label: null, total: 2 }, { label: "ready", total: 2 }])
     } finally { db.close() }
 })
 
 test("countRows rejects stray operands, aliases and unbound projections", () => {
     for (const field of [undefined, "tag", "stage", " * "]) {
-        assert.equal(querySchema.safeParse({ ...query, aggregates: [{ ...count, field }] }).success, false)
+        assert.equal(querySchema.safeParse({ ...query, annotations: { measures: [{ ...count, field }] } }).success, false)
     }
-    const conflict = querySchema.parse({ ...query, fields: ["stage", "tag"], aggregates: [{ ...count, as: "tag" }] })
+    const conflict = querySchema.parse({ ...query, fields: ["stage", "tag"], annotations: { dimensions: ["stage"], measures: [{ ...count, as: "tag" }] } })
     assert.throws(() => compileQuery(sqlite, conflict, [table]), { reason: "workspace_invalid_params" })
-    const normal = { ...table, columns: table.columns.filter(column => column.name !== "*") }
-    assert.throws(() => compileQuery(sqlite, { ...query, aggregates: [{ ...count, fn: "count" }] }, [normal]),
-        { reason: "workspace_field_unavailable" })
-    const raw = querySchema.parse({ id: "list", datasourceId: id, table: name, fields: ["*"] })
-    assert.throws(() => compileQuery(sqlite, raw, [normal]), { reason: "workspace_field_unavailable" })
+    assert.throws(() => compileQuery(sqlite, { ...query, annotations: { measures: [{ ...count, fn: "count" }] } }, [table]),
+        { reason: "workspace_invalid_params" })
+    const raw = nativeQuery(id, "SELECT * FROM entries", name, ["*"])
+    assert.throws(() => compileQuery(sqlite, raw, [table]), { code: "invalid_input" })
 })

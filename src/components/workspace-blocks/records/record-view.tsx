@@ -1,8 +1,9 @@
 import { Alerts, Insight, Pivot } from "./analysis"
 import { Calendar, Kanban } from "./schedule"
 import type { ReactNode } from "react"
-import type { RecordView } from "@shared/schemas/workspace-blocks/record-view"
+import { recordLayoutFields, type RecordLayout, type RecordView } from "@shared/schemas/workspace-blocks/record-view"
 import { forest, type RecordPage } from "./record-page"
+import { RecordCards } from "./record-cards"
 
 type Card = (index: number) => ReactNode
 type Tree = ReturnType<typeof forest>["items"]
@@ -16,7 +17,7 @@ function Branches({ nodes, card }: { nodes: Tree; card: Card }) {
     </li>)}</ul>
 }
 
-function body(view: RecordView, page: RecordPage, card: Card) {
+function body(view: Exclude<RecordView, RecordLayout>, page: RecordPage, card: Card) {
     switch (view.kind) {
         case "pivot": return <Pivot page={page} view={view} />
         case "insight": return <Insight page={page} field={view.valueField} />
@@ -34,23 +35,20 @@ function body(view: RecordView, page: RecordPage, card: Card) {
                 <span className="text-xs font-medium text-muted-foreground">{page.cell(index, view.dateField)?.text ?? "时间不可用"}</span>
                 {card(index)}
             </li>)}</ol>
-        case "cards": return <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,15rem),1fr))] gap-3">{page.indices.map(card)}</div>
-        case "list": return <div className="grid gap-2">{page.indices.map(card)}</div>
     }
 }
 
-export default function RecordPresentation({ view, page, partial, controls, retained }: {
-    view: RecordView; page: RecordPage; partial: boolean; controls: Card; retained?: boolean
+export default function RecordPresentation({ view, page, partial, selection, actions, retained }: {
+    view: RecordView; page: RecordPage; partial: boolean; selection?: Card; actions?: Card; retained?: boolean
 }) {
-    const fields = Object.entries(view).filter(([key]) => key.endsWith("Field"))
-    if (fields.some(([, field]) => !page.visible.has(String(field)))) {
+    if (recordLayoutFields(view).some(field => !page.visible.has(field))) {
         return <p role="status" className="p-4 text-sm">展示所需的列已隐藏，请在列设置中开启，或切换为表格。</p>
     }
     const titleField = "titleField" in view ? view.titleField : page.columns[0]!.field
     function card(index: number) {
         const title = page.cell(index, titleField)?.text
         return <article className="min-w-0 rounded-lg border bg-card p-3 text-sm wrap-anywhere" key={index}>
-            <div className="flex flex-wrap items-center gap-2">{controls(index)}<strong className="font-medium">{title ?? "显示不可用"}</strong></div>
+            <div className="flex flex-wrap items-center gap-2">{selection?.(index)}{actions?.(index)}<strong className="font-medium">{title ?? "显示不可用"}</strong></div>
             <dl className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs">
                 {page.columns.map(column => column.field === titleField || "dateField" in view && column.field === view.dateField ||
                     view.kind === "kanban" && column.field === view.groupField ? null :
@@ -63,6 +61,8 @@ export default function RecordPresentation({ view, page, partial, controls, reta
     }
     return <div data-record-view={view.kind} inert={retained} className="max-h-[65dvh] min-w-0 overflow-auto p-3">
         {partial && <p className="mb-2 text-xs text-muted-foreground">仅展示本页记录。</p>}
-        {body(view, page, card)}
+        {view.kind === "cards" || view.kind === "list"
+            ? <RecordCards page={page} view={view} selection={selection} actions={actions} />
+            : body(view, page, card)}
     </div>
 }

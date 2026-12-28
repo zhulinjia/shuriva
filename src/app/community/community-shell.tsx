@@ -38,8 +38,8 @@ export function CommunityShell({ username, onLogout }: { username: string; onLog
     const [sidebarOpen, setSidebarOpen] = useState<boolean>()
     const [inputs] = useState(() => new WorkspaceInputs())
     useEffect(() => inputs.watchReload(), [inputs])
-    useEffect(() => onSourceScopeReset((owner, id, reason) => {
-        if (owner === client) inputs.invalidateSource(id, reason)
+    useEffect(() => onSourceScopeReset((owner, id) => {
+        if (owner === client) inputs.invalidateSource(id)
     }), [client, inputs])
     const safeDestination = useRef<string | null>(null)
     const { setDirty, setSaving, logoutError, handleLogout, dialog } = useCommunityLeave(onLogout, safeDestination)

@@ -8,7 +8,18 @@ const table = { type: "table" as const, id: "one", title: "列表", queryId: "re
 const other = { ...table, id: "two" }
 const draft: WorkspaceDocument = {
     version: 2, title: "工作台", description: "",
-    queries: [{ id: "records", datasourceId: "source", table: "records", fields: ["id"], offset: 0, limit: 50, filters: [] }],
+    queries: [{
+        id: "records",
+        datasourceId: "source",
+        table: "records",
+        fields: ["id"],
+        offset: 0,
+        limit: 50,
+        filters: [],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT id FROM records",
+        identity: "id",
+    }],
     components: [table, other],
 }
 const ready = { draft, busy: false, editingLocked: false, editBlocked: false, dirty: false, saved: true, using: false }

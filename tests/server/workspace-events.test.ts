@@ -78,10 +78,10 @@ test("private point parameters do not change peer pagination or selection", () =
 })
 
 test("a private view binding only changes that view's read identity", () => {
-    const base = { datasourceId: randomUUID(), table: "orders" }
+    const base = { datasourceId: randomUUID(), table: "orders", sql: "SELECT name FROM orders", operation: { id: "data.query", version: 2 } }
     const chart = { id: "status", title: "状态", type: "chart", chartType: "bar", xField: "name", yField: "n", queryId: "q" } as const
     const before = workspaceDocumentSchema.parse({ version: 2, title: "状态", description: "",
-        queries: [{ ...base, id: "q", fields: ["name", "n"], groupBy: ["name"], aggregates: [{ fn: "count", field: "name", as: "n" }] },
+        queries: [{ ...base, id: "q", fields: ["name", "n"], sql: "SELECT name, COUNT(name) AS n FROM orders GROUP BY name", annotations: { dimensions: ["name"], measures: [{ fn: "count", field: "name", as: "n" }] } },
             { ...base, id: "list", fields: ["name"] }],
         components: [chart, { type: "table", title: "列表", queryId: "list", id: "items" }] })
     const after = workspaceDocumentSchema.parse({ ...before, queries: [...before.queries, { ...base, id: "own", fields: ["name"] }],
@@ -97,7 +97,14 @@ test("a private view binding only changes that view's read identity", () => {
 })
 
 test("a private count edit invalidates its read without resetting page controls or reusing them on a new binding", () => {
-    const query = { id: "orders", table: "orders", datasourceId: randomUUID(), fields: ["store", "state"] }
+    const query = {
+        id: "orders",
+        table: "orders",
+        datasourceId: randomUUID(),
+        fields: ["store", "state"],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT store, state FROM orders",
+    }
     const control = { id: "shop", field: "store", operator: "eq", valueType: "text", label: "门店", defaultValue: "江北" }
     const card = { id: "card", queryId: "orders", type: "count", title: "统计", pageFilters: [control] }
     const table = { id: "table", queryId: "orders", type: "table", title: "订单", pageFilters: [control] }
@@ -120,7 +127,14 @@ test("a private count edit invalidates its read without resetting page controls 
 })
 
 test("a label edit preserves page state, and each changed receiver resets only its own filter", () => {
-    const query = { id: "q", table: "orders", datasourceId: randomUUID(), fields: ["region", "name", "state"] }
+    const query = {
+        id: "q",
+        table: "orders",
+        datasourceId: randomUUID(),
+        fields: ["region", "name", "state"],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT region, name, state FROM orders",
+    }
     const make = (label: string, field: string) => workspaceDocumentSchema.parse({
         version: 2, title: "订单", queries: [query], components: [
             { id: "list", type: "table", title: "列表", queryId: "q", pageFilters: [

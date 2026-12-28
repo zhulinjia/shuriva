@@ -54,10 +54,6 @@ function filterChanges(before: WorkspaceQuery["filters"] = [], after: WorkspaceQ
     for (const item of added) report(`新增 ${describe(item)}`)
 }
 
-function sort(order: WorkspaceQuery["orderBy"]) {
-    return order ? `${versionLabel(order.field)} ${order.direction === "asc" ? "升序" : "降序"}` : "默认顺序"
-}
-
 function queryChanges(before: WorkspaceQuery, after: WorkspaceQuery, report: Report) {
     const binding = queryBindingChange(before, after)
     if (binding) report(binding)
@@ -71,15 +67,11 @@ function queryChanges(before: WorkspaceQuery, after: WorkspaceQuery, report: Rep
         if (!added.length && !removed.length) report("重新排列了字段")
     }
     if (before.limit !== after.limit) report(`每页条数从 ${before.limit} 改为 ${after.limit}`)
-    if (before.offset !== after.offset) report(`起始行从 ${before.offset + 1} 改为 ${after.offset + 1}`)
-    if (!same(before.orderBy, after.orderBy)) report(`排序从 ${sort(before.orderBy)} 改为 ${sort(after.orderBy)}`)
-    filterChanges(before.filters, after.filters, (item) => report(`固定筛选${item}`))
-    filterChanges(before.having, after.having, (item) => report(`汇总后筛选${item}`))
-    if (before.distinct !== after.distinct) report(after.distinct ? "启用去重" : "取消去重")
-    if (!same(before.groupBy, after.groupBy)) report(after.groupBy ? `改为按 ${list(after.groupBy)} 分组` : "取消分组")
-    if (!same(before.aggregates, after.aggregates)) report("更改了汇总计算")
-    if (!same(before.timeBucket, after.timeBucket)) report("更改了日期分组")
-    if (!same(before.lookup, after.lookup)) report("调整了关联查询")
+    if (before.annotations?.unique !== after.annotations?.unique) report(after.annotations?.unique ? "启用去重" : "取消去重")
+    if (!same(before.annotations?.dimensions, after.annotations?.dimensions)) report(after.annotations?.dimensions ? `改为按 ${list(after.annotations?.dimensions)} 分组` : "取消分组")
+    if (!same(before.parameters, after.parameters)) report("更改了查询参数")
+    if (!same(before.annotations?.measures, after.annotations?.measures)) report("更改了汇总计算")
+    if (!same(before.timeAxis, after.timeAxis)) report("更改了日期分组")
 }
 
 function tableChanges(before: Table, after: Table, oldFields: string[], newFields: string[], report: Report) {

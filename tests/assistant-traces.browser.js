@@ -28,17 +28,29 @@ export default async function traceHistory(page, origin) {
     const followUp = page.waitForRequest(origin + "/api/assistant/turns")
     const first = await send("重复读取记录结构")
     const input = (await followUp).postDataJSON()
-    assert.deepEqual(input.continuation, { previousInstruction: topic })
+    assert.equal(input.continuation, undefined)
+    assert.ok(input.conversationId)
+    assert.equal(input.dialogueRef, undefined, "A synthetic reply without a server ticket cannot mint conversation history")
     await button("新对话").waitFor()
-    const second = await send("连续两次缺少记录标题")
-    assert.deepEqual(second.blocks.map(block => block.kind), ["question"])
+    const second = await send("连续缺少记录标题")
+    assert.deepEqual(second.blocks.map(block => block.kind), ["text"])
+    assert.equal(second.blocks[0].modelText, true)
+    assert.equal(second.blocks[0].blocked, "no_progress")
     const draft = (await followUp).headers()["x-shuriva-log-draft"]
     assert.ok(draft)
     const created = await page.request.post(origin + "/api/workspaces", {
         headers: { origin, "x-shuriva-request": "1", "x-shuriva-log-draft": draft },
         data: {
             version: 2, title: "对话记录",
-            queries: [{ id: "q", datasourceId: input.datasourceIds[0], table: "records", fields: ["id", "name"] }],
+            queries: [{
+                id: "q",
+                datasourceId: input.datasourceIds[0],
+                table: "records",
+                fields: ["id", "name"],
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, name FROM records",
+                identity: "id",
+            }],
             components: [{ id: "list", type: "table", title: "记录表", queryId: "q" }],
         },
     })
@@ -68,11 +80,18 @@ export default async function traceHistory(page, origin) {
     const total = data.items.reduce((sum, item) => sum + (item.kind === 'ai' ? item.events.length + 2 : 1), 0)
     await rows.locator('[aria-posinset="' + total + '"]').waitFor()
     assert.equal(data.items.find(row => row.traceId === first.traceId)?.outcome, "blocked")
-    assert.equal(data.items.find(row => row.traceId === second.traceId)?.outcome, "blocked")
-    await rows.getByText(/任务未完成 · 校验未通过/).first().waitFor()
+    const rejected = data.items.find(row => row.traceId === second.traceId)
+    assert.equal(rejected?.outcome, "blocked")
+    assert.ok(!JSON.stringify(rejected).includes(second.blocks[0].text))
+    assert.ok(rejected.correctionUsage?.local > 0)
+    assert.equal(rejected.correctionUsage.resubmit, 0)
+    const detail = rejected.events.find(({ event }) => event.parameterIssues?.length)?.event
+    assert.match(detail.proposalVersion, /^[a-f0-9]{16}$/)
+    assert.deepEqual(detail.parameterIssues[0].path, ["title"])
+    await rows.getByText(/任务未完成 · 连续操作未能推进任务/).first().waitFor()
     assert.equal(calls.length, 1, "No per-request fan-out")
     assert.equal(await page.getByRole("dialog").count(), 1)
-    assert.doesNotMatch(await rows.innerText(), /records|Alpha|连续两次缺少记录标题|验收测试库/)
+    assert.doesNotMatch(await rows.innerText(), /records|Alpha|连续缺少记录标题|验收测试库/)
     assert.equal(await page.getByLabel("开始时间").count(), 0)
     await button("日志说明").click()
     await page.getByText(/仅保留脱敏摘要/).waitFor()
@@ -134,6 +153,7 @@ export default async function traceHistory(page, origin) {
     await page.getByLabel("执行结果").selectOption("blocked")
     await page.getByText(/2 次请求 · /).waitFor()
     await info(second)
+    await page.getByText(/局部修复 \d+ 次 · 完整重提 0 次/).waitFor()
     await page.keyboard.press("Escape")
     await search.fill("bad")
     await search.press("Enter")
@@ -150,6 +170,7 @@ export default async function traceHistory(page, origin) {
     await page.keyboard.press("Escape")
     await rows.waitFor({ state: "hidden" })
     const saved = await checkWorkspaceLabels(page, origin, input, rows)
+    await checkReviewDiagnostics(page, endpoint, data, open, rows)
     await checkVirtualConsole(page, endpoint, viewport, data, id, open)
     await checkWorkspaceView(page, origin, saved)
 }
@@ -180,6 +201,8 @@ async function checkWorkspaceView(page, origin, saved) {
     await checkConsoleLayout(scope)
     await btn("更早").click()
     await scope.getByText("第 2 页").waitFor()
+    // The console opens at the newest line. Earlier events may be outside the virtual window.
+    await scope.getByRole("region", { name: "日志控制台" }).evaluate(el => { el.scrollTop = 0 })
     await rows.getByText(/创建工作台 · 成功/).waitFor()
     await btn("较新").click()
     await scope.getByText("第 1 页").waitFor()
@@ -235,7 +258,15 @@ async function checkWorkspaceLabels(page, origin, { datasourceIds, aiModel }, ro
     for (const title of ["订单看板", "会员统计", "订单看板"]) {
         const created = await page.request.post(origin + "/api/workspaces", { headers, data: {
             version: 2, title,
-            queries: [{ id: "q", datasourceId: datasourceIds[0], table: "records", fields: ["id", "name"] }],
+            queries: [{
+                id: "q",
+                datasourceId: datasourceIds[0],
+                table: "records",
+                fields: ["id", "name"],
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, name FROM records",
+                identity: "id",
+            }],
             components: [{ id: "list", type: "table", title: "记录表", queryId: "q" }],
         } })
         assert.equal(created.status(), 201, await created.text())
@@ -273,6 +304,41 @@ async function checkWorkspaceLabels(page, origin, { datasourceIds, aiModel }, ro
     }
     assert.equal(requests.size, 2, "Two same-name workspaces must open distinct logs")
     return saved
+}
+
+async function checkReviewDiagnostics(page, endpoint, data, open, rows) {
+    // Exercise the console independently of provider latency and response wording.
+    const sample = data.items.find(row => row.kind === "ai")
+    const initial = { calls: 1, items: 3, elapsedMs: 300, inputTokens: 90, outputTokens: 24 }
+    const local = { calls: 1, items: 1, elapsedMs: 120, inputTokens: 40, outputTokens: 9 }
+    const model = (phase, usage) => ({
+        kind: "model", purpose: "step", tool: "review_delivery", action: "call", observations: 0, bytes: 80,
+        review: { phase, revision: 2, items: usage.items }, elapsedMs: usage.elapsedMs,
+        inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
+    })
+    const trace = {
+        ...sample, outcome: "partial", calls: 2, inputTokens: 130, outputTokens: 33, elapsedMs: 420,
+        repair: "none", correctionUsage: undefined, reviewUsage: { initial, local },
+        events: [
+            { at: 300, event: model("initial", initial) },
+            { at: 300, event: { kind: "decision", reason: "validation", tool: "review_delivery",
+                itemIndex: 0, issue: "review_kind_mismatch", expectedKind: "control", actualKind: "column" } },
+            { at: 420, event: model("local", local) },
+            { at: 420, event: { kind: "decision", reason: "review", tool: "review_delivery", completed: 2, pending: 1 } },
+        ],
+    }
+    await page.route(endpoint + "**", route => route.fulfill({ json: { ...data, items: [trace] } }), { times: 1 })
+    await open.click()
+    await rows.getByText(/首次复核 3 项 · 版本 2/).waitFor()
+    await rows.getByText(/局部复核 1 项 · 版本 2/).waitFor()
+    await rows.getByText(/第 1 项 · 证据类型不符 · 预期为控件 · 实际为展示列/).waitFor()
+    await rows.getByText(/已完成 2 项 · 待办 1 项/).waitFor()
+    await rows.getByRole("button", { name: "请求信息 " + trace.requestId.slice(0, 8) }).first().click()
+    await page.getByText(/首次复核 1 次 · 共 3 项 · 300 ms · 输入 90 \/ 输出 24 Token/).waitFor()
+    await page.getByText(/局部复核 1 次 · 共 1 项 · 120 ms · 输入 40 \/ 输出 9 Token/).waitFor()
+    await page.keyboard.press("Escape")
+    await page.keyboard.press("Escape")
+    await rows.waitFor({ state: "hidden" })
 }
 
 async function checkVirtualConsole(page, endpoint, viewport, data, workspaceId, open) {

@@ -1,3 +1,5 @@
+import { testAccess } from "../fixtures/native-query.js"
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import { randomUUID } from "node:crypto"
 import { mkdtempSync, realpathSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -20,6 +22,9 @@ export function documentFor(datasourceId: string) {
     queries: [{
       id: "records",
       datasourceId,
+      operation: queryOperation,
+      sql: "SELECT id, name, status FROM records",
+      identity: "id",
       table: "records",
       fields: ["id", "name", "status"],
       filters: [] as { field: string; operator: "eq"; value: string }[],
@@ -88,7 +93,15 @@ export async function createFixture(t: TestContext, tempRoot = tmpdir()) {
       payload: { name, engine: "sqlite", config: { path } },
     })
     if (response.statusCode !== 201) throw new Error(`Test datasource creation failed: ${response.statusCode}`)
-    return (response.json() as { id: string }).id
+    const { id } = response.json() as { id: string }
+    const url = "/api/datasources/" + id
+    const schema = await app.inject({ method: "GET", url: url + "/schema", headers: { cookie } })
+    if (schema.statusCode !== 200) throw new Error("Failed to inspect fixture source")
+    const { tables, preferences } = schema.json()
+    const grant = await app.inject({ method: "PUT", url: url + "/metadata", headers: { ...WRITE_HEADERS, cookie },
+      payload: { ...preferences, access: testAccess(tables) } })
+    if (grant.statusCode !== 200) throw new Error("Failed to authorize fixture source: " + grant.body)
+    return id
   }
 
   return { app, storage, directory, login, createSqliteFile, createSource }

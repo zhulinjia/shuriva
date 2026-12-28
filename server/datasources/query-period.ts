@@ -15,7 +15,7 @@ export type TimeBindings = Map<Filter, TimeBoundary>
 export function bindPeriod(bounds: TimeBindings, query: WorkspaceQuery, filters: Filter[], input: Period,
     tables: readonly TableInfo[], now: Date, window?: ActiveInterval) {
     const period = periodSchema.safeParse(input).data
-    if (!period || query.sql || query.api || query.lookup?.fields.some(f => f.as === period.field) ||
+    if (!period || query.api ||
         filters.length + 2 > WORKSPACE_QUERY_FILTER_LIMIT) invalidParams("时段或筛选条件无效。")
     const { field, range } = period
     const type = tables.find(table => table.name === query.table)?.columns.find(c => c.name === field)?.type

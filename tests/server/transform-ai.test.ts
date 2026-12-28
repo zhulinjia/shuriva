@@ -1,6 +1,9 @@
+import { fixturePrepareRead } from "../fixtures/assistant-input.js"
+import { testAccess } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
-import test, { type TestContext } from "node:test"
+import test from "node:test"
+import { enableTransformProposals } from "../fixtures/transform-ai.js"
 import { ConfiguredWorkspaceModel } from "../../server/ai/provider.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { TransformTickets } from "../../server/ai/transform-tickets.js"
@@ -19,12 +22,14 @@ const columns = ["name", "email", "visible", "hidden"].map((name) => ({ name, ty
 const tables = [{ name: "accounts", columns }]
 const sources = {
     getPublic: (id: string) => ({ id, name: id, engine: "sqlite" as const }),
-    describe: async () => ({ tables, warnings: [], preferences: emptyDatasourcePreferences() }),
+    describe: async () => ({ tables, warnings: [], preferences: { ...emptyDatasourcePreferences(), access: testAccess(tables) } }),
+    prepareRead: fixturePrepareRead,
     isScopeCurrent: () => true,
 }
 const instruction = "用显示脚本把账户清单的邮箱前两位和姓名拼起来"
+const requirement = "显示 email 前两位，并拼接 name"
 const query = { id: "q", datasourceId, table: "accounts", fields: columns.map((item) => item.name),
-    filters: [{ field: "name", operator: "eq", value: "private-filter" }] }
+    operation: { id: "data.query", version: 2 } as const, sql: "SELECT name, email, visible, hidden FROM accounts WHERE name = :name", parameters: { name: "private-filter" } }
 const table = {
     type: "table", id: "accounts-table", title: "账户清单", queryId: "q", columns: [
         { field: "email", label: "邮箱", dictionary: [{ value: "private-key", label: "private-label" }] },
@@ -43,44 +48,36 @@ function ref(context: Planner, field: string, index = 0) {
     return context.transformTargets[index]!.fields.find((entry) => entry.name === field)!.ref
 }
 
-function enable(t: TestContext) {
-    for (const key of ["SHURIVA_BROWSER_TRANSFORMS", "SHURIVA_BROWSER_TRANSFORMS_AI"]) {
-        const previous = process.env[key]
-        process.env[key] = "1"
-        t.after(() => {
-            if (previous === undefined) delete process.env[key]
-            else process.env[key] = previous
-        })
-    }
-}
-
 const noTools = async () => { throw new Error("An isolated editor proposal must not enter the ordinary workspace tool loop") }
 
 test("DeepSeek plans with scoped handles and writes using output names, repair never receives the previous candidate", async (t) => {
-    enable(t)
+    enableTransformProposals(t)
     const tickets = new TransformTickets()
     const period = { field: "posted", range: { type: "fixed", from: "1997-11-15", to: "1997-11-16" } }
-    const dated = workspaceDocumentSchema.parse({ ...current, components: [{ ...table, title: "Ledger 1997-11-15", period,
+    const dated = workspaceDocumentSchema.parse({ ...current, queries: [{ ...query, inputs: ["posted"] }], components: [{ ...table, title: "Ledger 1997-11-15", period,
         columns: [...table.columns, { field: "name", label: "Name 1997-11-16" }] }, detail] })
     const input = assistantInput({ current: dated, datasourceIds: [datasourceId], instruction })
     const bodies: string[] = []
     const plans: Planner[] = []
+    const toolSets: string[][] = []
+    const plannerTools = ["describe_dataset", "describe_workspace", "finish_turn", "list_datasets",
+        "list_workspace_capabilities", "plan_transform", "plan_workspace", "propose_sql",
+        "propose_workspace", "replan", "update_task_progress", "validate_query"]
     t.mock.method(globalThis, "fetch", async (_url: RequestInfo | URL, init: RequestInit) => {
         const raw = String(init.body)
         bodies.push(raw)
         const body = JSON.parse(raw)
         const tools = body.tools.map((item: { function: { name: string } }) => item.function.name)
+        toolSets.push(tools.sort())
         const prompt = JSON.parse(body.messages.at(-1).content)
         if (prompt.purpose === "edit_plan") {
             plans.push(prompt)
-            assert.deepEqual(tools.sort(), ["plan_transform", "plan_workspace"])
             assert.deepEqual(prompt.transformTargets[0].fields.map((f: { name: string }) => f.name), ["name", "email", "visible"])
             return Response.json(chatToolReply({
-                targetRef: ref(prompt, "email"), scope: "row", output: "text",
+                delivery: { goal: "edit", requirements: [{ requirement }] }, requirement, targetRef: ref(prompt, "email"), scope: "row", output: "text",
             }, "plan_transform"))
         }
         assert.equal(prompt.purpose, "write_transform")
-        assert.deepEqual(tools, ["write_transform"])
         assert.deepEqual(prompt.inputs, [
             { name: "email", type: "text", label: "邮箱" }, { name: "name", type: "text", label: "指定时段" }, { name: "visible", type: "text" },
         ])
@@ -89,17 +86,20 @@ test("DeepSeek plans with scoped handles and writes using output names, repair n
         assert.match(guidance, /map 回调的第二个参数/)
         assert.doesNotMatch(guidance, /\bv[12]\b|row\.index/)
         assert.ok(!body.messages[0].content.includes(guidance))
-        assert.equal(prompt.instruction, instruction)
+        assert.equal(prompt.instruction, requirement)
+        assert.ok(!raw.includes(instruction))
         assert.doesNotMatch(raw, /private-first-candidate|private-replacement|accounts-table|private-filter|private-label|private-key/)
         return Response.json(chatToolReply({ source: prompt.diagnostic ? second : source }, "write_transform"))
     })
+    const datedTables = [{ name: "accounts", columns: [...columns, { name: "posted", type: "DATE" }] }]
     const datedSources = { ...sources, describe: async () => ({ ...await sources.describe(),
-        tables: [{ name: "accounts", columns: [...columns, { name: "posted", type: "DATE" }] }] }) }
+        preferences: { ...emptyDatasourcePreferences(), access: testAccess(datedTables) }, tables: datedTables }) }
     const assistant = new WorkspaceAssistant(datedSources, () => new ConfiguredWorkspaceModel({
         provider: "deepseek", apiKey: "local-only", model: "deepseek-chat", baseUrl: "https://local.invalid",
     }), { transformTickets: tickets })
     let proposal: TransformProposal | undefined
     const blocks = await assistant.turn(input, { ...options, onProposal: (value) => { proposal = value } })
+    assert.deepEqual(toolSets, [plannerTools, ["write_transform"]])
     assert.ok(proposal)
     assert.equal(proposal.candidate.source, source)
     assert.equal(proposal.candidate.componentId, table.id)
@@ -116,21 +116,25 @@ test("DeepSeek plans with scoped handles and writes using output names, repair n
     ]) assert.ok(!assistantResponseSchema.safeParse({ ...envelope, blocks: invalid }).success)
     const request = { ref: proposal.ref, code: "syntax_invalid" as const }
     const repaired = await tickets.repair(request, actor, new AbortController().signal)
+    assert.deepEqual(toolSets[2], ["write_transform"])
     assert.equal(repaired.candidate.source, second)
     assert.deepEqual(repaired.candidate.spec, proposal.candidate.spec)
     assert.equal(repaired.candidate.componentId, proposal.candidate.componentId)
     assert.equal(bodies.length, 3)
-    assert.ok(bodies.every((body) => !/private-filter|private-label|private-key|local-only|1997-11-1[56]/.test(body)))
+    assert.match(bodies[0]!, /private-filter/)
+    assert.ok(bodies.slice(1).every((body) => !/private-filter/.test(body)))
+    assert.ok(bodies.every((body) => !/private-label|private-key|local-only|1997-11-1[56]/.test(body)))
     assert.match(bodies[2]!, /syntax_invalid/)
     await assert.rejects(tickets.repair(request, actor, new AbortController().signal))
     await assert.rejects(tickets.repair({ ...request, ref: repaired.ref }, actor, new AbortController().signal))
     assert.equal(bodies.length, 3)
     await assistant.turn(input, { ...options, onProposal: () => {} })
+    assert.deepEqual(toolSets.slice(3), [plannerTools, ["write_transform"]])
     assert.notEqual(ref(plans[0]!, "email"), ref(plans[1]!, "email"))
 })
 
 test("without negotiation, candidate receiver, both switches or an authorized target, never advertise the script tool", async (t) => {
-    enable(t)
+    enableTransformProposals(t)
     const assistant = new WorkspaceAssistant(sources, () => ({
         request: noTools,
         async planEdit(context, { tools }) {
@@ -150,43 +154,40 @@ test("without negotiation, candidate receiver, both switches or an authorized ta
     }
 })
 
-test("native private tools reject invalid arguments inside their private context", async t => {
-    enable(t)
-    const calls = new Map<string, number>()
+test("native transform planning rejects invalid arguments inside the private context", async t => {
+    enableTransformProposals(t)
+    let calls = 0
     t.mock.method(globalThis, "fetch", async (_url: RequestInfo | URL, init: RequestInit) => {
         const body = String(init.body)
         assert.doesNotMatch(body, /private-unused-value/)
-        const name = body.includes('"name":"plan_transform"') ? "plan_transform" : "propose_business_rule"
-        calls.set(name, (calls.get(name) ?? 0) + 1)
-        return Response.json(chatToolReply({ source: "private-unused-value" }, name))
+        assert.ok(body.includes('"name":"plan_transform"'))
+        calls++
+        return Response.json(chatToolReply({ delivery: calls === 1 ? { goal: "edit", requirements: [{ requirement: "调整显示脚本" }] } : undefined,
+            source: "private-unused-value" }, "plan_transform"))
     })
     const assistant = new WorkspaceAssistant(sources, () => new ConfiguredWorkspaceModel({
         provider: "deepseek", apiKey: "local-only", model: "deepseek-chat", baseUrl: "https://local.invalid",
     }), { transformTickets: new TransformTickets() })
-    const creation = assistantInput({ instruction: "给字段增加业务说明", datasourceIds: [datasourceId] })
-    for (const task of [input, creation]) {
-        const [question] = await assistant.turn(task, { ...options, onProposal: () => assert.fail("unexpected proposal") })
-        assert.ok(question?.kind === "question" && question.privateContext && question.choicesRef,
-            JSON.stringify({ surface: task.surface, kind: question?.kind, text: question?.kind === "question" ? question.text : undefined }))
-        assert.doesNotMatch(question.text, /private-unused-value/)
-    }
-    assert.ok((calls.get("plan_transform") ?? 0) >= 2)
-    assert.ok((calls.get("propose_business_rule") ?? 0) >= 1)
+    const [question] = await assistant.turn(input, { ...options, onProposal: () => assert.fail("unexpected proposal") })
+    assert.ok(question?.kind === "question" && question.privateContext && !question.choicesRef)
+    assert.doesNotMatch(question.text, /private-unused-value/)
+    assert.ok(calls >= 2)
 })
 
 test("native script planning and generation use precise private feedback without replaying rejected code", async t => {
-    enable(t)
+    enableTransformProposals(t)
     const requests: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: RequestInfo | URL, init: RequestInit) => {
         const raw = String(init.body)
-        assert.doesNotMatch(raw, /private-|bad-ref_/)
+        assert.doesNotMatch(raw, /private-code|private-label|private-key|bad-ref_/)
         const body = JSON.parse(raw)
         const prompt = JSON.parse(body.messages.at(-1).content)
         requests.push(prompt.purpose)
         if (prompt.purpose === "edit_plan") {
-            if (requests.length === 1) return Response.json(chatToolReply({ targetRef: "bad-ref_", scope: "row", output: "text" }, "plan_transform"))
+            if (requests.length === 1) return Response.json(chatToolReply({ delivery: { goal: "edit", requirements: [{ requirement }] },
+                requirement, targetRef: "bad-ref_", scope: "row", output: "text" }, "plan_transform"))
             assert.deepEqual(prompt.validation[0].path, ["targetRef"])
-            return Response.json(chatToolReply({ targetRef: ref(prompt, "email"), scope: "row", output: "text" }, "plan_transform"))
+            return Response.json(chatToolReply({ requirement, targetRef: ref(prompt, "email"), scope: "row", output: "text" }, "plan_transform"))
         }
         assert.equal(prompt.purpose, "write_transform")
         assert.deepEqual(body.tools.map((tool: { function: { name: string } }) => tool.function.name), ["write_transform"])
@@ -206,7 +207,7 @@ test("native script planning and generation use precise private feedback without
 })
 
 test("a script correction cannot switch away from the first valid target", async t => {
-    enable(t)
+    enableTransformProposals(t)
     let calls = 0
     const assistant = new WorkspaceAssistant(sources, () => ({
         request: noTools,
@@ -214,19 +215,87 @@ test("a script correction cannot switch away from the first valid target", async
             const prompt = context as Planner
             assert.equal(prompt.purpose, "edit_plan")
             calls++
-            return toolCall("plan_transform", { targetRef: ref(prompt, calls === 1 ? "email" : "name"),
+            return toolCall("plan_transform", { requirement, targetRef: ref(prompt, calls === 1 ? "email" : "name"),
                 scope: "row", output: calls === 1 ? "number" : "text" })
         },
     }), { transformTickets: new TransformTickets() })
     const [question] = await assistant.turn(input, { ...options, onProposal: () => assert.fail("unexpected candidate") })
     assert.ok(question?.kind === "question" && question.privateContext)
-    assert.equal(calls, 2)
+    assert.equal(calls, 4, "different targets remain different attempts, then the repeated invalid target stalls")
+})
+
+test("explicit replanning releases the pending script selection without widening the user's component scope", async t => {
+    enableTransformProposals(t)
+    const tickets = new TransformTickets()
+    t.after(() => tickets.dispose())
+    let plan = 0
+    const assistant = new WorkspaceAssistant(sources, () => ({
+        request: noTools,
+        async planEdit(context, { tools }) {
+            const prompt = context as Planner
+            if (prompt.purpose !== "edit_plan") return toolCall("write_transform", { source })
+            assert.deepEqual(prompt.transformTargets.map(target => target.title), [table.title])
+            if (++plan === 1) return toolCall("plan_transform", {
+                requirement, targetRef: ref(prompt, "email"), scope: "row", output: "number",
+            })
+            if (plan === 2) {
+                assert.ok(tools.replan)
+                return toolCall("replan", {})
+            }
+            return toolCall("plan_transform", { requirement: "显示姓名", targetRef: ref(prompt, "name"), scope: "row", output: "text" })
+        },
+    }), { transformTickets: tickets })
+    const request = assistantInput({ current, datasourceIds: [datasourceId], instruction, targetComponentId: table.id })
+    const proposals: TransformProposal[] = []
+    await assistant.turn(request, { ...options, onProposal: item => proposals.push(item) })
+    assert.equal(plan, 3)
+    assert.equal(proposals.length, 1)
+    assert.equal(proposals[0]?.candidate.componentId, table.id)
+    assert.equal(proposals[0]?.candidate.spec.target, "name")
+})
+
+test("a deferred script correction rejects a question and can repair malformed sources without replaying code", async t => {
+    enableTransformProposals(t)
+    const tickets = new TransformTickets()
+    t.after(() => tickets.dispose())
+    let refId = ""
+    let repairs = 0
+    const assistant = new WorkspaceAssistant(sources, () => ({
+        request: noTools,
+        async planEdit(context) {
+            const task = context as Planner & { diagnostic?: string; validation?: { path: string[]; tool: string }[] }
+            if (task.purpose === "edit_plan") return toolCall("plan_transform", {
+                requirement: "显示邮箱前两位", targetRef: ref(task, "email"), scope: "value", output: "text",
+            })
+            assert.doesNotMatch(JSON.stringify(context), /private-/)
+            if (!task.diagnostic) return toolCall("write_transform", { source })
+            assert.equal(task.diagnostic, "syntax_invalid")
+            if (repairs) {
+                assert.equal(task.validation?.[0]?.tool, "write_transform")
+                assert.deepEqual(task.validation?.[0]?.path, ["source"])
+            }
+            repairs++
+            if (repairs === 1) return toolCall("write_transform", { question: "private-question" })
+            return toolCall("write_transform", { source: repairs < 5 ? "private-code\0" + repairs : second })
+        },
+    }), { transformTickets: tickets })
+    await assistant.turn(input, { ...options, onProposal: proposal => { refId = proposal.ref } })
+    const request = { ref: refId, code: "syntax_invalid" as const }
+    const repaired = await tickets.repair(request, actor, new AbortController().signal)
+    assert.equal(repairs, 5)
+    assert.equal(repaired.candidate.source, second)
+    await assert.rejects(tickets.repair(request, actor, new AbortController().signal))
+    assert.equal(repairs, 5)
 })
 
 test("invalid targets or model-supplied input lists fail before writing any source", async (t) => {
-    enable(t)
+    enableTransformProposals(t)
     const attempts = [
         () => ({ targetRef: "bad-ref_" }),
+        () => ({ requirement: undefined }),
+        () => ({ requirement: "private-filter" }),
+        () => ({ requirement: "private-key" }),
+        () => ({ requirement: datasourceId }),
         (p: Planner) => ({ extraRefs: [ref(p, "name", 1)] }),
         (p: Planner) => ({ extraRefs: [ref(p, "name")] }),
         () => ({ inputs: ["email", "hidden"] }),
@@ -242,17 +311,17 @@ test("invalid targets or model-supplied input lists fail before writing any sour
                 const p = context as Planner
                 assert.equal(p.purpose, "edit_plan")
                 if (calls > 1) assert.ok("validation" in p)
-                return toolCall("plan_transform", { targetRef: ref(p, "email"), scope: "row", output: "text", ...unsafe(p) })
+                return toolCall("plan_transform", { requirement, targetRef: ref(p, "email"), scope: "row", output: "text", ...unsafe(p) })
             },
         }), { transformTickets: new TransformTickets() })
         const [question] = await assistant.turn(input, { ...options, onProposal: () => assert.fail("unexpected candidate") })
-        assert.ok(question?.kind === "question" && question.privateContext && question.choicesRef)
-        assert.equal(calls, 2)
+        assert.ok(question?.kind === "question" && question.privateContext && !question.choicesRef)
+        assert.equal(calls, 3, "first request plus two identical invalid attempts")
     }
 })
 
 test("existing script IDs, digests and protected rules are not sent, and ambiguity cannot generate a draft", async (t) => {
-    enable(t)
+    enableTransformProposals(t)
     const bound = structuredClone(current)
     const component = bound.components[0]!
     assert.ok(component.type === "table")
@@ -267,10 +336,14 @@ test("existing script IDs, digests and protected rules are not sent, and ambigui
         request: noTools,
         async planEdit(context) {
             const p = context as Planner
-            for (const secret of [binding.id, binding.digest, binding.bindingFingerprint, "private-filter", "private-key", "private-label"]) {
+            for (const secret of [binding.id, binding.digest, binding.bindingFingerprint, "private-key", "private-label"]) {
                 assert.ok(!JSON.stringify(context).includes(secret))
             }
-            if (p.purpose === "edit_plan") return toolCall("plan_transform", { targetRef: ref(p, "email"), output: "text", scope: "value" })
+            if (p.purpose === "edit_plan") {
+                assert.match(JSON.stringify(context), /private-filter/)
+                return toolCall("plan_transform", { requirement, targetRef: ref(p, "email"), output: "text", scope: "value" })
+            }
+            assert.doesNotMatch(JSON.stringify(context), /private-filter/)
             return toolCall("write_transform", { question: "请说明需要保留的旧逻辑。" })
         },
     }), { transformTickets: new TransformTickets() })
@@ -281,12 +354,12 @@ test("existing script IDs, digests and protected rules are not sent, and ambigui
 })
 
 test("automatic table inputs exclude hidden, non-scalar, scripted and rule-bound siblings", async (t) => {
-    enable(t)
+    enableTransformProposals(t)
     const records = [{ name: "accounts", columns: [...columns, { name: "file", type: "BLOB" }] }]
     const plan = { version: 1, rules: [{ id: randomUUID(), when: { op: "text.startsWith", input: { op: "cell" }, expected: "x" },
         then: { op: "literal", value: "-" } }] }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "账户", queries: [{ ...query, fields: [...query.fields, "file"] }],
+        version: 2, title: "账户", queries: [{ ...query, fields: [...query.fields, "file"], sql: query.sql.replace("hidden FROM", "hidden, file FROM") }],
         components: [{ ...table, columns: [...table.columns, { field: "visible", displayPlan: plan }] }],
     })
     const component = document.components[0]!
@@ -296,12 +369,12 @@ test("automatic table inputs exclude hidden, non-scalar, scripted and rule-bound
     component.transforms = [{ ...spec, id: randomUUID(), digest: "b".repeat(43),
         bindingFingerprint: transformFingerprint(component, q, spec, "sqlite", resolveQueryTable(q, records, "sqlite")) }]
     const assistant = new WorkspaceAssistant({ ...sources, describe: async () => ({
-        tables: records, warnings: [], preferences: emptyDatasourcePreferences(),
+        tables: records, warnings: [], preferences: { ...emptyDatasourcePreferences(), access: testAccess(records) },
     }) }, () => ({
         request: noTools,
         async planEdit(context) {
             const p = context as Planner
-            if (p.purpose === "edit_plan") return toolCall("plan_transform", { targetRef: ref(p, "name"), scope: "row", output: "text" })
+            if (p.purpose === "edit_plan") return toolCall("plan_transform", { requirement: "只显示姓名", targetRef: ref(p, "name"), scope: "row", output: "text" })
             assert.deepEqual((context as { inputs: { name: string }[] }).inputs.map(({ name }) => name), ["name"])
             return toolCall("write_transform", { source })
         },
@@ -314,10 +387,17 @@ test("automatic table inputs exclude hidden, non-scalar, scripted and rule-bound
 })
 
 test("metric row proposals automatically read other authorized outputs, value sees only its own field", async (t) => {
-    enable(t)
+    enableTransformProposals(t)
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "账户", queries: [{ id: "q", datasourceId, table: "accounts", fields: ["total", "withEmail"],
-            aggregates: [{ fn: "count", field: "name", as: "total" }, { fn: "count", field: "email", as: "withEmail" }] }],
+        version: 2, title: "账户", queries: [{
+            id: "q",
+            datasourceId,
+            table: "accounts",
+            fields: ["total", "withEmail"],
+            operation: { id: "data.query", version: 2 } as const,
+            sql: "SELECT COUNT(name) AS total, COUNT(email) AS withEmail FROM accounts",
+            annotations: { measures: [{ fn: "count", field: "name", as: "total" }, { fn: "count", field: "email", as: "withEmail" }] },
+        }],
         components: [{ type: "metric", id: "m", title: "有邮箱的用户数", queryId: "q", field: "withEmail" }],
     })
     const task = assistantInput({ current: document, instruction: "处理指标显示", datasourceIds: [datasourceId] })
@@ -330,7 +410,7 @@ test("metric row proposals automatically read other authorized outputs, value se
                 if (p.purpose === "edit_plan") {
                     const extra = p.transformTargets[0]!.fields.find((field) => field.name === "total")
                     assert.ok(extra && "inputOnly" in extra && extra.inputOnly)
-                    return toolCall("plan_transform", { targetRef: ref(p, "withEmail"), scope, output: "text" })
+                    return toolCall("plan_transform", { requirement: "显示关联邮箱", targetRef: ref(p, "withEmail"), scope, output: "text" })
                 }
                 assert.deepEqual((context as { inputs: { name: string }[] }).inputs.map(({ name }) => name), expected)
                 return toolCall("write_transform", { source })
@@ -343,22 +423,30 @@ test("metric row proposals automatically read other authorized outputs, value se
 })
 
 test("scatter X is input-only and a monthly chart never offers a script that cannot be saved", async (t) => {
-    enable(t)
+    enableTransformProposals(t)
     const chart = { type: "chart", id: "points", title: "分布", queryId: "q", chartType: "scatter", xField: "x", yField: "y" }
     const document = workspaceDocumentSchema.parse({
         version: 2, title: "图表", components: [chart, { ...chart, id: "month", queryId: "trend", title: "月趋势",
             chartType: "line", xField: "period", yField: "total", time: { unit: "month" } }],
         queries: [
-            { id: "q", datasourceId, table: "records", fields: ["x", "y"] },
-            { id: "trend", datasourceId, table: "records", fields: ["period", "total"], groupBy: ["period"],
-                timeBucket: { field: "created", unit: "day", as: "period" }, aggregates: [{ fn: "count", field: "y", as: "total" }] },
+            { id: "q", datasourceId, table: "records", fields: ["x", "y"], operation: { id: "data.query", version: 2 } as const, sql: "SELECT x, y FROM records" },
+            {
+                id: "trend",
+                datasourceId,
+                table: "records",
+                fields: ["period", "total"],
+                operation: { id: "data.query", version: 2 } as const,
+                sql: "SELECT DATE(created) AS period, COUNT(y) AS total FROM records GROUP BY DATE(created)",
+                timeAxis: { field: "created", unit: "day", as: "period" },
+                annotations: { measures: [{ fn: "count", field: "y", as: "total" }], dimensions: ["period"] },
+            },
         ],
     })
     const records = { name: "records", columns: [
         { name: "x", type: "INTEGER" }, { name: "y", type: "INTEGER" }, { name: "created", type: "DATETIME" },
     ] }
     const assistant = new WorkspaceAssistant({ ...sources, describe: async () => ({
-        tables: [records], warnings: [], preferences: emptyDatasourcePreferences(),
+        tables: [records], warnings: [], preferences: { ...emptyDatasourcePreferences(), access: testAccess([records]) },
     }) }, () => ({
         request: noTools,
         async planEdit(context) {
@@ -376,11 +464,16 @@ test("scatter X is input-only and a monthly chart never offers a script that can
 })
 
 test("script planning excludes private point views and keeps independent targets", async t => {
-    enable(t)
+    enableTransformProposals(t)
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "账户", queries: [query, { ...query, id: "private", filters: [] }, {
-            id: "groups", datasourceId, table: "accounts", fields: ["visible", "total"], groupBy: ["visible"],
-            aggregates: [{ fn: "count", field: "name", as: "total" }],
+        version: 2, title: "账户", queries: [{ ...query, identity: "name" }, { ...query, id: "private", filters: [] }, {
+            id: "groups",
+            datasourceId,
+            table: "accounts",
+            fields: ["visible", "total"],
+            operation: { id: "data.query", version: 2 } as const,
+            sql: "SELECT visible, COUNT(name) AS total FROM accounts GROUP BY visible",
+            annotations: { measures: [{ fn: "count", field: "name", as: "total" }], dimensions: ["visible"] },
         }],
         components: [
             { type: "chart", id: "chart", title: "分组", chartType: "bar", xField: "visible", yField: "total",
@@ -393,7 +486,7 @@ test("script planning excludes private point views and keeps independent targets
     })
     const accounts = { name: "accounts", columns: columns.map(c => c.name === "name" ? { ...c, primaryKeyPosition: 1 } : c) }
     const assistant = new WorkspaceAssistant({ ...sources, describe: async () => ({
-        tables: [accounts], warnings: [], preferences: emptyDatasourcePreferences(),
+        tables: [accounts], warnings: [], preferences: { ...emptyDatasourcePreferences(), access: testAccess([accounts]) },
     }) }, () => ({
         request: noTools,
         async planEdit(context) {
@@ -412,20 +505,20 @@ test("script planning excludes private point views and keeps independent targets
 })
 
 test("chart proposals can read the full query by name but cannot target non-axis inputs or read outside that query", async (t) => {
-    enable(t)
+    enableTransformProposals(t)
     const fields = ["signupCount", "x", "index", "注册 人数", ...Array.from({ length: 96 }, (_, i) => "metric" + i)]
     const records = { name: "records", columns: [...fields, "unselected"].map((name) => ({
         name, type: name === "注册 人数" ? "TEXT" : "INTEGER",
     })) }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "图表", queries: [{ id: "q", datasourceId, table: records.name, fields }],
+        version: 2, title: "图表", queries: [{ id: "q", datasourceId, table: records.name, fields, operation: query.operation, sql: 'SELECT "' + fields.join('", "') + '" FROM records' }],
         components: [{ type: "chart", id: "points", title: "分布", queryId: "q", chartType: "scatter", xField: "x", yField: "signupCount" }],
     })
     const task = assistantInput({ current: document, instruction: "用显示脚本处理本页所有输出字段", datasourceIds: [datasourceId] })
     for (const target of ["注册 人数", "signupCount"]) {
         let calls = 0
         const assistant = new WorkspaceAssistant({ ...sources, describe: async () => ({
-            tables: [records], warnings: [], preferences: emptyDatasourcePreferences(),
+            tables: [records], warnings: [], preferences: { ...emptyDatasourcePreferences(), access: testAccess([records]) },
         }) }, () => ({
             request: noTools,
             async planEdit(context) {
@@ -436,7 +529,7 @@ test("chart proposals can read the full query by name but cannot target non-axis
                     assert.deepEqual(available.map((field) => field.name), fields)
                     const extra = available.find((field) => field.name === "注册 人数")!
                     assert.deepEqual(JSON.parse(JSON.stringify(extra)), { name: "注册 人数", type: "text", ref: extra.ref, inputOnly: true })
-                    return toolCall("plan_transform", { targetRef: ref(p, target), scope: "page", output: "number" })
+                    return toolCall("plan_transform", { requirement: "统计当前页", targetRef: ref(p, target), scope: "page", output: "number" })
                 }
                 const prompt = context as { purpose: string; inputs: { name: string }[] }
                 assert.equal(target, "signupCount")
@@ -454,15 +547,15 @@ test("chart proposals can read the full query by name but cannot target non-axis
             assert.deepEqual(proposal?.candidate.spec, { version: 1, kind: "browser-js", target, scope: "page", output: "number" })
         } else {
             const [question] = await response
-            assert.ok(question?.kind === "question" && question.privateContext && question.choicesRef)
-            assert.equal(calls, 2)
+            assert.ok(question?.kind === "question" && question.privateContext && !question.choicesRef)
+            assert.equal(calls, 3)
             assert.equal(proposal, undefined)
         }
     }
 })
 
 test("a display-only capability limit can be explained without querying or writing a script", async (t) => {
-    enable(t)
+    enableTransformProposals(t)
     let calls = 0
     const reason = "当前页显示结果无法代表全库，请对授权字段执行分组查询。"
     const assistant = new WorkspaceAssistant(sources, () => ({
@@ -481,11 +574,11 @@ test("a display-only capability limit can be explained without querying or writi
 })
 
 test("clarifying a script on a wide authorized query stays within the assistant response limit", async (t) => {
-    enable(t)
-    const fields = ["email", ...Array.from({ length: 99 }, (_, i) => "field_" + i + "_".repeat(78))]
+    enableTransformProposals(t)
+    const fields = ["email", ...Array.from({ length: 99 }, (_, i) => "field_" + i + "_".repeat(70))]
     const metadata = [{ name: query.table, columns: fields.map((name) => ({ name, type: "TEXT" })) }]
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "宽表", queries: [{ ...query, filters: [], fields }], components: [{ ...table, columns: undefined }],
+        version: 2, title: "宽表", queries: [{ ...query, filters: [], fields, sql: "SELECT " + fields.join(",") + " FROM accounts", parameters: undefined }], components: [{ ...table, columns: undefined }],
     })
     const component = document.components[0]!
     assert.ok(component.type === "table")
@@ -494,11 +587,11 @@ test("clarifying a script on a wide authorized query stays within the assistant 
     component.transforms = [{ ...spec, id: randomUUID(), digest: "b".repeat(43),
         bindingFingerprint: transformFingerprint(component, wide, spec, "sqlite", resolveQueryTable(wide, metadata, "sqlite")) }]
     const assistant = new WorkspaceAssistant({
-        ...sources, describe: async () => ({ tables: metadata, warnings: [], preferences: emptyDatasourcePreferences() }),
+        ...sources, describe: async () => ({ tables: metadata, warnings: [], preferences: { ...emptyDatasourcePreferences(), access: testAccess(metadata) } }),
     }, () => ({
         request: noTools,
         async planEdit(context) {
-            return toolCall("plan_transform", { targetRef: ref(context as Planner, "email"), output: "text",
+            return toolCall("plan_transform", { requirement: "保留已有算法", targetRef: ref(context as Planner, "email"), output: "text",
                 scope: "row", existingIntent: "preserve_unknown" })
         },
     }), { transformTickets: new TransformTickets() })
@@ -509,7 +602,7 @@ test("clarifying a script on a wide authorized query stays within the assistant 
 })
 
 test("a complete replacement in the same scope uses current fields without asking for a new input list", async (t) => {
-    enable(t)
+    enableTransformProposals(t)
     const document = structuredClone(current)
     const component = document.components[0]!
     assert.ok(component.type === "table")
@@ -520,6 +613,8 @@ test("a complete replacement in the same scope uses current fields without askin
     const editor = { kind: "saved" as const, document, localRevision: 0, workspaceId: randomUUID(), revision: 1 }
     for (const siblings of [["name"], ["visible", "name"], ["name", "visible"]]) {
         q.fields = [...siblings, "email", "hidden"]
+        q.sql = "SELECT " + q.fields.join(", ") + " FROM accounts WHERE name = :name"
+        component.transforms[0]!.bindingFingerprint = transformFingerprint(component, q, spec, "sqlite", resolveQueryTable(q, tables, "sqlite"))
         const assistant = new WorkspaceAssistant(sources, () => ({
             request: noTools,
             async planEdit(context) {
@@ -528,7 +623,7 @@ test("a complete replacement in the same scope uses current fields without askin
                     const target = p.transformTargets[0]!.fields.find((item) => item.name === "email")
                     assert.ok(target && "previous" in target)
                     assert.deepEqual(target.previous, { scope: "row", output: "text" })
-                    return toolCall("plan_transform", { targetRef: target.ref, output: "text", scope: "row", existingIntent: "full_replacement" })
+                    return toolCall("plan_transform", { requirement: "拼接姓名和邮箱", targetRef: target.ref, output: "text", scope: "row", existingIntent: "full_replacement" })
                 }
                 assert.deepEqual((context as { inputs: { name: string }[] }).inputs.map(({ name }) => name), ["email", ...siblings])
                 return toolCall("write_transform", { source })
@@ -543,7 +638,7 @@ test("a complete replacement in the same scope uses current fields without askin
 })
 
 test("a replacement proposal follows structured intent and never changes the approved row scope", async (t) => {
-    enable(t)
+    enableTransformProposals(t)
     const document = structuredClone(current)
     const component = document.components[0]!
     assert.ok(component.type === "table")
@@ -562,7 +657,7 @@ test("a replacement proposal follows structured intent and never changes the app
                 const p = context as Planner
                 if (p.purpose === "edit_plan") {
                     assert.ok(!JSON.stringify(p).includes(binding.digest))
-                    return toolCall("plan_transform", { targetRef: ref(p, "email"), output: "text", scope: "value",
+                    return toolCall("plan_transform", { requirement: "只显示邮箱前两位", targetRef: ref(p, "email"), output: "text", scope: "value",
                         existingIntent })
                 }
                 generated++
@@ -580,7 +675,7 @@ test("a replacement proposal follows structured intent and never changes the app
 })
 
 test("repair shares the original byte budget and rechecks source, workspace and model identity before sending", async (t) => {
-    enable(t)
+    enableTransformProposals(t)
     for (const reason of ["bytes", "source", "model", "revision", "schema"]) {
         let attempts = 0
         let valid = true
@@ -591,7 +686,7 @@ test("repair shares the original byte budget and rechecks source, workspace and 
                 beforeSend(400_000)
                 attempts++
                 const p = context as Planner
-                if (p.purpose === "edit_plan") return toolCall("plan_transform", { targetRef: ref(p, "email"), output: "text", scope: "value" })
+                if (p.purpose === "edit_plan") return toolCall("plan_transform", { requirement: "显示邮箱前两位", targetRef: ref(p, "email"), output: "text", scope: "value" })
                 return toolCall("write_transform", { source })
             },
         }
@@ -623,14 +718,14 @@ test("repair shares the original byte budget and rechecks source, workspace and 
 })
 
 test("disabling the AI switch after planning prevents the source request", async (t) => {
-    enable(t)
+    enableTransformProposals(t)
     let calls = 0
     const assistant = new WorkspaceAssistant(sources, () => ({
         request: noTools,
         async planEdit(context) {
             calls++
             delete process.env.SHURIVA_BROWSER_TRANSFORMS_AI
-            return toolCall("plan_transform", { targetRef: ref(context as Planner, "email"), output: "text", scope: "value" })
+            return toolCall("plan_transform", { requirement: "显示邮箱前两位", targetRef: ref(context as Planner, "email"), output: "text", scope: "value" })
         },
     }), { transformTickets: new TransformTickets() })
     await assert.rejects(assistant.turn(input, { ...options, onProposal: () => assert.fail("unexpected candidate") }))

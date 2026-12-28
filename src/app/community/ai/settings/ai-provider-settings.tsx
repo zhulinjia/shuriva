@@ -131,7 +131,7 @@ function ServiceEditor({
 
             {!compact && (
                 <p className="text-xs leading-5 text-muted-foreground">
-                    生成时仅发送需求、获准的结构和工作台配置，隐藏已有筛选值，不发送记录样本。
+                    模型可收到需求、获准的数据结构和工作台配置，包括查询语句及其参数。不会发送查询结果中的记录。
                 </p>
             )}
         </form>

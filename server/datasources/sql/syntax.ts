@@ -1,8 +1,12 @@
 import parserPackage from "node-sql-parser/build/mysql.js"
+import postgresPackage from "node-sql-parser/build/postgresql.js"
+import sqlitePackage from "node-sql-parser/build/sqlite.js"
+import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
 import { ServiceError } from "../../errors.js"
 import type { QueryParameter } from "../contracts.js"
 
 const parser = new parserPackage.Parser()
+const readers = { mysql: parser, sqlite: new sqlitePackage.Parser(), postgresql: new postgresPackage.Parser() }
 export type Node = Record<string, unknown>
 
 export function reject(message = "该 SQL 包含不支持的语法，请简化后重试。"): never {
@@ -44,12 +48,17 @@ export function literal(input: unknown): QueryParameter {
     reject("请使用文本、可精确表示的数字、布尔值或 NULL，大整数请用单引号。")
 }
 
-function normalize(sql: string) {
+function normalize(sql: string, engine?: keyof typeof readers, quoted?: Map<string, string>) {
     if (!sql.trim() || sql.length > 8192 || /[\0\\\p{Surrogate}]/u.test(sql)) reject("SQL 不能为空、包含反斜杠或超过 8192 个字符。")
+    let marker = "__shuriva_quoted_"
+    while (sql.toLowerCase().includes(marker)) marker += "q"
     let depth = 0
     let count = 0
-    // One portable input grammar. Accept standard or backtick identifiers and SQL doubled single quotes.
-    const result = sql.trim().replace(/;$/, "").replace(/'(?:[^']|'')*'|"[^"`]*"|`[^`]*`|--|\/\*|[;'"`#()]|(?:\d+\.\d*|\.\d+)[\w$]*|[\w$]+|[^\s]/gu, token => {
+    let previous = ""
+    let before = ""
+    // Bound the parser's input lexically. SQL values remain opaque, including strings
+    // containing semicolons, placeholders or quoted keywords.
+    const result = sql.trim().replace(/;$/, "").replace(/'(?:[^']|'')*'|"(?:[^"`]|"")*"|`(?:[^`]|``)*`|--|\/\*|[;'"`#()]|(?:\d+\.\d*|\.\d+)[\w$]*|[\w$]+|[^\s]/gu, token => {
         if (++count > 800 || (token === "(" && ++depth > 16) || (token === ")" && --depth < 0)) reject("SQL 过于复杂或括号不匹配。")
         // The parser can silently round long decimals before emitting a number node.
         if (/^(?:\d|\.\d)/.test(token) && (!/^\d+(?:\.\d+)?$/.test(token) ||
@@ -57,17 +66,76 @@ function normalize(sql: string) {
             reject("数值精度过高或格式不支持，请改用单引号传入精确数值。")
         }
         if (["--", "/*", "#", ";", "'", '"', "`"].includes(token)) reject("仅支持单条 SQL，不支持注释或未闭合的引号。")
-        return token.startsWith('"') ? "`" + token.slice(1, -1) + "`" : token
+        // The dialect parsers can silently split an escaped quote into a
+        // different identifier and alias. Treat it as one name until binding.
+        const mark = token.charAt(0)
+        if ((mark === '"' || mark === "`") && token.includes(mark + mark)) {
+            if (!quoted || engine === 'mysql' && mark !== "`" || engine === 'postgresql' && mark !== '"') {
+                reject("当前方言或操作不支持此标识符引号。")
+            }
+            const key = marker + quoted.size
+            quoted.set(key, identifier(token.slice(1, -1).replaceAll(mark + mark, mark)))
+            token = mark + key + mark
+        }
+        if (!engine) return token.startsWith('"') ? "`" + token.slice(1, -1) + "`" : token
+        // The SQLite grammar requires PARTITION BY. An omitted partition is the entire set.
+        const unpartitioned = engine === "sqlite" && before === "OVER" && previous === "(" && token.toUpperCase() === "ORDER"
+        const named = previous === ":"
+        before = previous
+        previous = token.toUpperCase()
+        if (unpartitioned) return "PARTITION BY NULL ORDER"
+        if (engine === "postgresql" && !named && /^[A-Za-z_][\w$]*$/.test(token)) return token.toLowerCase()
+        return token
     })
     if (depth) reject()
     return result
 }
 
+/** Routing only. A positive result is never sufficient to authorize a statement. */
+export function isReadStatement(sql: string) {
+    return /^\s*(?:select|with)\b/i.test(sql)
+}
+
+export function parseRead(sql: string, engine: DatasourceEngine) {
+    const database = engine === "file" ? "sqlite" : engine
+    if (database !== "mysql" && database !== "postgresql" && database !== "sqlite") reject("当前来源不支持 SQL。")
+    if (!isReadStatement(sql)) reject("查询只允许一条只读 SELECT 或 WITH 查询。")
+    const quoted = new Map<string, string>()
+    const normalized = normalize(sql, database, quoted)
+    try {
+        const result = node(readers[database].astify(normalized, { database }))
+        function normalizeIdentifiers(value: unknown) {
+            if (!value || typeof value !== "object") return
+            for (const [key, item] of Object.entries(value)) {
+                if (typeof item === "string" && quoted.has(item)) Reflect.set(value, key, quoted.get(item))
+                else normalizeIdentifiers(item)
+            }
+            if (database === "mysql" && "type" in value && value.type === "column_ref" &&
+                "table" in value && value.table && typeof value.table === "object") {
+                const qualifier = node(value.table, "type value")
+                if (qualifier.type !== "backticks_quote_string") reject()
+                value.table = identifier(qualifier.value)
+            }
+        }
+        if (quoted.size || database === "mysql") normalizeIdentifiers(result)
+        return result
+    } catch (error) {
+        if (error instanceof ServiceError) throw error
+        const location = error instanceof Error && "location" in error ? error.location : undefined
+        const start = location && typeof location === "object" && "start" in location ? location.start : undefined
+        const point = normalized === sql.trim() && start && typeof start === "object" &&
+            "line" in start && typeof start.line === "number" && "column" in start && typeof start.column === "number"
+            ? "第 " + start.line + " 行第 " + start.column + " 列附近" : ""
+        reject(database + " SQL " + point + "语法无法解析，请核对方言、别名和括号。")
+    }
+}
+
+// The mutation contract has its own narrow grammar. No read may use this parser.
 export function parseStatement(sql: string) {
     const normalized = normalize(sql)
     try {
         const ast = node(parser.astify(normalized, { database: "MySQL" }))
-        if (!["select", "insert", "update", "delete"].includes(String(ast.type))) reject()
+        if (!["insert", "update", "delete"].includes(String(ast.type))) reject("写入仅支持 INSERT、UPDATE 和 DELETE。")
         return ast
     } catch (error) {
         if (error instanceof ServiceError) throw error

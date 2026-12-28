@@ -203,10 +203,11 @@ test("datasource deletion and workspace creation never leave an orphan reference
   }
 })
 
-test("reference checks remain consistent across independent SQLite connections", { timeout: 15_000 }, async (t) => {
+test("reference checks remain consistent across independent SQLite connections", { timeout: 120_000 }, async (t) => {
   const { storage, login, createSqliteFile, createSource } = await createFixture(t)
   const cookie = await login()
   const sourceId = await createSource(cookie, "race", createSqliteFile("race", ["row"]))
+  t.signal.throwIfAborted()
   const signal = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT)
   const state = new Int32Array(signal)
   const workers = (["create", "remove"] as const).map((operation) => new Worker(
@@ -229,17 +230,33 @@ test("reference checks remain consistent across independent SQLite connections",
   }))
   Atomics.store(state, 0, 1)
   Atomics.notify(state, 0)
-  const [created, removed] = await Promise.all(outcomes)
-  assert.ok(
-    (created === "ok" && removed === "conflict") || (created === "invalid_input" && removed === "ok"),
-    `Unexpected concurrent outcomes: ${created}, ${removed}`,
-  )
+  // Keep the race deadline independent of fixture setup and worker startup.
+  const deadline = AbortSignal.timeout(15_000)
+  const [created, removed] = await Promise.race([
+    Promise.all(outcomes),
+    new Promise<never>((_, reject) => deadline.addEventListener("abort", () => reject(deadline.reason), { once: true })),
+  ])
+  // Removal can win before getPublic, between that check and requireSource,
+  // during asynchronous schema validation, or at the transactional binding check.
   const sources = storage.db.prepare("SELECT id FROM datasources WHERE id = ?").all(sourceId)
-  const workspaces = storage.db.prepare("SELECT id FROM workspaces").all()
-  assert.ok(workspaces.length === 0 || sources.length === 1)
+  const workspaces = storage.db.prepare<[], { id: string }>("SELECT id FROM workspaces").all()
+  const references = storage.db.prepare("SELECT workspace_id, datasource_id, table_name FROM workspace_references").all()
+  if (created === "ok") {
+    assert.equal(removed, "conflict")
+    assert.equal(sources.length, 1)
+    assert.equal(workspaces.length, 1)
+    assert.deepEqual(references, [{ workspace_id: workspaces[0]!.id, datasource_id: sourceId, table_name: "records" }])
+  } else {
+    assert.equal(removed, "ok")
+    assert.ok(created === "invalid_input" || created === "not_found" || created === "conflict:workspace_source_changed",
+      `Unexpected concurrent outcomes: ${created}, ${removed}`)
+    assert.equal(sources.length, 0)
+    assert.equal(workspaces.length, 0)
+    assert.deepEqual(references, [])
+  }
 })
 
-test("AI requests protect filter values and reject invalid or unselected data sources", async (t) => {
+test("AI requests include SQL bindings, exclude business records and reject invalid or unselected data sources", async (t) => {
   const { app, login, createSqliteFile, createSource } = await createFixture(t)
   const cookie = await login()
   const firstPath = createSqliteFile("first", ["record-not-for-model"])
@@ -252,6 +269,7 @@ test("AI requests protect filter values and reject invalid or unselected data so
   const paths: (string | undefined)[] = []
   const authorizations: (string | undefined)[] = []
   let mode: "echo" | "move-token" | "move-source" | "move-table" | "html" = "echo"
+  const explanationAttempts = new Set<string>()
   const provider = createServer((request, response) => {
     let body = ""
     request.setEncoding("utf8")
@@ -267,10 +285,21 @@ test("AI requests protect filter values and reject invalid or unselected data so
         response.writeHead(200, { "content-type": "application/json" })
         response.end(JSON.stringify(chatToolReply(step, "assistant_step")))
       }
-      if (purpose === "edit_plan") return send(toolCall("plan_workspace", { actions: [{ kind: "workspace", aspect: "title" }] }))
+      if (purpose === "edit_plan") return send(toolCall("plan_workspace", { delivery: { goal: "edit", requirements: [{ requirement: "修改工作台标题" }] },
+        actions: [{ kind: "workspace", aspect: "title" }] }))
+      if (purpose === "explain_failure") {
+        assert.equal(results, undefined)
+        assert.doesNotMatch(userMessage!.content, /sensitive-filter-value|record-not-for-model|another-record|private-key|<script>/)
+        assert.ok(!explanationAttempts.has(mode))
+        explanationAttempts.add(mode)
+        // An untrusted provider still cannot reopen execution during the
+        // explanation. Reject the call and retain a safe local clarification.
+        return send(toolCall("describe_workspace", {}))
+      }
       if (!results.length) return send(toolCall("describe_workspace", {}))
-      const context = { current: { ...results[0].data, title: "Records overview" } }
-      if (mode === "move-token") context.current.queries[0]!.filters[0]!.field = "status"
+      const view = results[0].data
+      const context = { current: { ...view, queries: view.queries.map(({ id }: { id: string }) => ({ id })), title: "Records overview" } }
+      if (mode === "move-token") context.current.queries[0]!.parameters = { status: ":name" }
       if (mode === "move-source") context.current.queries[0]!.datasourceId = secondId
       if (mode === "move-table") context.current.queries[0]!.table = "other_records"
       const result = mode === "html"
@@ -303,8 +332,9 @@ test("AI requests protect filter values and reject invalid or unselected data so
   assert.equal(settings.statusCode, 200)
   assert.ok(!settings.body.includes("private-key"))
 
-  const current = documentFor(firstId)
-  current.queries[0]!.filters.push({ field: "name", operator: "eq", value: "sensitive-filter-value" })
+  const current = workspaceDocumentSchema.parse(documentFor(firstId))
+  current.queries[0]!.sql = "SELECT id, name, status FROM records WHERE name = :name"
+  current.queries[0]!.parameters = { name: "sensitive-filter-value" }
   const generate = (body: { instruction: string; datasourceIds: string[]; current: typeof current }) => app.inject({
     method: "POST",
     url: "/api/assistant/turns",
@@ -315,18 +345,19 @@ test("AI requests protect filter values and reject invalid or unselected data so
   const valid = await generate({ instruction: "Rename this workspace to Records overview", datasourceIds: [firstId], current })
   assert.equal(valid.statusCode, 200, valid.body)
   assert.equal(valid.json().blocks[0].document.title, "Records overview")
-  assert.equal(valid.json().blocks[0].document.queries[0].filters[0].value, "sensitive-filter-value")
+  assert.equal(valid.json().blocks[0].document.queries[0].parameters.name, "sensitive-filter-value")
   assert.equal(received.length, 3)
   assert.equal(paths[0], "/v1/chat/completions")
   assert.equal(authorizations[0], "Bearer private-key")
   assert.equal(JSON.parse(received[0]!).tool_choice.function.name, "assistant_step")
-  assert.ok(!received.join("").includes("sensitive-filter-value"))
+  assert.ok(received.join("").includes("sensitive-filter-value"))
   assert.ok(!received.join("").includes("record-not-for-model"))
   assert.ok(!received.join("").includes("private-key"))
 
   const unselected = await generate({ instruction: "Adjust", datasourceIds: [secondId], current })
-  assert.equal(unselected.statusCode, 400)
-  assert.equal(received.length, 3)
+  assert.equal(unselected.statusCode, 200, unselected.body)
+  assert.ok(!unselected.json().blocks.some((b: { kind: string }) => b.kind === "draft"))
+  assert.doesNotMatch(unselected.body, /sensitive-filter-value|record-not-for-model/)
 
   mode = "move-token"
   const moved = await generate({ instruction: "Adjust", datasourceIds: [firstId], current })
@@ -345,6 +376,7 @@ test("AI requests protect filter values and reject invalid or unselected data so
   const html = await generate({ instruction: "Adjust", datasourceIds: [firstId], current })
   assert.equal(html.statusCode, 200)
   assertClarification(html.json().blocks)
+  assert.ok(explanationAttempts.size > 0)
 })
 
 test("AI provider failures are bounded, never retried, and never expose provider secrets", async (t) => {

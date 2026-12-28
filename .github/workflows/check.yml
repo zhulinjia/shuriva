@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: actions/setup-node@v4
         with:
           node-version: 24.19.0
@@ -26,6 +27,8 @@ jobs:
       - run: node --test tests/candidate.test.mjs
       - run: pnpm check:container:static
       - run: pnpm check:app
+        env:
+          SHURIVA_IMPACT_BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
       - run: pnpm check:load
       - run: pnpm check:capacity
       - run: pnpm check:recovery

@@ -10,7 +10,15 @@ export default async function insertSetup(page, origin) {
     await post("/auth/login", { username: "admin", password: "shuriva" })
     const [db] = await (await page.request.get(origin + "/api/datasources")).json()
     const saved = await post("/workspaces", {
-        version: 2, title: "名单", queries: [{ id: "q", datasourceId: db.id, table: "records", fields: ["id", "name", "status"] }],
+        version: 2, title: "名单", queries: [{
+            id: "q",
+            datasourceId: db.id,
+            table: "records",
+            fields: ["id", "name", "status"],
+            operation: { id: "data.query", version: 2 },
+            sql: "SELECT id, name, status FROM records",
+            identity: "id",
+        }],
         components: [{ type: "table", id: "table", title: "记录表", queryId: "q", columns: [{ field: "name", label: "姓名" }] }],
     })
     const url = origin + "/api/workspaces/" + saved.id

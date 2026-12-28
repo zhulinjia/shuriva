@@ -25,6 +25,10 @@ export class AuthStore {
 
     revoke(tokenHash: string) { this.#revoke.run(tokenHash) }
 
+    expire(now: number) {
+        this.#db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now)
+    }
+
     revokeOthers(tokenHash: string) {
         return this.#db.transaction(() => {
             // A competing logout or password reset may have completed since the HTTP access check.
@@ -39,7 +43,7 @@ export class AuthStore {
         return this.#db.transaction(() => {
             const current = this.readCredentials()
             if (current?.username !== verified.username || current.passwordHash !== verified.passwordHash) return false
-            this.#db.prepare("DELETE FROM sessions WHERE expires_at <= ?").run(now)
+            this.expire(now)
             this.#db.prepare("INSERT INTO sessions(token_hash, expires_at) VALUES (?, ?)").run(tokenHash, expiresAt)
             return true
         }).immediate()

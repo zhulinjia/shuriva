@@ -2,13 +2,13 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { ReadActionCatalog } from "../../server/actions/read-catalog.js"
-import { prepareEditor } from "../../server/ai/candidates.js"
+import { prepareEditor } from "../../server/ai/candidate-editor.js"
 import { prepareSources } from "../../server/ai/generation-sources.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { ServiceError } from "../../server/errors.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { fixtureAccess, fixturePrepareRead, assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 import { mixedPrompt, relatedStep, rowsPrompt, rowsProposal } from "../fixtures/related-assistant.js"
 
 const id = randomUUID()
@@ -22,17 +22,15 @@ const source = (hide = false, from = "member_id") => ({
         if (sourceId === id) preferences.relations = [
             { id: relationId, fromTable: "payments", toTable: "members", mappings: [{ from, to: "id" }], description: "" },
         ]
-        if (hide) preferences.aiScope = { mode: "selected", tables: [
-            { name: "members", columns: ["id", "nickname"] },
-            { name: "payments", columns: ["id", "amount", "state", "paid_at"] },
-        ] }
+        preferences.access = fixtureAccess({ members: ["id", "nickname"], payments: ["id", "amount", "state", "paid_at", ...(hide ? [] : ["member_id", "referrer"])] })
         const pk = { name: "id", type: "INTEGER", primaryKeyPosition: 1, nullable: false }
         return { preferences, warnings: [], tables: [
             { name: "members", kind: "table" as const, columns: [pk, { name: "nickname", type: "TEXT" }] },
-            { name: "payments", kind: "table" as const, columns: [pk, { name: "member_id", type: "INTEGER" }, { name: "referrer", type: "INTEGER" },
+            { name: "payments", kind: "table" as const, columns: [{ ...pk }, { name: "member_id", type: "INTEGER" }, { name: "referrer", type: "INTEGER" },
                 { name: "amount", type: "INTEGER" }, { name: "state", type: "TEXT" }, { name: "paid_at", type: "DATE" }] },
         ] }
     },
+    prepareRead: fixturePrepareRead,
     isScopeCurrent: () => true,
 })
 const signal = new AbortController().signal
@@ -42,9 +40,10 @@ async function generate(instruction = rowsPrompt) {
     const assistant = new WorkspaceAssistant(source(), () => ({
         async request(context) { return relatedStep(context as Parameters<typeof relatedStep>[0]) },
     }))
-    const blocks = await assistant.turn(assistantInput({ ...task(), instruction }), turnOptions)
+    const input = assistantInput({ ...task(), instruction })
+    const blocks = await assistant.turn(input, turnOptions)
     const draft = blocks.find((item) => item.kind === "draft")
-    assert.ok(draft?.presentation === "live" && draft.document.version === 2)
+    assert.ok(draft?.presentation === "live" && draft.document.version === 2, JSON.stringify(blocks))
     return { document: draft.document, blocks }
 }
 
@@ -59,10 +58,7 @@ test("related rows require an executable relation in the source's AI scope and a
     const describe = hidden.describe
     hidden.describe = async (sourceId) => {
         const schema = await describe(sourceId)
-        schema.preferences.aiScope = { mode: "selected", tables: [
-            { name: "members", columns: ["id", "nickname"] },
-            { name: "payments", columns: ["member_id", "amount"] },
-        ] }
+        schema.preferences.access = fixtureAccess({ members: ["id", "nickname"], payments: ["member_id", "amount"] })
         schema.tables[1]!.columns[0]!.name = "hidden_primary_key"
         return schema
     }
@@ -126,20 +122,22 @@ test("editing keeps related evidence, masks snapshots and prevents partial or re
             const { results } = context as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
             if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
-            return toolCall("propose_workspace", { mode: "replace", candidate: { ...results[0]!.data as object, title: "调整" } })
+            return toolCall("propose_workspace", { mode: "replace", candidate: { ...results[0]!.data as object, queries:document.queries.map(({id})=>({id})),title: "调整" } })
         },
     })
-    await assert.rejects(new WorkspaceAssistant(source(true), model).turn(request, turnOptions), ServiceError)
-    await assert.rejects(new WorkspaceAssistant(source(), model, { catalog: disabled }).turn(request, turnOptions), ServiceError)
-    assert.equal(calls, 0)
+    for (const assistant of [new WorkspaceAssistant(source(true), model), new WorkspaceAssistant(source(), model, { catalog: disabled })]) {
+        const [blocked] = await assistant.turn(request, turnOptions)
+        assert.equal(blocked?.kind, "question")
+    }
+    assert.ok(calls >= 2)
     const [block] = await new WorkspaceAssistant(source(), model).turn(request, turnOptions)
     assert.ok(block?.kind === "draft")
     assert.deepEqual(block.document, { ...document, title: "调整" })
 })
 
-test("a changed mapping needs fresh evidence from both endpoints and cannot degrade to an unrestricted list", async () => {
+test("a changed mapping needs its current relation and both fields, including those in visible SQL", async () => {
     const { document } = await generate()
-    document.queries[1]!.filters = []
+
     const input = assistantInput({ ...task(document), instruction: "重新绑定到推荐人" })
     const rebind = (pages: string[], remove: boolean | "delete" = false, rename = false) => new WorkspaceAssistant(source(false, "referrer"), () => ({
         async request(context) {
@@ -151,24 +149,27 @@ test("a changed mapping needs fresh evidence from both endpoints and cannot degr
             if (tableName) return toolCall("describe_dataset", { sourceId: id, tableName })
             if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
             const candidate = structuredClone(results[0]!.data) as ReturnType<typeof rowsProposal>
-            if (remove === "delete") {
-                candidate.components.splice(1, 1)
-                candidate.queries.splice(1, 1)
-            } else if (remove) delete candidate.components[1]!.rowsFrom
+            if (remove === "delete") return toolCall("propose_workspace", {mode:"operations", candidate:{
+                operations:[{type:"component.remove",componentId:candidate.components[1]!.id}],
+            }})
+            if (remove) delete candidate.components[1]!.rowsFrom
             if (rename) {
                 candidate.components[1]!.id = "newList"
-                candidate.components[1]!.queryId = "newQuery"
-                candidate.queries[1]!.id = "newQuery"
             }
-            return toolCall("propose_workspace", { mode: "replace", candidate })
+            return toolCall("propose_workspace", { mode: "replace", candidate:{...candidate,queries:candidate.queries.map(({id})=>({id}))} })
         },
     })).turn(input, turnOptions)
     const both = ["members", "payments"]
     assertClarification(await rebind([]))
-    assertClarification(await rebind(["payments"]))
+    // SELECT id FROM members already supplies one endpoint. The fresh mapping
+    // still requires referrer from payments, which neither definition uses.
+    assertClarification(await rebind(["members"]))
+    const [verified] = await rebind(["payments"])
+    assert.ok(verified?.kind === "draft" && verified.document.components[1]?.type === "table")
+    assert.equal(verified.document.components[1].rowsFrom?.childField, "referrer")
     assertClarification(await rebind(both, true))
     assertClarification(await rebind(both, true, true))
-    assertClarification(await rebind(["payments"], false, true))
+    assertClarification(await rebind(["members"], false, true))
     assert.ok((await rebind(both, false, true))[0]?.kind === "draft")
     const [deleted] = await rebind(both, "delete")
     assert.ok(deleted?.kind === "draft" && deleted.document.queries.length === 1)

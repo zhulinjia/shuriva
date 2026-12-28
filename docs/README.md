@@ -9,12 +9,12 @@
 | Community 业务工作台 | [业务语义与六阶段验收](acceptance/2026-12-18-business.md) |
 | Community 发布验收 | [分阶段门槛与 AI 结果评测](acceptance/2026-12-18-release.md) |
 | Community 运维 | [部署与健康检查](operations/deployment.md) · [离线备份和恢复](operations/backup.md) |
-| 工作台架构、查询协议与组件扩展 | [工作台生成架构](architecture/workspace-generation-architecture.md) |
+| 工作台架构、查询协议与组件扩展 | [工作台生成架构](architecture/workspace-generation-architecture.md) · [原生 SQL 三库验收](acceptance/2026-12-26-native-sql.md) · [助手提案与执行核验](acceptance/2026-12-26-assistant-execution.md) |
 | 发布前协议清理 | [分阶段测试、独立架构审查和存储影响](acceptance/2026-12-17-pre-release-contracts.md) |
 | 大文件和复杂函数治理 | [职责拆分、分阶段验证与独立复审](acceptance/2026-12-17-complexity.md) |
-| 架构治理与质量基线 | [八阶段变更、回归与独立审查](acceptance/2026-12-17-architecture-governance.md) · [AI 编辑与查询授权复验、51 个浏览器场景及终审](acceptance/2026-12-17-architecture-followup.md) |
+| 架构治理与质量基线 | [同类能力扩展、18 项变更演练与回归对照](acceptance/2026-12-28-locality.md) · [八阶段变更、回归与独立审查](acceptance/2026-12-17-architecture-governance.md) · [AI 编辑与查询授权复验、51 个浏览器场景及终审](acceptance/2026-12-17-architecture-followup.md) |
 | 业务块独立操作与明细 | [阶段验收、真实多轮对话和架构复审](acceptance/2026-12-16-owned-subviews.md) |
-| 数据源结构、权限、分析和业务字典 | [使用与实现](architecture/workspace-generation-architecture.md#数据源权限与业务规则) · [独立验收](acceptance/2026-12-16-source-policy.md) |
+| 数据源结构、权限和分析 | [使用与实现](architecture/workspace-generation-architecture.md#数据源权限与结构) · [当前授权与验收](acceptance/2026-12-26-native-sql.md) |
 | 数据库查询与写入授权 | [操作入口及安全边界](architecture/workspace-generation-architecture.md#数据库查询与逐次写入授权) · [分阶段验收与独立复审](acceptance/2026-12-16-database-engine.md) |
 | REST API 与 GraphQL 数据源 | [配置、AI 生成与工作台读取](architecture/api-datasource-plan.md) · [逐次授权与恢复](architecture/api-datasource-plan.md#操作表单与授权) · [八阶段验收与复审](acceptance/2026-12-17-api-sources.md) |
 | 数据处理层 | [条件显示、高级公式与五阶段验收](acceptance/2026-12-15-display-rules.md) · [技术选型与初始设计](architecture/data-processing-plan.md) · [表达式候选库对照实验](references/expression-engine-comparison.md) |

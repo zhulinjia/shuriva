@@ -1,30 +1,24 @@
+import { grantFixture } from "./fixtures/browser-access.js"
+import { createChartSource } from "./fixtures/chart-source.js"
 import assert from "node:assert/strict"
 import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 
 export default async function chartAnalysis(page, origin) {
-    const headers = { origin, "x-shuriva-request": "1" }
-    const post = async (path, data) => {
-        const response = await page.request.post(origin + path, { headers, data })
-        assert.ok(response.ok(), await response.text())
-        return response.json()
-    }
-    await post("/api/auth/login", { username: "admin", password: "shuriva" })
-    const { paymentPath } = await (await page.request.get(origin + "/test-info")).json()
-    const source = await post("/api/datasources", { name: "支付验收库", engine: "sqlite", config: { path: paymentPath } })
-    const base = { datasourceId: source.id, table: "payments", limit: 100 }
+    const { headers, post, source } = await createChartSource(page, origin)
+    await grantFixture(page, origin, source.id)
+    const base = { operation: { id: "data.query", version: 2 }, datasourceId: source.id, table: "payments", limit: 100 }
     const states = {
-        ...base, id: "states", fields: ["state", "attempts"], groupBy: ["state"],
-        aggregates: [{ fn: "count", field: "payment_id", as: "attempts" }], orderBy: { field: "attempts", direction: "asc" },
+        ...base, id: "states", fields: ["state", "attempts"], sql: "SELECT state, COUNT(payment_id) AS attempts FROM payments GROUP BY state ORDER BY attempts ASC",
+        annotations: { dimensions: ["state"], measures: [{ fn: "count", field: "payment_id", as: "attempts" }] },
     }
     const daily = {
-        ...base, id: "daily", fields: ["period", "total"], groupBy: ["period"],
-        timeBucket: { field: "paid_at", as: "period", unit: "day" },
-        filters: [{ field: "state", operator: "eq", value: "PAID" }],
-        aggregates: [{ fn: "sum", field: "amount", as: "total" }], orderBy: { field: "period", direction: "asc" },
+        ...base, id: "daily", fields: ["period", "total"], timeAxis: { field: "paid_at", as: "period", unit: "day" },
+        sql: "SELECT DATE(paid_at) AS period, SUM(amount) AS total FROM payments WHERE state = :state GROUP BY DATE(paid_at) ORDER BY period",
+        parameters: { state: "PAID" }, annotations: { dimensions: ["period"], measures: [{ fn: "sum", field: "amount", as: "total" }] },
     }
     const queries = [
         daily, states, { ...states, id: "limited", limit: 1 },
-        { ...base, id: "raw", fields: ["payment_id", "amount"], orderBy: { field: "payment_id", direction: "asc" } },
+        { ...base, id: "raw", fields: ["payment_id", "amount"], identity: "payment_id", sql: "SELECT payment_id, amount FROM payments ORDER BY payment_id" },
     ]
     const day = { unit: "day", range: { type: "fixed", from: "2026-05-02", to: "2026-05-02" } }
     const amounts = {
@@ -250,9 +244,15 @@ async function checkAdaptive(page, origin, post, datasourceId) {
     const workspace = await post("/api/workspaces", {
         version: 2, title: "自适应趋势",
         queries: [{
-            id: "recent", datasourceId, table: "minute_events", limit: 100, fields: ["period", "events"],
-            timeBucket: { field: "occurred_at", as: "period", unit: "day" }, groupBy: ["period"],
-            aggregates: [{ fn: "count", field: "id", as: "events" }], orderBy: { field: "period", direction: "asc" },
+            id: "recent",
+            datasourceId,
+            table: "minute_events",
+            limit: 100,
+            fields: ["period", "events"],
+            operation: { id: "data.query", version: 2 },
+            sql: "SELECT DATE(occurred_at) AS period, COUNT(id) AS events FROM minute_events GROUP BY DATE(occurred_at) ORDER BY period ASC",
+            timeAxis: { field: "occurred_at", as: "period", unit: "day" },
+            annotations: { measures: [{ fn: "count", field: "id", as: "events" }], dimensions: ["period"] },
         }],
         components: [{
             type: "chart", chartType: "line", id: "minutes", queryId: "recent", title: "操作趋势",

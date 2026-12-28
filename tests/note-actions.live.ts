@@ -8,6 +8,7 @@ import { createApplication } from "../server/application.js"
 import { prepareSources } from "../server/ai/generation-sources.js"
 import { notePreviewSchema } from "../shared/schemas/note-action.js"
 import { workspaceDocumentSchema } from "../shared/schemas/workspace.js"
+import { testAccess } from "./fixtures/native-query.js"
 import { noteFixture, reference } from "./fixtures/note-pilot.js"
 import { WRITE_HEADERS } from "./server/fixture.js"
 
@@ -69,7 +70,8 @@ test("saved actions are grant-bound, independently authorized and never dispatch
         await assert.rejects(workspaces.create({ ...document, actions: [{ ...action, keyField: "nickname" }] }))
         await assert.rejects(workspaces.create({ ...document, queries: [{ ...query, fields: ["id", "nickname"] }] }))
         for (const field of ["note", "version"]) {
-            await assert.rejects(workspaces.create({ ...document, queries: [{ ...query, filters: [{ field, operator: "eq", value: "7" }] }] }))
+            const sql = "SELECT id, nickname, note, version FROM members WHERE scope = :state AND " + field + " = '7'"
+            await assert.rejects(workspaces.create({ ...document, queries: [{ ...query, sql }] }))
         }
         const invalid = (candidate: object) => assert.equal(workspaceDocumentSchema.safeParse(candidate).success, false)
         invalid({ ...document, queries: [{ ...query, distinct: true }] })
@@ -87,7 +89,10 @@ test("saved actions are grant-bound, independently authorized and never dispatch
         assert.throws(() => scope.assertScopeCurrent())
         await assert.rejects(workspaces.create(document))
         grant.revision--
-        const restricted = await workspaces.create({ ...document, queries: [{ ...query, filters: [{ field: "nickname", operator: "eq", value: "小周" }] }] })
+        const restricted = await workspaces.create({ ...document, queries: [{ ...query,
+            sql: "SELECT id, nickname, note, version FROM members WHERE scope = :state AND nickname = :who",
+            parameters: { ...query.parameters, who: "小周" },
+        }] })
         await assert.rejects(services.notes.prepare({ id: restricted.id, actionId: reference.id }, body(1),
             { session: "fixture", assertCurrent() {} }), { code: "forbidden" })
     } finally { await services.close() }
@@ -205,7 +210,10 @@ test("process exits after COMMIT, restart locks aliases until an independent mat
         const alias = await sources.create({ ...pg.source, name: "独立别名" })
         grants.push({ ...grant, sourceId: alias.id })
         const query = { ...document.queries[0]!, datasourceId: alias.id }
-        const binding = catalog.notes!.bind(reference, query, (await sources.describe(alias.id)).tables)
+        const schema = await sources.describe(alias.id)
+        const access = testAccess(schema.tables)
+        await sources.updateMetadata(alias.id, { ...schema.preferences, access })
+        const binding = catalog.notes!.bind(reference, query, schema.tables, access)
         const another = await workspaces.create({ ...document, queries: [query], actions: [binding] })
         await assert.rejects(notes.prepare({ id: another.id, actionId: reference.id },
             { ...body(another.revision), note: "不得绕过" }, caller), { reason: "action_pending" })

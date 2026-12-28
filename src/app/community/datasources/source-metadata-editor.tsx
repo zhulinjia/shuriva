@@ -3,7 +3,9 @@ import { PanelsTopLeft, Search, Table2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import type { DatasourcePreferences, DatasourceSchema, DatasourceTable } from "@shared/schemas/datasource-metadata"
-import { SourceTable, type TableInputs } from "./source-table"
+import { SourceTable } from "./source-table"
+import type { RelationForm } from "./source-relations"
+import { selectable, selectTables } from "./field-permission-model"
 import { SchemaFieldIndex } from "./schema-field-index"
 import { StructureChanges } from "./source-settings"
 
@@ -11,8 +13,8 @@ type EditorProps = {
     sourceId: string
     current: DatasourceSchema
     preferences: DatasourcePreferences
-    forms: ReadonlyMap<string, TableInputs>
-    onFormChange: (key: string, input: TableInputs) => void
+    forms: ReadonlyMap<string, RelationForm>
+    onFormChange: (key: string, input?: RelationForm) => void
     editing: boolean
     toggleEdit: () => void
     hasDraft: boolean
@@ -54,9 +56,8 @@ function useTableSelection({ current, editing, hasDraft, forms }: EditorProps) {
 function useStructureChanges({ current, preferences }: EditorProps) {
     const { tables } = current
     const structure = useMemo(() => new SchemaFieldIndex(tables), [tables])
-    const stale = preferences.access?.tables.filter(rule => !structure.hasTable(rule.name) ||
-        rule.columns?.some(column => !structure.hasColumn(rule.name, column.name)) ||
-        (rule.row && !structure.hasColumn(rule.name, rule.row.field))) ?? []
+    const stale = preferences.access.tables.filter(rule => !structure.hasTable(rule.name) ||
+        rule.columns.some(column => !structure.hasColumn(rule.name, column.name)))
     const staleNotes = preferences.tables.some((note) => structure.isStaleNote(note))
     const missingSourceRelations = preferences.relations.filter((relation) => !structure.hasTable(relation.fromTable))
     return { stale, staleNotes, missingSourceRelations }
@@ -91,7 +92,7 @@ function MetadataWarnings({ editor, changes }: { editor: EditorProps; changes: R
                 </p>
             )}
 
-            <StructureChanges stale={stale} id={sourceId} current={current} preferences={preferences} change={change} hasDraft={hasDraft} />
+            <StructureChanges stale={stale} id={sourceId} current={current} change={change} hasDraft={hasDraft} />
             {missingSourceRelations.length > 0 && (
                 <section className="border-b p-4 text-sm">
                     <p>以下关系的来源表暂不可见，已保留但不会提供给 AI：</p>
@@ -130,6 +131,8 @@ export function MetadataEditor(props: EditorProps) {
                 <div className={detailOpen && active ? "hidden min-h-0 min-w-0 lg:block" : "min-h-0 min-w-0"}>
                     <TableNavigation
                         tables={matches}
+                        access={preferences.access}
+                        toggle={(list, enabled) => change(previous => ({ ...previous, access: selectTables(previous.access, list, enabled) }))}
                         total={tables.length}
                         activeName={active?.name}
                         search={search}
@@ -149,7 +152,7 @@ export function MetadataEditor(props: EditorProps) {
                             </div>
                         )}
                         <SourceTable id={sourceId} current={current} preferences={preferences} table={active}
-                            inputs={forms.get(formKey(active)) ?? {}} onInput={input => onFormChange(formKey(active), input)}
+                            relation={forms.get(formKey(active))} onRelation={input => onFormChange(formKey(active), input)}
                             staleAccess={!!changes.stale.length} refreshFailed={refreshFailed}
                             hasDraft={hasDraft} change={change} editing={editing} toggleEdit={toggleEdit}
                             ask={onAskTable && (() => onAskTable(active.name))} fileSourceId={fileSourceId}
@@ -166,7 +169,9 @@ export function MetadataEditor(props: EditorProps) {
     )
 }
 
-const TableNavigation = memo(function TableNavigation({ tables, total, activeName, onSelect, search, onSearch }: {
+const TableNavigation = memo(function TableNavigation({ tables, total, activeName, onSelect, search, onSearch, access, toggle }: {
+    access: DatasourcePreferences["access"]
+    toggle: (tables: DatasourceTable[], enabled: boolean) => void
     total: number
     search: string
     onSearch: (value: string) => void
@@ -174,6 +179,9 @@ const TableNavigation = memo(function TableNavigation({ tables, total, activeNam
     activeName?: string
     onSelect: (table: string) => void
 }) {
+    const selected = new Set(access.tables.map(table => table.name))
+    const available = tables.filter(selectable)
+    const count = available.filter(table => selected.has(table.name)).length
     return (
         <aside aria-label="表和视图" className="flex h-full min-h-0 min-w-0 flex-col bg-background/50 lg:border-r">
             <h2 className="flex items-center justify-between px-4 pt-3 text-sm font-medium">
@@ -184,16 +192,26 @@ const TableNavigation = memo(function TableNavigation({ tables, total, activeNam
                 <Input type="search" className="bg-card pl-8" aria-label="搜索表或视图" placeholder="搜索表或视图"
                     value={search} onChange={event => onSearch(event.target.value)} />
             </div>
+            {!!available.length && <label className="mx-3 mb-2 flex items-center gap-2 text-xs text-muted-foreground">
+                <input type="checkbox" className="size-4 accent-primary" aria-label="允许读取当前结果中的全部表和字段"
+                    checked={count === available.length}
+                    ref={input => { if (input) input.indeterminate = count > 0 && count < available.length }}
+                    onChange={event => toggle(available, event.target.checked)} />
+                允许读取当前表及字段 · {count}/{available.length}
+            </label>}
             {tables.length ? (
                 <ul className="relative min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain px-2 pb-2">
                     {tables.map((table) => (
-                        <li key={table.name}>
+                        <li key={table.name} className="flex items-center gap-1 pl-1">
+                            <input type="checkbox" className="size-4 shrink-0 accent-primary"
+                                aria-label={"允许读取 " + table.name} checked={selected.has(table.name)}
+                                disabled={!selectable(table)} onChange={event => toggle([table], event.target.checked)} />
                             <button
                                 type="button"
                                 onClick={() => onSelect(table.name)}
                                 aria-current={activeName === table.name ? "true" : undefined}
                                 title={table.name}
-                                className={`relative flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm hover:bg-muted ${activeName === table.name ? "bg-primary/10 font-medium text-primary" : ""}`}
+                                className={`relative flex min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm hover:bg-muted ${activeName === table.name ? "bg-primary/10 font-medium text-primary" : ""}`}
                             >
                                 {table.kind === "view" ? <PanelsTopLeft aria-hidden className="size-4 shrink-0" /> : <Table2 aria-hidden className="size-4 shrink-0" />}
                                 <span className="min-w-0 flex-1 truncate">{table.name}</span>

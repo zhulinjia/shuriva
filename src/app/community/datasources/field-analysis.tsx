@@ -1,18 +1,13 @@
 import { useMutation } from "@tanstack/react-query"
-import { sensitiveName } from "@shared/source-sensitivity"
 import type { TableAccess } from "@shared/schemas/source-access"
-import { canRead, fieldPolicy } from "@shared/schemas/source-access"
+import { fieldPolicy } from "@shared/schemas/source-access"
 import { Button } from "@/components/ui/button"
 import { analyzeField } from "@/services/api/source-insights"
 import { selectStyle, type TableSettings } from "./source-settings-types"
 
 export function FieldAnalysis({ id, table, rule, hasDraft }: Pick<TableSettings, "id" | "table" | "hasDraft"> & { rule: TableAccess }) {
     const analysis = useMutation({ mutationFn: (field: string) => analyzeField(id, table.name, field), gcTime: 0 })
-    const fields = table.columns.filter(c => {
-        const col = fieldPolicy(rule, c.name)
-        return !sensitiveName(c.name) && canRead(rule, col) && !col?.mask && col?.filter !== false &&
-            col?.aggregate !== false && (!c.generated || col?.read === true)
-    })
+    const fields = table.columns.filter(c => !!fieldPolicy(rule, c.name))
     const result = analysis.data
     return <section className="space-y-2">
         {hasDraft ? <p>请先保存修改，再分析字段。</p> : !fields.length ? <p>没有适合分析的已授权字段。</p> :
@@ -31,7 +26,7 @@ export function FieldAnalysis({ id, table, rule, hasDraft }: Pick<TableSettings,
             <p>{analysis.variables} · 抽样 {result.sampled} 条 · 空值 {result.nulls} · 不同值 {result.distinct}</p>
             {result.sensitive && <p>可能含敏感信息，已省略取值。</p>}
             {result.min !== undefined && <p>数值范围 {result.min} 至 {result.max}</p>}
-            {!!result.candidates.length && <p>候选值 {result.candidates.join("、")} · 请核实含义后再配置业务字典</p>}
+            {!!result.candidates.length && <p>候选值 {result.candidates.join("、")}</p>}
         </div>}
     </section>
 }

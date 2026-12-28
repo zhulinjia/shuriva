@@ -20,7 +20,7 @@ test("assistant verifies editor descriptors against the saved revision before mo
     const spec: TransformSpec = {
         kind: "browser-js", version: 1, scope: "value", target: "name", output: "text",
     }
-    const columns = query.fields.map((name) => ({ name, type: name === "id" ? "INTEGER" : "TEXT" }))
+    const columns = query.fields.map((name) => ({ name, type: name === "id" ? "INTEGER" : "TEXT", primaryKeyPosition: name === "id" ? 1 : undefined }))
     const projection = resolveQueryTable(query, [{ name: query.table, columns }], "sqlite")
     const bindingFingerprint = transformFingerprint(component, query, spec, "sqlite", projection)
     const digest = createHash("sha256").update("editor-test").digest("base64url")

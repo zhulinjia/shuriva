@@ -20,7 +20,9 @@ for (const standalone of ["button", "form"] as const) test(standalone + " reques
     const block = document.components[1]!
     assert.ok(block.type === "table" && block.form)
     assert.deepEqual(block.form.operations, ["insert"])
-    assert.deepEqual(document.queries[1]?.fields, ["id", "name"])
+    assert.deepEqual(document.queries[1]?.fields, base.queries[0]?.fields)
+    assert.equal(document.queries[1]?.sql, base.queries[0]?.sql)
+    assert.deepEqual(block.form.fields.map(field => field.field), ["name"])
     assert.equal(canTransferFrom(document, block.id), false)
     assert.equal(canTransferFrom(document, "table"), true)
     assert.ok(JSON.stringify(versionLayout(document)).includes('"standalone":"' + standalone + '"'))

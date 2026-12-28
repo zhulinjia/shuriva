@@ -1,7 +1,8 @@
-import { workspaceRowKeySchema } from "./workspace-query.js"
+import { sqlParameterSchema, outputAnnotationsSchema, workspaceRowKeySchema } from "./workspace-query.js"
 import { z } from "zod"
 import { uuidSchema } from "./identifiers.js"
 import { identifier } from "./table-query.js"
+import { publicRule } from "./protocol-fields.js"
 
 const scalar = z.union([z.string().max(4000), z.number().finite(), z.boolean(), z.null()])
 export const databaseOperation = z.enum(["insert", "update", "delete"])
@@ -10,17 +11,22 @@ export const sqlInputSchema = z.strictObject({
     sql: z.string().trim().min(1).max(8192),
     workspace: z.strictObject({ id: uuidSchema, revision: z.number().int().positive() }).optional(),
 })
-export type SqlInput = z.infer<typeof sqlInputSchema>
+export const inspectSqlSchema = sqlInputSchema.extend({ parameters: sqlParameterSchema.optional() })
+export type SqlInput = z.infer<typeof inspectSqlSchema>
 
 export const recordFormSchema = z.strictObject({
     standalone: z.enum(["form", "button"]).optional(),
     keyField: identifier,
     operations: z.array(databaseOperation).min(1).max(3),
+    updateEntry: z.enum(["toolbar", "row", "both"]).optional()
+        .describe("含 update 时必须明确入口。row 仅逐条修改，toolbar 工具栏可批量修改，both 同时显示两种入口。"),
     fields: z.array(z.strictObject({
         field: identifier, label: z.string().trim().min(1).max(120).optional(),
         input: z.enum(["text", "number", "date", "boolean", "textarea"]).optional(),
         required: z.boolean().optional(),
     })).max(100),
+}).refine(form => form.operations.includes("update") === (form.updateEntry !== undefined), {
+    path: ["updateEntry"], ...publicRule("仅在允许修改记录时指定编辑入口，需明确选择逐条、工具栏或两者。"),
 })
 export type RecordForm = z.infer<typeof recordFormSchema>
 export const formInputSchema = z.strictObject({
@@ -41,7 +47,6 @@ export const databaseTableSchema = z.strictObject({ datasourceId: uuidSchema, ta
 export const writeGrantSchema = z.strictObject({
     operations: z.array(databaseOperation).max(3),
     columns: z.array(identifier).max(100),
-    scope: z.strictObject({ field: identifier, value: scalar }).optional(),
     maxRows: z.number().int().min(1).max(100),
 })
 const grantSnapshot = z.string().regex(/^[a-f0-9]{64}$/)
@@ -65,7 +70,7 @@ export type GrantInput = z.infer<typeof grantInputSchema>
 export type WriteGrant = z.infer<typeof writeGrantSchema>
 
 export const statementResultSchema = z.discriminatedUnion("kind", [
-    z.strictObject({ kind: z.literal("query"), table: identifier,
+    z.strictObject({ kind: z.literal("query"), table: identifier, identity: identifier.optional(), annotations: outputAnnotationsSchema.optional(),
         fields: z.array(z.strictObject({ name: identifier, type: z.string() })).max(100) }),
     z.strictObject({ kind: z.literal("mutation"), table: identifier, operation: databaseOperation }),
 ])

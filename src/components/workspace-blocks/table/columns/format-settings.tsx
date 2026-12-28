@@ -4,14 +4,14 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
 import type { WorkspaceQuery, WorkspaceTableColumn as Column } from "@shared/schemas/workspace"
 import {
-    compatibleScale, tableColumnFormats, tableCurrencies, tableFormatLabels, tableTimeZones, tableTones, type TableTone,
+    compatibleScale, defaultCurrency, scaleLabel, tableColumnFormats, tableCurrencies, tableFormatLabels, tablePrecisions, tableScales,
+    tableTimeZones, tableToneLabels, tableTones, type TableTone,
 } from "@shared/schemas/workspace-blocks/table-format"
 import { supportsColumnFormat } from "@shared/schemas/workspace-blocks/value-format"
 import type { BlockResult } from "../../shared/types"
 import { DisplayRuleSettings } from "./display-rule-settings"
 import type { DisplayFormulaTools } from "./display-formula-types"
 
-const colors = { gray: "灰色", blue: "蓝色", green: "绿色", red: "红色", orange: "橙色", gold: "金色", purple: "紫色" }
 const operators = { eq: "等于", ne: "不等于", contains: "包含", gt: "大于", lt: "小于", withinDays: "未来天数", expired: "已过期", isEmpty: "为空" }
 type Operator = keyof typeof operators
 type Patch = Partial<Omit<Column, "field">>
@@ -30,13 +30,10 @@ function FormatControls({ column, query, update }: { column: Column; query: Work
                 <div className="flex flex-wrap gap-1">
                     {format !== "progress" && <NativeSelect aria-label="显示单位" size="sm" value={options.scale ?? "unit"}
                         onChange={(e) => update({ scale: e.target.value as Column["scale"] })}>
-                        <option value="unit">{format === "percent" ? "比例（0.5 = 50%）" : "原单位"}</option>
-                        {scaleAllowed("percent") && <option value="percent">百分数（50 = 50%）</option>}
-                        {scaleAllowed("cents") && <option value="cents">分转元</option>}
-                        {scaleAllowed("wan") && <option value="wan">元转万元</option>}
+                        {tableScales.filter(scaleAllowed).map((id) => <option key={id} value={id}>{scaleLabel(id, "table", format)}</option>)}
                     </NativeSelect>}
                     {format === "currency" && (
-                        <NativeSelect aria-label="币种" size="sm" value={options.currency ?? "CNY"}
+                        <NativeSelect aria-label="币种" size="sm" value={options.currency ?? defaultCurrency}
                             onChange={(e) => update({ currency: e.target.value as Column["currency"] })}>
                             {tableCurrencies.map((unit) => <option key={unit}>{unit}</option>)}
                         </NativeSelect>
@@ -44,7 +41,7 @@ function FormatControls({ column, query, update }: { column: Column; query: Work
                     <NativeSelect aria-label="小数位" size="sm" value={options.precision ?? ""}
                         onChange={(e) => update({ precision: e.target.value ? Number(e.target.value) : undefined })}>
                         <option value="">自动精度</option>
-                        {Array.from({ length: 13 }, (_, index) => <option key={index} value={index}>{index} 位小数</option>)}
+                        {tablePrecisions.map((digits) => <option key={digits} value={digits}>{digits} 位小数</option>)}
                     </NativeSelect>
                 </div>
             )}
@@ -122,14 +119,14 @@ function FormatEntries({ entry, change, add, rules, dictionary, update }: Return
             </div>
             {mode === "map" ? dictionary.map((item, index) => (
                 <div key={index} className="flex items-center justify-between gap-2">
-                    <span className="min-w-0 wrap-anywhere">{String(item.value)} → {item.label} {item.color && colors[item.color]}</span>
+                    <span className="min-w-0 wrap-anywhere">{String(item.value)} → {item.label} {item.color && tableToneLabels[item.color]}</span>
                     <Button size="xs" variant="ghost" onClick={() => update({ dictionary: dictionary.filter((_, i) => i !== index) })}>移除</Button>
                 </div>
             )) : rules.map((item, index) => (
                 <div key={index} className="flex items-center justify-between gap-2">
                     <span className="min-w-0 wrap-anywhere">{item.when.map((c) =>
                         [c.field, operators[c.operator as Operator] ?? c.operator, c.compareField ?? c.value ?? c.values?.join("、")]
-                            .join(" ")).join(item.join === "or" ? " 或 " : " 且 ")} · {item.scope === "row" && "整行"}{colors[item.color]}</span>
+                            .join(" ")).join(item.join === "or" ? " 或 " : " 且 ")} · {item.scope === "row" && "整行"}{tableToneLabels[item.color]}</span>
                     <Button size="xs" variant="ghost" onClick={() => update({ rules: rules.filter((_, i) => i !== index) })}>移除</Button>
                 </div>
             ))}
@@ -147,7 +144,7 @@ function FormatEntries({ entry, change, add, rules, dictionary, update }: Return
                 onChange={(e) => change({ label: e.target.value })} />}
             <div className="flex items-center justify-between">
                 <NativeSelect size="sm" aria-label="颜色" value={color} onChange={(e) => change({ color: e.target.value as TableTone })}>
-                    {tableTones.map((tone) => <option key={tone} value={tone}>{colors[tone]}</option>)}
+                    {tableTones.map((tone) => <option key={tone} value={tone}>{tableToneLabels[tone]}</option>)}
                 </NativeSelect>
                 <Button size="sm" variant="outline" onClick={add}>{mode === "map" ? "添加映射" : "添加规则"}</Button>
             </div>

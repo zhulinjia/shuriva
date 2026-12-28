@@ -1,7 +1,9 @@
+import { fixturePrepareRead } from "../fixtures/assistant-input.js"
+import { testAccess } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { createHash, randomUUID } from "node:crypto"
 import test from "node:test"
-import { describeForModel } from "../../server/ai/candidates.js"
+import { describeForModel } from "../../server/ai/candidate-editor.js"
 import { queryDatasetInputSchema } from "../../server/ai/schemas/workspace-tool-input.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { resolveQueryTable } from "../../server/datasources/query-binding.js"
@@ -20,7 +22,15 @@ import { assertClarification, assertDraft, scriptedTurn, assistantInput, finishD
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 const datasourceId = randomUUID()
-const query = { id: "records", datasourceId, table: "records", fields: ["id", "name", "status"] }
+const query = {
+    id: "records",
+    datasourceId,
+    table: "records",
+    fields: ["id", "name", "status"],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT id, name, status FROM records",
+    identity: "id",
+}
 const base = { id: "table", title: "记录", queryId: query.id }
 const table = { ...base, type: "table" }
 const detail = { ...base, id: "detail", type: "detail" }
@@ -161,11 +171,12 @@ test("bindings support independent siblings but reject hidden targets, conflicti
     assert.equal(workspaceDocumentSchema.safeParse(doc(...many)).success, false)
 })
 
-const catalog = [{ name: query.table, columns: query.fields.map((name) => ({ name, type: "TEXT" })) }]
+const catalog = [{ name: query.table, columns: query.fields.map((name) => ({ name, type: name === "id" ? "INTEGER" : "TEXT", primaryKeyPosition: name === "id" ? 1 : undefined })) }]
 const sources = {
     getPublic: (id: string) => ({ id, name: id, engine: "sqlite" as const }),
-    describe: async () => ({ tables: catalog, warnings: [], preferences: emptyDatasourcePreferences() }),
+    describe: async () => ({ tables: catalog, warnings: [], preferences: { ...emptyDatasourcePreferences(), access: testAccess(catalog) } }),
     isScopeCurrent: () => true,
+    prepareRead: fixturePrepareRead,
 }
 
 test("query tools, mixed edit batches and full model drafts cannot inject private bindings", async () => {
@@ -185,7 +196,7 @@ test("query tools, mixed edit batches and full model drafts cannot inject privat
     const proposed = { ...table, columns: [column] }
     for (const mode of ["create", "replace"] as const) {
         const task = { current: mode === "replace" ? current : undefined, instruction: "姓名列宽改为 180", datasourceIds: [datasourceId] }
-        const propose = (item: object) => scriptedTurn(sources, task, mode, () => doc(item), query.table)
+        const propose = (item: object) => scriptedTurn(sources, task, mode, () => ({ ...doc(item), queries: task.current ? [{ id: query.id }] : [{ id: query.id, datasourceId, sql: query.sql }] }), query.table)
         assert.deepEqual(assertDraft(await propose(proposed)), workspaceDocumentSchema.parse(doc(proposed)))
         assertClarification(await propose({ ...proposed, transforms }))
     }
@@ -211,7 +222,7 @@ test("ordinary AI edits preserve the hidden binding and cannot transfer it to a 
                 const last = (context as MockContext).results.at(-1)
                 if (!last) return toolCall("describe_workspace", {})
                 if (last.tool === "propose_workspace") return finishDraft(last.ref)
-                return toolCall("propose_workspace", { mode, candidate: mode === "replace" ? doc(item, detail) : { operations: [item] } })
+                return toolCall("propose_workspace", { mode, candidate: mode === "replace" ? { ...doc(item, detail), queries: [{ id: query.id }] } : { operations: [item] } })
             },
         }))
         const blocks = await assistant.turn({ ...assistantInput(task), editor }, { ...turnOptions, transformProtocol: true })
@@ -280,7 +291,7 @@ test("negotiation gates saved and historical reads without authorizing moves, re
     const current = document.components[0]
     const records = document.queries[0]!
     assert.ok(current?.type === "table" && current.transforms?.[0])
-    const columns = records.fields.map((name) => ({ name, type: name === "id" ? "INTEGER" : "TEXT" }))
+    const columns = records.fields.map((name) => ({ name, type: name === "id" ? "INTEGER" : "TEXT", primaryKeyPosition: name === "id" ? 1 : undefined }))
     const projection = resolveQueryTable(records, [{ name: records.table, columns }], "sqlite")
     const descriptor = current.transforms[0]
     descriptor.bindingFingerprint = transformFingerprint(current, records, descriptor, "sqlite", projection)

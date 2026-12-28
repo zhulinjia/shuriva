@@ -1,7 +1,15 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { parseStatement } from "../../server/datasources/sql/syntax.js"
+import { parseRead, parseStatement } from "../../server/datasources/sql/syntax.js"
 import { planMutation } from "../../server/datasources/sql/mutation.js"
+
+test("SQL tokenization preserves quoted semicolons and rejects broken or multiple statements", () => {
+    for (const engine of ["mysql", "postgresql", "sqlite"] as const) {
+        assert.equal(parseRead("SELECT f1 FROM t WHERE code = 'O''Brien;:p' AND n > -2.50", engine).type, "select")
+        assert.throws(() => parseRead("SELECT x FROM t WHERE s = 'broken", engine))
+        assert.throws(() => parseRead("SELECT x FROM t; DROP TABLE t", engine))
+    }
+})
 
 test("SQL input grammar preserves select capabilities for the binding visitor", () => {
     for (const text of [
@@ -10,7 +18,10 @@ test("SQL input grammar preserves select capabilities for the binding visitor", 
         "SELECT a.id, CASE WHEN b.n > 0 THEN 1 ELSE 0 END AS paid FROM a LEFT JOIN b ON a.id = b.id",
         "SELECT id FROM (SELECT id FROM a) AS t UNION ALL SELECT id FROM b",
     ]) {
-        assert.equal(parseStatement(text).type, "select")
+        for (const engine of ["sqlite", "postgresql", "mysql"] as const) {
+            assert.equal(parseRead(text, engine).type, "select")
+        }
+        assert.throws(() => parseStatement(text))
         assert.throws(() => planMutation(text))
     }
 })

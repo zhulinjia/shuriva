@@ -1,6 +1,7 @@
 import { logRequests } from "../http/workspace-log.js"
 import type { FastifyInstance } from "fastify"
 import { MAX_IMPORT_REQUEST_BYTES } from "../../shared/file-import-limits.js"
+import { METADATA_REQUEST_BODY_BYTES } from "../../shared/schemas/datasource-metadata.js"
 import { workspaceCreateBodyLimit } from "../http/create-request.js"
 import type { Application } from "../application.js"
 import { registerApiAccess } from "../http/request-access.js"
@@ -39,6 +40,7 @@ import { importApi } from "./datasources/import-api.js"
 import { discoverGraphql } from "./datasources/discover-graphql.js"
 import { testApi } from "./datasources/test-api.js"
 import { fillDescriptions } from "./datasources/fill-descriptions.js"
+import { sourceDictionary } from "./datasources/dictionary.js"
 import { deleteDatasource } from "./datasources/delete.js"
 import { listDatasources } from "./datasources/list.js"
 import { previewFileImport } from "./datasources/preview-file-import.js"
@@ -53,6 +55,7 @@ import { activateAiProvider } from "./settings/activate-ai-provider.js"
 import { listAiProviders } from "./settings/list-ai-providers.js"
 import { testAiConnection } from "./settings/test-ai-connection.js"
 import { updateAiProviders } from "./settings/update-ai-providers.js"
+import { workspaceMemory } from "./workspaces/memory.js"
 import { createWorkspace } from "./workspaces/create.js"
 import { duplicateWorkspace } from "./workspaces/duplicate.js"
 import { manageWorkspace } from "./workspaces/manage.js"
@@ -134,8 +137,10 @@ function registerDatasourceRoutes(api: FastifyInstance, { sources, operations, s
     api.post("/datasources/:id/profile", (request, reply) => profileField(request, reply, sources, sessions))
     api.post("/datasources/:id/validate-relation", (request, reply) => validateRelation(request, reply, sources, sessions))
     api.post("/datasources/:id/catalog", (request) => acceptCatalog(request, sources, sessions))
-    api.put("/datasources/:id/metadata", (request) => updateDatasourceMetadata(request, sources, sessions))
+    api.put("/datasources/:id/metadata", { bodyLimit: METADATA_REQUEST_BODY_BYTES },
+        request => updateDatasourceMetadata(request, sources, sessions))
     api.post("/datasources/:id/descriptions", { bodyLimit: 2048 }, (request, reply) => fillDescriptions(request, reply, descriptions, sessions))
+    api.post("/datasources/:id/dictionary", { bodyLimit: 8192 }, (request, reply) => sourceDictionary(request, reply, sources, sessions))
     api.delete("/datasources/:id", (request) => deleteDatasource(request, sources, sessions))
     api.post("/file-import/preview", uploadOptions, (request) => previewFileImport(request, fileImports, sessions))
     api.post("/file-import", uploadOptions, (request, reply) => createFileSource(request, reply, fileImports, operations, sessions))
@@ -143,7 +148,7 @@ function registerDatasourceRoutes(api: FastifyInstance, { sources, operations, s
     api.post("/datasources/:id/file-relations/preview", (request) => previewFileRelation(request, sources, sessions))
 }
 
-function registerWorkspaceRoutes(api: FastifyInstance, { workspaces, sessions, transforms, operations, apiTransfers, apiActions, tableExports, logs }: Application) {
+function registerWorkspaceRoutes(api: FastifyInstance, { workspaces, memory, sessions, transforms, operations, apiTransfers, apiActions, tableExports, logs }: Application) {
     const log = logRequests(logs)
     api.post("/workspaces/display-formula", { bodyLimit: 16 * 1024 },
         (request) => checkDisplayFormula(request, workspaces, sessions))
@@ -162,11 +167,13 @@ function registerWorkspaceRoutes(api: FastifyInstance, { workspaces, sessions, t
     api.post("/workspaces/:id/manage", log("manage", (request) => manageWorkspace(request, workspaces, sessions)))
     api.post("/workspaces/:id/duplicate", createWorkspaceOptions,
         log("duplicate", (request, reply) => duplicateWorkspace(request, reply, workspaces, operations, sessions)))
+    api.get("/workspaces/:id/assistant-memory", request => workspaceMemory(request, memory, sessions))
+    api.post("/workspaces/:id/assistant-memory", { bodyLimit: 8192 }, request => workspaceMemory(request, memory, sessions))
     api.get("/workspaces/:id", (request) => getWorkspace(request, workspaces))
     api.get("/workspaces/:id/versions", (request) => getWorkspaceVersions(request, workspaces))
     api.post("/workspaces/:id/versions/preview", (request) => previewVersion(request, workspaces))
     api.post("/workspaces/:id/versions/query", log("version", (request, reply) => queryVersion(request, reply, workspaces, sessions, transforms)))
-    api.post("/workspaces", createWorkspaceOptions, log("create", (request, reply) => createWorkspace(request, reply, workspaces, operations, sessions)))
+    api.post("/workspaces", createWorkspaceOptions, log("create", (request, reply) => createWorkspace(request, reply, workspaces, operations, sessions, memory)))
     api.post("/workspaces/query-details", (request, reply) => getQueryDetails(request, reply, workspaces, sessions))
     api.post("/workspaces/api/read", log("api_read", (request, reply) => readApiComponent(request, reply, workspaces, sessions)))
     api.post("/workspaces/api/actions/records", log("api_records", (request, reply) => readApiRecords(request, reply, apiTransfers, sessions)))
@@ -176,7 +183,7 @@ function registerWorkspaceRoutes(api: FastifyInstance, { workspaces, sessions, t
     api.post("/workspaces/api/actions/resolve", log("api_resolve", request => resolveApiAction(request, apiActions, sessions)))
     api.get("/workspaces/:id/api-actions", request => historyApiAction(request, apiActions, sessions))
     api.post("/workspaces/preview", log("preview", (request, reply) => previewWorkspace(request, reply, workspaces, sessions, transforms)))
-    api.put("/workspaces/:id", log("save", (request) => updateWorkspace(request, workspaces, sessions)))
+    api.put("/workspaces/:id", log("save", (request) => updateWorkspace(request, workspaces, sessions, memory)))
     api.delete("/workspaces/:id", log("remove", (request) => deleteWorkspace(request, workspaces, sessions)))
     api.post("/workspaces/:id/query", log("rows", (request, reply) => runWorkspaceQuery(request, reply, workspaces, sessions, transforms)))
     api.post("/workspaces/:id/export-options", (request, reply) => tableExport(request, reply, tableExports, sessions, "options"))

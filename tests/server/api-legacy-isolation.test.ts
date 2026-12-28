@@ -1,3 +1,4 @@
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -20,7 +21,7 @@ const relations = [{ id: randomUUID(), source: "user" as const, fromTable: "user
     mappings: [{ from: "id", to: "id" }] }]
 
 test("an API binding cannot be replayed as a database query against a matching table", () => {
-    const query = querySchema.parse({ id: "list", datasourceId: id, table: "users", fields: ["id"], api: { revision: "a".repeat(64) } })
+    const query = querySchema.parse({ id: "list", datasourceId: id, operation: queryOperation, table: "users", fields: ["id"], api: { revision: "a".repeat(64) } })
     assert.throws(() => compileQuery({ id, name: "database", engine: "sqlite", config: { path: ":memory:" } }, query, tables),
         { code: "forbidden" })
 })
@@ -44,7 +45,7 @@ for (const engine of ["rest", "graphql"] as const) {
         assert.equal(supportsLookup(tables[0]!, tables[1]!, relations[0]!, engine), false)
         const actions = new ReadActionCatalog().describe({ id, engine, tables, primaryKeyTables: tables, relations, warnings: [] })
         assert.deepEqual(actions.map(a => a.id), ["schema.describe", "data.query"])
-        assert.deepEqual(actions[1]?.constraints, { maxRows: 200, maxFilters: 0, lookup: false })
+        assert.deepEqual(actions[1]?.constraints, { maxRows: 200, maxFilters: 0, joins: false })
         const info = listWorkspaceCapabilities.execute({ category: "query" }, {
             sources: [{ id, tables, actions }], getDataset: () => undefined,
         })

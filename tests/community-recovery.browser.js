@@ -1,3 +1,4 @@
+import { grantFixture } from "./fixtures/browser-access.js"
 import { draftReply } from "./fixtures/browser-assistant-reply.js"
 import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 import assert from "node:assert/strict"
@@ -20,7 +21,15 @@ export default async function communityRecovery(page, origin) {
     // All three component read paths use the saved document. Only the table accepts paging/sorting.
     const sharedDocument = {
         version: 2, title: "共享查询组件", description: "",
-        queries: [{ id: "records", datasourceId: sourceA.id, table: "records", fields: ["name"], orderBy: { field: "id", direction: "asc" }, limit: 1 }],
+        queries: [{
+            id: "records",
+            datasourceId: sourceA.id,
+            table: "records",
+            fields: ["name"],
+            limit: 1,
+            operation: { id: "data.query", version: 2 },
+            sql: "SELECT name FROM records ORDER BY name ASC",
+        }],
         components: [
             { id: "table", type: "table", title: "共享查询表格", queryId: "records" },
             { id: "metric", type: "metric", title: "共享查询指标", queryId: "records", field: "name" },
@@ -46,7 +55,7 @@ export default async function communityRecovery(page, origin) {
     }
     await page.getByText("共 3 条", { exact: true }).waitFor()
     assert.equal(runtimeInputs.get("table").offset, 0)
-    assert.equal(runtimeInputs.get("table").orderBy, undefined, "Stored sort by a hidden field must remain a document binding")
+    assert.equal(runtimeInputs.get("table").orderBy, undefined, "SQL sort must remain a document binding")
     assert.deepEqual(runtimeInputs.get("metric"), {})
     assert.deepEqual(runtimeInputs.get("detail"), {})
     page.off("request", captureShared)
@@ -109,6 +118,8 @@ export default async function communityRecovery(page, origin) {
     await button("数据源").click()
     await button("添加数据源").click()
     await form.getByLabel("名称", { exact: true }).fill("独立来源 B")
+    // grantFixture uses the unanalysed schema's automatic, value-free permissions.
+    await form.getByRole("checkbox", { name: "AI 自动分析与补全" }).uncheck()
     await form.getByLabel("服务器上的数据库文件路径").fill(secondFile)
     await closeDrawer()
     await button("模型服务").click()
@@ -184,9 +195,16 @@ export default async function communityRecovery(page, origin) {
     await dialog.getByRole("button", { name: "放弃并离开" }).click()
     await page.getByRole("heading", { name: "AI 设置" }).waitFor()
 
+    await grantFixture(page, origin, matching[0].id)
     const queries = [sourceA.id, matching[0].id].map((datasourceId, index) => ({
-        id: "q" + index, datasourceId, table: "records", fields: ["name", "status"],
-        filters: [], orderBy: { field: "name", direction: "asc" }, limit: 1,
+        id: "q" + index,
+        datasourceId,
+        table: "records",
+        fields: ["name", "status"],
+        filters: [],
+        limit: 1,
+        operation: { id: "data.query", version: 2 },
+        sql: "SELECT name, status FROM records ORDER BY name ASC",
     }))
     const document = {
         version: 2, title: "独立表回归", description: "", queries,
@@ -201,6 +219,7 @@ export default async function communityRecovery(page, origin) {
     const table = (index) => page.locator("section").filter({ has: page.getByRole("heading", { name: "业务表 " + index, exact: true }) })
     await table(1).getByRole("cell", { name: "B-Alpha" }).waitFor()
     await page.reload()
+    await table(1).getByRole("cell", { name: "B-Alpha" }).waitFor()
     await table(1).getByRole("button", { name: "下一页" }).click()
     await table(1).getByRole("cell", { name: "B-Beta" }).waitFor()
 
@@ -246,14 +265,16 @@ export default async function communityRecovery(page, origin) {
         }
         // The committed revision must revalidate B once, retaining its page and applied filters.
         const [saved, refreshed] = await Promise.all([
-            page.waitForResponse((r) => r.url() === workspaceUrl && r.request().method() === "PUT"),
+            page.waitForResponse((r) => r.url() === workspaceUrl && r.request().method() === "PUT").then(async response => {
+                assert.equal(response.status(), 200, await response.text())
+                return response
+            }),
             // The previous revision's asynchronous total may arrive after editing starts.
             page.waitForResponse((r) => r.url() === workspaceUrl + "/query"
                 && r.request().headers()["x-shuriva-page-info"] !== "total"
                 && r.request().postDataJSON().componentId === "t1"),
             verifyPendingDraft(),
         ])
-        assert.equal(saved.status(), 200)
         assert.equal(saved.request().postDataJSON().revision, currentRevision)
         const workspace = await saved.json()
         assert.equal(workspace.id, id)
@@ -288,8 +309,8 @@ export default async function communityRecovery(page, origin) {
     await table(0).getByText("共 3 条", { exact: true }).waitFor()
     assert.equal(await table(0).getByRole("button", { name: "下一页" }).count(), 0)
     // A filter change and an additional unlinked detail are ordinary edits.
-    const filters = [{ field: "name", operator: "eq", value: "Beta" }]
-    changed = { ...changed, queries: [{ ...changed.queries[0], filters }, queries[1]] }
+    const sql = "SELECT name, status FROM records WHERE name = :selected ORDER BY name ASC"
+    changed = { ...changed, queries: [{ ...changed.queries[0], sql, parameters: { selected: "Beta" } }, queries[1]] }
     const previews = []
     const reads = []
     page.on("request", (request) => {
@@ -304,7 +325,8 @@ export default async function communityRecovery(page, origin) {
         reads.length = 0
     }
     const filtered = await editAndSave("只看 Beta")
-    assert.deepEqual(filtered.queries[0].filters, filters)
+    assert.equal(filtered.queries[0].sql, sql)
+    assert.deepEqual(filtered.queries[0].parameters, { selected: "Beta" })
     await table(0).getByRole("cell", { name: "Alpha", exact: true }).waitFor({ state: "hidden" })
     await table(0).getByRole("cell", { name: "Beta", exact: true }).waitFor()
     verifyCommittedReads(["t0", "t1"])
@@ -318,7 +340,7 @@ export default async function communityRecovery(page, origin) {
 
     // If the automatic save fails, both changed bindings need the last committed baseline.
     changed = structuredClone(changed)
-    changed.queries[0].filters[0].value = "Gamma"
+    changed.queries[0].parameters.selected = "Gamma"
     await page.route(workspaceUrl, (route) => route.fulfill({ status: 503, json: { message: "保存失败" } }), { times: 1 })
     await instruction.fill("只看 Gamma")
     await button("发送").click()

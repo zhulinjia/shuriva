@@ -38,9 +38,17 @@ export default async function apiTransfer(page, origin) {
     })
     const workspace = await api("workspaces", {
         version: 2, title: "跨来源授权", queries: [
-            { id: "records", datasourceId: database.id, table: "records", fields: ["id", "name", "status"], orderBy: { field: "id", direction: "asc" } },
-            { id: "item", datasourceId: lookup.id, table: "lookup", fields: ["quantity", "name", "empty"], api: { revision: lookup.revision } },
-            { id: "file", datasourceId: file.id, table: "catalog", fields: ["name"] },
+            {
+                id: "records",
+                datasourceId: database.id,
+                table: "records",
+                fields: ["id", "name", "status"],
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, name, status FROM records ORDER BY id ASC",
+                identity: "id",
+            },
+            { id: "item", datasourceId: lookup.id, operation: { id: "data.query", version: 2 }, table: "lookup", fields: ["quantity", "name", "empty"], api: { revision: lookup.revision } },
+            { id: "file", datasourceId: file.id, table: "catalog", fields: ["name"], operation: { id: "data.query", version: 2 }, sql: "SELECT name FROM catalog" },
         ],
         components: [
             { type: "table", id: "list", title: "原本列表", queryId: "records", columns: [{ field: "status", hidden: true }] },

@@ -7,22 +7,21 @@ export default async function tableRevision(page, origin) {
     const { button, cell, checkbox, errors, writes } = await openTable(page, origin)
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const headers = { origin, "x-shuriva-request": "1" }
-    const resource = origin + "/api/datasources/" + source.id
-    const { preferences } = await (await page.request.get(resource + "/schema")).json()
-    const policy = await page.request.put(resource + "/metadata", {
-        headers, data: { ...preferences, access: { tables: [
-            { name: "orders", columns: [{ name: "status", defaultVisible: false }] },
-        ] } },
-    })
-    assert.ok(policy.ok(), await policy.text())
     const saved = await page.request.post(origin + "/api/workspaces", {
         headers,
         data: {
             version: 2, title: "订单",
-            queries: [{ id: "orders", datasourceId: source.id, table: "orders", fields: ["id", "reference", "status"],
-                limit: 20, orderBy: { field: "id", direction: "asc" } }],
+            queries: [{
+                id: "orders",
+                datasourceId: source.id,
+                table: "orders",
+                fields: ["id", "reference", "status"],
+                limit: 20,
+                operation: { id: "data.query", version: 2 },
+                identity: "id", sql: "SELECT id, reference, status FROM orders ORDER BY id ASC",
+            }],
             components: [
-                { id: "list", type: "table", title: "订单", queryId: "orders" },
+                { id: "list", type: "table", title: "订单", queryId: "orders", columns: [{ field: "status", hidden: true }] },
                 { id: "selected", type: "detail", title: "订单详情", queryId: "orders",
                     rowFrom: { componentId: "list", keyField: "id" } },
             ],

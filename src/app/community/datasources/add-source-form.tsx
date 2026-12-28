@@ -127,14 +127,14 @@ function SourceActions({ setup, drawer }: { setup: Setup; drawer: Props["drawer"
     const error = isFile ? files.error : add.isError && apiErrorMessage(add.error, "连接失败，请检查配置和数据库的只读权限。")
     return (
         <div className={inDialog ? "grid gap-2 border-t px-4 py-3 sm:px-5" : "mt-3 grid gap-2"}>
-            <div className="space-y-0.5">
+            <div className="space-y-1">
                 <label className="flex items-center gap-2 text-sm">
                     <Checkbox checked={autoFill} disabled={pending} onCheckedChange={setAutoFill}
-                        aria-describedby={autoFillHint} aria-label="AI 自动补全表和字段说明" />
-                    AI 自动补全表和字段说明
+                        aria-describedby={autoFillHint} aria-label="AI 自动分析与补全" />
+                    AI 自动分析与补全
                 </label>
                 <p id={autoFillHint} className="pl-6 text-xs leading-relaxed text-muted-foreground">
-                    仅向默认模型发送已授权的表名、字段名和类型。按批保存，可能消耗模型额度。
+                    AI 先分析表结构，再用已开放字段的少量去重值生成并保存显示名称和颜色。敏感和不确定字段默认关闭取值。会消耗模型额度。
                 </p>
             </div>
             {error && (

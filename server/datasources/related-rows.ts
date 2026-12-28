@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import type { DatasourceColumn, DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
-import { isPlainRowsQuery, isSelectableParentKey, querySchema, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import { hasRowIdentity, isSelectableParentKey, querySchema, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
 import type { Datasource, ParentConstraint } from "./contracts.js"
 import { datasourceFieldType } from "./field-capabilities.js"
@@ -79,7 +79,7 @@ export function resolveParentConstraint(
     parent: ParentConstraint,
 ) {
     const parsed = querySchema.safeParse(parent?.query)
-    if (!parsed.success || !isPlainRowsQuery(parsed.data) || !isPlainRowsQuery(child)) invalidParams("关联列表仅支持原始表格查询。")
+    if (!parsed.success || !hasRowIdentity(parsed.data) || !child.sql) invalidParams("关联列表仅支持原始表格查询。")
     const query = parsed.data
     const relation = resolveRowsRelation(source.id, source.engine, tables, relations, parent.relationId)
     if (!relation || relation.mappingFingerprint !== parent.mappingFingerprint || query.datasourceId !== source.id ||

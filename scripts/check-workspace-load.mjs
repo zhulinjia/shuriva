@@ -26,7 +26,13 @@ async function seed(directory, sources, name) {
     } finally {
         db.close()
     }
-    return sources.create({ name, engine: "sqlite", config: { path } })
+    const source = await sources.create({ name, engine: "sqlite", config: { path } })
+    const { preferences } = await sources.describe(source.id)
+    await sources.updateMetadata(source.id, {
+        ...preferences,
+        access: { version: 3, tables: [{ name: "records", columns: ["id", "origin", "state"].map(name => ({ name, allowAiValues: false, permissionOrigin: "auto" })) }] },
+    })
+    return source
 }
 
 function documentFor(sources) {
@@ -35,6 +41,7 @@ function documentFor(sources) {
         title: "SQLite load check",
         queries: sources.map(({ id, name }) => ({
             id: name, datasourceId: id, table: "records", fields: ["id", "origin", "state"], limit: pageSize,
+            operation: { id: "data.query", version: 2 }, sql: "SELECT id, origin, state FROM records", identity: "id",
         })),
         components: [
             ...cards,
@@ -98,19 +105,19 @@ async function checkQueue(sources, a, b) {
     assert.equal(schema.tables[0].name, "records")
 }
 
-async function checkLoad(directory, application) {
+async function checkLoad(directory, application, storage) {
     const { sources, workspaces } = application
     const a = await seed(directory, sources, "a")
     const b = await seed(directory, sources, "b")
     const saved = await workspaces.create(documentFor([a, b]))
     const read = (id, params) => workspaces.queryResult(saved.id, saved.revision, id, params, { sessionScope: "load", pageInfo: true })
-    if (mode) return capacityCheck({ directory, application, saved, read, checkPage, rowsPerSource, soak: mode === "--soak" })
+    if (mode) return capacityCheck({ directory, application, storage, saved, read, checkPage, rowsPerSource, soak: mode === "--soak" })
 
     const shared = await measure("36 shared counts", async () => {
         const results = await Promise.all(cards.map(({ id }) => read(id)))
         for (const result of results) assert.deepEqual(result.rows, [{ count: rowsPerSource }])
     })
-    assert.deepEqual(shared, { started: 2, peak: 1 }) // One schema read, one count.
+    assert.deepEqual(shared, { started: 3, peak: 1 }) // Schema, prepare, count.
 
     for (let round = 1; round <= 4; round++) {
         const mixed = await measure("12 filtered pages, round " + round, async () => {
@@ -122,7 +129,7 @@ async function checkLoad(directory, application) {
             }
             await Promise.all(pages)
         })
-        assert.deepEqual(mixed, { started: 13, peak: 4 }) // One shared schema, twelve distinct queries.
+        assert.deepEqual(mixed, { started: 25, peak: 4 }) // Shared schema and twelve prepare/execute pairs.
     }
 
     const pressure = await measure("4 active, 40 cancelled, 1 rejected, 1 independent", () => checkQueue(sources, a, b))
@@ -145,7 +152,7 @@ try {
     try {
         const application = createApplication(storage)
         try {
-            await checkLoad(directory, application)
+            await checkLoad(directory, application, storage)
         } finally {
             await application.close()
         }

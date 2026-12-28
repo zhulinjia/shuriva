@@ -4,8 +4,12 @@ import { recordEdit, refocusSubview, visibleEdits } from "../../shared/recent-ed
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
+import { bindNativeRead } from "../../server/datasources/query-binding.js"
+import { assertDraft, fixtureAccess, fixturePrepareRead, finishDraft, type MockContext } from "../fixtures/assistant-input.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { Candidates, describeForModel, prepareEditor } from "../../server/ai/candidates.js"
+import { defaultAssistantLimits } from "../../server/ai/assistant-limits.js"
+import { Candidates } from "../../server/ai/candidates.js"
+import { describeForModel, prepareEditor } from "../../server/ai/candidate-editor.js"
 import { prepareSources } from "../../server/ai/generation-sources.js"
 import { assistantResponseSchema, assistantTurnSchema, type AssistantBlock } from "../../shared/schemas/assistant-turn.js"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
@@ -20,6 +24,7 @@ const count = { id: "total", title: "用户总数", type: "count", queryId: "peo
 const point = { kind: "subview", targetId: chart.id }
 const defaults = ["id", "name", "status", "registered"]
 const all = [...defaults, "optional_note"]
+const timeAxis = { field: "registered", as: "day", unit: "day" as const }
 type Document = ReturnType<typeof workspaceDocumentSchema.parse>
 
 test("large detail tables retain the active projection and do not exhaust the planning budget", () => {
@@ -34,6 +39,9 @@ test("large detail tables retain the active projection and do not exhaust the pl
     assert.ok(Buffer.byteLength(JSON.stringify(plan)) <= PLAN_BYTES)
     assert.deepEqual(components[0], focused)
     for (const item of components) assert.deepEqual(item.subview.fields, fields)
+    assert.ok(components.some(item => "omitted" in item.subview))
+    fitSubviewContext(plan, undefined, 1024)
+    assert.ok(components.some(item => !Object.hasOwn(item.subview, "fields") && "omitted" in item.subview))
 })
 
 function assertPlannerScope(context: unknown, current: Document) {
@@ -42,7 +50,8 @@ function assertPlannerScope(context: unknown, current: Document) {
         capabilities: Record<string, string[]>
     }
     const serialized = JSON.stringify(context)
-    assert.doesNotMatch(serialized, /private-filter|private-row|private_note|local_only|salary/)
+    assert.doesNotMatch(serialized, /private-row|private_note|local_only|salary/)
+    if (current.queries.some(q => q.id === "days" && q.parameters?.state === "private-filter")) assert.match(serialized, /private-filter/)
     const roots = current.components.filter(c => c.type === "placeholder" || !c.subview).map(c => c.id)
     assert.deepEqual(components.map(c => c.id), roots)
     assert.deepEqual(Object.keys(capabilities).sort(), [...roots].sort())
@@ -86,22 +95,21 @@ async function setup(t: TestContext) {
         return response.json<DatasourceSchema>()
     }
     const { preferences } = await describe()
-    const access = { tables: [{ name: "records", columns: [
-        { name: "private_note", visible: false }, { name: "local_only", ai: false },
-        { name: "salary", read: false, aggregate: true }, { name: "optional_note", defaultVisible: false },
-    ] }] }
+    const access = fixtureAccess({ records: [...all] })
     const limited = await app.inject({ headers, method: "PUT", url: url + "/metadata", payload: { ...preferences, access } })
     assert.equal(limited.statusCode, 200, limited.body)
-    const source = { describe, getPublic: () => ({ id, name: "注册", engine: "sqlite" as const }), isScopeCurrent: () => true }
-    const base = { datasourceId: id, table: "records" }
+    const schema = await describe()
+    const source = { describe: async () => structuredClone(schema), prepareRead: fixturePrepareRead,
+        getPublic: () => ({ id, name: "注册", engine: "sqlite" as const }), isScopeCurrent: () => true }
     const initial = workspaceDocumentSchema.parse({
         version: 2, title: "独立业务块", components: [chart, list, count],
-        queries: [{
-            ...base, id: "days", fields: ["day", "users"], groupBy: ["day"],
-            timeBucket: { field: "registered", as: "day", unit: "day" },
-            filters: [{ field: "status", operator: "eq", value: "private-filter" }],
-            aggregates: [{ fn: "count", field: "id", as: "users" }],
-        }, { ...base, id: "people", fields: ["id", "name"], limit: 1, orderBy: { field: "id", direction: "desc" } }],
+        queries: [bindNativeRead({
+            id: "days", datasourceId: id, timeAxis,
+            sql: "SELECT DATE(registered) AS day, COUNT(id) AS users FROM records WHERE status = :state GROUP BY DATE(registered)",
+            parameters: { state: "private-filter" },
+        }, schema.tables, "sqlite", [], access).query, bindNativeRead({
+            id: "people", datasourceId: id, sql: "SELECT id, name FROM records ORDER BY id DESC", limit: 1,
+        }, schema.tables, "sqlite", [], access).query],
     })
     async function edit(current: Document, instruction: string, ...actions: object[]) {
         const before = structuredClone(current)
@@ -110,6 +118,10 @@ async function setup(t: TestContext) {
             async planEdit(context) {
                 plans++
                 assertPlannerScope(context, current)
+                if (plans > 1) {
+                    const retry = context as { validation?: { reason: string }[] }
+                    assert.ok(retry.validation?.[0]?.reason)
+                }
                 return toolCall("plan_workspace", { actions })
             },
             async request() { throw Error("A scoped operation must not fall back to an unrestricted workspace proposal") },
@@ -118,7 +130,7 @@ async function setup(t: TestContext) {
         const blocks = await assistant.turn(input, turnOptions)
         assistantResponseSchema.parse({ requestId: input.requestId, traceId: id, blocks })
         assert.deepEqual(current, before)
-        assert.equal(plans, 1)
+        assert.equal(plans, blocks[0]?.kind === "question" ? 3 : 1)
         assert.equal(blocks.length, 1)
         return blocks[0]!
     }
@@ -150,11 +162,12 @@ function childOf(document: Document, ownerId: string) {
 }
 
 test("the trend template creates a standalone chart before the next request compiles its point drawer", async t => {
-    const { source, initial, id, edit, read } = await setup(t)
+    const { source, id, edit, read } = await setup(t)
     const instruction = templateRequest({ ...initialTemplate, period: "year" })
     const trend = await scriptedDraft(source, { instruction, datasourceIds: [id] }, "create", () => ({
         version: 2, title: "每日注册人数",
-        queries: [{ ...initial.queries[0], filters: [], aggregates: [{ fn: "countDistinct", field: "id", as: "users" }] }],
+        queries: [{ id: "days", datasourceId: id, timeAxis,
+            sql: "SELECT DATE(registered) AS day, COUNT(DISTINCT id) AS users FROM records GROUP BY DATE(registered)" }],
         components: [{ ...chart, time: { range: { type: "calendar", unit: "year", throughToday: true }, unit: "day" } }],
     }), "records")
     assert.equal(trend.components.length, 1)
@@ -169,14 +182,14 @@ test("the trend template creates a standalone chart before the next request comp
 
 test("explicit child targeting exposes just the child and reattaches it without rewriting its chart or sibling list", async t => {
     const { initial, source, id, edit } = await setup(t)
-    const current = draft(await edit(initial, "展开选中日期的明细", point))
+    const current = draft(await edit(initial, "展开选中日期的明细", { ...point, fields: defaults }))
     const { child, query } = childOf(current, chart.id)
     const columns = [{ field: "name", width: 213, label: "客户" }]
     const run = (action: object) => {
         const assistant = new WorkspaceAssistant(source, () => ({
             async planEdit(context) {
                 const serialized = JSON.stringify(context)
-                assert.doesNotMatch(serialized, /"title":"每日注册人数"|原用户列表|用户总数|private-filter|独立业务块/)
+                assert.doesNotMatch(serialized, /"title":"每日注册人数"|原用户列表|用户总数|private-row|独立业务块/)
                 const plan = JSON.parse(serialized)
                 assert.deepEqual(plan.components.map((c: { id: string }) => c.id), [child.id])
                 assert.ok(!plan.capabilities[child.id].includes("move") && !plan.capabilities[child.id].includes("addRowDetail"))
@@ -199,7 +212,7 @@ test("explicit child targeting exposes just the child and reattaches it without 
 
 test("the same column action handles independent and owned tables without crossing targets", async t => {
     const { initial, edit, source, id } = await setup(t)
-    const current = draft(await edit(initial, "展开当天对应的条目", point))
+    const current = draft(await edit(initial, "展开当天对应的条目", { ...point, fields: defaults }))
     const { child, query } = childOf(current, chart.id)
     const generalContext = JSON.stringify(describeForModel(current))
     assert.ok(!generalContext.includes(child.id) && !generalContext.includes(query.id))
@@ -225,10 +238,10 @@ test("the same column action handles independent and owned tables without crossi
     }
     const extra = { ...count, id: "side_count", queryId: "counts", subview: child.subview }
     const multi = workspaceDocumentSchema.parse({ ...current, components: [...current.components, extra],
-        queries: [...current.queries, { ...query, id: "counts", fields: ["id"] }] })
+        queries: [...current.queries, { ...query, id: "counts", fields: ["id"], sql: "SELECT id FROM records" }] })
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(ctx) {
-            assert.doesNotMatch(JSON.stringify(ctx), /side_count|private-filter/)
+            assert.doesNotMatch(JSON.stringify(ctx), /side_count|private-row/)
             return toolCall("plan_workspace", { actions: [nested] })
         },
         async request() { throw Error("must not fall back") },
@@ -248,7 +261,7 @@ test("the same column action handles independent and owned tables without crossi
 
 test("compatible split settings commit once, conflicts and cross-target settings never commit partially", async t => {
     const { initial, edit } = await setup(t)
-    const current = draft(await edit(initial, "居中打开", { ...point, mode: "dialog" }))
+    const current = draft(await edit(initial, "居中打开", { ...point, fields: defaults, mode: "dialog" }))
     const settings = { kind: "tableColumns", part: "subview", targetId: chart.id }
     const width = { ...settings, columns: [{ field: "name", width: 190 }] }
     const hide = { ...settings, columns: [{ field: "name", hidden: true }] }
@@ -267,16 +280,16 @@ test("compatible split settings commit once, conflicts and cross-target settings
     }
 })
 
-test("saved focus preserves the specific nested table without exposing private IDs, literals or stale targets", async t => {
+test("saved focus preserves the specific nested table without exposing private IDs, records or stale targets", async t => {
     const { initial, edit, source, id } = await setup(t)
-    const current = draft(await edit(initial, "侧边栏显示注册用户", point))
+    const current = draft(await edit(initial, "侧边栏显示注册用户", { ...point, fields: defaults }))
     const { child } = childOf(current, chart.id)
     child.columns = [{ field: "name", label: "姓名", hint: "private-hint", dictionary: [{ value: "private-row", label: "private-label" }] }]
     const recent = recordEdit(initial, { document: current, id, revision: 2 })
     const editor = { workspaceId: id, revision: 2, recent }
     const projected = [[{ id: chart.id, change: "updated", part: "subview" }]]
     assert.deepEqual(visibleEdits(editor, current), projected)
-    const repeated = await edit(initial, "已有入口", point)
+    const repeated = await edit(initial, "已有入口", { ...point, fields: defaults })
     const same = await edit(draft(repeated), "点图表查看用户", point)
     assert.ok(same.kind === "text" && same.subviewOwnerId === chart.id)
     assert.ok(same.text.includes(chart.title))
@@ -295,7 +308,7 @@ test("saved focus preserves the specific nested table without exposing private I
             assert.deepEqual(plan.focus, { ownerId: chart.id, part: "subview" })
             assert.deepEqual(plan.recentEdits, projected)
             assert.deepEqual(plan.components.find(c => c.id === chart.id)?.subview?.columns, [{ field: "name", label: "姓名" }])
-            assert.doesNotMatch(JSON.stringify(plan), /private-|rows_|detail_/)
+            assert.doesNotMatch(JSON.stringify(plan), /private-row|rows_|detail_/)
             return toolCall("plan_workspace", { actions: [{ ...point, mode: "dialog" }] })
         },
         async request() { throw Error("unexpected generic request") },
@@ -312,12 +325,19 @@ test("saved focus preserves the specific nested table without exposing private I
             return toolCall("plan_workspace", { actions: [{ kind: "labelFields", scope: "charts", language: "zh" }] })
         },
         async request() { throw Error("must not fall back to a generic edit") },
-    }))
+    }), { limits: { ...defaultAssistantLimits, repairs: 1 } })
     const [rejected] = await mistaken.turn(assistantTurnSchema.parse({
         ...input, instruction: "里面的列表数据字段要用中文显示", editor: { ...input.editor, ...editor, kind: "saved" },
     }), turnOptions)
-    assert.equal(checks, 2)
+    // One planning call followed by one label attempt and its configured repair.
+    assert.equal(checks, 3)
     assert.equal(rejected?.kind, "question")
+})
+
+test("opening a new detail view without fields cannot silently expose every authorized field", async t => {
+    const { initial, edit } = await setup(t)
+    const result = await edit(initial, "点击折线图查看当天明细", point)
+    assert.equal(result.kind, "question")
 })
 
 test("a point opens a private day query, follow-ups reuse its IDs, and removal restores the original document", async t => {
@@ -350,8 +370,8 @@ test("a point opens a private day query, follow-ups reuse its IDs, and removal r
 
 test("a modal owned by a count and a chart drawer keep independent queries even on the same table", async t => {
     const { initial, edit } = await setup(t)
-    const one = draft(await edit(initial, "点折线图打开侧栏", point))
-    assert.deepEqual(childOf(one, chart.id).query.fields, defaults)
+    const one = draft(await edit(initial, "点折线图打开侧栏显示全部字段", { ...point, fields: "all" }))
+    assert.deepEqual(childOf(one, chart.id).query.fields, all)
     const two = draft(await edit(one, "用户总数点开弹窗显示编号", {
         kind: "subview", targetId: count.id, mode: "dialog", fields: ["id"],
     }))
@@ -392,7 +412,7 @@ test("removing a chart releases only its own private view and queries, leaving a
 
 test("repeating an existing or already removed entry produces a valid text response without a new revision", async t => {
     const { initial, edit } = await setup(t)
-    const one = draft(await edit(initial, "点折线图查看注册明细", point))
+    const one = draft(await edit(initial, "点折线图查看注册明细", { ...point, fields: defaults }))
     const repeated = await edit(one, "还是看原来这些字段", point)
     const absent = await edit(initial, "删除查看注册明细的入口", { ...point, remove: true })
     for (const result of [repeated, absent]) {
@@ -420,7 +440,8 @@ test("a generic replacement cannot silently turn a public table into a private d
     assertClarification(await scriptedTurn(source, task, "replace", visible => {
         const doc = visible as Document
         const subview = { ownerId: chart.id, title: "非法替换", mode: "drawer", event: "point" }
-        return { ...doc, components: doc.components.map(c => c.id === list.id ? { ...c, subview } : c) }
+        return { ...doc, queries: doc.queries.map(({ id }) => ({ id })),
+            components: doc.components.map(c => c.id === list.id ? { ...c, subview } : c) }
     }))
 })
 
@@ -431,12 +452,22 @@ test("an independent replacement preserves undisclosed views, including their or
     current.components.unshift(current.components.pop()!)
     current.queries.unshift(current.queries.pop()!)
     const task = { current, datasourceIds: [id], instruction: "主列表每页 25 条" }
-    const result = await scriptedDraft(source, task, "replace", raw => {
-        const visible = raw as Document
-        assert.ok(!JSON.stringify(visible).includes(child.id))
-        visible.queries.find(q => q.id === list.queryId)!.limit = 25
-        return visible
-    })
+    const assistant = new WorkspaceAssistant(source, () => ({
+        async request(raw) {
+            const { results } = raw as MockContext
+            if (!results.length) return toolCall("describe_workspace", {})
+            if (results.length === 1) return toolCall("describe_dataset", { sourceId: id, tableName: "records" })
+            const last = results.at(-1)!
+            if (last.tool === "propose_workspace") return finishDraft(last.ref)
+            const visible = results[0]!.data as Document
+            assert.ok(!JSON.stringify(visible).includes(child.id))
+            const queries = visible.queries.map(q => q.id !== list.queryId ? { id: q.id } : {
+                id: q.id, datasourceId: id, sql: "SELECT id, name FROM records ORDER BY id DESC", limit: 25,
+            })
+            return toolCall("propose_workspace", { mode: "replace", candidate: { ...visible, queries } })
+        },
+    }))
+    const result = assertDraft(await assistant.turn(assistantInput(task), turnOptions))
     const expected = structuredClone(current)
     expected.queries.find(q => q.id === list.queryId)!.limit = 25
     assert.deepEqual(result, expected)
@@ -449,7 +480,7 @@ test("an independent replacement preserves undisclosed views, including their or
                 visible.queries.find(q => q.id === list.queryId)!.id = query.id
                 for (const c of visible.components) if (c.type !== "placeholder" && c.queryId === list.queryId) c.queryId = query.id
             }
-            return visible
+            return { ...visible, queries: visible.queries.map(({ id }) => ({ id })) }
         }))
     }
 })
@@ -458,14 +489,19 @@ test("a private filter is not metadata evidence for new public bindings or a dir
     const { initial, source, edit, id } = await setup(t)
     const current = draft(await edit(initial, "明细仅展示编号", { ...point, fields: ["id"] }))
     const { query, child } = childOf(current, chart.id)
-    query.filters = [{ field: "optional_note", operator: "eq", value: "secret" }]
+    query.sql = "SELECT id FROM records WHERE optional_note = :privateValue"
+    query.parameters = { privateValue: "secret" }
     const instruction = "新增一份备注列表"
     const editor = prepareEditor(assistantInput({ current, datasourceIds: [id], instruction }).editor)
     assert.doesNotMatch(JSON.stringify(describeForModel(current)), /optional_note|secret/)
     const scope = await prepareSources(source, new Set([id]), new AbortController().signal)
-    const candidates = new Candidates(editor, scope, { instruction })
+    const candidates = new Candidates(editor, scope, {})
     const operations = [
-        { type: "query.add", query: { id: "notes", datasourceId: id, table: "records", fields: ["optional_note"] } },
+        { type: "query.add", query: {
+            id: "notes",
+            datasourceId: id,
+            sql: "SELECT optional_note FROM records",
+        } },
         { type: "component.add", component: { ...list, id: "extra", title: "备注", queryId: "notes" } },
     ]
     const propose = () => candidates.propose({ mode: "operations", candidate: { operations } })
@@ -473,6 +509,7 @@ test("a private filter is not metadata evidence for new public bindings or a dir
     assert.ok(!candidates.accepted)
     candidates.evidence.recordPage(id, "records", ["optional_note"], [])
     assert.deepEqual(propose(), [])
+    await candidates.prepare(new AbortController().signal)
     assert.ok(candidates.accepted)
     const card = workspaceDocumentSchema.parse({ ...current, components: current.components.map(c =>
         c.id === child.id ? { ...count, id: child.id, queryId: query.id, subview: child.subview } : c) })
@@ -508,8 +545,8 @@ test("generic edits cannot rewrite a private component or its query", async t =>
 
 test("nested column patches survive field changes without modifying the source chart, a sibling, or any other query", async t => {
     const { initial, edit, read } = await setup(t)
-    const start = draft(await edit(initial, "点卡片查看", { ...point, targetId: count.id }))
-    const original = draft(await edit(start, "点折线图", point))
+    const start = draft(await edit(initial, "点卡片查看", { ...point, targetId: count.id, fields: defaults }))
+    const original = draft(await edit(start, "点折线图", { ...point, fields: defaults }))
     childOf(original, chart.id).child.title = "独立的内表标题"
     const columns = [{ field: "name", label: "姓名", order: 0 }, { field: "registered", format: "datetimeMinute" }]
     const formatted = draft(await edit(original, "里面的姓名放第一列，注册时间显示到分钟", { ...point, columns }))
@@ -538,7 +575,7 @@ test("nested column patches survive field changes without modifying the source c
 
 test("Chinese headers use only private output keys, reject incomplete batches and preserve other settings", async t => {
     const { initial, edit, source, id } = await setup(t)
-    const current = draft(await edit(initial, "查看当天用户", point))
+    const current = draft(await edit(initial, "查看当天用户", { ...point, fields: defaults }))
     const { child } = childOf(current, chart.id)
     child.columns = [{ field: "name", label: "原姓名", width: 151 }]
     const before = structuredClone(current)
@@ -547,9 +584,11 @@ test("Chinese headers use only private output keys, reject incomplete batches an
         const assistant = new WorkspaceAssistant(source, () => ({
             async planEdit(context) {
                 const prompt = context as { purpose: string; groups: { fields: { field: string; ref: string }[] }[] }
-                if (prompt.purpose === "edit_plan") return toolCall("plan_workspace", { actions: [{ ...point, language: "zh" }] })
+                const requirement = "沿用对话约定，name 叫姓名"
+                if (prompt.purpose === "edit_plan") return toolCall("plan_workspace", { actions: [{ ...point, language: "zh", requirement }] })
                 requests++
                 assert.equal(prompt.purpose, "subview_labels")
+                assert.equal(Reflect.get(prompt, "instruction"), requirement)
                 const fields = prompt.groups[0]!.fields
                 assert.deepEqual(fields.map(f => f.field), ["id", "name", "status", "registered"])
                 assert.doesNotMatch(JSON.stringify(prompt), /private-|rows_|detail_|local_only|原姓名/)
@@ -557,7 +596,7 @@ test("Chinese headers use only private output keys, reject incomplete batches an
                 return toolCall("name_fields", { labels: valid ? labels : labels.slice(1) })
             },
             async request() { throw Error("unexpected generic proposal") },
-        }))
+        }), { limits: { ...defaultAssistantLimits, repairs: 1 } })
         const input = assistantInput({ current, instruction: "里面的列表数据字段要用中文显示", datasourceIds: [id] })
         const [block] = await assistant.turn(input, turnOptions)
         assert.equal(requests, valid ? 1 : 2)

@@ -12,11 +12,17 @@ export default async function chartWorkflow(page, origin) {
         data: {
             version: 2, title: "访问趋势",
             queries: [{
-                id: "visitors", datasourceId: source.id, table: "visits", fields: ["period", "people"],
-                filters: [{ field: "visible", operator: "eq", value: 1 }],
-                timeBucket: { field: "visited_at", as: "period", unit: "day" }, groupBy: ["period"],
-                aggregates: [{ fn: "countDistinct", field: "member", as: "people" }],
-                orderBy: { field: "period", direction: "asc" }, limit: 200,
+                id: "visitors",
+                datasourceId: source.id,
+                table: "visits",
+                fields: ["period", "people"],
+                filters: [],
+                limit: 200,
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT DATE(visited_at) AS period, COUNT(DISTINCT member) AS people FROM visits WHERE visible = :p0 GROUP BY DATE(visited_at) ORDER BY period ASC",
+                parameters: {"p0":1},
+                timeAxis: { field: "visited_at", as: "period", unit: "day" },
+                annotations: { measures: [{ fn: "countDistinct", field: "member", as: "people" }], dimensions: ["period"] },
             }],
             components: [{
                 id: "trend", type: "chart", chartType: "line", title: "访问人数", queryId: "visitors",

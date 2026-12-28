@@ -7,19 +7,19 @@ import { chartCalendar } from "../../server/datasources/chart-window.js"
 import type { Datasource, TableInfo } from "../../server/datasources/contracts.js"
 import { compileQuery } from "../../server/datasources/query.js"
 import { chartTimeSchema } from "../../shared/schemas/workspace-blocks/chart.js"
-import { chartQueryParamsSchema, querySchema, type ChartQueryParams } from "../../shared/schemas/workspace-query.js"
+import { chartQueryParamsSchema, type ChartQueryParams } from "../../shared/schemas/workspace-query.js"
 import { calendarSlots, interval } from "../../src/components/workspace-blocks/chart/calendar.js"
 
+import { nativeQuery, testAccess } from "../fixtures/native-query.js"
+
 const source: Datasource = { id: randomUUID(), engine: "sqlite", name: "订单", config: { path: ":memory:" } }
-const detail = querySchema.parse({ id: "detail", datasourceId: source.id, table: "orders", fields: ["id"] })
-const query = querySchema.parse({
-    ...detail, id: "trend", fields: ["period", "events"], groupBy: ["period"],
-    timeBucket: { field: "placed", as: "period", unit: "day" },
-    filters: [{ field: "state", operator: "eq", value: "paid" }],
-    aggregates: [{ fn: "count", field: "id", as: "events" }], orderBy: { field: "period", direction: "asc" },
-    limit: 200,
+const detail = nativeQuery(source.id, "SELECT id FROM orders", "orders", ["id"], { id: "detail", identity: "id" })
+const query = nativeQuery(source.id, `SELECT DATE(placed) AS period, COUNT(id) AS events FROM orders
+    WHERE tenant = 'north' AND state = 'paid' GROUP BY DATE(placed) ORDER BY period`, "orders", ["period", "events"], {
+    id: "trend", timeAxis: { field: "placed", as: "period", unit: "day" }, inputs: ["placed"],
+    annotations: { dimensions: ["period"], measures: [{ fn: "count", field: "id", as: "events" }] }, limit: 200,
 })
-const access = { tables: [{ name: "orders", row: { field: "tenant", value: "north" } }] }
+const access = testAccess([{ name: "orders", columns: ["id", "placed", "state", "tenant"].map(name => ({ name })) }])
 const now = new Date(2026, 3, 10, 12, 45).getTime()
 const range = { type: "rolling", unit: "minute", count: 30 } as const
 const fixed = { type: "fixed", from: "2026-04-10", to: "2026-04-10" } as const
@@ -310,7 +310,7 @@ test("runtime density and clock clips cannot enter saved settings, bypass filter
         assert.throws(() => read({ ...chart, clip: { ...clip, key } }), key)
     }
     assert.throws(() => inspect({ range, unit: "5m", anchor: now }, "2026-04-10 12:21:00"))
-    const denied = { tables: [{ name: query.table, columns: [{ name: "placed", filter: false }] }] }
+    const denied = testAccess([{ name: query.table, columns: ["id", "state", "tenant"].map(name => ({ name })) }])
     for (const input of [{ range }, chart, { ...chart, compare: "previous" } as const]) {
         assert.throws(() => compileQuery(source, query, tables, "rows", [], { chart: input, access: denied }), { code: "forbidden" })
     }

@@ -9,13 +9,14 @@ export default async function assistantSubview(page, origin) {
     }
     await post("/api/auth/login", { username: "admin", password: "shuriva" })
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
-    const base = { datasourceId: source.id, table: "orders" }
+    const base = { operation: { id: "data.query", version: 2 }, datasourceId: source.id, table: "orders" }
     const saved = await post("/api/workspaces", {
         version: 2, title: "编辑明细",
         queries: [
-            { ...base, id: "days", fields: ["day", "n"], groupBy: ["day"], timeBucket: { field: "placed_day", as: "day", unit: "day" },
-                aggregates: [{ fn: "count", field: "id", as: "n" }] },
-            { ...base, id: "records", fields: ["id", "reference"], orderBy: { field: "id", direction: "asc" }, limit: 2 },
+            { ...base, id: "days", fields: ["day", "n"], timeAxis: { field: "placed_day", as: "day", unit: "day" },
+                sql: "SELECT DATE(placed_day) AS day, COUNT(id) AS n FROM orders GROUP BY DATE(placed_day) ORDER BY day",
+                annotations: { dimensions: ["day"], measures: [{ fn: "count", field: "id", as: "n" }] } },
+            { ...base, id: "records", fields: ["id", "reference"], identity: "id", sql: "SELECT id, reference FROM orders ORDER BY id", limit: 2 },
         ],
         components: [
             { id: "daysChart", type: "chart", chartType: "line", queryId: "days", title: "每日订单", xField: "day", yField: "n",
@@ -37,16 +38,35 @@ export default async function assistantSubview(page, origin) {
     page.on("request", req => {
         if (req.method() === "PUT" && req.url() === url) writes.push(req)
     })
+    let detail
     for (const text of ["点击每日订单查看抽屉列表", "里面的列表数据字段要用中文显示", "把单号放第一列"]) {
         await editor.fill(text)
-        const write = page.waitForResponse(r => r.url() === url && r.request().method() === "PUT")
-        await button("发送").click()
-        const response = await write
+        const [response] = await Promise.all([
+            page.waitForResponse(r => r.url() === url && r.request().method() === "PUT"),
+            page.waitForResponse(origin + "/api/assistant/turns").then(async result => {
+                const request = result.request().postDataJSON()
+                assert.equal(request.instruction, text)
+                if (detail) assert.deepEqual(request.editor.recent.turns[0], [{ id: "daysChart", change: "updated", subviewId: detail.id }])
+                const answer = await result.json()
+                assert.ok(result.ok(), answer.code)
+                assert.ok(answer.blocks.some(block => block.kind === "draft" && block.mode === "edit"),
+                    text + "：" + answer.blocks.map(block => block.text ?? block.kind).join(" "))
+            }),
+            button("发送").click(),
+        ])
         assert.ok(response.ok())
         const { document } = await response.json()
         assert.deepEqual(document.components.slice(0, 2), saved.document.components)
         assert.deepEqual(document.queries.slice(0, 2), saved.document.queries)
         assert.equal(document.components.length, 3)
+        const child = document.components[2]
+        assert.equal(child.subview.ownerId, "daysChart")
+        assert.equal(child.subview.mode, "drawer")
+        if (detail) {
+            assert.equal(child.id, detail.id)
+            assert.equal(child.queryId, detail.queryId)
+        }
+        detail = child
         await page.getByText("已自动保存", { exact: true }).waitFor()
         await main.getByText("SO-03", { exact: true }).waitFor()
         assert.ok(await selected.isChecked())

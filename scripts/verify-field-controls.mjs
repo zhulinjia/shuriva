@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { grantFixture, readFixture } from "./live-fixtures.mjs"
 import { randomUUID } from "node:crypto"
 import { WorkspaceAssistant } from "../dist-server/server/ai/service.js"
 import { assistantTurnSchema } from "../dist-server/shared/schemas/assistant-turn.js"
@@ -48,8 +49,8 @@ async function verifyAssistantControls(sources, workspaces, sourceId, postgres, 
     const initial = [{ field: "order_no", intent: "search" }, { field: "stage", intent: "filter" }]
     const extended = [...initial, { field: "external_id", intent: "search" }, { field: "state_code", intent: "filter" },
         { field: "amount", intent: "filter" }, { field: "typed_key", intent: "search" }, { field: "ordered_at", operator: "range" }]
-    const query = { id: "orders", table: target.tableName, datasourceId: sourceId, fields: ["id", ...extended.map(c => c.field)],
-        orderBy: { field: "id", direction: "asc" } }
+    const fields = ["id", ...extended.map(c => c.field)]
+    const query = { id: "orders", datasourceId: sourceId, sql: "SELECT " + fields.join(", ") + " FROM order_filters ORDER BY id" }
     const create = { version: 2, title: "Orders", queries: [query],
         components: [{ id: "list", type: "table", queryId: query.id, title: "Orders", controls: initial }] }
     const update = { operations: [{ type: "component.update", componentId: "list", changes: { controls: extended } }] }
@@ -130,6 +131,7 @@ export async function verifyFieldControls(sources, workspaces, { id, engine }, a
     const firstKey = postgres ? "8bb50752-1eab-4b3c-8d91-642280fb1b80" : "18446744073709551614"
     const secondKey = postgres ? "8bb50752-1eab-4b3c-8d91-642280fb1b81" : "18446744073709551615"
     await prepareOrders(admin, postgres, firstKey, secondKey)
+    await grantFixture(sources, id, ["records", "precise_events", "order_filters"])
     const { tables } = await sources.describe(id, signal)
     const columns = tables.find(t => t.name === "order_filters").columns
     const column = name => columns.find(c => c.name === name)
@@ -143,8 +145,9 @@ export async function verifyFieldControls(sources, workspaces, { id, engine }, a
     else assert.equal(column("typed_key").unsigned, true)
     const create = (controls, pageFilters, fields = ["id", "stage", "ordered_at"]) => workspaces.create(workspaceDocumentSchema.parse({
         version: 2, title: "Order filters",
-        queries: [{ id: "orders", datasourceId: id, table: "order_filters", fields,
-            filters: [{ field: "id", operator: "gt", value: 0 }], orderBy: { field: "id", direction: "asc" } }],
+        queries: [readFixture({ id: "orders", datasourceId: id, table: "order_filters", fields, identity: "id",
+            inputs: [...new Set([...controls, ...pageFilters ?? []].map(c => c.field).filter(name => !fields.includes(name)))],
+            sql: "SELECT " + fields.join(", ") + " FROM order_filters WHERE id > 0 ORDER BY id" })],
         components: [{ id: "table", type: "table", title: "Orders", queryId: "orders", controls, pageFilters }],
     }))
     const orders = await create([

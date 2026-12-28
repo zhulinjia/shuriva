@@ -1,27 +1,12 @@
 import { isDeepStrictEqual } from "node:util"
-import { rangeKey } from "../../shared/calendar-days.js"
 import { restoreProjectedTime, sameBucket } from "./time-projection.js"
-import type { ChartTime } from "../../shared/schemas/workspace-blocks/chart.js"
 import { querySchema, type WorkspaceDocument, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
-import type { WorkspaceOperation } from "../workspaces/editing/schemas/operations.js"
-import type { EditPlan } from "./schemas/edit-plan.js"
 import { chartReferenceSchema, type Proposal } from "./schemas/workspace-tool-input.js"
-import { sameSeriesFields } from "./chart-series.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
+import { draftIssue } from "./validation-feedback.js"
 
 type Component = WorkspaceDocument["components"][number]
 type Chart = Extract<Component, { type: "chart" }>
-
-function sameTime(before?: ChartTime, after?: ChartTime) {
-    return (before?.range && rangeKey(before.range)) === (after?.range && rangeKey(after.range)) &&
-        before?.unit === after?.unit && (before?.fill ?? "gap") === (after?.fill ?? "gap")
-}
-
-export function sameChartData(source: Component, item: Component) {
-    return source.type === "chart" && item.type === "chart" && source.queryId === item.queryId &&
-        source.xField === item.xField && source.yField === item.yField && sameSeriesFields(source, item) && sameTime(source.time, item.time) &&
-        isDeepStrictEqual(source.period, item.period) && isDeepStrictEqual(source.pageFilters, item.pageFilters) && isDeepStrictEqual(source.analysis, item.analysis)
-}
 
 // User-entered captions and unit text are not needed for a style change.
 export function publicAppearance(appearance: Chart["appearance"]) {
@@ -36,31 +21,9 @@ export function publicAnalysis(analysis: Chart["analysis"]) {
     if (Object.keys(visible).length) return visible
 }
 
-// A mixed plan may need a model proposal for new metrics and a second view of
-// an existing chart in one batch. Only an unambiguous view can inherit settings.
-export function retainViewConfig(current: WorkspaceDocument, operations: WorkspaceOperation[], plan: EditPlan) {
-    const views = plan.actions.filter((a) => a.kind === "copy" || a.kind === "addView")
-    if (!views.length) return
-    const local = new Set(operations.flatMap((op) => op.type === "query.add" ? [op.query.id] : []))
-    for (const operation of operations) {
-        if (operation.type !== "component.add") continue
-        const item = operation.component
-        if (item.type !== "chart" || local.has(item.queryId)) continue
-        const sources = current.components.filter((c) => c.type === "chart" && c.queryId === item.queryId &&
-            c.xField === item.xField && c.yField === item.yField && sameSeriesFields(c, item) && views.some((view) =>
-                view.targetId === c.id && (view.kind === "copy" ? c.chartType : view.chartType) === item.chartType))
-        const [source] = sources
-        if (sources.length !== 1 || source?.type !== "chart") continue
-        if (source.appearance) item.appearance = { ...source.appearance, ...item.appearance }
-        if (source.analysis) item.analysis = { ...source.analysis, ...item.analysis }
-        if (source.period && !item.period) item.period = source.period
-        if (source.time && (!item.time?.range || isDeepStrictEqual(item.time.range, source.time.range))) item.time = { ...source.time, ...item.time }
-    }
-}
-
 function sameMeasure(before: WorkspaceQuery | undefined, after: WorkspaceQuery, field: string) {
-    return before && isDeepStrictEqual(before.aggregates?.find((m) => m.as === field), after.aggregates?.find((m) => m.as === field)) &&
-        isDeepStrictEqual(before.groupBy, after.groupBy)
+    return before && isDeepStrictEqual(before.annotations?.measures?.find((m) => m.as === field), after.annotations?.measures?.find((m) => m.as === field)) &&
+        isDeepStrictEqual(before.annotations?.dimensions, after.annotations?.dimensions)
 }
 
 // A replacement may echo a projected time setting or omit it. Restore the private
@@ -110,7 +73,7 @@ export function retainChartConfig(current: WorkspaceDocument, candidate: Proposa
                 const series = item.series?.map((s) => ({ ...old.get(s.field), ...s })) ?? prior.series
                 Object.assign(config, { series })
             }
-            if (prior.splitBy && query.groupBy?.includes(prior.splitBy)) Object.assign(config, { splitBy: prior.splitBy })
+            if (prior.splitBy && query.annotations?.dimensions?.includes(prior.splitBy)) Object.assign(config, { splitBy: prior.splitBy })
         }
         return config
     })
@@ -121,10 +84,8 @@ export function retainChartConfig(current: WorkspaceDocument, candidate: Proposa
 // A changed binding must supply its own settings or explicitly clear them.
 export function validateRetainedValues(document: WorkspaceDocument, current: WorkspaceDocument | null): WorkspaceDraftIssue | undefined {
     if (!current) return
-    const conflict = (index: number, ...path: string[]): WorkspaceDraftIssue => ({
-        code: "invalid_binding", repairable: true, path: ["components", index, ...path],
-        message: "原有私密阈值不能沿用到新的查询、字段或预警方向。请保留原绑定，或清除旧设置再提交。",
-    })
+    const conflict = (index: number, ...path: string[]) => draftIssue("invalid_binding", ["components", index, ...path],
+        "原有私密阈值不能沿用到新的查询、字段或预警方向。请保留原绑定，或清除旧设置再提交。")
     for (const [index, item] of document.components.entries()) {
         if (item.type === "placeholder") continue
         const source = current.components.find(c => c.id === item.id)

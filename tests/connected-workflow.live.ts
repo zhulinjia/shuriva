@@ -1,3 +1,4 @@
+import { readableField } from "./fixtures/native-query.js"
 // Explicit opt-in. No business record, provider response or browser trace is logged.
 import { strict as assert } from "node:assert"
 import { randomUUID } from "node:crypto"
@@ -17,7 +18,6 @@ import { MetadataStore } from "../server/datasources/metadata-store.js"
 import { SourceAccess } from "../server/datasources/adapters/source-access.js"
 import { buildAiMetadata } from "../server/datasources/ai-metadata.js"
 import { emptyDatasourcePreferences } from "../shared/datasource-metadata.js"
-import { fieldPolicy, tablePolicy } from "../shared/schemas/source-access.js"
 import { workspaceResponseSchema } from "../shared/schemas/workspace-response.js"
 import { workspaceQueryPageSchema } from "../shared/schemas/workspace-results.js"
 import { assistantResponseSchema } from "../shared/schemas/assistant-turn.js"
@@ -57,23 +57,15 @@ async function prepare(directory: string, scratch: Storage, traces: boolean) {
         const allowed = traces ? orderScope : [{ name: "user", columns: fields }]
         const policies = allowed.map(({ name, columns }) => {
             const table = current.tables.find(t => t.name === name)
-            assert.ok(table && columns.every(field => table.columns.some(c =>
-                c.name === field && c.capabilities?.read !== false && !c.capabilities?.masked)))
-            const policy = tablePolicy(preferences.access, name)
-            return {
-                name, read: true, row: policy?.row, insert: false, update: false, delete: false, fieldDefault: "blocked" as const,
-                columns: columns.map(field => ({
-                    ...fieldPolicy(policy, field), name: field, read: true, write: false, script: false, export: false,
-                })),
-            }
+            assert.ok(table && columns.every(field => table.columns.some(c => c.name === field)))
+            return { name, columns: columns.map(readableField) }
         })
         const isolated = new MetadataStore(scratch)
         new DatasourceCatalog(scratch).insert(source)
         const local = isolated.save(source.id, {
             ...emptyDatasourcePreferences(),
-            aiScope: { mode: "selected", tables: allowed },
             tables: allowed.map(({ name, columns }) => ({ name, description: name, columns: columns.map(field => ({ name: field, description: field })) })),
-            access: { tableDefault: "blocked", exportDefault: false, tables: policies },
+            access: { version: 3, tables: policies },
         })
         const exposed = buildAiMetadata(schema, local, source.engine, source.id)
         assert.deepEqual(exposed.tables.map(t => t.name).sort(), allowed.map(t => t.name).sort())
@@ -127,15 +119,13 @@ function assertDailyTrend(doc: WorkspaceDocument, chartId: string, listId: strin
     const chart = doc.components.find(c => c.id === chartId)
     assert.ok(chart?.type === "chart" && chart.chartType === "line")
     const daily = doc.queries.find(q => q.id === chart.queryId)
-    assert.ok(daily?.timeBucket)
-    assert.equal(daily.timeBucket.field, "createdAt")
-    assert.equal(daily.timeBucket.unit, "day")
-    assert.equal(chart.time?.unit ?? daily.timeBucket.unit, "day")
-    assert.equal(chart.xField, daily.timeBucket.as)
-    assert.deepEqual(daily.groupBy, [chart.xField])
-    const metric = daily.aggregates?.find(a => a.as === chart.yField)
-    assert.ok(metric && metric.field === "id" && ["count", "countDistinct"].includes(metric.fn))
-    assert.ok(!daily.filters.length && !daily.having?.length)
+    assert.ok(daily?.sql && daily.fields.includes(chart.xField) && daily.fields.includes(chart.yField))
+    assert.match(daily.sql, /createdAt/i)
+    assert.match(daily.sql, /group\s+by/i)
+    assert.ok(daily.annotations?.dimensions?.includes(chart.xField))
+    const metric = daily.annotations?.measures?.find(a => a.as === chart.yField)
+    assert.ok(metric && ["count", "countDistinct", "countRows"].includes(metric.fn))
+    assert.doesNotMatch(daily.sql, /\b(?:WHERE|HAVING)\b/i)
 }
 
 async function exercise(page: Page, origin: string, password: string, traces: boolean) {
@@ -175,8 +165,9 @@ async function exercise(page: Page, origin: string, password: string, traces: bo
     const listQuery = initial.queries.find(q => q.id === original.queryId)
     assert.ok(listQuery)
     assert.deepEqual(listQuery.fields.toSorted(), fields.toSorted())
-    assert.deepEqual(listQuery.orderBy, { field: "createdAt", direction: "desc" })
-    assert.ok(!listQuery.filters.length && !listQuery.aggregates)
+    assert.ok(listQuery.sql)
+    assert.match(listQuery.sql, /order\s+by\s+(?:[\w`]+\.)?`?createdAt`?\s+desc/i)
+    assert.doesNotMatch(listQuery.sql, /\b(?:WHERE|HAVING|GROUP BY)\b/i)
     const region = page.getByRole("region", { name: original.title, exact: true })
     await region.getByRole("cell").first().waitFor()
     const saved = await turn("保留这份名单，再在它上方放一张折线图，按注册日期逐天统计新注册用户数。")

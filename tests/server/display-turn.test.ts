@@ -1,19 +1,21 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
+import { defaultAssistantLimits } from "../../server/ai/assistant-limits.js"
 import { matchesDisplayEdit } from "../../server/ai/display-result.js"
 import { aiFailure } from "../../server/ai/failure.js"
 import { displayScope } from "../../server/ai/display-scope.js"
-import { editPlanSchema } from "../../server/ai/schemas/edit-plan.js"
+import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { compileDisplayPlan } from "../../shared/display-plan/evaluate.js"
 import type { AssistantBlock, AssistantContinuation, AssistantTurn } from "../../shared/schemas/assistant-turn.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assistantInput, fixturePrepareRead, fixtureSchema, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const datasourceId = randomUUID()
 const workspaceId = randomUUID()
+const parameters = { p0: "defined-filter" }
 const table = { id: "people", type: "table", queryId: "q", title: "人员" }
 const email = {
     field: "email", format: "email", label: "邮箱", width: 190,
@@ -22,19 +24,29 @@ const email = {
 }
 const original = workspaceDocumentSchema.parse({
     version: 2, title: "列表",
-    queries: [{ id: "q", datasourceId, table: "users", fields: ["id", "email", "nickname", "internal"],
-        filters: [{ field: "nickname", operator: "eq", value: "private-filter" }] }],
+    queries: [{
+        id: "q",
+        datasourceId,
+        table: "users",
+        fields: ["id", "email", "nickname", "internal"],
+        filters: [],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT id, email, nickname, internal FROM users WHERE nickname = :p0",
+        parameters,
+    }],
     components: [
         { ...table, columns: [email, { field: "internal", hidden: true }] },
         { ...table, id: "sibling", title: "另一张表" },
-        { type: "count", id: "count", queryId: "q", title: "人数" },
+        { type: "count", id: "count", queryId: "q", title: "人数",
+            filters: [{ field: "nickname", operator: "eq", value: "private-filter" }] },
     ],
 })
 const source = {
     getPublic: () => ({ id: datasourceId, name: "测试", engine: "sqlite" as const }),
     isScopeCurrent: () => true,
-    describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+    prepareRead: fixturePrepareRead,
+    describe: async () => fixtureSchema({
+        warnings: [],
         tables: [{ name: "users", columns: ["id", "email", "nickname", "internal", "unprojected"].map((name) =>
             ({ name, type: name === "id" ? "INTEGER" : "TEXT" })) }],
     }),
@@ -83,7 +95,7 @@ function rules(current: Document) {
     return firstTable(current).columns?.find((item) => item.field === "email")?.displayPlan?.rules ?? []
 }
 
-const previous = (id: string) => ({ previousInstruction: "display-rule:" + JSON.stringify([table.id, "email", id]) })
+const previous = (id: string) => ({ recentRule: { componentId: table.id, field: "email", ruleId: id } })
 
 test("a legal but wrong reference cannot redirect a recent edit, nor disambiguate multiple rules on its own", async () => {
     const first = savedRule()
@@ -117,7 +129,7 @@ test("a legal but wrong reference cannot redirect a recent edit, nor disambiguat
             ...target, ...(text.includes("暂无") ? { operation: "replace", result: "暂无" } : { operation: "remove" }),
             ruleRef: displayRules![0]!.ruleRef,
         }]
-        const recent = { previousInstruction: "display-rule:" + JSON.stringify([table.id, "nickname", second.id]) }
+        const recent = { recentRule: { componentId: table.id, field: "nickname", ruleId: second.id } }
         assert.equal((await turn(other, text, request, { continuation: recent })).kind, "question")
         assert.equal((await turn(other, text, request)).kind, "question")
     }
@@ -155,7 +167,9 @@ test("a display clarification uses only a sealed partial add from the same works
         const assistant = new WorkspaceAssistant(source, () => ({
             async planEdit(input) {
                 calls++
-                if ((input as { instruction?: string }).instruction !== originalText) {
+                if (Reflect.get(input as object, "instruction") === "已更新版本") {
+                    assert.equal(Reflect.get(input as object, "pendingDisplay"), undefined)
+                } else if ((input as { instruction?: string }).instruction !== originalText) {
                     const context = input as Record<string, unknown>
                     assert.deepEqual(context.pendingDisplay, { targetId: table.id, field: "email", missing: forward ? "result" : "conditions" })
                     for (const key of ["goal", "previousInstruction", "clarification", "question"]) assert.equal(context[key], undefined)
@@ -167,23 +181,33 @@ test("a display clarification uses only a sealed partial add from the same works
             async request() { throw new Error("Unexpected model request") },
         }))
         const editor = { kind: "saved" as const, workspaceId, revision: 4, localRevision: 0, document: original }
-        const input = { ...assistantInput({ instruction: originalText, current: original, datasourceIds: [datasourceId] }), editor }
-        const [question] = await assistant.turn(input, turnOptions)
-        assert.ok(question?.kind === "question" && question.privateContext && question.choicesRef)
+        const input = { ...assistantInput({ instruction: originalText, current: original, datasourceIds: [datasourceId] }), editor, conversationId: randomUUID() }
+        let dialogueRef: string | undefined
+        const [question] = await assistant.turn(input, { ...turnOptions, onDialogue(ref) { dialogueRef = ref } })
+        assert.ok(question?.kind === "question" && question.privateContext && !question.choicesRef)
         assert.match(question.text, /「人员」的「邮箱」列/)
         assert.doesNotMatch(JSON.stringify(question), /example\.test|partial/)
-        const continuation = { choices: [], choicesRef: question.choicesRef, goal: originalText, clarification: originalText, previousInstruction: originalText }
-        const next = { ...input, continuation, instruction: forward ? result : condition }
-        for (const patch of [{ workspaceId: randomUUID() }, { revision: 5 }]) {
-            await assert.rejects(assistant.turn({ ...next, editor: { ...editor, ...patch } }, turnOptions), { reason: "ai_source_scope_changed" })
-        }
-        await assert.rejects(assistant.turn(next, { ...turnOptions, session: "another" }), { reason: "ai_source_scope_changed" })
+        assert.ok(dialogueRef)
+        const next = { ...input, dialogueRef, instruction: forward ? result : condition }
+        await assert.rejects(assistant.turn({ ...next, editor: { ...editor, workspaceId: randomUUID() } }, turnOptions), { reason: "ai_dialogue_unavailable" })
+        await assert.rejects(assistant.turn(next, { ...turnOptions, session: "another" }), { reason: "ai_dialogue_unavailable" })
         assert.equal(calls, 1)
-        response = { ...(forward ? answer : missing), targetId: "sibling" }
+        response = { ...(forward ? answer : missing), usePending: true }
+        const stale = new WorkspaceAssistant(source, () => ({
+            async planEdit(ctx) {
+                assert.equal(Reflect.get(ctx as object, "pendingDisplay"), undefined)
+                return toolCall("plan_workspace", { actions: [response] })
+            },
+            async request() { throw new Error("Unexpected general request") },
+        }))
+        await assert.rejects(stale.turn(next, turnOptions), { reason: "ai_dialogue_unavailable" })
+        const refreshed = await assistant.turn({ ...next, editor: { ...editor, revision: 5 }, instruction: "已更新版本" }, turnOptions)
+        assert.ok(!refreshed.some(b => b.kind === "draft"))
+        response = { ...(forward ? answer : missing), usePending: true, targetId: "sibling" }
         assert.equal((await assistant.turn(next, turnOptions))[0]?.kind, "question")
-        response = { ...(forward ? answer : missing), rulePosition: "recent" }
+        response = { ...(forward ? answer : missing), usePending: true, rulePosition: "recent" }
         assert.equal((await assistant.turn(next, turnOptions))[0]?.kind, "question")
-        response = forward ? answer : missing
+        response = { ...(forward ? answer : missing), usePending: true }
         const doc = draft((await assistant.turn(next, turnOptions))[0]!)
         assert.equal(rules(doc)[0]!.then.value, "-")
         assert.match(JSON.stringify(rules(doc)[0]!.when), /example\.test/)
@@ -193,16 +217,15 @@ test("a display clarification uses only a sealed partial add from the same works
             assert.equal(rules(draft(complete!))[0]?.then.value, "-")
             const before = calls
             for (const instruction of ["「暂无」", "-"]) {
-                response = { ...answer, result: instruction === "「暂无」" ? "暂无" : "-" }
-                const [reply] = await assistant.turn({ ...next, instruction,
-                    continuation: { choices: [], choicesRef: question.choicesRef } }, turnOptions)
+                response = { ...answer, usePending: true, result: instruction === "「暂无」" ? "暂无" : "-" }
+                const [reply] = await assistant.turn({ ...next, instruction }, turnOptions)
                 assert.equal(rules(draft(reply!))[0]?.then.value, instruction === "「暂无」" ? "暂无" : "-")
             }
             assert.equal(calls, before + 2)
             response = { kind: "clarify", question: "还需确认什么？" }
             for (const instruction of ["先别修改", "？", "🤔", "「等等」"]) {
                 const [uncertain] = await assistant.turn({ ...next, instruction }, turnOptions)
-                assert.ok(uncertain?.kind === "question" && uncertain.privateContext)
+                assert.ok(uncertain?.kind === "question" && !uncertain.privateContext)
             }
             assert.equal(calls, before + 6)
         }
@@ -267,7 +290,7 @@ test("a budget failure while checking missing display slots keeps the reply priv
     }))
     const task = assistantInput({ current: original, instruction: "private-rule", datasourceIds: [datasourceId] })
     const [question] = await assistant.turn(task, turnOptions)
-    assert.ok(question?.kind === "question" && question.choicesRef && question.privateContext)
+    assert.ok(question?.kind === "question" && !question.choicesRef && question.privateContext)
     assert.doesNotMatch(question.text, /private/)
     assert.equal(requests, 2)
 })
@@ -280,7 +303,7 @@ test("an incomplete display rule gets one bounded slot check without wording tri
             if (requests === 1) return toolCall("plan_workspace", { actions: [{ kind: "clarify", incomplete: "displayRule", question: "private-question" }] })
             if (requests === 3) {
                 assert.doesNotMatch(JSON.stringify(input), /private-question|example\.test/)
-                return toolCall("plan_workspace", { actions: [{ ...target, operation: "add", result: "-" }] })
+                return toolCall("plan_workspace", { actions: [{ ...target, usePending: true, operation: "add", result: "-" }] })
             }
             assert.equal(requests, 2)
             assert.equal((input as { invalidPlan?: string }).invalidPlan, "display_slots")
@@ -289,11 +312,12 @@ test("an incomplete display rule gets one bounded slot check without wording tri
         },
         async request() { throw new Error("Unexpected general request") },
     }))
-    const task = assistantInput({ current: original, instruction: "邮箱域名是 example.test 的那批换个文案", datasourceIds: [datasourceId] })
-    const [question] = await assistant.turn(task, turnOptions)
-    assert.ok(question?.kind === "question" && question.privateContext && question.choicesRef)
+    const task = { ...assistantInput({ current: original, instruction: "邮箱域名是 example.test 的那批换个文案", datasourceIds: [datasourceId] }), conversationId: randomUUID() }
+    let dialogueRef: string | undefined
+    const [question] = await assistant.turn(task, { ...turnOptions, onDialogue(ref) { dialogueRef = ref } })
+    assert.ok(question?.kind === "question" && question.privateContext && !question.choicesRef)
     const [reply] = await assistant.turn({
-        ...task, instruction: "显示为短横线", continuation: { choices: [], choicesRef: question.choicesRef },
+        ...task, instruction: "显示为短横线", dialogueRef,
     }, turnOptions)
     assert.equal(rules(draft(reply!))[0]!.then.value, "-")
     assert.equal(requests, 3)
@@ -308,7 +332,13 @@ async function turn(current: Document, text: string, actions: object[] | ((conte
             planned++
             const context = input as Planning
             assert.equal(context.purpose, "edit_plan")
-            assert.deepEqual(Object.keys(model.tools), ["plan_workspace"])
+            assert.deepEqual(new Set(Object.keys(model.tools)), new Set([
+                "plan_workspace", "replan", "list_workspace_capabilities", "list_datasets", "describe_dataset",
+                "describe_workspace", "propose_workspace", "update_task_progress",
+                "validate_query", "propose_sql",
+            ]))
+            // Only the authorized SQL definition includes static parameters. Component filters stay private.
+            assert.partialDeepStrictEqual(context, { queries: [{ id: "q", datasourceId, parameters }] })
             const payload = JSON.stringify(input)
             assert.doesNotMatch(payload, /private-|display-rule:|bindingFingerprint|unprojected/)
             for (const rule of rules(current)) assert.ok(!payload.includes(rule.id))
@@ -326,8 +356,18 @@ async function turn(current: Document, text: string, actions: object[] | ((conte
     })
     assert.deepEqual(current, snapshot)
     assert.equal(blocks.length, 1)
-    assert.ok(planned >= 1 && planned <= 2)
-    return blocks[0]!
+    const result = blocks[0]!
+    // The script repeats the same action on every correction. Only identical
+    // invalid submissions can reach the stall limit, never a successful edit.
+    if (planned > 1) {
+        assert.equal(planned, 1 + defaultAssistantLimits.stallLimit)
+        assert.ok(result.kind === "question" && result.blocked === "no_progress")
+        assert.ok(result.privateContext && !result.choicesRef)
+        assert.doesNotMatch(result.text, /private-|unprojected|example\.test/)
+    } else {
+        assert.equal(planned, 1)
+    }
+    return result
 }
 
 test("a domain rule alters exactly one existing column and never substitutes a gray formatting rule", async () => {
@@ -490,7 +530,7 @@ test("incomplete requests, incompatible fields and mixed goals never partially a
         const mixed = [{ kind: "clarify", question: "是否只调整显示？" }]
         assert.equal((await turn(original, text, mixed)).kind, "question", text)
     }
-    const continuation = { goal: "private-match", clarification: "private-result", previousInstruction: "private-result" }
+    const continuation = { recentRule: { componentId: table.id, field: "email", ruleId: "private-result" } }
     const previous = savedRule()
     const attempt = { ...add, result: "N/A" }
     const updated = rules(draft(await turn(withRule(previous), instruction, [attempt], { continuation })))
@@ -508,7 +548,7 @@ test("a focused count edit must not forward rule literals from another component
         },
     }))
     const task = { current, targetComponentId: "count", datasourceIds: [datasourceId], instruction: "改下人数" }
-    const continuation = { goal: "private-match", clarification: "private-result", previousInstruction: "private-match" }
+    const continuation = { recentRule: { componentId: table.id, field: "email", ruleId: "private-match" } }
     const [response] = await assistant.turn({ ...assistantInput(task), continuation }, turnOptions)
     assert.equal(response?.kind, "question")
     assert.equal(payloads.length, 1)
@@ -519,15 +559,20 @@ test("scope checks run before planning and again before returning a successful e
     const denied = new WorkspaceAssistant({
         ...source, describe: async () => {
             const metadata = await source.describe()
-            metadata.preferences.aiScope = { mode: "selected", tables: [{ name: "users", columns: ["id"] }] }
+            metadata.preferences.access = { version: 3, tables: [{ name: "users", columns: [readableField("id")] }] }
             return metadata
         },
     }, () => ({
         async planEdit() { throw Error("A restricted column reached the model") },
-        async request() { throw Error("Unexpected model call") },
+        async request(context) {
+            assert.ok(typeof context === "object" && context && "standaloneOnly" in context && context.standaloneOnly === true)
+            assert.doesNotMatch(JSON.stringify(context), /private-|defined-filter|people|sibling|displayRules|displayPlan/)
+            return { kind: "finish", blocks: [{ kind: "question", text: "需要单独查询可用来源吗？", options: [] }] }
+        },
     }))
     const input = assistantInput({ current: original, instruction, datasourceIds: [datasourceId] })
-    await assert.rejects(denied.turn(input, turnOptions), { reason: "ai_binding_unavailable" })
+    const [unavailable] = await denied.turn(input, turnOptions)
+    assert.equal(unavailable?.kind, "question")
     await assert.rejects(turn(original, instruction, [add], { revoke: true }), /session revoked/)
     const renamed = draft(await turn(original, "把人员表改名为客户列表", [{ kind: "rename", targetId: "people", title: "客户列表" }]))
     const expected = structuredClone(original)

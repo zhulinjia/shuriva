@@ -5,6 +5,7 @@ import { channel } from "node:diagnostics_channel"
 import { setTimeout as delay } from "node:timers/promises"
 import Database from "better-sqlite3"
 import { prepareSources } from "../dist-server/server/ai/generation-sources.js"
+import { WorkspaceStore } from "../dist-server/server/workspaces/store.js"
 import { workspaceSummaryListSchema } from "../dist-server/shared/schemas/workspace-summary.js"
 
 const mib = n => Math.round(n / 1048576)
@@ -37,10 +38,12 @@ async function checkCatalog(directory, sources) {
     console.log(JSON.stringify({ tables: 500, fields: 10000, catalogMs: Math.round(performance.now() - start) }))
 }
 
-async function checkDirectory(workspaces, { id, revision }) {
-    for (let i = 1; i < 500; i++) {
-        await workspaces.duplicate(id, { title: "Workspace " + i, revision }, false, () => {})
-    }
+async function checkDirectory(workspaces, { id, revision }, storage) {
+    // Exercise a real copy, then seed the directory from that validated document.
+    // This measures 500 stored summaries without repeating identical source preflights.
+    const copy = await workspaces.duplicate(id, { title: "Workspace 1", revision }, false, () => {})
+    const store = new WorkspaceStore(storage)
+    for (let i = 2; i < 500; i++) store.create({ ...copy.document, title: "Workspace " + i })
     const start = performance.now()
     const rows = workspaceSummaryListSchema.parse(workspaces.summaries())
     assert.equal(rows.length, 500)
@@ -57,7 +60,8 @@ async function interruption({ directory, read, checkPage }) {
         db.exec("ALTER TABLE records RENAME TO old_records")
         try {
             await Promise.all([
-                assert.rejects(read("table_a"), e => ["invalid_input", "conflict", "unavailable"].includes(e.code)),
+                // The configured table no longer exists. Its explicit grant must fail closed.
+                assert.rejects(read("table_a"), { code: "forbidden" }),
                 checkPage(read, "b", "closed", "asc", 0),
             ])
         } finally { db.exec("ALTER TABLE old_records RENAME TO records") }
@@ -84,7 +88,7 @@ function sample() {
 export async function capacityCheck(input) {
     const { application, saved, directory, soak } = input
     await checkCatalog(directory, application.sources)
-    await checkDirectory(application.workspaces, saved)
+    await checkDirectory(application.workspaces, saved, input.storage)
     await interruption(input)
     await refresh(input, 0)
     const baseline = sample()

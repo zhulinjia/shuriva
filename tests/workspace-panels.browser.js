@@ -1,3 +1,4 @@
+import { grantFixture } from "./fixtures/browser-access.js"
 import assert from "node:assert/strict"
 
 export default async function panels(page, origin) {
@@ -10,7 +11,16 @@ export default async function panels(page, origin) {
     await post("/api/auth/login", { username: "admin", password: "shuriva" })
     const { paymentPath } = await (await page.request.get(origin + "/test-info")).json()
     const source = await post("/api/datasources", { name: "容器验收", engine: "sqlite", config: { path: paymentPath } })
-    const query = { id: "q", datasourceId: source.id, table: "payments", fields: ["state", "amount"], limit: 10 }
+    await grantFixture(page, origin, source.id)
+    const query = {
+        id: "q",
+        datasourceId: source.id,
+        table: "payments",
+        fields: ["state", "amount"],
+        limit: 10,
+        operation: { id: "data.query", version: 2 },
+        sql: "SELECT state, amount FROM payments",
+    }
     const item = (id, mode, title, tab) => ({
         id, type: "count", queryId: "q", title: "记录数" + id,
         panel: { id: mode, mode, title, tab, text: "<b>仅统计当前来源</b>" },
@@ -53,7 +63,7 @@ export default async function panels(page, origin) {
     const grouped = await post("/api/workspaces", {
         version: 2, title: "分组查询保留",
         queries: [{ ...query, fields: ["payment_id", "user_id", "state"], limit: 2,
-            orderBy: { field: "payment_id", direction: "asc" } }],
+            sql: "SELECT payment_id, user_id, state FROM payments ORDER BY payment_id", identity: "payment_id" }],
         components: [
             { type: "table", id: "records", title: "流水明细", queryId: "q", panel: { ...panel, tab: "明细" } },
             { type: "count", id: "count", title: "支付记录数", queryId: "q", panel: { ...panel, tab: "数量" } },

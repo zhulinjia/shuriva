@@ -1,5 +1,5 @@
-import { preflightEdit } from "../../server/ai/edit-preflight.js"
-import { editPlanSchema } from "../../server/ai/schemas/edit-plan.js"
+import { preflightEdit } from "../../server/workspaces/editing/edit-preflight.js"
+import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -7,11 +7,19 @@ import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { availableEdits, supportsEdit, type EditCapability } from "../../shared/schemas/workspace-blocks/capabilities.js"
 
 const datasourceId = randomUUID()
-const rows = { id: "members", table: "members", datasourceId, fields: ["id", "region"] }
+const rows = {
+    id: "members",
+    table: "members",
+    datasourceId,
+    fields: ["id", "region"],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT id, region FROM members", identity: "id",
+}
 const table = { id: "list", type: "table", title: "会员", queryId: rows.id }
 const groups = {
-    ...rows, id: "regions", fields: ["region", "total"], groupBy: ["region"],
-    aggregates: [{ fn: "count", field: "id", as: "total" }],
+    ...rows, id: "regions", fields: ["region", "total"], identity: undefined,
+    sql: "SELECT region, COUNT(id) AS total FROM members GROUP BY region",
+    annotations: { dimensions: ["region"], measures: [{ fn: "count", field: "id", as: "total" }] },
 }
 const chart = {
     id: "regionChart", type: "chart", title: "地区人数", chartType: "bar",
@@ -35,12 +43,19 @@ test("ordinary and aggregated tables advertise edits for their own query shape",
     const document = workspaceDocumentSchema.parse({
         version: 2, title: "会员", queries: [rows, groups], components: [summary, table],
     })
-    check(document, table.id, { addRowDetail: true, appendFields: true, form: true })
-    check(document, summary.id, { addRowDetail: false, appendFields: false, form: false, columns: true })
+    check(document, table.id, { addRowDetail: true, form: true })
+    check(document, summary.id, { addRowDetail: false, form: false, columns: true })
 })
 
 test("a related child table and a row detail expose only their supported interactions", () => {
-    const orders = { id: "orders", table: "orders", datasourceId, fields: ["id", "memberId"] }
+    const orders = {
+        id: "orders",
+        table: "orders",
+        datasourceId,
+        fields: ["id", "memberId"],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT id, memberId FROM orders",
+    }
     const child = {
         ...table, id: "child", title: "关联订单", queryId: orders.id,
         rowsFrom: {
@@ -55,14 +70,14 @@ test("a related child table and a row detail expose only their supported interac
     const document = workspaceDocumentSchema.parse({
         version: 2, title: "会员与订单", queries: [rows, orders], components: [table, child, detail],
     })
-    check(document, child.id, { form: false, appendFields: false, addView: false, addRowDetail: false, columns: true })
+    check(document, child.id, { form: false, addView: false, addRowDetail: false, columns: true })
     check(document, detail.id, { move: false, resize: false, panel: false, pageFilters: false, sections: true })
 })
 
 test("chart capabilities distinguish a grouped category, a time axis and a scripted metric", () => {
     const days = {
-        ...groups, id: "days", fields: ["day", "total"], groupBy: ["day"],
-        timeBucket: { field: "createdAt", unit: "day", as: "day" },
+        ...groups, id: "days", fields: ["day", "total"], sql:"SELECT DATE(createdAt) AS day, COUNT(id) AS total FROM members GROUP BY DATE(createdAt)",annotations:{...groups.annotations,dimensions:["day"]},
+        timeAxis: { field: "createdAt", unit: "day", as: "day" },
     }
     const daily = { ...chart, id: "daily", title: "每日人数", queryId: days.id, xField: "day" }
     const scripted = {
@@ -81,7 +96,7 @@ test("chart capabilities distinguish a grouped category, a time axis and a scrip
 })
 
 test("API chart preflight reports the source restriction, not an unrelated display script", () => {
-    const doc = { version: 2, title: "API", queries: [{ ...rows, id: groups.id, fields: groups.fields,
+    const doc = { version: 2, title: "API", queries: [{ ...rows,sql:undefined,identity:undefined,id: groups.id, fields: groups.fields,
         api: { revision: "c".repeat(64) } }], components: [chart] }
     const parsed = workspaceDocumentSchema.parse(doc)
     check(parsed, chart.id, { analysis: false, time: false, appearance: true })

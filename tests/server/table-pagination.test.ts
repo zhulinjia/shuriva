@@ -16,8 +16,8 @@ async function setup(t: TestContext) {
     const source = await createSource(cookie, "records", createSqliteFile("active", ["Ana", "Ana", "Ana", "Amy", "Ben"]))
     const headers = { ...WRITE_HEADERS, cookie }
     const query = {
-        ...documentFor(source).queries[0], fields: ["id", "name"], limit: 1, offset: 1,
-        filters: [{ field: "id", operator: "gt", value: 1 }],
+        ...documentFor(source).queries[0], fields: ["id", "name"], limit: 1,
+        sql: "SELECT id, name FROM records WHERE id > 1 ORDER BY id",
     }
     const control = { id: "person", field: "name", label: "姓名", valueType: "text", operator: "eq" }
     const table = { ...documentFor(source).components[0], controls: [control] }
@@ -62,13 +62,13 @@ test("table totals use fixed, live and historical filters without counting only 
     await total(versions, { ...body, targetRevision: revision, params }, 2)
     await total(preview, { componentId, document: documentFor(source), params: { table: { search: { fields: ["name"], value: "Ana" } } } }, 3)
     const [page, size] = await Promise.all([post(url, body, "1"), post(url, body)])
-    assert.deepEqual(page.json(), { rows: [{ id: 3, name: "Ana" }], hasMore: true })
+    assert.deepEqual(page.json(), { rows: [{ id: 2, name: "Ana" }], hasMore: true })
     assert.deepEqual(size.json(), { total: 4 })
     const projected = (change: object) => ({ ...document, queries: [{ ...query, ...change }], components: [table] })
-    await total(preview, { componentId, document: projected({ distinct: true, fields: ["name"] }) }, 3)
+    await total(preview, { componentId, document: projected({ sql: "SELECT DISTINCT name FROM records WHERE id > 1", identity: undefined, fields: ["name"] }) }, 3)
     const groups = projected({
-        fields: ["name", "times"], groupBy: ["name"], aggregates: [{ fn: "count", field: "id", as: "times" }],
-        having: [{ field: "times", operator: "gte", value: 1 }],
+        fields: ["name", "times"], identity: undefined,
+        sql: "SELECT name, COUNT(id) AS times FROM records WHERE id > 1 GROUP BY name HAVING COUNT(id) >= 1",
     })
     await total(preview, { componentId, document: groups }, 3)
     const onlyRepeated = { table: { where: { join: "and", groups: [

@@ -3,6 +3,7 @@ import { containingSubview } from "../../shared/workspace-subviews.js"
 import { ServiceError } from "../errors.js"
 import { countEditSchema } from "./schemas/model-output.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
+import { draftSchemaIssues } from "./validation-feedback.js"
 
 export function prepareCountEdit(current: WorkspaceDocument | null, id: string) {
     if (!current) throw new ServiceError("invalid_input", "请先打开带有计数卡的工作台。")
@@ -21,9 +22,7 @@ export function applyCountEdit(
     candidate: unknown,
 ): { document: WorkspaceDocument } | { issues: WorkspaceDraftIssue[] } {
     const parsed = countEditSchema.safeParse(candidate)
-    if (!parsed.success) {
-        return { issues: [{ code: "invalid_document", path: [], message: "仅可更新选中卡片的 title、kpi、display、period 和 filters。请核对属性类型。" }] }
-    }
+    if (!parsed.success) return { issues: draftSchemaIssues(parsed.error) }
     const { display, kpi, period, ...changes } = parsed.data
     const { current, component } = target
     const updated = { ...component, ...changes }

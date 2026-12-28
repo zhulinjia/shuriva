@@ -109,7 +109,7 @@ for (const scope of ["row", "page"] as const) {
         let lease = await run(["name", "id", "status"])
         const edit = async (fields: string[], expected: string[], hidden = false) => {
             const component = hidden ? { ...table, columns: [{ field: "status", hidden: true }] } : table
-            const document = { ...saved.document, queries: [{ ...query, fields }], components: [component] }
+            const document = { ...saved.document, queries: [{ ...query, fields, sql: "SELECT " + fields.join(", ") + " FROM records", identity: fields.includes("id") ? "id" : undefined }], components: [component] }
             const updated = await put({ revision, document })
             assert.equal(updated.statusCode, 200, updated.body)
             revision++

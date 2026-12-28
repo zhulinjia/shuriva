@@ -1,6 +1,6 @@
-import { containingSubview, subviewIssue, subviewOf } from "../../shared/workspace-subviews.js"
+import { subviewIssue, subviewOf } from "../../shared/workspace-subviews.js"
 import { isDeepStrictEqual } from "node:util"
-import { chartLinkBudget, isPlainRowsQuery, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
+import { chartLinkBudget, hasRowIdentity, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
 import { reservedConditions } from "../../shared/schemas/workspace-blocks/table-views.js"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
@@ -18,9 +18,8 @@ export type ComponentBinding = {
     row?: RowBinding
     parent?: ParentBinding
     opensPointDetail?: boolean
-    conditionCount?: number
     period?: Period
-    metricOwner?: WorkspaceQuery
+    scopeOwner?: WorkspaceQuery
 }
 
 export function getFixedRowFilters(query: WorkspaceQuery, row: RowBinding): WorkspaceQuery["filters"] {
@@ -46,7 +45,7 @@ function bindFilteredQuery(component: DataComponent, query: WorkspaceQuery, rese
             "workspace_invalid_control_binding",
         )
     }
-    return { component, query, controls, conditionCount, period }
+    return { component, query, controls, period }
 }
 
 export function invalidRowsBinding(): never {
@@ -62,21 +61,12 @@ function bindCardDetail(document: WorkspaceDocument, component: DataComponent, q
     const local = component.type === "table" ? component.controls ?? [] : []
     const controls = [...(card.pageFilters ?? []), ...local]
     if (new Set(controls.map(c => c.id)).size !== controls.length) invalidParams("明细控件和卡片筛选不能重名。")
-    return bindFilteredQuery(component, { ...query, filters }, 0, controls, card.period)
+    const inputs = [...new Set([...(query.inputs ?? []), ...(card.pageFilters ?? []).map(c => c.field),
+        ...(card.type === "count" ? card.filters ?? [] : []).map(f => f.field)])]
+    return { ...bindFilteredQuery(component, { ...query, filters, inputs }, 0, controls, card.period), scopeOwner: base }
 }
 
 export function getWorkspaceComponentBinding(document: WorkspaceDocument, componentId: string): ComponentBinding {
-    const binding = componentBinding(document, componentId)
-    const view = containingSubview(document, binding.component)
-    const owner = view && document.components.find(item => item.id === view.ownerId)
-    if (owner && owner.type !== "placeholder") {
-        const query = boundQuery(document, owner.queryId)
-        if (query.metricId) binding.metricOwner = query
-    }
-    return binding
-}
-
-function componentBinding(document: WorkspaceDocument, componentId: string): ComponentBinding {
     const component = document.components.find((item) => item.id === componentId)
     if (!component || component.type === "placeholder") throw new ServiceError("not_found", "没有可查询的工作台组件。")
     const query = boundQuery(document, component.queryId)
@@ -96,7 +86,7 @@ function componentBinding(document: WorkspaceDocument, componentId: string): Com
         if (table?.type !== "table" || table.rowsFrom) invalidRowsBinding()
         const parent = boundQuery(document, table.queryId)
         if (parent.datasourceId !== query.datasourceId || parent.table === query.table || !parent.fields.includes(rowsFrom.keyField) ||
-            !isPlainRowsQuery(parent) || !isPlainRowsQuery(query)) {
+            !hasRowIdentity(parent) || !query.sql) {
             invalidRowsBinding()
         }
         // The parent key and controls are applied inside the EXISTS subquery.
@@ -119,11 +109,11 @@ function componentBinding(document: WorkspaceDocument, componentId: string): Com
         throw new ServiceError("invalid_input", "行详情必须绑定到同一工作台中的表格。", "workspace_invalid_row_binding")
     }
     const tableQuery = boundQuery(document, table.queryId)
-    if ([tableQuery, query].some((item) => item.sql || item.distinct || item.groupBy?.length || item.aggregates?.length || item.timeBucket)) {
+    if (!hasRowIdentity(tableQuery) || !hasRowIdentity(query)) {
         throw new ServiceError("invalid_input", "行详情必须绑定到能按主键定位的原始记录。", "workspace_invalid_row_binding")
     }
     if (tableQuery.datasourceId !== query.datasourceId || tableQuery.table !== query.table || !tableQuery.fields.includes(keyField)) {
         throw new ServiceError("invalid_input", "行详情和表格必须查询同一张表，并由表格返回行主键。", "workspace_invalid_row_binding")
     }
-    return { component, query, period: table.period, row: { keyField, tableQuery, linkFilters } }
+    return { component, query, period: table.period, ...(query.id !== tableQuery.id && { scopeOwner: tableQuery }), row: { keyField, tableQuery, linkFilters } }
 }

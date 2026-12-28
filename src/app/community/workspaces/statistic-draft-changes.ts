@@ -1,15 +1,14 @@
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
-import { tableFormatLabels } from "@shared/schemas/workspace-blocks/table-format"
+import { scaleLabel, tableFormatLabels } from "@shared/schemas/workspace-blocks/table-format"
 import type { ValueFormat } from "@shared/schemas/workspace-blocks/value-format"
 
 type Statistic = Extract<WorkspaceDocument["components"][number], { type: "chart" | "metric" }>
-const units = { unit: "原单位", cents: "分转元", wan: "元转万元", percent: "已是百分数" }
 
 function describeFormat(value?: ValueFormat) {
     if (!value) return "默认"
     const { format, precision, currency, scale, timeZone } = value
     return [
-        tableFormatLabels[format], currency, scale && units[scale],
+        tableFormatLabels[format], currency, scale && scaleLabel(scale, "summary"),
         precision !== undefined && `${precision} 位小数`, timeZone === "local" ? "本机时区" : timeZone,
     ].filter(Boolean).join(" · ")
 }

@@ -1,9 +1,9 @@
 import { memo, useState } from "react"
 import { useEventCallback } from "@/components/ui/use-event-callback"
-import { sensitiveName } from "@shared/source-sensitivity"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
-import type { DatasourceColumn, DatasourcePreferences, DatasourceTable } from "@shared/schemas/datasource-metadata"
+import type { DatasourceColumn, DatasourcePreferences, DatasourceSchema, DatasourceTable } from "@shared/schemas/datasource-metadata"
+import { SourceDictionaryDialog } from "./source-dictionary-dialog"
 
 function setNote<T extends { name: string }>(notes: T[], value: T): T[] {
     const index = notes.findIndex((note) => note.name === value.name)
@@ -19,12 +19,30 @@ function replaceTableNote(
     return { ...preferences, tables: setNote(preferences.tables, update(existing)) }
 }
 
-function FieldStructure({ columns, allowed, descriptions }: {
+type ColumnNote = DatasourcePreferences["tables"][number]["columns"][number]
+
+type DictionaryContext = { id: string; current: DatasourceSchema; blocked: boolean }
+
+function FieldStructure({ columns, allowed, fieldNotes, table, dictionary }: {
     columns: DatasourceColumn[]
     allowed: (column: DatasourceColumn) => boolean
-    descriptions: ReadonlyMap<string, string>
+    fieldNotes: ReadonlyMap<string, ColumnNote>
+    table: string
+    dictionary: DictionaryContext
 }) {
-    return (
+    const [field, setField] = useState<string>()
+    const { id, current, blocked } = dictionary
+    const summaries = new Map(current.dictionaries?.filter(item => item.table === table).map(item => [item.field, item]))
+    const selected = field && summaries.get(field)
+    function valueButton(column: DatasourceColumn) {
+        const summary = summaries.get(column.name)
+        if (!summary || !allowed(column)) return null
+        const title = summary.disabled ? "取值显示已关闭" : summary.count ? summary.count + " 个取值" : "取值显示设置"
+        return <button type="button" aria-haspopup="dialog" disabled={blocked} aria-label={column.name + " " + title}
+            className="ml-1.5 rounded text-xs font-medium text-primary hover:underline focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+            title={blocked ? "请先保存更改或刷新结构" : "查看和修改取值显示"} onClick={() => setField(column.name)}>{title}</button>
+    }
+    return <>
         <table aria-label="字段结构" className="w-full table-fixed text-left text-label">
             <thead className="sticky top-0 z-10 border-y bg-muted text-xs text-muted-foreground">
                 <tr>
@@ -39,8 +57,9 @@ function FieldStructure({ columns, allowed, descriptions }: {
                         <th scope="row" className="px-3 py-2 font-medium">
                             {column.name}
                             {!!column.primaryKeyPosition && <span className="ml-1 text-xs text-muted-foreground">主键</span>}
-                            {!allowed(column) && <span className="block text-xs text-muted-foreground">未向 AI 开放</span>}
-                            {sensitiveName(column.name) && <span className="ml-1 inline-block rounded bg-warning-soft px-1 text-xs text-warning">疑似敏感</span>}
+                            {!allowed(column) && <span className="block text-xs text-muted-foreground">未开放读取</span>}
+                            {fieldNotes.get(column.name)?.analysis?.sensitivity === "sensitive" &&
+                                <span className="ml-1 inline-block rounded bg-warning-soft px-1 text-xs text-warning">敏感</span>}
                         </th>
                         <td className="px-2 py-2">
                             {column.type || "未声明"}
@@ -50,27 +69,36 @@ function FieldStructure({ columns, allowed, descriptions }: {
                                 <span className="ml-1 inline-block text-xs text-muted-foreground">{column.nullable ? "可空" : "非空"}</span>
                             )}
                         </td>
-                        <td className="px-3 py-2 text-muted-foreground">{descriptions.get(column.name) || column.comment || (column.commentOmitted ? "原注释过长，已保留" : "—")}</td>
+                        <td className="px-3 py-2 text-muted-foreground">
+                            {fieldNotes.get(column.name)?.description || column.comment || (column.commentOmitted ? "原注释过长，已保留" : "—")}
+                            {valueButton(column)}
+                        </td>
                     </tr>
                 ))}
             </tbody>
         </table>
-    )
+        {selected && !blocked && columns.some(c => c.name === selected.field && allowed(c)) && (
+            <SourceDictionaryDialog key={JSON.stringify([id, table, field, current.preferences.revision, current.fileRevision])}
+                id={id} table={table} field={selected.field} metadataRevision={current.preferences.revision}
+                fileRevision={current.fileRevision} onClose={() => setField(undefined)} />
+        )}
+    </>
 }
 
 export function SourceMetadataFields({
     table: active,
     tables,
     editing,
+    dictionary,
     allowed,
     onChange: change,
 }: MetadataFieldProps) {
-    const { columns, descriptions, notes, filter, empty } = useFieldSearch(active, tables)
+    const { columns, fieldNotes, notes, filter, empty } = useFieldSearch(active, tables)
     const changeColumnNote = useEventCallback((name: string, description: string) =>
         change((previous) =>
             replaceTableNote(previous, active.name, (note) => ({
                 ...note,
-                columns: setNote(note.columns, { name, description }),
+                columns: setNote(note.columns, { ...note.columns.find(column => column.name === name), name, description }),
             })),
         ))
     const changeTableNote = (description: string) =>
@@ -85,7 +113,7 @@ export function SourceMetadataFields({
                         <span className="mr-2 font-medium text-foreground">表说明</span>{description}
                     </p>}
                 </div>}
-                <FieldStructure columns={columns} allowed={allowed} descriptions={descriptions} />
+                <FieldStructure columns={columns} allowed={allowed} fieldNotes={fieldNotes} table={active.name} dictionary={dictionary} />
                 {empty}
             </section>
         )
@@ -118,7 +146,7 @@ export function SourceMetadataFields({
                         <ColumnField
                             key={column.name}
                             column={column}
-                            description={descriptions.get(column.name) ?? ""}
+                            description={fieldNotes.get(column.name)?.description ?? ""}
                             onDescription={changeColumnNote}
                         />
                     ))}
@@ -132,6 +160,7 @@ type MetadataFieldProps = {
     table: DatasourceTable
     tables: DatasourcePreferences["tables"]
     editing: boolean
+    dictionary: DictionaryContext
     allowed: (column: DatasourceColumn) => boolean
     onChange: (update: (previous: DatasourcePreferences) => DatasourcePreferences) => void
 }
@@ -139,12 +168,12 @@ type MetadataFieldProps = {
 function useFieldSearch(active: DatasourceTable, tables: DatasourcePreferences["tables"]) {
     const [search, setSearch] = useState<{ text: string; names?: Set<string> }>({ text: "" })
     const notes = tables.find((table) => table.name === active.name)
-    const descriptions = new Map(notes?.columns.map((column) => [column.name, column.description]))
+    const fieldNotes = new Map(notes?.columns.map((column) => [column.name, column]))
     // Recompute on a search change only. Editing a matching description must not unmount its own input.
     function findColumns(text: string) {
         const term = text.trim().toLowerCase()
         const matches = active.columns.filter(column => column.name.toLowerCase().includes(term) ||
-            (descriptions.get(column.name) || column.comment)?.toLowerCase().includes(term))
+            (fieldNotes.get(column.name)?.description || column.comment)?.toLowerCase().includes(term))
         setSearch({ text, names: term ? new Set(matches.map(column => column.name)) : undefined })
     }
     const columns = search.names ? active.columns.filter(column => search.names?.has(column.name)) : active.columns
@@ -153,7 +182,7 @@ function useFieldSearch(active: DatasourceTable, tables: DatasourcePreferences["
             value={search.text} onChange={e => findColumns(e.target.value)} />
     ) : null
     const empty = !columns.length && <p className="p-4 text-center text-sm text-muted-foreground">{search.names ? "没有匹配的字段" : "没有读取到字段"}</p>
-    return { columns, descriptions, notes, filter, empty }
+    return { columns, fieldNotes, notes, filter, empty }
 }
 
 const ColumnField = memo(function ColumnField({ column, description, onDescription }: {

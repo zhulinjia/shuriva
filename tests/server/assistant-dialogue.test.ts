@@ -3,20 +3,20 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { z } from "zod"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import type { WorkspaceModel } from "../../server/ai/workspace-model.js"
 import type { RegisteredTool } from "../../server/ai/workspace-tools.js"
-import { assertClarification, assistantInput, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { fixturePrepareRead, fixtureSchema, assertClarification, assistantInput, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const second = randomUUID()
 const sources = {
     getPublic: (sourceId: string) => ({ id: sourceId, engine: "sqlite" as const, name: sourceId === id ? "甲" : "乙" }),
-    describe: async (sourceId: string) => ({
+    describe: async (sourceId: string) => fixtureSchema({
         tables: [{ name: "shared", columns: [{ name: sourceId === id ? "alpha" : "beta", type: "TEXT" }] }],
-        preferences: emptyDatasourcePreferences(), warnings: [],
+        warnings: [],
     }),
+    prepareRead: fixturePrepareRead,
     isScopeCurrent: () => true,
 }
 const task = { datasourceIds: [id, second], instruction: "帮我看看项目里可做关联的标识符" }
@@ -32,7 +32,7 @@ test("only structured questions count, regardless of punctuation, list formattin
             async request(raw) {
                 calls++
                 if (calls === 1) return { kind: "finish", blocks: first }
-                assert.ok((raw as { invalidQuestion?: string }).invalidQuestion)
+                assert.ok((raw as { validation?: {reason:string}[] }).validation)
                 return finish({ kind: "text", text })
             },
         }))
@@ -45,8 +45,8 @@ test("only structured questions count, regardless of punctuation, list formattin
 })
 
 test("a model question retains context while the model specifies the NULL predicate", async () => {
-    const input = assistantInput({ datasourceIds: [id], instruction: "增加人数统计和每日趋势图" })
-    const observed: { question?: string; goal?: string; instruction: string }[] = []
+    const input = { ...assistantInput({ datasourceIds: [id], instruction: "增加人数统计和每日趋势图" }), conversationId: randomUUID() }
+    const observed: { question?: string; dialogue?: { user?: string }[]; instruction: string }[] = []
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(raw) {
             const ctx = raw as MockContext & (typeof observed)[number]
@@ -56,48 +56,47 @@ test("a model question retains context while the model specifies the NULL predic
                 return toolCall("describe_dataset", { sourceId: id, tableName: "shared" })
             }
             const candidate = {
-                version: 2, title: "人数", queries: [{ id: "q", datasourceId: id, table: "shared", fields: ["people"],
-                    aggregates: [{ field: "alpha", fn: "countDistinct", as: "people" }],
-                    filters: [{ field: "alpha", operator: "ne", value: null }] }],
+                version: 2, title: "人数", queries: [{ id: "q", datasourceId: id, sql: "SELECT COUNT(DISTINCT alpha) AS people FROM shared WHERE alpha IS NOT NULL" }],
                 components: [{ id: "card", type: "metric", title: "人数", field: "people", queryId: "q" }],
             }
             return toolCall("propose_workspace", { mode: "create", presentation: "live", candidate })
         },
     }))
-    const [first] = await assistant.turn(input, turnOptions)
-    assert.ok(first?.kind === "question" && first.choicesRef)
-    const continuation = { goal: input.instruction, choicesRef: first.choicesRef, choices: first.options }
-    const next = { ...input, requestId: randomUUID(), instruction: "按登记过的算", continuation }
+    let dialogueRef: string | undefined
+    const [first] = await assistant.turn(input, { ...turnOptions, onDialogue(value) { dialogueRef = value } })
+    assert.ok(first?.kind === "question" && !first.choicesRef)
+    const next = { ...input, requestId: randomUUID(), instruction: "按登记过的算", dialogueRef }
     const [accepted] = await assistant.turn(next, turnOptions)
-    assert.equal(observed[1]?.goal, input.instruction)
+    assert.equal(observed[1]?.dialogue?.[0]?.user, input.instruction)
     assert.equal(observed[1]?.instruction, next.instruction)
     assert.equal(observed[1]?.question, first.text)
-    await assert.rejects(assistant.turn(next, { ...turnOptions, session: "changed" }), { reason: "ai_source_scope_changed" })
+    await assert.rejects(assistant.turn(next, { ...turnOptions, session: "changed" }), { reason: "ai_dialogue_unavailable" })
     assert.equal(observed.length, 2)
     assert.ok(accepted?.kind === "draft")
-    assert.deepEqual(accepted.document.queries[0]?.filters, [{ field: "alpha", operator: "ne", value: null }])
+    assert.match(accepted.document.queries[0]!.sql!, /WHERE alpha IS NOT NULL/)
 })
 
 test("a free-form question with zero choices is resumable without replaying a fabricated or stale question", async () => {
     const text = "希望统计哪个日期范围？"
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(raw) {
-            const ctx = raw as { question?: string; choices?: unknown[]; invalidQuestion?: string }
+            const ctx = raw as { question?: string; choices?: unknown[]; validation?: {reason:string}[] }
             if (!ctx.question) return finish({ kind: "question", text })
             assert.equal(ctx.question, text)
             assert.equal(ctx.choices, undefined)
-            if (!ctx.invalidQuestion) return finish({ kind: "question", text })
-            assert.match(ctx.invalidQuestion, /上轮/)
+            assert.equal(ctx.validation, undefined)
             return finish({ kind: "text", text: "已收到范围" })
         },
     }))
-    const [q] = await assistant.turn(assistantInput(task), turnOptions)
-    assert.ok(q?.kind === "question" && q.choicesRef)
-    const continuation = { goal: task.instruction, choices: [], choicesRef: q.choicesRef }
-    const reply = assistantTurnSchema.parse({ ...assistantInput(task), instruction: "本周", continuation })
+    const input = { ...assistantInput(task), conversationId: randomUUID() }
+    let dialogueRef: string | undefined
+    const [q] = await assistant.turn(input, { ...turnOptions, onDialogue(ref) { dialogueRef = ref } })
+    assert.ok(q?.kind === "question" && !q.choicesRef)
+    const reply = assistantTurnSchema.parse({ ...input, instruction: "本周", dialogueRef })
     assert.equal((await assistant.turn(reply, turnOptions))[0]?.kind, "text")
-    await assert.rejects(assistant.turn({ ...reply, datasourceIds: [id] }, turnOptions), { reason: "ai_source_scope_changed" })
-    assert.equal(assistantTurnSchema.safeParse({ ...reply, continuation: { ...continuation, question: "自造问题" } }).success, false)
+    for (const continuation of [{ choices: [], choicesRef: "stale" }, { question: "自造问题" }]) {
+        assert.equal(assistantTurnSchema.safeParse({ ...reply, continuation }).success, false)
+    }
 })
 
 test("new registered capabilities can be selected and cited without a business intent branch", async () => {
@@ -131,7 +130,7 @@ test("new registered capabilities can be selected and cited without a business i
     const answer = await registered.turn(input, turnOptions)
     assert.equal(answer[0]?.kind, "text")
     assert.equal(uses, 1)
-    assert.deepEqual(advertised, [false, false, true, true])
+    assert.deepEqual(advertised, [false, false, false, true, true])
 })
 
 test("the same prompt follows the observed candidates, and a chosen table narrows all subsequent calls", async () => {
@@ -155,14 +154,14 @@ test("the same prompt follows the observed candidates, and a chosen table narrow
     const [question] = await assistant.turn(assistantInput(task), turnOptions)
     assert.ok(question?.kind === "question" && question.choicesRef)
     assert.deepEqual(question.options.map(({ label }) => label), ["甲 · shared", "乙 · shared"])
-    const continuation = { goal: task.instruction, choicesRef: question.choicesRef, choices: question.options }
+    const continuation = { choicesRef: question.choicesRef, choices: question.options, optionIndex: 1 }
     const reply = { ...assistantInput({ ...task, instruction: "第二个" }), continuation }
     const calls = outbound.length
     await assert.rejects(assistant.turn({ ...reply, continuation: { ...continuation, choices: question.options.toReversed() } }, turnOptions))
     assert.equal(outbound.length, calls)
     await assistant.turn(reply, turnOptions)
     outbound.length = 0
-    const next = { ...assistantInput(task), continuation: { goal: task.instruction, objectRef: question.options[1]!.ref } }
+    const next = { ...assistantInput(task), continuation: { objectRef: question.options[1]!.ref } }
     const [evidence] = await assistant.turn(next, turnOptions)
     assert.ok(evidence?.kind === "evidence")
     assert.equal(evidence.rows[0]?.cells[0], "beta")
@@ -207,7 +206,7 @@ test("a second question after an explicit selection stays in the original narrow
     selected = true
     const [question] = await assistant.turn({ ...assistantInput(task), continuation: { objectRef } }, turnOptions)
     assert.ok(question?.kind === "question")
-    const choices = { choices: question.options, choicesRef: question.choicesRef }
+    const choices = { choices: question.options, choicesRef: question.choicesRef, optionIndex: 0 }
     const next = assistantTurnSchema.parse({ ...assistantInput(task), instruction: "付款日期", continuation: { ...choices, objectRef } })
     const [reply] = await assistant.turn(next, turnOptions)
     assert.equal(reply?.kind, "text")
@@ -238,7 +237,7 @@ test("independent encrypted choices for the same task share one in-flight reques
         return [
             { objectRef: row.objectRef },
             { pageRef: row.pageRef },
-            { choicesRef: question.choicesRef, choices: question.options },
+            { choicesRef: question.choicesRef, choices: question.options, optionIndex: 0 },
         ]
     }
     const first = await tab()
@@ -260,6 +259,7 @@ test("same-name sources have distinct choices and whitespace in physical table n
         describe: async (sourceId: string) => {
             const schema = await sources.describe(sourceId)
             schema.tables[0]!.name = "shared "
+            schema.preferences.access.tables[0]!.name = "shared "
             return schema
         },
     }
@@ -279,6 +279,6 @@ test("same-name sources have distinct choices and whitespace in physical table n
     assert.ok(q?.kind === "question" && q.choicesRef)
     assert.notEqual(q.options[0]?.label, q.options[1]?.label)
     assert.ok(q.options[0]?.label.includes(id.slice(0, 8)) && q.options[1]?.label.includes(second.slice(0, 8)))
-    const reply = assistantTurnSchema.parse({ ...assistantInput(task), continuation: { choices: q.options, choicesRef: q.choicesRef } })
+    const reply = assistantTurnSchema.parse({ ...assistantInput(task), continuation: { choices: q.options, choicesRef: q.choicesRef, optionIndex: 0 } })
     await assistant.turn(reply, turnOptions)
 })

@@ -65,7 +65,7 @@ test("live diagnostics expose actual stages and tool outcomes only to the origin
     t.mock.method(globalThis, "fetch", async () => {
         if (!calls++) {
             active = (await read(cookie)).json()
-            return Response.json(chatToolReply(toolCall("list_datasets", {}), "assistant_step"))
+            return Response.json(chatToolReply(toolCall("list_datasets", { delivery: { goal: "answer", requirements: [{ requirement: "查看数据目录" }] } }), "assistant_step"))
         }
         return Response.json(chatToolReply({ kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }, "assistant_step"))
     })
@@ -86,7 +86,7 @@ test("live diagnostics expose actual stages and tool outcomes only to the origin
     assert.match(final.headers["cache-control"] ?? "", /no-store/)
     assert.doesNotMatch(final.body, /private-|sample|example\.test|assistant_step/)
     const success = assistantDiagnosticsSchema.parse(final.json())
-    assert.equal(success.state, "succeeded")
+    assert.equal(success.state, "answer")
     assert.equal(success.tools[0]?.tool, "list_datasets")
     assert.equal(success.tools[0]?.code, "ok")
     assert.equal(success.stages.reduce((sum, stage) => sum + stage.elapsedMs, 0), success.elapsedMs)

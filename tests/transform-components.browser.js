@@ -60,11 +60,17 @@ async function setup(page, origin) {
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const response = await post("workspaces", {
         title: "组件脚本验收", version: 2, queries: [{
-            id: "q", datasourceId: source.id, table: "records", fields: ["id", "name", "status"],
-            orderBy: { field: "id", direction: "asc" },
+            id: "q",
+            datasourceId: source.id,
+            table: "records",
+            fields: ["id", "name", "status"],
+            operation: { id: "data.query", version: 2 },
+            sql: "SELECT id, name, status FROM records ORDER BY id ASC",
+            identity: "id",
         }, {
             id: "named", datasourceId: source.id, table: "named_rows", fields: namedFields,
-            orderBy: { field: "id", direction: "asc" },
+            operation: { id: "data.query", version: 2 }, identity: "id",
+            sql: 'SELECT ' + namedFields.map(name => '"' + name + '"').join(", ") + ' FROM named_rows ORDER BY id',
         }],
         components: [
             { id: "list", type: "table", queryId: "q", title: "处理列表" },
@@ -594,14 +600,14 @@ async function protectedInputs(page, edit) {
 }
 
 async function independentTrial(page, origin, datasourceId) {
-    const base = { datasourceId, table: "records" }
+    const base = { datasourceId, table: "records", operation: { id: "data.query", version: 2 } }
     const created = await page.request.post(origin + "/api/workspaces", {
         headers: { ...headers, origin }, data: {
             title: "独立显示", version: 2,
             queries: [
-                { ...base, id: "rows", fields: ["id", "status", "name"] },
-                { ...base, id: "counts", fields: ["status", "n"], groupBy: ["status"], orderBy: { field: "n", direction: "desc" },
-                    aggregates: [{ fn: "count", field: "id", as: "n" }] },
+                { ...base, id: "rows", fields: ["id", "status", "name"], identity: "id", sql: "SELECT id, status, name FROM records" },
+                { ...base, id: "counts", fields: ["status", "n"], sql: "SELECT status, COUNT(id) AS n FROM records GROUP BY status ORDER BY n DESC",
+                    annotations: { dimensions: ["status"], measures: [{ fn: "count", field: "id", as: "n" }] } },
             ],
             components: [
                 { id: "source", type: "chart", chartType: "bar", queryId: "counts", xField: "status", yField: "n",
@@ -630,9 +636,18 @@ async function independentTrial(page, origin, datasourceId) {
 }
 
 async function dynamicQuery(page, origin, datasourceId) {
+    // Only an exact direct projection can change sibling fields while retaining
+    // the target's authorization. Adding an ORDER BY creates a new SQL binding.
+    const projection = fields => "SELECT " + fields.map(name => '"' + name + '"').join(", ") + ' FROM "named_rows"'
+    const initialFields = ["id", "name", "index"]
     const query = {
-        id: "changing", datasourceId, table: "named_rows", fields: ["id", "name", "index"],
-        orderBy: { field: "id", direction: "asc" },
+        id: "changing",
+        datasourceId,
+        table: "named_rows",
+        fields: initialFields,
+        operation: { id: "data.query", version: 2 },
+        sql: projection(initialFields),
+        identity: "id",
     }
     const titles = ["动态同一行", "动态当前结果"]
     const created = await page.request.post(origin + "/api/workspaces", {
@@ -655,20 +670,38 @@ async function dynamicQuery(page, origin, datasourceId) {
     }
     // Target first, then the other fields in the current projection's order.
     await verify("Alpha-1-101")
+    const updatedFields = [...initialFields, "状态 标签"]
+    for (const [sql, code] of [
+        [query.sql, "workspace_invalid_params"],
+        [projection(updatedFields) + " ORDER BY id ASC", "workspace_transform_binding"],
+    ]) {
+        const { revision, document } = current
+        const denied = await page.request.put(endpoint, {
+            headers: { ...headers, origin },
+            data: { revision, document: { ...document, queries: [{ ...document.queries[0], fields: updatedFields, sql }] } },
+        })
+        assert.equal(denied.status(), 400, await denied.text())
+        assert.equal((await denied.json()).code, code)
+        const stored = await (await page.request.get(endpoint, { headers })).json()
+        assert.equal(stored.revision, revision)
+        assert.deepEqual(stored.document, document)
+    }
     for (const [fields, expected] of [
         [["id", "name", "index", "状态 标签"], "Alpha-1-101-new"],
         [["状态 标签", "index", "id", "name"], "Alpha-new-101-1"],
         [["状态 标签", "id", "name"], "Alpha-new-1"],
     ]) {
         const { document, revision } = current
+        const sql = projection(fields)
         const response = await page.request.put(endpoint, {
             headers: { ...headers, origin },
-            data: { revision, document: { ...document, queries: [{ ...document.queries[0], fields }] } },
+            data: { revision, document: { ...document, queries: [{ ...document.queries[0], sql, fields }] } },
         })
         assert.equal(response.status(), 200, await response.text())
         current = await response.json()
         assert.equal(current.revision, revision + 1)
         assert.deepEqual(current.document.components, document.components)
+        assert.equal(current.document.queries[0].sql, sql)
         assert.deepEqual(current.document.queries[0].fields, fields)
         const grants = titles.map((_, i) => page.waitForResponse((item) =>
             item.url().endsWith("/api/workspaces/transforms/run") && item.request().postDataJSON().componentId === "table" + i))

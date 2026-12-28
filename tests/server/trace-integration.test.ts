@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -25,8 +26,7 @@ test("a throwing tool remains visible without retaining its error or arguments",
 })
 
 test("local validation failures are not attributed to the provider", () => {
-    for (const code of ["ai_invalid_table_columns", "ai_query_fields_unavailable", "ai_query_control_unsupported",
-        "ai_query_filter_invalid", "ai_query_order_invalid"] as const) {
+    for (const code of ["ai_invalid_table_columns", "ai_query_fields_unavailable", "ai_invalid_query_plan", "ai_invalid_workspace"] as const) {
         assert.equal(traceFailure(aiFailure(code)), "validation")
     }
     assert.equal(traceFailure(aiFailure("ai_context_too_large")), "budget")
@@ -45,7 +45,7 @@ test("model, metadata, context, outcome and usage correlate without retaining ra
     const assistant = new WorkspaceAssistant({
         getPublic: () => ({ id, engine: "sqlite", name: "secret-source" }),
         describe: async () => ({ tables: [{ name: "secret-table", columns: [{ name: "secret-field", type: "TEXT" }] }],
-            preferences: emptyDatasourcePreferences(), warnings: [] }),
+            preferences: { ...emptyDatasourcePreferences(), access: { version: 3, tables: [{ name: "secret-table", columns: [readableField("secret-field")] }] } }, warnings: [] }),
         isScopeCurrent: () => true,
     }, () => ({
         async request(prompt, options) {
@@ -69,7 +69,7 @@ test("model, metadata, context, outcome and usage correlate without retaining ra
     assert.equal(report.tools, 2)
     assert.equal(report.conversationId, input.conversationId)
     assert.ok(report.events.some(({ event: e }) => e.kind === "tool" && e.matches === 0 && e.suggestions === 1))
-    assert.ok(report.events.some(({ event: e }) => e.kind === "tool" && e.columns === 1 && e.dataset === 1 && e.rules === 0))
+    assert.ok(report.events.some(({ event: e }) => e.kind === "tool" && e.columns === 1 && e.dataset === 1 && !("rules" in e)))
     assert.ok(report.events.some(({ event: e }) => e.kind === "decision" && e.reason === "model_question"))
     assert.doesNotMatch(JSON.stringify(reports), /secret-/)
     const retry = diagnostics.track(input, randomUUID())

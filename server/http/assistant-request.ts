@@ -6,7 +6,7 @@ import type { SessionService } from "../auth/session.js"
 import type { ServiceError } from "../errors.js"
 import { readSessionScope, SESSION_COOKIE } from "./request-access.js"
 
-type Trace = Pick<AssistantError, "traceId" | "stage" | "requestId"> & { rejected?: DraftPath; attempted?: boolean }
+type Trace = Pick<AssistantError, "traceId" | "stage" | "requestId" | "activity" | "dialogueRef"> & { rejected?: DraftPath; attempted?: boolean }
 const traces = new WeakMap<FastifyRequest, Trace>()
 
 export function startAssistantRequest(request: FastifyRequest, sessions: SessionService) {
@@ -22,10 +22,13 @@ export function startAssistantRequest(request: FastifyRequest, sessions: Session
 function actionFor(stage: Trace["stage"], code: string): AssistantError["action"] {
     if (code === "unauthorized") return "login"
     if (code === "ai_endpoint_blocked" || code === "ai_daily_budget_exhausted") return "none"
-    if (["ai_not_configured", "ai_authentication_failed", "ai_provider_not_configured"].includes(code)) return "configure"
+    if (["ai_not_configured", "ai_authentication_failed", "ai_provider_not_configured", "ai_key_required",
+        "ai_key_endpoint_changed", "ai_model_unavailable", "ai_endpoint_redirect", "ai_access_denied"].includes(code)) return "configure"
+    if (code === "ai_request_rejected") return "reselect"
+    if (code === "ai_dialogue_unavailable" || code === "ai_sources_restricted" || code === "ai_usage_unavailable") return "none"
     if (code === "ai_source_scope_changed" || code === "workspace_revision_conflict" || code === "ai_binding_unavailable") return "refresh"
     if (stage === "configuration" || code === "ai_provider_revision_conflict" || code === "ai_model_not_enabled") return "reselect"
-    if (code === "ai_context_too_large" || code === "ai_tool_budget_exhausted") return "narrow"
+    if (code === "ai_context_too_large" || code === "ai_tool_budget_exhausted" || code === "ai_response_too_large") return "narrow"
     if (["ai_cancelled", "ai_duplicate_turn", "forbidden", "invalid_input"].includes(code)) return "none"
     return "retry"
 }

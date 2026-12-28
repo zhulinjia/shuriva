@@ -5,9 +5,9 @@ import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { matchesTableView } from "./table-chart-view.js"
 import { panelOrder, occupiesCell } from "../../shared/workspace-layout.js"
 import type { WorkspaceOperation } from "../workspaces/editing/schemas/operations.js"
-import { isChartAspect, type EditPlan } from "./schemas/edit-plan.js"
-import { sameChartData } from "./chart-config.js"
-import { matchesUpdate } from "./edit-update.js"
+import { isChartAspect, type EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
+import { sameChartData } from "../workspaces/editing/chart-view.js"
+import { matchesUpdate } from "../workspaces/editing/edit-update.js"
 
 type Component = WorkspaceDocument["components"][number]
 

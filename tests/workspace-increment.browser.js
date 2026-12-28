@@ -1,3 +1,4 @@
+import { fixtureAccess } from "./fixtures/browser-access.js"
 import { checkEditDialogue } from "./fixtures/edit-dialogue.js"
 import assert from "node:assert/strict"
 
@@ -13,16 +14,23 @@ export default async function workspaceIncrement(page, origin) {
     const { paymentPath } = await (await page.request.get(origin + "/test-info")).json()
     const source = await post("/api/datasources", { name: "充值验收库", engine: "sqlite", config: { path: paymentPath } })
     const path = origin + "/api/datasources/" + source.id
-    const { preferences } = await (await page.request.get(path + "/schema")).json()
+    const { preferences, tables } = await (await page.request.get(path + "/schema")).json()
     const metadata = await page.request.put(path + "/metadata", { headers, data: {
-        ...preferences, aiScope: { mode: "all", tables: [] }, tables: [{ name: "payments", description: "充值流水",
+        ...preferences, access: fixtureAccess(tables), tables: [{ name: "payments", description: "充值流水",
             columns: [{ name: "state", description: "PAID 表示充值成功" }] }],
     } })
     assert.ok(metadata.ok())
     const initial = await post("/api/workspaces", {
         version: 2, title: "用户列表",
-        queries: [{ id: "users", datasourceId: source.id, table: "members", fields: ["user_id"],
-            orderBy: { field: "user_id", direction: "asc" }, limit: 10 }],
+        queries: [{
+            id: "users",
+            datasourceId: source.id,
+            table: "members",
+            fields: ["user_id"],
+            limit: 10,
+            operation: { id: "data.query", version: 2 },
+            sql: "SELECT user_id FROM members ORDER BY user_id ASC",
+        }],
         components: [{ id: "people", type: "table", queryId: "users", title: "用户明细",
             columns: [{ field: "user_id", label: "用户编号", width: 220, hint: "保留列说明" }] }],
     })
@@ -57,25 +65,26 @@ export default async function workspaceIncrement(page, origin) {
     await editor.fill("查下数据表结构")
     await button("发送").click()
     await button("选择此表").click()
+    await button("仅限此表").click()
     const ask = async (instruction) => {
         await editor.fill(instruction)
         const done = page.waitForResponse(origin + "/api/assistant/turns")
         await button("发送").click()
         const response = await done
         assert.ok(response.ok(), await response.text())
+        await button("取消请求").waitFor({ state: "hidden" })
         return response.request().postDataJSON().continuation
     }
     await ask("核对统计方式")
     await page.getByText("金额按什么单位显示？", { exact: true }).waitFor()
     const hint = await ask("单位为分")
-    assert.equal(hint.previousInstruction, "核对统计方式")
-    assert.equal(hint.goal, undefined)
+    assert.deepEqual(Object.keys(hint), ["objectRef"])
     await button("所有记录").click()
     const combined = await ask("所有记录")
-    assert.equal(combined.previousInstruction, "核对统计方式")
-    assert.equal(combined.goal, "单位为分")
+    assert.equal(combined.previousInstruction, undefined)
+    assert.equal(combined.goal, undefined)
     assert.ok(combined.objectRef === hint.objectRef && combined.choicesRef)
-    await button("选择此表").last().waitFor()
+    assert.equal(await button("选择此表").count(), 0, "A result must not replace a locked table")
     await editor.fill(goal)
     await button("发送").click()
     await button(answer).click()
@@ -85,7 +94,8 @@ export default async function workspaceIncrement(page, origin) {
     const result = await save("发送")
     const continuation = (await request).postDataJSON().continuation
     assert.ok(continuation.objectRef && continuation.choicesRef)
-    assert.equal(continuation.goal, goal)
+    assert.equal(continuation.optionIndex, 0)
+    assert.equal(continuation.goal, undefined)
     assert.equal(continuation.previousInstruction, undefined)
     assert.equal(result.revision, initial.revision + 1)
     assert.deepEqual(result.document.components.map((x) => x.id), ["amount", "payments", "trend", "people"])
@@ -96,15 +106,17 @@ export default async function workspaceIncrement(page, origin) {
     await trend.locator("path.recharts-line-curve").waitFor()
     await table.getByText("member-only-101", { exact: true }).waitFor()
     assert.equal(writes.length, 1)
+    await button("解除限制").waitFor()
+    const stillLimited = await ask("核对统计方式")
+    assert.equal(stillLimited.objectRef, hint.objectRef, "Saving must preserve the explicit table restriction")
+    await button("清除选择").click()
     const focused = page.waitForRequest(origin + "/api/assistant/turns")
     const applied = await ask("查下数据表结构")
     const { recent } = (await focused).postDataJSON().editor
     assert.equal(recent.revision, result.revision)
     assert.deepEqual(recent.turns, [["amount", "payments", "trend"].map((id) => ({ id, change: "added" }))])
-    assert.deepEqual(Object.keys(applied), ["previousInstruction"])
-    assert.ok(applied.previousInstruction.startsWith(goal))
-    assert.ok(applied.previousInstruction.includes("新增 chart trend"))
-    assert.ok(!applied.previousInstruction.includes("member-only-101"))
+    assert.equal(applied, undefined)
+    assert.ok((await focused).postDataJSON().dialogueRef)
     assert.deepEqual((await save("撤销")).document, initial.document)
     await amount.waitFor({ state: "detached" })
     const cleared = page.waitForRequest(origin + "/api/assistant/turns")
@@ -140,8 +152,13 @@ export default async function workspaceIncrement(page, origin) {
     await amount.getByText("12000", { exact: true }).waitFor()
     const [wide, narrow] = await bounds([amount, count])
     assert.ok(wide.x > narrow.x && wide.width > narrow.width * 1.9)
+    const historyRead = page.waitForResponse(response => response.url() === url + "/versions/query" &&
+        response.request().postDataJSON()?.componentId === "payments")
     await button("版本历史").click()
     const history = page.getByRole("dialog", { name: "版本历史" })
+    const historyResult = await historyRead
+    assert.ok(historyResult.ok(), await historyResult.text())
+    assert.equal(historyResult.request().postDataJSON().targetRevision, arranged.revision)
     await history.getByRole("region", { name: "充值笔数" }).getByText("5", { exact: true }).waitFor()
     await history.getByRole("tab", { name: "修改详情" }).click()
     await history.getByText(/宽度改为三分之一/).first().waitFor()

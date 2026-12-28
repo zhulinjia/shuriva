@@ -17,7 +17,7 @@ function countDocument(datasourceId: string, type: string, props: Record<string,
     return {
         ...base,
         version: 2,
-        queries: [{ ...base.queries[0]!, filters: [{ field: "status", operator: "ne", value: fixedStatus }] }],
+        queries: [{ ...base.queries[0]!, sql: "SELECT id, name, status FROM records WHERE status <> :excluded", parameters: { excluded: fixedStatus } }],
         components: [table, {
             id: "total", type: "count", title: "记录数", queryId: table.queryId,
             pageFilters: table.pageFilters, display: { type, props },
@@ -64,12 +64,13 @@ test("workspace writes validate display props and preserve saved configuration w
     assert.deepEqual((await get()).json(), snapshot.json())
 })
 
-test("default and fixed filter values are hidden from AI and restored only on their original bindings", () => {
+test("a shared page default is hidden once and cannot move, while authorized SQL definition parameters stay intact", () => {
     const document = workspaceDocumentSchema.parse(countDocument(randomUUID(), "threshold-alert", { threshold: 10 }))
     const { current, values } = redactFilters(document)
     assert.ok(current && current.version === 2)
-    assert.equal(values.size, 2)
-    assert.ok(!JSON.stringify(current).includes(fixedStatus))
+    assert.equal(values.size, 1)
+    assert.deepEqual(current.queries[0]?.parameters, { excluded: fixedStatus })
+    assert.doesNotMatch(JSON.stringify(current.components), /sample-fixed-status|sample-initial-status/)
     assert.ok(!JSON.stringify(current).includes(initialStatus))
     assert.deepEqual(restoreFilters(current, values), document)
 

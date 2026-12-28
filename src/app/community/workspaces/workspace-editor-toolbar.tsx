@@ -167,7 +167,7 @@ export function WorkspaceEditorToolbar(props: ToolbarProps) {
                 <ToolbarTitle {...props} />
                 {!using && !editingTitle && apiEditor}
                 {!using && draft && !!draft.components.length && !editingTitle && (
-                    <WorkspaceLayoutEditor document={draft} onApply={onLayoutChange} target={props.editTarget} sourceNames={sourceNames} />
+                    <WorkspaceLayoutEditor document={draft} onApply={onLayoutChange} target={props.editTarget} />
                 )}
                 {!using && hasSavedVersion && !dirty && !editingTitle && (
                     <WorkspaceHistoryControls

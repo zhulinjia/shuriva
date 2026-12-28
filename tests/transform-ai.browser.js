@@ -12,18 +12,28 @@ async function setup(page, api, headers) {
     const login = await page.request.post(api + "/auth/login", { headers, data: { username: "admin", password: "shuriva" } })
     assert.ok(login.ok())
     const [source] = await (await page.request.get(api + "/datasources")).json()
-    const path = api + "/datasources/" + source.id
-    const { preferences } = await (await page.request.get(path + "/schema")).json()
-    const enabled = await page.request.put(path + "/metadata", { headers, data: {
-        ...preferences, aiScope: { mode: "all", tables: [] },
-    } })
-    assert.ok(enabled.ok())
     const created = await page.request.post(api + "/workspaces", { headers, data: {
         title: "助手脚本验收", version: 2,
         queries: [
-            { id: "q", table: "records", fields: ["id", "name", "status"], datasourceId: source.id, orderBy: { field: "id", direction: "asc" } },
-            { id: "trend", table: "orders", datasourceId: source.id, fields: ["period", "total"], groupBy: ["period"],
-                timeBucket: { field: "placed_day", as: "period", unit: "day" }, aggregates: [{ field: "id", fn: "count", as: "total" }] },
+            {
+                id: "q",
+                table: "records",
+                fields: ["id", "name", "status"],
+                datasourceId: source.id,
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, name, status FROM records ORDER BY id ASC",
+                identity: "id",
+            },
+            {
+                id: "trend",
+                table: "orders",
+                datasourceId: source.id,
+                fields: ["period", "total"],
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT DATE(placed_day) AS period, COUNT(id) AS total FROM orders GROUP BY DATE(placed_day)",
+                timeAxis: { field: "placed_day", as: "period", unit: "day" },
+                annotations: { measures: [{ field: "id", fn: "count", as: "total" }], dimensions: ["period"] },
+            },
         ],
         components: [
             { id: "list", title: "验收列表", type: "table", queryId: "q" },

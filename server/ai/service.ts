@@ -1,37 +1,46 @@
+import { mergeProgress, type WorkspaceMemoryService } from "./workspace-memory.js"
+import { memoryTools } from "./tools/workspace-memory.js"
+import { hasRemainingTasks } from "../../shared/schemas/task-progress.js"
+import { deliveredProgress, withholdProgress } from "./task-delivery.js"
+import { FieldInspections } from "./field-inspections.js"
+import { turnActivity } from "./activity.js"
+import { conversationTools } from "./tools/conversation.js"
+import { prepareScope, type PreparedScope } from "./turn-scope.js"
+import { isApiEngine } from "../../shared/schemas/datasource.js"
+import { modelContext, modelHistory } from "./turn-context.js"
 import { assertNoTransformCreate } from "../workspaces/transform-policy.js"
 import { localDay } from "../../shared/calendar-days.js"
 import { createTransformPlan } from "./transform-plan.js"
 import { describeStatement } from "./tools/propose-sql.js"
 import type { TransformTickets } from "./transform-tickets.js"
-import { displayScope } from "./display-scope.js"
-import { planningContext } from "./planning-context.js"
-import { fitSubviewContext } from "./subview-plan.js"
 import { TurnBudget } from "./model-budget.js"
 import { defaultAssistantLimits, type AssistantLimits } from "./assistant-limits.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
 import { createHash } from "node:crypto"
-import type { AssistantBlock, AssistantTurn } from "../../shared/schemas/assistant-turn.js"
+import { taskBlocker, type AssistantBlock, type AssistantTurn } from "../../shared/schemas/assistant-turn.js"
 import { WORKSPACE_DOCUMENT_VERSION, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
-import { isApiEngine } from "../../shared/schemas/datasource.js"
-import { rootBindings } from "./binding-evidence.js"
-import { describeDataset } from "./tools/describe-dataset.js"
-import { Candidates, describeForModel, prepareEditor, validateEditor } from "./candidates.js"
+import { Candidates } from "./candidates.js"
+import { workspaceDescription } from "./candidate-editor.js"
 import { AssistantEvidence } from "./evidence.js"
-import { EvidenceReferences } from "./evidence-references.js"
+import { DialogueReferences } from "./dialogue-references.js"
 import { openDialogue, readDialogue, type Dialogue } from "./dialogue.js"
 import type { WorkspaceDraftDiagnostic } from "./draft-validation.js"
-import { matchesSavedSql, restoreTarget, targetCapabilities } from "./targeted-edit.js"
+import { restoreTarget } from "./targeted-edit.js"
 import { aiFailure, cancellationFailure } from "./failure.js"
-import { prepareSources, savedSqlKey, type GenerationSources } from "./generation-sources.js"
-import { toolRecorder, toolVersion } from "./trace-events.js"
-import { runTurn, type TurnOptions } from "./turn-loop.js"
+import type { GenerationSources } from "./generation-sources.js"
+import { timedRead, toolRecorder, toolVersion, traceFailure } from "./trace-events.js"
+import { runTurn } from "./turn-loop.js"
+import { TurnFailures } from "./turn-failures.js"
+import type { Turn, TurnOptions } from "./turn-state.js"
 import type { WorkspaceModel } from "./workspace-model.js"
 import { WorkspaceTools, type RegisteredTool } from "./workspace-tools.js"
 
-export type { TurnOptions } from "./turn-loop.js"
+export type { TurnOptions } from "./turn-state.js"
 
 type AssistantDependencies = {
+    memory?: WorkspaceMemoryService
+    dialogues?: DialogueReferences
     limits?: AssistantLimits
     catalog?: ReadActionCatalog
     transformTickets?: Pick<TransformTickets, "available" | "issue">
@@ -48,10 +57,30 @@ function taskKey(input: AssistantTurn, session: string, evidence: AssistantEvide
     const continuation = evidence.identity(session, input.continuation)
     const datasourceIds = [...new Set(input.datasourceIds)].sort()
     return createHash("sha256").update(JSON.stringify({
-        session, instruction: instruction.trim(), surface, datasourceIds, aiModel, tableTarget: input.tableTarget,
+        session, resumeTask: input.resumeTask, conversation: input.conversationId, focus: input.focus, instruction: instruction.trim(), surface, datasourceIds, aiModel, tableTarget: input.tableTarget,
         editor: editor && { ...editor, localRevision: undefined }, continuation,
-        dialogue: prior?.turns, interrupted: prior?.interrupted,
+        dialogue: prior?.turns, events: input.events, consultation: input.consultation,
     })).digest("hex")
+}
+
+function checkedProgress(turn: Turn, result: AssistantBlock[], saved?: WorkspaceDocument) {
+    const resumed = turn.resumed
+    let taskProgress = deliveredProgress(turn, result)
+    const allOrNothing = !!(resumed?.allOrNothing || turn.delivery?.allOrNothing)
+    const draft = result.find(block => block.kind === "draft")
+    const merged = resumed && taskProgress && draft?.mode === "edit"
+        ? mergeProgress(resumed, taskProgress, saved, draft.document) : undefined
+    if (merged) taskProgress = merged.progress
+    if (allOrNothing && result.some(block => block.kind === "draft") &&
+        (!taskProgress || taskProgress.interrupted || taskProgress.items.some(i => i.status !== "completed"))) {
+        result = [{ kind: "question", text: "尚未核实全部必要条件，已按要求暂缓交付。请补充缺少的条件或调整范围。", options: [] }]
+        taskProgress = withholdProgress(turn, taskProgress)
+    }
+    const ready = result.find(block => block.kind === "draft")
+
+    const retain = !!(ready && taskProgress && (resumed || taskProgress.items.length > 1 ||
+        hasRemainingTasks(taskProgress) || taskProgress.items.some(item => item.status === "paused")))
+    return { result, ready, merged, taskProgress, allOrNothing, retain }
 }
 
 export class WorkspaceAssistant {
@@ -59,11 +88,12 @@ export class WorkspaceAssistant {
     readonly #selectModel: SelectModel
     readonly #active = new Set<string>()
     readonly #evidence: AssistantEvidence
-    readonly #dialogues = new EvidenceReferences()
+    readonly #dialogues: DialogueReferences
     readonly #dependencies: AssistantDependencies
 
     constructor(sources: GenerationSources, selectModel: SelectModel, dependencies: AssistantDependencies = {}) {
         this.#dependencies = dependencies
+        this.#dialogues = dependencies.dialogues ?? new DialogueReferences()
         this.#sources = sources
         this.#selectModel = selectModel
         this.#evidence = new AssistantEvidence(sources, dependencies.catalog)
@@ -86,8 +116,9 @@ export class WorkspaceAssistant {
     }
 
     async turn(input: AssistantTurn, options: TurnOptions): Promise<AssistantBlock[]> {
-        if (!input.datasourceIds.length) throw new ServiceError("invalid_input", "请至少选择一个数据源。")
-        const prior = readDialogue(this.#dialogues, options.session, input)
+        if (!input.consultation && !input.datasourceIds.length) throw new ServiceError("invalid_input", "请至少选择一个数据源。")
+        const prior = readDialogue(this.#dialogues, options.session, input, options.record)
+        if (input.dialogueRef && !prior) throw aiFailure("ai_dialogue_unavailable")
         if (input.resumeTable) {
             if (!prior?.tableTarget || prior.tableTarget.sourceId !== input.datasourceIds[0]) throw aiFailure("ai_source_scope_changed")
             input = { ...input, tableTarget: prior.tableTarget, resumeTable: undefined }
@@ -109,9 +140,11 @@ export class WorkspaceAssistant {
         }
     }
 
-    private async run(input: AssistantTurn, options: TurnOptions, signal: AbortSignal, budget: TurnBudget, prior?: Dialogue) {
+    private async run(input: AssistantTurn, options: TurnOptions, signal: AbortSignal, budget: TurnBudget, prior?: Dialogue): Promise<AssistantBlock[]> {
         const { usage, deadline } = budget
         const { session, onStage } = options
+        const activity = turnActivity(options.record)
+        options = { ...options, record: activity.write }
         const assertCurrent = () => {
             options.assertCurrent()
             this.#dependencies.assertVersions?.(input)
@@ -126,55 +159,133 @@ export class WorkspaceAssistant {
         const model = this.#selectModel(input.aiModel)
         if (model.modelId) options.onModel?.(model.modelId)
         onStage?.("sources")
-        const prepared = await prepareScope(input, session, signal, this.#sources, this.#evidence, this.#dependencies.catalog, saved)
-        const { scope, editor, pendingDisplay, rebind } = prepared
+        const prepared = await timedRead(options.record, "sources", () =>
+            prepareScope(input, session, signal, this.#sources, this.#evidence, this.#dependencies.catalog))
+        const { scope, editor, rebind } = prepared
+        const memory = this.#dependencies.memory?.open(input, saved, prepared, prior?.tasks?.link)
+        if (prior?.tasks?.link && !memory?.allowReminder && !input.consultation) prior = { ...prior, tasks: undefined }
+        if (input.resumeTask && !memory?.task) throw aiFailure("ai_dialogue_unavailable")
+        scope.traceRead = (phase, read) => timedRead(options.record, phase, read)
         const check = () => {
             signal.throwIfAborted()
             if (performance.now() >= deadline) throw aiFailure("ai_timeout")
             assertCurrent()
             scope.assertScopeCurrent()
+            memory?.check()
         }
-        // A previous goal supplies conversational context, never permission to release protected values.
         const today = localDay(new Date())
-        const dialogue = openDialogue(this.#dialogues, session, input, scope, prior)
+        const ruleVersions = memory?.view?.rules.filter(r => r.status === "confirmed").map(r => [r.id, r.revision])
+        const rules = ruleVersions?.length ? createHash("sha256").update(JSON.stringify(ruleVersions)).digest("hex") : undefined
+        const dialogue = openDialogue(this.#dialogues, session, input, scope, prior,
+            saved, editor.protectedDraft.current, prepared.standaloneOnly, prepared.displayAnchor(), rules)
+        const { pendingDisplay } = dialogue
         const candidates = new Candidates(editor, scope, {
-            instruction: input.instruction,
             filterApproval: prepared.filterApproval,
-        })
-        const { tools, continuingEdit } = this.createTools(input, options, signal, candidates, prepared, budget)
-        const { context, planning, focusedOwner, displayRefs } = modelContext(input, prepared, model, continuingEdit(), today, dialogue, budget.planBytes)
+        }, activity.describe)
+        const resumed = memory?.task
+        if (resumed) {
+            dialogue.context.taskRevision = resumed.revision
+            dialogue.context.taskProgress = resumed.progress
+            dialogue.context.taskProgressNeedsReview = resumed.needsReview.length ? true : undefined
+        }
+        const history = modelHistory(dialogue.context, budget.planBytes)
+        const limit = Math.min(budget.limits.toolOutputBytes, Math.floor(budget.planBytes / 3))
+        const historyTools = input.consultation ? [] : conversationTools(dialogue, limit, !!history.taskProgressPage)
+        const longTerm = memoryTools(input, scope, memory, limit)
+        historyTools.push(...longTerm.tools)
+        Object.assign(history, longTerm.context)
+        const { tools, continuingEdit, inspections } = this.createTools(input, options, signal, candidates, prepared, budget, historyTools)
+        const { context, planning, displayRefs } = modelContext(input, prepared, continuingEdit(), today,
+            { ...dialogue, context: history }, budget.planBytes, activity.describe)
         options.record?.({
             kind: "context", sources: context.sources.length,
+            ...(resumed && { resumed: true, completed: resumed.progress.items.filter(i => i.status === "completed").length }),
+            ...(longTerm.context?.workspaceRules && { rules: longTerm.context.workspaceRules.total }),
             tables: scope.toolSources().reduce((sum, source) => sum + source.tables.length, 0),
             components: editor.protectedDraft.current?.components.length ?? 0,
-            recent: planning?.recentEdits?.length ?? 0,
-            goal: !!context.goal, previous: !!(context.previousInstruction || context.dialogue), clarification: !!(context.clarification || context.question),
+            recent: planning?.recentEdits?.length || (planning?.lastSavedEdit ? 1 : 0),
+            goal: !!context.dialogue?.some(t => t.user), previous: !!context.dialogue, clarification: !!context.question,
             selected: !!context.selection, toolsVersion: toolVersion(tools.tools),
         })
         const tickets = this.#dependencies.transformTickets
-        const candidatePlan = planning && tickets && !pendingDisplay && !rebind.length ? createTransformPlan({
+        const candidatePlan = planning && tickets && !rebind.length ? createTransformPlan({
             tickets, scope, model, signal, check, budget, input, options, deadline,
             selectModel: this.#selectModel, assertRevision: this.#dependencies.assertTransformRevision,
         }) : undefined
         const expanded = candidatePlan && { ...planning, transformTargets: candidatePlan.targets }
         const transformPlan = expanded && Buffer.byteLength(JSON.stringify(expanded)) <= budget.planBytes ? candidatePlan : undefined
         let rejected: WorkspaceDraftDiagnostic[] | undefined
-        const blocks = await runTurn({
-            planning: transformPlan ? expanded : planning, focusedOwner, targetId: editor.projection?.component.id,
-            transformPlan, displayRefs, pendingDisplay,
-            model, tools, context, scope, candidates, evidence: this.#evidence, signal, deadline, usage, budget, check, lastRejection: () => rejected,
-            options: { ...options, onDraftRejected(issues, rule) {
+        const turn: Turn = {
+            failures: new TurnFailures(),
+            priorTaskProgress: dialogue.context.taskProgress, resumed,
+            planning: transformPlan ? expanded : candidatePlan ? { ...planning, transformTargetsUnavailable: "目标目录超过本轮容量，请缩小组件范围后重试。" } : planning,
+            targetId: editor.projection?.component.id,
+            transformPlan, displayRefs, pendingDisplay, inspections,
+            model, tools, context: inspections?.directory.length ? { ...context, inspectionTargets: inspections.directory } : context, scope, candidates, evidence: this.#evidence, signal, deadline, usage, budget, check,
+            options: { ...options, onDraftRejected(issues, rule, detail) {
                 rejected = [...issues]
-                options.onDraftRejected?.(issues, rule)
+                options.onDraftRejected?.(issues, rule, detail)
             } },
+        }
+        let blocks: AssistantBlock[]
+        try {
+            if (prepared.declinedFilter) {
+                check()
+                blocks = [{ kind: "text", refs: [], text: "已保留原筛选条件，本次没有应用修改。" }]
+            } else blocks = await runTurn(turn)
+        } catch (error) {
+            if (!signal.aborted || signal.reason?.name === "TimeoutError") {
+                options.onDialogue?.(dialogue.finish([], rejected, {
+                    error: traceFailure(error), issue: turn.failures.primary?.code, activity: activity.items, privateContext: !!turn.privateContext || !!turn.privateTask,
+                }))
+            }
+            throw error
+        } finally {
+            options.onActivity?.(activity.items)
+        }
+        if (turn.privateContext || turn.privateTask) {
+            for (const block of blocks) {
+                if (block.kind === "question" || block.kind === "text") block.privateContext = true
+            }
+        }
+        const delivered = this.deliver(blocks, input, session, prepared, candidates, continuingEdit)
+        const { result, ready, merged, taskProgress, allOrNothing, retain } = checkedProgress(turn, delivered, saved)
+        if (ready && inspections?.dictionaries.pending) {
+            await scope.assertStructureCurrent(signal)
+            await inspections.commit(ready.document, signal, check)
+            check()
+        }
+        memory?.check()
+        const allowed = !turn.privateContext && !turn.privateTask && !inspections?.active && !inspections?.dictionaries.proposal
+        const taskReceipt = allowed && ready && taskProgress && retain
+            ? memory?.issue(session, ready.mode, ready.document, taskProgress, allOrNothing, merged) : undefined
+        const ruleProposal = allowed ? longTerm.proposal?.() : undefined
+        const blocker = taskBlocker(result)
+        const reference = dialogue.finish(result, blocker ? rejected : undefined, {
+            activity: activity.items, privateContext: !!turn.privateContext || !!turn.privateTask, taskProgress, taskLink: memory?.taskLink,
+            publicTaskProgress: turn.privateContext ? turn.publicTaskProgress : undefined,
+            issue: blocker ? turn.failures.primary?.code : undefined,
+            display: candidates.displayQuestion && { anchor: prepared.displayAnchor(), ...candidates.displayQuestion },
         })
-        const result = this.deliver(blocks, input, session, prepared, candidates, continuingEdit)
-        options.onDialogue?.(dialogue.finish(result, rejected, candidates.task.continuation))
+        options.onDialogue?.(reference)
+        options.onTranscript?.(dialogue.transcript)
+        const notices = [...scope.warnings]
+        if (memory && retain && !taskReceipt)
+            notices.push("当前任务含受限内容或来源范围尚未核实，本轮进度无法随工作台保存。")
+        if (prepared.standaloneOnly) notices.push("当前范围无法核实工作台的全部查询。本轮仅支持独立查询，不能修改工作台。请核对所选数据源、读取权限和接口授权。")
+        const partial = !!notices.length
+        const review = resumed?.needsReview.length || dialogue.reviewEdit || turn.recovery || (taskProgress && hasRemainingTasks(taskProgress)) || turn.checkpoint
+        options.onFeedback?.({
+            ...(taskReceipt && { taskReceipt }), ...(ruleProposal && { ruleProposal }),
+            ...(inspections?.dictionaries.proposal && { dictionaryProposal: inspections.dictionaries.proposal }),
+            action: blocker === "turn_limit" ? "narrow" : "none", ...(partial && { partial: true }), notices, ...(taskProgress && { taskProgress }),
+            ...(review && result.some(block => block.kind === "draft" && block.mode === "edit") && { reviewEdit: true }),
+        })
         return result
     }
 
-    private createTools(input: AssistantTurn, options: TurnOptions, signal: AbortSignal, candidates: Candidates, prepared: PreparedScope, budget: TurnBudget) {
-        const { editor, scope, optionsForModel } = prepared
+    private createTools(input: AssistantTurn, options: TurnOptions, signal: AbortSignal, candidates: Candidates, prepared: PreparedScope, budget: TurnBudget, history: RegisteredTool[]) {
+        const { editor, scope, optionsForModel, standaloneOnly } = prepared
         const { count, protectedDraft } = editor
         // A table choice limits metadata access, not the destination of an edit.
         const canInsert = !!editor.remainder
@@ -182,48 +293,47 @@ export class WorkspaceAssistant {
         const actionOnly = !!protectedDraft.current?.apiActions?.length &&
             !protectedDraft.current.queries.length && input.surface === "edit"
         let continuingEdit = input.surface === "edit" && optionsForModel?.editing === true
-        const tools = new WorkspaceTools({
-            budget,
+        const creating = input.surface === "create" && !input.editor && !scope.target?.componentQuery
+        const inspections = !scope.canInspect || (!editor.original && !creating) || standaloneOnly || input.consultation || count || canInsert || prepared.rebind.length ? undefined :
+            new FieldInspections(scope, editor.original, input.editor?.document, Math.floor(budget.planBytes / 4))
+        const tools: WorkspaceTools = new WorkspaceTools({
+            budget, standaloneOnly, componentOnly: !!editor.projection, partialEdit: canInsert && !!protectedDraft.current,
             appendTo: () => candidates.task.appendTarget(candidates.editPlan),
-            task: candidates.task,
-            visibleQueries: !count && !canInsert && protectedDraft.current ? rootBindings(protectedDraft.current).queries : undefined,
+            consultation: input.consultation, history,
             selectedSourceId: scope.target?.sourceId ?? (input.datasourceIds.length === 1 ? input.datasourceIds[0] : undefined),
             target: count ? "count" : canInsert ? "insert" : protectedDraft.current ? "edit" : "new",
-            describeSql: !editor.projection && [...scope.bindings.values()].some(source => !isApiEngine(source.engine)) ? (id, sql) =>
-                describeStatement(candidates.evidence.project(scope.bindings), id, sql) : undefined,
+            describeSql: !editor.projection && [...scope.bindings.values()].some(source => !isApiEngine(source.engine)) ? (id, sql, parameters) =>
+                describeStatement(candidates.evidence.project(scope.bindings), id, sql, parameters) : undefined,
             sources: scope.toolSources(),
             apiActions,
             recordApiAction: (id, op, revision) => candidates.evidence.recordApiAction(id, op, revision),
             getDataset: (id, table) => scope.getDataset(id, table),
+            inspectionTarget: inspections?.creation ? (id, table, field) => inspections.sourceRef(id, table, field) : undefined,
             recordAction: (action) => candidates.evidence.recordAction(action),
             recordPage: (...page) => candidates.evidence.recordPage(...page),
             observedColumns: count || !scope.bindings.size ? undefined : (id, table) => candidates.evidence.observedColumns(id, table),
-            describeWorkspace: protectedDraft.current ? () => {
-                const visible = describeForModel(protectedDraft.current)
-                if (!count) return visible
-                const { datasourceId, table, lookup } = count.query
-                return { component: visible.components[0], query: visible.queries[0],
-                    lookupTarget: scope.targetSource(datasourceId, table, lookup).lookupTarget }
-            }
+            describeWorkspace: protectedDraft.current ? (queryId?: string) =>
+                workspaceDescription(protectedDraft.current, !!count, budget.limits.toolOutputBytes, queryId)
                 : canInsert ? () => ({ version: WORKSPACE_DOCUMENT_VERSION, queries: [], components: [], insertionOnly: true }) : undefined,
-            propose: scope.bindings.size || apiActions.length || actionOnly ? (proposal) => {
+            propose: !standaloneOnly && (scope.bindings.size || apiActions.length || actionOnly) ? (proposal, staged) => {
                 continuingEdit = proposal.mode !== "create"
-                return candidates.propose(proposal)
+                return candidates.propose(proposal, inspections, staged)
             } : undefined,
             signal,
             onEvent: options.onToolEvent,
-            trace: options.record && toolRecorder(options.record),
-        }, this.#dependencies.extensions)
-        return { tools, continuingEdit: () => continuingEdit }
+            trace: options.record && toolRecorder(options.record, () => tools.tools.propose_workspace,
+                id => protectedDraft.current?.components.find(c => c.id === id)?.type),
+        }, [...inspections?.tools() ?? [], ...this.#dependencies.extensions ?? []])
+        return { tools, inspections, continuingEdit: () => continuingEdit }
     }
 
     private deliver(blocks: AssistantBlock[], input: AssistantTurn, session: string, prepared: PreparedScope,
         candidates: Candidates, continuingEdit: () => boolean): AssistantBlock[] {
-        const { scope, templates, displayAnchor, editor, pendingDisplay } = prepared
+        const { scope, templates, editor } = prepared
         if (editor.projection) {
             const draft = blocks.find(block => block.kind === "draft")
             if (draft) {
-                const result = restoreTarget(editor.projection, draft)
+                const result = restoreTarget(editor.projection, draft, candidates.editPlan)
                 if (result.kind !== "draft") blocks = [result]
                 else draft.document = result.document
             }
@@ -240,124 +350,23 @@ export class WorkspaceAssistant {
                 delete block.document.sqlActions
                 if (block.mode === "edit" && templates) block.document.sqlActions = templates
             }
-            if (block.kind === "sql" && input.editor?.kind === "saved") {
+            if (block.kind === "sql" && !prepared.standaloneOnly && input.editor?.kind === "saved") {
                 block.workspace = { id: input.editor.workspaceId, revision: input.editor.revision }
             }
             if (block.kind === "question") {
-                const next = candidates.displayQuestion ? { anchor: displayAnchor(), ...candidates.displayQuestion } : pendingDisplay
-                if (next) block.privateContext = true
+                if (candidates.displayQuestion) block.privateContext = true
                 const question = block.privateContext ? undefined : block.text
-                const filter = candidates.filterQuestion && !next
+                const filter = candidates.filterQuestion && !block.privateContext
                     ? { anchor: prepared.filterAnchor(), digest: candidates.filterQuestion, previous: prepared.filterApproval } : undefined
-                block.choicesRef = this.#evidence.bindChoices(session, block.options, scope, question, continuingEdit(), next, filter)
+                for (const option of block.options) if (option.ref) {
+                    const target = this.#evidence.resolve(session, option.ref, new Set(input.datasourceIds)).target
+                    if (target) option.focus = { sourceId: target.sourceId, tableName: target.tableName }
+                }
+                if (block.options.length) block.choicesRef = this.#evidence.bindChoices(session, block.options, scope, question, continuingEdit(), filter,
+                    input.editor?.targetComponentId, input.conversationId, input.editor?.kind === "saved" ? input.editor.workspaceId : undefined)
             }
-            if (block.kind === "text" && (candidates.displayQuestion || pendingDisplay)) block.privateContext = true
+            if (block.kind === "text" && candidates.displayQuestion) block.privateContext = true
         }
         return blocks
     }
-}
-
-type PreparedScope = Awaited<ReturnType<typeof prepareScope>>
-
-async function prepareScope(input: AssistantTurn, session: string, signal: AbortSignal, sources: GenerationSources,
-        evidence: AssistantEvidence, catalog?: ReadActionCatalog, saved?: WorkspaceDocument) {
-    const ids = new Set(input.datasourceIds)
-    const { objectRef, pageRef, choices, choicesRef } = input.continuation ?? {}
-    const selection = objectRef ? evidence.resolve(session, objectRef, ids)
-        : pageRef ? evidence.resolve(session, pageRef, ids, "page") : undefined
-    // A table picked in the structure browser narrows access. Authorize it against
-    // the current AI projection in prepareSources before constructing any model context.
-    const selectedTable = selection?.target ?? input.tableTarget
-    // Saved mutation templates are inert admin settings, never assistant input or editable by a model.
-    const current = input.editor?.document
-    const templates = current?.sqlActions
-    const scopedEditor = input.editor && current && templates ?
-        { ...input.editor, document: { ...current, sqlActions: undefined } } : input.editor
-    const editor = prepareEditor(scopedEditor, selectedTable)
-    const query = editor.projection?.query
-    const target = query ? { sourceId: query.datasourceId, tableName: query.table, lookup: query.lookup,
-        ...(editor.projection && matchesSavedSql(editor.projection, saved) && { sqlKey: savedSqlKey(query) }) }
-        : selectedTable
-    const scope = await prepareSources(sources, ids, signal, target, catalog)
-    if (selection) evidence.assertCurrent(scope, selection)
-    const optionsForModel = choices && choicesRef
-        ? evidence.resolveChoices(session, choicesRef, choices, ids, scope) : undefined
-    const rebind = validateEditor(editor, scope)
-    const displayAnchor = () => createHash("sha256").update(JSON.stringify({
-        editor: input.editor, model: input.aiModel, selectedTable,
-    })).digest("hex")
-    const pendingDisplay = optionsForModel?.display
-    if (pendingDisplay && pendingDisplay.anchor !== displayAnchor()) throw aiFailure("ai_source_scope_changed")
-    // Only a choice issued by our filter validator can confirm that exact change.
-    // A model-authored option, an old goal or ordinary free text conveys no authority.
-    const filterAnchor = () => createHash("sha256").update(JSON.stringify([displayAnchor(), input.conversationId])).digest("base64url")
-    const pending = optionsForModel?.filter
-    if (pending && pending.anchor !== filterAnchor()) throw aiFailure("ai_source_scope_changed")
-    const filterApproval = pending && choices?.[0]?.label === input.instruction
-        ? [...(pending.previous ?? []), pending.digest] : undefined
-    const history = pendingDisplay ? undefined : input.continuation
-    return { editor, scope, selectedTable, selection, optionsForModel, rebind, displayAnchor, pendingDisplay, history, templates, filterAnchor, filterApproval }
-}
-
-function modelContext(input: AssistantTurn, prepared: PreparedScope, model: WorkspaceModel, continuingEdit: boolean,
-    today: string, dialogue: ReturnType<typeof openDialogue>, planBytes: number) {
-    const { history, editor, selection, selectedTable, pendingDisplay, scope, rebind, optionsForModel } = prepared
-    const { protectedDraft, count } = editor
-    const partial = pendingDisplay?.partial
-    const canInsert = !!editor.remainder
-    const display = displayScope(count ? undefined : editor.original, history, input.editor?.document)
-    const previous = display.project(history?.previousInstruction)
-    const savedAt = previous?.lastIndexOf("\n上次实际保存：") ?? -1
-    const targets = scope.toolSources()
-    const [year, month, day] = today.split("-").map(Number)
-    const context = {
-        calendar: { year, month, day },
-        instruction: input.instruction, surface: input.surface, goal: display.project(history?.goal),
-        clarification: display.project(history?.clarification),
-        previousInstruction: !input.dialogueRef ? previous :
-            dialogue.context.dialogue && savedAt >= 0 ? previous?.slice(savedAt + 1) : undefined,
-        question: display.project(optionsForModel?.question) ?? (!pendingDisplay ? dialogue.question : undefined),
-        ...(!pendingDisplay && dialogue.context),
-        ...(continuingEdit && { continuingEdit: true }),
-        choices: optionsForModel?.options.length && optionsForModel.options.every((opt) => display.project(opt.label))
-            ? optionsForModel.options : undefined,
-        sources: scope.scopeSummary(), ...(input.datasourceIds.length === 1 && targets.length === 1 && targets[0]?.tables.length === 1 && { uniqueDataset: true }),
-        warnings: scope.modelWarnings, current: !!protectedDraft.current || canInsert,
-        restrictedEdit: !!editor.remainder,
-        ...(canInsert && { insertion: { placements: ["start", "end"], newQueriesOnly: true } }),
-        ...(rebind.length && { rebind }),
-        targetComponentId: input.editor?.targetComponentId, componentScope: editor.projection?.context,
-        selection: selectedTable, page: selection?.page,
-    }
-    const visible = protectedDraft.current
-    // Give the planner the meaning of fields already projected in a single
-    // visible table. This does not register execution evidence or expose rows.
-    const boundColumns = () => {
-        if (!visible || editor.projection || selection || pendingDisplay || editor.remainder) return
-        const { queries } = rootBindings(visible)
-        const first = queries[0]
-        if (!first || queries.some(q => q.sql || q.lookup || q.api ||
-            q.datasourceId !== first.datasourceId || q.table !== first.table)) return
-        const page = describeDataset.execute({ sourceId: first.datasourceId, tableName: first.table },
-            { getDataset: (id, name) => scope.getDataset(id, name) })
-        if (!page.ok || page.data.api) return
-        const selected = new Set(queries.flatMap(q => q.fields))
-        const columns = page.data.columns.filter(c => selected.has(c.name) && !c.capabilities?.masked &&
-            c.capabilities?.read !== false && c.description).map(({ name, type, description }) => ({ name, type, description }))
-        if (columns.length && Buffer.byteLength(JSON.stringify(columns)) <= planBytes / 8) return columns
-    }
-    const planning = model.planEdit && visible && !count && !editor.remainder ? {
-        ...planningContext(visible, selection || editor.projection ? undefined : input.editor),
-        boundColumns: boundColumns(),
-        componentScope: editor.projection?.context,
-        purpose: "edit_plan", calendar: context.calendar, instruction: context.instruction, goal: context.goal, clarification: context.clarification,
-        displayRules: display.displayRules,
-        pendingDisplay: partial && { targetId: partial.targetId, field: partial.field, missing: partial.conditions ? "result" : "conditions" },
-        previousInstruction: context.previousInstruction, question: context.question,
-        dialogue: context.dialogue, pendingTask: context.pendingTask, previousFailure: context.previousFailure,
-    } : undefined
-    const focus = planning?.focus
-    if (planning && editor.projection) planning.capabilities = targetCapabilities(editor.projection, planning.capabilities)
-    if (planning) fitSubviewContext(planning, focus?.ownerId, planBytes)
-    return { context, planning, displayRefs: display.refs, focusedOwner: focus?.ownerId }
 }

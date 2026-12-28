@@ -16,23 +16,10 @@ function replaceSeries(component: Chart, series: Changes["series"]) {
     } else delete component.series
 }
 
-// Adding or removing a dimension changes the query, so its other consumers must be protected.
+// A display change can only bind an existing output. New projections need an explicit query.replace.
 function updateDimension(draft: WorkspaceDocument, component: Chart, splitBy: string | null) {
     const query = draft.queries.find((q) => q.id === component.queryId)
-    if (!query?.groupBy?.includes(component.xField)) return false
-    const prior = component.splitBy
-    if (prior || (splitBy && !query.groupBy.includes(splitBy))) {
-        if (draft.components.some((item) => item !== component && item.type !== "placeholder" &&
-            item.queryId === component.queryId)) return false
-        if (prior) {
-            query.groupBy = query.groupBy.filter((field) => field !== prior)
-            query.fields = query.fields.filter((field) => field !== prior)
-        }
-        if (splitBy && !query.groupBy.includes(splitBy)) {
-            query.groupBy.push(splitBy)
-            query.fields.push(splitBy)
-        }
-    }
+    if (!query || (splitBy && !query.fields.includes(splitBy))) return false
     if (splitBy) component.splitBy = splitBy
     else delete component.splitBy
     return true

@@ -15,14 +15,13 @@ export function describeCompiledQuery(engine: DatasourceEngine, query: Workspace
     } : undefined
     const features: QueryDetails["features"] = []
     if (query.sql) features.push("custom")
-    if (query.aggregates?.length || query.groupBy?.length) features.push("group")
-    if (query.distinct) features.push("distinct")
-    if (query.filters.length || query.having?.length || table?.search || table?.where || options.chart?.range || options.period) features.push("filters")
+    if (query.annotations?.measures?.length || query.annotations?.dimensions?.length) features.push("group")
+    if (query.annotations?.unique) features.push("distinct")
+    if (query.filters.length || table?.search || table?.where || options.chart?.range || options.period) features.push("filters")
     if (page && (query.orderBy || table?.sorts?.length)) features.push("sort")
     if (options.link) features.push("link")
     if (options.parent) features.push("related")
     if (options.rowIdentity) features.push("selection")
-    if (query.lookup) features.push("lookup")
     return queryDetailsSchema.parse({
         datasourceId: query.datasourceId, engine, table: query.table, mode, page,
         sql: visible ? compiled.sql : null, features: visible ? features : [],

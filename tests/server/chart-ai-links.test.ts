@@ -3,10 +3,10 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { matchesPlan } from "../../server/ai/edit-result.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { mergeInsertion } from "../../server/workspaces/editing/insertion.js"
-import { editPlanSchema } from "../../server/ai/schemas/edit-plan.js"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
+import { fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { planningCapabilities } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { assertClarification, scriptedTurn, assistantInput, scriptedDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
@@ -15,16 +15,29 @@ const id = randomUUID()
 const source = {
     getPublic: () => ({ id, name: "test", engine: "sqlite" as const }),
     isScopeCurrent: () => true,
-    describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+    prepareRead: fixturePrepareRead,
+    describe: async () => fixtureSchema({
+        warnings: [],
         tables: [{ name: "data", columns: [{ name: "city", type: "TEXT" }, { name: "amount", type: "INTEGER" }] }],
     }),
 }
 const grouped = {
-    id: "q", datasourceId: id, table: "data", fields: ["city", "total"], groupBy: ["city"],
-    aggregates: [{ field: "amount", fn: "sum", as: "total" }],
+    id: "q",
+    datasourceId: id,
+    table: "data",
+    fields: ["city", "total"],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT city, SUM(amount) AS total FROM data GROUP BY city",
+    annotations: { measures: [{ field: "amount", fn: "sum", as: "total" }], dimensions: ["city"] },
 }
-const rows = { id: "rows", datasourceId: id, table: "data", fields: ["city", "amount"] }
+const rows = {
+    id: "rows",
+    datasourceId: id,
+    table: "data",
+    fields: ["city", "amount"],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT city, amount FROM data",
+}
 const chart = { id: "sales", title: "地区销售", type: "chart", chartType: "bar", queryId: "q", xField: "city", yField: "total",
     appearance: { grid: false, xTitle: "private-caption" }, analysis: { summary: true } }
 const table = { id: "list", type: "table", title: "明细", queryId: "rows" }
@@ -62,7 +75,7 @@ test("the model cannot add chart targets through creation or an incremental plan
 test("row details are confined to their parent without changing either chart", async () => {
     const keyed = { ...source, describe: async () => ({
         ...await source.describe(),
-        tables: [{ name: "data", columns: [{ name: "city", type: "TEXT", primaryKeyPosition: 1 }, { name: "amount", type: "INTEGER" }] }],
+        tables: [{ name: "data", columns: [{ name: "city", type: "TEXT", nullable:false, primaryKeyPosition: 1 }, { name: "amount", type: "INTEGER" }] }],
     }) }
     const assistant = new WorkspaceAssistant(keyed, () => ({
         async planEdit(input) {
@@ -71,9 +84,10 @@ test("row details are confined to their parent without changing either chart", a
         },
         async request() { throw Error("No independent query or second model decision is needed") },
     }))
-    const [block] = await assistant.turn(assistantInput({ ...task, instruction: "查看所选行详情" }), turnOptions)
+    const current = workspaceDocumentSchema.parse({...original,queries:[grouped,{...rows,identity:"city"}]})
+    const [block] = await assistant.turn(assistantInput({ ...task,current, instruction: "查看所选行详情" }), turnOptions)
     assert.ok(block?.kind === "draft")
-    assert.deepEqual(block.document.queries, original.queries)
+    assert.deepEqual(block.document.queries, current.queries)
     assert.deepEqual(block.document.components.slice(0, 3), original.components)
     const detail = block.document.components.at(-1)
     assert.ok(detail?.type === "detail" && detail.queryId === table.queryId)
@@ -120,7 +134,7 @@ test("copies and renames preserve local chart settings, insertion remaps local c
         const item = document.components[0]!
         assert.ok(item.type === "chart")
         item.title = "销售额"
-        return document
+        return { ...document,queries:document.queries.map(({id})=>({id})) }
     })
     assert.deepEqual(renamed.components[0], { ...chart, title: "销售额" })
     const merged = mergeInsertion(original, original, "end")

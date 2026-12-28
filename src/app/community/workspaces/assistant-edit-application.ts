@@ -2,8 +2,6 @@ import type { Dispatch, SetStateAction } from "react"
 import type { QueryClient } from "@tanstack/react-query"
 import { subviewOf } from "@shared/workspace-subviews"
 import { recordEdit } from "@shared/recent-edits"
-import { MAX_ASSISTANT_INSTRUCTION } from "@shared/assistant-limits"
-import { taskHint } from "./creation-history"
 import type { AssistantBlock } from "@shared/schemas/assistant-turn"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import type { StoredWorkspace } from "@shared/schemas/workspace-response"
@@ -22,9 +20,9 @@ import { leavesSubview, requiresBindingReview, reviewWorkspaceEdit, type EditRev
 type Edit = {
     candidate: Extract<AssistantBlock, { kind: "draft" }>
     answer: AssistantReply
+    reviewRequired: boolean
     display: ReturnType<typeof displayEdit>
     styles: ReturnType<typeof styleChanges>
-    text: string
     context: AssistantContext
     draft: WorkspaceDocument
     workspaceId?: string
@@ -37,7 +35,6 @@ type Edit = {
     onApply: (document: WorkspaceDocument, onSaved: OnEditSaved) => boolean
     clearSubmitted: () => void
     setMessages: Dispatch<SetStateAction<AiMessage[]>>
-    setLiveDraft: (value: boolean) => void
     setReview: (value: EditReview) => void
 }
 
@@ -53,39 +50,30 @@ function changedSubview(draft: WorkspaceDocument, document: WorkspaceDocument) {
 }
 
 // Only an acknowledged save may advance the context to the new revision.
-function rememberEdit(edit: Edit, recentView: ReturnType<typeof changedSubview>, saved: StoredWorkspace) {
-    const { candidate: { document }, draft, display, styles, context, workspaceId, revision, targetId, text, setMessages, scope } = edit
+function rememberEdit(edit: Edit, saved: StoredWorkspace) {
+    const { candidate: { document }, draft, display, styles, context, workspaceId, revision, targetId, setMessages, scope } = edit
     if (display || styles.length) {
-        const feedback = savedDisplayFeedback(document, display, styles, saved, workspaceId, revision)
-        setMessages((current) => [...current, { role: "assistant", text: feedback.message }])
-        if (feedback.verified && !targetId) {
-            context.committed(scope(saved.id, saved.revision), feedback.previousInstruction, recordEdit(draft, saved))
+        const feedback = savedDisplayFeedback(document, display, styles, saved, workspaceId, revision,
+            edit.candidate.reuse?.kind === "copy" ? draft : undefined)
+        const followUp = edit.answer.blocks.some(b => b.kind === "question" && !b.privateContext)
+        setMessages((current) => {
+            const next = [...current]
+            if (feedback.verified && (followUp || edit.answer.feedback?.taskProgress)) next.push({ role: "assistant", reply: edit.answer })
+            next.push({ role: "assistant", text: feedback.message })
+            return next
+        })
+        if (feedback.verified) {
+            context.committed(scope(saved.id, saved.revision), recordEdit(draft, saved), targetId ? undefined : feedback.recentRule, edit.answer)
         }
         return
     }
-    const scoped = context.next?.objectRef || context.next?.pageRef
-    const task = taskHint(scoped ? { goal: context.next?.goal, clarification: context.next?.clarification } : context.next, text)
-    const changes = saved.document.components.flatMap((item) => {
-        const before = draft.components.find(({ id }) => id === item.id)
-        const view = subviewOf(item)
-        if (view) return recentView?.id === item.id ? ["调整组件 " + view.ownerId + " 的私有明细 " + view.mode] : []
-        if (!before) return [`新增 ${item.type} ${item.id}`]
-        if (item.type === "chart" && before.type === "chart" && before.chartType !== item.chartType) {
-            return [`图表 ${item.id} 从 ${before.chartType} 改为 ${item.chartType}`]
-        }
-        return []
-    })
-    const hint = changes.length ? task + "\n上次实际保存：" + changes.join("，") : task
-    const recent = recordEdit(draft, saved, scoped ? undefined : context.recent)
-    const previousInstruction = (scoped && !context.next?.goal) || document.queries.some(q => q.sql)
-        ? undefined : hint.length <= MAX_ASSISTANT_INSTRUCTION ? hint : task
-    context.committed(scope(saved.id, saved.revision), previousInstruction, recent)
+    context.committed(scope(saved.id, saved.revision), recordEdit(draft, saved, context.recent), undefined, edit.answer)
 }
 
 function applyEdit(edit: Edit, recentView: ReturnType<typeof changedSubview>) {
     const {
         candidate: { document }, draft, workspaceId, revision, target, display, styles,
-        client, setMessages, setLiveDraft, onApply, clearSubmitted,
+        client, setMessages, onApply, clearSubmitted,
     } = edit
     const view = subviewOf(recentView)
     if (display && display.action !== "mixed") {
@@ -100,16 +88,15 @@ function applyEdit(edit: Edit, recentView: ReturnType<typeof changedSubview>) {
             return
         }
     }
-    setLiveDraft(true)
     const changed = onApply(document, saved => {
-        rememberEdit(edit, recentView, saved)
+        rememberEdit(edit, saved)
         if (display || styles.length) return
         const feedback = view ? `已更新「${document.components.find(c => c.id === view.ownerId)?.title}」的明细。点击${view.event === "point" ? "图表数据点" : "查看明细"}即可打开${view.mode === "drawer" ? "侧边栏" : "弹窗"}。`
             : target && draft.components.some(item => item.id === target.id && item.type === "count")
                 ? selectedCountFeedback(draft, document, target.id) : "修改已保存。"
         setMessages(current => {
             const next = [...current]
-            if (edit.answer.blocks.length) next.push({ role: "assistant", reply: edit.answer })
+            if (edit.answer.blocks.length || edit.answer.feedback?.taskProgress) next.push({ role: "assistant", reply: edit.answer })
             next.push({ role: "assistant", text: feedback })
             return next
         })
@@ -126,13 +113,22 @@ export function reviewAssistantEdit(edit: Edit) {
     const reviewStyle = styles.length > 0 && !display
     const last = context.recent?.turns[0]
     const leaving = last?.length === 1 && last[0]?.subviewId && leavesSubview(draft, document, last[0].subviewId)
-    if (leaving || reviewStyle || display?.action === "mixed" || requiresBindingReview(draft, document)) {
+    const reuse = candidate.reuse
+    if (reuse || edit.reviewRequired || leaving || reviewStyle || display?.action === "mixed" || requiresBindingReview(draft, document)) {
         const changes = reviewWorkspaceEdit(draft, document, sourceNames)
+        if (reuse) {
+            const from = draft.components.find(c => c.id === reuse.sourceId)?.title
+            const to = document.components.find(c => c.id === reuse.targetId)?.title
+            changes.unshift(reuse.kind === "copy" ? `复制「${from}」为「${to}」，独立保存查询，不复制写入入口、操作授权或脚本。` :
+                `「${to}」借用「${from}」的展示。请核对字段对应关系，原查询与操作保持不变。\n` +
+                reuse.fields.map(pair => pair.from + " → " + pair.to).join("、"))
+        }
         const description = leaving
             ? "上次调整的是组件内的明细表。本次将修改明细表以外的内容，请确认修改范围。"
             : reviewStyle
             ? "此次提议调整条件样式或字典映射，未设置按条件替换文字的规则。请核对后再保存。"
-            : display ? "此次变更还会影响已保存的显示规则，请核对后再保存。" : undefined
-        setReview({ changes, apply, description })
+            : display?.action === "mixed" ? "此次变更还会影响已保存的显示规则，请核对后再保存。"
+            : edit.reviewRequired ? "请核对本次修改范围和内容，确认后再保存。" : undefined
+        setReview({ changes, apply, description, progress: edit.answer.feedback?.taskProgress })
     } else apply()
 }

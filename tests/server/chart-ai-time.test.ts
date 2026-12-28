@@ -4,12 +4,13 @@ import test from "node:test"
 import { displayScope } from "../../server/ai/display-scope.js"
 import { publicTimeCaptions } from "../../server/ai/time-projection.js"
 import { describeForModel } from "../../server/ai/candidate-editor.js"
+import { retainChartConfig } from "../../server/ai/chart-config.js"
 import { planningContext } from "../../server/ai/planning-context.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { additionScope, matchesAddition, prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput, finishDraft, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
@@ -17,18 +18,23 @@ const id = randomUUID()
 const source = {
     getPublic: () => ({ id, name: "test", engine: "sqlite" as const }),
     isScopeCurrent: () => true,
-    describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+    prepareRead: fixturePrepareRead,
+    describe: async () => fixtureSchema({
+        warnings: [],
         tables: [{ name: "data", columns: [
             { name: "created", type: "DATETIME" }, { name: "user", type: "INTEGER" }, { name: "state", type: "TEXT" },
         ] }],
     }),
 }
 const query = {
-    id: "q", datasourceId: id, table: "data", fields: ["day", "total"],
-    timeBucket: { field: "created", as: "day", unit: "day" }, groupBy: ["day"],
-    aggregates: [{ field: "user", fn: "countDistinct", as: "total" }],
-    orderBy: { field: "day", direction: "asc" },
+    id: "q",
+    datasourceId: id,
+    table: "data",
+    fields: ["day", "total"],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT DATE(created) AS day, COUNT(DISTINCT \"user\") AS total FROM data GROUP BY DATE(created) ORDER BY day ASC",
+    timeAxis: { field: "created", as: "day", unit: "day" },
+    annotations: { measures: [{ field: "user", fn: "countDistinct", as: "total" }], dimensions: ["day"] },
 }
 const custom = { range: { type: "fixed", from: "2025-02-01", to: "2025-02-28" }, unit: "week", fill: "zero" }
 const chart = {
@@ -36,7 +42,7 @@ const chart = {
     time: custom, fieldLabels: [{ field: "total", label: "人数" }], valueFormat: { format: "number" },
 }
 const original = workspaceDocumentSchema.parse({
-    version: 2, title: "统计", queries: [{ ...query, filters: [{ field: "state", operator: "eq", value: "private-value" }] }],
+    version: 2, title: "统计", queries: [{ ...query, sql:query.sql.replace(" GROUP BY", " WHERE state = :state GROUP BY"),parameters:{state:"private-value"} }],
     components: [chart, { ...chart, id: "bars", chartType: "bar", time: { range: { type: "rolling", unit: "day", count: 7 } } }],
 })
 test("previous instructions and goals cannot echo saved unit or alternate date spellings", () => {
@@ -51,7 +57,13 @@ test("previous instructions and goals cannot echo saved unit or alternate date s
 const task = { datasourceIds: [id], instruction: "按月统计", current: original }
 const change = (time: object) => ({ type: "component.update", componentId: chart.id, changes: { time } })
 const action = { kind: "update", targetId: chart.id, aspect: "time" } as const
-const privateValues = /2025-02-01|2025-02-28|private-value/
+const privateDates = /2025-02-01|2025-02-28/
+
+function assertProjection(value: unknown) {
+    const payload = JSON.stringify(value)
+    assert.doesNotMatch(payload, privateDates)
+    assert.match(payload, /private-value/)
+}
 
 test("fixed ranges must be executable dates in chronological order", () => {
     for (const range of [{ ...custom.range, from: "2025-02-29" }, { ...custom.range, from: "2025-03-01" }, { type: "fixed" }]) {
@@ -67,11 +79,41 @@ test("date redaction protects captions in different languages without masking st
     }
 })
 
+test("restoring date captions never rewrites a SQL binding called title", async () => {
+    const sql = query.sql.replace(" GROUP BY", " WHERE state = :title GROUP BY")
+    const current = workspaceDocumentSchema.parse({ ...original, title: "2025-02-01 报表",
+        queries: [{ ...query, sql, parameters: { title: "ref-2025" } }],
+    })
+    const visible = describeForModel(current)
+    assert.equal(visible.title, "指定时段")
+    assert.deepEqual(visible.queries[0]?.parameters, { title: "ref-2025" })
+    assert.deepEqual(publicTimeCaptions(current, current).queries, current.queries)
+    const parameters = { title: "指定时段" }
+    const restored = retainChartConfig(current, { ...visible, queries: [{ ...current.queries[0], parameters }] })
+    assert.equal(restored.title, current.title)
+    assert.deepEqual(restored.queries, [{ ...current.queries[0], parameters }])
+    const updated = await scriptedDraft(source, { ...task, current, instruction: "修改查询条件" }, "replace", () => ({
+        ...visible, queries: [{ id: query.id, datasourceId: id, sql, timeAxis: query.timeAxis, parameters }],
+    }))
+    assert.equal(updated.title, current.title)
+    assert.deepEqual(updated.queries[0]?.parameters, parameters)
+    assert.equal(updated.queries[0]?.sql, sql)
+    assert.deepEqual(updated.components, current.components)
+    assert.equal(current.queries[0]?.parameters?.title, "ref-2025")
+})
+
 test("saved periods and their captions are private on both planning and replacement", async () => {
     const current = workspaceDocumentSchema.parse({
         version: 2, title: "2025-02-01 报表", description: "截至2025年2月28日",
-        queries: [{ id: "list", datasourceId: id, table: "data", fields: ["user", "created"] },
-            { ...query, fields: [...query.fields, "events"], aggregates: [...query.aggregates, { field: "user", fn: "count", as: "events" }] }],
+        queries: [{
+            id: "list",
+            datasourceId: id,
+            table: "data",
+            fields: ["user", "created"],
+            operation: { id: "data.query", version: 2 } as const,
+            sql: "SELECT \"user\", created FROM data",
+        },
+            { ...query,sql:query.sql.replace(" FROM",', COUNT("user") AS events FROM'), fields: [...query.fields, "events"], annotations: { ...query.annotations, measures: [...query.annotations.measures, { field: "user", fn: "count", as: "events" }] } }],
         components: [{ type: "table", id: "events", queryId: "list", title: "2025年2月1日明细",
             panel: { id: "p", mode: "group", title: "2025-02-01 报表", tab: "2025/02/01", text: "截至2025年2月28日" },
             columns: [{ field: "user", label: "2025-02-28 用户" }], period: { field: "created", range: custom.range } },
@@ -84,7 +126,7 @@ test("saved periods and their captions are private on both planning and replacem
     const renamed = await scriptedDraft(source, { ...task, current, instruction: "标题改成流水报表" },
         "replace", visible => {
             assert.doesNotMatch(JSON.stringify(visible), /2025/)
-            return { ...(visible as object), title: "流水报表" }
+            return { ...(visible as object), queries:current.queries.map(({id})=>({id})), title: "流水报表" }
         })
     assert.deepEqual(renamed, { ...current, title: "流水报表" })
 })
@@ -92,11 +134,11 @@ test("saved periods and their captions are private on both planning and replacem
 test("a time-only edit hides private dates and keeps the original query, labels and other chart intact", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), privateValues)
+            assertProjection(input)
             return toolCall("plan_workspace", { actions: [action] })
         },
         async request(input) {
-            assert.doesNotMatch(JSON.stringify(input), privateValues)
+            assertProjection(input)
             const { results } = input as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
             assert.match(JSON.stringify(results), /"range":\{"type":"fixed"\}/)
@@ -117,16 +159,16 @@ test("a preset drops private bounds, but unrelated updates and complete replacem
     assert.deepEqual(updated.components[0], { ...chart, time: { range: { type: "rolling", unit: "day", count: 30 }, unit: "week", fill: "gap" } })
     const changes = describeVersionChanges(original, updated)
     assert.deepEqual(changes, ["「趋势」时间范围改为最近 30 天", "「趋势」缺失时段改为留空"])
-    assert.doesNotMatch(JSON.stringify(changes), privateValues)
+    assert.doesNotMatch(JSON.stringify(changes), /2025-02-01|2025-02-28|private-value/)
     for (const omit of [false, true]) {
         const renamed = await scriptedDraft(source, { ...task, instruction: "改名" }, "replace", (visible) => {
-            assert.doesNotMatch(JSON.stringify(visible), privateValues)
+            assertProjection(visible)
             const copy = visible as typeof original
             const first = copy.components[0]!
             assert.ok(first.type === "chart")
             if (omit) delete first.time
             first.title = "新标题"
-            return copy
+            return { ...copy, queries:copy.queries.map(({id})=>({id})) }
         })
         assert.deepEqual(renamed.components[0], { ...chart, title: "新标题" })
     }
@@ -141,7 +183,7 @@ test("custom dates follow the structured plan for both new and existing queries"
                 if (results.length > 1) return finishDraft(results[1]!.ref)
                 return toolCall("propose_workspace", { mode: "create",
                     candidate: {
-                    version: 2, title: "统计", queries: [query], components: [chart],
+                    version: 2, title: "统计", queries: [{id:query.id, datasourceId:id,sql:query.sql,timeAxis:query.timeAxis}], components: [chart],
                 } })
             },
         }))
@@ -170,7 +212,7 @@ test("a different time scope is not a duplicate view, and a planned copy can reu
     for (const kind of ["addView", "copy", "changeView"]) {
         const assistant = new WorkspaceAssistant(source, () => ({
             async planEdit(input) {
-                assert.doesNotMatch(JSON.stringify(input), privateValues)
+                assertProjection(input)
                 const plan = { kind, targetId: chart.id, ...(kind !== "copy" && { chartType: "bar" }) }
                 return toolCall("plan_workspace", { actions: [plan] })
             },
@@ -189,13 +231,13 @@ test("a different time scope is not a duplicate view, and a planned copy can reu
 test("a mixed metric and chart addition can reuse a custom range without exposing the dates", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), privateValues)
+            assertProjection(input)
             return toolCall("plan_workspace", { actions: [
                 { kind: "addView", targetId: "trend", chartType: "bar" }, { kind: "add", outputs: ["metric"] },
             ] })
         },
         async request(input) {
-            assert.doesNotMatch(JSON.stringify(input), privateValues)
+            assertProjection(input)
             const { results } = input as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
             const source = (results[0]!.data as typeof original).components[0]!
@@ -241,10 +283,9 @@ test("time plans cannot switch queries, change formats, or silently widen a retr
     const addition = (time: object) => ({ operations: [
         { type: "query.add", query }, { type: "component.add", component: { ...chart, time } },
     ] })
-    const scope = additionScope(addition(custom))
-    assert.ok(scope)
-    assert.ok(matchesAddition(scope, addition(custom)))
-    assert.ok(!matchesAddition(scope, addition({ unit: "day" })))
+    const result = prepareWorkspaceEdit(null, addition(custom), true)
+    assert.ok(result)
+    assert.notDeepEqual(result.document, prepareWorkspaceEdit(null, addition({ unit: "day" }), true)?.document)
 })
 
 test("AI charts keep precise comparison rules without persisting the viewer's clock or drill selection", () => {

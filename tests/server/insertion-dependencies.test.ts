@@ -1,13 +1,21 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { mergeInsertion } from "../../server/workspaces/editing/insertion.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const datasourceId = randomUUID()
-const query = { id: "q", datasourceId, table: "orders", fields: ["id", "state", "name"] }
+const query = {
+    id: "q",
+    datasourceId,
+    table: "orders",
+    fields: ["id", "state", "name"],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT id, state, name FROM orders",
+    identity: "id",
+}
 const table = { id: "list", type: "table", title: "订单", queryId: query.id }
 const detail = {
     id: "detail", type: "detail", title: "订单详情", queryId: query.id,
@@ -106,8 +114,8 @@ test("external references cannot capture existing tables or queries even when th
 
 test("inserting a chart with a sibling table keeps its row drawer private to the new table", () => {
     const grouped = {
-        ...query, id: "grouped", fields: ["state", "n"], groupBy: ["state"],
-        aggregates: [{ fn: "count", field: "id", as: "n" }],
+        ...query, id: "grouped", fields: ["state", "n"], sql: "SELECT state, COUNT(id) AS n FROM orders GROUP BY state",
+        annotations: { dimensions: ["state"], measures: [{ fn: "count", field: "id", as: "n" }] }, identity: undefined,
     }
     const chart = { id: "chart", title: "按状态统计", type: "chart", queryId: grouped.id,
         chartType: "bar", xField: "state", yField: "n" }

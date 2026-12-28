@@ -95,7 +95,7 @@ export default async function requiredSource(page, origin) {
     await choice.check()
     await assertIdle()
     await button("选择并继续").click()
-    await button("打开实时预览").waitFor()
+    await page.getByRole("cell", { name: "Alpha", exact: true }).waitFor()
     const directory = await (await page.request.get(origin + "/api/datasources")).json()
     assert.equal(turns.length, 1)
     assert.equal(turns[0].instruction, order)

@@ -82,15 +82,19 @@ export function matchingRule(value: unknown, options: TableFormatOptions, row?: 
     })
 }
 
-export function rowHighlightClass(
+export function rowHighlightRule(
     row: WorkspaceQueryRow,
     columns: readonly (TableFormatOptions & { field: string })[] = [],
     now = Date.now(),
 ) {
     for (const column of columns) {
-        if (!column.rules?.some((rule) => rule.scope === "row")) continue
+        if (!column.rules?.some((rule) => rule.scope === "row") || !Object.hasOwn(row, column.field)) continue
         const rule = matchingRule(fieldValue(row, column.field), column, row, now)
-        if (rule?.scope === "row") return rowClasses[rule.color] + (rule.bold ? " [&>td]:font-semibold" : "")
+        if (rule?.scope === "row") return rule
     }
-    return ""
+}
+
+export function rowHighlightClass(...args: Parameters<typeof rowHighlightRule>) {
+    const rule = rowHighlightRule(...args)
+    return rule ? rowClasses[rule.color] + (rule.bold ? " [&>td]:font-semibold" : "") : ""
 }

@@ -1,99 +1,160 @@
 import type { z } from "zod"
-import { draftPropertySchema } from "../../shared/schemas/assistant-trace.js"
+import { draftRuleSchema, type RejectedBatch } from "../../shared/schemas/assistant-trace.js"
 import { aiFailure } from "./failure.js"
+import { diagnosticFields, objectFields } from "./schemas/diagnostic-fields.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 
-// Only public protocol names and static rules cross the provider boundary.
-// Never forward a Zod message, dynamic key, rejected value, SQL or storage exception.
-export type Feedback = { code: string; path: (string | number)[]; reason: string }
-const contractKeys = new Set([
-    "actions", "kind", "targetId", "aspect", "outputs", "measure", "aggregate", "intent", "conditions", "continuation",
-    "tableName", "sourceId", "candidate", "presentation", "independent", "includeCount", "period", "periods", "ranges", "groupBy",
-    "unit", "range", "timeBucket", "timeZone", "offset", "direction", "target", "distinctField",
-    "targetRef", "output", "existingIntent", "source", "question", "kpi", "analysis", "having",
-    "chart", "query", "component", "filter", "action", "name", "cursor", "sql", "relationCursor", "search", "category",
-    ...Array.from({ length: 16 }, (_, index) => "fix" + (index + 1)),
-])
-
-function pathOf(path: readonly PropertyKey[]) {
-    return path.slice(0, 16).map(key => typeof key === "number" ? key :
-        typeof key === "string" && (contractKeys.has(key) || draftPropertySchema.safeParse(key).success) ? key : "*")
+export type Feedback = {
+    code: string
+    path: (string | number)[]
+    reason: string
+    stage?: "contract" | "analysis" | "prepare" | "binding"
+    tool?: string
+    callIndex?: number
+    batch?: RejectedBatch
+    unknownCount?: number
+    allowedProperties?: string[]
+    constraint?: {
+        expected?: string
+        minimum?: number
+        maximum?: number
+        inclusive?: boolean
+        choices?: (string | boolean | number)[]
+        outputField?: string
+        availableFields?: { field: string; operators: readonly string[]; type: string }[]
+        filterableCount?: number
+        fieldsTruncated?: true
+        control?: { field?: string; operator?: string }
+    }
 }
 
-export function schemaFeedback(error: z.ZodError, prefix: string[] = []): Feedback[] {
-    return error.issues.slice(0, 6).map(issue => {
-        const path = pathOf([...prefix, ...issue.path])
-        let reason = "参数组合不符合当前工具协议，核对模式、必填项和互斥项。"
-        switch (issue.code) {
-            case "custom":
-                if (path[0] === "measure") reason = "仅 aggregate 模式需要 measure，指定已核实的函数和字段。"
-                if (path[0] === "title") reason = "标题加上自动生成的时段名称后不能超过 120 个字符，请缩短标题。"
-                if (path[0] === "chart") reason = "图表需要且仅支持一个分组维度。"
-                if (path[0] === "mode") reason = "明细投影和控件使用 rows；分组需要 count 或 aggregate，不能混入明细参数。"
-                if (path[0] === "periods" && path.includes("ranges")) reason = "检查每个时段的结构和边界，同一时段列表不能重复。"
-                if (path[0] === "periods" && path.length === 1) reason = "单时段 period 与多时段 periods 不能同时提交。"
-                if (path[0] === "groupBy" && path.length === 1) reason = "时间桶字段不能同时作为原始分组维度。请明确选择分组粒度。"
-                if (path[0] === "timeZone") reason = "请使用有效的 IANA 时区标识。"
-                break
-            case "invalid_type": reason = "缺少参数或类型错误，需要 " + issue.expected; break
-            case "too_big": reason = "超出上限 " + issue.maximum; break
-            case "too_small": reason = "未达到下限 " + issue.minimum; break
-            case "invalid_value": {
-                // These contracts contain only static enum/literal choices.
-                const choices = issue.values.filter(v => typeof v === "string" && /^[a-zA-Z0-9_.*-]{1,32}$/.test(v))
-                reason = choices.length && choices.length <= 32 ? "可选值为 " + choices.join(" / ") : "使用该位置协议中列出的合法选项。"
-                break
+type Issue = z.ZodError["issues"][number]
+type Detail = Pick<Feedback, "reason" | "constraint">
+
+function choicesOf(values: readonly unknown[], fallback: string): Detail {
+    const choices = values.filter((v): v is string | boolean | number =>
+        (typeof v === "string" || typeof v === "number" || typeof v === "boolean") && diagnosticFields.choices.has(v))
+    if (!choices.length || choices.length !== values.length || choices.length > 32) return { reason: fallback }
+    const reason = choices.length === 1 ? "此处必须使用 " + choices[0] + "。" : "取值不在当前工具允许的选项内。"
+    return { reason, constraint: { choices } }
+}
+
+function size(issue: Extract<Issue, { code: "too_small" | "too_big" }>): Detail {
+    const limit = Number(issue.code === "too_small" ? issue.minimum : issue.maximum)
+    const subject = issue.origin === "array" ? "元素数量" : issue.origin === "string" ? "字符数" : "数值"
+    const operation = issue.exact ? "必须等于" : issue.code === "too_small"
+        ? issue.inclusive === false ? "必须大于" : "不能小于"
+        : issue.inclusive === false ? "必须小于" : "不能大于"
+    const bound = issue.exact ? { minimum: limit, maximum: limit }
+        : issue.code === "too_small" ? { minimum: limit } : { maximum: limit }
+    return { reason: subject + operation + limit + "。", constraint: { ...bound, inclusive: issue.inclusive !== false } }
+}
+
+// Never forward the rejected input, an unknown property name, a Zod message or
+// a driver exception. Custom rules explicitly opt in with static public text.
+function describe(issue: Issue): Detail {
+    switch (issue.code) {
+        case "custom":
+            if (typeof issue.params?.publicReason === "string") return { reason: issue.params.publicReason }
+            break
+        case "invalid_type": return { reason: "缺少参数或类型错误，需要 " + issue.expected, constraint: { expected: issue.expected } }
+        case "too_big": case "too_small": return size(issue)
+        case "invalid_value": return choicesOf(issue.values, "使用该位置协议中列出的合法选项。")
+        case "invalid_format": return { reason: issue.format === "uuid" ? "需要完整的 UUID。" : "格式不符合协议要求。" }
+        case "invalid_union": return choicesOf("options" in issue && issue.options || [], "对象结构与所选操作或类型不符。")
+        case "invalid_key": return { reason: "映射键不符合当前参数的命名规则。" }
+        case "unrecognized_keys": return { reason: "包含协议未声明的属性，只提交工具允许的字段。" }
+    }
+    return { reason: "参数组合不符合当前工具协议，核对模式、必填项和互斥项。" }
+}
+
+// Nested union errors use branch-relative paths. Only descend when the submitted
+// keys fit exactly one strict branch. Never guess between ambiguous alternatives.
+function issuesAt(issues: readonly Issue[], prefix: readonly PropertyKey[], output: Feedback[]) {
+    for (const issue of issues) {
+        if (output.length >= 6) break
+        const path = [...prefix, ...issue.path]
+        if (issue.code === "invalid_union") {
+            const branches = issue.errors.filter(errors => errors.length &&
+                !errors.some(child => child.code === "unrecognized_keys" && !child.path.length))
+            if (branches.length === 1) {
+                issuesAt(branches[0]!, path, output)
+                continue
             }
-            case "invalid_format": reason = "格式不符合协议要求。"; break
-            case "invalid_union": reason = "对象结构与所选操作或类型不符。"; break
-            case "unrecognized_keys": reason = "包含协议未声明的属性，只提交工具允许的字段。"; break
         }
-        return { path, code: issue.code, reason }
-    })
+        output.push({ code: issue.code, path: diagnosticFields.pathOf(path), stage: "contract", ...describe(issue),
+            ...(issue.code === "unrecognized_keys" && { unknownCount: issue.keys.length }) })
+    }
 }
 
-const controlReasons = {
-    operator: "筛选方式与列类型冲突，只可从该列 controlOperators 选择。",
-    unsupported: "该字段不支持交互筛选，请重新规划可执行的方案。",
-    default: "只有文本等值筛选支持默认值。",
-    uuid: "筛选框初始值需要完整的 UUID。",
-    enum: "筛选框初始值不属于该列的枚举，请核实合法取值。",
+export function schemaFeedback(error: z.ZodError, prefix: readonly (string | number)[] = []): Feedback[] {
+    const output: Feedback[] = []
+    issuesAt(error.issues, prefix, output)
+    return output
 }
 
-export function draftFeedback(issues: readonly Pick<WorkspaceDraftIssue, "code" | "path" | "rule" | "parameterIssue" | "controlConstraint">[]): Feedback[] {
-    return issues.slice(0, 6).map(issue => {
-        const path = pathOf(issue.path)
-        let reason = "检查该属性的类型、取值和引用关系。"
-        if (issue.controlConstraint) reason = controlReasons[issue.controlConstraint]
-        else if (path.includes("apiActions")) {
-            return { path: ["actions"], code: issue.code, reason: "接口操作必须通过授权目录核实，不能用编辑操作改写已有绑定。" }
+// Resolve allowed fields from the exact strict object that failed, including
+// a selected union branch. Neither arbitrary keys nor submitted values escape.
+export function parseToolInput<T extends z.ZodType>(schema: T, input: unknown) {
+    const keys = new Map<string, string[] | undefined>()
+    const parsed = schema.safeParse(input, { error(issue) {
+        if (issue.code === "unrecognized_keys") {
+            const names = objectFields(issue.inst)
+            const key = JSON.stringify(issue.path)
+            // Ambiguous branches cannot authorize a local correction.
+            keys.set(key, keys.has(key) ? undefined : names)
         }
-        else if (path.at(-1) === "title") reason = "标题必须是非空文本且不能超过协议中的长度上限。"
-        else if (path.includes("version")) reason = "新工作台必须使用 version 2。"
-        else if (issue.code === "invalid_filter") reason = "保留已保存条件的引用及绑定。不能把受保护的值移动到其他查询、字段或运算符。"
-        else if (path.includes("operations") && path.length === 1) reason = "操作与当前编辑范围或可用目标冲突，请检查目标和操作类型。"
-        else if (path.includes("sql")) reason = "含常量的 SQL 必须能独立完整预览。请改用结构化查询或单独提交待预览的完整语句。"
-        else if (path.includes("count") && path.includes("aggregates")) reason = "记录计数卡要求明细查询。展示聚合结果应使用绑定聚合输出字段的指标卡。"
-        else if (path.includes("having")) reason = "核对聚合别名、输出类型及该类型允许的筛选运算符和取值。"
-        else if (issue.code === "invalid_binding" && path.some(k => ["kpi", "analysis", "recordView", "threshold", "baseline"].includes(String(k))))
-            reason = "原有私密阈值不能改绑到其他查询、字段或预警方向。保留原绑定或清除旧设置。"
-        else if (issue.parameterIssue) reason = "参数与已核实的字段类型、取值范围或查询能力不兼容。"
-        else if (path.includes("period") || path.includes("periods") || path.includes("range")) reason = "时段须绑定已核实的日期字段。固定范围为有效的 YYYY-MM-DD 起止日期，动态范围使用有效单位及数量。"
-        else if (path.includes("datasourceId") || path.includes("sourceId")) reason = "来源不可用于本次操作。请仅使用当前授权范围内已核实的来源。"
-        else if (path.includes("filters")) reason = "按已核实的字段类型和允许的运算符修正条件，保留用户约束。"
-        else if (path.includes("controls")) reason = "检查控件字段、操作能力和默认值类型。"
-        else if (path.includes("orderBy")) reason = "按实际输出的维度或度量排序。"
-        else if (path.includes("aggregates") || path.includes("measure")) reason = "检查聚合函数、字段类型与分组，求和和平均值需要数值列。"
-        else if (path.includes("fields") || path.includes("columns")) reason = "仅引用已核实的输出字段，检查拼写、投影和列绑定。"
-        else if (path.includes("queryId")) reason = "组件必须绑定本次可用的查询。"
-        else if (path.includes("editPlan")) reason = "修改超出计划或遗漏已声明的操作，保持目标和更新范围。"
-        return { code: issue.rule ?? issue.code, path, reason }
+        return undefined
+    } })
+    if (parsed.success) return parsed
+    const validation = schemaFeedback(parsed.error)
+    for (const issue of validation) {
+        const allowed = issue.code === "unrecognized_keys" && keys.get(JSON.stringify(issue.path))
+        if (allowed) {
+            issue.reason = allowed.length ? "此对象只允许以下属性 " + allowed.join("、") + "。" : "此对象不接受额外属性。"
+            if (allowed.length && allowed.every(key => diagnosticFields.names.has(key))) issue.allowedProperties = allowed
+        }
+    }
+    return { success: false as const, validation }
+}
+
+export function draftSchemaIssues(error: z.ZodError): WorkspaceDraftIssue[] {
+    return schemaFeedback(error).map(({ path, code, reason, constraint }) => ({
+        code: "invalid_document", path, rule: draftRuleSchema.safeParse(code).data, message: reason,
+        diagnostic: { code, reason, stage: "contract", ...(constraint && { constraint }) },
+    }))
+}
+
+// Construct at the validation site, with a static reason for this specific
+// constraint. A draft's general message may contain private confirmation text.
+export function draftIssue(code: "invalid_document" | "invalid_binding" | "invalid_filter",
+    path: WorkspaceDraftIssue["path"], reason: string): WorkspaceDraftIssue {
+    return { code, path, message: reason, diagnostic: { code, reason, stage: code === "invalid_document" ? "contract" : "binding" } }
+}
+
+const failureReasons = {
+    invalid_document: "请核对当前操作的目标和参数约束。",
+    invalid_binding: "请核对当前授权的字段、所属查询与组件绑定。",
+    invalid_filter: "请保留原筛选条件及其查询、字段和运算的绑定。",
+    unconfirmed_query_value: "此变更需要用户确认。",
+}
+
+export const DRAFT_FEEDBACK_LIMIT = 6
+
+export function draftFeedback(issues: readonly Pick<WorkspaceDraftIssue, "code" | "path" | "rule" | "diagnostic">[]): Feedback[] {
+    return issues.slice(0, DRAFT_FEEDBACK_LIMIT).map(issue => {
+        const path = diagnosticFields.pathOf(issue.path)
+        if (issue.diagnostic) {
+            const { code, stage, reason, constraint } = issue.diagnostic
+            return { path, code, stage, reason, ...(constraint && { constraint }) }
+        }
+        return { code: issue.rule ?? issue.code, path, reason: failureReasons[issue.code], stage: issue.code === "invalid_document" ? "contract" : "binding" }
     })
 }
 
 const feedback = new WeakMap<object, Feedback[]>()
-export function rejectedInput(issues: Feedback[]) {
-    const error = aiFailure("ai_invalid_tool_call")
+export function rejectedInput(issues: Feedback[], reason: "ai_invalid_tool_call" | "ai_invalid_response" | "ai_invalid_reference" = "ai_invalid_tool_call") {
+    const error = aiFailure(reason)
     feedback.set(error, issues)
     return error
 }

@@ -1,5 +1,6 @@
 import type { FastifyRequest, FastifyReply } from "fastify"
-import { assistantResponseSchema, assistantTurnSchema, type AssistantResponse } from "../../../shared/schemas/assistant-turn.js"
+import { bindingReasonSchema } from "../../../shared/schemas/assistant-trace.js"
+import { assistantResponseSchema, assistantTurnSchema, taskBlocker, type AssistantResponse } from "../../../shared/schemas/assistant-turn.js"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "../../../shared/schemas/browser-transform.js"
 import type { Application } from "../../application.js"
 import { ServiceError } from "../../errors.js"
@@ -20,12 +21,23 @@ export async function submitTurn(request: FastifyRequest, reply: FastifyReply, s
     const started = performance.now()
     let proposal: AssistantResponse["proposal"]
     let dialogueRef: string | undefined
+    let activity: AssistantResponse["activity"]
+    let transcript: AssistantResponse["transcript"]
+    let feedback: AssistantResponse["feedback"]
     try {
         const blocks = await withRequestSignal(reply, (signal) => services.assistant.turn(input, {
-            record: timeline.record,
+            record(event) {
+                timeline.record(event)
+                if (event.kind === "decision" && (event.reason === "correction" || event.reason === "split")) {
+                    run.adjustingFilters(event.reason === "correction" && bindingReasonSchema.safeParse(event.issue).success)
+                }
+            },
             session, signal, transformProtocol: request.headers[TRANSFORM_HEADER] === TRANSFORM_PROTOCOL,
             onProposal(value) { proposal = value },
             onDialogue(ref) { dialogueRef = ref },
+            onActivity(value) { activity = value },
+            onTranscript(value) { transcript = value },
+            onFeedback(value) { feedback = value },
             assertCurrent() {
                 if (!authenticated()) throw new ServiceError("unauthorized", "登录已失效，请重新登录。")
             },
@@ -34,9 +46,12 @@ export async function submitTurn(request: FastifyRequest, reply: FastifyReply, s
                 run.tool(event)
                 request.log.info({ traceId, ...event }, "Assistant tool completed")
             },
-            onDraftRejected(issues, rule) {
+            onDraftRejected(issues, rule, detail) {
                 trace.rejected = issues[0]?.path
-                if (issues[0]) timeline.record({ kind: "rejection", code: issues[0].code, issues: issues.length, path: issues[0].path, rule })
+                const binding = bindingReasonSchema.safeParse(detail?.code).data
+                if (issues[0]) timeline.record({ kind: "rejection", code: issues[0].code, issues: issues.length, path: issues[0].path, rule,
+                    ...(binding && { binding, filterableCount: detail?.constraint?.filterableCount,
+                        queryResolved: binding.startsWith("control_") ? binding !== "control_query" : undefined }) })
                 request.log.warn({ traceId, issues, rule }, "Assistant candidate rejected")
             },
             onUsage(usage) {
@@ -47,12 +62,16 @@ export async function submitTurn(request: FastifyRequest, reply: FastifyReply, s
                     elapsedMs: Math.round(performance.now() - started) }, "Assistant turn ended")
             },
         }))
-        const response = assistantResponseSchema.parse({ requestId: input.requestId, traceId, blocks, dialogueRef, ...(proposal && { proposal }) })
+        const response = assistantResponseSchema.parse({ requestId: input.requestId, traceId, blocks, dialogueRef, feedback, activity, transcript, ...(proposal && { proposal }) })
         reply.header("Cache-Control", "no-store")
         request.log.info({ traceId, kinds: response.blocks.map(({ kind }) => kind) }, "Assistant results delivered")
-        run.finish(timeline.complete(response))
+        run.finish(timeline.complete(response), taskBlocker(response.blocks))
         return response
     } catch (error) {
+        if (authenticated()) {
+            trace.activity = activity
+            trace.dialogueRef = dialogueRef
+        }
         const state = error instanceof ServiceError && error.reason === "ai_cancelled" ? "cancelled" : "failed"
         run.finish(state)
         timeline.fail(state, error)

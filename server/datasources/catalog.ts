@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import { datasourceInputSchema, isApiEngine, type ListedDatasource, type PublicDatasource } from "../../shared/schemas/datasource.js"
 import { ServiceError } from "../errors.js"
 import type { Storage } from "../storage.js"
@@ -27,6 +28,15 @@ export class DatasourceCatalog {
 
     getPublic(id: string) {
         return this.#storage.db.prepare<[string], PublicDatasource>("SELECT id, name, engine FROM datasources WHERE id = ?").get(id) ?? null
+    }
+
+    // A connection replacement invalidates object references even when the new schema is identical.
+    connectionStamp(id: string) {
+        const row = this.#storage.db.prepare<[string], { encrypted_config: string }>(
+            "SELECT encrypted_config FROM datasources WHERE id = ?",
+        ).get(id)
+        if (!row) throw new ServiceError("not_found", "Datasource not found")
+        return createHash("sha256").update(row.encrypted_config).digest("base64url")
     }
 
     list() {

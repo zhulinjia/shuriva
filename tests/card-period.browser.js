@@ -1,3 +1,4 @@
+import { fixtureAccess } from "./fixtures/browser-access.js"
 import assert from "node:assert/strict"
 
 export default async function cardPeriod(page, origin) {
@@ -7,11 +8,11 @@ export default async function cardPeriod(page, origin) {
     const { paymentPath } = await (await page.request.get(origin + "/test-info")).json()
     const { id } = await (await post("datasources", { name: "充值验收库", engine: "sqlite", config: { path: paymentPath } })).json()
     const source = origin + "/api/datasources/" + id
-    const { preferences } = await (await page.request.get(source + "/schema")).json()
+    const { preferences, tables: schema } = await (await page.request.get(source + "/schema")).json()
     const tables = [{ name: "payments", description: "一行一笔订单", columns: [
         { name: "state", description: "PAID 表示支付成功" }, { name: "paid_at", description: "支付时间" },
     ] }]
-    assert.ok((await page.request.put(source + "/metadata", { headers, data: { ...preferences, tables } })).ok())
+    assert.ok((await page.request.put(source + "/metadata", { headers, data: { ...preferences, tables, access:fixtureAccess(schema) } })).ok())
     const button = name => page.getByRole("button", { name, exact: true }).first()
     await page.goto(origin + "/community?workspace=new")
     await button("选择数据源").click()
@@ -23,10 +24,11 @@ export default async function cardPeriod(page, origin) {
     const reply = await (await response).json()
     assert.deepEqual(reply.blocks?.map(b => b.kind), ["draft"])
     const counts = [["今天", 1], ["昨天", 1], ["最近 7 天", 3], ["最近 30 天", 4]]
-    const titles = counts.map(([period]) => "成功支付订单统计 · " + period)
+    const titles = counts.map(([period]) => period.replaceAll(" ", ""))
     const draft = reply.blocks[0].document
     assert.deepEqual(draft.components.map(c => c.title), titles)
-    assert.deepEqual(draft.queries[0].filters, [{ field: "state", operator: "eq", value: "PAID" }])
+    assert.equal(draft.queries[0].sql, "SELECT paid_at FROM payments WHERE state = :state")
+    assert.deepEqual(draft.queries[0].parameters, {state:"PAID"})
     const verify = async () => {
         for (const [index, [, value]] of counts.entries()) {
             await page.getByRole("region", { name: titles[index], exact: true }).getByText(String(value), { exact: true }).waitFor()

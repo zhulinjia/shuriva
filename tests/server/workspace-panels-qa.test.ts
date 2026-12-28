@@ -1,12 +1,12 @@
-import { compilePresentation } from "../../server/ai/presentation-plan.js"
+import { compilePresentation } from "../../server/workspaces/editing/presentation-plan.js"
 import { moveCell, panelOrder } from "../../shared/workspace-layout.js"
-import { preflightEdit } from "../../server/ai/edit-preflight.js"
+import { preflightEdit } from "../../server/workspaces/editing/edit-preflight.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { matchesPlan } from "../../server/ai/edit-result.js"
-import type { EditPlan } from "../../server/ai/schemas/edit-plan.js"
-import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import type { EditPlan } from "../../server/workspaces/editing/schemas/edit-plan.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { changedBindingQueries } from "../../server/workspaces/bindings.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
@@ -14,8 +14,14 @@ import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { workspaceCells } from "../../src/app/community/workspaces/workspace-grid.js"
 
 const query = {
-    id: "orders", datasourceId: randomUUID(), table: "orders", fields: ["id", "state"],
-    filters: [{ field: "state", operator: "eq", value: "paid" }],
+    id: "orders",
+    datasourceId: randomUUID(),
+    table: "orders",
+    fields: ["id", "state"],
+    identity: "id",
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT id, state FROM orders WHERE state = :p0",
+    parameters: {"p0":"paid"},
 }
 const list = {
     id: "list", type: "table", title: "订单", queryId: query.id,
@@ -42,7 +48,7 @@ test("panel membership and removal are replayable presentation edits with stable
     assert.deepEqual(changedBindingQueries(grouped, before), new Set())
     assert.match(describeVersionChanges(before, grouped).join(" "), /分组/)
     const forged = structuredClone(grouped)
-    forged.queries[0]!.filters = []
+    forged.queries[0]!.parameters = { p0: "cancelled" }
     assert.ok(!matchesPlan(before, forged, plan("list", "total")))
     assert.deepEqual(changedBindingQueries(forged, before), new Set([query.id]))
 
@@ -85,7 +91,7 @@ test("one edit can change record presentation, form and page filter together, wi
     const changes = {
         recordView: { kind: "kanban", groupField: "state", titleField: "id" },
         pageFilters: [{ ...list.controls[0], id: "page" }],
-        form: { keyField: "id", operations: ["update"], fields: [{ field: "state" }] },
+        form: { keyField: "id", operations: ["update"], updateEntry: "toolbar", fields: [{ field: "state" }] },
     }
     assert.equal(preflightEdit(before, actions), undefined)
     assert.ok(preflightEdit(before, { actions: [...actions.actions, actions.actions[0]!] }))
@@ -96,7 +102,7 @@ test("one edit can change record presentation, form and page filter together, wi
     assert.ok(!matchesPlan(before, result, { actions: actions.actions.slice(0, 2) }))
     const partial = workspace([{ ...list, ...changes, form: undefined }])
     assert.ok(!matchesPlan(before, partial, actions))
-    result.queries[0]!.filters = []
+    result.queries[0]!.parameters = { p0: "cancelled" }
     assert.ok(!matchesPlan(before, result, actions))
 })
 

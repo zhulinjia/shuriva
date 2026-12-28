@@ -9,6 +9,7 @@ import { snapshotFilename, storagePaths } from "../../storage-paths.js"
 import type { Storage } from "../../storage.js"
 import type { FileRelationMapping, FileRelationStats, FileSelection } from "../../../shared/schemas/file-import.js"
 import type { ImportTable } from "./parser.js"
+import type { writeSnapshot } from "./snapshot-writer.js"
 
 export function fileDatasourcePath(storage: Pick<Storage, "dataDir">, id: string): string {
     return join(storagePaths(storage.dataDir).snapshotsDir, snapshotFilename(id))
@@ -46,6 +47,7 @@ async function runSnapshotJob<T>(job: SnapshotJob): Promise<T> {
 }
 
 type PreparedSnapshot = {
+    initialTables: ReturnType<typeof writeSnapshot>
     publish(): void
     discard(): void
 }
@@ -96,8 +98,10 @@ export class FileSnapshots {
             const destination = this.path(id)
             const stage = this.#staging.reserve(destination)
             try {
-                await runSnapshotJob({ kind: "prepare", path: destination, stage: stage.path, tables, selections, revision, relations })
-                return stage
+                const initialTables = await runSnapshotJob<PreparedSnapshot["initialTables"]>({
+                    kind: "prepare", path: destination, stage: stage.path, tables, selections, revision, relations,
+                })
+                return { initialTables, publish: () => stage.publish(), discard: () => stage.discard() }
             } catch (error) {
                 stage.discard()
                 throw error

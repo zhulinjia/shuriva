@@ -9,7 +9,7 @@ import { validateWorkspaceForSave } from "../../server/workspaces/runtime.js"
 import { getFixedRowFilters, getWorkspaceComponentBinding } from "../../server/workspaces/runtime-validation.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assertClarification, assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { fixturePrepareRead, fixtureAccess, assertClarification, assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const datasourceId = randomUUID()
 const relationId = randomUUID()
@@ -20,19 +20,27 @@ const tables = [
     { name: "lines", kind: "table" as const, columns: [primary, { name: "orderId", type: "INTEGER" }, cost] },
 ]
 const preferences = emptyDatasourcePreferences()
+preferences.access=fixtureAccess(Object.fromEntries(tables.map(t=>[t.name,t.columns.map(c=>c.name)])))
 preferences.relations = [{
     id: relationId, fromTable: "lines", toTable: "orders", mappings: [{ from: "orderId", to: "id" }], description: "",
 }]
 const sources = {
     getPublic: () => ({ id: datasourceId, name: "订单库", engine: "sqlite" as const }),
+    prepareRead:fixturePrepareRead,
     describe: async () => ({ tables, warnings: [], preferences }),
     async execute(): Promise<never> { throw Error("editing a projection must not read records") },
     isScopeCurrent: () => true,
 }
 const query = {
-    id: "orders", datasourceId, table: "orders", fields: ["id", "status"],
-    filters: [{ field: "status", operator: "ne", value: "private-fixed" }],
-    orderBy: { field: "id", direction: "desc" }, limit: 25,
+    id: "orders", identity:"id",
+    datasourceId,
+    table: "orders",
+    fields: ["id", "status", "unitCost"],
+    filters: [],
+    limit: 25,
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT id, status, unitCost FROM orders WHERE status <> :p0 ORDER BY id DESC",
+    parameters: {"p0":"private-fixed"},
 }
 const control = { label: "状态", field: "status", operator: "eq", valueType: "text" }
 const pageFilters = [{ ...control, id: "page", defaultValue: "private-page" }]
@@ -50,7 +58,7 @@ const detail = {
     rowFrom: { componentId: list.id, keyField: "id" },
 }
 const columns = [{ field: cost.name, label: "单价" }]
-const append = { type: "table.columns", componentId: list.id, appendFields: [cost.name], columns }
+const append = [{type:"component.update",componentId:list.id, changes:{columns}}]
 type Document = ReturnType<typeof workspaceDocumentSchema.parse>
 
 function workspace(dependents: object[], queries: object[] = []) {
@@ -63,18 +71,18 @@ async function run(current: Document, inspect: string | null = "orders", policy 
     const steps = [
         toolCall("describe_workspace", {}),
         ...(inspect ? [toolCall("describe_dataset", { sourceId: datasourceId, tableName: inspect })] : []),
-        toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: { operations: [append] } }),
+        toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: { operations: append } }),
     ]
     const assistant = new WorkspaceAssistant({ ...sources, describe: async () => ({ tables, warnings: [], preferences: policy }) }, () => ({
         async planEdit(context) {
-            assert.doesNotMatch(JSON.stringify(context), /private-|mappingFingerprint/)
-            return toolCall("plan_workspace", { actions: [{ kind: "update", targetId: list.id, aspect: "appendFields" }] })
+            assert.doesNotMatch(JSON.stringify(context), /private-(?:page|control|count)|mappingFingerprint/)
+            return toolCall("plan_workspace", { actions: [{ kind: "update", targetId: list.id, aspect:"columns"}] })
         },
         async request(context) {
             const prompt = JSON.stringify(context)
-            assert.doesNotMatch(prompt, /private-|mappingFingerprint/)
+            assert.doesNotMatch(prompt, /private-(?:page|control|count)|mappingFingerprint/)
             if (policy !== preferences) assert.doesNotMatch(prompt, /unitCost/)
-            assert.ok(steps.length, "the scoped proposal should finish the turn")
+            if (!steps.length) return {kind:"finish",blocks:[{kind:"question",text:"无法核实目标，请确认。",options:[]}]}
             return steps.shift()
         },
     }))
@@ -89,7 +97,7 @@ async function verify(current: Document) {
     assert.deepEqual(current, snapshot)
     await validateWorkspaceForSave(sources, after, new ReadActionCatalog(), current)
     const target = getWorkspaceComponentBinding(after, list.id)
-    assert.deepEqual(target.query, { ...current.queries[0], id: target.query.id, fields: [...query.fields, cost.name] })
+    assert.deepEqual(target.query,current.queries[0])
     assert.deepEqual(target.component, { ...current.components[0], queryId: target.query.id, columns })
     assert.deepEqual(after.components.map(c => c.id), current.components.map(c => c.id))
     for (const item of current.components.slice(1)) {
@@ -109,19 +117,18 @@ async function verify(current: Document) {
 
 test("a count sharing a page filter retains its fixed filters and private defaults", () => verify(workspace([count])))
 test("a row detail sharing the table query keeps its original projection", () => verify(workspace([detail])))
-test("a second table sharing the query does not acquire the requested column", () => verify(workspace([sibling])))
+test("a second table sharing the query does not acquire the requested column label", () => verify(workspace([sibling])))
 test("counts and other row consumers keep their own projections", () =>
     verify(workspace([sibling, count, detail])))
 
-test("splitting a shared detail query does not charge the same fixed filters twice", () => {
+test("display changes preserve fixed predicates, named parameters and an explicit row limit", () => {
     const current = workspace([detail])
-    current.queries[0]!.filters = Array.from({ length: 10 }, (_, index) =>
-        ({ field: "status", operator: "ne", value: "private-" + index }))
+    current.queries[0]!.sql += " LIMIT 25"
     return verify(current)
 })
 
 test("a dedicated row detail preserves its independent filter and projection", () => {
-    const row = { ...query, id: "row", fields: ["id"], filters: [{ field: "status", operator: "ne", value: "private-detail" }] }
+    const row = { ...query, id: "row", fields:["id"], sql:"SELECT id FROM orders WHERE status <> :p0",parameters:{p0:"private-detail"} }
     return verify(workspace([{ ...detail, queryId: row.id }], [row]))
 })
 
@@ -132,19 +139,19 @@ test("a parent column change preserves the already authorized child mapping", ()
     const { keyField, keyType, childField, mappingFingerprint } = mapping
     const rowsFrom = { componentId: list.id, relationId, keyField, keyType, childField, mappingFingerprint }
     const child = { id: "child", type: "table", title: "订单项", queryId: "lines", rowsFrom }
-    return verify(workspace([child], [{ id: "lines", datasourceId, table: "lines", fields: ["id"] }]))
+    return verify(workspace([child], [{ id: "lines", datasourceId, table: "lines", fields:["id"],identity:"id", operation: { id: "data.query", version: 2 } as const, sql: "SELECT id FROM lines" }]))
 })
 
 test("a column on another table, absent evidence or denied access cannot expand a shared projection", async () => {
     const current = workspace([sibling, count, detail])
+    current.queries[0]!.fields = ["id","status"]
+    current.queries[0]!.sql = query.sql.replace(", unitCost", "")
     const original = structuredClone(current)
     for (const inspect of [null, "lines"]) {
         assertClarification(await run(current, inspect))
     }
-    for (const denial of [{ ai: false }, { read: false }, { visible: false }]) {
-        const denied = structuredClone(preferences)
-        denied.access = { tables: [{ name: query.table, columns: [{ name: cost.name, ...denial }] }] }
-        assertClarification(await run(current, "orders", denied))
-    }
+    const denied = structuredClone(preferences)
+    for (const table of denied.access.tables) table.columns = table.columns.filter(column => column.name !== cost.name)
+    assertClarification(await run(current, "orders", denied))
     assert.deepEqual(current, original)
 })

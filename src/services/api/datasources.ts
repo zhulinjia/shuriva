@@ -1,6 +1,7 @@
 import { publicDatasourceSchema, datasourceDeletionSchema, datasourceListSchema, type CreateDatasourceInput } from "@shared/schemas/datasource"
 import { datasourcePreferencesSchema, datasourceSchemaResponse, type DatasourcePreferences } from "@shared/schemas/datasource-metadata"
 import { descriptionBatchResultSchema, type DescriptionBatchRequest } from "@shared/schemas/source-descriptions"
+import { dictionaryRequestSchema, sourceDictionarySchema, type DictionaryRequest } from "@shared/schemas/source-dictionary"
 import { api } from "./http"
 
 const sourceResponse = { schema: publicDatasourceSchema, message: "服务端返回了无效的数据源。" }
@@ -12,10 +13,15 @@ const schemaResponse = { schema: datasourceSchemaResponse, message: "服务端�
 export const createDatabaseSource = (input: CreateDatasourceInput, key: string) =>
     api("/datasources", { method: "POST", body: input, headers: { "Idempotency-Key": key }, response: sourceResponse })
 export const getSources = () => api("/datasources", { response: sourcesResponse })
+export const sourceDictionary = (id: string, input: DictionaryRequest, signal?: AbortSignal) =>
+    api(`/datasources/${encodeURIComponent(id)}/dictionary`, {
+        method: "POST", body: dictionaryRequestSchema.parse(input), signal,
+        response: { schema: sourceDictionarySchema, message: "取值显示设置无法读取，请刷新核对。" },
+    })
 export const fillSourceDescriptions = (id: string, body: DescriptionBatchRequest, signal: AbortSignal) =>
     api(`/datasources/${encodeURIComponent(id)}/descriptions`, {
         method: "POST", body, signal,
-        response: { schema: descriptionBatchResultSchema, message: "说明补全结果无法读取，请刷新核对。" },
+        response: { schema: descriptionBatchResultSchema, message: "分析和补全结果无法读取，请刷新核对。" },
     })
 export const deleteDatasource = (id: string) =>
     api(`/datasources/${encodeURIComponent(id)}`, {

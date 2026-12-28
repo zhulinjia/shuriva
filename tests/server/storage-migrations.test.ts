@@ -42,6 +42,22 @@ test("a new instance initializes once and reopens with the original key", t => {
     try { assert.equal(reopened.open(sealed), "first boot") } finally { reopened.close() }
 })
 
+test("version 11 adds dialogue storage without changing live login sessions", t => {
+    const dir = emptyDirectory(t)
+    const first = createStorage(dir)
+    const expires = Date.now() + 60_000
+    try {
+        first.db.exec("DROP TABLE assistant_dialogue_snapshots; PRAGMA user_version=11")
+        first.db.prepare("INSERT INTO sessions VALUES ('current', ?)").run(expires)
+    } finally { first.close() }
+    const storage = createStorage(dir)
+    try {
+        assert.equal(storage.db.pragma("user_version", { simple: true }), storageVersion)
+        assert.equal(storage.db.prepare("SELECT expires_at FROM sessions WHERE token_hash='current'").pluck().get(), expires)
+        assert.equal(storage.db.prepare("SELECT count(*) FROM assistant_dialogue_snapshots").pluck().get(), 0)
+    } finally { storage.close() }
+})
+
 test("a surviving key cannot initialize a missing or empty database", t => {
     const { dir, path } = archive(t)
     assert.throws(() => createStorage(dir).close(), /database is missing/)
@@ -106,7 +122,7 @@ test("unversioned instances compact old responses and preserve legitimate replay
     for (let iteration = 0; iteration < 2; iteration++) {
         const storage = createStorage(dir)
         try {
-            assert.equal(storage.db.pragma("user_version", { simple: true }), 11)
+            assert.equal(storage.db.pragma("user_version", { simple: true }), storageVersion)
             const operations = new CreateOperations(storage)
             assert.deepEqual(operations.begin("workspace", key, document).replay(), saved)
             assert.throws(() => operations.begin("workspace", gone, document).replay(), { reason: "creation_removed" })
@@ -126,7 +142,7 @@ test("v7 instances install the API dispatch ledger without touching existing wor
     } finally { original.close() }
     const storage = createStorage(dir)
     try {
-        assert.equal(storage.db.pragma("user_version", { simple: true }), 11)
+        assert.equal(storage.db.pragma("user_version", { simple: true }), storageVersion)
         assert.deepEqual(storage.db.prepare("SELECT document, revision FROM workspaces WHERE id=?").get(id),
             { document, revision: 2 })
         assert.equal(storage.db.prepare("SELECT 1 FROM api_dispatch").get(), undefined)

@@ -9,25 +9,33 @@ export const inputs = [
     ".dockerignore", "Dockerfile", "compose.yaml", ".github/workflows",
 ]
 
-export function fingerprint(root, paths = inputs) {
-    const hash = createHash("sha256")
+export const privateInput = file => file === "node_modules" || file.startsWith(".env")
+
+export function visitInputs(root, paths, consume) {
     function visit(name, artifact) {
         const path = join(root, name)
         const stat = lstatSync(path)
         if (stat.isDirectory()) {
             for (const file of readdirSync(path).sort()) {
-                const privatePath = file === "node_modules" || file.startsWith(".env")
+                const privatePath = privateInput(file)
                 if (artifact && privatePath) throw new Error("构建产物包含环境文件或依赖目录。")
                 if (!artifact && (privatePath || file.endsWith(".tsbuildinfo"))) continue
                 visit(name + "/" + file, artifact)
             }
         } else {
             if (!stat.isFile()) throw new Error("候选文件必须为普通文件")
-            const digest = createHash("sha256").update(readFileSync(path)).digest("hex")
-            hash.update(JSON.stringify([name, digest]))
+            consume(name, path)
         }
     }
     for (const file of [...paths].sort()) visit(file, file === "dist" || file === "dist-server")
+}
+
+export function fingerprint(root, paths = inputs) {
+    const hash = createHash("sha256")
+    visitInputs(root, paths, (name, path) => {
+        const digest = createHash("sha256").update(readFileSync(path)).digest("hex")
+        hash.update(JSON.stringify([name, digest]))
+    })
     return hash.digest("hex")
 }
 

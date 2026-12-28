@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
@@ -22,7 +23,7 @@ async function setup(t: TestContext, records = ["first", "second", "third", "fou
     const store = new WorkspaceStore(storage)
     const template = documentFor(source)
     const document = workspaceDocumentSchema.parse({
-        ...template, components: [
+        ...template, queries: template.queries.map(query => ({ ...query, sql: query.sql + " ORDER BY id" })), components: [
             { ...template.components[0], columns: [{ field: "name", label: "姓名" }] },
             { type: "count", id: "count", queryId: "records", title: "计数" },
         ],
@@ -90,35 +91,28 @@ test("export tickets bind the current session, exact parameters, metadata, schem
     modify("ALTER TABLE records ADD COLUMN extra TEXT")
     assert.equal((await post(input)).statusCode, 409)
     const fresh = { ...input, token: (await options()).token }
-    access({ tables: [{ name: "records", columns: [{ name: "name", export: false }] }] })
-    assert.equal((await post(fresh)).statusCode, 409)
+    access({ version: 3, tables: [{ name: "records", columns: [readableField("name")] }] })
+    assert.equal((await post(fresh)).statusCode, 403)
     store.write(() => store.manage(saved.id, { revision: 1, organizationRevision: 0, action: "trash" }))
     assert.equal((await post(input)).statusCode, 404)
 })
 
-test("row policy, masks, field vetoes and table vetoes apply even to aliases and aggregate outputs", async t => {
-    const { base, source, options, post, access, modify, store } = await setup(t)
-    modify("UPDATE records SET status='excluded' WHERE id<>3")
-    access({ tables: [{ name: "records", row: { field: "status", value: "active" },
-        columns: [{ name: "name", mask: "partial" }, { name: "status", export: false }] }] })
-    const { token, fields } = await options()
-    assert.deepEqual(fields, ["id"])
-    const input = { ...base, token, fields, format: "csv", scope: "all" }
-    assert.deepEqual(parse((await post(input)).body, { bom: true }), [["id"], ["3"]])
-    for (const name of ["name", "status"]) assert.equal((await post({ ...input, fields: [name] })).statusCode, 403)
-    access({ tables: [{ name: "records", columns: [{ name: "id", export: false }] }] })
+test("exports recheck the physical dependency behind an alias or aggregate", async t => {
+    const { base, source, options, post, access, store } = await setup(t)
     const blank = documentFor(source)
-    const saveQuery = (query: object) => store.create(workspaceDocumentSchema.parse({
-        ...blank, queries: [{ ...blank.queries[0], ...query }],
+    const save = (sql: string, fields: string[]) => store.create(workspaceDocumentSchema.parse({
+        ...blank, queries: [{ ...blank.queries[0], identity: undefined, sql, fields }],
     })).id
-    const aggregate = saveQuery({ fields: ["status", "total"], aggregates: [{ fn: "count", field: "id", as: "total" }], groupBy: ["status"] })
-    assert.deepEqual((await options(base, aggregate)).fields, ["status"])
-    const sql = saveQuery({ fields: ["number"], sql: "SELECT id AS number FROM records" })
-    assert.equal((await post(base, "export-options", undefined, sql)).statusCode, 403)
-    access({ tables: [{ name: "records", export: false }] })
-    assert.equal((await post(base, "export-options")).statusCode, 403)
-    access({ tables: [], exportDefault: false })
-    assert.equal((await post(base, "export-options")).statusCode, 403)
+    const aggregate = save("SELECT status, COUNT(id) AS total FROM records GROUP BY status", ["status", "total"])
+    const alias = save("SELECT id AS number FROM records", ["number"])
+    assert.deepEqual((await options(base, aggregate)).fields, ["status", "total"])
+    assert.deepEqual((await options(base, alias)).fields, ["number"])
+    access({ version: 3, tables: [{ name: "records", columns: [readableField("status")] }] })
+    for (const id of [aggregate, alias]) {
+        assert.ok([400, 403].includes((await post(base, "export-options", undefined, id)).statusCode))
+    }
+    access({ version: 3, tables: [] })
+    assert.ok([400, 403].includes((await post(base, "export-options")).statusCode))
 })
 
 test("all rows come from one statement even if records swap positions across the former page boundary", async t => {
@@ -192,9 +186,11 @@ test("file snapshots retain distinct tuples when only a repeating large field is
             name: "records", files: [{ name: "records.csv", content }],
             tables: [{ fileIndex: 0, sheet: "records", table: "records", mode: "add" }],
         })
+        const metadata = new MetadataStore(storage)
+        metadata.save(source.id, { ...metadata.read(source.id), access: { version: 3, tables: [{ name: "records", columns: ["id", "name"].map(readableField) }] } })
         const blank = documentFor(source.id)
         const saved = await app.workspaces.create(workspaceDocumentSchema.parse({
-            ...blank, queries: [{ ...blank.queries[0], fields: ["id", "name"], distinct: true }],
+            ...blank, queries: [{ ...blank.queries[0], sql: "SELECT DISTINCT id, name FROM records", fields: ["id", "name"], identity: undefined }],
         }))
         const actor = { session: "snapshot", signal: new AbortController().signal, assertCurrent() {} }
         const query = { revision: saved.revision, componentId: "table" }
@@ -214,7 +210,7 @@ test("a revocation during an all-rows read takes priority over disclosing an ove
     const run = DatasourceService.prototype.execute
     const intercept = t.mock.method(DatasourceService.prototype, "execute", async function (this: DatasourceService, ...args: Parameters<typeof run>) {
         const rows = await run.apply(this, args)
-        access({ tables: [], exportDefault: false })
+        access({ version: 3, tables: [] })
         return rows
     })
     const result = await post(input)

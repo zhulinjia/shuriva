@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
 import { buildAiMetadata } from "../../server/datasources/ai-metadata.js"
-import { foreignKeyId } from "../../server/datasources/query-relations.js"
+import { nativeQuery, readableField } from "../fixtures/native-query.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { datasourceSchemaResponse } from "../../shared/schemas/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
@@ -11,7 +11,7 @@ import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
 import { createFixture, documentFor, tablePreview, WRITE_HEADERS } from "./fixture.js"
 
 const preview = "/api/workspaces/preview"
-const scope = { field: "tenant", value: "east" }
+const columns = (...names: string[]) => names.map(readableField)
 const restricted = /private-a|private-b|west-only|other-tenant|original-secret|sensitive@/
 type Response = { statusCode: number; body: string }
 
@@ -21,7 +21,7 @@ function denied(result: Response) {
 }
 
 async function setup(t: TestContext) {
-    const { app, login, createSource, createSqliteFile } = await createFixture(t)
+    const { app, storage, login, createSource, createSqliteFile } = await createFixture(t)
     const cookie = await login()
     const headers = { ...WRITE_HEADERS, cookie }
     const path = createSqliteFile("ok", ["private-a", "west-only", "private-b"])
@@ -42,10 +42,10 @@ async function setup(t: TestContext) {
     const datasourceId = await createSource(cookie, "test", path)
     const url = "/api/datasources/" + datasourceId
     const metadata = (payload: object) => app.inject({ method: "PUT", url: url + "/metadata", headers, payload })
-    let revision = 0
+    let revision = (await app.inject({ method: "GET", url: url + "/schema", headers })).json().preferences.revision
     async function setAccess(policy: object, others: object[] = []) {
         const result = await metadata({
-            ...emptyDatasourcePreferences(), revision, access: { tables: [{ name: "records", ...policy }, ...others] },
+            ...emptyDatasourcePreferences(), revision, access: { version: 3, tables: [{ name: "records", ...policy }, ...others] },
         })
         assert.equal(result.statusCode, 200, result.body)
         assert.equal(result.json().revision, ++revision)
@@ -56,50 +56,77 @@ async function setup(t: TestContext) {
             ...(url.endsWith("/versions/query") && { [VERSION_READ_HEADER]: randomUUID() }),
         },
     })
-    const query = { datasourceId, table: "records", id: "records", fields: ["id", "status"] }
+    const query = nativeQuery(datasourceId, "SELECT id, status FROM records", "records", ["id", "status"], { id: "records" })
     const read = (patch: object = {}) => post(preview, tablePreview({ ...query, ...patch }))
     const document = workspaceDocumentSchema.parse({ ...documentFor(datasourceId), version: 2, queries: [query] })
-    return { app, path, headers, url, datasourceId, query, document, read, post, setAccess, metadata }
+    return { app, storage, path, headers, url, datasourceId, query, document, read, post, setAccess, metadata }
 }
 
-test("server projection distinguishes hidden-by-default, masked and inaccessible values", async (t) => {
-    const { read, setAccess, metadata } = await setup(t)
-    await setAccess({ row: scope, columns: [
-        { name: "id", defaultVisible: false }, { name: "name", mask: "full" }, { name: "email", mask: "partial" },
-        { name: "secret", visible: false }, { name: "status", filter: false, sort: false },
-    ] })
-    const shown = await read({ fields: ["id", "status", "name", "email"], orderBy: { field: "id", direction: "asc" } })
-    assert.equal(shown.statusCode, 200, shown.body)
-    assert.doesNotMatch(shown.body, restricted)
-    const rows = shown.json<{ rows: { id: number; name: unknown; email: unknown }[] }>().rows
-    assert.deepEqual(rows.map(r => r.id), [1, 3])
-    assert.ok(rows.every(row => "name" in row && "email" in row))
-    denied(await read({ fields: ["secret"] }))
-    denied(await read({ filters: [{ field: "secret", operator: "ne", value: null }] }))
-    denied(await read({ filters: [{ field: "status", operator: "eq", value: "ok" }] }))
-    denied(await read({ orderBy: { field: "status", direction: "desc" } }))
-    denied(await metadata({ ...emptyDatasourcePreferences(), access: { tables: [] } }))
-    denied(await read({ fields: ["secret"] }))
+test("retired source rules are rejected without rewriting metadata or discarding saved settings", async t => {
+    const { app, storage, headers, url, datasourceId, metadata } = await setup(t)
+    const read = () => app.inject({ url: url + "/schema", headers })
+    const schema = datasourceSchemaResponse.parse((await read()).json())
+    const { revision, ...settings } = schema.preferences
+    assert.equal((await metadata({ ...schema.preferences, semantics: [] })).statusCode, 400)
+    assert.deepEqual((await read()).json().preferences, schema.preferences)
+    assert.ok(!datasourceSchemaResponse.safeParse({ ...schema, ruleHistory: [] }).success)
+    assert.ok(!datasourceSchemaResponse.safeParse({ ...schema, tables: [{ ...schema.tables[0], businessRules: [] }] }).success)
+
+    const payload = storage.seal({ ...settings, semantics: [] })
+    storage.db.prepare("UPDATE datasource_metadata SET encrypted_payload = ? WHERE datasource_id = ?").run(payload, datasourceId)
+    assert.equal((await read()).statusCode, 409)
+    assert.equal((await metadata(schema.preferences)).statusCode, 409)
+    const stored = storage.db.prepare("SELECT revision, encrypted_payload FROM datasource_metadata WHERE datasource_id = ?").get(datasourceId)
+    assert.deepEqual(stored, { revision, encrypted_payload: payload })
 })
 
-test("restricting a source excludes unapproved views and partial primary keys from AI metadata", async (t) => {
-    const { app, url, datasourceId, headers, read, setAccess, metadata } = await setup(t)
-    const fields = ["public_value"]
-    assert.equal((await read({ table: "summary", fields })).statusCode, 200)
-    await setAccess({ columns: [{ name: "secret", visible: false }] }, [
-        { name: "batches", columns: [{ name: "day", ai: false }] },
-        { name: "payments", ai: false },
+test("retired access formats and forged automatic grants never overwrite the stored source policy", async t => {
+    const { app, headers, url, metadata, setAccess } = await setup(t)
+    await setAccess({ columns: columns("id", "status") })
+    const current = async () => datasourceSchemaResponse.parse((await app.inject({ url: url + "/schema", headers })).json()).preferences
+    const saved = await current()
+    for (const access of [
+        { version: 2, tables: [{ name: "records", columns: [{ name: "secret", ai: true }] }] },
+        { version: 3, tables: [{ name: "records", columns: [{ ...readableField("status"), ai: true }] }] },
+        { version: 3, tables: [{ name: "records", columns: [{ ...readableField("status"), allowAiValues: true }] }] },
+    ]) {
+        assert.equal((await metadata({ ...saved, access })).statusCode, 400)
+        assert.deepEqual(await current(), saved)
+    }
+    const manual = { ...readableField("status"), permissionOrigin: "user", allowAiValues: true }
+    await setAccess({ columns: [readableField("id"), manual] })
+    assert.deepEqual((await current()).access.tables[0]?.columns, [readableField("id"), manual])
+})
+
+test("a column read grant covers SQL expressions and predicates but never authorizes another field", async t => {
+    const { read, setAccess, metadata } = await setup(t)
+    await setAccess({ columns: columns("id", "status") })
+    const shown = await read({ sql: "SELECT id, status FROM records ORDER BY id" })
+    assert.equal(shown.statusCode, 200, shown.body)
+    assert.deepEqual(shown.json().rows.map((row: { id: number }) => row.id), [1, 2, 3])
+    for (const sql of [
+        "SELECT secret AS status FROM records",
+        "SELECT COUNT(secret) AS status FROM records",
+        "SELECT id AS status FROM records WHERE secret IS NOT NULL",
+        "SELECT id AS status FROM records ORDER BY secret",
+    ]) denied(await read({ fields: ["status"], sql }))
+    denied(await metadata({ ...emptyDatasourcePreferences(), access: { tables: [] } }))
+    denied(await read({ fields: ["secret"], sql: "SELECT secret FROM records" }))
+})
+
+test("a restricted source excludes unapproved views and incomplete primary keys from AI metadata", async t => {
+    const { app, url, datasourceId, headers, read, setAccess } = await setup(t)
+    const view = { table: "summary", fields: ["public_value"], sql: "SELECT public_value FROM summary" }
+    assert.equal((await read(view)).statusCode, 200)
+    await setAccess({ columns: columns("id") }, [
+        { name: "batches", columns: columns("site") },
     ])
-    const legacy = await metadata({ ...emptyDatasourcePreferences(), revision: 1 })
-    assert.equal(legacy.statusCode, 200, legacy.body)
     const response = await app.inject({ method: "GET", url: url + "/schema", headers })
     const schema = datasourceSchemaResponse.parse(response.json())
     const { tables } = buildAiMetadata(schema, schema.preferences, "sqlite", datasourceId)
     assert.deepEqual(tables.find(t => t.name === "batches")?.columns.map(c => [c.name, c.primaryKeyPosition]), [["site", undefined]])
     assert.ok(!tables.some(t => ["payments", "summary"].includes(t.name)))
-    denied(await read({ fields: ["secret"] }))
-    denied(await read({ table: "summary", fields }))
-    denied(await read({ table: "summary", fields, sql: "SELECT public_value FROM summary" }))
+    denied(await read(view))
 })
 
 test("saved pages, totals, runtime options and historical results recheck current source access", async (t) => {
@@ -116,76 +143,31 @@ test("saved pages, totals, runtime options and historical results recheck curren
         { where: { join: "or", groups: [{ join: "and", rules: [{ field: "status", operator: "eq", values: ["ok"] }] }] } },
     ]
     for (const option of options) assert.equal((await load(option)).statusCode, 200)
-    await setAccess({ row: scope, columns: [{ name: "status", sort: false, filter: false }] })
+    await setAccess({ columns: columns("id") })
     for (const option of options) denied(await load(option))
-    for (const [suffix, body] of [
-        ["/query", { componentId: "table", revision }], ["/versions/query", versions],
-    ] as const) {
-        const result = await post(url + suffix, body)
-        assert.equal(result.statusCode, 200, result.body)
-        assert.doesNotMatch(result.body, restricted)
-        assert.deepEqual(result.json().rows, [{ id: 1, status: "ok" }, { id: 3, status: "ok" }])
-        assert.deepEqual((await post(url + suffix, body, true)).json(), { total: 2 })
-    }
-    await setAccess({ read: false })
-    denied(await load({ pageSize: 2 }))
+    denied(await post(url + "/query", { componentId: "table", revision }))
+    denied(await post(url + "/query", { componentId: "table", revision }, true))
     denied(await post(url + "/versions/query", versions))
-    denied(await post(url + "/duplicate", { revision, title: "权限已撤回" }))
+    await setAccess({ columns: columns("id", "status") })
+    const restored = await post(url + "/versions/query", versions)
+    assert.equal(restored.statusCode, 200, restored.body)
+    assert.equal(restored.json().rows.length, 3)
 })
 
-test("aggregate-only permission applies after the mandatory row restriction", async (t) => {
+test("SQL joins and aggregates use only approved physical columns and never inject row filters", async t => {
     const { read, setAccess } = await setup(t)
-    await setAccess({ row: scope, columns: [{ name: "amount", read: false, aggregate: true }, { name: "id", aggregate: false }] })
-    const summed = await read({ fields: ["total"], aggregates: [{ field: "amount", fn: "sum", as: "total" }] })
-    assert.equal(summed.statusCode, 200, summed.body)
-    assert.deepEqual(summed.json().rows, [{ total: 20 }])
-    denied(await read({ fields: ["amount"] }))
-    denied(await read({ fields: ["id"], filters: [{ field: "amount", operator: "gt", value: 5 }] }))
-    denied(await read({ fields: ["total"], aggregates: [{ field: "id", fn: "sum", as: "total" }] }))
-    denied(await read({ fields: ["x"], sql: "SELECT amount AS x FROM records" }))
-})
-
-test("SQL dependencies honor every source row scope, including joins and protected predicates", async (t) => {
-    const { read, setAccess } = await setup(t)
-    const joined = "SELECT r.id AS x FROM records r INNER JOIN payments p ON r.id=p.record_id ORDER BY x"
-    const sql = (sql: string) => read({ fields: ["x"], sql })
-    assert.equal((await sql(joined)).statusCode, 200)
-    await setAccess({ row: scope, columns: [
-        { name: "secret", read: false }, { name: "email", mask: "partial" }, { name: "status", filter: false },
-    ] }, [{ name: "payments", row: scope }])
-    for (const input of [
-        "SELECT id AS x FROM records WHERE secret IS NOT NULL",
-        "SELECT id AS x FROM records WHERE status='ok'",
-        "SELECT LOWER(email) AS x FROM records",
-        "WITH source AS (SELECT secret AS x FROM records) SELECT x FROM source",
-    ]) denied(await sql(input))
-    for (const [input, expected] of [
-        ["SELECT id AS x FROM records ORDER BY x", [{ x: 1 }, { x: 3 }]],
-        ["SELECT SUM(amount) AS x FROM records", [{ x: 20 }]],
-        [joined, [{ x: 3 }]],
-    ] as const) {
-        const result = await sql(input)
-        if (result.statusCode !== 200) denied(result)
-        else assert.deepEqual(result.json().rows, expected)
+    const joined = { fields: ["total"], sql: "SELECT SUM(p.amount) AS total FROM records r JOIN payments p ON p.record_id = r.id" }
+    await setAccess({ columns: columns("id") }, [{ name: "payments", columns: columns("record_id", "amount") }])
+    const total = await read(joined)
+    assert.equal(total.statusCode, 200, total.body)
+    assert.deepEqual(total.json().rows, [{ total: 220 }])
+    const filtered = await read({ ...joined, sql: joined.sql + " WHERE r.id = :id", parameters: { id: 2 } })
+    assert.equal(filtered.statusCode, 200, filtered.body)
+    assert.deepEqual(filtered.json().rows, [{ total: 80 }])
+    for (const allowed of [["record_id"], ["amount"]]) {
+        await setAccess({ columns: columns("id") }, [{ name: "payments", columns: columns(...allowed) }])
+        denied(await read(joined))
     }
-})
-
-test("lookup aliases cannot hide the underlying field from aggregate authorization", async (t) => {
-    const { read, setAccess, datasourceId } = await setup(t)
-    const relationId = foreignKeyId(datasourceId, {
-        fromTable: "payments", toTable: "records", mappings: [{ from: "record_id", to: "id" }],
-    })
-    const maximum = (field: string) => read({
-        table: "payments", fields: ["result"],
-        lookup: { relationId, fields: [{ field, as: "joined_value" }] },
-        aggregates: [{ fn: "max", field: "joined_value", as: "result" }],
-    })
-    const prior = await maximum("secret")
-    assert.equal(prior.statusCode, 200, prior.body)
-    assert.deepEqual(prior.json().rows, [{ result: "original-secret" }])
-    await setAccess({ columns: [{ name: "secret", read: false }, { name: "name", mask: "full" }] })
-    denied(await maximum("secret"))
-    denied(await maximum("name"))
 })
 
 test("a source policy can narrow an existing grant and invalidate a pending write", async (t) => {
@@ -204,20 +186,16 @@ test("a source policy can narrow an existing grant and invalidate a pending writ
     const prepare = (id: number) => request("prepare", { datasourceId, sql: "UPDATE records SET status='updated' WHERE id=" + id })
     const ticket = await prepare(2)
     assert.equal(ticket.statusCode, 200, ticket.body)
-    await setAccess({ row: scope })
+    await setAccess({ columns: columns("id") })
     const { executionId, token } = ticket.json<{ executionId: string; token: string }>()
     const stale = await request("execute", { executionId, token, confirmed: true })
     if (stale.statusCode === 200) assert.equal(stale.json().state, "failed")
     else denied(stale)
+    denied(await authorize())
+    denied(await prepare(1))
+    await setAccess({ columns: columns("id", "status") })
     assert.equal((await authorize()).statusCode, 200)
     assert.equal((await prepare(1)).statusCode, 200)
-    denied(await prepare(2))
-    for (const policy of [{ columns: [{ name: "status", write: false }] }, { update: false }, { columns: [{ name: "status", mask: "full" }] }]) {
-        await setAccess(policy)
-        const renewed = await authorize()
-        if (renewed.statusCode !== 200) denied(renewed)
-        denied(await prepare(1))
-    }
     const db = new Database(path, { readonly: true })
     try { assert.deepEqual(db.prepare("SELECT status FROM records ORDER BY id").pluck().all(), ["ok", "other-tenant", "ok"]) }
     finally { db.close() }

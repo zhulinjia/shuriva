@@ -1,30 +1,40 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { versionLayout } from "../../server/workspaces/version-preview.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
 import { compileStatisticLabels, prepareStatisticLabels } from "../../server/ai/statistic-labels.js"
+import { rejectionFeedback } from "../../server/ai/validation-feedback.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 
 const chart = { id: "trend", type: "chart", title: "趋势", chartType: "line", queryId: "q", xField: "day", yField: "total" }
 const original = workspaceDocumentSchema.parse({
     version: 2, title: "统计",
-    queries: [{ id: "q", datasourceId: randomUUID(), table: "data", fields: ["day", "total"],
-        filters: [{ field: "state", operator: "eq", value: "private-value" }],
-        timeBucket: { field: "created", as: "day", unit: "day" }, groupBy: ["day"],
-        aggregates: [{ field: "user", fn: "countDistinct", as: "total" }] }],
+    queries: [{
+        id: "q",
+        datasourceId: randomUUID(),
+        table: "data",
+        fields: ["day", "total"],
+        filters: [],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT DATE(created) AS day, COUNT(DISTINCT \"user\") AS total FROM data WHERE state = :p0 GROUP BY DATE(created)",
+        parameters: {"p0":"private-value"},
+        timeAxis: { field: "created", as: "day", unit: "day" },
+        annotations: { measures: [{ field: "user", fn: "countDistinct", as: "total" }], dimensions: ["day"] },
+    }],
     components: [chart, { ...chart, chartType: "bar", id: "bars" },
         { id: "metric", queryId: "q", type: "metric", field: "total", title: "每日统计" },
         { id: "table", type: "table", title: "表格", queryId: "q" }],
 })
-const fieldLabels = ["created", "day", "state", "user", "total"].map((field, i) =>
-    ({ field, label: ["创建时间", "日期", "状态", "用户编号", "人数"][i]! }))
+const fieldLabels = ["created", "day", "user", "total"].map((field, i) =>
+    ({ field, label: ["创建时间", "日期", "用户编号", "人数"][i]! }))
 const change = (componentId: string, labels: unknown) => ({ type: "component.update", componentId, changes: { fieldLabels: labels } })
 
 test("shared statistics retain query bindings and historical previews omit labels for redacted filters", () => {
@@ -55,7 +65,7 @@ const source = {
     getPublic: () => ({ id, name: "test", engine: "sqlite" as const }),
     isScopeCurrent: () => true,
     describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+        preferences: { ...emptyDatasourcePreferences(), access: { version: 3 as const, tables: [{ name: "data", columns: ["created","user","state","unused"].map(readableField) }] } }, warnings: [],
         tables: [{ name: "data", columns: [
             { name: "created", type: "DATE" }, { name: "user", type: "INTEGER" }, { name: "state", type: "TEXT" },
             { name: "unused", type: "TEXT" },
@@ -65,6 +75,32 @@ const source = {
 const all = { kind: "labelFields", scope: "statistics", language: "zh" } as const
 const selected = { ...all, scope: "selected" as const, targetIds: ["trend"] }
 
+test("the same measure can have independent names on each component without exposing private date captions", () => {
+    const document = workspaceDocumentSchema.parse({
+        ...original, components: [{ ...chart, title: "2025-02-01 趋势",
+            time: { range: { type: "fixed", from: "2025-02-01", to: "2025-02-28" }, unit: "week", fill: "zero" },
+            fieldLabels: [{ field: "total", label: "2月人数 2025-02-28" }] }, ...original.components.slice(1)],
+    })
+    const requirement = "折线图的 total 叫每日人数，柱状图叫当日人数。"
+    const task = prepareStatisticLabels(document, { ...all, scope: "charts", language: "custom", requirement })
+    assert.equal(task.kind, "labels")
+    assert.doesNotMatch(JSON.stringify(task.prompt), /2025-02|private-value/)
+    assert.equal(task.prompt.instruction, requirement)
+    for (const value of ["2025-02-01", "private-value", id]) {
+        assert.equal(prepareStatisticLabels(document, { ...selected, requirement: "引用" + value }).kind, "question")
+    }
+    const labels = task.prompt.groups.map((group, index) => ({
+        ref: group.fields.find(({ field }) => field === "total")!.ref, label: ["每日人数", "当日人数"][index],
+    }))
+    assert.equal(new Set(labels.map(l => l.ref)).size, 2)
+    const result = compileStatisticLabels(task, { labels })
+    assert.equal(result.kind, "call")
+    assert.deepEqual(result.args.candidate.operations, [
+        change("trend", [{ field: "total", label: "每日人数" }]),
+        change("bars", [{ field: "total", label: "当日人数" }]),
+    ])
+})
+
 test("batch labeling and explicit selections cannot inspect or rename private statistics", () => {
     const subview = { event: "point", ownerId: "trend", title: "私有", mode: "drawer" }
     const privateItems = [chart, original.components[2]!].map((item, index) => ({
@@ -73,11 +109,11 @@ test("batch labeling and explicit selections cannot inspect or rename private st
     const document = workspaceDocumentSchema.parse({
         ...original, components: [...original.components, ...privateItems],
         queries: [...original.queries, ...privateItems.map(({ queryId }) => ({
-            ...original.queries[0], id: queryId, filters: [{ field: "private_filter", operator: "eq", value: "secret" }],
+            ...original.queries[0], id: queryId, sql: "SELECT user FROM data WHERE private_filter = :hidden", parameters: { hidden: "secret" },
         }))],
     })
     for (const scope of ["metrics", "charts", "statistics"] as const) {
-        const task = prepareStatisticLabels(document, { ...all, scope }, "")
+        const task = prepareStatisticLabels(document, { ...all, scope })
         assert.equal(task.kind, "labels")
         assert.doesNotMatch(JSON.stringify(task.prompt), /私有|private_filter|secret/)
         const labels = task.prompt.groups.flatMap(group => group.fields.map(({ ref }) => ({ ref, label: "显示" + ref })))
@@ -87,7 +123,7 @@ test("batch labeling and explicit selections cannot inspect or rename private st
         assert.deepEqual(ids, scope === "metrics" ? ["metric"] : scope === "charts" ? ["trend", "bars"] : ["trend", "bars", "metric"])
     }
     for (const targetIds of [["private0"], ["metric", "private1"]]) {
-        assert.equal(prepareStatisticLabels(document, { ...selected, targetIds }, "").kind, "question")
+        assert.equal(prepareStatisticLabels(document, { ...selected, targetIds }).kind, "question")
     }
 })
 
@@ -97,13 +133,20 @@ async function labelTurn(action: object, current = original, failures = 0, revok
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(input, options) {
             const context = input as { purpose: string; groups: { fields: { ref: string; field: string }[] }[] }
-            assert.doesNotMatch(JSON.stringify(context), /private-value|unused|datasourceId|queryId/)
-            if (context.purpose === "edit_plan") return toolCall("plan_workspace", { actions: [action] })
+            assert.equal("bindings" in context, context.purpose === "edit_plan")
+            if (context.purpose === "edit_plan") {
+                assert.match(JSON.stringify(context), /private-value/)
+                assert.doesNotMatch(JSON.stringify(context), /unused/)
+                return toolCall("plan_workspace", { actions: [action] })
+            }
+            assert.doesNotMatch(JSON.stringify(context), /private-value|unused|datasourceId|sourceId|queryId/)
+            if (naming) assert.match(JSON.stringify(context), /missing_ref/)
             assert.deepEqual(Object.keys(options.tools), ["name_fields"])
             assert.equal(context.purpose, "statistic_labels")
-            assert.equal(context.groups.length, 1)
-            const fields = context.groups[0]!.fields
-            assert.equal(fields.length, fieldLabels.length)
+            assert.equal(context.groups.length, Reflect.get(action, "scope") === "selected" ? 1 : 3)
+            const fields = context.groups.flatMap(group => group.fields)
+            assert.equal(fields.length, fieldLabels.length * context.groups.length)
+            assert.equal(new Set(fields.map(({ ref }) => ref)).size, fields.length)
             const labels = fields.map(({ field, ref }) => ({ ref, label: fieldLabels.find((item) => item.field === field)?.label }))
             naming++
             return toolCall("name_fields", { labels: naming <= failures ? labels.slice(0, 2) : labels })
@@ -137,15 +180,23 @@ test("a partial translation is corrected before validation, then identical reque
 
 test("mixed scripts and non-Chinese names are included in translation and checked by reference coverage", () => {
     const fields = ["売上金額", "收入Amount", "SKU"]
-    const query = { id: "q", datasourceId: id, table: "data", fields }
+    const query = { id: "q", datasourceId: id, table: "data", fields, sql: 'SELECT "売上金額", "收入Amount", "SKU" FROM data', operation: { id: "data.query", version: 2 } }
     const document = workspaceDocumentSchema.parse({ version: 2, title: "统计", queries: [query],
         components: fields.map((field, i) => ({ type: "metric", queryId: "q", title: "统计", id: "c" + i, field })) })
-    const task = prepareStatisticLabels(document, all, "用中文显示")
+    const task = prepareStatisticLabels(document, all)
     assert.equal(task.kind, "labels")
-    const refs = task.prompt.groups[0]!.fields
+    const refs = task.prompt.groups.flatMap(group => group.fields)
     assert.deepEqual(refs.map(f => f.field), fields)
     const labels = refs.map(({ ref }, i) => ({ ref, label: ["销售额", "收入", "SKU"][i] }))
-    assert.equal(compileStatisticLabels(task, { labels: [labels[0], labels[0], labels[2]] }), undefined)
+    assert.throws(() => compileStatisticLabels(task, { labels: [labels[0], labels[0], { ref: "private-ref", label: "错误" }] }),
+        (error: unknown) => {
+            const issues = rejectionFeedback(error)
+            assert.doesNotMatch(JSON.stringify(issues), /private-ref|错误/)
+            assert.deepEqual(issues?.map(issue => [issue.code, issue.path]), [
+                ["missing_ref", ["labels"]], ["duplicate_ref", ["labels", 1, "ref"]], ["unknown_ref", ["labels", 2, "ref"]],
+            ])
+            return true
+        })
     const complete = compileStatisticLabels(task, { labels })
     assert.equal(complete?.kind, "call")
     const edit = prepareWorkspaceEdit(document, complete.args.candidate)
@@ -172,8 +223,8 @@ test("selected statistics change only labels, never titles, layout, scope, or ot
 })
 
 test("incomplete names never lead to a partial write, and authorization is rechecked on retry", async () => {
-    const failed = await labelTurn(all, original, 2)
-    assert.equal(failed.naming, 2)
+    const failed = await labelTurn(all, original, Infinity)
+    assert.equal(failed.naming, 3)
     assert.equal(failed.block?.kind, "question")
     await assert.rejects(labelTurn(all, original, 1, true), /revoked/)
 })

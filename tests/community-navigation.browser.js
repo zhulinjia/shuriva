@@ -98,7 +98,6 @@ export default async function communityNavigation(page, origin) {
     await checkUnload(true)
     await button("重新加载编辑器").click()
     await button("保存工作台").waitFor()
-    await button("打开实时预览").click()
     await page.getByRole("cell").first().waitFor()
     await checkUnload(true)
     await button("退出登录").click()

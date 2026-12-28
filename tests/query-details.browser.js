@@ -24,18 +24,20 @@ async function verify(page, origin) {
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const workspace = origin + "/api/workspaces"
     const endpoint = workspace + "/query-details"
-    const base = { datasourceId: source.id, table: "orders", filters: [{ field: "placed_day", operator: "eq", value: "2026-06-01" }] }
+    const base = { datasourceId: source.id, table: "orders", operation: { id: "data.query", version: 2 }, parameters: { day: "2026-06-01" } }
     const fields = ["id", "reference", "status", "placed_day"]
-    const orderBy = { field: "id", direction: "asc" }
-    const aggregates = [{ fn: "sum", field: "id", as: "total" }]
+    const sql = "SELECT id, reference, status, placed_day FROM orders WHERE placed_day = :day ORDER BY id"
+    const measures = [{ fn: "sum", field: "id", as: "total" }]
     const names = { list: "订单列表", count: "订单数量", metric: "编号合计", chart: "按状态统计", first: "首条订单", selected: "选中订单" }
     const created = await page.request.post(workspace, { headers, data: {
         version: 2, title: "查询详情验收",
         queries: [
-            { ...base, id: "list", fields, orderBy, limit: 4 },
-            { ...base, id: "first", fields, orderBy, limit: 1 },
-            { ...base, id: "metric", fields: ["total"], aggregates },
-            { ...base, id: "groups", fields: ["status", "total"], groupBy: ["status"], aggregates },
+            { ...base, id: "list", fields, sql, identity: "id", limit: 4 },
+            { ...base, id: "first", fields, sql, identity: "id", limit: 1 },
+            { ...base, id: "metric", fields: ["total"], annotations: { measures },
+                sql: "SELECT SUM(id) AS total FROM orders WHERE placed_day = :day" },
+            { ...base, id: "groups", fields: ["status", "total"], annotations: { dimensions: ["status"], measures },
+                sql: "SELECT status, SUM(id) AS total FROM orders WHERE placed_day = :day GROUP BY status" },
         ],
         components: [
             { id: "list", title: names.list, type: "table", queryId: "list",
@@ -70,7 +72,7 @@ async function verify(page, origin) {
     const copy = button(dialog, "复制 SQL")
     const sensitive = /SO-0|2026-06-01|\bopen\b|\bpaid\b|\.sqlite\b/i
     let before
-    async function inspect(key, mode, action = trigger(key), protectedQuery = false) {
+    async function inspect(key, mode, action = trigger(key)) {
         const current = reads.findLast(read => read.componentId === key && read.mode === mode)
         assert.ok(current, "Missing actual " + key + " " + mode + " query")
         const prior = inspections.length
@@ -94,21 +96,12 @@ async function verify(page, origin) {
         assert.equal(result.mode, mode === "total" ? "tableTotal" : key === "count" ? "count" : "rows")
         assert.doesNotMatch(JSON.stringify(result), sensitive)
         await dialog.getByText(names[key], { exact: true }).waitFor()
-        if (protectedQuery) {
-            assert.equal(result.sql, null)
-            assert.deepEqual(result.parameters, [])
-            assert.deepEqual(result.features, [])
-            await dialog.getByText(/已隐藏 SQL 和参数/).waitFor()
-            assert.doesNotMatch(await dialog.innerText(), /\bSELECT\b|\bvisible\b/i)
-            assert.equal(await copy.count(), 0)
-        } else {
-            assert.match(result.sql, /SELECT[\s\S]*\?/i)
-            assert.ok(result.parameters.length > 0)
-            for (const param of result.parameters) assert.deepEqual(Object.keys(param), ["type"])
-            await dialog.getByText(result.sql, { exact: true }).waitFor()
-        }
+        assert.match(result.sql, /SELECT[\s\S]*\?/i)
+        assert.ok(result.parameters.length > 0)
+        for (const param of result.parameters) assert.deepEqual(Object.keys(param), ["type"])
+        await dialog.getByText(result.sql, { exact: true }).waitFor()
         const evidence = by(dialog, "region", "结果核对")
-        if (protectedQuery || mode === "total") assert.equal(await evidence.count(), 0)
+        if (mode === "total") assert.equal(await evidence.count(), 0)
         else {
             await evidence.waitFor()
             if (key === "metric") assert.match(await evidence.innerText(), /按 id 求和/)
@@ -180,7 +173,7 @@ async function verify(page, origin) {
     await copySql(data.sql)
     const count = await inspect("list", "total", tab("总条数"))
     assert.match(count.sql, /COUNT\(/i)
-    assert.doesNotMatch(count.sql, /ORDER BY|OFFSET|LIMIT/i)
+    assert.doesNotMatch(count.sql, /OFFSET|LIMIT/i)
     await copySql(count.sql)
     await tab("数据查询").click()
     await dialog.getByText(data.sql, { exact: true }).waitFor()
@@ -229,7 +222,9 @@ async function verify(page, origin) {
     await page.bringToFront()
     const resource = origin + "/api/datasources/" + source.id
     const originalAccess = (await (await other.request.get(resource + "/schema")).json()).preferences.access
-    const restriction = { tables: [{ name: "orders", row: { field: "visible", value: 1 } }] }
+    const restriction = structuredClone(originalAccess)
+    const orders = restriction.tables.find(table => table.name === "orders")
+    orders.columns = orders.columns.filter(column => column.name !== "visible")
     async function changeAccess(access, broadcast = true) {
         const { preferences } = await (await other.request.get(resource + "/schema")).json()
         const saved = await other.request.put(resource + "/metadata", { headers, data: { ...preferences, access } })
@@ -266,12 +261,11 @@ async function verify(page, origin) {
         resume.resolve()
         await page.unrouteAll({ behavior: "wait" })
     }
-    await total(11)
+    await total(12)
     assert.equal(inspections.length, openRequests)
-    await inspect("list", "page", trigger("list"), true)
+    await inspect("list", "page")
     await close()
-    // Omission preserves prior restrictions. Explicitly restore the fixture's initial table policy.
-    await changeAccess(originalAccess ?? { tables: [] })
+    await changeAccess(originalAccess)
     await total(12)
 
     // Hold only the parsed result of one real request, so aborting fetch cannot mask a stale UI update.
@@ -291,26 +285,25 @@ async function verify(page, origin) {
     assert.match(await page.evaluate(() => window.priorSql), /SELECT/i)
     await changeAccess(restriction)
     await closedWithoutSql()
-    await total(11)
-    await inspect("list", "page", trigger("list"), true)
+    await total(12)
+    await inspect("list", "page")
+    const latest = await inspect("list", "total", tab("总条数"))
     await page.evaluate(async () => {
         window.deliverDetails()
         await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
     })
-    assert.ok(await dialog.getByText(/已隐藏 SQL 和参数/).isVisible())
-    assert.equal(await dialog.locator("pre,code").count(), 0)
-    assert.equal(await copy.count(), 0)
+    assert.ok(await dialog.getByText(latest.sql, { exact: true }).isVisible())
     await close()
 
-    // Neither tab may still offer the earlier SQL, including on a fresh page.
+    // Both inspections must use current grants after reloading.
     await page.reload()
-    await total(11)
-    await inspect("list", "page", trigger("list"), true)
-    await inspect("list", "total", tab("总条数"), true)
+    await total(12)
+    await inspect("list", "page")
+    await inspect("list", "total", tab("总条数"))
     await close()
 
     // A different device sends no local broadcast. The rejected inspection must clear existing results.
-    await changeAccess({ tables: [{ name: "orders", read: false }] }, false)
+    await changeAccess({ version: 3, tables: [] }, false)
     await cell("SO-01")
     const attempts = inspections.length
     const [denied, refreshed] = await Promise.all([

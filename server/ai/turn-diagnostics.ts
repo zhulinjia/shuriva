@@ -1,9 +1,10 @@
+import { hasRemainingTasks } from "../../shared/schemas/task-progress.js"
 import { assistantToolEventSchema, type AssistantDiagnostics } from "../../shared/schemas/assistant-diagnostics.js"
 import { assistantErrorSchema } from "../../shared/schemas/assistant-error.js"
 import { taskBlocker, type AssistantTurn, type AssistantResponse } from "../../shared/schemas/assistant-turn.js"
 import { TurnTrace, type TraceSink, type TraceWriter } from "./turn-trace.js"
 import { traceFailure } from "./trace-events.js"
-import type { TurnUsage } from "./turn-loop.js"
+import type { TurnUsage } from "./turn-state.js"
 import type { WorkspaceToolEvent } from "./tools/types.js"
 
 type Stage = AssistantDiagnostics["stages"][number]["stage"]
@@ -43,17 +44,23 @@ export class TurnDiagnostics {
         return {
             record,
             usage(usage: TurnUsage) { counters = usage },
-            complete: ({ blocks, proposal }: AssistantResponse): "blocked" | "question" | "succeeded" => {
+            complete: ({ blocks, proposal, feedback }: AssistantResponse) => {
                 const reason = taskBlocker(blocks)
                 if (reason) {
                     if (reason !== lastDecision) record({ kind: "decision", reason })
-                    timeline.finish(save, "blocked", counters)
-                    return "blocked"
+                    timeline.finish(save, "blocked", counters, undefined, { notices: feedback?.notices.length || undefined })
+                    return "blocked" as const
                 }
-                const outcome = blocks.some(b => b.kind === "question") ? "question" : blocks.some(b => b.kind === "draft") ? "draft"
-                    : proposal || blocks.some(b => b.kind === "sql" || (b.kind === "text" && b.ruleProposal)) ? "proposal" : "answer"
-                timeline.finish(save, outcome, counters)
-                return outcome === "question" ? "question" : "succeeded"
+                const followUp = blocks.some(b => b.kind === "question")
+                const delivery = blocks.some(b => b.kind === "draft") ? "draft"
+                    : proposal || feedback?.dictionaryProposal || blocks.some(b => b.kind === "sql") ? "proposal"
+                    : followUp ? undefined : "answer"
+                const incomplete = feedback?.partial || (feedback?.taskProgress && hasRemainingTasks(feedback.taskProgress))
+                const outcome = delivery && incomplete ? "partial" : delivery ?? "question"
+                timeline.finish(save, outcome, counters, undefined, {
+                    delivery, followUp: delivery && followUp ? true : undefined, notices: feedback?.notices.length || undefined,
+                })
+                return outcome === "draft" || outcome === "proposal" ? "succeeded" as const : outcome
             },
             fail: (state: "cancelled" | "failed", error: unknown) => {
                 timeline.finish(save, state, counters, state === "failed" ? traceFailure(error) : undefined)
@@ -75,9 +82,14 @@ export class TurnDiagnostics {
         if (this.#entries.size >= capacity) this.#entries.delete(this.#entries.keys().next().value!)
         this.#entries.set(traceId, entry)
         return {
+            adjustingFilters(active: boolean) {
+                if (active && entry.report.state === "running") entry.report.adjustingFilters = true
+                else delete entry.report.adjustingFilters
+            },
             stage: (stage: Stage) => {
                 if (entry.report.state !== "running" || entry.report.stages.at(-1)?.stage === stage) return
                 if (!assistantErrorSchema.shape.stage.safeParse(stage).success) return
+                if (stage === "delivery") delete entry.report.adjustingFilters
                 const now = this.now()
                 entry.report = snapshot(entry, now)
                 entry.stageStart = now
@@ -85,12 +97,18 @@ export class TurnDiagnostics {
                 entry.report.stages.push({ stage, elapsedMs: 0 })
             },
             tool: ({ tool, code, elapsedMs }: WorkspaceToolEvent) => {
-                if (entry.report.state !== "running" || entry.report.tools.length >= 16) return
+                if (entry.report.state !== "running") return
                 const parsed = assistantToolEventSchema.safeParse({ tool, code, elapsedMs })
-                if (parsed.success) entry.report.tools.push(parsed.data)
+                if (!parsed.success) return
+                if (entry.report.tools.length === 16) {
+                    entry.report.tools.shift()
+                    entry.report.toolsOmitted = (entry.report.toolsOmitted ?? 0) + 1
+                }
+                entry.report.tools.push(parsed.data)
             },
-            finish: (state: Exclude<AssistantDiagnostics["state"], "running">) => {
-                if (entry.report.state === "running") entry.report = { ...snapshot(entry, this.now()), state }
+            finish: (state: Exclude<AssistantDiagnostics["state"], "running">, reason?: AssistantDiagnostics["reason"]) => {
+                delete entry.report.adjustingFilters
+                if (entry.report.state === "running") entry.report = { ...snapshot(entry, this.now()), state, ...(reason && { reason }) }
             },
         }
     }

@@ -1,3 +1,4 @@
+import { testAccess } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { mkdirSync, renameSync, rmSync, existsSync, realpathSync } from "node:fs"
 import { isAbsolute, join, relative } from "node:path"
@@ -62,7 +63,9 @@ test("bounded and stable SQLite queries resolve foreign keys using declared casi
         INSERT INTO tickets VALUES(NULL,1,NULL),(NULL,1,NULL);
         INSERT INTO records VALUES(1,'D','x'),(2,'C','x'),(3,'B','x'),(4,'A','x')`)
     const { id } = await sources.create({ name: "shop", engine: "sqlite", config: { path: file } })
-    const tickets = (await sources.describe(id)).tables.find((table) => table.name === "tickets")!
+    const schema = await sources.describe(id)
+    await sources.updateMetadata(id, { ...schema.preferences, access: testAccess(schema.tables) })
+    const tickets = schema.tables.find(table => table.name === "tickets")!
     assert.equal(tickets.columns[0]?.nullable, true)
     assert.deepEqual(tickets.relations?.[0]?.mappings, [{ from: "parent", to: "Code" }])
     assert.equal(tickets.relations?.[0]?.toTable, "Parents")
@@ -74,7 +77,9 @@ test("bounded and stable SQLite queries resolve foreign keys using declared casi
         limit: 2,
         offset: 0,
         filters: [],
-        orderBy: { field: "status", direction: "asc" },
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT id, name FROM records ORDER BY id ASC",
+        identity: "id",
     }
     const first = await sources.execute(q)
     db.exec("CREATE INDEX records_sort ON records(status, id DESC)")
@@ -83,7 +88,7 @@ test("bounded and stable SQLite queries resolve foreign keys using declared casi
         [...first, ...second].map((row) => row.id),
         [1, 2, 3, 4],
     )
-    const detail = { ...q, table: "tickets", fields: ["code"], orderBy: undefined }
+    const detail = { ...q, table: "tickets", fields: ["code"], sql: "SELECT code FROM tickets", identity: undefined }
     await assert.rejects(
         workspaces.create({
             version: 2,

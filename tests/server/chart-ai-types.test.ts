@@ -2,37 +2,46 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { editPlanSchema } from "../../server/ai/schemas/edit-plan.js"
+import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { chartTypeNames, type ChartType } from "../../shared/schemas/workspace-blocks/chart.js"
 import { editCatalog } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const source = {
     getPublic: () => ({ id, name: "test", engine: "sqlite" as const }),
     isScopeCurrent: () => true,
-    describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+    prepareRead: fixturePrepareRead,
+    describe: async () => fixtureSchema({
+        warnings: [],
         tables: [{ name: "data", columns: [
             { name: "step", type: "INTEGER" }, { name: "users", type: "INTEGER" },
             { name: "orders", type: "INTEGER" }, { name: "region", type: "TEXT" },
         ] }],
     }),
 }
-const query = { id: "q", datasourceId: id, table: "data", fields: ["step", "users", "orders", "region"],
-    filters: [{ field: "region", operator: "eq", value: "private-region" }] }
+const query = {
+    id: "q",
+    datasourceId: id,
+    table: "data",
+    fields: ["step", "users", "orders", "region"],
+    filters: [],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT step, users, orders, region FROM data WHERE region = :p0",
+    parameters: {"p0":"private-region"},
+}
 const chart = { id: "trend", title: "分析", type: "chart", chartType: "line", queryId: "q", xField: "step", yField: "users" }
 const document = (config: object = {}) => workspaceDocumentSchema.parse({
     version: 2, title: "图表", components: [{ ...chart, ...config }], queries: [query],
 })
 const split = workspaceDocumentSchema.parse({
     version: 2, title: "图表", components: [{ ...chart, splitBy: "region", yField: "total" }],
-    queries: [{ ...query, groupBy: ["step", "region"], fields: ["step", "region", "total"],
-        aggregates: [{ field: "users", fn: "sum", as: "total" }] }],
+    queries: [{ ...query,sql:"SELECT step, region, SUM(users) AS total FROM data WHERE region = :p0 GROUP BY step, region", fields: ["step", "region", "total"],
+        annotations:{dimensions:["step","region"],measures:[{ field: "users", fn: "sum", as: "total" }]} }],
 })
 const dual = document({ series: [{ field: "orders" }] })
 const view = (chartType: ChartType, kind: "changeView" | "addView" = "changeView") => ({ kind, targetId: "trend", chartType })
@@ -40,7 +49,7 @@ const view = (chartType: ChartType, kind: "changeView" | "addView" = "changeView
 async function run(current: typeof split, actions: object[], changes?: object) {
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), /private-region/)
+            assert.match(JSON.stringify(input), /private-region/)
             return toolCall("plan_workspace", { actions })
         },
         async request() {

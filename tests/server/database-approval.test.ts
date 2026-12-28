@@ -191,13 +191,12 @@ test("preflight is read-only, a receipt cannot switch sessions or change the app
     assert.deepEqual(read(), ["approved", "two", "three"])
 })
 
-test("INSERT and DELETE enforce row scope, cap and exact batch confirmation even on duplicate submissions", async (t) => {
+test("INSERT and DELETE enforce operation cap and exact batch confirmation even on duplicate submissions", async (t) => {
     const { authorize, prepare, post, input, read, status, execute } = await isolatedDatabase(t)
-    await authorize({ ...all, scope: { field: "status", value: "active" }, maxRows: 2 })
+    await authorize({ ...all, maxRows: 2 })
     for (const sql of [
-        "INSERT INTO records(name,status) VALUES ('wrong','disabled')", "INSERT INTO records(name) VALUES ('missing')",
         "INSERT INTO records(name,status) VALUES ('a','active'),('b','active'),('c','active')",
-        "UPDATE records SET status='disabled' WHERE id=1", "DELETE FROM records WHERE id=3",
+        "DELETE FROM records WHERE id IN (1,2,3)",
     ]) denied(await post("prepare", input(sql)))
     const insert = await prepare("INSERT INTO records(name,status) VALUES ('four','active'),('five','active')")
     assert.equal(insert.count, 2)
@@ -216,13 +215,13 @@ test("INSERT and DELETE enforce row scope, cap and exact batch confirmation even
     else denied(replay)
     assert.deepEqual(read(), ["one", "two", "three", "four", "five"])
     denied(await post("prepare", input("DELETE FROM records")))
-    const remove = await prepare("DELETE FROM records WHERE id IN (2,3,4)")
+    const remove = await prepare("DELETE FROM records WHERE id IN (2,4)")
     assert.equal(remove.operation, "delete")
     assert.equal(remove.highRisk, true)
     assert.deepEqual(remove.changes.map(row => [row.before?.name, row.after]), [["two", null], ["four", null]])
     await execute(remove)
     assert.deepEqual(read(), ["one", "three", "five"])
-    const remaining = await prepare("DELETE FROM records")
+    const remaining = await prepare("DELETE FROM records WHERE id IN (1,5)")
     assert.equal(remaining.highRisk, true)
     await execute(remaining)
     assert.deepEqual(read(), ["three"])
@@ -330,19 +329,13 @@ test("a generated column added after preview prevents both execution and another
     assert.deepEqual(read(), ["one", "two", "three"])
 })
 
-test("SQLite NOCASE cannot expand an exact row grant during preview or execution", async (t) => {
+test("a newly discovered field cannot be used in write predicates or appear in the confirmation", async (t) => {
     const { authorize, prepare, post, read, modify, input, execute } = await isolatedDatabase(t)
-    modify(`
-        ALTER TABLE records ADD COLUMN tenant TEXT COLLATE NOCASE;
-        UPDATE records SET tenant=CASE WHEN id=2 THEN 'STORE' ELSE 'store' END;
-    `)
-    await authorize({ ...all, scope: { field: "tenant", value: "store" } })
-    denied(await post("prepare", input("DELETE FROM records WHERE id=2")))
-    denied(await post("prepare", input("UPDATE records SET name='all' WHERE id IN (1,2)")))
+    modify("ALTER TABLE records ADD COLUMN tenant TEXT COLLATE NOCASE DEFAULT 'private-tenant'")
+    await authorize(all)
+    denied(await post("prepare", input("DELETE FROM records WHERE tenant='private-tenant'")))
     const preview = await prepare(update)
-    modify("UPDATE records SET tenant='STORE' WHERE id=1")
-    notApplied(await post("execute", approve(preview)))
-    const allowed = await prepare("UPDATE records SET name='ok' WHERE id=3")
-    await execute(allowed)
-    assert.deepEqual(read(), ["one", "two", "ok"])
+    assert.doesNotMatch(JSON.stringify(preview), /tenant/)
+    await execute(preview)
+    assert.deepEqual(read(), ["approved", "two", "three"])
 })

@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import { assistantInput, turnOptions } from "../fixtures/assistant-input.js"
 import { strict as assert } from "node:assert"
 import { randomUUID } from "node:crypto"
@@ -22,7 +23,7 @@ const schema: DatasourceSchema = {
     preferences: {
         ...emptyDatasourcePreferences(),
         revision: 2,
-        aiScope: { mode: "selected", tables: [{ name: "orders", columns: ["order_id"] }] },
+        access: { version: 3, tables: [{ name: "orders", columns: [readableField("order_id")] }] },
     },
     fileRevision: 7,
 }
@@ -40,7 +41,7 @@ test("generation only retains authorized metadata and never offers a partial com
     assert.deepEqual(dataset.columns, [{ name: "order_id", type: "integer" }])
     assert.equal(dataset.primaryKey, undefined)
     assert.equal(dataset.rowKeyField, undefined)
-    assert.ok(!JSON.stringify([scope.bindings.get(id), scope.targetSource(id, "orders"), scope.scopeSummary()]).includes("tenant_id"))
+    assert.ok(!JSON.stringify([scope.bindings.get(id), scope.scopeSummary()]).includes("tenant_id"))
 })
 
 test("cancelling during datasource discovery promptly rejects generation before invoking the model", async () => {

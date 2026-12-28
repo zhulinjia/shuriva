@@ -2,8 +2,9 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { formatOptionsShape, scaleLabel, tableScales } from "../../shared/schemas/workspace-blocks/table-format.js"
 import { fieldMeaning, valueFormatSchema } from "../../shared/schemas/workspace-blocks/value-format.js"
-import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { historyEntrySchema } from "../../server/workspaces/schemas/history.js"
 import { storedWorkspaceDocumentSchema } from "../../shared/schemas/workspace-response.js"
 import { statisticDraftChanges } from "../../src/app/community/workspaces/statistic-draft-changes.js"
@@ -12,9 +13,16 @@ import { formatCellText } from "../../src/components/workspace-blocks/table/cell
 
 const doc = workspaceDocumentSchema.parse({
     version: 2, title: "统计",
-    queries: [{ id: "q", datasourceId: randomUUID(), table: "payments", fields: ["day", "total", "volume"],
-        timeBucket: { field: "paid", as: "day", unit: "day" }, groupBy: ["day"],
-        aggregates: [{ field: "amount", fn: "sum", as: "total" }, { field: "id", fn: "countDistinct", as: "volume" }] }],
+    queries: [{
+        id: "q",
+        datasourceId: randomUUID(),
+        table: "payments",
+        fields: ["day", "total", "volume"],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT DATE(paid) AS day, SUM(amount) AS total, COUNT(DISTINCT id) AS volume FROM payments GROUP BY DATE(paid)",
+        timeAxis: { field: "paid", as: "day", unit: "day" },
+        annotations: { measures: [{ field: "amount", fn: "sum", as: "total" }, { field: "id", fn: "countDistinct", as: "volume" }], dimensions: ["day"] },
+    }],
     components: [
         { id: "m", queryId: "q", type: "metric", field: "volume", title: "人数" },
         { id: "c", queryId: "q", type: "chart", chartType: "line", title: "趋势", xField: "day", yField: "total" },
@@ -28,7 +36,7 @@ test("date buckets, aggregates and raw keys retain independent meanings within t
     const q = doc.queries[0]!
     assert.deepEqual(fieldMeaning(q, "total"), { field: "total", source: "amount", operation: "sum" })
     assert.deepEqual(fieldMeaning(q, "day"), { field: "day", source: "paid", operation: "day" })
-    assert.equal(fieldMeaning({ ...q, aggregates: [] }, "total").operation, "raw")
+    assert.equal(fieldMeaning({ ...q, annotations: undefined }, "total").operation, "raw")
     const valueFormat = { format: "currency", currency: "CNY", precision: 2, scale: "wan" }
     const chart = patch("c", { valueFormat, xFormat: { format: "date" } })
     assert.ok(chart)
@@ -60,6 +68,28 @@ test("the same currency, precision, date and scale produce identical text for ca
         { format: "percent", scale: "wan" }, { format: "currency", timeZone: "UTC" }, { format: "number", sql: "..." }]) {
         assert.ok(!valueFormatSchema.safeParse(options).success)
     }
+})
+
+test("scale options keep the same labels, allowed formats and exact conversion across displays", () => {
+    const description = formatOptionsShape.scale.description
+    assert.ok(description && description.includes("分转元") && description.includes("已经是百分数"))
+    assert.equal(description.split("、").length, tableScales.length)
+    assert.equal(scaleLabel("wan", "chart"), "万")
+    assert.equal(scaleLabel("wan", "table"), "元转万元")
+    assert.equal(scaleLabel("unit", "table", "percent"), "比例（0.5 = 50%）")
+    assert.equal(scaleLabel("percent", "summary"), "已是百分数")
+    for (const scale of tableScales) {
+        assert.ok(scaleLabel(scale, "table") && scaleLabel(scale, "chart") && scaleLabel(scale, "summary"))
+        for (const format of ["number", "currency", "percent"] as const) {
+            const options = { format, scale, precision: 0 }
+            const accepted = scale === "unit" || (format === "percent") === (scale === "percent")
+            assert.equal(valueFormatSchema.safeParse(options).success, accepted)
+            if (accepted) assert.equal(formatCellText("12345.5", options), formattedValue("12345.5", options))
+        }
+    }
+    assert.equal(formattedValue("0.5", { format: "percent", scale: "unit" }), "50%")
+    assert.equal(formattedValue("0.5", { format: "percent", scale: "percent" }), "0.5%")
+    assert.equal(formatCellText("0.5", { format: "progress" }), "0.5%")
 })
 
 test("persisted and historical tables use the same aggregate formats as new documents", () => {

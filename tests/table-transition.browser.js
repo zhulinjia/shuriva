@@ -14,10 +14,32 @@ async function revokedSource(page, origin, source) {
     const saved = await post("/api/workspaces", {
         version: 2, title: "读取授权变化",
         queries: [
-            { id: "records", datasourceId: source.id, table: "records", fields: ["id", "name"] },
-            { id: "orders", datasourceId: source.id, table: "orders", fields: ["id", "reference"], limit: 4,
-                orderBy: { field: "id", direction: "asc" } },
-            { id: "payments", datasourceId: payments.id, table: "payments", fields: ["payment_id", "user_id"] },
+            {
+                id: "records",
+                datasourceId: source.id,
+                table: "records",
+                fields: ["id", "name"],
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, name FROM records",
+                identity: "id",
+            },
+            {
+                id: "orders",
+                datasourceId: source.id,
+                table: "orders",
+                fields: ["id", "reference"],
+                limit: 4,
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, reference FROM orders ORDER BY id ASC",
+            },
+            {
+                id: "payments",
+                datasourceId: payments.id,
+                table: "payments",
+                fields: ["payment_id", "user_id"],
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT payment_id, user_id FROM payments",
+            },
         ],
         components: [
             { id: "local", type: "table", title: "局部配置", queryId: "records" },
@@ -76,7 +98,7 @@ async function revokedSource(page, origin, source) {
     const resource = origin + "/api/datasources/" + source.id
     const { preferences } = await (await page.request.get(resource + "/schema")).json()
     const changed = await page.request.put(resource + "/metadata", {
-        headers, data: { ...preferences, access: { tables: [{ name: "records", read: false }, { name: "orders", read: false }] } },
+        headers, data: { ...preferences, access: { version: 3, tables: [] } },
     })
     assert.equal(changed.status(), 200, await changed.text())
     const denied = block => block.getByRole("alert").getByText(/没有权限/).waitFor()
@@ -110,8 +132,15 @@ export default async function tableTransition(page, origin) {
         headers: { origin, "x-shuriva-request": "1" },
         data: {
             version: 2, title: "更新表格",
-            queries: [{ id: "q", datasourceId: source.id, table: "orders", fields: ["id", "reference", "status"],
-                limit: 4, orderBy: { field: "id", direction: "asc" } }],
+            queries: [{
+                id: "q",
+                datasourceId: source.id,
+                table: "orders",
+                fields: ["id", "reference", "status"],
+                limit: 4,
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, reference, status FROM orders ORDER BY id ASC",
+            }],
             components: [{ id: "list", type: "table", title: "订单列表", queryId: "q" }],
         },
     })
@@ -196,7 +225,11 @@ export default async function tableTransition(page, origin) {
 
     await transition(() => button("下一页").click(), "SO-05")
     await transition(() => button("上一页").click(), "SO-01")
+    // The SQL order is part of the dataset. Header sorting starts with its own ascending selection.
+    await transition(() => button("id").click(), "SO-01")
+    assert.equal((await measure()).order, "ascending")
     await transition(() => button("id").click(), "SO-13")
+    assert.equal((await measure()).order, "descending")
     await table.getByLabel("搜索范围").selectOption("status")
     await transition(() => filter("open"), "SO-10")
     await total(10)

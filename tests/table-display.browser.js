@@ -1,3 +1,4 @@
+import { grantFixture } from "./fixtures/browser-access.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 
@@ -24,6 +25,7 @@ async function createWorkspace(page, origin) {
     })
     assert.equal(imported.status(), 201, await imported.text())
     const { id } = await imported.json()
+    await grantFixture(page, origin, id)
     const columns = [
         { field: "record", label: "编号" },
         { field: "email", label: "邮箱", format: "email",
@@ -36,7 +38,7 @@ async function createWorkspace(page, origin) {
     const saved = await post("workspaces", {
         title: "列显示验收", version: 2,
         queries: [{ id: "q", datasourceId: id, table: "people", fields: columns.map(({ field }) => field),
-            orderBy: { field: "record", direction: "asc" } }],
+            operation: { id: "data.query", version: 2 }, sql: "SELECT record, email, photo, state FROM people ORDER BY record" }],
         components: [
             { id: "edited", type: "table", title: "调整列表", queryId: "q", columns: [
                 columns[0], columns[1],

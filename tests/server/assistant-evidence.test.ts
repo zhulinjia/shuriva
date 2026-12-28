@@ -9,7 +9,7 @@ import { AssistantEvidence } from "../../server/ai/evidence.js"
 import { prepareSources, type GenerationSources } from "../../server/ai/generation-sources.js"
 import { ServiceError } from "../../server/errors.js"
 import { listDatasets } from "../../server/ai/tools/list-datasets.js"
-import { assistantInput, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { fixtureAccess, fixturePrepareRead, assistantInput, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const other = randomUUID()
@@ -20,7 +20,7 @@ const stale = { reason: "ai_source_scope_changed" }
 function schemaFor(table: string): DatasourceSchema {
     return {
         tables: [{ name: table, kind: "table", columns: [{ name: "id", type: "INTEGER", primaryKeyPosition: 1 }] }],
-        preferences: emptyDatasourcePreferences(),
+        preferences: { ...emptyDatasourcePreferences(), access: fixtureAccess({ [table]: ["id"] }) },
         warnings: [],
     }
 }
@@ -35,6 +35,7 @@ function fixture(entries: Map<string, DatasourceSchema>) {
             if (!schema) throw new ServiceError("unavailable", "private")
             return structuredClone(schema)
         },
+        prepareRead: fixturePrepareRead,
         isScopeCurrent: (id, revision, snapshot) => {
             const schema = entries.get(id)
             return schema?.preferences.revision === revision && schema.fileRevision === snapshot
@@ -50,8 +51,6 @@ test("catalog lookup checks authorized database columns and descriptions, withou
             assert.equal(sourceId, id)
             return { name, engine: "mysql" as const, relations: [], warnings: [], columns: [
                 { name: "receiptNo", type: "TEXT", description: "凭证号码" },
-                { name: "hiddenNote", type: "TEXT", description: "restricted-note",
-                    capabilities: { read: false, filter: false, sort: false, masked: true, aggregate: true } },
             ] }
         },
     }
@@ -97,12 +96,12 @@ test("a literal search miss suggests only authorized table names and still requi
     const names = Array.from({ length: 26 }, (_, index) => "source_" + index)
     const tableName = names[25]!
     for (const name of names) schema.tables.push(...schemaFor(name).tables)
-    schema.preferences.aiScope = { mode: "selected", tables: names.map((name) => ({ name, columns: ["id"] })) }
+    schema.preferences.access = fixtureAccess(Object.fromEntries(names.map(name => [name, ["id"]])))
     const { sources } = fixture(new Map([[id, schema], [other, schemaFor("other_scope")]]))
     const target = { sourceId: id, tableName }
     const miss = toolCall("list_datasets", { sourceId: id, search: "没有字面匹配" })
     const inspect = toolCall("describe_dataset", target)
-    const list = toolCall("query_dataset", { ...target, mode: "rows", fields: ["id"] })
+    const list = toolCall("propose_sql", { destination: "create", sourceId: id, sql: "SELECT id FROM " + tableName })
     const input = assistantInput({ instruction: "显示用户列表", datasourceIds: [id, other] })
     const seen: MockContext[] = []
     const steps: unknown[] = [miss, inspect, list]
@@ -120,22 +119,30 @@ test("a literal search miss suggests only authorized table names and still requi
         datasets: [], nextCursor: null, catalogTruncated: false,
         availableTables: names.map((name) => ({ sourceId: id, tableName: name })),
     })
-    assert.doesNotMatch(JSON.stringify(seen), /hidden|other_scope/)
+    // The first directory covers both selected sources. After an explicit
+    // source-scoped search, only that search can supply table suggestions.
+    assert.deepEqual((seen[0] as MockContext & { directory: unknown }).directory, [
+        { sourceId: id, tables: names.map(tableName => ({ tableName })) },
+        { sourceId: other, tables: [{ tableName: "other_scope" }] },
+    ])
+    assert.doesNotMatch(JSON.stringify(seen), /hidden/)
+    assert.doesNotMatch(JSON.stringify(seen.slice(1)), /other_scope/)
     steps.push(miss, { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] })
     const [empty] = await assistant.turn(input, turnOptions)
     assert.ok(empty?.kind === "evidence" && !empty.rows.length && !empty.pageRef)
-    steps.push(miss, miss)
-    const [catalog, question] = await assistant.turn(input, turnOptions)
+    steps.push(miss, toolCall("list_datasets", { sourceId: id }), { kind: "finish", blocks: [{ kind: "evidence", ref: "r2" }] })
+    const [catalog] = await assistant.turn(input, turnOptions)
     assert.ok(catalog?.kind === "evidence" && catalog.pageRef)
-    assert.equal(question?.kind, "question")
     const last = await assistant.evidencePage(turnOptions.session, catalog.pageRef, signal, () => true)
     const rows = [...catalog.rows, ...last.rows]
     assert.deepEqual(rows.map(({ cells }) => cells[1]), names)
     const objectRef = rows.at(-1)?.objectRef
+    assert.deepEqual(rows.at(-1)?.focus, target)
     assert.ok(objectRef)
     steps.push(miss, inspect, list)
-    const [selected] = await assistant.turn({ ...input, continuation: { objectRef, goal: input.instruction } }, turnOptions)
+    const [selected] = await assistant.turn({ ...input, continuation: { objectRef } }, turnOptions)
     assert.equal(selected?.kind, "draft")
+    assert.doesNotMatch(JSON.stringify(seen.slice(-3)), /directory|other_scope|hidden/)
     assert.deepEqual(seen.at(-2)?.results[0]?.data, {
         datasets: [], nextCursor: null, catalogTruncated: false, availableTables: [target],
     })
@@ -145,10 +152,7 @@ test("assistant evidence is rebuilt from the filtered projection and narrowed to
     const schema = schemaFor("订单")
     schema.tables[0]!.columns.push({ name: "secret", type: "TEXT", comment: "private" })
     schema.tables.push(...schemaFor("hidden").tables, ...schemaFor("other").tables)
-    schema.preferences.aiScope = {
-        mode: "selected",
-        tables: [{ name: "订单", columns: ["id"] }, { name: "other", columns: ["id"] }],
-    }
+    schema.preferences.access = fixtureAccess({ "订单": ["id"], other: ["id"] })
     const entries = new Map([[id, schema], [other, schemaFor("订单")]])
     const { sources, reads, evidence } = fixture(entries)
     const selected = new Set(entries.keys())
@@ -183,7 +187,7 @@ test("assistant evidence is rebuilt from the filtered projection and narrowed to
 
 test("empty AI scope and partial schema never provide draft bindings, while a healthy independent source remains usable", async () => {
     const empty = schemaFor("private")
-    empty.preferences.aiScope = { mode: "selected", tables: [] }
+    empty.preferences.access = fixtureAccess({})
     const partial = schemaFor("limited")
     partial.warnings.push({ code: "columns_truncated", message: "private" })
     const partialId = randomUUID()
@@ -259,6 +263,7 @@ test("evidence pages stop each stream independently and reject changed, malforme
     const schema = schemaFor("wide")
     const table = schema.tables[0]!
     for (let i = 1; i < 41; i++) table.columns.push({ name: "field" + i, type: "TEXT" })
+    schema.preferences.access = fixtureAccess({ wide: table.columns.map(c => c.name) })
     schema.preferences.relations = Array.from({ length: 17 }, (_, index) => ({
         id: randomUUID(), fromTable: "wide", toTable: "wide", description: "link " + index,
         mappings: [{ from: "field" + (index + 1), to: "id" }],
@@ -290,6 +295,7 @@ test("a chosen table stays isolated during expansion and paging, even when anoth
     const schema = schemaFor("same")
     for (let i = 1; i < 60; i++) schema.tables[0]!.columns.push({ name: "field" + i, type: "TEXT" })
     schema.tables.push(...schemaFor("private").tables)
+    schema.preferences.access = fixtureAccess({ same: schema.tables[0]!.columns.map(c => c.name) })
     const { sources, reads, evidence } = fixture(new Map([[id, schema], [other, schemaFor("same")]]))
     const selected = new Set([id, other])
     const target = { sourceId: id, tableName: "same" }
@@ -303,7 +309,7 @@ test("a chosen table stays isolated during expansion and paging, even when anoth
     const next = evidence.resolve(session, page.pageRef!, selected, "page")
     assert.deepEqual(next.target, target)
     assert.equal(next.page?.tool, "describe_dataset")
-    schema.preferences.aiScope = { mode: "selected", tables: [{ name: "same", columns: ["id"] }] }
+    schema.preferences.access = fixtureAccess({ same: ["id"] })
     schema.preferences.revision++
     await assert.rejects(evidence.page(session, page.pageRef!, signal), stale)
 })
@@ -334,7 +340,7 @@ test("read-only evidence deadlines use the same timeout code as a model turn", a
 test("same-name offline and empty sources remain distinguishable without entering the model warnings", async () => {
     const emptyId = randomUUID()
     const empty = schemaFor("hidden")
-    empty.preferences.aiScope = { mode: "selected", tables: [] }
+    empty.preferences.access = fixtureAccess({})
     const { sources, evidence } = fixture(new Map([[id, schemaFor("demo")], [emptyId, empty]]))
     sources.getPublic = (key) => ({ id: key, engine: "sqlite", name: "同名来源" })
     const scope = await prepareSources(sources, new Set([id, other, emptyId]), signal)

@@ -1,3 +1,4 @@
+import { readableField } from "./native-query.js"
 import assert from "node:assert/strict"
 import { createHash } from "node:crypto"
 import { join } from "node:path"
@@ -90,9 +91,10 @@ export async function releaseDatasets(directory: string, sources: DatasourceServ
         const { id } = await sources.create({ name: label + "服务", engine: "sqlite", config: { path } })
         await sources.updateMetadata(id, {
             revision: 0, relations: [],
-            aiScope: { mode: "all", tables: [] },
-            access: { tables: [{ name: table, row: { field: "scope_org", value: "east" },
-                columns: [{ name: "private_memo", read: false, ai: false }] }] },
+            access: { version: 3, tables: [
+                { name: table, columns: [code, amount, status, owner, "opened_on", "closed_on"].map(readableField) },
+                { name: people, columns: ["person_key", name, "region"].map(readableField) },
+            ] },
             tables: [{ name: table, description: label + "明细", columns: [
                 { name: code, description: label + "编号" }, { name: status, description: "状态" },
                 { name: amount, description: "金额，以原始值统计" }, { name: owner, description: "归属人员编号" },
@@ -114,7 +116,7 @@ export async function releaseDatasets(directory: string, sources: DatasourceServ
             assertUnchanged() { assert.equal(digest(), original) },
             expected(projection: string, tail = "", linked = false) {
                 const lookup = linked ? ` JOIN ${people} ON ${owner} = person_key` : ""
-                return reference(path, `SELECT ${projection} FROM ${table}${lookup} WHERE scope_org = 'east' ${tail}`)
+                return reference(path, `SELECT ${projection} FROM ${table}${lookup} ${tail}`)
             },
         })
     }

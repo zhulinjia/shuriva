@@ -8,6 +8,7 @@ import { prepareSources } from "../../server/ai/generation-sources.js"
 import { createApplication } from "../../server/application.js"
 import { createStorage } from "../../server/storage.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { nativeQuery } from "../fixtures/native-query.js"
 import { assistantInput } from "../fixtures/assistant-input.js"
 import { createReleaseCases } from "../release-cases.js"
 
@@ -48,6 +49,9 @@ test("release benchmarks accept equivalent SQL and verify editing against the sa
         assert.throws(() => ask("obsolete_batch 已下线。要做新的表格吗？"), assert.AssertionError)
         assert.throws(() => ask("您想要哪种表格？"), assert.AssertionError)
     })
+    for (const item of cases.filter(c => c.id.includes("-orders-") && c.category !== "edit" && "verify" in c)) {
+        await item.checkFixture()
+    }
     const edits = cases.filter(c => c.id.startsWith("edit-orders-"))
     assert.equal(edits.length, 5)
     const scope = await prepareSources(app.sources, new Set(edits[0]!.input.datasourceIds), new AbortController().signal)
@@ -62,7 +66,7 @@ test("release benchmarks accept equivalent SQL and verify editing against the sa
         assert.ok(item && "verify" in item)
         const document = workspaceDocumentSchema.parse({
             version: 2, title: "结果",
-            queries: [{ id: "q", datasourceId: item.input.datasourceIds[0], table: "orders", sql, fields }],
+            queries: [nativeQuery(item.input.datasourceIds[0]!, sql, "orders", fields)],
             components: [{ type: "table", id: "t", title: "结果", queryId: "q" }],
         })
         await item.verify(document, [])

@@ -116,7 +116,7 @@ async function evaluateCase(
         }
     })
     const assistant = new WorkspaceAssistant(sources, () => model)
-    let usage: import("../server/ai/turn-loop.js").TurnUsage | undefined
+    let usage: import("../server/ai/turn-state.js").TurnUsage | undefined
     let kinds: string[] = []
     let rejections = 0
     const rejected = new Set<string>()

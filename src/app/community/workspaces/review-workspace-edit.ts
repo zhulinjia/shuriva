@@ -1,15 +1,18 @@
-import { operationChanges, queryBindingChange } from "@shared/workspace-binding-changes"
+import { changedRecordForms, operationChanges, queryBindingChange } from "@shared/workspace-binding-changes"
 import { describeLayoutChange } from "@shared/workspace-layout"
 import { reviewColumns, losesTableSettings } from "./table-edit-review"
+import { recordFormChanges } from "./record-form-review"
+import { recordLayoutChanges } from "./record-layout-review"
 import { displayEdit } from "./display-feedback"
 import type { ActionBinding } from "@shared/schemas/action-binding"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspace"
+import type { TaskProgress } from "@shared/schemas/task-progress"
 import { countDraftChanges } from "./count-draft-changes"
 import { describePeriod, rangeLabel } from "@shared/calendar-days"
 import { statisticDraftChanges } from "./statistic-draft-changes"
 import { describeChart, describeFilters, describeGrouping, describeRowsFrom } from "@/components/workspace-blocks/shared/query-description"
 
-export type EditReview = { changes: string[]; apply: () => void; description?: string }
+export type EditReview = { changes: string[]; apply: () => void; description?: string; progress?: TaskProgress }
 
 // Compare the rest of the document, including the owner, siblings, query bindings and order.
 export function leavesSubview(before: WorkspaceDocument, after: WorkspaceDocument, id: string) {
@@ -74,6 +77,8 @@ function reviewActionBindings(before: WorkspaceDocument, after: WorkspaceDocumen
 
 // A live draft needs explicit confirmation before an existing selection can follow a different mapping.
 export function requiresBindingReview(before: WorkspaceDocument, after: WorkspaceDocument) {
+    if (changedRecordForms(before, after).length) return true
+    if (recordLayoutChanges(before, after).length) return true
     if (losesTableSettings(before, after) && displayEdit(before, after)?.action !== "remove") return true
     if (JSON.stringify(actionBindings(before)) !== JSON.stringify(actionBindings(after))) return true
     return before.components.some((item) => {
@@ -89,15 +94,10 @@ function describeControl(control: WorkspaceControl) {
     return `${label}（${field} · ${operators[operator]} · ${valueType}）${defaultValue === undefined ? "" : `默认值「${defaultValue}」`}`
 }
 
-function describeLookup(lookup: WorkspaceQuery["lookup"]) {
-    if (!lookup) return "无"
-    return `${lookup.relationId}（${lookup.fields.map(({ field, as }) => `${field} → ${as}`).join("、")}）`
-}
-
 function describeBinding(query: WorkspaceQuery | undefined, names: ReadonlyMap<string, string>) {
     if (!query) return "无"
     const source = names.get(query.datasourceId) ?? query.datasourceId
-    const binding = `${source} / ${query.table}（${query.fields.join("、")}） · 固定筛选「${describeFilters(query.filters)}」`
+    const binding = `${source} / ${query.table}（${query.fields.join("、")}）`
     return [binding, describeGrouping(query)].filter(Boolean).join(" · ")
 }
 
@@ -142,18 +142,6 @@ function reviewQueryChanges(before: WorkspaceDocument, after: WorkspaceDocument,
                 changes.push(`「${title}」字段从 ${prior.fields.join("、")} 改为 ${query.fields.join("、")}`)
             }
             if (prior.limit !== query.limit) changes.push(`「${title}」每页条数从 ${prior.limit} 改为 ${query.limit}`)
-        }
-        if ((prior?.offset ?? 0) !== query.offset) changes.push(`「${title}」起始行改为 ${query.offset + 1}`)
-        if (JSON.stringify(prior?.orderBy) !== JSON.stringify(query.orderBy)) {
-            const order = query.orderBy
-            const text = order ? `${order.field} ${order.direction === "asc" ? "升序" : "降序"}` : "默认顺序"
-            changes.push(`「${title}」排序改为${text}`)
-        }
-        if (JSON.stringify(prior?.lookup) !== JSON.stringify(query.lookup)) {
-            changes.push(`「${title}」关联从「${describeLookup(prior?.lookup)}」改为「${describeLookup(query.lookup)}」`)
-        }
-        if (JSON.stringify(prior?.filters ?? []) !== JSON.stringify(query.filters)) {
-            changes.push(`「${title}」固定筛选从「${describeFilters(prior?.filters)}」改为「${describeFilters(query.filters)}」`)
         }
         const beforeGrouping = describeGrouping(prior)
         const afterGrouping = describeGrouping(query)
@@ -276,6 +264,8 @@ function reviewComponents(
 
 export function reviewWorkspaceEdit(before: WorkspaceDocument, after: WorkspaceDocument, names: ReadonlyMap<string, string>) {
     const changes = reviewActionBindings(before, after, names)
+    changes.push(...recordFormChanges(before, after, names))
+    changes.push(...recordLayoutChanges(before, after))
     if (before.title !== after.title) changes.push(`工作台标题从「${before.title}」改为「${after.title}」`)
     if (before.description !== after.description) changes.push(`工作台说明从「${before.description || "无"}」改为「${after.description || "无"}」`)
     changes.push(...operationChanges(before, after))

@@ -10,9 +10,10 @@ export async function openSqlEditor(page, { keyboard = false, fits, saved = fals
     assert.equal(await button("更多操作").count(), 0)
     assert.equal(await button("SQL").count(), 0)
     if (await button("展开 AI").isVisible()) await button("展开 AI").click()
+    // These workspaces already contain a query. Its saved entry and proposal review are separate.
+    assert.equal(await button("已保存的 SQL").count(), 1)
     const trigger = saved ? button("已保存的 SQL") : button("核对 SQL 提案").last()
     if (!saved && !await trigger.isVisible()) {
-        assert.equal(await button("已保存的 SQL").count(), 0)
         await page.route("**/api/assistant/turns", route => {
             const { requestId, editor } = route.request().postDataJSON()
             const { datasourceId, table } = editor.document.queries[0]

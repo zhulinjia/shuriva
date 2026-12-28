@@ -1,5 +1,6 @@
 import { kpiSchema } from "../../../shared/schemas/workspace-blocks/statistics.js"
 import { z } from "zod"
+import { taskSubmissionSchema } from "../../../shared/schemas/task-progress.js"
 import { installedCountDisplaySchema } from "../../../shared/schemas/count-display.js"
 import { countSchema } from "../../../shared/schemas/workspace.js"
 
@@ -12,52 +13,94 @@ export const countEditSchema = countSchema.pick({ title: true, filters: true }).
 }).refine((edit) => Object.keys(edit).length > 0, { message: "请提供需要变更的属性。" })
 
 const reference = z.string().min(1).max(64)
-const text = z.string().trim().min(1).max(8_000)
-const modelBlockSchema = z.discriminatedUnion("kind", [
-    z.strictObject({ kind: z.literal("text"), text, refs: z.array(reference).max(8).default([]) }),
-    z.strictObject({ kind: z.literal("evidence"), ref: reference }),
-    z.strictObject({ kind: z.literal("draft"), ref: reference }),
-    z.strictObject({
-        kind: z.literal("question"),
-        text,
-        options: z.array(z.strictObject({
-            label: z.string().trim().min(1).max(255),
-            ref: reference.optional(),
-        })).max(20).default([]),
-    }),
-])
+const textBlock = z.strictObject({
+    kind: z.literal("text"), text: z.string().trim().min(1).max(8_000),
+    refs: z.array(reference).max(8).default([]),
+})
+const explanationBlock = textBlock.extend({ kind: z.literal("explanation") })
+const evidenceBlock = z.strictObject({ kind: z.literal("evidence"), ref: reference })
+const draftBlock = z.strictObject({ kind: z.literal("draft"), ref: reference })
+const questionBlock = z.strictObject({
+    kind: z.literal("question"),
+    text: z.string().trim().min(1).max(320),
+    options: z.array(z.strictObject({
+        label: z.string().trim().min(1).max(255),
+        ref: reference.optional(),
+    })).max(20).default([]),
+})
 
-const blocks = z.array(modelBlockSchema).min(1).max(16)
+function blocksOf<T extends z.ZodType<{ kind: string }>>(block: T) {
+    return z.array(block).min(1).max(16).superRefine((items, context) => {
+        for (const kind of ["question", "draft", "explanation"]) {
+            const first = items.findIndex(item => item.kind === kind)
+            const repeated = items.findIndex((item, i) => i > first && item.kind === kind)
+            if (repeated >= 0) context.addIssue({ code: "custom", path: [repeated, "kind"],
+                params: { publicReason: "一次只能提交一个 " + kind + "。" } })
+        }
+    })
+}
+
+const blocks = blocksOf(z.discriminatedUnion("kind", [textBlock, evidenceBlock, questionBlock, draftBlock, explanationBlock]))
+const replyBlocks = blocksOf(z.discriminatedUnion("kind", [textBlock, evidenceBlock, questionBlock, explanationBlock]))
+const taskProgress = taskSubmissionSchema.optional()
+export const finishTurnSchema = z.strictObject({ blocks, taskProgress })
+export const replySchema = z.strictObject({ blocks: replyBlocks, taskProgress })
+
+// No references, task claims or executable arguments on the final failure path.
+export const failureExplanationSchema = z.strictObject({
+    blocks: z.array(explanationBlock.omit({ refs: true })).length(1),
+})
+export const failureStepSchema = failureExplanationSchema.extend({ kind: z.literal("finish") })
+
 const tool = z.string().min(1).max(64)
 const args = z.looseObject({})
-export const finishTurnSchema = z.strictObject({ blocks })
-
-const call = z.strictObject({ kind: z.literal("call"), tool, args })
+export const requiredCallSchema = z.strictObject({ kind: z.literal("call"), tool, args })
+const finishOnly = finishTurnSchema.extend({ kind: z.literal("finish") })
+const replyOnly = replySchema.extend({ kind: z.literal("finish") })
 export const modelStepSchema = z.discriminatedUnion("kind", [
-    call,
-    finishTurnSchema.extend({ kind: z.literal("finish") }),
+    requiredCallSchema,
+    finishOnly,
 ])
+export const replyStepSchema = z.discriminatedUnion("kind", [requiredCallSchema, replyOnly])
 export type ModelStep = z.output<typeof modelStepSchema>
 
-// Internal transport only. The single-step model protocol cannot request a batch.
-export const metadataBatchSchema = z.strictObject({ kind: z.literal("metadata"), calls: z.array(call).min(2) })
+// Native parallel calls are transport input. Only metadata reads can run together.
+export const metadataBatchSchema = z.strictObject({ kind: z.literal("metadata"), calls: z.array(requiredCallSchema).min(2) })
 
 // A single object at the wire root avoids provider restrictions on unions.
-// The strict discriminated union above checks the conditional fields after decoding.
-export const stepEnvelopeSchema = z.strictObject({
-    kind: z.enum(["call", "finish"]),
-    tool: tool.optional(),
-    args: args.optional(),
-    blocks: blocks.optional(),
+// The strict discriminated union above checks conditional fields after decoding.
+const argsJson = z.string().describe("仅调用工具时填写，对象参数序列化后的 JSON 字符串。")
+export const structuredCallSchema = requiredCallSchema.omit({ args: true }).extend({ argsJson })
+export const structuredStepSchema = structuredCallSchema.extend({
+    kind: z.enum(["call", "finish"]), tool: tool.optional(), argsJson: argsJson.optional(), blocks: blocks.optional(), taskProgress,
 })
+const stepEnvelopeSchema = structuredStepSchema.omit({ argsJson: true }).extend({ args: args.optional() })
 
-// Claude's structured output grammar closes open objects. Encode just the
-// selected tool's arguments as JSON, then validate them using the same registry.
-export const structuredStepSchema = stepEnvelopeSchema.omit({ args: true }).extend({
-    argsJson: z.string().optional().describe("仅调用工具时填写，对象参数序列化后的 JSON 字符串。"),
-})
+// The structured adapter's optional-property budget includes nested fields.
+// Send empty arrays for absent prerequisites and text references on that wire.
+const structuredText = textBlock.extend({ refs: textBlock.shape.refs.removeDefault() })
+const structuredExplanation = structuredText.extend({ kind: z.literal("explanation") })
+const structuredBlocks = blocksOf(z.discriminatedUnion("kind", [
+    structuredText, evidenceBlock, questionBlock, draftBlock, structuredExplanation,
+]))
+const structuredReply = blocksOf(z.discriminatedUnion("kind", [
+    structuredText, evidenceBlock, questionBlock, structuredExplanation,
+]))
+const structuredProgress = taskSubmissionSchema.safeExtend({
+    items: z.array(taskSubmissionSchema.shape.items.element.required({ dependsOn: true })).min(1).max(40),
+}).optional()
 
-export const requiredCallSchema = call
-export const requiredStructuredCallSchema = call.omit({ args: true }).extend({
-    argsJson: structuredStepSchema.shape.argsJson.unwrap().describe("所选工具的对象参数，序列化为 JSON 字符串。"),
-})
+export function decisionEnvelope(structured: boolean, finish: "normal" | "summary" | "explanation" | undefined, canCall: boolean) {
+    if (finish === "explanation") return failureStepSchema
+    if (!finish) return structured ? structuredCallSchema : requiredCallSchema
+    if (structured) {
+        const content = finish === "summary" ? structuredBlocks : structuredReply
+        return canCall
+            ? structuredStepSchema.extend({ blocks: content.optional(), taskProgress: structuredProgress })
+            : finishOnly.extend({ blocks: content, taskProgress: structuredProgress })
+    }
+    if (!canCall) {
+        return finish === "summary" ? finishOnly : replyOnly
+    }
+    return finish === "summary" ? stepEnvelopeSchema : stepEnvelopeSchema.extend({ blocks: replyBlocks.optional() })
+}

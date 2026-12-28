@@ -1,6 +1,6 @@
 # 数据源权限、结构与业务规则验收
 
-适用于 Community 单管理员实例。操作方法和限制见[工作台架构](../architecture/workspace-generation-architecture.md#数据源权限与业务规则)。测试不修改实际连接配置、已保存工作台或业务库。
+适用于 Community 单管理员实例。以下是当时的验收记录。业务规则已移除，当前操作方法和限制见[工作台架构](../architecture/workspace-generation-architecture.md#数据源权限与结构)。测试不修改实际连接配置、已保存工作台或业务库。
 
 ## 分阶段验证
 

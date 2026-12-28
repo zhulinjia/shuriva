@@ -38,7 +38,7 @@ export class ApiService {
         const { source } = this.store.load(id)
         const read = source.operations.find(o => o.id === operationId && o.enabled && o.kind === "read")
         if (!read) return
-        const fields = read.fields.filter(f => !f.mask && f.ai !== false).map(({ key, type }) => ({ key, type }))
+        const fields = read.fields.map(({ key, type }) => ({ key, type }))
         return { identity: read.identity, fields }
     }
 
@@ -68,20 +68,18 @@ export class ApiService {
         const ops = source.operations.filter(op => op.kind === "read" && op.enabled)
         const tables = ops.map(op => ({
             name: op.id, description: [op.name, op.description].filter(Boolean).join(" · ").slice(0, 1500),
-            api: capabilities(op, revisions[op.id]!),
+            api: capabilities(op, revisions[op.id]!), apiAiFields: op.ai ? op.fields.filter(f => f.ai !== false).map(f => f.key) : [],
             columns: op.fields.map(f => ({ name: f.key, description: f.label, nullable: !!f.nullable,
-                type: f.mask || f.type === "string" ? "TEXT" : f.type === "boolean" ? "BOOLEAN" : f.type === "integer" ? "INTEGER" : "DOUBLE" })),
+                type: f.type === "string" ? "TEXT" : f.type === "boolean" ? "BOOLEAN" : f.type === "integer" ? "INTEGER" : "DOUBLE" })),
         }))
         const apiActions = source.operations.filter(op => op.kind === "write" && op.enabled).map(op => ({
             operationId: op.id, name: op.name, description: op.description, revision: revisions[op.id]!,
             inputs: capabilities(op, revisions[op.id]!).inputs, ai: op.ai,
         }))
-        return { tables, apiActions, warnings: [], preferences: { ...emptyDatasourcePreferences(), revision, aiScope: {
-            mode: "all", tables: [], excludedTables: ops.filter(op => !op.ai).map(op => op.id),
-            excluded: ops.flatMap(op => {
-                const columns = op.fields.filter(f => f.ai === false || f.mask).map(f => f.key)
-                return columns.length ? [{ name: op.id, columns }] : []
-            }),
+        return { tables, apiActions, warnings: [], preferences: { ...emptyDatasourcePreferences(), revision, access: {
+            version: 3, tables: ops.map(op => ({
+                name: op.id, columns: op.fields.map(field => ({ name: field.key, allowAiValues: false, permissionOrigin: "user" as const })),
+            })),
         } } }
     }
 

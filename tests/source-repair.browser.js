@@ -3,6 +3,7 @@ import { realpathSync, statSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname } from "node:path"
 import Database from "better-sqlite3"
+import { grantFixture } from "./fixtures/browser-access.js"
 
 const button = (scope, name) => scope.getByRole("button", { name, exact: true })
 const region = (scope, name) => scope.getByRole("region", { name, exact: true })
@@ -16,7 +17,15 @@ async function setup(page, origin) {
     const response = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
             version: 2, title: "核对字段变更",
-            queries: [{ id: "records", datasourceId: source.id, table: "records", fields: ["id", "name", "status"] }],
+            queries: [{
+                id: "records",
+                datasourceId: source.id,
+                table: "records",
+                fields: ["id", "name", "status"],
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, name, status FROM records",
+                identity: "id",
+            }],
             components: ["客户目录", "客户清单"].map((title, index) => ({
                 id: "list" + index, type: "table", title, queryId: "records", columns: [{ field: "name", label: "姓名" }],
             })),
@@ -80,6 +89,20 @@ export default async function sourceRepair(page, origin) {
     const read = async () => (await page.request.get(workspace)).json()
     await renameFields(page, origin)
     const dialog = page.getByRole("dialog", { name: "工作台依赖" })
+    // A rename invalidates the old field grants. Show the saved references only.
+    await button(page, "工作台依赖").click()
+    await button(dialog, "检查依赖").click()
+    await dialog.getByText("需手动处理").waitFor()
+    const blocked = await dialog.innerText()
+    assert.match(blocked, /records\.name.*权限/)
+    assert.match(blocked, /records\.status.*权限/)
+    assert.doesNotMatch(blocked, /customer_name|phase/)
+    assert.equal(await dialog.getByRole("combobox").count(), 0)
+    assert.equal(await button(dialog, "预览修复").count(), 0)
+    await page.keyboard.press("Escape")
+    await dialog.waitFor({ state: "hidden" })
+    await grantFixture(page, origin, source.id)
+    await button(page, "刷新结构").click()
     await button(page, "工作台依赖").click()
     assert.equal((await preview(page, dialog, path)).revision, revision)
     await button(dialog, "取消修复").click()

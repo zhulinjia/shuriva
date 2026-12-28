@@ -53,7 +53,15 @@ test("switching a saved chart to scatter rechecks X against the database, and do
     const root = "/api/workspaces"
     const document = (chartType: string) => workspaceDocumentSchema.parse({
         version: 2, title: "统计", components: [{ id: "chart", queryId: "q", type: "chart", chartType, title: "分布", xField: "name", yField: "id" }],
-        queries: [{ id: "q", datasourceId, table: "records", fields: ["name", "id"] }],
+        queries: [{
+            id: "q",
+            datasourceId,
+            table: "records",
+            fields: ["name", "id"],
+            operation: { id: "data.query", version: 2 } as const,
+            sql: "SELECT name, id FROM records",
+            identity: "id",
+        }],
     })
     const original = document("bar")
     const scatter = document("scatter")
@@ -69,7 +77,8 @@ test("switching a saved chart to scatter rechecks X against the database, and do
     assert.equal(rejected.json().code, "workspace_invalid_chart_binding")
     const valid = {
         ...scatter, components: [{ ...scatter.components[0], xField: "id", yField: "count" }],
-        queries: [{ ...scatter.queries[0], fields: ["id", "count"], groupBy: ["id"], aggregates: [{ fn: "count", field: "name", as: "count" }] }],
+        queries: [{ ...scatter.queries[0], fields: ["id", "count"], identity: undefined,
+            sql: 'SELECT id, COUNT(name) AS "count" FROM records GROUP BY id' }],
     }
     const accepted = await app.inject({
         method: "PUT", url: root + "/" + id, headers, payload: { document: valid, revision },

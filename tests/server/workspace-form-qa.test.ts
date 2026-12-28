@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
+import { recordConditions } from "../../server/datasources/sql/record-conditions.js"
+import { nativeQuery } from "../fixtures/native-query.js"
 import {
     databasePreviewSchema, databaseStatusSchema, grantResultSchema, type DatabasePreview, type WriteGrant,
 } from "../../shared/schemas/database.js"
@@ -12,6 +14,23 @@ const form = { keyField: "id", operations: grant.operations, fields: [{ field: "
 const update = { operation: "update", keys: [1], values: { name: "changed" } }
 const insert = { operation: "insert", keys: [], values: { name: "O'Neil" } }
 const remove = { operation: "delete", keys: [2], values: {} }
+
+test("record mutations can reapply every saved SQL predicate under lock or must refuse the operation", () => {
+    for (const engine of ["postgresql", "mysql", "sqlite"] as const) {
+        const projection = "SELECT r.id, r.name FROM records r"
+        const extract = (sql: string, parameters?: Record<string, string>) =>
+            recordConditions(nativeQuery("fixture", sql, "records", ["id", "name"], { identity: "id", parameters }), engine)
+        assert.deepEqual(extract(projection + " WHERE r.name = :label AND r.id IN (1,2) ORDER BY r.id", { label: "O'Neil" }), [
+            { field: "name", operator: "=", values: ["O'Neil"] }, { field: "id", operator: "IN", values: [1, 2] },
+        ])
+        for (const sql of [
+            projection + " LIMIT 1", projection + " WHERE r.id IN (SELECT id FROM archive)",
+            projection + " WHERE r.name = :missing", projection + " WHERE r.id = 1 OR r.id = 3",
+            "SELECT other AS id, name FROM records", "SELECT id, name FROM another_table",
+            "SELECT DISTINCT id, name FROM records", "SELECT id, name FROM records GROUP BY id, name",
+        ]) assert.throws(() => extract(sql), { code: "forbidden" })
+    }
+})
 type Response = { statusCode: number; body: string }
 
 function denied(response: Response) {
@@ -32,17 +51,26 @@ function approval(preview: DatabasePreview) {
     return { ...receipt(preview), confirmed: true, ...(preview.highRisk && { tableConfirmation: preview.table }) }
 }
 
-async function setup(t: TestContext, operations = form.operations) {
+async function setup(t: TestContext, operations = form.operations, names = ["first-row", "second-row"],
+    updateEntry: "row" | "toolbar" | "both" = "toolbar") {
     const { app, login, createSqliteFile, createSource } = await createFixture(t)
     const cookie = await login()
     const headers = { ...WRITE_HEADERS, cookie }
-    const path = createSqliteFile("active", ["first-row", "second-row"])
+    const path = createSqliteFile("active", names)
     const datasourceId = await createSource(cookie, "名单", path)
     const document = workspaceDocumentSchema.parse({
         version: 2, title: "名单",
-        queries: [{ id: "q", datasourceId, table: "records", fields: ["id", "name", "status"] }],
+        queries: [{
+            id: "q",
+            datasourceId,
+            table: "records",
+            fields: ["id", "name", "status"],
+            operation: { id: "data.query", version: 2 } as const,
+            sql: "SELECT id, name, status FROM records",
+            identity: "id",
+        }],
         components: [
-            { id: "list", type: "table", title: "名单", queryId: "q", form: { ...form, operations } },
+            { id: "list", type: "table", title: "名单", queryId: "q", form: { ...form, operations, updateEntry } },
             { id: "readonly", type: "table", title: "只读", queryId: "q" },
         ],
     })
@@ -86,8 +114,82 @@ async function setup(t: TestContext, operations = form.operations) {
         const db = new Database(file, { readonly: true })
         try { return db.prepare("SELECT name FROM records ORDER BY id").pluck().all() } finally { db.close() }
     }
-    return { app, login, headers, createSqliteFile, createSource, document, target, post, authorize, prepare, preview, execute, read }
+    return { app, login, headers, createSqliteFile, createSource, document, target, post, authorize, prepare, preview, execute, read, path }
 }
+
+test("a generated column outside the query prevents new form bindings, later previews and pending writes", async t => {
+    const { app, headers, document, path, authorize, preview, post, prepare, read } = await setup(t, ["update"], undefined, "row")
+    await authorize()
+    const ticket = await preview(update)
+    const db = new Database(path, { fileMustExist: true })
+    try {
+        db.exec("ALTER TABLE records ADD COLUMN private_derived TEXT GENERATED ALWAYS AS (upper(name)) VIRTUAL")
+    } finally { db.close() }
+    notApplied(await post("execute", approval(ticket)))
+    denied(await prepare(update))
+    const result = await app.inject({ method: "POST", url: "/api/workspaces", headers, payload: document })
+    denied(result)
+    assert.doesNotMatch(result.body, /private_derived/)
+    assert.deepEqual(read(), ["first-row", "second-row"])
+})
+
+test("row editing never inherits a wider table grant, and rejected form replacements preserve the saved scope", async t => {
+    const { app, headers, target, authorize, prepare, preview, execute, read, document } = await setup(t, ["update"], undefined, "row")
+    denied(await prepare(update))
+    await authorize()
+    const batch = { ...update, keys: [1, 2] }
+    denied(await prepare(batch))
+    denied(await prepare({ ...batch, updateEntry: "both" }))
+    const row = document.components[0]!
+    for (const extra of [{}, { updateEntry: "unknown" }, { updateEntry: "both", keyField: "status" },
+        { operations: ["insert"], updateEntry: "row" }]) {
+        const invalid = { ...row, form: { ...form, ...extra } }
+        const result = await app.inject({
+            method: "PUT", url: "/api/workspaces/" + target.workspace.id, headers,
+            payload: { revision: target.workspace.revision, document: { ...document, components: [invalid] } },
+        })
+        assert.equal(result.statusCode, 400, result.body)
+    }
+    denied(await prepare(batch))
+    const ticket = await preview({ ...update, keys: [2] })
+    assert.deepEqual(read(), ["first-row", "second-row"])
+    await execute(ticket)
+    assert.deepEqual(read(), ["first-row", "changed"])
+})
+
+test("both entries retain batch confirmation but narrowing to row invalidates a pending batch", async t => {
+    const { app, headers, target, authorize, prepare, document, read, post } = await setup(t, ["update"], undefined, "both")
+    await authorize()
+    const batch = { ...update, keys: [1, 2] }
+    const ticket = databasePreviewSchema.parse((await prepare(batch)).json())
+    assert.equal(ticket.count, 2)
+    assert.equal(ticket.highRisk, true)
+    const table = document.components[0]!
+    assert.ok(table.type === "table" && table.form)
+    table.form.updateEntry = "row"
+    const saved = await app.inject({
+        method: "PUT", url: "/api/workspaces/" + target.workspace.id, headers,
+        payload: { revision: target.workspace.revision, document },
+    })
+    assert.equal(saved.statusCode, 200, saved.body)
+    notApplied(await post("execute", approval(ticket)))
+    denied(await prepare({ ...batch, workspace: { id: target.workspace.id, revision: saved.json().revision } }))
+    const history = (revision: number, direction: "undo" | "redo", confirmBindings?: true) => app.inject({
+        method: "PUT", url: "/api/workspaces/" + target.workspace.id, headers,
+        payload: { revision, history: direction, confirmBindings },
+    })
+    let revision = saved.json().revision
+    for (const direction of ["undo", "redo"] as const) {
+        const review = await history(revision, direction)
+        assert.equal(review.statusCode, 409, review.body)
+        assert.equal(review.json().code, "workspace_history_review")
+        const restored = await history(revision, direction, true)
+        assert.equal(restored.statusCode, 200, restored.body)
+        assert.equal(restored.json().document.components[0].form.updateEntry, direction === "undo" ? "both" : "row")
+        revision = restored.json().revision
+    }
+    assert.deepEqual(read(), ["first-row", "second-row"])
+})
 
 test("form actions require both the saved component and explicit table, operation and column grants", async t => {
     const { target, post, authorize, prepare, read } = await setup(t, ["update"])
@@ -208,9 +310,27 @@ test("source substitution, revoked grants and stale saved revisions cannot redir
     assert.deepEqual(read(other), ["other-row"])
 })
 
-test("form writes respect row grants, fixed query filters and record changes after preview", async t => {
+test("form eligibility preserves SQL literal types through the locked preview and the confirmed write", async t => {
+    const { app, headers, document, target, authorize, prepare, execute, read } = await setup(t, ["update"], ["1.0", "1"])
+    await authorize()
+    const query = { ...document.queries[0], sql: "SELECT id, name, status FROM records WHERE name = 1" }
+    const edited = await app.inject({
+        method: "PUT", url: "/api/workspaces/" + target.workspace.id, headers,
+        payload: { revision: target.workspace.revision, document: { ...document, queries: [query] } },
+    })
+    assert.equal(edited.statusCode, 200, edited.body)
+    const { id, revision } = edited.json<{ id: string; revision: number }>()
+    const workspace = { id, revision }
+    denied(await prepare({ ...update, workspace }))
+    const allowed = await prepare({ ...update, workspace, keys: [2] })
+    assert.equal(allowed.statusCode, 200, allowed.body)
+    await execute(databasePreviewSchema.parse(allowed.json()))
+    assert.deepEqual(read(), ["1.0", "changed"])
+})
+
+test("form writes respect operation and batch grants, fixed query filters and record changes after preview", async t => {
     const { app, headers, document, target, authorize, prepare, preview, post, execute, read } = await setup(t)
-    const limited = await authorize({ ...grant, scope: { field: "id", value: 1 } })
+    const limited = await authorize({ ...grant, operations: ["update"], maxRows: 1 })
     denied(await prepare(insert))
     denied(await prepare(remove))
     denied(await prepare({ ...update, keys: [1, 2] }))
@@ -221,7 +341,8 @@ test("form writes respect row grants, fixed query filters and record changes aft
     assert.deepEqual(read(), ["changed", "second-row"])
 
     await authorize(grant, target.datasourceId, limited)
-    const query = { ...document.queries[0], filters: [{ field: "name", operator: "eq", value: "second-row" }] }
+    const query = { ...document.queries[0], sql: "SELECT id, name, status FROM records r WHERE r.name = :target",
+        parameters: { target: "second-row" } }
     const edited = await app.inject({
         method: "PUT", url: "/api/workspaces/" + target.workspace.id, headers,
         payload: { revision: target.workspace.revision, document: { ...document, queries: [query] } },

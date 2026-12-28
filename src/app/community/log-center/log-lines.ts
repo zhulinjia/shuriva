@@ -16,11 +16,14 @@ export type LogLine = {
 }
 
 const category = {
-    stage: "阶段", context: "上下文", model: "模型", tool: "工具", decision: "决策", rejection: "校验",
+    stage: "阶段", timing: "耗时", context: "上下文", dialogue: "对话", model: "模型", tool: "工具", decision: "决策", rejection: "校验",
 }
 
 function level(event: TraceEvent): Level {
+    if (event.kind === "timing" && !event.ok) return "WARN"
     if (event.kind === "model" && event.action === "error") return "ERROR"
+    if (event.kind === "decision" && event.tool === "review_delivery" && event.reason === "validation") return "WARN"
+    if (event.kind === "dialogue" && event.status !== "restored" && event.status !== "restarted") return "WARN"
     if (event.kind === "model" && event.action === "invalid" || event.kind === "rejection"
         || event.kind === "tool" && event.code !== "ok") return "WARN"
     return "INFO"
@@ -35,7 +38,7 @@ function endLine(report: AssistantTrace): LogLine {
     ].filter(Boolean).join(" · ")
     return {
         report, key: traceId + "/end", time: startedAt + elapsedMs, category: "结束", message, extra: elapsedMs + " ms",
-        level: outcome === "failed" ? "ERROR" : ["question", "blocked", "cancelled"].includes(outcome) || incomplete ? "WARN" : "INFO",
+        level: outcome === "failed" ? "ERROR" : ["question", "blocked", "partial", "cancelled"].includes(outcome) || incomplete ? "WARN" : "INFO",
     }
 }
 

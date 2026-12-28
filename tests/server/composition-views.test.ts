@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { ReadActionCatalog } from "../../server/actions/read-catalog.js"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
 import { validateWorkspaceForSave } from "../../server/workspaces/runtime.js"
 import { getWorkspaceComponentBinding } from "../../server/workspaces/runtime-validation.js"
 import { chartTypeNames, type ChartType } from "../../shared/schemas/workspace-blocks/chart-types.js"
@@ -13,23 +13,24 @@ import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 const datasourceId = randomUUID()
 const column = (name: string, type = "TEXT") => ({ name, type })
 const tables = [{ name: "members", kind: "table" as const, columns: [
-    { ...column("id", "INTEGER"), primaryKeyPosition: 1 }, column("region"), column("state"),
+    { ...column("id", "INTEGER"), primaryKeyPosition: 1, nullable: false }, column("region"), column("state"),
     column("amount", "INTEGER"), column("parent", "INTEGER"), column("created", "DATETIME"),
 ] }]
 const catalog = new ReadActionCatalog()
 const sources = {
     getPublic: () => ({ id: datasourceId, name: "会员", engine: "sqlite" as const }),
-    describe: async () => ({ tables, warnings: [], preferences: emptyDatasourcePreferences() }),
+    prepareRead: fixturePrepareRead, describe: async () => fixtureSchema({ tables, warnings: [] }),
     async execute(): Promise<never> { throw Error("save checks must not read business records") },
     isScopeCurrent: () => true,
 }
-const base = { datasourceId, table: "members" }
-const rows = { ...base, id: "rows", fields: tables[0]!.columns.map(c => c.name) }
-const aggregates = [{ fn: "count", field: "id", as: "n" }, { fn: "sum", field: "amount", as: "sum" }]
-const grouped = (id: string, ...groupBy: string[]) => ({ ...base, id, groupBy, fields: [...groupBy, "n", "sum"], aggregates })
+const base = { datasourceId, table: "members",operation:{id:"data.query",version:2} }
+const rows = { ...base, id: "rows",identity:"id",sql:"SELECT id, region, state, amount, parent, created FROM members", fields: tables[0]!.columns.map(c => c.name) }
+const measures = [{ fn: "count", field: "id", as: "n" }, { fn: "sum", field: "amount", as: "sum" }]
+const grouped = (id: string, ...groupBy: string[]) => ({ ...base, id, inputs: ["state"], fields:[...groupBy,"n","sum"], annotations:{dimensions:groupBy,measures},
+    sql:"SELECT "+groupBy.join(", ")+", COUNT(id) AS n, SUM(amount) AS sum FROM members GROUP BY "+groupBy.join(", ") })
 const control = { id: "state", field: "state", label: "状态", valueType: "text", operator: "eq" }
 const shared = { pageFilters: [{ ...control, id: "page" }], panel: { id: "report", title: "分析", mode: "collapse" } }
-const form = { keyField: "id", fields: [{ field: "state" }], operations: ["insert", "update"] }
+const form = { keyField: "id", fields: [{ field: "state" }], operations: ["insert", "update"], updateEntry: "toolbar" }
 const count = { id: "count", type: "count", title: "人数", queryId: "rows", pageFilters: shared.pageFilters }
 const detail = { id: "detail", type: "detail", title: "资料", queryId: "rows", rowFrom: { componentId: "list", keyField: "id" } }
 const configs = {

@@ -10,7 +10,7 @@ type Source = { query: WorkspaceQuery; tables: readonly TableInfo[]; paged?: boo
 
 function resolveUnit(chart: ChartQueryParams, active: ActiveInterval, source?: Source) {
     if (chart.unit) return chart.unit
-    const type = source?.tables.find(t => t.name === source.query.table)?.columns.find(c => c.name === source.query.timeBucket?.field)?.type
+    const type = source?.tables.find(t => t.name === source.query.table)?.columns.find(c => c.name === source.query.timeAxis?.field)?.type
     const limit = source && !source.paged ? Math.min(source.query.limit, MAX_TIME_BUCKETS) : MAX_TIME_BUCKETS
     const span = (active.parts ?? [active]).reduce((total, part) => total + part.end - part.start, 0)
     const choice = adaptiveUnit(span, chart.targetPoints, limit, /^date\b/i.test(type?.trim() ?? ""))

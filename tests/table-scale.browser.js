@@ -10,9 +10,17 @@ export default async function tableScale(page, origin) {
         data: {
             version: 2, title: "宽表",
             queries: [
-                { id: "wide", datasourceId: source.id, table: "wide", fields, limit: 200, orderBy: { field: "id", direction: "asc" } },
-                { id: "series", datasourceId: source.id, table: "wide", fields: ["id", "field_1"], limit: 200,
-                    orderBy: { field: "id", direction: "asc" } },
+                { id: "wide", datasourceId: source.id, table: "wide", fields, limit: 200, operation: { id: "data.query", version: 2 },
+                    sql: "SELECT " + fields.join(", ") + " FROM wide ORDER BY id", identity: "id" },
+                {
+                    id: "series",
+                    datasourceId: source.id,
+                    table: "wide",
+                    fields: ["id", "field_1"],
+                    limit: 200,
+                    operation: { id: "data.query", version: 2 },
+                    sql: "SELECT id, field_1 FROM wide ORDER BY id ASC",
+                },
             ],
             components: [
                 { id: "list", type: "table", title: "宽表", queryId: "wide",

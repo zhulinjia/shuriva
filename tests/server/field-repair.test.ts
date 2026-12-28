@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -12,7 +13,7 @@ const second = randomUUID()
 const mapping = { table: "records", from: "name", to: "full_name" }
 const schema: DatasourceSchema = {
     preferences: { ...emptyDatasourcePreferences(),
-        access: { tables: [{ name: "records", columns: [{ name: "secret", ai: false }, { name: "masked", mask: "full" }] }] } },
+        access: { version: 3, tables: [{ name: "records", columns: ["id", "status", "full_name", ...Array.from({ length: 30 }, (_, i) => "f" + i)].map(readableField) }] } },
     tables: [{ name: "records", kind: "table", columns: [
         { name: "id", type: "INTEGER", primaryKeyPosition: 1 },
         ...["status", "full_name", "secret", "masked", ...Array.from({ length: 30 }, (_, i) => "f" + i)]
@@ -23,8 +24,7 @@ const schema: DatasourceSchema = {
 function sharedTable() {
     const base = documentFor(first)
     return workspaceDocumentSchema.parse({ ...base, queries: [
-        { ...base.queries[0], orderBy: { field: "name", direction: "asc" },
-            filters: [{ field: "name", operator: "eq", value: "name" }] },
+        base.queries[0],
         { ...documentFor(second).queries[0], id: "other" },
     ], components: [
         { ...base.components[0], columns: [{ field: "name", label: "name" }], recordView: { kind: "list", titleField: "name" },
@@ -41,8 +41,7 @@ test("field remapping changes bindings once per query, preserving literals and t
     assert.deepEqual(changes.map(item => item.componentId), ["table", "shared"])
     const [query, other] = document.queries
     assert.deepEqual(other, original.queries[1])
-    assert.equal(query?.orderBy?.field, "full_name")
-    assert.deepEqual(query?.filters, [{ field: "full_name", operator: "eq", value: "name" }])
+    assert.equal(query?.sql, 'SELECT "id", "full_name", "status" FROM "records"')
     const table = document.components[0]
     assert.ok(table?.type === "table")
     assert.deepEqual(table.columns, [{ field: "full_name", label: "name" }])
@@ -52,10 +51,29 @@ test("field remapping changes bindings once per query, preserving literals and t
     assert.deepEqual(inspectFields(document, first, schema, "sqlite"), [])
 })
 
+test("remapping card roles and group fields leaves group titles unchanged", () => {
+    for (const [from, to] of [
+        [{ subtitleField: "name" }, { subtitleField: "full_name" }],
+        [{ statusField: "name" }, { statusField: "full_name" }],
+        [{ emphasis: ["name"] }, { emphasis: ["full_name"] }],
+        [{ sections: [{ title: "name", fields: ["name"], columns: 1 }] },
+            { sections: [{ title: "name", fields: ["full_name"], columns: 1 }] }],
+    ]) {
+        const base = sharedTable()
+        const view = { kind: "cards", titleField: "status" }
+        const original = workspaceDocumentSchema.parse({ ...base, components: base.components.map(item =>
+            item.id === "table" ? { ...item, recordView: { ...view, ...from } } : item) })
+        const { document } = mapFields(original, first, schema, "sqlite", [mapping])
+        const table = document.components[0]
+        assert.ok(table?.type === "table")
+        assert.deepEqual(table.recordView, { ...view, ...to })
+    }
+})
+
 test("a removed protected field still identifies its consumers but never offers or applies a mapping", () => {
     const original = sharedTable()
     const changed = structuredClone(schema)
-    changed.preferences.access = { tables: [{ name: "records", columns: [{ name: "name", export: false }] }] }
+    changed.preferences.access = { version: 3, tables: [{ name: "records", columns: [readableField("name")] }] }
     const issues = inspectFields(original, first, changed, "sqlite")
     assert.deepEqual(issues.map(i => i.componentId), ["table", "shared"])
     assert.ok(issues.every(i => i.field === "name" && !i.choices && i.reason.includes("权限")))
@@ -93,19 +111,21 @@ test("standalone API actions and saved statements are checked without executing 
     assert.doesNotMatch(JSON.stringify(issues), /private-value|UPDATE records/)
 })
 
-test("statistical input changes preserve output aliases and presentation labels", () => {
+test("complex SQL needs an explicit replacement and keeps its original aliases and labels", () => {
     const document = workspaceDocumentSchema.parse({ ...documentFor(first),
-        queries: [{ id: "q", table: "records", datasourceId: first, groupBy: ["name"], fields: ["name", "total"],
-            aggregates: [{ fn: "count", field: "name", as: "total" }] }],
+        queries: [{
+            id: "q",
+            table: "records",
+            datasourceId: first,
+            fields: ["name", "total"],
+            operation: { id: "data.query", version: 2 } as const,
+            sql: "SELECT name, COUNT(name) AS total FROM records GROUP BY name",
+            annotations: { measures: [{ fn: "count", field: "name", as: "total" }], dimensions: ["name"] },
+        }],
         components: [{ id: "chart", queryId: "q", type: "chart", title: "name", chartType: "bar",
             xField: "name", yField: "total", fieldLabels: [{ field: "name", label: "name" }] }],
     })
-    const result = mapFields(document, first, schema, "sqlite", [mapping]).document
-    const chart = result.components[0]
-    assert.ok(chart?.type === "chart")
-    assert.deepEqual(chart.fieldLabels, [{ field: "full_name", label: "name" }])
-    assert.equal(chart.xField, "full_name")
-    assert.equal(chart.yField, "total")
-    assert.deepEqual(result.queries[0]?.aggregates, [{ fn: "count", field: "full_name", as: "total" }])
-    assert.deepEqual(result.queries[0]?.groupBy, ["full_name"])
+    const before = structuredClone(document)
+    assert.throws(() => mapFields(document, first, schema, "sqlite", [mapping]))
+    assert.deepEqual(document, before)
 })

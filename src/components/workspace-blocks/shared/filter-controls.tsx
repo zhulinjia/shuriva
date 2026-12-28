@@ -1,4 +1,4 @@
-import { useId } from "react"
+import { useId, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -13,24 +13,25 @@ export function WorkspaceFilterControls({
     page = false,
     controlKeys,
     filterOptions,
+    dictionaries,
 }: {
     controls: readonly WorkspaceControl[]
     filterOptions?: readonly import("@shared/schemas/workspace-results").FilterOption[]
     applied: ControlValues
     page?: boolean
     controlKeys?: ReadonlyMap<string, string>
+    dictionaries?: ReadonlyMap<string, ReadonlyMap<string, string>>
     onApply: (values: ControlValues) => void
 }) {
     const formId = useId()
+    const [reset, setReset] = useState(0)
 
     return (
         <form
             className={`flex flex-wrap items-end gap-3 px-4 py-3 ${page ? "" : "border-b"}`}
             onReset={(event) => {
                 event.preventDefault()
-                for (const field of Array.from(event.currentTarget.elements)) {
-                    if (field instanceof HTMLInputElement || field instanceof HTMLSelectElement) field.value = ""
-                }
+                setReset(current => current + 1)
                 onApply({})
             }}
             onSubmit={(event) => {
@@ -54,9 +55,10 @@ export function WorkspaceFilterControls({
             {/* Seed remounted fields from the query state. Keep unsent edits in the form until Apply. */}
             {controls.map((control, index) => (
                 <FilterControl
-                    key={controlKeys?.get(control.id) ?? control.id}
+                    key={`${reset}-${controlKeys?.get(control.id) ?? control.id}`}
                     control={control}
                     values={filterOptions?.find(option => option.field === control.field)?.values}
+                    labels={dictionaries?.get(control.id)}
                     initial={Object.hasOwn(applied, control.id) ? applied[control.id] : undefined}
                     name={String(index)}
                     id={`${formId}-${index}`}
@@ -79,13 +81,15 @@ function readValue(form: FormData, name: string) {
     return typeof value === "string" && value !== "" ? value : undefined
 }
 
-function FilterControl({ control, initial, name, id, values }: {
+function FilterControl({ control, initial, name, id, values, labels }: {
     control: WorkspaceControl
     values?: string[]
+    labels?: ReadonlyMap<string, string>
     initial: ControlValues[string] | undefined
     name: string
     id: string
 }) {
+    const [manual, setManual] = useState(false)
     if (control.operator === "range") {
         const bounds = typeof initial === "object" ? initial : undefined
         return (
@@ -109,24 +113,33 @@ function FilterControl({ control, initial, name, id, values }: {
         )
     }
 
+    const boolean = control.valueType === "boolean"
+    const options = values?.length ? values : boolean ? ["true", "false"] : Array.from(labels?.keys() ?? [])
+    const selected = initial != null && typeof initial !== "object" ? String(initial) : ""
+    const label = (value: string) => labels?.get(value) ?? (boolean ? value === "true" ? "是" : "否" : value)
+    // A display dictionary can be partial. Only an enum or boolean closes the list.
+    const editable = !boolean && !values?.length
+    const raw = editable && manual
+    let other = id
+    while (options.includes(other) || other === selected) other += "_"
     return (
         <div className="grid min-w-0 gap-1.5">
             <Label htmlFor={id} className="text-xs">
                 {control.label}
             </Label>
-            {control.operator === "eq" && values?.length ? (
-                <NativeSelect id={id} name={name} defaultValue={typeof initial === "string" ? initial : ""} className="min-w-24">
-                    <NativeSelectOption value="">不限</NativeSelectOption>
-                    {typeof initial === "string" && initial && !values.includes(initial) &&
-                        <NativeSelectOption value={initial}>{initial}</NativeSelectOption>}
-                    {values.map(value => <NativeSelectOption key={value} value={value}>{value}</NativeSelectOption>)}
-                </NativeSelect>
-            ) : control.valueType === "boolean" ? (
-                <NativeSelect id={id} name={name} defaultValue={typeof initial === "boolean" ? String(initial) : ""} className="min-w-24">
-                    <NativeSelectOption value="">不限</NativeSelectOption>
-                    <NativeSelectOption value="true">是</NativeSelectOption>
-                    <NativeSelectOption value="false">否</NativeSelectOption>
-                </NativeSelect>
+            {control.operator === "eq" && options.length > 0 ? (
+                <div className="flex min-w-0 flex-wrap gap-2">
+                    <NativeSelect id={id} name={raw ? undefined : name} defaultValue={selected} className="min-w-24 max-w-full"
+                        onChange={event => setManual(event.target.value === other)}>
+                        <NativeSelectOption value="">不限</NativeSelectOption>
+                        {selected && !options.includes(selected) &&
+                            <NativeSelectOption value={selected}>{label(selected)}</NativeSelectOption>}
+                        {options.map(value => <NativeSelectOption key={value} value={value}>{label(value)}</NativeSelectOption>)}
+                        {editable && <NativeSelectOption value={other}>输入其他原值</NativeSelectOption>}
+                    </NativeSelect>
+                    {raw && <Input name={name} aria-label={`${control.label}原值`} className="w-44 max-w-full"
+                        {...filterInputProps(control.valueType)} />}
+                </div>
             ) : (
                 <Input
                     id={id}

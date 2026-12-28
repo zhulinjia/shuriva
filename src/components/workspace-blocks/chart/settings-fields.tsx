@@ -2,12 +2,13 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
 import type { WorkspaceQuery } from "@shared/schemas/workspace"
 import type { ChartSeries } from "@shared/schemas/workspace-blocks/chart"
-import { compatibleScale, tableCurrencies, tableFormatLabels, tableScales, tableTimeZones } from "@shared/schemas/workspace-blocks/table-format"
-import { supportsValueFormat, type ValueFormat } from "@shared/schemas/workspace-blocks/value-format"
+import {
+    compatibleScale, defaultCurrency, scaleLabel, tableCurrencies, tableFormatLabels, tablePrecisions, tableScales, tableTimeZones,
+} from "@shared/schemas/workspace-blocks/table-format"
+import { supportsValueFormat, valueFormatSchema, type ValueFormat } from "@shared/schemas/workspace-blocks/value-format"
 import type { Chart } from "./series"
 
-const formats = ["plain", "number", "currency", "percent", "date", "datetime"] as const
-const scales = { unit: "原单位", cents: "分转元", wan: "万", percent: "百分数（50 = 50%）" }
+const formats = valueFormatSchema.shape.format.options
 const control = "grid min-w-0 gap-1"
 
 function FormatFields({ field, value, numeric, query, change }: {
@@ -31,7 +32,7 @@ function FormatFields({ field, value, numeric, query, change }: {
             </NativeSelect>
         </label> : format !== "plain" && <>
             {format === "currency" && <label className={control}>币种
-                <NativeSelect className="w-full" aria-label={field + " 币种"} value={value?.currency ?? "CNY"}
+                <NativeSelect className="w-full" aria-label={field + " 币种"} value={value?.currency ?? defaultCurrency}
                     onChange={(e) => change({ ...value, format, currency: e.target.value as ValueFormat["currency"] })}>
                     {tableCurrencies.map((id) => <option key={id}>{id}</option>)}
                 </NativeSelect>
@@ -40,7 +41,7 @@ function FormatFields({ field, value, numeric, query, change }: {
                 <NativeSelect className="w-full" aria-label={field + " 数值换算"} value={value?.scale ?? "unit"}
                     onChange={(e) => change({ ...value, format, scale: e.target.value as ValueFormat["scale"] })}>
                     {options.map((id) => <option key={id} value={id}>
-                        {format === "percent" && id === "unit" ? "比例（0.5 = 50%）" : scales[id]}
+                        {scaleLabel(id, "chart", format)}
                     </option>)}
                 </NativeSelect>
             </label>}
@@ -48,7 +49,7 @@ function FormatFields({ field, value, numeric, query, change }: {
                 <NativeSelect className="w-full" aria-label={field + " 小数位"} value={value?.precision ?? ""}
                     onChange={(e) => change({ ...value, format, precision: e.target.value === "" ? undefined : Number(e.target.value) })}>
                     <option value="">自动</option>
-                    {Array.from({ length: 13 }, (_, i) => <option key={i} value={i}>{i} 位小数</option>)}
+                    {tablePrecisions.map((digits) => <option key={digits} value={digits}>{digits} 位小数</option>)}
                 </NativeSelect>
             </label>
         </>}

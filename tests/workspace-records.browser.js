@@ -63,7 +63,7 @@ export default async function workspaceRecords(page, origin) {
         { kind: "timeline", titleField, dateField: "internal" },
         { ...tree, parentField: "id" },
     ], {
-        paginated: { query: { fields: ["id", "name"], limit: 2, orderBy: { field: "id", direction: "asc" } } },
+        paginated: { query: { fields: ["id", "name"], limit: 2, sql: "SELECT id, name FROM tasks ORDER BY id", identity: "id" } },
     })
     for (const id of ["list", "cards", "timeline", "tree"]) {
         const content = await read(id)

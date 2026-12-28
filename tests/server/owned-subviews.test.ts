@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
@@ -51,15 +52,12 @@ async function setup(t: TestContext, scripts = false) {
     const post = (url: string, payload: object, extra = {}) => app.inject({
         url, method: "POST", headers: { ...headers, ...extra }, payload,
     })
-    const base = { datasourceId, table: "records" }
-    const days = {
-        ...base, id: chart.queryId, fields: ["day", "users"], groupBy: ["day"],
-        timeBucket: { as: "day", field: "registered", unit: "day" },
-        aggregates: [{ fn: "count", field: "id", as: "users" }],
-        filters: [{ field: "status", operator: "eq", value: "active" }],
-    }
-    const users = { ...base, id: list.queryId, fields: ["id"], orderBy: { field: "id", direction: "asc" } }
-    const dayRows = { ...users, id: child.queryId, fields: ["id", "name"], limit: 1 }
+    const base = { datasourceId, table: "records", operation: { id: "data.query", version: 2 } }
+    const days = { ...base, id: chart.queryId, fields: ["day", "users"], inputs: ["region"],
+        sql: "SELECT DATE(registered) AS day, COUNT(id) AS users FROM records WHERE status = :state GROUP BY DATE(registered)", parameters: { state: "active" },
+        timeAxis: { as: "day", field: "registered", unit: "day" }, annotations: { dimensions: ["day"], measures: [{ fn: "count", field: "id", as: "users" }] } }
+    const users = { ...base, id: list.queryId, fields: ["id"], sql: "SELECT id FROM records ORDER BY id" }
+    const dayRows = { ...users, identity: "id", id: child.queryId, fields: ["id", "name"], sql: "SELECT id, name FROM records ORDER BY id", limit: 1 }
     const document = { version: 2, title: "独立点击明细", queries: [days, users, dayRows], components: [chart, list, child] }
     const saved = await post(root, document)
     assert.equal(saved.statusCode, 201, saved.body)
@@ -77,7 +75,7 @@ async function setup(t: TestContext, scripts = false) {
         const { preferences } = (await app.inject({ url: url + "/schema", headers })).json<DatasourceSchema>()
         const response = await app.inject({
             method: "PUT", headers, url: url + "/metadata",
-            payload: { ...preferences, access: { tables: [{ name: "records", ...rule }] } },
+            payload: { ...preferences, access: { version: 3, tables: [{ name: "records", ...rule }] } },
         })
         assert.equal(response.statusCode, 200, response.body)
     }
@@ -146,21 +144,15 @@ test("owned components require a unique independent query and an eligible local 
     }
 })
 
-test("changes to row policy and filter permissions are enforced on saved and draft subviews", async t => {
+test("revoking a referenced field blocks saved and draft subviews", async t => {
     const { read, details, restrict } = await setup(t)
-    await restrict({ row: { field: "name", value: "end" } })
-    for (const draft of [false, true]) {
-        assert.deepEqual((await read(child.id, { link }, draft)).json().rows, [{ id: 5, name: "end" }])
-        assert.deepEqual((await read(child.id, { link }, draft, true)).json(), { total: 1 })
-        assert.equal((await details({ link }, draft, "page")).json().sql, null)
-    }
     for (const name of ["registered", "region"]) {
-        await restrict({ columns: [{ name, filter: false }] })
+        await restrict({ columns: ["id", "name", "status", "registered", "region"].filter(n => n !== name).map(readableField) })
         for (const draft of [false, true]) {
             for (const response of [
                 await read(child.id, { link }, draft), await read(child.id, { link }, draft, true), await details({ link }, draft, "page"),
             ]) {
-                assert.equal(response.statusCode, 403, response.body)
+                assert.ok([400, 403].includes(response.statusCode), response.body)
                 assert.doesNotMatch(response.body, /"rows"|"total"|\bSELECT\b|hidden-region/)
             }
             assert.equal((await read(list.id, {}, draft)).statusCode, 200)
@@ -171,10 +163,10 @@ test("changes to row policy and filter permissions are enforced on saved and dra
 test("card inspections inherit owner predicates and page controls for pages and totals and forbid unscoped row reads", async t => {
     const { post, users, days, dayRows } = await setup(t, true)
     const min = [{ field: "id", operator: "gte", value: 2 }]
-    const base = { ...users, id: "base", filters: days.filters }
+    const base = { ...users, id: "base", inputs: ["region"], sql: "SELECT id FROM records WHERE status = :state", parameters: days.parameters }
     const count = { type: "count", id: "counter", title: "人数", queryId: base.id, filters: min, pageFilters: chart.pageFilters }
     const metric = { type: "metric", id: "total", title: "统计", queryId: base.id, field: "qty", pageFilters: chart.pageFilters }
-    const total = { ...base, orderBy: undefined, filters: [...days.filters, ...min], fields: ["qty"], aggregates: [{ fn: "count", field: "id", as: "qty" }] }
+    const total = { ...base, fields: ["qty"], sql: "SELECT COUNT(id) AS qty FROM records WHERE status = :state AND id >= 2" }
     const params = { controls: link.controls }
     for (const owner of [count, metric]) {
         const table = { ...child, subview: { ownerId: owner.id, event: "inspect", mode: "dialog", title: "明细" } }

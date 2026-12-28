@@ -1,15 +1,29 @@
-import type { DatasourcePreferences, DatasourceTable } from "./schemas/datasource-metadata.js"
+import type { DatasourcePreferences, DatasourceTable, FieldAnalysis } from "./schemas/datasource-metadata.js"
+import { identifier } from "./schemas/table-query.js"
 
-export function emptyDatasourcePreferences(): DatasourcePreferences {
-    return { revision: 0, tables: [], relations: [], aiScope: { mode: "all", tables: [] } }
+export function autoAllowsAiValues(analysis?: FieldAnalysis) {
+    return analysis?.sensitivity === "normal"
 }
 
-export function aiFieldSelection(scope: DatasourcePreferences["aiScope"]) {
-    const selection = new Map(scope.tables.map(t => [t.name, new Set(t.columns)]))
-    const tables = new Set(scope.excludedTables)
-    const excluded = new Map(scope.excluded?.map(t => [t.name, new Set(t.columns)]))
-    return (table: string, name: string) => !tables.has(table) && !excluded.get(table)?.has(name) &&
-        (scope.mode === "all" || selection.get(table)?.has(name) === true)
+export function emptyDatasourcePreferences(): DatasourcePreferences {
+    return { revision: 0, tables: [], relations: [], access: { version: 3, tables: [] } }
+}
+
+export function selectableTable(table: Pick<DatasourceTable, "name" | "kind" | "partitioned">) {
+    return table.kind !== "unknown" && !table.partitioned && identifier.safeParse(table.name).success
+}
+
+// The three write drivers check the physical table, including columns outside the read projection.
+export function blocksRecordWrites(table: Pick<DatasourceTable, "kind" | "partitioned" | "columns">) {
+    return table.kind !== "table" || !!table.partitioned || table.columns.some(column => column.generated)
+}
+
+export function aiFieldSelection(access: DatasourcePreferences["access"], tables: readonly DatasourceTable[] = []) {
+    const apis = new Map(tables.filter(t => t.api).map(t => [t.name, new Set(t.apiAiFields)]))
+    const selected = new Map(access.tables.map(table => [
+        table.name, new Set(table.columns.filter(column => apis.get(table.name)?.has(column.name) ?? true).map(column => column.name)),
+    ]))
+    return (table: string, name: string) => selected.get(table)?.has(name) === true
 }
 
 export function getWorkspacePrimaryKey(table: DatasourceTable) {

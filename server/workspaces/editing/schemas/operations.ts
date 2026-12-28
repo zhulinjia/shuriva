@@ -1,7 +1,8 @@
 import { kpiSchema, sectionsSchema } from "../../../../shared/schemas/workspace-blocks/statistics.js"
-import { valueFormatSchema } from "../../../../shared/schemas/workspace-blocks/value-format.js"
+import { columnFormatSchema } from "../../../../shared/schemas/workspace-blocks/value-format.js"
 import { layoutShape, workspaceWidthSchema } from "../../../../shared/schemas/workspace-blocks/layout.js"
 import { z } from "zod"
+import { recordEditSchema } from "./record-edit.js"
 import { installedCountDisplaySchema } from "../../../../shared/schemas/count-display.js"
 import {
     chartAnalysisSchema, chartAppearanceSchema, chartSchema, chartSeriesSchema, chartTimeSchema,
@@ -11,7 +12,7 @@ import { interactiveDetail } from "../../../../shared/schemas/workspace-blocks/d
 import { metricSchema } from "../../../../shared/schemas/workspace-blocks/metric.js"
 import { proposalTable, proposalColumnsSchema } from "../../../../shared/schemas/workspace-blocks/table.js"
 import {
-    filterSchema, querySchema, interactiveDocument, WORKSPACE_QUERY_FILTER_LIMIT,
+    querySchema, interactiveDocument, WORKSPACE_QUERY_FILTER_LIMIT,
 } from "../../../../shared/schemas/workspace.js"
 
 const title = interactiveDocument.shape.title
@@ -39,13 +40,14 @@ const appearancePatch = z.strictObject({
     unit: appearanceOptions.unit.nullable(), xTitle: appearanceOptions.xTitle.nullable(), yTitle: appearanceOptions.yTitle.nullable(),
 }).refine((patch) => Object.values(patch).some((value) => value !== undefined))
 const changes = z.strictObject({
-    columns: proposalColumnsSchema.optional().describe("按现有查询输出字段合并列展示，未提交的设置保留，不追加字段。"),
+    columns: proposalColumnsSchema.nullish().describe("同批有 query.replace 时传新输出列的完整展示列表，null 清除原列设置。其余编辑按列合并。"),
     controls: proposalTable.shape.controls.nullable().describe("表格筛选控件的最终列表，空数组或 null 清除。"),
     filters: countSchema.shape.filters.nullable(),
     period: countSchema.shape.period.nullable(),
     kpi: kpiSchema.nullish(),
     sections: sectionsSchema.nullish(),
     recordView: proposalTable.shape.recordView.nullable(),
+    recordEdit: recordEditSchema.optional(),
     form: proposalTable.shape.form.nullable(),
     panel: layoutShape.panel.nullable(),
     pageFilters: layoutShape.pageFilters.nullable(),
@@ -67,8 +69,9 @@ const changes = z.strictObject({
 
 const structure = z.discriminatedUnion("type", [
     z.strictObject({ type: z.literal("query.add"), query: querySchema }),
+    z.strictObject({ type: z.literal("query.replace"), query: querySchema }),
     z.strictObject({ type: z.literal("component.add"), component: addedComponent, beforeId }),
-    z.strictObject({ type: z.literal("column.format"), componentId: id, field: id, display: valueFormatSchema }),
+    z.strictObject({ type: z.literal("column.format"), componentId: id, field: id, display: columnFormatSchema }),
     z.strictObject({ type: z.literal("column.width"), componentId: id, field: id, width: z.int().min(64).max(800) }),
     z.strictObject({ type: z.literal("component.update"), componentId: id, changes }),
     z.strictObject({ type: z.literal("component.remove"), componentId: id }),
@@ -81,21 +84,26 @@ const operation = z.discriminatedUnion("type", [
     z.strictObject({ type: z.literal("component.rename"), componentId: id, title }),
     z.strictObject({
         type: z.literal("table.columns"), componentId: id, columns: proposalColumnsSchema,
-        appendFields: querySchema.shape.fields.optional().describe("仅普通单表明细。只填本轮已核实且需要追加的新输出字段，每项也要列在 columns 中。"),
+        clearDictionaryColors: z.literal(true).optional().describe("只清除所列字段已有字典的颜色，保留原值和译名。每列填 field 和 format=dictionary。"),
     }),
-    z.strictObject({ type: z.literal("query.addFilter"), queryId: id, filter: filterSchema }),
+
 ])
 
 export const workspaceOperationsSchema = z.strictObject({
     placement: z.enum(["start", "end"]).optional().describe("新增组件放在原内容上方或下方。完整编辑可以复用原查询。受限追加时只能引用本批查询。"),
     operations: z.array(operation).min(1).max(WORKSPACE_QUERY_FILTER_LIMIT),
-}).refine(({ operations }) => operations.length === 1 ||
-    !operations.some(item => item.type === "table.columns" && item.appendFields), "追加查询字段必须单独提交并核实元数据。")
+})
+// Only for server-side replay of up to 40 checked groups. Each submission
+// still uses workspaceOperationsSchema and its ordinary operation bound.
+export const MAX_REPLAY_OPERATIONS = 40 * WORKSPACE_QUERY_FILTER_LIMIT
+export const replayOperationsSchema = workspaceOperationsSchema.extend({
+    operations: z.array(operation).min(1).max(MAX_REPLAY_OPERATIONS),
+})
 export type WorkspaceOperation = z.infer<typeof operation>
 type ColumnEdit = Extract<WorkspaceOperation, { type: "table.columns" }>
-export type StructureOperation = z.infer<typeof structure> | (ColumnEdit & { appendFields?: never })
+export type StructureOperation = z.infer<typeof structure> | ColumnEdit
 
 export function isStructureOperation(item: WorkspaceOperation): item is StructureOperation {
-    if (item.type === "table.columns") return item.appendFields === undefined
+    if (item.type === "table.columns") return true
     return structure.options.some((option) => option.shape.type.value === item.type)
 }

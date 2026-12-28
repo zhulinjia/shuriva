@@ -2,21 +2,21 @@ import { isDeepStrictEqual } from "node:util"
 import { blockOwner, containingSubview } from "../../shared/workspace-subviews.js"
 import type { AssistantBlock } from "../../shared/schemas/assistant-turn.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { planningCapabilities } from "../../shared/schemas/workspace-blocks/capabilities.js"
+import { planningCapabilities, recordEntryVisibility } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { ServiceError } from "../errors.js"
 import { getWorkspaceComponentBinding } from "../workspaces/runtime-validation.js"
 import { assertOrdinaryTransformWrite } from "../workspaces/transform-policy.js"
-import type { EditPlan } from "./schemas/edit-plan.js"
+import type { EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
 
 type Component = Exclude<WorkspaceDocument["components"][number], { type: "placeholder" }>
 type Draft = Extract<AssistantBlock, { kind: "draft" }>
 const links = ["rowFrom", "rowsFrom", "subview", "pageFilters", "panel", "form"] as const
-const outside = new Set(["copy", "add", "addView", "addRowDetail", "subview", "remove", "removeAction", "place", "move", "workspace", ...links])
+const outside = new Set(["copy", "borrowLayout", "add", "addView", "addRowDetail", "subview", "remove", "removeAction", "place", "move", "workspace", ...links])
 
 export function targetQuestion(shared = false): AssistantBlock {
     return { kind: "question", options: [], text: shared
         ? "这条查询还供其他组件使用，未修改。可以只调整当前组件的显示，或取消选中后调整共享查询。"
-        : "当前只允许调整选中的组件，未应用这次修改。若要调整其他组件或页面结构，请先取消选中。" }
+        : "当前只允许调整选中的组件，未应用这次修改。若要调整表单绑定、可编辑字段、批量范围或页面结构，请先取消选中。" }
 }
 
 /** Relationships stay in the server's document. The normal planner sees one directly editable block. */
@@ -29,7 +29,9 @@ export function projectTarget(full: WorkspaceDocument, id: string) {
     const owner = blockOwner(component)
     const parent = full.components.find(c => c.id === owner)
     const view = containingSubview(full, component)
-    const standalone = component.type === "table" && component.form?.standalone
+    const form = component.type === "table" ? component.form : undefined
+    const standalone = form?.standalone
+    const entry = form?.updateEntry
     const binding = Object.fromEntries(links.filter(k => Object.hasOwn(component, k)).map(k => [k, Reflect.get(component, k)]))
     const visible = { ...component }
     for (const key of links) Reflect.deleteProperty(visible, key)
@@ -37,7 +39,11 @@ export function projectTarget(full: WorkspaceDocument, id: string) {
         version: full.version, title: "当前组件", description: "", queries: [query], components: [visible],
     }
     const context = {
-        targetComponentId: id, queryId: query.id, queryReadOnly: shared || !!query.sql || !!standalone,
+        // A form's query also fixes the scope of its writes. Do not let a
+        // selected edit replace that scope while the binding is hidden.
+        targetComponentId: id, queryId: query.id, queryReadOnly: shared || !!form,
+        ...((entry === "toolbar" || entry === "both") && component.type === "table" &&
+            recordEntryVisibility(component).row && { rowEdit: entry === "both" }),
         ...(standalone && { standalone }),
         ...(parent && { parentType: parent.type }), ...(view && { container: view.mode }),
         scope: "仅调整当前组件，保留其归属和查询绑定。其他组件和页面结构不可编辑。",
@@ -48,23 +54,14 @@ export function projectTarget(full: WorkspaceDocument, id: string) {
 
 export type EditProjection = ReturnType<typeof projectTarget>
 
-/** A client-supplied draft cannot grant a query access to private JOIN dependencies. */
-export function matchesSavedSql(projection: EditProjection, saved?: WorkspaceDocument) {
-    if (!saved) return false
-    const original = saved.components.find(component => component.id === projection.component.id)
-    const prior = original && original.type !== "placeholder" ? saved.queries.find(query => query.id === original.queryId) : undefined
-    if (!prior?.sql && !projection.query.sql) return false
-    if (!prior?.sql || !isDeepStrictEqual(prior, projection.query)) {
-        throw new ServiceError("invalid_input", "当前组件的 SQL 绑定已变化，请刷新工作台后重试。", "ai_binding_unavailable")
-    }
-    return true
-}
-
 export function targetCapabilities(projection: EditProjection, available: Record<string, string[]>) {
     const { targetComponentId, queryReadOnly } = projection.context
-    const actual = projection.context.standalone ? planningCapabilities([projection.component], projection.full) : available
+    const actual = projection.component.type === "table" && projection.component.form
+        ? planningCapabilities([projection.component], projection.full) : available
     const edits = actual[targetComponentId] ?? []
-    return { [targetComponentId]: edits.filter(op => !outside.has(op) && !(queryReadOnly && op === "appendFields")) }
+    const allowed = edits.filter(op => !outside.has(op) && !(queryReadOnly && op === "query"))
+    if (projection.context.rowEdit !== undefined) allowed.push("rowEdit")
+    return { [targetComponentId]: allowed }
 }
 
 export function outsideTarget(plan: EditPlan, id: string) {
@@ -72,6 +69,7 @@ export function outsideTarget(plan: EditPlan, id: string) {
         "targetId" in action && action.targetId !== id ||
         "targetIds" in action && action.targetIds?.some(target => target !== id) ||
         outside.has(action.kind) || action.kind === "update" && outside.has(action.aspect) ||
+        action.kind === "recordEdit" && action.edit.kind === "borrow" ||
         action.kind === "tableColumns" && action.part === "subview")
 }
 
@@ -81,7 +79,7 @@ function preservesBinding(before: Component, after: Component) {
 }
 
 /** One merge gate covers planned edits, direct tool calls, display rules and validation repairs. */
-export function restoreTarget(target: EditProjection, draft: Draft): AssistantBlock {
+export function restoreTarget(target: EditProjection, draft: Draft, plan?: EditPlan): AssistantBlock {
     const { full, document, query, component, binding, shared } = target
     const after = draft.document
     const [updated] = after.components
@@ -91,12 +89,21 @@ export function restoreTarget(target: EditProjection, draft: Draft): AssistantBl
         after.title !== document.title || after.description !== document.description ||
         after.actions?.length || after.apiActions?.length || after.sqlActions?.length ||
         !next || next.id !== query.id || next.datasourceId !== query.datasourceId || next.table !== query.table ||
-        next.sql !== query.sql || !isDeepStrictEqual(next.api, query.api) || !isDeepStrictEqual(next.lookup, query.lookup)) {
+        !isDeepStrictEqual(next.api, query.api)) {
         return targetQuestion()
     }
     if (target.context.queryReadOnly && !isDeepStrictEqual(query, next)) return targetQuestion(shared)
+    // Only a single locally compiled toggle can modify this protected
+    // binding. Never accept a model-supplied form or combine with other edits.
+    const action = plan?.actions[0]
+    const restored = { ...updated, ...binding }
+    if (action?.kind === "rowEdit") {
+        if (plan?.actions.length !== 1 || action.targetId !== component.id || target.context.rowEdit === undefined ||
+            component.type !== "table" || !component.form || !isDeepStrictEqual(after, document)) return targetQuestion()
+        Object.assign(restored, { form: { ...component.form, updateEntry: action.enabled ? "both" : "toolbar" } })
+    }
     const merged = workspaceDocumentSchema.safeParse({
-        ...full, components: full.components.map(c => c.id === component.id ? { ...updated, ...binding } : c),
+        ...full, components: full.components.map(c => c.id === component.id ? restored : c),
         queries: full.queries.map(q => q.id === query.id ? next : q),
     })
     if (!merged.success) return targetQuestion()

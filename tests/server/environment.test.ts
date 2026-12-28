@@ -41,6 +41,8 @@ test("assistant call counts are adaptive unless specified and all local options 
     const defaults = readAssistantLimits({})
     assert.deepEqual(defaults, defaultAssistantLimits)
     assert.equal(defaults.toolCalls, null)
+    assert.equal(defaults.repairs, null)
+    assert.equal(readAssistantLimits({SHURIVA_AI_REPAIRS: ""}).repairs, null)
     assert.equal(defaults.modelRequests, null)
     const env: NodeJS.ProcessEnv = { SHURIVA_AI_TOOL_CALLS: "37", SHURIVA_AI_REPAIRS: "0" }
     applyLocalEnvironment(env, [
@@ -52,7 +54,7 @@ test("assistant call counts are adaptive unless specified and all local options 
     assert.equal(env.SHURIVA_AI_UNKNOWN, undefined)
     const limits = readAssistantLimits(env)
     assert.deepEqual(limits, {
-        toolCalls: 37, modelRequests: 21, timeoutSeconds: 240, repairs: 0, stallLimit: 3,
+        inputTokens: null, outputTokens: null, toolCalls: 37, modelRequests: 21, timeoutSeconds: 240, repairs: 0, stallLimit: 3,
         promptKiB: 96, requestKiB: 2048, toolInputBytes: 120000, toolOutputBytes: 42000, totalToolOutputBytes: 300000,
     })
     env.SHURIVA_AI_TOOL_CALLS = "1"

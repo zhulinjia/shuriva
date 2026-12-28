@@ -8,18 +8,20 @@ async function prepare(page, origin) {
     const login = await page.request.post(origin + "/api/auth/login", { headers, data: { username: "admin", password: "shuriva" } })
     assert.ok(login.ok())
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
-    const path = origin + "/api/datasources/" + source.id
-    const { preferences } = await (await page.request.get(path + "/schema")).json()
-    const policy = await page.request.put(path + "/metadata", {
-        headers, data: { ...preferences, access: { tables: [{ name: "records", columns: [{ name: "status", export: false }] }] } },
-    })
-    assert.ok(policy.ok(), await policy.text())
     const response = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
             version: 2, title: "导出验收",
-            queries: [{ id: "q", datasourceId: source.id, table: "records", fields: ["id", "name", "status"],
-                orderBy: { field: "id", direction: "asc" }, limit: 2 }],
-            components: [{ id: "list", type: "table", title: "记录表", queryId: "q", columns: [{ field: "id", hidden: true }] }],
+            queries: [{
+                id: "q",
+                datasourceId: source.id,
+                table: "records",
+                fields: ["id", "name", "status"],
+                limit: 2,
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, name, status FROM records ORDER BY id ASC",
+                identity: "id",
+            }],
+            components: [{ id: "list", type: "table", title: "记录表", queryId: "q", columns: [{ field: "id", hidden: true }, { field: "status", hidden: true }] }],
         },
     })
     assert.equal(response.status(), 201, await response.text())
@@ -73,7 +75,7 @@ export default async function tableExport(page, origin) {
     assert.deepEqual(options, [])
     await open()
     assert.equal(await scope.inputValue(), "page")
-    assert.equal(await dialog.getByRole("checkbox").count(), 2)
+    assert.equal(await dialog.getByRole("checkbox").count(), 3)
     assert.ok(await dialog.getByLabel("name").isChecked())
     assert.equal(await dialog.getByLabel("id", { exact: true }).isChecked(), false)
     await dialog.getByRole("button", { name: "清空" }).click()
@@ -104,7 +106,7 @@ export default async function tableExport(page, origin) {
 }
 
 async function filtered(page, endpoint, open, scope, csv, dialog) {
-    await page.getByLabel("搜索范围").selectOption("status")
+    await page.getByLabel("搜索范围").selectOption("name")
     const search = page.getByLabel("搜索表格")
     const release = Promise.withResolvers()
     await page.route(endpoint + "/query", async route => {
@@ -112,7 +114,7 @@ async function filtered(page, endpoint, open, scope, csv, dialog) {
         return route.continue()
     })
     try {
-        await search.fill("new")
+        await search.fill("mm")
         await search.press("Enter")
         await page.locator('table[aria-busy="true"] tbody[inert]').waitFor()
         assert.ok(await page.getByRole("button", { name: "导出数据" }).isDisabled())
@@ -123,8 +125,8 @@ async function filtered(page, endpoint, open, scope, csv, dialog) {
     await page.getByRole("cell", { name: "Gamma" }).waitFor()
     await open()
     await scope.selectOption("all")
-    assert.deepEqual(await csv(), [["name"], ["Alpha"], ["Gamma"]])
-    assert.equal(await search.inputValue(), "new")
+    assert.deepEqual(await csv(), [["name"], ["Gamma"]])
+    assert.equal(await search.inputValue(), "mm")
     const viewport = page.viewportSize()
     await page.setViewportSize({ width: 375, height: 630 })
     await open()

@@ -10,8 +10,13 @@ function source(id = "0a427c89-469e-4b44-a818-05d14cdb8b39") {
     return workspaceDocumentSchema.parse({
         ...base,
         queries: [...base.queries, { ...base.queries[0], id: "members" }, {
-            id: "groups", datasourceId: id, table: "records", fields: ["status", "total"],
-            groupBy: ["status"], aggregates: [{ field: "id", fn: "count", as: "total" }],
+            id: "groups",
+            datasourceId: id,
+            table: "records",
+            fields: ["status", "total"],
+            operation: { id: "data.query", version: 2 } as const,
+            sql: "SELECT status, COUNT(id) AS total FROM records GROUP BY status",
+            annotations: { measures: [{ field: "id", fn: "count", as: "total" }], dimensions: ["status"] },
         }],
         components: [
             ...base.components,

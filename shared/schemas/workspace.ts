@@ -1,3 +1,4 @@
+import { publicRule } from "./protocol-fields.js"
 import { subviewIssue, subviewOf } from "../workspace-subviews.js"
 import { apiActionReferenceSchema, apiActionBindingSchema } from "./api-action.js"
 import { validateRecordFields } from "./workspace-blocks/validate-record.js"
@@ -13,7 +14,7 @@ import { actionBindingSchema, actionReferenceSchema } from "./action-binding.js"
 import type { CountDisplayConfig } from "../count-displays/definition.js"
 import { installedCountDisplaySchema } from "./count-display.js"
 import { interactiveTable, makeWorkspaceBlockSchema, proposalTable } from "./workspace-blocks/index.js"
-import { isPlainRowsQuery, querySchema } from "./workspace-query.js"
+import { hasRowIdentity, querySchema } from "./workspace-query.js"
 
 export {
     countSchema,
@@ -28,7 +29,7 @@ export {
     WORKSPACE_QUERY_ROW_LIMIT,
     WORKSPACE_ROW_KEY_MAX_LENGTH,
     filterSchema,
-    isPlainRowsQuery,
+    hasRowIdentity,
     isSelectableParentKey,
     isSelectableRowKey,
     queryOperation,
@@ -79,7 +80,7 @@ export function chartLinkBudget(document: WorkspaceDocument, targetId: string) {
     const owner = document.components.find(item => item.id === view.ownerId)
     if (owner?.type !== "chart") return 0
     const query = document.queries.find(item => item.id === owner.queryId)
-    return query ? reservedConditions(query.filters.length + (query.timeBucket ? 2 : 1) + (owner.period || owner.time?.range ? 2 : 0), owner.pageFilters) : 0
+    return query ? reservedConditions(query.filters.length + (query.timeAxis ? 2 : 1) + (owner.period || owner.time?.range ? 2 : 0), owner.pageFilters) : 0
 }
 
 type ReferenceIndex = {
@@ -96,10 +97,11 @@ function validateActionReferences({ document, queries, components }: ReferenceIn
         const table = components.get(action.trigger.componentId)
         const query = table?.type === "table" && !table.rowsFrom ? queries.get(table.queryId) : undefined
         const target = JSON.stringify([action.trigger.componentId, action.operation])
-        if (actionIds.has(action.id) || triggers.has(target) || !query || !isPlainRowsQuery(query) ||
+        if (actionIds.has(action.id) || triggers.has(target) || !query || !query.sql ||
+            (action.operation !== "file.export" && !hasRowIdentity(query)) ||
             ("keyField" in action && !query.fields.includes(action.keyField)) ||
-            (action.operation === "support.note.update" && (table?.type === "table" && table.period || query.filters.some((filter) => filter.operator !== "eq" || filter.value === null || filter.value === "")))) {
-            context.addIssue({ code: "custom", path: ["actions", index], message: "操作须绑定独立的普通表格，行操作需要明确主键。每张表只能绑定一次同类操作。" })
+            (action.operation === "support.note.update" && table?.type === "table" && table.period)) {
+            context.addIssue({ code: "custom", path: ["actions", index], ...publicRule("操作须绑定独立的普通表格，行操作需要明确主键。每张表只能绑定一次同类操作。") })
         }
         actionIds.add(action.id)
         triggers.add(target)
@@ -114,8 +116,8 @@ function validateRowBindings(component: ActionScope["components"][number], query
         const base = parent?.type === "table" && !parent.rowsFrom ? queries.get(parent.queryId) : undefined
         const shared = document.components.some((other) => other !== component && other.type !== "placeholder" && other.queryId === query.id)
         if (!base || shared || base.datasourceId !== query.datasourceId || base.table === query.table ||
-            !isPlainRowsQuery(base) || !isPlainRowsQuery(query) || !base.fields.includes(keyField)) {
-            context.addIssue({ code: "custom", path: [...path, "rowsFrom"], message: "关联列表需要同源的两张普通原表、父表主键和独立的子查询。聚合名单不能直接下钻。" })
+            base.identity !== keyField || !query.sql || !base.fields.includes(keyField)) {
+            context.addIssue({ code: "custom", path: [...path, "rowsFrom"], ...publicRule("关联列表需要同源的两张普通原表、父表主键和独立的子查询。聚合名单不能直接下钻。") })
         }
     }
     if (component.type === "table") validateTableControls(component, path, context)
@@ -124,13 +126,13 @@ function validateRowBindings(component: ActionScope["components"][number], query
         const table = components.get(componentId)
         const tableQuery = table?.type === "table" ? queries.get(table.queryId) : undefined
         if (
-            !tableQuery || tableQuery.sql || query.sql || (table?.type === "table" && table.rowsFrom) ||
+            !tableQuery || tableQuery.identity !== keyField || query.identity !== keyField || (table?.type === "table" && table.rowsFrom) ||
             tableQuery.datasourceId !== query.datasourceId ||
             tableQuery.table !== query.table ||
             !tableQuery.fields.includes(keyField) ||
             linkedTables.has(componentId)
         ) {
-            context.addIssue({ code: "custom", path: [...path, "rowFrom"], message: "Invalid or duplicate row detail binding" })
+            context.addIssue({ code: "custom", path: [...path, "rowFrom"], ...publicRule("Invalid or duplicate row detail binding", "行详情需绑定同表主键，且每个表格只能绑定一次。") })
         }
         linkedTables.add(componentId)
     }
@@ -138,18 +140,23 @@ function validateRowBindings(component: ActionScope["components"][number], query
 
 export function validateReferences(document: z.infer<typeof interactiveDocument>, context: z.RefinementCtx) {
     validateDocumentBindings(document, context)
+    for (const [index, query] of document.queries.entries()) {
+        if (query.filters.length || query.orderBy || query.offset) {
+            context.addIssue({ code: "custom", path: ["queries", index], ...publicRule("固定筛选、排序和偏移量请写入 SQL。工作台文档不能保存临时运行参数。") })
+        }
+    }
     const httpActions = document.apiActions ?? []
     if (!httpActions.length && (!document.queries.length || !document.components.length)) {
-        context.addIssue({ code: "custom", path: ["components"], message: "工作台需要数据组件或接口操作。" })
+        context.addIssue({ code: "custom", path: ["components"], ...publicRule("工作台需要数据组件或接口操作。") })
     }
     if (new Set(httpActions.map(a => a.id)).size !== httpActions.length ||
         new Set(httpActions.map(a => a.datasourceId + "/" + a.operationId)).size !== httpActions.length) {
-        context.addIssue({ code: "custom", path: ["apiActions"], message: "同一操作或标识不能重复添加。" })
+        context.addIssue({ code: "custom", path: ["apiActions"], ...publicRule("同一操作或标识不能重复添加。") })
     }
     const queries = new Map(document.queries.map((query) => [query.id, query]))
     const components = new Map(document.components.map((component) => [component.id, component]))
-    if (queries.size !== document.queries.length) context.addIssue({ code: "custom", message: "Duplicate query IDs" })
-    if (components.size !== document.components.length) context.addIssue({ code: "custom", message: "Duplicate component IDs" })
+    if (queries.size !== document.queries.length) context.addIssue({ code: "custom", ...publicRule("Duplicate query IDs", "查询 id 必须唯一。") })
+    if (components.size !== document.components.length) context.addIssue({ code: "custom", ...publicRule("Duplicate component IDs", "组件 id 必须唯一。") })
 
     const references = { document, queries, components, linkedTables: new Set<string>() }
     validateActionReferences(references, context)
@@ -168,29 +175,28 @@ export function validateReferences(document: z.infer<typeof interactiveDocument>
             const { id, title, mode, text, tab } = component.panel
             const definition = JSON.stringify([title, mode, text, !!tab])
             if (component.type === "detail" && component.rowFrom || panels.has(id) && panels.get(id) !== definition) {
-                context.addIssue({ code: "custom", path: ["components", index, "panel"], message: "关联详情不能单独布局。同组的标题、说明、模式及是否分标签页必须一致。" })
+                context.addIssue({ code: "custom", path: ["components", index, "panel"], ...publicRule("关联详情不能单独布局。同组的标题、说明、模式及是否分标签页必须一致。") })
             }
             panels.set(id, definition)
         }
         const path = ["components", index]
         const query = queries.get(component.queryId)
         if (!query) {
-            context.addIssue({ code: "custom", path: [...path, "queryId"], message: `Unknown query: ${component.queryId}` })
+            context.addIssue({ code: "custom", path: [...path, "queryId"], message: `Unknown query: ${component.queryId}`, params: { publicReason: "组件的 queryId 必须引用本次可用的查询。" } })
             continue
         }
         if (query.api && invalidApiBlock(component)) {
-            context.addIssue({ code: "custom", path, message: "请直接展示接口返回的字段。筛选、排序与统计能力由该接口提供。" })
+            context.addIssue({ code: "custom", path, ...publicRule("请直接展示接口返回的字段。筛选、排序与统计能力由该接口提供。") })
         }
-        if (component.period && (query.sql || query.api || component.subview ||
+        if (component.period && (query.api || component.subview ||
             component.type === "detail" && component.rowFrom ||
             component.type === "table" && (component.form?.standalone || component.form?.operations.some(op => op !== "insert")) ||
-            component.type === "chart" && query.timeBucket?.as === component.xField ||
-            query.lookup?.fields.some(f => f.as === component.period?.field))) {
-            context.addIssue({ code: "custom", path: [...path, "period"], message: "时段须绑定独立组件的源表日期字段，时间轴使用 time.range，明细沿用入口时段。" })
+            component.type === "chart" && query.timeAxis?.as === component.xField)) {
+            context.addIssue({ code: "custom", path: [...path, "period"], ...publicRule("时段须绑定独立组件的源表日期字段，时间轴使用 time.range，明细沿用入口时段。") })
         }
         if (component.type === "detail" || component.type === "table") validateRecordFields(document, component, query, path, context)
         if (component.type === "chart" || component.type === "metric") validateStatistic(component, query, path, context)
-        validatePageFilters(component, query, path, context, pageFilters)
+        validatePageFilters(component, path, context, pageFilters)
         validateTransforms(component, query, path, context, transformIds)
         if (component.type === "table") {
             const size = validateTableDisplay(component, query, path, context, chartLinkBudget(document, component.id), displayBytes)
@@ -213,7 +219,7 @@ function validateDocumentBindings(document: z.infer<typeof interactiveDocument>,
     }
     const referenced = new Set(document.components.flatMap((component) => component.type === "placeholder" ? [] : [component.queryId]))
     for (const [index, query] of document.queries.entries()) {
-        if (!referenced.has(query.id)) context.addIssue({ code: "custom", path: ["queries", index], message: "每个查询都需要绑定到工作台组件。" })
+        if (!referenced.has(query.id)) context.addIssue({ code: "custom", path: ["queries", index], ...publicRule("每个查询都需要绑定到工作台组件。") })
     }
 }
 

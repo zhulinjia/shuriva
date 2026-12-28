@@ -21,17 +21,17 @@ export function describeFilters(filters: WorkspaceQuery["filters"] = [], labels?
     return filters.map(({ field, operator, value }) => `${displayField(field, labels)} ${operators[operator]} ${describeValue(value)}`).join(" 且 ") || "无"
 }
 
-export function describeGrouping(query?: WorkspaceQuery, labels?: StatisticLabels, unit = query?.timeBucket?.unit && grainLabels[query.timeBucket.unit]) {
+export function describeGrouping(query?: WorkspaceQuery, labels?: StatisticLabels, unit = query?.timeAxis?.unit && grainLabels[query.timeAxis.unit]) {
     if (!query) return ""
-    const { distinct, fields, groupBy, timeBucket, having } = query
+    const { fields, timeAxis: timeBucket } = query
+    const { unique: distinct, dimensions: groupBy } = query.annotations ?? {}
     const name = (field: string) => displayField(field, labels)
     const groups = groupBy?.map((field) => timeBucket?.as === field ? `${name(timeBucket.field)}（${unit ? "按" + unit : "自动粒度"}）→ ${name(field)}` : name(field))
     return [
         distinct && `按 ${fields.map(name).join("、")} 去重`,
         groups?.length && `按 ${groups.join("、")} 分组`,
-        ...(query.aggregates ?? []).map(({ field, fn, as }) =>
+        ...(query.annotations?.measures ?? []).map(({ field, fn, as }) =>
             `${fn === "countRows" ? "" : name(field) + " "}${aggregateLabels[fn]} → ${name(as)}`),
-        having?.length && `汇总后筛选 ${describeFilters(having, labels)}`,
     ].filter(Boolean).join(" · ")
 }
 

@@ -45,9 +45,14 @@ export default async function assistantTurn(page, origin) {
     await page.getByText(/请求已变化/).waitFor()
     assert.equal(await prompt.inputValue(), "创建记录工作台")
     assert.equal(await page.getByText("late").count(), 0)
-    await button("发送").click()
-    await button("打开实时预览").waitFor()
     assert.equal(reads, 0)
+    const total = page.waitForResponse((res) => res.url().endsWith("/api/workspaces/preview") &&
+        res.request().headers()["x-shuriva-page-info"] === "total")
+    await button("发送").click()
+    await page.getByRole("cell", { name: "Alpha", exact: true }).waitFor()
+    assert.equal(await button("打开实时预览").count(), 0)
+    assert.ok((await total).ok())
+    assert.deepEqual(previewKinds.sort(), ["1", "total"])
     assert.equal(saves, 0)
     await page.getByLabel("描述工作台需求").fill("介绍当前工作台")
     await button("发送").click()
@@ -55,14 +60,8 @@ export default async function assistantTurn(page, origin) {
     assert.equal(calls.at(-1).editor.kind, "newDraft")
     assert.equal(calls.at(-1).editor.localRevision, 0)
     assert.equal(await page.getByRole("dialog", { name: "确认工作台变更" }).count(), 0)
-    assert.equal(reads, 0)
-    assert.equal(saves, 0)
-    const total = page.waitForResponse((res) => res.url().endsWith("/api/workspaces/preview") &&
-        res.request().headers()["x-shuriva-page-info"] === "total")
-    await button("打开实时预览").click()
-    await page.getByRole("cell", { name: "Alpha" }).waitFor()
-    assert.ok((await total).ok())
-    assert.deepEqual(previewKinds.sort(), ["1", "total"])
+    assert.doesNotMatch(JSON.stringify(calls.at(-1)), /Alpha|Beta|Gamma/)
+    assert.equal(reads, 2)
     assert.equal(saves, 0)
     return { turns: calls.length, reads, saves }
 }

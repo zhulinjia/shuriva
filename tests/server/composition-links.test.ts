@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
-import { WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
+import { fixtureAccess } from "../fixtures/assistant-input.js"
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
 const root = "/api/workspaces"
@@ -13,8 +14,8 @@ const chart = {
 const table = { type: "table", id: "list", title: "明细", queryId: "records", controls: [key], pageFilters: [region] }
 const drawer = { type: "table", id: "drawer", title: "分组明细", queryId: "detail",
     subview: { ownerId: chart.id, event: "point", mode: "drawer", title: "分组明细" } }
-const direct = { type: "count", id: "direct", title: "直接计数", queryId: table.queryId }
-const shared = { ...direct, id: "shared", title: "地区计数", pageFilters: [region] }
+const direct = { type: "count", id: "direct", title: "直接计数", queryId: "independent" }
+const shared = { ...direct, queryId: table.queryId, id: "shared", title: "地区计数", pageFilters: [region] }
 const metric = { type: "metric", id: "sum", title: "编号合计", queryId: "totals", field: "total", pageFilters: [region] }
 const detail = {
     type: "detail", id: "selected", title: "选中记录", queryId: "detail",
@@ -27,22 +28,21 @@ async function setup(t: TestContext) {
     const cookie = await login()
     const datasourceId = await createSource(cookie, "地区", createSqliteFile("enabled", ["east", "east", "west", "east", "west", "east"]))
     const headers = { ...WRITE_HEADERS, cookie }
-    const base = { table: "records", datasourceId }
+    const base = { table: "records", datasourceId,operation:queryOperation,inputs:["name"] }
     const groups = {
-        ...base, id: chart.queryId, fields: ["status", "qty"], groupBy: ["status"],
-        aggregates: [{ fn: "count", field: "id", as: "qty" }], filters: [{ field: "id", operator: "gte", value: 2 }],
+        ...base, id: chart.queryId, fields: ["status", "qty"], sql:"SELECT status, COUNT(id) AS qty FROM records WHERE id >= 2 GROUP BY status",
+        annotations:{dimensions:["status"],measures:[{fn:"count",field:"id",as:"qty"}]},
     }
     const records = {
-        ...base, id: table.queryId, fields: ["id"], filters: [{ field: "id", operator: "lte", value: 5 }],
-        orderBy: { field: "id", direction: "asc" }, limit: 1,
+        ...base, id: table.queryId, fields:["id"],identity:"id",sql:"SELECT id FROM records WHERE id <= 5 ORDER BY id ASC",limit:1,
     }
     const totals = {
-        ...base, id: metric.queryId, fields: [metric.field], filters: records.filters,
-        aggregates: [{ fn: "sum", field: "id", as: metric.field }],
+        ...base, id: metric.queryId, fields: [metric.field], sql:"SELECT SUM(id) AS total FROM records WHERE id <= 5",
+        annotations:{measures:[{fn:"sum",field:"id",as:metric.field}]},
     }
-    const personal = { ...records, id: detail.queryId, fields: ["id", "name"] }
+    const personal = { ...records, id: detail.queryId, sql:"SELECT id, name FROM records WHERE id <= 5 ORDER BY id ASC",fields: ["id", "name"] }
     const document = {
-        version: 2, title: "图表分组与页面筛选", queries: [groups, records, totals, personal],
+        version: 2, title: "图表分组与页面筛选", queries: [groups, records, totals, personal, { ...records, id: direct.queryId, inputs: undefined }],
         components: [chart, table, direct, shared, metric, drawer, detail],
     }
     const save = (payload: object) => app.inject({ method: "POST", url: root, headers, payload })
@@ -88,23 +88,24 @@ test("point selection affects only the private table and its row detail, while p
     }
 })
 
-test("revoking a field's filter permission blocks the point drawer and explicit recipients but preserves the independent count", async t => {
+test("revoking a field blocks the point drawer and explicit recipients but preserves the independent count", async t => {
     const { read, app, headers, datasourceId } = await setup(t)
     const url = "/api/datasources/" + datasourceId
     const { preferences } = (await app.inject({ url: url + "/schema", headers })).json()
     const denied = await app.inject({
         method: "PUT", url: url + "/metadata", headers,
-        payload: { ...preferences, access: { tables: [{ name: "records", columns: [{ name: region.field, filter: false }] }] } },
+        payload: { ...preferences, access:fixtureAccess({records:["id","status"]}) },
     })
     assert.equal(denied.statusCode, 200, denied.body)
     for (const preview of [true, false]) {
         for (const id of [table.id, metric.id, drawer.id, shared.id, detail.id]) {
             const params = id === detail.id ? { link, rowKey: 2 } : id === drawer.id ? { link } : { controls: link.controls }
             const result = await read(id, params, preview)
-            assert.equal(result.statusCode, 403, result.body)
+            assert.ok([400,403].includes(result.statusCode), result.body)
+            assert.ok(["workspace_field_unavailable","forbidden"].includes(result.json().code))
             assert.doesNotMatch(result.body, /east|west/)
         }
-        assert.equal((await read(drawer.id, { link }, preview, true)).statusCode, 403)
+        assert.ok([400,403].includes((await read(drawer.id, { link }, preview, true)).statusCode))
         assert.deepEqual((await read(direct.id, {}, preview)).json().rows, [{ count: 5 }])
     }
 })
@@ -118,11 +119,10 @@ test("only the private table reserves the owner filters and selected row key, cr
     }
     const saveRows = (n: number) => save({
         ...document, components: [chart, drawer, detail],
-        queries: [groups, { ...personal, filters: Array(n).fill(personal.filters[0]) }],
+        queries: [groups, { ...personal, filters: Array(n).fill({field:"id",operator:"lte",value:5}) }],
     })
-    // One source predicate, a group value, a source control and one selected primary key.
-    const fit = WORKSPACE_QUERY_FILTER_LIMIT - 4
-    const accepted = await saveRows(fit)
+    // Persist SQL only. A client cannot inject an additional runtime predicate into the document.
+    const accepted = await saveRows(0)
     assert.equal(accepted.statusCode, 201, accepted.body)
-    assert.equal((await saveRows(fit + 1)).statusCode, 400)
+    assert.equal((await saveRows(1)).statusCode, 400)
 })

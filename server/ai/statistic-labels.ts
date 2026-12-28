@@ -2,8 +2,12 @@ import { isDeepStrictEqual as equal } from "node:util"
 import { WORKSPACE_QUERY_FILTER_LIMIT, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { statisticFields } from "../../shared/schemas/workspace-blocks/statistic-labels.js"
 import { containingSubview } from "../../shared/workspace-subviews.js"
-import type { EditPlan } from "./schemas/edit-plan.js"
+import type { EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
 import { MAX_LABEL_REFS, nameFieldsSchema } from "./schemas/statistic-labels.js"
+import { checkedSlotValues } from "./private-generation.js"
+import { rejectedInput, parseToolInput } from "./validation-feedback.js"
+import { publicTimeCaptions } from "./time-projection.js"
+import { taskRequirement } from "./display-scope.js"
 
 type Statistic = Extract<WorkspaceDocument["components"][number], { type: "chart" | "metric" }>
 type Action = Extract<EditPlan["actions"][number], { kind: "labelFields" }>
@@ -35,69 +39,55 @@ function unchanged() {
     return { kind: "text" as const, text: "所选统计字段已使用这些显示名，未重复保存。", refs: [] }
 }
 
-// Field references are local to one request and one query. No filters, sample values,
-// database connection identifiers or executable changes are supplied to the naming model.
-export function prepareStatisticLabels(document: WorkspaceDocument, action: Action, instruction: string) {
+// Each component owns its field references, even when other components use the same query.
+// No filters, sample values, connection identifiers or executable changes go to the naming model.
+export function prepareStatisticLabels(document: WorkspaceDocument, action: Action, original = document) {
     const selected = targets(document, action)
     if (!selected.length) return clarify("请指定要修改字段显示名的图表或指标卡。")
+    const instruction = taskRequirement(original, action.requirement)
+    if (!instruction && (action.requirement || action.language === "custom")) {
+        return clarify("请仅指定要命名的组件、字段和名称，省略筛选值和其他私有内容。")
+    }
     const slots = new Map<string, Map<string, string>>()
     let refs = 0
-    const groups = document.queries.flatMap((query) => {
-        const items = selected.filter((item) => item.queryId === query.id)
-        if (!items.length) return []
+    const groups = selected.flatMap((item) => {
+        const query = document.queries.find(query => query.id === item.queryId)
+        if (!query) return []
         const fields = new Map<string, string>()
-        const displays = items.map((item) => {
-            const names = statisticNames(item)
-            const pending = new Map<string, string>()
-            for (const field of statisticFields(item, query)) {
-                const ref = fields.get(field) ?? "f" + (++refs)
-                fields.set(field, ref)
-                pending.set(field, ref)
-            }
-            if (pending.size) slots.set(item.id, pending)
-            return {
+        for (const field of statisticFields(item, query)) fields.set(field, "f" + (++refs))
+        if (!fields.size) return []
+        slots.set(item.id, fields)
+        return [{
+            displays: [{
                 title: item.title,
                 ...(item.type === "chart" ? { chartType: item.chartType, xField: item.xField, yField: item.yField,
                     series: item.series?.map(({ field }) => field), splitBy: item.splitBy } : { field: item.field }),
-                ...(action.language === "custom" && { currentNames: Array.from(names, ([field, label]) => ({ field, label })) }),
-            }
-        })
-        if (!fields.size) return []
-        return [{
-            displays, fields: Array.from(fields, ([field, ref]) => ({ field, ref })),
-            aggregates: query.aggregates?.map(({ fn, field, as }) => ({ fn, field, as })),
-            timeBucket: query.timeBucket,
+                ...(action.language === "custom" && { currentNames: Array.from(statisticNames(item), ([field, label]) => ({ field, label })) }),
+            }],
+            fields: Array.from(fields, ([field, ref]) => ({ field, ref })),
+            annotations: query.annotations, timeAxis: query.timeAxis,
         }]
     })
     if (!refs) return unchanged()
-    const prompt = {
-        purpose: "statistic_labels", language: action.language, groups,
-        ...(action.language === "custom" && { instruction }),
-    }
     if (slots.size > WORKSPACE_QUERY_FILTER_LIMIT || refs > MAX_LABEL_REFS) {
         return clarify("需要命名的统计字段较多，请指定先修改哪些图表或指标卡。")
     }
+    const prompt = publicTimeCaptions(original, {
+        purpose: "statistic_labels", language: action.language, groups, ...(instruction && { instruction }),
+    })
     return { kind: "labels" as const, prompt, selected, slots }
 }
 
 export type LabelTask = Extract<ReturnType<typeof prepareStatisticLabels>, { kind: "labels" }>
 
 export function checkedNames(refs: Iterable<string>, language: "zh" | "custom", raw: unknown) {
-    const parsed = nameFieldsSchema.safeParse(raw)
-    if (!parsed.success) return
-    const pending = new Set(refs)
-    const names = new Map<string, string>()
-    for (const { ref, label } of parsed.data.labels) {
-        if (!pending.delete(ref)) return
-        names.set(ref, label)
-    }
-    if (language === "zh" && pending.size) return
-    return names
+    const parsed = parseToolInput(nameFieldsSchema, raw)
+    if (!parsed.success) throw rejectedInput(parsed.validation)
+    return checkedSlotValues(refs, parsed.data.labels.map(({ ref, label }) => [ref, label]), "labels", "ref", language === "zh")
 }
 
 export function compileStatisticLabels({ prompt, selected, slots }: LabelTask, raw: unknown) {
     const names = checkedNames(prompt.groups.flatMap(group => group.fields.map(({ ref }) => ref)), prompt.language, raw)
-    if (!names) return
     const operations = selected.flatMap((item) => {
         const fieldLabels = []
         const previous = statisticNames(item)

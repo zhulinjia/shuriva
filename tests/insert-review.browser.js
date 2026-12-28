@@ -52,7 +52,8 @@ export default async function insertReview(page, origin) {
     const created = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
             version: 2, title: "新增核对",
-            queries: [{ id: "q", ...target, fields: ["id", "name", "status"], orderBy: { field: "id", direction: "asc" } }],
+            queries: [{ id: "q", ...target, fields: ["id", "name", "status"], operation: { id: "data.query", version: 2 }, identity: "id",
+                sql: "SELECT id, name, status FROM records ORDER BY id" }],
             components: [{ id: "table", type: "table", title: "原始记录", queryId: "q", form }],
         },
     })

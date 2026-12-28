@@ -3,7 +3,6 @@ import { useQuery } from "@tanstack/react-query"
 import type { WriteGrant } from "@shared/schemas/database"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { NativeSelect } from "@/components/ui/native-select"
 import { databaseApi } from "@/services/api/database"
 import { grantQueryKey, notifyGrantChange } from "../../queries"
 import { ApiError, apiErrorMessage } from "@/services/api/http"
@@ -63,24 +62,16 @@ function GrantEditor({ datasourceId, table, initial, onClose, onReload }: Props 
     const available = !!initial.snapshot && columns.length > 0 && initial.status !== "unavailable"
     const [grant, setGrant] = useState<WriteGrant>(available && initial.grant ? initial.grant : { operations: [], columns: [], maxRows: 1 })
     const [revision] = useState(initial.revision)
-    const [scope, setScope] = useState(grant.scope?.field ?? "")
-    const [value, setValue] = useState(String(grant.scope?.value ?? ""))
     const [error, setError] = useState("")
     const [busy, setBusy] = useState(false)
     const [conflict, setConflict] = useState(false)
     async function save(revoke = false) {
         if (busy || (!revoke && !available)) return
-        const type = columns.find(c => c.name === scope)?.type ?? ""
-        const number = /^(?:int|integer|bigint|smallint|int[248]|tinyint|mediumint)$/i.test(type)
-        if (!revoke && scope && (!value || (number && (!/^-?\d+$/.test(value) || !Number.isSafeInteger(Number(value)))))) {
-            setError("请填写有效的范围值，整数列需要准确的整数。")
-            return
-        }
         setBusy(true)
         try {
             await databaseApi.authorize({
                 datasourceId, table, revision, confirmed: true, metadataRevision, snapshot: revoke ? undefined : initial.snapshot,
-                grant: revoke ? null : { ...grant, scope: scope ? { field: scope, value: number ? Number(value) : value } : undefined },
+                grant: revoke ? null : grant,
             })
             notifyGrantChange(datasourceId, table)
             onClose()
@@ -101,7 +92,7 @@ function GrantEditor({ datasourceId, table, initial, onClose, onReload }: Props 
         <legend className="px-1 font-medium">表权限 · {table}</legend>
         <p className="text-caption text-muted-foreground wrap-anywhere">数据源 ID {datasourceId}</p>
         {stale && <p role="alert" className="text-label text-destructive">
-            授权已失效。数据源配置或表结构已变化，请重新选择操作、字段和行范围后授权。
+            授权已失效。数据源配置或表结构已变化，请重新选择操作和字段后授权。
         </p>}
         {!available && <p role="alert" className="text-label text-destructive">
             暂时无法核对最新表结构和权限。请检查连接后重新打开。
@@ -111,13 +102,6 @@ function GrantEditor({ datasourceId, table, initial, onClose, onReload }: Props 
             <p className="text-label text-muted-foreground">每次写入仍需本人确认。删除会移除整行。</p>
             <GrantChoices grant={grant} columns={columns} setGrant={setGrant} />
             <div className="flex flex-wrap items-end gap-2">
-                <label className="grid min-w-0 gap-1 text-label">行范围
-                    <NativeSelect value={scope} onChange={e => { setScope(e.target.value); setValue("") }}>
-                        <option value="">全部记录</option>
-                        {columns.map(c => <option key={c.name} value={c.name}>{c.name} 等于</option>)}
-                    </NativeSelect>
-                </label>
-                {scope && <Input className="w-36" aria-label="范围值" placeholder="精确匹配的值" value={value} onChange={e => setValue(e.target.value)} />}
                 <label className="grid w-28 gap-1 text-label">单次最多影响行数
                     <Input type="number" min={1} max={100} value={grant.maxRows || ""} placeholder="1 至 100"
                         onChange={e => setGrant({ ...grant, maxRows: Number(e.target.value) })} />

@@ -43,3 +43,41 @@ export function compactParameters(root: JSONSchema7) {
         }
     }
 }
+
+// Parameter help is data in a model observation, never the provider's input
+// schema. Render the existing schema recursively rather than maintaining
+// handwritten examples. Unknown constructs retain their JSON Schema form.
+export function parameterHelp(schema: JSONSchema7) {
+    function describe(node: JSONSchema7 | boolean): unknown {
+        if (typeof node === "boolean") return node
+        const { $schema: _draft, definitions: _defs, type, properties, required, additionalProperties, items,
+            const: literal, enum: values, $ref, ...constraints } = node
+        if ($ref) return $ref.replace("#/definitions/", "#")
+        let value: unknown
+        if (properties && additionalProperties === false) {
+            value = Object.fromEntries(Object.entries(properties).map(([key, child]) =>
+                [key + (required?.includes(key) ? "" : "?"), describe(child)]))
+        } else if (type === "array" && items && !Array.isArray(items)) {
+            value = [describe(items)]
+        } else if (literal !== undefined) value = { const: literal }
+        else if (values) value = { enum: values }
+        else if (Array.isArray(type)) value = { type }
+        else if (type && !properties && additionalProperties === undefined && !items) value = type
+        else if (!type && (node.anyOf || node.oneOf)) {
+            if (node.oneOf) value = { oneOf: node.oneOf.map(describe) }
+            else value = { anyOf: node.anyOf!.map(describe) }
+            delete constraints.oneOf
+            delete constraints.anyOf
+        } else {
+            const { $schema: _version, definitions: _definitions, ...raw } = node
+            return raw
+        }
+        return Object.keys(constraints).length ? { schema: value, ...constraints } : value
+    }
+    return {
+        notation: "对象仅含所列属性，? 可选。[类型] 表示数组，# 引用 definitions。schema 附带的约束同时生效。",
+        parameters: describe(schema),
+        ...(schema.definitions && { definitions: Object.fromEntries(
+            Object.entries(schema.definitions).map(([name, child]) => [name, describe(child)])) }),
+    }
+}

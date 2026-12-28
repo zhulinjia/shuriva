@@ -1,36 +1,50 @@
-import { draftPropertySchema, draftRuleSchema, type DraftPath } from "../../shared/schemas/assistant-trace.js"
+import { draftTracePath, type DraftPath } from "../../shared/schemas/assistant-trace.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
-import { lostMetric } from "../workspaces/metric-reference.js"
 import { matchesEdit, type EditTarget } from "../workspaces/editing/operations.js"
-import { getWorkspaceComponentBinding, InvalidHavingOperand, resolveBindingTable, validateWorkspaceComponentBinding, validateWorkspaceBindings, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
+import { getWorkspaceComponentBinding, validateWorkspaceComponentBinding, validateWorkspaceBindings, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
+import { draftIssue, draftSchemaIssues } from "./validation-feedback.js"
 import { replayPageDefaults, restoreFilters, type ProtectedChange, type redactFilters } from "./workspace-filter-values.js"
 
-const BINDING_PROBLEM_PATHS: Record<string, readonly string[]> = {
-    workspace_invalid_params: ["queries"],
-    workspace_invalid_chart_binding: ["components", "yField"],
+const BINDING_PROBLEM_PATHS: Record<string, readonly [string, ...string[]]> = {
+    workspace_invalid_params: ["components"],
+    workspace_invalid_chart_binding: ["components"],
     workspace_invalid_query: ["components", "queryId"],
     workspace_source_unavailable: ["queries", "datasourceId"],
-    workspace_field_unavailable: ["queries", "fields"],
-    workspace_invalid_filter_operand: ["queries", "filters", "value"],
-    workspace_invalid_count_filter: ["components", "filters", "value"],
+    workspace_field_unavailable: ["queries"],
+    workspace_invalid_filter_operand: ["queries"],
+    workspace_invalid_count_filter: ["components", "filters"],
     workspace_invalid_control_binding: ["components", "controls"],
     workspace_invalid_rows_binding: ["components", "rowsFrom"],
     workspace_invalid_row_binding: ["components", "rowFrom"],
 }
 
+// Bind to the component that actually failed validation. A single rule can
+// involve multiple fields, so never manufacture a leaf from the error text.
+function bindingIssue(error: unknown, document: WorkspaceDocument, index: number): WorkspaceDraftIssue {
+    const component = document.components[index]
+    const queryIndex = component && component.type !== "placeholder"
+        ? document.queries.findIndex(q => q.id === component.queryId) : -1
+    if (!(error instanceof ServiceError) || error.code !== "invalid_input" || !error.reason || !Object.hasOwn(BINDING_PROBLEM_PATHS, error.reason)) {
+        return draftIssue("invalid_binding", index >= 0 ? ["components", index] : [], "请核对当前授权范围内的组件、查询和字段绑定。")
+    }
+    // Only these validation reasons have controlled, value-free public text.
+    // Driver, authorization and internal errors take the opaque branch above.
+    const { message, reason } = error
+    const [root, ...tail] = BINDING_PROBLEM_PATHS[reason]!
+    const position = root === "queries" ? queryIndex : index
+    const path = position >= 0 ? [root, position, ...tail] : [root]
+    return { code: "invalid_binding", path, message, diagnostic: { code: reason, reason: message, stage: "binding" } }
+}
+
 export type WorkspaceDraftDiagnostic = { code: WorkspaceDraftIssue["code"]; path: DraftPath }
 
 export function draftDiagnostics(issues: readonly WorkspaceDraftIssue[]): WorkspaceDraftDiagnostic[] {
-    return issues.map(({ code, path }) => ({
-        code,
-        path: path.slice(0, 16).map(part => typeof part === "number" ? part : draftPropertySchema.safeParse(part).data ?? "*"),
-    }))
+    return issues.map(({ code, path }) => ({ code, path: draftTracePath(path) }))
 }
 
 export type DraftRequest = {
-    instruction: string
     filterApproval?: readonly string[]
 }
 
@@ -47,32 +61,20 @@ export function checkDraft(
     plannedCountId?: string,
 ): CheckedDraft {
     const parsed = workspaceDocumentSchema.safeParse(candidate)
-    if (!parsed.success) {
-        return {
-            issues: parsed.error.issues.slice(0, 10).map((issue) => ({
-                code: "invalid_document",
-                rule: draftRuleSchema.safeParse(issue.code).data,
-                path: issue.path.filter((part): part is string | number => typeof part !== "symbol"),
-                message: "检查该位置的属性、值类型及引用。",
-            })),
-        }
-    }
+    if (!parsed.success) return { issues: draftSchemaIssues(parsed.error) }
     // Never deliver a plausible-looking 1 from counting the single result
     // row of an ungrouped aggregate. Keep existing bindings intact.
     for (const [index, card] of parsed.data.components.entries()) {
         if (card.type !== "count") continue
         const query = parsed.data.queries.find(q => q.id === card.queryId)
-        if (!query?.aggregates?.length || query.groupBy?.length) continue
+        if (!query?.annotations?.measures?.length || query.annotations?.dimensions?.length) continue
         if (redacted.current?.components.some(c => c.id === card.id && c.type === "count" && c.queryId === card.queryId) &&
-            redacted.current.queries.some(q => q.id === card.queryId && q.aggregates?.length && !q.groupBy?.length)) continue
-        return { issues: [{ code: "invalid_binding", path: ["components", index, "count", "aggregates"],
-            message: "计数卡需要明细查询，聚合结果应绑定指标卡。" }] }
-    }
-    if (lostMetric(redacted.current, parsed.data)) {
-        return { issues: [{ code: "invalid_binding", path: ["queries", "metricId"], message: "已有指标需保留指标引用。使用其他统计口径请另建查询和组件。" }] }
+            redacted.current.queries.some(q => q.id === card.queryId && q.annotations?.measures?.length && !q.annotations?.dimensions?.length)) continue
+        return { issues: [draftIssue("invalid_binding", ["components", index, "queryId"],
+            "计数卡需要明细查询，聚合结果应绑定指标卡。")] }
     }
     if (target && (!redacted.current || !matchesEdit(redacted.current, parsed.data, target))) {
-        return { issues: [{ code: "invalid_document", path: ["operations"], message: "草稿包含本次编辑目标以外的修改。" }] }
+        return { issues: [draftIssue("invalid_document", ["operations"], "草稿包含本次编辑目标以外的修改。")] }
     }
     let document
     let change: ProtectedChange | undefined
@@ -83,7 +85,7 @@ export function checkDraft(
             && !target.operations.some((op) => op.type === "component.add" || op.type === "query.add")
         const bound = target?.type === "structure" ? replayPageDefaults(redacted, parsed.data) : redacted.values
         const values = removing ? new Map([...bound].filter(([, { kind, owner }]) =>
-            (kind === "query" || kind === "having" || kind === "sql" ? parsed.data.queries : parsed.data.components).some(({ id }) => id === owner),
+            (kind === "query" ? parsed.data.queries : parsed.data.components).some(({ id }) => id === owner),
         )) : bound
         // A uniquely planned count may replace its own filters. This never narrows
         // validation to a single component or skips the rest of the document.
@@ -92,43 +94,21 @@ export function checkDraft(
             review: pending => { change = pending },
         }))
     } catch {
-        return { issues: [{ code: "invalid_filter", path: ["queries"], message: "请保留原筛选占位符与其查询、字段和运算的绑定。" }] }
+        return { issues: [draftIssue("invalid_filter", ["queries"], "请保留原筛选占位符与其查询、字段和运算的绑定。")] }
     }
+    let failed = targetComponentId ? document.components.findIndex(item => item.id === targetComponentId) : -1
     try {
         if (targetComponentId) validateWorkspaceComponentBinding(getWorkspaceComponentBinding(document, targetComponentId), sources)
-        else validateWorkspaceBindings(document, sources)
+        else validateWorkspaceBindings(document, sources, undefined, "draft", index => { failed = index })
     } catch (error) {
-        if (error instanceof InvalidHavingOperand) {
-            const index = document.queries.findIndex(query => query.id === error.queryId)
-            return { issues: [{ code: "invalid_binding", path: ["queries", index, "having", error.position, "value"], message: error.message }] }
-        }
-        const message = error instanceof ServiceError ? error.message : "检查查询、组件和数据字段的绑定。"
-        const reason = error instanceof ServiceError && error.reason
-        const path = reason && Object.hasOwn(BINDING_PROBLEM_PATHS, reason) ? BINDING_PROBLEM_PATHS[reason]! : []
-        return { issues: [{ code: "invalid_binding", path, message,
-            ...(reason === "workspace_invalid_params" && { parameterIssue: true as const }) }] }
+        return { issues: [bindingIssue(error, document, failed)] }
     }
     if (change && !filterApproval?.includes(change.digest)) {
         if (change.message.length > 4096) {
-            return { issues: [{ code: "invalid_filter", path: ["queries"], message: "涉及的已保存条件过多，请分批调整。" }] }
+            return { issues: [draftIssue("invalid_filter", ["queries"], "涉及的已保存条件过多，请分批调整。")] }
         }
         return { pending: { document, proposed: parsed.data }, issues: [{ code: "unconfirmed_query_value", path: ["queries", "filters"], message: change.message,
             filterApproval: change.digest, options: [{ label: "确认调整上述条件" }, { label: "保留原条件" }] }] }
     }
     return { document, proposed: parsed.data }
-}
-
-// The normal binding and permission checks already validate typed predicates.
-// Fresh SQL with constants needs an explicit review even if copied verbatim.
-export function unconfirmedSql(
-    proposed: WorkspaceDocument, protectedValues: ReturnType<typeof redactFilters>["values"],
-    sources: WorkspaceBindingSources,
-): WorkspaceDraftIssue | undefined {
-    for (const [index, query] of proposed.queries.entries()) {
-        if (!query.sql || protectedValues.has(query.sql)) continue
-        const { dataset } = resolveBindingTable(query, sources.get(query.datasourceId)!)
-        if (dataset && (dataset.parameters.length || /\bnull\b/i.test(query.sql))) {
-            return { code: "unconfirmed_query_value", path: ["queries", index, "sql"], message: "请先确认 SQL 中使用的常量和筛选值。" }
-        }
-    }
 }

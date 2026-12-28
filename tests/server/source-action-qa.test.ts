@@ -9,7 +9,7 @@ import { WorkflowPolicy } from "../../server/actions/workflow-policy.js"
 import { prepareSources } from "../../server/ai/generation-sources.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import type { SourceAccess } from "../../shared/schemas/source-access.js"
-import { querySchema } from "../../shared/schemas/workspace.js"
+import { nativeQuery, testAccess, readableField } from "../fixtures/native-query.js"
 import { workspaceResponseSchema } from "../../shared/schemas/workspace-response.js"
 import { workflowFixture, workflowHttp } from "../fixtures/workflow-pilot.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
@@ -24,27 +24,25 @@ const tables = [{ name: table, kind: "table" as const, columns: [
     { name: "pk", type: "integer", nullable: false, primaryKeyPosition: 1 },
     { name: "revision", type: "integer", nullable: false }, { name: "memo", type: "text" }, { name: "stage", type: "text" },
 ] }]
-const query = querySchema.parse({ id: "tickets", table, datasourceId: sourceId, fields: ["pk", "memo"] })
+const query = nativeQuery(sourceId, "SELECT pk, memo FROM tickets", table, ["pk", "memo"], { id: "tickets", identity: "pk" })
 const page = { operation: "file.export", id: "download", version: 1, trigger: { event: "pageSubmit", componentId: "list" } } as const
 const note = { operation: "support.note.update", id: "note", version: 1, trigger: { event: "rowSubmit", componentId: "list" } } as const
 const refund = { ...note, operation: "refund.request", id: "refund" } as const
 
-function catalogFixture(scoped = false) {
+function catalogFixture() {
     const resourceId = randomUUID()
     const resolve = () => ({ ...source, config: {
         host: "127.0.0.1", port: 5432, database: "shuriva_note_" + resourceId.replaceAll("-", ""),
         schema: "public", user: "reader", password: "fixture-reader", ssl: false,
     } })
     const storage = { fingerprint: (input: string) => createHash("sha256").update(input).digest("hex") }
-    const grant = { sourceId, table, enabled: true, revision: 1, scope: "all" as const }
+    const grant = { sourceId, table, enabled: true, revision: 1 }
     const notes = new NotePolicy({ reviewer: "local-operator", grants: () => [{
-        ...grant, resourceId, keyField: "pk", versionField: "revision", noteField: "memo", scopeField: "stage",
-        scopeValue: "private-stage", canReadDiff: true, writer: { user: "writer", password: "fixture-writer" },
+        ...grant, resourceId, keyField: "pk", versionField: "revision", noteField: "memo", canReadDiff: true, writer: { user: "writer", password: "fixture-writer" },
         verifier: { user: "verifier", password: "fixture-verifier" },
     }] }, resolve, storage)
     const workflows = new WorkflowPolicy({
-        reviewer: "local-operator", exports: () => [{ ...grant, columns: ["pk", "memo"],
-            scope: scoped ? { field: "memo", value: "one" } : grant.scope }],
+        reviewer: "local-operator", exports: () => [{ ...grant, columns: ["pk", "memo"] }],
         refunds: {
             protocol: "idempotent-refund-status-v1", port: 12555, serviceId: randomUUID(), secret: "x".repeat(36),
             grants: () => [{ ...grant, resourceId, keyField: "pk" }],
@@ -57,6 +55,86 @@ function catalogFixture(scoped = false) {
     return { catalog, describe, notes }
 }
 
+test("note actions preserve every provable SQL predicate and reject unverified target sets", () => {
+    const { notes, catalog } = catalogFixture()
+    const access = testAccess(tables)
+    const saved = { ...query, sql: "SELECT pk, memo FROM tickets WHERE stage = :state AND pk = 7 ORDER BY pk",
+        parameters: { state: "open" } }
+    const binding = notes.bind(note, saved, tables, access)
+    assert.deepEqual(notes.authorize(saved, binding, access).target.filters, [
+        { field: "stage", operator: "eq", value: "open" }, { field: "pk", operator: "eq", value: 7 },
+    ])
+    for (const field of ["revision", "stage"]) {
+        const revoked = testAccess(tables)
+        revoked.tables[0]!.columns = revoked.tables[0]!.columns.filter(column => column.name !== field)
+        assert.throws(() => catalog.bind(note, saved, tables, revoked))
+        assert.throws(() => catalog.authorize(saved, binding, revoked))
+    }
+    for (const sql of [
+        "SELECT pk, memo FROM tickets LIMIT 1",
+        "SELECT pk, memo FROM tickets WHERE memo = 'old'",
+        "SELECT pk, memo FROM tickets WHERE revision = 1",
+        "SELECT pk, memo FROM tickets WHERE stage != 'blocked'",
+        "SELECT pk, memo FROM tickets WHERE stage = :missing",
+        "SELECT pk, memo FROM tickets WHERE stage = 'open' OR pk = 7",
+        "SELECT pk, stage AS memo FROM tickets",
+        "SELECT pk, upper(memo) AS memo FROM tickets",
+        "SELECT t.pk, t.memo FROM tickets t JOIN tickets v ON t.pk = v.pk",
+    ]) {
+        assert.throws(() => notes.authorize({ ...query, sql }, binding, access), { reason: "note_unavailable" }, sql)
+    }
+    assert.throws(() => notes.authorize({ ...query, identity: "memo" }, binding, access))
+})
+
+test("note receipts recheck the saved target before inspection and grants after each async read", async t => {
+    const { storage } = await createFixture(t)
+    const { notes } = catalogFixture()
+    const ledger = new NoteLedger(storage)
+    const access = testAccess(tables)
+    const workspace = workspaceResponseSchema.parse({
+        id: randomUUID(), updatedAt: new Date().toISOString(), revision: 1,
+        document: { version: 2, title: "Support", queries: [query],
+            components: [{ type: "table", title: "Records", id: "list", queryId: query.id }],
+            actions: [notes.bind(note, query, tables, access)] },
+    })
+    let available = true
+    let revokeOnRead = false
+    let inspections = 0
+    let commits = 0
+    const service = new NoteService({
+        ledger, policy: notes, workspace: () => workspace, access: () => access,
+        async assertTarget(id, revision, component, field, key) {
+            assert.deepEqual([id, revision, component, field, key], [workspace.id, 1, "list", "pk", 1])
+            if (!available) throw Error("missing")
+        },
+        driver: {
+            async inspect() {
+                inspections++
+                if (revokeOnRead) access.tables[0]!.columns.shift()
+                return { before: null, version: 1, fingerprint: "schema" }
+            },
+            async commit() { commits++; return "succeeded" },
+            async verify() { return false },
+            async close() {},
+        },
+    })
+    const caller = { session: randomUUID(), assertCurrent() {} }
+    const location = { id: workspace.id, actionId: note.id }
+    const body = { revision: 1, note: "new", key: 1, idempotencyKey: randomUUID() }
+    const { executionId, confirmation } = await service.prepare(location, body, caller)
+    assert.equal((await service.execute(location, { ...body, confirmation }, caller)).state, "succeeded")
+    assert.equal(inspections, 3)
+    available = false
+    await assert.rejects(service.status(executionId, caller), { reason: "note_unavailable" })
+    await assert.rejects(service.execute(location, { ...body, confirmation }, caller), { reason: "note_unavailable" })
+    assert.equal(inspections, 3)
+    assert.equal(commits, 1)
+    available = true
+    revokeOnRead = true
+    await assert.rejects(service.status(executionId, caller), { reason: "note_unavailable" })
+    assert.equal(inspections, 4)
+})
+
 test("a note denied on its second read has no dispatch marker or write", async t => {
     const { storage } = await createFixture(t)
     const { notes } = catalogFixture()
@@ -65,13 +143,13 @@ test("a note denied on its second read has no dispatch marker or write", async t
         id: randomUUID(), updatedAt: new Date().toISOString(), revision: 1,
         document: { version: 2, title: "Support", queries: [query],
             components: [{ type: "table", title: "Records", id: "list", queryId: query.id }],
-            actions: [notes.bind(note, query, tables)] },
+            actions: [notes.bind(note, query, tables, testAccess(tables))] },
     })
     let reads = 0
     const progress: ActionProgress = {}
     const caller = { progress, session: randomUUID(), assertCurrent() { if (reads >= 2) throw Error("revoked") } }
     const service = new NoteService({
-        ledger, policy: notes, workspace: () => workspace,
+        ledger, policy: notes, workspace: () => workspace, access: () => testAccess(tables), assertTarget: async () => {},
         driver: {
             async inspect() { reads++; return { before: null, version: 1, fingerprint: "schema" } },
             async commit() { assert.fail("must not dispatch") },
@@ -87,55 +165,30 @@ test("a note denied on its second read has no dispatch marker or write", async t
     assert.equal(ledger.get(executionId).status.state, "failed")
 })
 
-test("source field defaults protect actions and script inputs without explicit table entries", () => {
+test("an action cannot reopen a column missing from the current catalog", async () => {
     const { catalog, describe } = catalogFixture()
-    for (const fieldDefault of ["blocked", "aggregate", "partial", "full"] as const) {
-        const access = { fieldDefault, tables: [] }
-        for (const op of [note, refund, page]) {
-            assert.ok(!describe(access).some(item => item.id === op.operation))
-            assert.throws(() => catalog.bind(op, query, tables, access))
+    const none: SourceAccess = { version: 3, tables: [] }
+    for (const reference of [note, refund, page]) {
+        const binding = catalog.bind(reference, query, tables, testAccess(tables))
+        for (const access of [undefined, none]) {
+            assert.ok(!describe(access).some(item => item.id === reference.operation))
+            assert.throws(() => catalog.bind(reference, query, tables, access))
+            assert.throws(() => catalog.authorize(query, binding, access))
+            assert.equal(canUseOutput(access, query, "memo"), false)
         }
-        assert.equal(canUseOutput(access, query, "memo", "script"), false)
-        assert.equal(canUseOutput(access, query, "memo", "export"), false)
     }
-    const veto: SourceAccess = { fieldDefault: "blocked", tables: [{ name: table, columns: [{ name: "memo", write: false }] }] }
-    assert.equal(canUseOutput(veto, query, "memo", "script"), false)
-})
-
-test("an export may use a filterable scope column without including it in the file", () => {
-    const { describe } = catalogFixture(true)
-    const available = (filter: boolean) => describe({ tables: [{ name: table,
-        columns: [{ name: "memo", export: false, filter }] }] }).find(item => item.id === page.operation)
-    const item = available(true)
-    assert.ok(item && "columns" in item.constraints)
-    assert.deepEqual(item.constraints.columns, ["pk"])
-    assert.equal(available(false), undefined)
-})
-
-test("the action directory and binding both narrow exports to the authorized table and columns", async () => {
-    const { catalog, describe } = catalogFixture()
-    const ban: SourceAccess = { tables: [{ name: table, export: false }] }
-    assert.ok(!describe(ban).some(item => item.id === page.operation))
-    assert.throws(() => catalog.bind(page, query, tables, ban))
-    for (const rule of [{ export: false }, { mask: "full" as const }, { visible: false }, { read: false, aggregate: true }]) {
-        const access: SourceAccess = { tables: [{ name: table, columns: [{ name: "memo", ...rule }] }] }
-        const action = describe(access).find(item => item.id === page.operation)
-        assert.ok(action && "columns" in action.constraints)
-        assert.deepEqual(action.constraints.columns, ["pk"])
-        assert.equal(catalog.bind(page, query, tables, access).operation, page.operation)
-        const blocked = { ...query, fields: ["memo"] }
-        assert.throws(() => catalog.bind(page, blocked, tables, access))
-        assert.throws(() => catalog.bind(page, { ...query, fields: ["memo", "stage"] }, tables, access))
-        const allowed = { ...query, fields: ["pk"] }
-        assert.equal(catalog.bind(page, allowed, tables, access).operation, page.operation)
-        const scope = await prepareSources({
-            getPublic: () => source, isScopeCurrent: () => true,
-            describe: async () => ({ tables, warnings: [], preferences: { ...emptyDatasourcePreferences(), access } }),
-        }, new Set([sourceId]), new AbortController().signal, undefined, catalog)
-        assert.equal(scope.actionBinding(page, query)?.operation, page.operation)
-        assert.throws(() => scope.actionBinding(page, blocked))
-        assert.equal(scope.actionBinding(page, allowed)?.operation, page.operation)
-    }
+    const access: SourceAccess = { version: 3, tables: [{ name: table, columns: [readableField("pk")] }] }
+    const action = describe(access).find(item => item.id === page.operation)
+    assert.ok(action && "columns" in action.constraints)
+    assert.deepEqual(action.constraints.columns, ["pk"])
+    const scope = await prepareSources({
+        getPublic: () => source, isScopeCurrent: () => true,
+        describe: async () => ({ tables, warnings: [], preferences: { ...emptyDatasourcePreferences(), access } }),
+    }, new Set([sourceId]), new AbortController().signal, undefined, catalog)
+    const blocked = { ...query, fields: ["memo"], sql: "SELECT memo FROM tickets", identity: undefined }
+    assert.throws(() => scope.actionBinding(page, blocked))
+    const allowed = { ...query, fields: ["pk"], sql: "SELECT pk FROM tickets" }
+    assert.equal(scope.actionBinding(page, allowed)?.operation, page.operation)
 })
 
 test("a saved page downloads only the intersection of granted and exportable columns", async (t) => {
@@ -153,8 +206,8 @@ test("a saved page downloads only the intersection of granted and exportable col
         return saved.enabledActionIds
     }
     const policy = async (revision: number, omitted: string[]) => {
-        const columns = omitted.map(name => ({ name, export: false }))
-        const access = { tables: columns.length ? [{ name: "payments", columns }] : [] }
+        const columns = ["id", "buyer", "internal"].filter(name => !omitted.includes(name)).map(readableField)
+        const access = { version: 3, tables: [{ name: "payments", columns }] }
         const result = await app.inject({
             method: "PUT", url: "/api/datasources/" + fixture.sourceId + "/metadata", headers,
             payload: { ...emptyDatasourcePreferences(), revision, access },
@@ -164,14 +217,10 @@ test("a saved page downloads only the intersection of granted and exportable col
     const intent = () => ({ revision: 1, params: { offset: 0 }, idempotencyKey: randomUUID() })
     const forbidden = /buyer|internal|阿岚|不可导出|=2\+3/
     assert.deepEqual(await enabled(), ["csv"])
-    await policy(0, ["buyer"])
-    assert.deepEqual(await enabled(), ["csv"])
-    for (const columns of [["buyer"], ["id", "buyer"], ["id", "internal"]]) {
-        const rejected = await post(url + "prepare", { ...intent(), columns })
-        assert.ok([400, 403].includes(rejected.statusCode), rejected.body)
-        assert.doesNotMatch(rejected.body, forbidden)
-    }
-    const request = intent()
+    const rejected = await post(url + "prepare", { ...intent(), columns: ["internal"] })
+    assert.ok([400, 403].includes(rejected.statusCode), rejected.body)
+    assert.doesNotMatch(rejected.body, forbidden)
+    const request = { ...intent(), columns: ["id"] }
     const review = await post(url + "prepare", request)
     assert.equal(review.statusCode, 200, review.body)
     assert.deepEqual(review.json().columns, ["id"])
@@ -189,22 +238,4 @@ test("a saved page downloads only the intersection of granted and exportable col
     assert.doesNotMatch(denied.body, forbidden)
     await policy(2, [])
     assert.deepEqual(await enabled(), ["csv"])
-})
-
-test("legacy note and refund pilots disappear only when a policy covers their table", () => {
-    const { describe, catalog } = catalogFixture()
-    for (const reference of [note, refund]) {
-        const binding = catalog.bind(reference, query, tables)
-        for (const access of [undefined, { tables: [{ name: "other", read: false }] }]) {
-            assert.ok(describe(access).some(item => item.id === reference.operation))
-            assert.equal(catalog.bind(reference, query, tables, access).operation, reference.operation)
-            assert.doesNotThrow(() => catalog.authorize(query, binding, access))
-        }
-        for (const rule of [{}, { export: true }, { row: { field: "stage", value: "private-stage" } }]) {
-            const access = { tables: [{ name: table, ...rule }] }
-            assert.ok(!describe(access).some(item => item.id === reference.operation))
-            assert.throws(() => catalog.bind(reference, query, tables, access))
-            assert.throws(() => catalog.authorize(query, binding, access), { code: "forbidden" })
-        }
-    }
 })

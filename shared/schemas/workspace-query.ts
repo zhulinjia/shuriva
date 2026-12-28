@@ -10,7 +10,7 @@ export { identifier, WORKSPACE_QUERY_FILTER_LIMIT, WORKSPACE_QUERY_ROW_LIMIT }
 
 // These are descriptions interpreted by the application, never executable code.
 const scalar = z.union([z.string().max(4000), z.number().finite(), z.boolean(), z.null()])
-export const queryOperation = { id: "data.query", version: 1 } as const
+export const queryOperation = { id: "data.query", version: 2 } as const
 export const WORKSPACE_QUERY_OFFSET_LIMIT = 1_000_000
 const offsetSchema = z.number().int().min(0).max(WORKSPACE_QUERY_OFFSET_LIMIT)
 export const workspaceFilterOperators = ["eq", "ne", "gt", "gte", "lt", "lte", "contains"] as const
@@ -43,73 +43,49 @@ export function isAdditiveAggregate(fn: z.infer<typeof aggregateSchema>["fn"] | 
     return fn === "sum" || fn === "count" || fn === "countRows"
 }
 
-const storedQuerySchema = z
-    .object({
-        id: identifier,
-        datasourceId: uuidSchema,
-        operation: z.strictObject({ id: z.literal(queryOperation.id), version: z.literal(queryOperation.version) }).optional(),
-        table: identifier.describe("数据集标识。数据库取表名，API 取已核实的操作 ID。"),
-        metricId: uuidSchema.optional().describe("复用已确认的业务指标时，填写 metricId 及对应聚合，别名 metricValue。按日使用已确认的时间字段和 metricDay 别名。固定条件由服务端应用，无需填入。"),
-        api: apiBindingSchema.optional().describe("API 数据集必须携带当前操作修订。仅选择输出字段，参数由运行时输入。"),
-        sql: z.string().trim().min(1).max(8192).optional().describe("高级只读 SQL。table 指首个物理表，fields 与 SELECT 输出别名及顺序一致。"),
-        fields: z.array(identifier).min(1).max(WORKSPACE_QUERY_FIELD_LIMIT).describe("最终输出列，聚合查询列出全部分组维度及聚合别名。"),
-        distinct: z.boolean().optional().describe("对普通查询的输出列组合去重，再排序和分页。"),
-        groupBy: z.array(identifier).min(1).max(16).optional(),
-        aggregates: z.array(aggregateSchema).min(1).max(16).optional(),
-        having: fixedFiltersSchema.optional().describe("聚合筛选，field 使用聚合别名。"),
-        timeBucket: z.strictObject({ field: identifier, as: identifier, unit: z.enum(chartTimeUnits).optional() }).optional()
-            .describe("按时间聚合，field 为原列，as 为分组输出名，groupBy、fields、排序和横轴均引用 as。省略 unit 时按同字段时段自适应，无时段则按日。图表用组件 time 设置范围与粒度。"),
-        lookup: z.strictObject({
-            relationId: uuidSchema,
-            fields: z.array(z.strictObject({ field: identifier, as: identifier })).min(1).max(WORKSPACE_QUERY_FIELD_LIMIT),
-        }).optional().describe("沿同源已确认的多对一关系带出字段，引用本轮已核实的关系 ID，as 是唯一别名。"),
-        filters: fixedFiltersSchema.default([]),
-        orderBy: orderBySchema.optional(),
-        limit: z.number().int().min(1).max(WORKSPACE_QUERY_ROW_LIMIT).default(50),
-        offset: offsetSchema.default(0),
-    })
-    .strict()
-
-// Keep the persisted shape and tool input descriptions stable. Separate the three executable
-// forms at the domain boundary so HTTP projections cannot inherit relational operations.
-export type WorkspaceQuery = z.infer<typeof storedQuerySchema>
-type Projection = Pick<WorkspaceQuery, "id" | "datasourceId" | "table" | "fields" | "limit">
-export type ApiQuery = Projection & { api: NonNullable<WorkspaceQuery["api"]> }
-export type SqlQuery = Projection & Pick<WorkspaceQuery, "filters" | "orderBy" | "offset"> & { sql: string }
-export type StructuredQuery = Omit<WorkspaceQuery, "api" | "sql">
-export type QueryModel =
-    | { kind: "api"; query: ApiQuery }
-    | { kind: "sql"; query: SqlQuery }
-    | { kind: "structured"; query: StructuredQuery }
-
-function hasStructuredOptions(q: WorkspaceQuery) {
-    return !!(q.metricId || q.lookup || q.timeBucket || q.groupBy || q.distinct || q.aggregates || q.having)
-}
-
-export function queryModel(query: WorkspaceQuery): QueryModel | { kind: "invalid"; path: string[]; message: string } {
-    const { api, sql, id, datasourceId, table, fields, limit, filters, orderBy, offset } = query
-    if (api) {
-        if (sql || hasStructuredOptions(query) || filters.length || orderBy || offset) {
-            return { kind: "invalid", path: [], message: "API 只允许已声明的参数和输出字段。" }
-        }
-        return { kind: "api", query: { id, datasourceId, table, fields, limit, api } }
-    }
-    if (sql) {
-        if (hasStructuredOptions(query)) {
-            return { kind: "invalid", path: ["sql"], message: "高级 SQL 的分组、去重及关联请写在查询中。" }
-        }
-        return { kind: "sql", query: { id, datasourceId, table, fields, limit, filters, orderBy, offset, sql } }
-    }
-    return { kind: "structured", query }
-}
-
-export const querySchema = storedQuerySchema.superRefine((query, context) => {
-    const model = queryModel(query)
-    if (model.kind === "invalid") context.addIssue({ code: "custom", path: model.path, message: model.message })
+// SQL alone defines database operations. Projection facts are recomputed when binding.
+export const sqlParameterSchema = z.record(z.string().regex(/^[a-zA-Z_][a-zA-Z0-9_]{0,63}$/), scalar)
+export const outputAnnotationsSchema = z.strictObject({
+    dimensions: z.array(identifier).optional(),
+    measures: z.array(aggregateSchema).optional(),
+    unique: z.boolean().optional(),
 })
-
-export function isPlainRowsQuery(query: WorkspaceQuery) {
-    return !query.api && !query.sql && !hasStructuredOptions(query)
+export const timeAxisSchema = z.strictObject({ field: identifier, as: identifier, unit: z.enum(chartTimeUnits).optional() })
+export const querySchema = z.strictObject({
+    id: identifier,
+    datasourceId: uuidSchema,
+    operation: z.strictObject({ id: z.literal(queryOperation.id), version: z.literal(queryOperation.version) }),
+    table: identifier,
+    fields: z.array(identifier).min(1).max(WORKSPACE_QUERY_FIELD_LIMIT),
+    sql: z.string().trim().min(1).max(8192).optional(),
+    inputs: z.array(identifier).max(WORKSPACE_QUERY_FIELD_LIMIT).optional(),
+    parameters: sqlParameterSchema.optional(),
+    identity: identifier.optional(),
+    annotations: outputAnnotationsSchema.optional(),
+    timeAxis: timeAxisSchema.optional(),
+    api: apiBindingSchema.optional(),
+    filters: fixedFiltersSchema.default([]),
+    orderBy: orderBySchema.optional(),
+    limit: z.number().int().min(1).max(WORKSPACE_QUERY_ROW_LIMIT).default(50),
+    offset: offsetSchema.default(0),
+}).superRefine((query, context) => {
+    if (query.api) {
+        if (query.sql || query.identity || query.inputs || query.parameters || query.annotations || query.timeAxis ||
+            query.filters.length || query.orderBy || query.offset) {
+            context.addIssue({ code: "custom", message: "接口查询仅允许已声明的输入和输出。" })
+        }
+    } else if (!query.sql) {
+        context.addIssue({ code: "custom", path: ["sql"], message: "请提交目标数据库的只读 SQL。" })
+    }
+    if (query.identity && !query.fields.includes(query.identity)) {
+        context.addIssue({ code: "custom", path: ["identity"], message: "主键需要绑定到查询输出。" })
+    }
+})
+export type WorkspaceQuery = z.infer<typeof querySchema>
+export type ApiQuery = WorkspaceQuery & { api: NonNullable<WorkspaceQuery["api"]> }
+export type SqlQuery = WorkspaceQuery & { sql: string }
+export function hasRowIdentity(query: WorkspaceQuery) {
+    return !!query.sql && !!query.identity && query.fields.includes(query.identity)
 }
 
 export const WORKSPACE_ROW_KEY_MAX_LENGTH = 65_536

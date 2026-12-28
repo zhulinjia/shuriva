@@ -12,8 +12,16 @@ function document(): Document {
     return {
         version: 2, title: "原工作台", description: "",
         queries: [{
-            id: "query", datasourceId: randomUUID(), table: "records", fields: ["id", "day"],
-            filters: [], limit: 50, offset: 0, orderBy: { field: "id", direction: "asc" },
+            id: "query",
+            datasourceId: randomUUID(),
+            table: "records",
+            fields: ["id", "day"],
+            filters: [],
+            limit: 50,
+            offset: 0,
+            operation: { id: "data.query", version: 2 } as const,
+            sql: "SELECT id, day FROM records ORDER BY id ASC",
+            identity: "id",
         }],
         components: [{ id: "table", type: "table", title: "明细", queryId: "query" }],
     }
@@ -51,26 +59,27 @@ test("version changes track the same component across moves, preserving the dire
     assert.deepEqual(describeVersionChanges(before, after), [])
     after.components.reverse()
     tableOf(after).columns = [{ field: "day", label: "日期", format: "date" }]
-    query(after).orderBy = { field: "day", direction: "desc" }
+    query(after).sql = "SELECT id, day FROM records ORDER BY day DESC"
     query(after).limit = 25
     const changes = describeVersionChanges(before, after).join("\n")
     assert.match(changes, /调整了组件顺序/)
     assert.match(changes, /明细.*day.*日期/)
     assert.match(changes, /原值.*日期/)
-    assert.match(changes, /id 升序.*day 降序/)
+    assert.match(changes, /修改了 SQL 查询/)
     assert.match(changes, /50.*25/)
     assert.doesNotMatch(changes, /新增|移除/)
-    assert.match(describeVersionChanges(after, before).join("\n"), /day 降序.*id 升序/)
+    assert.match(describeVersionChanges(after, before).join("\n"), /25.*50/)
 })
 
 test("version summaries exclude identifiers, credentials, free text, filter values and action fingerprints", () => {
     const before = document()
-    query(before).filters = [{ field: "day", operator: "eq", value: "private-filter" }]
+    query(before).sql = "SELECT id, day FROM records WHERE day = :day"
+    query(before).parameters = { day: "private-filter" }
     const after = structuredClone(before)
     after.title = "<script>alert(1)</script>"
     after.description = "private-description"
     query(after).datasourceId = randomUUID()
-    query(after).filters = [{ field: "day", operator: "eq", value: "private-filter2" }]
+    query(after).parameters = { day: "private-filter2" }
     const table = tableOf(after)
     table.controls = [{ id: "filter", label: "日期", field: "day", operator: "eq", valueType: "text", defaultValue: "private-default" }]
     after.actions = [{
@@ -79,7 +88,7 @@ test("version summaries exclude identifiers, credentials, free text, filter valu
     }]
     const changes = describeVersionChanges(before, after).join("\n")
     assert.match(changes, /切换了数据源/)
-    assert.match(changes, /day（等于）.*条件值/)
+    assert.match(changes, /修改了 SQL 参数/)
     assert.match(changes, /导出当前页/)
     assert.doesNotMatch(changes, /private|script|aaaa|alert/)
     assert.equal(changes.includes(query(after).datasourceId), false)
@@ -129,17 +138,20 @@ test("version summaries have a bounded size and account for omitted changes", ()
 test("query rebindings are distinguished without exposing revisions or SQL", () => {
     const before = document()
     const original = query(before)
-    delete original.orderBy
+    delete original.sql
+    delete original.identity
     original.api = { revision: "a".repeat(64) }
     const next = structuredClone(before)
     assert.deepEqual(describeVersionChanges(before, next), [])
     query(next).api = { revision: "b".repeat(64) }
     assert.deepEqual(describeVersionChanges(before, next), ["「明细」重新绑定了接口查询"])
     delete query(next).api
-    assert.deepEqual(describeVersionChanges(before, next), ["「明细」改用结构化查询"])
-    assert.deepEqual(describeVersionChanges(next, before), ["「明细」改用接口查询"])
-    query(next).sql = "SELECT id, day FROM records WHERE id = 928"
+    query(next).sql = "SELECT id, day FROM records"
     assert.deepEqual(describeVersionChanges(before, next), ["「明细」修改了 SQL 查询"])
+    assert.deepEqual(describeVersionChanges(next, before), ["「明细」改用接口查询"])
+    const changed = structuredClone(next)
+    query(changed).sql = "SELECT id, day FROM records WHERE id = 928"
+    assert.deepEqual(describeVersionChanges(next, changed), ["「明细」修改了 SQL 查询"])
 })
 
 test("action changes compare binding identity, never serialize template bodies into history", () => {

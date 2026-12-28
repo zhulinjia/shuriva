@@ -1,7 +1,12 @@
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
+import { fixtureAccess } from "../fixtures/assistant-input.js"
 import assert from "node:assert/strict"
 import { test } from "node:test"
+import { randomUUID } from "node:crypto"
 import Database from "better-sqlite3"
-import { prepareSources, savedSqlKey } from "../../server/ai/generation-sources.js"
+import { prepareSources, type GenerationSources } from "../../server/ai/generation-sources.js"
+import { openDialogue } from "../../server/ai/dialogue.js"
+import { DialogueReferences } from "../../server/ai/dialogue-references.js"
 import { resolveBindingTable } from "../../server/workspaces/runtime-validation.js"
 import { assistantResponseSchema } from "../../shared/schemas/assistant-turn.js"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "../../shared/schemas/browser-transform.js"
@@ -20,23 +25,44 @@ const sql = `WITH private_totals AS (
 
 async function checkDirectory(query: WorkspaceQuery, schema: unknown) {
     const sourceId = query.datasourceId
-    const scope = await prepareSources({
+    const sources: GenerationSources = {
         getPublic: () => ({ id: sourceId, name: "销售库", engine: "sqlite" }),
         describe: async () => datasourceSchemaResponse.parse(schema),
         isScopeCurrent: () => true,
-    }, new Set([sourceId]), new AbortController().signal, { sourceId, tableName: query.table, sqlKey: savedSqlKey(query) })
+    }
+    const tableTarget = { sourceId, tableName: query.table }
+    const ids = new Set([sourceId])
+    const signal = new AbortController().signal
+    const scope = await prepareSources(sources, ids, signal, { ...tableTarget, componentQuery: query })
     const source = scope.bindings.get(sourceId)!
-    assert.deepEqual(source.tables.map(table => table.name), ["sales"])
-    assert.deepEqual(source.relations, [])
+    assert.deepEqual(source.tables.map(table => table.name), ["sales", "regions"])
+    assert.equal(source.relations.length, 1)
     assert.equal(scope.getDataset(sourceId, "regions"), undefined)
     assert.deepEqual(scope.toolSources()[0]?.tables.map(table => table.name), ["sales"])
-    assert.doesNotMatch(JSON.stringify([scope.toolSources(), scope.getDataset(sourceId, "sales")]), /regions|private_label/)
+    assert.doesNotMatch(JSON.stringify([scope.toolSources(), scope.getDataset(sourceId, "sales")]), /private_label/)
     assert.ok(resolveBindingTable(query, source).dataset)
-    assert.throws(() => resolveBindingTable({ ...query, sql: sql.replace("83910472", "1") }, source))
-    assert.throws(() => resolveBindingTable({ ...query, id: "copy" }, source))
+    assert.ok(resolveBindingTable({ ...query, sql: sql.replace("83910472", "1") }, source).dataset)
+    assert.throws(() => resolveBindingTable({ ...query, sql: sql.replaceAll("private_label", "other") }, source))
+
+    // A broad draft may be followed by a newly narrowed single-table request.
+    // A JOIN is never an exchange about only its first table.
+    const full = await prepareSources(sources, ids, signal)
+    const restricted = await prepareSources(sources, ids, signal, tableTarget)
+    const document = workspaceDocumentSchema.parse({ version: 2, title: "销售",
+        queries: [{ ...query, sql: "SELECT amount FROM sales", fields: ["amount"] }],
+        components: [{ id: "one", type: "table", title: "销售", queryId: query.id }],
+    })
+    const refs = new DialogueReferences()
+    const base = { ...assistantInput({ instruction: "single-table", datasourceIds: [sourceId] }), conversationId: randomUUID() }
+    const first = openDialogue(refs, "session", base, full).finish([{ kind: "draft", mode: "create", document }])
+    const dialogueRef = openDialogue(refs, "session", { ...base, instruction: "joined-regions", dialogueRef: first }, full)
+        .finish([{ kind: "draft", mode: "create", document: { ...document, queries: [query] } }])
+    const next = openDialogue(refs, "session", { ...base, tableTarget, dialogueRef,
+        surface: "edit", editor: { kind: "newDraft", document, localRevision: 1 } }, restricted)
+    assert.deepEqual(next.context.dialogue?.map(t => t.user), ["single-table"])
 }
 
-test("targeted SQL rename revalidates a stored JOIN without expanding the tool directory or disclosing SQL", async t => {
+test("targeted edits expose authorized JOIN definitions and manual edits while protecting business records", async t => {
     const { app, storage, login, createSqliteFile, createSource } = await createFixture(t)
     const cookie = await login()
     const headers = { ...WRITE_HEADERS, cookie, [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL }
@@ -51,8 +77,7 @@ test("targeted SQL rename revalidates a stored JOIN without expanding the tool d
     const datasourceId = await createSource(cookie, "销售库", path)
     const current = workspaceDocumentSchema.parse({
         version: 2, title: "销售分析",
-        queries: [{ id: "q", datasourceId, table: "sales", fields: ["area", "total"], sql,
-            filters: [{ field: "area", operator: "eq", value: "private-filter" }] }],
+        queries: [{ operation: queryOperation, id: "q", datasourceId, table: "sales", fields: ["area", "total"], sql }],
         components: [{ type: "table", id: "table", queryId: "q", title: "销售列表" }],
     })
     const created = await app.inject({ method: "POST", url: "/api/workspaces", headers, payload: current })
@@ -67,7 +92,7 @@ test("targeted SQL rename revalidates a stored JOIN without expanding the tool d
     const messages: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
         messages.push(String(init.body))
-        return Response.json(chatToolReply(toolCall("plan_workspace", { actions: [
+        return Response.json(chatToolReply(toolCall("plan_workspace", { delivery: { goal: "edit", requirements: [{ requirement: input.instruction }] }, actions: [
             { kind: "rename", targetId: "table", title: "销售额" },
         ] }), "assistant_step"))
     })
@@ -81,17 +106,21 @@ test("targeted SQL rename revalidates a stored JOIN without expanding the tool d
     assert.ok(block?.kind === "draft", result.body)
     assert.deepEqual(block.document, { ...current, components: [{ ...current.components[0], title: "销售额" }] })
     assert.equal(messages.length, 1)
-    assert.doesNotMatch(messages[0]!, /private[_-]|83910472|regions|FROM sales|INNER JOIN/i)
-    const forged = await ask({ ...current.queries[0]!, sql: sql.replace("83910472", "1") })
+    assert.match(messages[0]!, /83910472/)
+    assert.match(messages[0]!, /INNER JOIN regions/)
+    assert.doesNotMatch(messages[0]!, /private-business-record/)
+    const manual = await ask({ ...current.queries[0]!, sql: sql.replace("83910472", "1") })
+    assert.equal(manual.statusCode, 200, manual.body)
+    assert.doesNotMatch(messages[1]!, /83910472|private-business-record/)
+    assert.match(messages[1]!, /s.amount >= 1/)
+    const forged = await ask({ ...current.queries[0]!, sql: sql.replaceAll("private_label", "unknown") })
     assert.equal(forged.statusCode, 400, forged.body)
     assert.equal(forged.json().code, "ai_binding_unavailable")
     const revoked = await app.inject({ method: "PUT", url: source + "/metadata", headers,
-        payload: { revision: 0, tables: [], relations: [], aiScope: { mode: "selected", tables: [
-            { name: "sales", columns: ["id", "amount", "region_id"] }, { name: "regions", columns: ["id"] },
-        ] } } })
+        payload: { revision: 1, tables: [], relations: [], access: fixtureAccess({ sales: ["id", "amount", "region_id"], regions: ["id"] }) } })
     assert.equal(revoked.statusCode, 200, revoked.body)
     const denied = await ask()
     assert.equal(denied.statusCode, 400, denied.body)
     assert.equal(denied.json().code, "ai_binding_unavailable")
-    assert.equal(messages.length, 1)
+    assert.equal(messages.length, 2)
 })

@@ -1,4 +1,3 @@
-import { tablePolicy } from "../../shared/schemas/source-access.js"
 import { createHash } from "node:crypto"
 import { exportColumns } from "../datasources/access-policy.js"
 import { workflowPageParamsSchema, type ExportRequest } from "../../shared/schemas/workflow.js"
@@ -6,6 +5,7 @@ import { exportPageBytes } from "../../shared/table-export-snapshot.js"
 import type { WorkflowBinding } from "../../shared/schemas/action-binding.js"
 import type { WorkspaceQueryRow } from "../../shared/schemas/workspace-results.js"
 import { triggerQuery, unavailable, type ActionCaller } from "../actions/bindings.js"
+import { assertExportProjection } from "../actions/workflow-policy.js"
 import type { ActionLocation, PageReader, RefundReader, WorkflowPolicy } from "../actions/workflow-policy.js"
 import type { DatasourceService } from "../datasources/service.js"
 import type { Storage } from "../storage.js"
@@ -38,12 +38,14 @@ export class WorkflowPages {
         const binding = document.actions?.find((action) => action.id === actionId)
         if (!binding || binding.operation !== operation) unavailable()
         const query = triggerQuery(document, binding)
-        const { grant, source, stamp } = this.policy.authorize(query, binding)
-        const metadata = await this.sources.describe(source.id)
+        const metadata = await this.sources.describe(query.datasourceId)
         const access = metadata.preferences.access
+        const { grant, source, stamp } = this.policy.authorize(query, binding, access)
         const allowed = "columns" in grant ? exportColumns(access, query, grant.columns) : []
-        if (operation === "file.export" && !allowed.length) unavailable()
-        if (operation !== "file.export" && tablePolicy(access, query.table)) unavailable()
+        if (operation === "file.export") {
+            if (!allowed.length) unavailable()
+            assertExportProjection(query, source, metadata.tables, access)
+        }
         if (metadata.warnings.length || !this.policy.describe(source.id, operation, metadata.tables, access)) unavailable()
         const assertCurrent = () => {
             caller.assertCurrent()
@@ -57,8 +59,6 @@ export class WorkflowPages {
             : undefined
         const { rows } = await this.workspaces.queryResult(id, revision, binding.trigger.componentId, params, options)
         assertCurrent()
-        const { scope } = grant
-        if (scope !== "all" && !rows.every((row) => cell(row, scope.field) === scope.value)) unavailable()
         const signature = this.storage.fingerprint(JSON.stringify([stamp, metadata.preferences.revision, metadata.fileRevision,
             metadata.tables.find(({ name }) => name === query.table), query, binding]))
         return { rows, query, grant, source, signature, assertCurrent, allowed }

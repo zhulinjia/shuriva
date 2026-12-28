@@ -10,7 +10,7 @@ import { resolveRowsRelation } from "../datasources/related-rows.js"
 import type { QueryRelation } from "../datasources/query-relations.js"
 
 import { exportColumns } from "../datasources/access-policy.js"
-import { tablePolicy, type SourceAccess } from "../../shared/schemas/source-access.js"
+import { fieldPolicy, tablePolicy, type SourceAccess } from "../../shared/schemas/source-access.js"
 
 type Scope = {
     access?: SourceAccess
@@ -38,7 +38,7 @@ const readers = {
             if (source.warnings.some((code) => code === "tables_truncated" || code === "columns_truncated")) return
             return {
                 maxRows: WORKSPACE_QUERY_ROW_LIMIT, maxFilters: isApiEngine(source.engine) ? 0 : WORKSPACE_QUERY_FILTER_LIMIT,
-                lookup: !isApiEngine(source.engine) && source.relations.some(({ id }) => !!id),
+                joins: !isApiEngine(source.engine) && source.relations.some(({ id }) => !!id),
             }
         },
     },
@@ -78,19 +78,19 @@ export class ReadActionCatalog {
     bind(reference: ActionReference, query: WorkspaceQuery, tables: readonly DatasourceTable[], access?: SourceAccess): ActionBinding {
         if (reference.operation === "file.export") {
             const descriptor = this.workflows?.describe(query.datasourceId, reference.operation, tables, access)
-            if (!descriptor || !("columns" in descriptor) || !exportColumns(access, query, descriptor.columns).length) unavailable()
-        } else if (tablePolicy(access, query.table)) unavailable()
+            if (!descriptor?.columns || !exportColumns(access, query, descriptor.columns).length) unavailable()
+        } else if (!query.fields.every(name => fieldPolicy(tablePolicy(access, query.table), name))) unavailable()
         if (!this.has("data.query")) unavailable()
-        if (reference.operation === "support.note.update") return this.notes?.bind(reference, query, tables) ?? unavailable()
-        return this.workflows?.bind(reference, query, tables) ?? unavailable()
+        if (reference.operation === "support.note.update") return this.notes?.bind(reference, query, tables, access) ?? unavailable()
+        return this.workflows?.bind(reference, query, tables, access) ?? unavailable()
     }
 
     authorize(query: WorkspaceQuery, action: ActionBinding, access?: SourceAccess) {
         if (!this.has("data.query")) unavailable()
-        if (action.operation !== "file.export" && tablePolicy(access, query.table)) unavailable()
+        if (!query.fields.every(name => fieldPolicy(tablePolicy(access, query.table), name))) unavailable()
         if (action.operation === "support.note.update") {
             if (!this.notes) unavailable()
-            this.notes.authorize(query, action)
+            this.notes.authorize(query, action, access)
         } else {
             if (!this.workflows) unavailable()
             this.workflows.authorize(query, action, access)
@@ -109,10 +109,13 @@ export class ReadActionCatalog {
         })
         if (!this.has("data.query") || source.warnings.length || isApiEngine(source.engine)) return actions
         const common = { version: 1, sourceId: source.id, engine: source.engine, inputs: ["trigger.componentId"] }
-        const unrestricted = source.tables.filter(t => !tablePolicy(source.access, t.name))
-        const note = source.engine === "postgresql" && this.notes?.describe(source.id, unrestricted)
+        const visible = source.tables.flatMap(table => {
+            const rule = tablePolicy(source.access, table.name)
+            return rule ? [{ ...table, columns: table.columns.filter(column => fieldPolicy(rule, column.name)) }] : []
+        })
+        const note = source.engine === "postgresql" && this.notes?.describe(source.id, visible)
         const page = this.workflows?.describe(source.id, "file.export", source.tables, source.access)
-        const refund = this.workflows?.describe(source.id, "refund.request", unrestricted)
+        const refund = this.workflows?.describe(source.id, "refund.request", visible, source.access)
         return [
             ...actions,
             ...(note ? [{ ...common, id: "support.note.update" as const, resultKind: "confirmation",

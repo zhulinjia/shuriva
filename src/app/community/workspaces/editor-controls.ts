@@ -12,7 +12,7 @@ type State = {
     editBlocked: boolean
 }
 
-// A manual edit invalidates the assistant's context only when the document actually changed.
+// A manual edit invalidates interactive selections only when the document actually changed.
 // Executing a saved action and editing a draft have different availability rules.
 export function editorControls(
     state: State,

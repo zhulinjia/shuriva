@@ -6,15 +6,15 @@ import { assistantResponseSchema } from "../../shared/schemas/assistant-turn.js"
 
 const query = {
     id: "revenue", datasourceId: randomUUID(), table: "ledger",
-    timeBucket: { field: "event_time", as: "day", unit: "day" },
-    fields: ["day", "total"], groupBy: ["day"],
-    aggregates: [{ fn: "sum", field: "charge", as: "total" }],
-    having: [{ field: "total", operator: "gt", value: 1000 }],
+    timeAxis: { field: "event_time", as: "day", unit: "day" },
+    fields: ["day", "total"], operation: { id: "data.query", version: 2 },
+    annotations: { dimensions: ["day"], measures: [{ fn: "sum", field: "charge", as: "total" }] },
+    sql: "SELECT DATE(event_time) AS day, SUM(charge) AS total FROM ledger GROUP BY DATE(event_time) HAVING SUM(charge) > :minimum", parameters: { minimum: 1000 },
 }
 const chart = { id: "trend", type: "chart", title: "按日汇总", chartType: "line", xField: "day", yField: "total", queryId: query.id }
 const document = { version: 2, title: "趋势", queries: [query], components: [chart] }
 
-test("a live response carries a reusable workspace definition without rows or raw SQL", () => {
+test("a live response carries a reusable SQL definition without rows or a separate executable command", () => {
     const draft = { kind: "draft", presentation: "live", mode: "create", document }
     const input = { requestId: randomUUID(), traceId: randomUUID(), blocks: [draft] }
     const [block] = assistantResponseSchema.parse(input).blocks
@@ -30,7 +30,7 @@ test("chart axes, references, query operators and bucket units are restricted", 
         assert.equal(workspaceDocumentSchema.safeParse({ ...document, components: [{ ...chart, ...change }] }).success, false)
     }
     for (const change of [{ aggregates: [{ fn: "raw", field: "x", as: "total" }] },
-        { timeBucket: { ...query.timeBucket, unit: "custom" } }, { sql: "SELECT 1" }, { groupBy: [] }]) {
+        { timeAxis: { ...query.timeAxis, unit: "custom" } }, { sql: "" }, { groupBy: [] }]) {
         assert.equal(querySchema.safeParse({ ...query, ...change }).success, false)
     }
     assert.equal(workspaceDocumentSchema.safeParse({ ...document, components: [{ ...chart, chartType: "bar" }] }).success, true)

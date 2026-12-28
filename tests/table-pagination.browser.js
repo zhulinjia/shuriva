@@ -11,8 +11,17 @@ export default async function tablePagination(page, origin) {
         headers: { origin, "x-shuriva-request": "1" },
         data: {
             version: 2, title: "分页验收",
-            queries: [{ id: "q", datasourceId: source.id, table: "orders", fields: ["id", "reference", "status"],
-                filters: [{ field: "visible", operator: "eq", value: 1 }], limit: 1, orderBy: { field: "id", direction: "asc" } }],
+            queries: [{
+                id: "q",
+                datasourceId: source.id,
+                table: "orders",
+                fields: ["id", "reference", "status"],
+                filters: [],
+                limit: 1,
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, reference, status FROM orders WHERE visible = :p0 ORDER BY id ASC",
+                parameters: {"p0":1},
+            }],
             components: [{ id: "list", type: "table", title: "订单", queryId: "q" }],
         },
     })
@@ -80,8 +89,14 @@ export default async function tablePagination(page, origin) {
     await size.selectOption("10")
     await cell("SO-10").waitFor()
     await pager.getByText("· 2 页", { exact: true }).waitFor()
+    // The first click applies an explicit runtime sort over the SQL dataset.
+    await button("id").click()
+    await page.locator('th[aria-label="id"][aria-sort="ascending"]').waitFor()
+    assert.deepEqual(pages.at(-1).orderBy, { field: "id", direction: "asc" })
+    await cell("SO-01").waitFor()
     await button("id").click()
     await cell("SO-12").waitFor()
+    assert.deepEqual(pages.at(-1).orderBy, { field: "id", direction: "desc" })
     await size.selectOption("1")
     await cell("SO-11").waitFor({ state: "hidden" })
     assert.equal(counts.length, 1, "changing the page, order or page size must reuse the count")
@@ -135,23 +150,35 @@ export default async function tablePagination(page, origin) {
     await total(12)
     assert.equal(await jump.count(), 0)
     assert.equal(await button("上一页").count(), 0)
-    // Queries can start between two numbered pages. Pagination must then use the same offsets as a jump.
-    const openAt = async (offset) => {
-        const response = await page.request.post(origin + "/api/workspaces", {
-            headers: { origin, "x-shuriva-request": "1" },
-            data: {
-                version: 2, title: "起始位置",
-                queries: [{ id: "q", datasourceId: source.id, table: "orders", fields: ["reference"],
-                    orderBy: { field: "id", direction: "asc" }, offset, limit: 5 }],
-                components: [{ id: "orders", type: "table", title: "订单", queryId: "q" }],
-            },
-        })
-        assert.equal(response.status(), 201, await response.text())
-        await page.goto(origin + "/community?workspace=" + (await response.json()).id)
-        await total(13)
+    // A runtime offset may fall between numbered pages, but must not be saved in the document.
+    const headers = { origin, "x-shuriva-request": "1" }
+    const query = {
+        id: "q", datasourceId: source.id, table: "orders", fields: ["id", "reference"], limit: 5,
+        operation: { id: "data.query", version: 2 }, sql: "SELECT id, reference FROM orders ORDER BY id ASC",
     }
-    await openAt(2)
-    await cell("SO-03").waitFor()
+    const document = {
+        version: 2, title: "起始位置", queries: [query],
+        components: [{ id: "orders", type: "table", title: "订单", queryId: "q" }],
+    }
+    const invalid = await page.request.post(origin + "/api/workspaces", {
+        headers, data: { ...document, queries: [{ ...query, offset: 2 }] },
+    })
+    assert.equal(invalid.status(), 400, await invalid.text())
+    const response = await page.request.post(origin + "/api/workspaces", { headers, data: document })
+    assert.equal(response.status(), 201, await response.text())
+    const savedOrders = await response.json()
+    const ordersUrl = origin + "/api/workspaces/" + savedOrders.id + "/query"
+    const partial = await page.request.post(ordersUrl, {
+        headers: { ...headers, "x-shuriva-page-info": "1" },
+        data: { revision: savedOrders.revision, componentId: "orders", params: { offset: 2 } },
+    })
+    assert.equal(partial.status(), 200, await partial.text())
+    const result = await partial.json()
+    assert.deepEqual(result.rows.map(row => row.reference), ["SO-03", "SO-04", "SO-05", "SO-06", "SO-07"])
+    assert.equal(result.hasMore, true)
+    await page.goto(origin + "/community?workspace=" + savedOrders.id)
+    await total(13)
+    await cell("SO-01").waitFor()
     await button("下一页").click()
     await cell("SO-10").waitFor()
     assert.equal(await cell("SO-06").count(), 1)
@@ -162,7 +189,13 @@ export default async function tablePagination(page, origin) {
     await cell("SO-10").waitFor()
     assert.equal(await cell("SO-06").count(), 1)
     assert.equal(await cell("SO-11").count(), 0)
-    await openAt(15)
+    // Simulate the last page disappearing by fetching a real empty page beyond the last row.
+    await page.route(ordersUrl, async route => {
+        const input = route.request().postDataJSON()
+        assert.equal(input.params.offset, 10)
+        await route.continue({ postData: JSON.stringify({ ...input, params: { ...input.params, offset: 15 } }) })
+    }, { times: 1 })
+    await button("下一页").click()
     await cell("SO-01").waitFor()
     assert.equal(await jump.inputValue(), "1")
     assert.deepEqual(errors, [])

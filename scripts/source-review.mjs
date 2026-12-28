@@ -1,21 +1,40 @@
-import { types } from "@babel/core"
+import { parseSync, types } from "@babel/core"
+import { posix } from "node:path"
+
+export function parseSource(file, text) {
+    return parseSync(text, {
+        configFile: false, babelrc: false, filename: file,
+        parserOpts: { plugins: ["typescript", "jsx"], createImportExpressions: true },
+    })
+}
+
+export function localPath(file, specifier) {
+    if (specifier.startsWith("@/")) return posix.join("src", specifier.slice(2))
+    if (specifier.startsWith("@shared/")) return posix.join("shared", specifier.slice(8))
+    if (specifier.startsWith(".")) return posix.join(posix.dirname(file), specifier)
+    return specifier
+}
+
+export const moduleId = path => path.replace(/\.[cm]?[jt]sx?$/, "")
+export const needsReview = ({ span, branches }) => span > 80 || branches >= 20
 
 // Count decisions in their own function, never in the enclosing declaration as well.
 const decisions = new Set(["IfStatement", "ConditionalExpression", "SwitchCase", "SwitchStatement", "CatchClause"])
 
-export function reviewSource(file, source, ast) {
+export function reviewSource(file, source, ast, inspect) {
     const functions = []
-    function visit(node, owner) {
+    function visit(node, owner, parent) {
         if (types.isFunction(node)) {
             owner = { line: node.loc.start.line, span: node.loc.end.line - node.loc.start.line, branches: 0 }
             functions.push(owner)
         }
+        inspect?.(node, parent, owner)
         if (owner && decisions.has(node.type)) owner.branches++
         for (const key of types.VISITOR_KEYS[node.type] ?? []) {
             const child = node[key]
             if (Array.isArray(child)) {
-                for (const entry of child) if (entry) visit(entry, owner)
-            } else if (child) visit(child, owner)
+                for (const entry of child) if (entry) visit(entry, owner, node)
+            } else if (child) visit(child, owner, node)
         }
     }
     visit(ast)
@@ -28,7 +47,7 @@ export function reportReview(files, details) {
     for (const { file, lines, functions } of files) {
         if (details && lines > 300) console.log(`${file}  非空行 ${lines}`)
         for (const { line, span, branches } of functions) {
-            if (span > 120 || details && (span > 80 || branches >= 20)) {
+            if (span > 120 || details && needsReview({ span, branches })) {
                 console.log(`${file}:${line}  函数跨度 ${span} 行，分支 ${branches} 处，建议复核职责。`)
             }
         }

@@ -9,13 +9,19 @@ import type { QueryDetails, WorkspaceQueryRow } from "../../shared/schemas/works
 
 const datasourceId = randomUUID()
 const query = querySchema.parse({
-    id: "q", datasourceId, table: "events", fields: ["stage", "actions", "people", "amount"],
-    aggregates: [
+    id: "q",
+    datasourceId,
+    table: "events",
+    fields: ["stage", "actions", "people", "amount"],
+    filters: [],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT stage, COUNT(actor) AS actions, COUNT(DISTINCT actor) AS people, SUM(fee) AS amount FROM events WHERE stage = :p0 GROUP BY stage",
+    parameters: {"p0":"private-value"},
+    annotations: { measures: [
         { field: "actor", fn: "count", as: "actions" },
         { field: "actor", fn: "countDistinct", as: "people" },
         { field: "fee", fn: "sum", as: "amount" },
-    ],
-    filters: [{ field: "stage", operator: "eq", value: "private-value" }], groupBy: ["stage"],
+    ], dimensions: ["stage"] },
 })
 const detail: QueryDetails = { datasourceId, engine: "sqlite", table: "events", mode: "rows", sql: "SELECT ...", parameters: [], features: ["group"] }
 
@@ -46,7 +52,7 @@ test("no summary for protected, mismatched or secondary reads and no inference f
     for (const item of [{ sql: null }, { datasourceId: randomUUID() }, { table: "other" }, { mode: "tableTotal" as const }]) {
         assert.deepEqual(queryEvidence({ ...detail, ...item }, query, [], false), [])
     }
-    const notes = queryEvidence(detail, { ...query, sql: "private-query" }, [], false).join("")
+    const notes = queryEvidence(detail, { ...query, sql: "private-query", annotations: undefined }, [], false).join("")
     assert.doesNotMatch(notes, /private|非空计数/)
     assert.match(queryEvidence({ ...detail, mode: "count" }, query, [{ count: "0" }], false).join(""), /为零/)
 })
@@ -54,7 +60,8 @@ test("no summary for protected, mismatched or secondary reads and no inference f
 test("counts distinguish grouped outputs and text extrema never become a numeric zero", () => {
     const count = { ...detail, mode: "count" as const }
     assert.match(queryEvidence(count, query, [{ count: 1 }], false)[0]!, /组数/)
-    const scalar = { ...query, groupBy: undefined, fields: ["code"], aggregates: [{ field: "stage", fn: "min" as const, as: "code" }] }
+    const scalar = { ...query, fields: ["code"], sql: "SELECT MIN(stage) AS code FROM events", parameters: undefined,
+        annotations: { measures: [{ field: "stage", fn: "min" as const, as: "code" }] } }
     assert.match(queryEvidence(count, scalar, [{ count: 1 }], false)[0]!, /聚合后的输出行数/)
     const protectedNotes = queryEvidence(detail, scalar, [{ code: 0 }], false, new Map([["code", "paused"]]))
     assert.doesNotMatch(protectedNotes.join(""), /为零/)

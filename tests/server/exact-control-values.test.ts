@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -21,7 +22,7 @@ const orders: TableInfo = { name: "orders", columns: [
     { name: "state", type: "enum", enumValues: ["paid", "void"] }, { name: "token", type: "uuid" },
     { name: "placed", type: "timestamp" }, { name: "wall", type: "datetime(6)" },
 ] }
-const base = querySchema.parse({ id: "q", datasourceId: id, table: orders.name, fields: ["id", "amount", "customer"] })
+const base = querySchema.parse({ id: "q", datasourceId: id, table: orders.name, fields: ["id", "amount", "customer"], operation: { id: "data.query", version: 2 }, sql: "SELECT id, amount, customer FROM orders", inputs: orders.columns.map(c => c.name) })
 type Filters = WorkspaceQuery["filters"]
 
 function control(field: string, valueType: WorkspaceControl["valueType"], operator: WorkspaceControl["operator"],
@@ -100,7 +101,7 @@ test("UUID and enum require valid text equality while ordinary text keeps leadin
     assert.deepEqual(plan(control("code", "text", "eq", " 00001 ")).parameters, [" 00001 "])
     const rules = [{ field: "token", operator: "eq", exact: true, values: [token] }]
     const table = tableQueryParamsSchema.parse({ where: { join: "and", groups: [{ join: "and", rules }] } })
-    const selected = compileQuery(sqlite, { ...base, fields: ["token"] }, [orders], "rows", [], { table })
+    const selected = compileQuery(sqlite, { ...base, sql: "SELECT token FROM orders", fields: ["token"] }, [orders], "rows", [], { table })
     assert.deepEqual(selected.parameters, [token])
 })
 
@@ -115,12 +116,12 @@ test("day controls include the last instant, respect field permissions and inter
     const eq = control("placed", "date", "eq", day, sqlite)
     const range = control("placed", "date", "range", { from: day, to: day }, sqlite)
     const read = (filters: Filters) => {
-        const compiled = compileQuery(sqlite, { ...base, fields: ["id"], filters }, [orders])
+        const compiled = compileQuery(sqlite, { ...base, sql: "SELECT id FROM orders", fields: ["id"], filters }, [orders])
         return db.prepare(compiled.sql).all(...compiled.parameters)
     }
     assert.deepEqual(read(eq), [{ id: 2 }, { id: 3 }])
     assert.deepEqual(read(range), read(eq))
-    const access = { tables: [{ name: "orders", columns: [{ name: "placed", filter: false }] }] }
+    const access = { version: 3 as const, tables: [{ name: "orders", columns: [readableField("id")] }] }
     assert.throws(() => compileQuery(sqlite, { ...base, filters: eq }, [orders], "rows", [], { access }), { code: "forbidden" })
     const period = { field: "placed", range: { type: "fixed", from: day, to: day } } as const
     const precise = compileQuery(mysql, base, [orders], "rows", [], { period })

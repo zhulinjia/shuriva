@@ -1,11 +1,11 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
-import { additionScope, matchesAddition, prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { assertClarification, assertDraft, assistantInput, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
@@ -13,8 +13,9 @@ const id = randomUUID()
 const source = {
     getPublic: () => ({ id, name: "test", engine: "sqlite" as const }),
     isScopeCurrent: () => true,
-    describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+    prepareRead: fixturePrepareRead,
+    describe: async () => fixtureSchema({
+        warnings: [],
         tables: [{ name: "data", columns: [
             { name: "created", type: "DATETIME" }, { name: "user", type: "INTEGER" }, { name: "state", type: "TEXT" },
             { name: "amount", type: "INTEGER" }, { name: "region", type: "TEXT" },
@@ -23,11 +24,16 @@ const source = {
 }
 const sum = { field: "amount", fn: "sum", as: "gross" } as const
 const query = {
-    id: "q", datasourceId: id, table: "data", fields: ["day", "total"],
-    timeBucket: { field: "created", as: "day", unit: "day" }, groupBy: ["day"],
-    aggregates: [{ field: "user", fn: "countDistinct", as: "total" }],
-    filters: [{ field: "state", operator: "eq", value: "private-value" }],
-    orderBy: { field: "day", direction: "asc" },
+    id: "q",
+    datasourceId: id,
+    table: "data",
+    fields: ["day", "total"],
+    filters: [],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT DATE(created) AS day, COUNT(DISTINCT \"user\") AS total FROM data WHERE state = :p0 GROUP BY DATE(created) ORDER BY day ASC",
+    parameters: {"p0":"private-value"},
+    timeAxis: { field: "created", as: "day", unit: "day" },
+    annotations: { measures: [{ field: "user", fn: "countDistinct", as: "total" }], dimensions: ["day"] },
 }
 const chart = {
     id: "trend", type: "chart", title: "趋势", chartType: "line", queryId: "q", xField: "day", yField: "total",
@@ -35,21 +41,31 @@ const chart = {
 }
 const series = [{ field: "gross", label: "Revenue", axis: "right", mark: "bar", format: { format: "currency", currency: "CNY" } }]
 const base = workspaceDocumentSchema.parse({ version: 2, title: "统计", queries: [query], components: [chart] })
-const withMeasure = { ...query, fields: [...query.fields, "gross"], aggregates: [...query.aggregates, sum] }
+const withMeasure = { ...query, fields: [...query.fields, "gross"], sql: query.sql.replace(" FROM", ", SUM(amount) AS gross FROM"), annotations: { ...query.annotations, measures: [...query.annotations.measures, sum] } }
 const multiple = workspaceDocumentSchema.parse({ ...base, queries: [withMeasure], components: [{ ...chart, series }] })
+const projected = workspaceDocumentSchema.parse({ ...base, queries:[withMeasure] })
 const extra = { id: "also", type: "metric", title: "人数", field: "total", queryId: query.id }
 const plan = { actions: [{ kind: "update", targetId: chart.id, aspect: "series" }] } as const
 const patch = (changes: object) => ({ operations: [{ type: "component.update", componentId: chart.id, changes }] })
-const privateValues = /2025-02-01|2025-02-28|private-value/
+const privateDates = /2025-02-01|2025-02-28/
 const task = { datasourceIds: [id], current: base, instruction: "同时看销售额" }
+
+function assertEditContext(input: unknown, current: typeof base) {
+    assert.doesNotMatch(JSON.stringify(input), privateDates)
+    const context = input as { purpose: string; queries?: (typeof query)[] }
+    if (context.purpose === "edit_plan") {
+        assert.equal(context.queries?.[0]?.sql, current.queries[0]!.sql)
+        assert.deepEqual(context.queries?.[0]?.parameters, query.parameters)
+    }
+}
 
 test("series additions compose with style and time while retaining query ownership checks", () => {
     const actions = [...plan.actions, { ...plan.actions[0], aspect: "appearance" } as const,
         { ...plan.actions[0], aspect: "time" } as const]
     const component = { ...chart, series, appearance: { grid: false }, time: { ...chart.time, unit: "month" } }
     const result = workspaceDocumentSchema.parse({ ...multiple, components: [component] })
-    assert.ok(matchesPlan(base, result, { actions }))
-    const widened = workspaceDocumentSchema.parse({ ...result, queries: [{ ...withMeasure, filters: [] }] })
+    assert.ok(matchesPlan(projected, result, { actions }))
+    const widened = workspaceDocumentSchema.parse({ ...result, queries: [{ ...withMeasure, parameters:{ p0:"different" } }] })
     assert.ok(!matchesPlan(base, widened, { actions }))
     const shared = workspaceDocumentSchema.parse({ ...base, components: [chart, extra] })
     const changed = workspaceDocumentSchema.parse({ ...result, components: [component, extra] })
@@ -59,11 +75,11 @@ test("series additions compose with style and time while retaining query ownersh
 async function update(current: typeof base, changes: object, read = true) {
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), privateValues)
+            assertEditContext(input, current)
             return toolCall("plan_workspace", plan)
         },
         async request(input) {
-            assert.doesNotMatch(JSON.stringify(input), privateValues)
+            assertEditContext(input, current)
             const { results } = input as MockContext
             if (!results.length && read) return toolCall("describe_dataset", { sourceId: id, tableName: "data" })
             return toolCall("propose_workspace", { mode: "operations", candidate: patch(changes) })
@@ -74,7 +90,7 @@ async function update(current: typeof base, changes: object, read = true) {
 
 test("new chart series use a single verified query and preserve per-series settings", async () => {
     const created = await scriptedDraft(source, { instruction: "看销售额与人数", datasourceIds: [id] }, "create", () => ({
-        ...multiple, queries: [{ ...withMeasure, filters: [] }], components: [{ ...chart, series, time: { range: { type: "rolling", unit: "day", count: 30 } } }],
+        ...multiple, queries: [{ id:query.id,datasourceId:id,sql:withMeasure.sql.replace(" WHERE state = :p0",""),timeAxis:query.timeAxis }], components: [{ ...chart, series, time: { range: { type: "rolling", unit: "day", count: 30 } } }],
     }), "data")
     assert.equal(created.queries.length, 1)
     const item = created.components[0]
@@ -92,37 +108,26 @@ test("new chart series use a single verified query and preserve per-series setti
     }
 })
 
-test("a verified measure can extend the original chart query without exposing its private conditions or custom interval", async () => {
-    const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit() { return toolCall("plan_workspace", plan) },
-        async request(input) {
-            assert.doesNotMatch(JSON.stringify(input), privateValues)
-            const { results } = input as MockContext
-            if (!results.length) return toolCall("describe_workspace", {})
-            if (results.length === 1) return toolCall("describe_dataset", { sourceId: id, tableName: "data" })
-            const visible = results[0]!.data as typeof base
-            return toolCall("propose_workspace", { mode: "replace", candidate: {
-                ...visible, queries: [{ ...withMeasure, filters: visible.queries[0]!.filters }],
-                components: [{ ...visible.components[0], series }],
-            } })
-        },
-    }))
-    const [block] = await assistant.turn(assistantInput(task), turnOptions)
-    assert.ok(block?.kind === "draft")
-    assert.deepEqual(block.document, multiple)
-    assert.doesNotMatch(JSON.stringify(describeVersionChanges(base, block.document)), privateValues)
+test("an added series must use projected fields and preserve the original SQL parameters",async () => {
+    assertClarification(await update(base,{ series }))
+    const result = assertDraft(await update(projected,{ series }))
+    assert.deepEqual(result,multiple)
+    const description = JSON.stringify(describeVersionChanges(projected,result))
+    assert.doesNotMatch(description, privateDates)
+    assert.doesNotMatch(description, /private-value/)
 })
 
 test("a series plan cannot change existing measures, filters, time, limits, source, or another component's read", () => {
     const matches = (left: typeof base, right: typeof base) => matchesPlan(left, right, { actions: [...plan.actions] })
-    assert.ok(matches(base, multiple))
+    assert.ok(matches(projected, multiple))
+    assert.ok(!matches(base, multiple))
     for (const changed of [
-        { filters: [] }, { datasourceId: randomUUID() }, { limit: 30 }, { offset: 2 },
-        { aggregates: [{ ...query.aggregates[0], fn: "count" }, sum] },
-        { fields: [...withMeasure.fields, "unused"], aggregates: [...withMeasure.aggregates, { ...sum, as: "unused" }] },
+        { parameters: {p0:"different"} }, { datasourceId: randomUUID() }, { limit: 30 },
+        {sql:withMeasure.sql.replace("COUNT(DISTINCT","COUNT(")},
+        {fields:[...withMeasure.fields,"unused"],sql:withMeasure.sql.replace(" FROM",", COUNT(amount) AS unused FROM")},
     ]) {
         const altered = workspaceDocumentSchema.parse({ ...multiple, queries: [{ ...withMeasure, ...changed }] })
-        assert.ok(!matches(base, altered))
+        assert.ok(!matches(projected, altered))
     }
     const addOther = (doc: typeof base) => workspaceDocumentSchema.parse({ ...doc, components: [...doc.components, extra] })
     assert.ok(!matches(addOther(base), addOther(multiple)))
@@ -131,33 +136,34 @@ test("a series plan cannot change existing measures, filters, time, limits, sour
     assert.ok(!matchesPlan(base, multiple, { actions: [{ ...plan.actions[0], aspect: "presentation" }] }))
 })
 
-test("dimension splitting checks evidence and ownership, and removing it restores one group per x value", async () => {
-    const split = assertDraft(await update(base, { splitBy: "region" }))
-    assert.deepEqual(split.queries[0]?.fields, ["day", "total", "region"])
-    assert.deepEqual(split.queries[0]?.groupBy, ["day", "region"])
-    assert.deepEqual(split.components[0], { ...chart, splitBy: "region" })
-    assert.deepEqual(assertDraft(await update(split, { splitBy: null }, false)), base)
-    assert.match(describeVersionChanges(split, base).join(" "), /取消按维度拆分系列/)
-    assertClarification(await update(base, { splitBy: "region" }, false))
-    const shared = workspaceDocumentSchema.parse({ ...split, components: [...split.components, extra] })
-    assert.equal(prepareWorkspaceEdit(shared, patch({ splitBy: null })), undefined)
-    const retainedGroup = workspaceDocumentSchema.parse({ ...split, components: [chart] })
-    assert.ok(!matchesPlan(split, retainedGroup, { actions: [...plan.actions] }))
-    assertClarification(await update(multiple, { splitBy: "region" }))
+test("dimension splitting can only use an explicitly projected dimension", async () => {
+    const dimension = workspaceDocumentSchema.parse({...base,queries:[{...query,
+        fields:["day","total","region"],sql:query.sql.replace(" FROM",", region FROM").replace(" ORDER BY",", region ORDER BY"),
+        annotations:{...query.annotations,dimensions:["day","region"]},
+    }]})
+    assertClarification(await update(base,{splitBy:"region"}))
+    const split = assertDraft(await update(dimension, { splitBy: "region" }))
+    assert.deepEqual(split.queries,dimension.queries)
+    assert.deepEqual(split.components[0],{...chart,splitBy:"region"})
+    const cleared = assertDraft(await update(split,{ splitBy:null },false))
+    assert.deepEqual(cleared, dimension)
+    assert.match(describeVersionChanges(split,cleared).join(" "),/取消按维度拆分系列/)
+    assertClarification(await update(multiple, { splitBy:"region" }))
 })
 
 test("an additional series has its own numeric display, and label edits change the visible series name", async () => {
     for (const labels of [false, true]) {
         const assistant = new WorkspaceAssistant(source, () => ({
             async planEdit(input) {
-                assert.doesNotMatch(JSON.stringify(input), privateValues)
+                assertEditContext(input, multiple)
                 const context = input as { purpose: string; groups: { fields: { field: string; ref: string }[] }[] }
                 if (context.purpose === "statistic_labels") {
+                    assert.equal(Reflect.get(context, "instruction"), "把 gross 名称改成销售额")
                     const gross = context.groups[0]!.fields.find((item) => item.field === "gross")!
                     return toolCall("name_fields", { labels: [{ ref: gross.ref, label: "销售额" }] })
                 }
                 assert.match(JSON.stringify(input), /"role":"series"/)
-                const action = labels ? { kind: "labelFields", scope: "charts", language: "custom" }
+                const action = labels ? { kind: "labelFields", scope: "charts", language: "custom", requirement: "把 gross 名称改成销售额" }
                     : { kind: "formatField", targetId: "trend", role: "series", field: "gross", display: { format: "number" } }
                 return toolCall("plan_workspace", { actions: [action] })
             },
@@ -181,8 +187,7 @@ test("duplicate detection and repair preserve all series even on a shared query"
     const addition = (component: object) => ({ operations: [
         { type: "query.add", query: withMeasure }, { type: "component.add", component },
     ] })
-    const scope = additionScope(addition({ ...chart, series }))
-    assert.ok(scope)
-    assert.ok(matchesAddition(scope, addition({ ...chart, series })))
-    assert.ok(!matchesAddition(scope, addition(chart)))
+    const result = prepareWorkspaceEdit(null, addition({ ...chart, series }), true)
+    assert.ok(result)
+    assert.notDeepEqual(result.document, prepareWorkspaceEdit(null, addition(chart), true)?.document)
 })

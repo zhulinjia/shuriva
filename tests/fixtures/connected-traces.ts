@@ -48,7 +48,7 @@ export async function exerciseTrace(page: Page, origin: string, status: (value: 
         if (question) console.log("澄清选项数", question.options.length, "是否询问字段", /字段|列名/.test(question.text))
         const doc = blocks.find(b => b.kind === "draft")?.document
         if (doc) {
-            assert.ok(doc.queries.every(q => !q.sql && orderScope.some(t => t.name === q.table)))
+            assert.ok(doc.queries.every(q => !!q.sql && orderScope.some(t => t.name === q.table)))
             console.log("交易表", doc.queries.some(q => q.table === "transaction"), "订单号", doc.queries.some(q => q.fields.includes("orderNo")))
             editing = true
         }

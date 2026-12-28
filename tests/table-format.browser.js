@@ -9,7 +9,15 @@ export default async function tableFormat(page, origin) {
         headers,
         data: {
             version: 2, title: "格式验收",
-            queries: [{ id: "q", datasourceId: source.id, table: "records", fields: ["id", "name", "status"] }],
+            queries: [{
+                id: "q",
+                datasourceId: source.id,
+                table: "records",
+                fields: ["id", "name", "status"],
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, name, status FROM records",
+                identity: "id",
+            }],
             components: [{ id: "list", type: "table", title: "记录列表", queryId: "q", columns: [
                 { field: "status", dictionary: [{ value: "new", label: "待处理", color: "red" }],
                     rules: [{ when: [{ operator: "eq", value: "new" }], color: "red", scope: "row" }] },
@@ -50,8 +58,15 @@ export default async function tableFormat(page, origin) {
 
     const grouped = await page.request.post(origin + "/api/workspaces", { headers, data: {
         version: 2, title: "统计格式验收",
-        queries: [{ id: "q", datasourceId: source.id, table: "records", fields: ["volume"],
-            aggregates: [{ field: "id", fn: "count", as: "volume" }] }],
+        queries: [{
+            id: "q",
+            datasourceId: source.id,
+            table: "records",
+            fields: ["volume"],
+            operation: { id: "data.query", version: 2 },
+            sql: "SELECT COUNT(id) AS volume FROM records",
+            annotations: { measures: [{ field: "id", fn: "count", as: "volume" }] },
+        }],
         components: [{ id: "counts", type: "table", title: "总数", queryId: "q" }],
     } })
     assert.equal(grouped.status(), 201, await grouped.text())

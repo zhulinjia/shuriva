@@ -6,7 +6,7 @@ import { ApiService } from "../../server/datasources/api/service.js"
 import { ApiStore } from "../../server/datasources/api/store.js"
 import { MetadataStore } from "../../server/datasources/metadata-store.js"
 import type { ApiReadParams, ApiSource } from "../../shared/schemas/api-source.js"
-import type { WorkspaceQuery } from "../../shared/schemas/workspace-query.js"
+import { queryOperation, type WorkspaceQuery } from "../../shared/schemas/workspace-query.js"
 import { apiFixture, operation } from "../fixtures/api-origin.js"
 
 const signal = new AbortController().signal
@@ -18,18 +18,18 @@ async function setup(t: TestContext, respond: Parameters<typeof apiFixture>[1]) 
     async function bind(input: ApiSource = source, fields = ["name"]): Promise<WorkspaceQuery> {
         const { id, revisions } = await save(input)
         const table = input.operations[0]!.id
-        return { id: "records", datasourceId: id, table, api: { revision: revisions[table]! },
+        return { operation: queryOperation, id: "records", datasourceId: id, table, api: { revision: revisions[table]! },
             fields, limit: 2, filters: [], offset: 0 }
     }
     return { api, source, bind, calls }
 }
 
-test("REST projections apply masks and reject invalid bindings before any outbound call", async t => {
+test("REST projections select only declared fields and reject invalid bindings before any outbound call", async t => {
     const { api, source, bind, calls } = await setup(t, () => ({
-        items: [1, 2, 3].map(id => ({ profile: { name: "name" + id, private: "hidden" }, extra: "hidden" })),
+        items: [1, 2, 3].map(id => ({ profile: { name: "name" + id, private: "user-visible" }, extra: "hidden" })),
     }))
     source.operations = [
-        operation({ fields: [...operation().fields, { key: "private", type: "string", path: ["profile", "private"], mask: true }] }),
+        operation({ fields: [...operation().fields, { key: "private", type: "string", path: ["profile", "private"], ai: false }] }),
         operation({ id: "paused", enabled: false }),
         operation({ id: "apply", method: "POST", kind: "write" }),
     ]
@@ -49,7 +49,7 @@ test("REST projections apply masks and reject invalid bindings before any outbou
     await assert.rejects(api.read(query, { ...params, page: 2 }, false, "a", signal))
     assert.equal(calls.length, 0)
     const page = await api.read(query, { ...params, size: 200 }, false, "a", signal)
-    assert.deepEqual(page.rows, [{ name: "name1", private: "•••" }, { name: "name2", private: "•••" }])
+    assert.deepEqual(page.rows, [{ name: "name1", private: "user-visible" }, { name: "name2", private: "user-visible" }])
     assert.ok(page.truncated)
     assert.doesNotMatch(JSON.stringify(page), /hidden/)
     assert.equal(calls.length, 1)

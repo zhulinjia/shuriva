@@ -32,7 +32,8 @@ async function verify(page, origin) {
     const created = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
             version: 2, title: "写入权限核对",
-            queries: [{ id: "q", ...target, fields: ["id", "name", "status"], orderBy: { field: "id", direction: "asc" } }],
+            queries: [{ id: "q", ...target, operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, name, status FROM records ORDER BY id", identity: "id", fields: ["id", "name", "status"] }],
             components: [{ id: "table", type: "table", title: "原始记录", queryId: "q" }],
         },
     })
@@ -64,8 +65,6 @@ async function verify(page, origin) {
     const dialog = page.getByRole("dialog")
     const panel = dialog.getByRole("group", { name: /表权限.*records/ })
     const checkbox = name => panel.getByRole("checkbox", { name, exact: true })
-    const scope = panel.getByLabel("行范围")
-    const value = panel.getByLabel("范围值")
     const maxRows = panel.getByLabel("单次最多影响行数")
     const statement = "UPDATE records SET name='NeverSubmitted' WHERE id=2"
     const sql = dialog.getByLabel("SQL 语句")
@@ -91,7 +90,7 @@ async function verify(page, origin) {
         const db = new Database(path, { readonly: true, fileMustExist: true })
         let columns
         try {
-            columns = db.pragma("table_info(records)").map(({ name, type }) => ({ name, type }))
+            columns = db.pragma("table_info(records)").filter(column => column.name !== "qa_marker").map(({ name, type }) => ({ name, type }))
         } finally { db.close() }
         if (renamed) {
             assert.deepEqual(columns, [])
@@ -116,10 +115,8 @@ async function verify(page, origin) {
         for (const { name } of columns) {
             assert.equal(await checkbox(name).isChecked(), grant?.columns.includes(name) ?? false)
         }
-        assert.equal(await scope.inputValue(), grant?.scope?.field ?? "")
+        assert.equal(await panel.getByLabel("行范围").count(), 0)
         assert.equal(await maxRows.inputValue(), String(grant?.maxRows ?? 1))
-        if (grant?.scope) assert.equal(await value.inputValue(), grant.scope.value)
-        else assert.equal(await value.count(), 0)
         assert.equal(await button("撤销表权限").count(), status === "none" ? 0 : 1)
         if (status === "stale") {
             await panel.getByRole("alert").filter({ hasText: /授权已失效/ }).waitFor()
@@ -179,7 +176,8 @@ async function verify(page, origin) {
         assert.equal(response.status(), 200, await response.text())
         const updated = await response.json()
         assert.ok(updated.revision > preferences.revision)
-        assert.deepEqual(updated, { ...preferences, revision: updated.revision, tables })
+        assert.deepEqual(updated, { ...preferences, revision: updated.revision,
+            tables: tables.map(entry => entry.name === target.table ? { ...entry, origin: "user" } : entry) })
         return updated
     }
     async function broadcast(tab) {
@@ -198,7 +196,7 @@ async function verify(page, origin) {
         if (openGrant) await open("active", revision, openGrant)
         const updated = await updateDescription(description)
         if (openGrant) {
-            // A grant editor opened before the metadata update must not overwrite the new scope.
+            // A grant editor opened before the metadata update must not overwrite current permissions.
             await rejectStaleEditor(revision, openGrant, updated.revision)
             return
         }
@@ -217,22 +215,20 @@ async function verify(page, origin) {
     await sql.fill(statement)
     await click(preview, "prepare", 403)
     await open("none", null)
-    const scoped = { operations: ["update"], columns: ["name"], scope: { field: "status", value: "done" }, maxRows: 2 }
-    async function grantScoped(revision) {
+    const initialGrant = { operations: ["update"], columns: ["name"], maxRows: 2 }
+    async function grantUpdate(revision) {
         await checkbox("更新").check()
         await checkbox("name").check()
-        await scope.selectOption("status")
-        await value.fill("done")
         await maxRows.fill("2")
-        return save(revision ? "重新授权" : "确认表权限", revision, scoped)
+        return save(revision ? "重新授权" : "确认表权限", revision, initialGrant)
     }
-    const initial = await grantScoped(null)
-    await open("active", initial, scoped)
+    const initial = await grantUpdate(null)
+    await open("active", initial, initialGrant)
     await panel.getByRole("button", { name: "取消", exact: true }).click()
     await checkPreview()
 
     // A description update announced by another tab invalidates the live panel before the next save.
-    await open("active", initial, scoped)
+    await open("active", initial, initialGrant)
     const priorSnapshot = snapshot
     const other = await page.context().newPage()
     try {
@@ -244,10 +240,10 @@ async function verify(page, origin) {
         assert.equal(await sql.inputValue(), statement)
         unchanged()
     } finally { await other.close() }
-    const first = await grantScoped(initial)
+    const first = await grantUpdate(initial)
 
     // Another device edits only the description. This tab receives no cache notification.
-    await changeDescription("记录说明一", first, scoped)
+    await changeDescription("记录说明一", first, initialGrant)
     await checkbox("更新").check()
     await checkbox("name").check()
     const fresh = { operations: ["update"], columns: ["name"], maxRows: 1 }
@@ -256,7 +252,7 @@ async function verify(page, origin) {
     await panel.getByRole("button", { name: "取消", exact: true }).click()
     await checkPreview()
 
-    // A stale grant can also be revoked directly without bringing its old scope back.
+    // A stale grant can also be revoked directly without restoring old permissions.
     await changeDescription("记录说明二", second)
     const revoked = await save("撤销表权限", second, null)
     const denied = await click(preview, "prepare", 403)
@@ -275,7 +271,7 @@ async function verify(page, origin) {
         try {
             // A direct schema change does not increment Shuriva's metadata revision.
             await rejectStaleEditor(beforeAlter, fresh, priorMetadata)
-            assert.equal(await checkbox("qa_marker").isChecked(), false)
+            assert.equal(await checkbox("qa_marker").count(), 0)
             await checkbox("更新").check()
             await checkbox("name").check()
             const rebound = await save("重新授权", beforeAlter, fresh)

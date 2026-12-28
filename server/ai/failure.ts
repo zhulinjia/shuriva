@@ -25,12 +25,10 @@ const FAILURES = {
     ai_invalid_response: ["upstream_failure", "模型返回的内容不符合请求的结构，请确认模型支持结构化输出或指定工具调用。"],
     ai_invalid_table_columns: ["upstream_failure", "表格列配置与查询结果不匹配，未应用修改。只能设置当前结果列的表头和显示格式。"],
     ai_query_fields_unavailable: ["upstream_failure", "模型选用了重复或尚未核实的字段，查询未执行。可以先查看表结构，再指定要显示的列。"],
-    ai_query_control_unsupported: ["upstream_failure", "模型选择的筛选控件与字段不匹配，查询未执行。请指定要筛选的字段和筛选方式。"],
-    ai_query_filter_invalid: ["upstream_failure", "模型生成的筛选条件与字段类型不匹配，查询未执行。请确认筛选方式和取值。"],
-    ai_query_order_invalid: ["upstream_failure", "去重或分组后只能按结果列排序。请在结果列中指定排序字段。"],
-    ai_invalid_query_plan: ["upstream_failure", "模型生成的单表查询不符合当前数据源的查询规则，未执行查询。请重试或指定查询条件。"],
+    ai_invalid_query_plan: ["upstream_failure", "接口投影与已授权的输出字段不一致，未执行查询。"],
     ai_invalid_workspace: ["upstream_failure", "候选工作台未通过校验，无法预览。请重试或更换模型。"],
     ai_source_scope_changed: ["conflict", "所选数据源或提供给 AI 的范围已变更，请确认数据源后重新生成。"],
+    ai_dialogue_unavailable: ["conflict", "无法恢复之前的对话，本次没有执行操作。请核对当前范围并说明要处理的内容。"],
     ai_invalid_reference: ["upstream_failure", "模型未提供可核对的结果引用，请重试。"],
     ai_no_progress: ["upstream_failure", "助手重复读取了已有信息，仍未完成本次任务。已有结果保留，可重新尝试。"],
     ai_duplicate_turn: ["conflict", "相同请求正在处理，请稍候。"],
@@ -41,13 +39,6 @@ const FAILURES = {
 export function aiFailure(reason: keyof typeof FAILURES): ServiceError {
     const [category, message] = FAILURES[reason]
     return new ServiceError(category, message, reason)
-}
-
-/** The provider did not supply a decision. Do not retain the response or execute its text. */
-export class MissingModelStep extends ServiceError {
-    constructor() {
-        super("upstream_failure", "模型未返回所需的操作，本次请求未完成。可以重试。", "ai_invalid_tool_call")
-    }
 }
 
 export function cancellationFailure(signal: AbortSignal): ServiceError {

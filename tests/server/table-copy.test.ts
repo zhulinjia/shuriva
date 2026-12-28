@@ -30,7 +30,7 @@ test("relative time stays consistent between the rendered page and both clipboar
     const column = { field: "due", format: "relativeTime" } as const
     const row = { due: "2024-01-31" }
     const snapshotAt = Date.UTC(2024, 0, 29)
-    assert.deepEqual(copyCellText(row, column, undefined, undefined, snapshotAt), { text: "剩余 2 天" })
+    assert.deepEqual(copyCellText(row, column, undefined, snapshotAt), { text: "剩余 2 天" })
     assert.deepEqual(copySelectedText({
         fields: ["due"], columns: [column], rows: [row], snapshotAt,
     }, [0]), { text: "due\n剩余 2 天" })
@@ -46,12 +46,11 @@ test("copy neutralizes spreadsheet formulas, quotes, delimiters and control char
     }
 })
 
-test("absent lookup differs from matched null, even with a projected match flag name collision", () => {
+test("SQL nulls are not overridden by similarly named columns", () => {
     assert.deepEqual(copySelectedText({
         fields: ["__shuriva_lookup_matched", "name"], columns: [{ field: "name" }],
-        lookup: { relationId: "relation", fields: [{ as: "name", field: "owner" }] },
         rows: [{ name: null, __shuriva_lookup_matched_: 0 }, { name: null, __shuriva_lookup_matched_: 1 }],
-    }, [0, 1]), { text: "name\n未匹配\n—" })
+    }, [0, 1]), { text: "name\n—\n—" })
 })
 
 test("single cell copies visible media labels, ratings and folded previews without hidden URLs or extra content", () => {

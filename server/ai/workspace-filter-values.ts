@@ -10,33 +10,13 @@ export function protectedFilterToken(value: Value) {
     return typeof value === "string" && value.includes(PREFIX) ? value : undefined
 }
 
-// Row filters, aggregate thresholds, card filters and control defaults have distinct token namespaces.
+// Only non-SQL filter operands and interactive defaults are private.
 function mapValues(document: WorkspaceDocument, convert: (value: Value, binding: string, field: string, kind: string, owner: string) => Value): WorkspaceDocument {
     const queryMap = new Map(document.queries.map((query) => [query.id, query]))
-    const binding = (query: WorkspaceQuery, field: string, ...parts: string[]) => {
-        const linked = query.lookup?.fields.find(({ as }) => as === field)
-        return JSON.stringify([query.id, query.datasourceId, query.table, query.metricId, field,
-            ...(linked ? [query.lookup!.relationId, linked.field] : []), ...parts])
-    }
+    const binding = (query: WorkspaceQuery, field: string, ...parts: string[]) =>
+        JSON.stringify([query.id, query.datasourceId, query.table, field, ...parts])
     const queries = document.queries.map((query) => ({
         ...query,
-        ...(query.sql && { sql: String(convert(query.sql, binding(query, "", "sql", ...query.fields), "", "sql", query.id)) }),
-        ...(query.having && {
-            having: query.having.map((filter) => {
-                const aggregate = query.aggregates?.find(({ as }) => as === filter.field)
-                // An identical alias can point at a different input after a relation or projection edit.
-                const dependencies = new Set([query.timeBucket?.field, ...(query.groupBy ?? [])])
-                if (aggregate && aggregate.fn !== "countRows") dependencies.add(aggregate.field)
-                const linked = query.lookup?.fields.filter(({ as }) => dependencies.has(as))
-                    .sort((a, b) => a.as < b.as ? -1 : a.as > b.as ? 1 : 0)
-                const definition = JSON.stringify([aggregate, query.groupBy, query.timeBucket,
-                    linked?.length ? [query.lookup?.relationId, linked] : null])
-                return {
-                    ...filter,
-                    value: convert(filter.value, binding(query, filter.field, "having", definition, filter.operator), filter.field, "having", query.id),
-                }
-            }),
-        }),
         filters: query.filters.map((filter) => ({
             ...filter,
             value: convert(filter.value, binding(query, filter.field, "query", filter.operator), filter.field, "query", query.id),
@@ -157,7 +137,7 @@ export function restoreFilters(document: WorkspaceDocument, values: Map<string, 
     const names: string[] = []
     for (const [token, original] of values) {
         if (used.has(token)) continue
-        if (!edit || original.kind === "sql" || (edit.targetComponentId &&
+        if (!edit || (edit.targetComponentId &&
             (original.kind !== "count" || original.owner !== edit.targetComponentId))) {
             throw new Error("Missing protected value")
         }

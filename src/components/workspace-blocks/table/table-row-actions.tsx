@@ -13,9 +13,9 @@ export type RelatedRows = {
     select: (parent?: WorkspaceRuntimeParams["parent"]) => void
 }
 
-export function RowActions({ row, relatedRows, controls, detailField, onDetail, children, component, history }: {
+export function RowActions({ row, relatedRows, controls, detailField, onDetail, children, component, hideKey }: {
     row: WorkspaceQueryRow
-    history: boolean
+    hideKey: boolean
     component: BlockConfig<"table">
     relatedRows?: RelatedRows
     controls: Controls
@@ -29,13 +29,13 @@ export function RowActions({ row, relatedRows, controls, detailField, onDetail, 
     const detailKey = recordKey(row, detailField)
     const active = relatedRows?.selected === parentKey
     return (
-        <div className="flex items-center gap-1">
+        <div className="flex min-w-0 flex-wrap items-center gap-1">
             {relatedRows && parentKey !== undefined && (
                 <Button
                     type="button"
                     size="sm"
                     variant={active ? "secondary" : "outline"}
-                    aria-label={history || hasDisplayOverride(component, relatedRows.keyField) ? "查看关联记录" : `查看关联记录：${parentKey}`}
+                    aria-label={hideKey || hasDisplayOverride(component, relatedRows.keyField) ? "查看关联记录" : `查看关联记录：${parentKey}`}
                     aria-pressed={active}
                     onClick={() => relatedRows.select(active ? undefined : { key: parentKey, controls })}
                 >
@@ -48,7 +48,7 @@ export function RowActions({ row, relatedRows, controls, detailField, onDetail, 
                     size="sm"
                     variant="ghost"
                     aria-haspopup="dialog"
-                    aria-label={history || hasDisplayOverride(component, detailField) ? "查看详情" : `查看详情：${detailKey}`}
+                    aria-label={hideKey || hasDisplayOverride(component, detailField) ? "查看详情" : `查看详情：${detailKey}`}
                     onClick={(event) => onDetail(detailKey, event.currentTarget)}
                 >
                     查看详情

@@ -1,6 +1,7 @@
 import { subviewOf } from "../../shared/workspace-subviews.js"
 import { isDeepStrictEqual } from "node:util"
 import { controlBinding } from "../../shared/control-binding.js"
+import { recordLayoutFields } from "../../shared/schemas/workspace-blocks/record-view.js"
 import { displayChanges } from "../../shared/display-plan/document.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
@@ -36,6 +37,11 @@ function bindingOf(component: DataComponent) {
         // Only presentation fields may be ignored here. Keep relations and every data-bearing option.
         if ("columns" in binding) delete binding.columns
         if ("views" in binding) delete binding.views
+        if (binding.recordView?.kind === "cards" || binding.recordView?.kind === "list") {
+            const { recordView, ...table } = binding
+            return { ...table, controls: table.controls?.map(controlBinding),
+                recordFields: recordLayoutFields(recordView).sort(), inherit: recordView.sections === undefined }
+        }
     }
     if ("controls" in binding) return { ...binding, controls: binding.controls?.map(controlBinding) }
     return binding

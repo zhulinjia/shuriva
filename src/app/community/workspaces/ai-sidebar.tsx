@@ -1,33 +1,37 @@
 import { CircleHelp, Database, Loader2, MessagesSquare, Send, Sparkles } from "lucide-react"
-import { useLayoutEffect, useRef, type ComponentProps, type RefObject } from "react"
+import { Fragment, useLayoutEffect, useRef, type ComponentProps, type RefObject } from "react"
 import { useStore, type StoreApi } from "zustand"
-import type { CreationExchange } from "./creation-history"
-import type { Instructions } from "./workspace-inputs"
+import type { AiMessage, CreationExchange, AssistantThread } from "./creation-history"
 import { handlePromptKey } from "@/components/common/prompt-keyboard"
 import { Button } from "@/components/ui/button"
 import { Textarea } from "@/components/ui/textarea"
 import { Popover, PopoverContent, PopoverDescription, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
 import { AiModelSelect } from "../ai/ai-model-select"
 import { SqlButton } from "./database/button"
-import { AssistantDiagnostic, AssistantRunDetails, PendingAssistantRun } from "./assistant-diagnostic"
+import { AssistantActivityList, AssistantDiagnostic, AssistantRunDetails, PendingAssistantRun } from "./assistant-diagnostic"
 import type { AssistantError } from "@shared/schemas/assistant-error"
 import type { AssistantContext } from "./use-assistant-context"
-import { instructionLimitIssue, type AssistantReply } from "./use-assistant-turn"
+import { instructionLimitIssue } from "./use-assistant-turn"
 import { AssistantResults, AssistantSelection } from "./assistant-results"
+import { AssistantNotices, AssistantRecovery } from "./assistant-recovery"
+import { TaskSummary } from "./task-progress"
+import { DictionaryConfirmation } from "./dictionary-confirmation"
 
-export type AiMessage = { role: "user" | "assistant"; text: string; transient?: boolean; run?: Pick<AssistantReply, "requestId" | "traceId"> }
-    | { role: "assistant"; reply: AssistantReply }
+export type { AiMessage } from "./creation-history"
 
 type InstructionFormProps = {
     hasThread: boolean
-    instructions: StoreApi<Instructions>
-    targetId: string | null
+    instructions: StoreApi<string>
     updateInstruction: (value: string) => void
     pending: boolean
     pendingRequestId?: string
     disabled: boolean
     model: ComponentProps<typeof AiModelSelect>
     targetTitle?: string
+    limited: boolean
+    standaloneOnly: boolean
+    scopeLocked: boolean
+    onRestrictTarget: () => void
     instructionRef: RefObject<HTMLTextAreaElement | null>
     context: AssistantContext
     promptOnly: boolean
@@ -37,6 +41,11 @@ type InstructionFormProps = {
     onClearTarget: () => void
     onEditAfterError?: () => void
     onReadLatest?: () => void
+    consultation: boolean
+    sourceIssue?: AssistantThread["sourceIssue"]
+    scopeNotice?: string
+    failure?: AssistantError
+    onChooseSources: () => void
     onSubmit: (instruction: string, clearSubmitted: () => void) => void
 }
 
@@ -70,17 +79,20 @@ function AssistantHeader({ sourceCount, onChooseSources, disabled }: {
 }
 
 type SidebarProps = InstructionFormProps & {
+    memory?:React.ReactNode
+    dialogueRef?: string
     script?: { checking: boolean; dismiss: () => void }
     messages: readonly AiMessage[]
     creationHistory?: readonly CreationExchange[]
     sourceCount: number
     error: string | null
     diagnostic?: AssistantError
-    onChooseSources: () => void
 }
 
 export function LiveAiSidebar({
+    memory,
     messages,
+    dialogueRef,
     creationHistory,
     script,
     sourceCount,
@@ -90,38 +102,48 @@ export function LiveAiSidebar({
     ...formProps
 }: SidebarProps) {
     const { pending, disabled, context, promptOnly } = formProps
-    const inputEmpty = useStore(formProps.instructions, values => !!context.reply && !values.get(formProps.targetId))
     const scrollRef = useRef<HTMLDivElement>(null)
     useLayoutEffect(() => {
         const scroll = scrollRef.current
         if (scroll) scroll.scrollTop = scroll.scrollHeight
-    }, [messages, pending, error, promptOnly, creationHistory, context.receipt])
-    const history = creationHistory?.flatMap<AiMessage>(({ question, answer, id }) => {
-        const user: AiMessage = { role: "user", text: question }
-        if (context.reply?.requestId === id) return [user, { role: "assistant", reply: context.reply }]
-        return answer ? [user, { role: "assistant", text: answer }] : [user]
+    }, [messages, pending, error, promptOnly, creationHistory])
+    const history = creationHistory?.flatMap<AiMessage>(({ question, answer, id, traceId, activity }) => {
+        const entries: AiMessage[] = [{ role: "user", text: question, run: { requestId: id, traceId, activity } }]
+        if (context.reply?.requestId === id) entries.push({ role: "assistant", reply: context.reply })
+        else if (answer) entries.push({ role: "assistant", text: answer })
+        return entries
     }) ?? []
     const transcript = history.length ? [...history, ...messages] : messages
+    function fillTask(text: string) {
+        context.edited()
+        const typed = formProps.instructions.getState().trim()
+        formProps.updateInstruction(typed ? typed + "\n" + text : text)
+        formProps.instructionRef.current?.focus()
+        formProps.onEditAfterError?.()
+    }
     return (
         <div className="workspace-assistant flex h-full min-h-0 flex-col bg-background" data-prompt-only={promptOnly}>
-            <AssistantHeader sourceCount={sourceCount} onChooseSources={onChooseSources} disabled={pending || disabled} />
+            <AssistantHeader sourceCount={sourceCount} onChooseSources={onChooseSources} disabled={pending || formProps.scopeLocked} />
+            {memory}
             <div ref={scrollRef} className="workspace-conversation min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 py-3" aria-live="polite">
                 <div className="flex flex-col gap-3">
                     {transcript.map((message, index) => (
-                        <div
-                            key={index - history.length}
+                        <Fragment key={index - history.length}>
+                        {("reply" in message || message.text) && <div
                             className={
                                 message.role === "user"
                                     ? "ml-8 wrap-anywhere rounded-lg bg-primary/10 px-3 py-2.5 text-label leading-relaxed"
                                     : "mr-5 whitespace-pre-line wrap-break-word rounded-lg bg-muted/50 px-3 py-2.5 text-label leading-relaxed"
                             }
                         >
+                            {"reply" in message && <AssistantNotices feedback={message.reply.feedback} />}
                             {"reply" in message ? (
                                 <AssistantResults
-                                    blocks={context.reply?.requestId === message.reply.requestId ? context.reply.blocks : message.reply.blocks}
+                                    delivered={message.reply.delivered}
+                                    blocks={context.reply?.requestId === message.reply.requestId && message.reply.blocks.length ? context.reply.blocks : message.reply.blocks}
                                     controls={context.reply?.requestId === message.reply.requestId ? {
-                                        context, disabled: disabled || pending, inputEmpty,
-                                        hasComponentTarget: !!formProps.targetTitle,
+                                        context, disabled: disabled || pending || formProps.consultation,
+                                        hasComponentTarget: formProps.limited,
                                         onSelect() { formProps.instructionRef.current?.focus() },
                                         onFill(label, fromReference) {
                                             formProps.updateInstruction(fromReference ? "" : label)
@@ -131,18 +153,30 @@ export function LiveAiSidebar({
                                     } : undefined}
                                 />
                             ) : message.text}
-                            {"run" in message && message.run && <AssistantRunDetails {...message.run} />}
-                        </div>
+                            {"reply" in message && message.reply.feedback?.dictionaryProposal &&
+                                context.reply?.requestId === message.reply.requestId &&
+                                <DictionaryConfirmation key={message.reply.requestId} proposal={message.reply.feedback.dictionaryProposal}
+                                    disabled={!!(disabled || pending || formProps.consultation || formProps.standaloneOnly || context.warning)} />}
+                            {"reply" in message && <TaskSummary progress={message.reply.feedback?.taskProgress}
+                                onFill={dialogueRef && dialogueRef === message.reply.dialogueRef && !disabled && !pending &&
+                                    !formProps.consultation && !formProps.standaloneOnly && !context.warning ? fillTask : undefined} />}
+                            {"run" in message && message.run?.traceId && <AssistantRunDetails requestId={message.run.requestId} traceId={message.run.traceId} />}
+                        </div>}
+                        {"run" in message && <AssistantActivityList activity={message.run?.activity} />}
+                        </Fragment>
                     ))}
-                    {context.receipt && <p role="status" className="text-label text-success">{context.receipt}</p>}
                     {!promptOnly && <SqlButton />}
                     {pending && (
-                        <p className="flex items-center gap-2 text-caption text-muted-foreground">
+                        <div className="flex flex-wrap items-center gap-2 text-caption text-muted-foreground">
                             <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />
                             {formProps.pendingRequestId
                                 ? <PendingAssistantRun key={formProps.pendingRequestId} requestId={formProps.pendingRequestId} />
                                 : "正在处理…"}
-                        </p>
+                            <Button type="button" size="xs" variant="outline" onClick={() => {
+                                formProps.onCancel()
+                                requestAnimationFrame(() => formProps.instructionRef.current?.focus())
+                            }}>停止并修改需求</Button>
+                        </div>
                     )}
                     {error && (
                         <div
@@ -163,7 +197,7 @@ export function LiveAiSidebar({
                 <span role="status">{script.checking ? "正在检查脚本，不读取记录…" : "请在目标组件试运行。行详情需先打开记录。"}</span>
                 <Button variant="ghost" size="sm" type="button" onClick={script.dismiss}>取消提案</Button>
             </div>}
-            <InstructionForm {...formProps} />
+            <InstructionForm {...formProps} onChooseSources={onChooseSources} failure={diagnostic} />
         </div>
     )
 }
@@ -184,7 +218,7 @@ function InstructionHelp({ targetTitle }: { targetTitle?: string }) {
                     {targetTitle
                         ? "仅调整已选组件。模型会收到需求、组件配置、查询结构与获准使用的数据源结构。"
                         : "按需发送需求、获准的结构和工作台配置。"}
-                    已有筛选值会先遮蔽。请输入需求，勿粘贴密钥或记录。脚本源码请在组件内编辑，试运行结果不会发送给模型。
+                    模型可看到查询语句及其参数。请勿粘贴密钥或记录。脚本源码请在组件内编辑，试运行结果不会发送给模型。
                 </PopoverDescription>
                 <p>修改会自动保存，可在标题栏撤销或重做最近 20 步。独立查询不会覆盖当前工作台。</p>
                 <p className="text-caption text-muted-foreground">Enter 发送，Shift + Enter 换行，Esc 收起对话。</p>
@@ -193,8 +227,8 @@ function InstructionHelp({ targetTitle }: { targetTitle?: string }) {
     )
 }
 
-function InstructionActions({ model, targetTitle, pending, onCancel, disabled }: Pick<
-    InstructionFormProps, "model" | "targetTitle" | "pending" | "onCancel" | "disabled"
+function InstructionActions({ model, targetTitle, pending, onCancel, disabled, failure }: Pick<
+    InstructionFormProps, "model" | "targetTitle" | "pending" | "onCancel" | "disabled" | "failure"
 >) {
     return (
         <div className="flex min-w-0 shrink-0 items-center gap-1">
@@ -209,7 +243,7 @@ function InstructionActions({ model, targetTitle, pending, onCancel, disabled }:
             ) : (
                 <Button key="send" type="submit" size="sm" className="w-16 px-1" disabled={disabled}>
                     <Send aria-hidden="true" />
-                    发送
+                    {failure?.action === "retry" ? "重试" : "发送"}
                 </Button>
             )}
         </div>
@@ -219,13 +253,16 @@ function InstructionActions({ model, targetTitle, pending, onCancel, disabled }:
 function InstructionForm({
     hasThread,
     instructions,
-    targetId,
     context,
     updateInstruction,
     pending,
     disabled,
     model,
     targetTitle,
+    limited,
+    standaloneOnly,
+    scopeLocked,
+    onRestrictTarget,
     instructionRef,
     promptOnly,
     onExpand,
@@ -233,14 +270,18 @@ function InstructionForm({
     onClearTarget,
     onCancel,
     onEditAfterError,
-    onReadLatest,
+    consultation,
+    sourceIssue,
+    onChooseSources,
+    failure,
+    scopeNotice,
     onSubmit,
 }: InstructionFormProps) {
-    const typed = useStore(instructions, values => values.get(targetId) ?? "")
+    const typed = useStore(instructions)
     const instruction = context.suggestion ?? typed
     const limitIssue = instructionLimitIssue(instruction)
     const sendDisabled = !instruction.trim() || !!limitIssue || !model.current || !!model.issue || disabled
-        || pending || !!context.warning?.expiredLabel || !!onReadLatest
+        || pending
     return (
         <form
             className="grid max-h-[calc(100%-6rem)] shrink-0 grid-cols-1 gap-2 overflow-y-auto px-3 py-2"
@@ -252,16 +293,31 @@ function InstructionForm({
             <div className="workspace-instruction-options grid min-w-0 grid-cols-1 gap-1.5 empty:hidden">
                 {targetTitle && (
                     <div className="flex items-center justify-between gap-2 rounded-md bg-muted/50 px-2 py-1 text-label">
-                        <span id="workspace-edit-target" className="min-w-0 wrap-anywhere">正在修改「{targetTitle}」</span>
-                        <Button type="button" size="xs" variant="ghost" disabled={disabled || pending} onClick={onClearTarget}>
+                        <span id="workspace-edit-target" className="min-w-0 wrap-anywhere">{limited ? "仅限" : "本轮关注"}「{targetTitle}」</span>
+                        <Button type="button" size="xs" variant="outline" disabled={scopeLocked || pending} onClick={onRestrictTarget}
+                            aria-pressed={limited}>{limited ? "解除限制" : "仅限此组件"}</Button>
+                        <Button type="button" size="xs" variant="ghost" disabled={scopeLocked || pending} onClick={onClearTarget}>
                             取消选中
                         </Button>
                     </div>
                 )}
-                <AssistantSelection context={context} disabled={disabled || pending} conversation />
+                {consultation && <p role="status" className="text-label text-muted-foreground">当前仅可对话，不会查询记录或修改工作台。</p>}
+                {standaloneOnly && <p role="status" className="text-label text-muted-foreground">未选齐工作台数据源，本轮仅可独立查询。</p>}
+                {scopeNotice && <p role="status" className="text-label text-warning">{scopeNotice}</p>}
+                <AssistantSelection context={context} disabled={scopeLocked || pending} />
+                <AssistantRecovery context={context} sourceIssue={sourceIssue} failure={failure} disabled={scopeLocked || pending}
+                    onSources={onChooseSources} retry={consultation || standaloneOnly || !model.current || model.issue ? undefined : {
+                        prompt: instruction,
+                        fill(value) {
+                            updateInstruction(value)
+                            onEditAfterError?.()
+                            instructionRef.current?.focus()
+                        },
+                        send: value => onSubmit(value, () => updateInstruction("")),
+                    }} />
                 {hasThread && (
                     <div className="flex justify-end">
-                        <Button type="button" size="xs" variant="ghost" disabled={disabled || pending} onClick={context.startOver}>新对话</Button>
+                        <Button type="button" size="xs" variant="ghost" disabled={disabled || pending} onClick={() => context.startOver()}>新对话</Button>
                     </div>
                 )}
                 {limitIssue && <p role="alert" id="workspace-instruction-limit" className="text-label text-warning">{limitIssue}</p>}
@@ -293,13 +349,13 @@ function InstructionForm({
                         updateInstruction(event.target.value)
                         onEditAfterError?.()
                     }}
-                    placeholder={targetTitle ? "描述这个组件需要怎样修改…" : "继续查询或调整工作台…"}
+                    placeholder={limited ? "描述这个组件需要怎样修改…" : "继续查询或调整工作台…"}
                     rows={2}
                     disabled={disabled || pending}
                 />
                 <InstructionActions
-                    model={model} targetTitle={targetTitle} pending={pending} onCancel={onCancel}
-                    disabled={sendDisabled}
+                    model={model} targetTitle={limited ? targetTitle : undefined} pending={pending} onCancel={onCancel}
+                    disabled={sendDisabled} failure={instruction.trim() ? failure : undefined}
                 />
             </div>
         </form>

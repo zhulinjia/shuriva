@@ -49,7 +49,15 @@ export default async function sourceMaintenance(page, origin) {
     const { id } = await post("/api/datasources", { engine: "sqlite", name: "连接验收", config: { path } })
     const document = {
         version: 2, title: "关联报表",
-        queries: [{ id: "q", datasourceId: id, table: "records", fields: ["id", "name"] }],
+        queries: [{
+            id: "q",
+            datasourceId: id,
+            table: "records",
+            fields: ["id", "name"],
+            operation: { id: "data.query", version: 2 },
+            sql: "SELECT id, name FROM records",
+            identity: "id",
+        }],
         components: [{ id: "records", type: "table", title: "记录", queryId: "q" }],
     }
     const workspace = await post("/api/workspaces", document)

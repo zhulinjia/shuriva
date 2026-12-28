@@ -9,6 +9,11 @@ export default async function assistantEdit(page, origin) {
         headers, data: { name: "客户资料库", engine: "sqlite", config: { path: metadataPath } },
     })
     assert.ok(catalog.ok())
+    const resource = origin + "/api/datasources/" + (await catalog.json()).id
+    const { preferences } = await (await page.request.get(resource + "/schema")).json()
+    const access = { version: 3, tables: [{ name: "customers", columns: ["customer_id", "name"].map(name => ({ name, allowAiValues: false, permissionOrigin: "auto" })) }] }
+    const grant = await page.request.put(resource + "/metadata", { headers, data: { ...preferences, access } })
+    assert.ok(grant.ok(), await grant.text())
     const button = (name) => page.getByRole("button", { name, exact: true }).first()
     const heading = (name) => page.getByRole("heading", { name, exact: true })
     const cell = (name) => page.getByRole("cell", { name, exact: true })
@@ -41,11 +46,10 @@ export default async function assistantEdit(page, origin) {
     await page.getByText("两张表都有 name 字段，分别展示。").waitFor()
     await cell("customer_id").waitFor()
     await page.getByText("已绑定 2 个数据源").waitFor()
-    assert.equal(requests.length, 0)
-    await button("打开实时预览").click()
     await cell("Alpha").waitFor()
     await cell("示例客户").waitFor()
-    assert.equal(requests.length, 2)
+    const endpoint = origin + "/api/workspaces/preview"
+    assert.deepEqual(requests.map(request => request.url()), [endpoint, endpoint])
     const saved = await submit("保存工作台", "/api/workspaces")
     const path = "/api/workspaces/" + saved.id
     const read = async () => (await page.request.get(origin + path)).json()
@@ -56,9 +60,11 @@ export default async function assistantEdit(page, origin) {
     await button("选择 验收测试库 · records").click()
     await editor.fill("修改标题")
     const saving = page.waitForResponse((r) => r.url() === origin + path && r.request().method() === "PUT")
-    await submit("发送", "/api/assistant/turns")
-    const target = turns.at(-1).continuation
-    assert.ok(target.objectRef)
+    void saving.catch(() => {})
+    const edited = await submit("发送", "/api/assistant/turns")
+    assert.ok(edited.blocks.some(block => block.kind === "draft"), JSON.stringify(edited.blocks))
+    assert.equal(turns.at(-1).focus.tableName, "records")
+    assert.equal(turns.at(-1).continuation, undefined)
     const updated = await (await saving).json()
     assert.equal(updated.id, saved.id)
     assert.equal(updated.revision, saved.revision + 1)
@@ -90,25 +96,19 @@ export default async function assistantEdit(page, origin) {
     assert.equal(turns.at(-1).continuation, undefined)
     const preview = page.getByRole("dialog", { name: "新工作台 · 客户目录" })
     await preview.waitFor()
-    assert.equal(requests.length, before)
-    await button("打开实时预览").click()
     await preview.getByRole("cell", { name: "示例客户" }).waitFor()
+    assert.deepEqual(requests.slice(before).map(request => request.url()), [endpoint])
     await button("返回原工作台").click()
     await heading("已修改的记录").waitFor()
     assert.equal(await editor.inputValue(), "另外创建客户目录")
     await submit("发送", "/api/assistant/turns")
-    await preview.waitFor()
-    const firstRead = requests.length
+    await preview.getByRole("cell", { name: "示例客户" }).waitFor()
+    const afterSave = page.waitForResponse(response => response.url() === endpoint && response.request().headers()["x-shuriva-page-info"] !== "total")
     const second = await submit("另存为新工作台", "/api/workspaces")
     await preview.getByText("已另存为新工作台。").waitFor()
     assert.notEqual(second.id, saved.id)
     assert.equal(second.document.title, "客户目录")
     assert.equal(second.document.queries.length, 1)
-    assert.ok(await button("打开实时预览").isVisible())
-    const endpoint = origin + "/api/workspaces/preview"
-    assert.ok(!requests.slice(firstRead).some(request => request.url() === endpoint))
-    const afterSave = page.waitForResponse(response => response.url() === endpoint && response.request().headers()["x-shuriva-page-info"] !== "total")
-    await button("打开实时预览").click()
     const previewRead = await afterSave
     assert.deepEqual(previewRead.request().postDataJSON().baseline, { id: second.id, revision: second.revision })
     await preview.getByRole("cell", { name: "示例客户" }).waitFor()
@@ -139,10 +139,19 @@ export default async function assistantEdit(page, origin) {
     await heading(saved.document.title).waitFor()
     await button("保存修改").click()
     await button("继续检查草稿").click()
-    assert.equal((await read()).document.title, "另一端保存的标题")
+    const remote = await read()
+    assert.equal(remote.document.title, "另一端保存的标题")
     await button("放弃修改").click()
     await heading("另一端保存的标题").waitFor()
-    await page.reload()
+    assert.equal(page.url(), previousUrl)
+    const pageErrors = []
+    page.on("pageerror", error => pageErrors.push(error.message))
+    const [loaded] = await Promise.all([
+        page.waitForResponse(r => r.url() === origin + path && r.request().method() === "GET"),
+        page.reload(),
+    ])
+    assert.ok(loaded.ok(), `Reload returned HTTP ${loaded.status()}`)
+    assert.deepEqual(await loaded.json(), remote)
     await heading("另一端保存的标题").waitFor()
     await cell("Alpha").waitFor()
     await cell("示例客户").waitFor()
@@ -162,5 +171,6 @@ export default async function assistantEdit(page, origin) {
     assert.equal(await button("放弃修改").count(), 0)
     assert.equal(await button("修改工作台标题").isEnabled(), true)
     assert.deepEqual(await read(), await sameChange.json())
+    assert.deepEqual(pageErrors, [])
     return { mixed: true, separate: true, conflict: true }
 }

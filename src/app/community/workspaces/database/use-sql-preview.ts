@@ -1,3 +1,4 @@
+import { queryOperation } from "@shared/schemas/workspace-query"
 import { useEffect, useEffectEvent, useRef, useState } from "react"
 import { useQueryClient } from "@tanstack/react-query"
 import { onWorkspaceResultsReset } from "../../queries"
@@ -62,7 +63,7 @@ function usePendingWrite(close: () => void) {
     return { approval, setApproval, state, setState, busy, setBusy, dismiss, review, setReview, notice, setNotice, closeReview }
 }
 
-export function useSqlPreview(host: Host, { datasourceId, sql }: { datasourceId: string; sql: string },
+export function useSqlPreview(host: Host, { datasourceId, sql, parameters }: Pick<WorkspaceQuery, "datasourceId" | "parameters"> & { sql: string },
     prior: WorkspaceQuery | false | undefined, close: () => void) {
     const [summary, setSummary] = useState<Description>()
     const [preview, setPreview] = useState<Preview>()
@@ -103,7 +104,7 @@ export function useSqlPreview(host: Host, { datasourceId, sql }: { datasourceId:
         setPreview(undefined)
         try {
             const request = session.current.generation
-            const result = await databaseApi.inspect(input)
+            const result = await databaseApi.inspect({ ...input, parameters })
             if (request !== session.current.generation) return
             setSummary(result)
             if (mode === "inspect") return
@@ -122,7 +123,8 @@ export function useSqlPreview(host: Host, { datasourceId, sql }: { datasourceId:
                 return
             }
             const query = querySchema.parse({
-                ...(prior || { id: createClientId() }), sql, datasourceId,
+                id: prior ? prior.id : createClientId(), operation: queryOperation, sql, parameters, identity: result.identity, annotations: result.annotations, datasourceId, limit: prior ? prior.limit : undefined,
+                ...(prior && sql === prior.sql && { inputs: prior.inputs, timeAxis: prior.timeAxis }),
                 table: result.table, fields: result.fields.map(f => f.name),
             })
             const data = await databaseApi.read(query)

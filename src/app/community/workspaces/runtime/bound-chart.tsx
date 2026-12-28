@@ -14,9 +14,9 @@ export default function BoundChart({ component, query, source, context, commitCh
     component: BlockConfig<"chart">; query: WorkspaceQuery; source?: string; context: QueryContext; commitChart?: (chart: BlockConfig<"chart">) => void
 }) {
     const pendingScript = useContext(TransformHost)?.candidate?.componentId === component.id
-    const timed = query.timeBucket?.as === component.xField
+    const timed = query.timeAxis?.as === component.xField
     const defaults = JSON.stringify(component.time)
-    const initial = defaultTime(component.time, query.timeBucket?.unit)
+    const initial = defaultTime(component.time, query.timeAxis?.unit)
     const [original, setOriginal] = useState(defaults)
     const [selection, changeTime] = useState<ChartViewTime>(initial)
     const [targetPoints, setTargetPoints] = useState<number>()

@@ -19,8 +19,15 @@ export function storeOrderWorkspace(datasourceId: string): WorkspaceDocument {
         title: "门店订单看板",
         description: "",
         queries: [{
-            id: "orders", datasourceId, table: "store_orders", fields: ["id", "store", "status"],
-            filters: [], orderBy: { field: "id", direction: "asc" }, limit: 20, offset: 0,
+            id: "orders",
+            datasourceId,
+            table: "store_orders",
+            fields: ["id", "store", "status"],
+            filters: [],
+            limit: 20,
+            offset: 0,
+            operation: { id: "data.query", version: 2 } as const,
+            sql: "SELECT id, store, status FROM store_orders ORDER BY id ASC",
         }],
         components: [
             { type: "count", id: "total", title: "订单总数", queryId: "orders", pageFilters },

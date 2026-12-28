@@ -28,8 +28,23 @@ async function setup(page, origin) {
     const saved = await post("/api/workspaces", {
         version: 2, title: "双来源稳定性",
         queries: [
-            { id: "records", datasourceId: first.id, table: "records", fields: ["id", "name", "status"] },
-            { id: "payments", datasourceId: second.id, table: "payments", fields: ["payment_id", "user_id", "state"] },
+            {
+                id: "records",
+                datasourceId: first.id,
+                table: "records",
+                fields: ["id", "name", "status"],
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT id, name, status FROM records",
+                identity: "id",
+            },
+            {
+                id: "payments",
+                datasourceId: second.id,
+                table: "payments",
+                fields: ["payment_id", "user_id", "state"],
+                operation: { id: "data.query", version: 2 },
+                sql: "SELECT payment_id, user_id, state FROM payments",
+            },
         ],
         components: [
             { id: "roster", queryId: "records", type: "table", title: "记录列表" },

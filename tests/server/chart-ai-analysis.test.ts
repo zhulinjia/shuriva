@@ -2,12 +2,12 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { validateRetainedValues } from "../../server/ai/chart-config.js"
-import { preflightEdit } from "../../server/ai/edit-preflight.js"
+import { preflightEdit } from "../../server/workspaces/editing/edit-preflight.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assistantInput, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
@@ -15,17 +15,23 @@ const id = randomUUID()
 const source = {
     getPublic: () => ({ id, name: "test", engine: "sqlite" as const }),
     isScopeCurrent: () => true,
-    describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+    prepareRead: fixturePrepareRead,
+    describe: async () => fixtureSchema({
+        warnings: [],
         tables: [{ name: "data", columns: [
             { name: "created", type: "DATETIME" }, { name: "amount", type: "INTEGER" }, { name: "user", type: "INTEGER" },
         ] }],
     }),
 }
 const query = {
-    id: "q", datasourceId: id, table: "data", fields: ["day", "total"],
-    timeBucket: { field: "created", as: "day", unit: "day" }, groupBy: ["day"],
-    aggregates: [{ field: "amount", fn: "sum", as: "total" }], orderBy: { field: "day", direction: "asc" },
+    id: "q",
+    datasourceId: id,
+    table: "data",
+    fields: ["day", "total"],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT DATE(created) AS day, SUM(amount) AS total FROM data GROUP BY DATE(created) ORDER BY day ASC",
+    timeAxis: { field: "created", as: "day", unit: "day" },
+    annotations: { measures: [{ field: "amount", fn: "sum", as: "total" }], dimensions: ["day"] },
 }
 const chart = {
     id: "trend", title: "销售", type: "chart", chartType: "line", queryId: "q", xField: "day", yField: "total",
@@ -104,9 +110,7 @@ test("comparison and date edits compose without disclosing saved thresholds or c
             return toolCall("propose_workspace", { mode: "operations", candidate: patch(changes, { range: { type: "rolling", unit: "day", count: 90 } }) })
         },
     }))
-    const [block] = await assistant.turn({ ...assistantInput(task), continuation: {
-        previousInstruction: "目标线 923,456.75，预警线 812,345.25",
-    } }, turnOptions)
+    const [block] = await assistant.turn(assistantInput(task), turnOptions)
     assert.ok(block?.kind === "draft")
     assert.deepEqual(block.document, { ...original, components: [
         { ...chart, analysis: { ...analysis, ...changes }, time: { ...chart.time, range: { type: "rolling", unit: "day", count: 90 } } },
@@ -127,7 +131,7 @@ test("replacements and copied views retain private values, partial and full clea
         const component = document.components[0]!
         assert.ok(component.type === "chart")
         component.analysis = { comparison: "previous" }
-        return document
+        return { ...document,queries:document.queries.map(({id})=>({id})) }
     })
     assert.deepEqual(replaced.components[0], { ...chart, analysis: { ...analysis, comparison: "previous" } })
     assert.match(describeVersionChanges(original, replaced).join(" "), /上一周期/)
@@ -156,12 +160,12 @@ test("new and edited thresholds follow the candidate while saved values stay bou
     const settings = { target: 1234.5, warning: -10.25, top: 10, share: true }
     const instruction = "显示销售前 10 天及占比，目标线设为 1,234.5，预警值为 -10.25"
     const document = { version: 2, title: "销售", queries: [query], components: [{ ...chart, analysis: settings }] }
-    const created = await scriptedDraft(source, { datasourceIds: [id], instruction }, "create", () => document, "data")
+    const created = await scriptedDraft(source, { datasourceIds: [id], instruction }, "create", () => ({...document,queries:[{id:query.id,datasourceId:id,sql:query.sql,timeAxis:query.timeAxis}]}), "data")
     assert.deepEqual(created, workspaceDocumentSchema.parse(document))
     const zero = await scriptedDraft(source, { ...task, instruction: "预警线改为 0" }, "operations", () => patch({ warning: 0 }))
     assert.deepEqual(zero.components[0], { ...chart, analysis: { ...analysis, warning: 0 } })
     const newMetric = workspaceDocumentSchema.parse({ ...original, queries: [{
-        ...query, aggregates: [{ field: "user", fn: "countDistinct", as: "total" }],
+        ...query, sql: query.sql.replace("SUM(amount)",'COUNT(DISTINCT "user")'), annotations:{...query.annotations, measures: [{field:"user",fn:"countDistinct",as:"total"}]},
     }] })
     const issue = validateRetainedValues(newMetric, original)
     assert.deepEqual(issue?.path, ["components", 0, "analysis", "target"])
@@ -185,7 +189,7 @@ test("analysis patches reject invalid limits, incompatible marks and non-additiv
     }
     for (const fn of ["avg", "countDistinct"]) {
         const nonAdditive = workspaceDocumentSchema.parse({ ...original, queries: [{
-            ...query, aggregates: [{ field: "amount", as: "total", fn }],
+            ...query, sql:query.sql.replace("SUM(amount)",fn === "countDistinct" ? "COUNT(DISTINCT amount)" : fn.toUpperCase()+"(amount)"),annotations:{...query.annotations,measures:[{field:"amount",as:"total",fn}]},
         }] })
         for (const settings of [{ cumulative: true }, { share: true }]) {
             assert.ok(!accepted(nonAdditive, settings))

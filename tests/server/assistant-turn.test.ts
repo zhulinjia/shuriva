@@ -1,11 +1,10 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { assistantTurnSchema } from "../../shared/schemas/assistant-turn.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { ServiceError } from "../../server/errors.js"
-import { assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { fixturePrepareRead, fixtureSchema, assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const table = "源_" + randomUUID()
@@ -13,30 +12,57 @@ const field = "结构_" + randomUUID()
 const task = { instruction: "对照说明，再帮我做一个可筛选的列表", datasourceIds: [id] }
 const source = {
     getPublic: () => ({ id, engine: "sqlite" as const, name: "虚构来源" }),
-    describe: async () => ({
+    describe: async () => fixtureSchema({
         tables: [{ name: table, columns: [{ name: field, type: "TEXT" }] }],
-        preferences: emptyDatasourcePreferences(), warnings: [],
+        warnings: [],
     }),
+    prepareRead: fixturePrepareRead,
     isScopeCurrent: () => true,
 }
 const document = {
-    version: 2, title: "演示", queries: [{ id: "q", datasourceId: id, table, fields: [field] }],
+    version: 2, title: "演示", queries: [{ id: "q", datasourceId: id, sql: `SELECT "${field}" FROM "${table}"` }],
     components: [{ type: "table", id: "view", title: "示例", queryId: "q",
         controls: [{ id: "filter", field, label: "检索", operator: "eq", valueType: "text" }] }],
 }
 const inspect = toolCall("describe_dataset", { sourceId: id, tableName: table })
 const propose = toolCall("propose_workspace", { candidate: document, mode: "create" })
 
+test("the first directory is scoped to authorized tables, without columns or a biased subset for large catalogs", async () => {
+    for (const size of [2, 64, 65]) {
+        const tables = Array.from({ length: size }, (_, i) => ({
+            name: "entity_" + i, columns: [{ name: field, type: "TEXT" }], description: "说明".repeat(90),
+        }))
+        const schema = fixtureSchema({ tables, warnings: [] })
+        tables.push({ name: "never_exposed", columns: [{ name: "private", type: "TEXT" }], description: "private" })
+        const assistant = new WorkspaceAssistant({ ...source, describe: async () => schema }, () => ({
+            async request(context, { tools }) {
+                assert.ok(tools.list_datasets && tools.describe_dataset && tools.list_workspace_capabilities)
+                const { directory } = context as { directory?: { sourceId: string; tables: { tableName: string }[] }[] }
+                assert.equal(directory?.[0]?.tables.length, size <= 64 ? size : undefined)
+                if (directory) {
+                    assert.equal(directory[0]!.sourceId, id)
+                    assert.ok(Buffer.byteLength(JSON.stringify({ directory })) <= 4096)
+                }
+                const wire = JSON.stringify(context)
+                assert.ok(!wire.includes(field) && !wire.includes("never_exposed"))
+                return { kind: "finish", blocks: [{ kind: "question", text: "请选择范围。" }] }
+            },
+        }))
+        assertClarification(await assistant.turn(assistantInput(task), turnOptions))
+    }
+})
+
 test("one turn composes tool evidence, text and a validated v2 preview for an unfamiliar schema", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
         async request(context) {
             const { results } = context as MockContext
             const wire = JSON.stringify(context)
-            assert.equal(wire.includes(table), results.length >= 1)
+            assert.ok(wire.includes(table))
+            assert.equal(Object.hasOwn(context as object, "directory"), !results.length)
             assert.equal(wire.includes(field), results.length >= 2)
             if (!results.length) return toolCall("list_datasets", {})
             if (results.length === 1) return inspect
-            if (results.length === 2) return propose
+            if (results.length === 2) return toolCall("propose_workspace", { candidate: document, mode: "create", followUp: true })
             return { kind: "finish", blocks: [
                 { kind: "text", text: "字段为文本。", refs: ["r2"] }, { kind: "evidence", ref: "r2" },
                 { kind: "draft", ref: "r3" },
@@ -55,6 +81,7 @@ test("empty scope stops all instructions before model selection or source access
     const assistant = new WorkspaceAssistant({
         getPublic() { throw Error("unexpected source access") },
         async describe() { throw Error("unexpected metadata access") },
+        prepareRead: fixturePrepareRead,
         isScopeCurrent: () => true,
     }, () => { throw Error("unexpected model selection") })
     for (const instruction of ["创建一个订单管理工作台", "介绍功能", "有哪些表？"]) {
@@ -71,8 +98,8 @@ test("a scoped question can end without a document", async () => {
     }))
     const result = await assistant.turn(assistantInput(task), turnOptions)
     const first = result[0]
-    assert.ok(first?.kind === "question" && first.choicesRef)
-    assert.deepEqual(result, [{ kind: "question", text: "请选择统计范围。", options: [], choicesRef: first.choicesRef }])
+    assert.ok(first?.kind === "question" && !first.choicesRef)
+    assert.deepEqual(result, [{ kind: "question", modelText: true, text: "请选择统计范围。", options: [] }])
 })
 
 test("no client intent, tool result, or role injection and no forged or unobserved bindings", async () => {

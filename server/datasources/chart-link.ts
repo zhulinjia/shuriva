@@ -12,7 +12,7 @@ import { resolveQueryTable } from "./query-binding.js"
 function bucketRange(value: unknown, chart: ChartQueryParams | undefined, engine: Datasource["engine"], now: Date,
     query: WorkspaceQuery, tables: readonly TableInfo[]) {
     const window = chart && chartWindow(chart, now, { query, tables })
-    const unit = window?.unit ?? chart?.unit ?? query.timeBucket?.unit ?? "day"
+    const unit = window?.unit ?? chart?.unit ?? query.timeAxis?.unit ?? "day"
     const clock = isClockUnit(unit)
     if (typeof value !== "string" || (clock && !/^\d{4}-\d\d-\d\d (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(value))) {
         invalidParams("请选择有效的时间分组。")
@@ -51,18 +51,27 @@ export function resolveChartLink(
     if (!parsed.success || !params.success || params.data.controls !== undefined) invalidParams("图表选点参数无效。")
     const query = parsed.data
     const { value, chart: window } = params.data
-    if (query.table !== target.table || query.datasourceId !== target.datasourceId || query.sql || target.sql || query.lookup || target.lookup ||
-        query.groupBy?.length !== 1 || query.having?.length || (window && !query.timeBucket)) {
+    if (query.table !== target.table || query.datasourceId !== target.datasourceId || query.api || target.api ||
+        (window && !query.timeAxis)) {
         invalidParams("图表选点需要同一数据源同一张表的单维度分组。")
     }
-    const { inputTable } = resolveQueryTable(query, tables, source.engine)
+    const { dataset } = resolveQueryTable(query, tables, source.engine)
+    const group = dataset?.grouping
+    if (!group || group.calendar !== !!query.timeAxis ||
+        (query.timeAxis && (group.output !== query.timeAxis.as || group.field !== query.timeAxis.field))) {
+        invalidParams("图表选点需要单表直接分组或已绑定的日期分组，不支持子查询、HAVING 和 LIMIT。")
+    }
     const rules = table?.where?.groups.reduce((count, group) => count + group.rules.length, 0) ?? 0
     const count = target.filters.length + (window?.range || link.period ? 2 : 0) + rules + Number(!!table?.search)
-        + query.filters.length + (query.timeBucket ? 2 : 1) + Number(!!keyed)
+        + query.filters.length + (query.timeAxis ? 2 : 1) + Number(!!keyed)
     if (count > WORKSPACE_QUERY_FILTER_LIMIT) invalidParams("图表选点、固定条件和筛选合计超出限制，请减少条件。")
-    const field = query.timeBucket?.field ?? query.groupBy[0]!
-    const column = inputTable.columns.find((item) => item.name === field)
+    const column = tables.find(t => t.name === query.table)?.columns.find(item => item.name === group.field)
     if (!column) invalidParams("图表选点字段不可用。")
-    const range = query.timeBucket ? bucketRange(value, window, source.engine, now, query, tables) : undefined
-    return { filters: query.filters, column, value, range }
+    const filters = query.filters.map(filter => {
+        if (query.inputs?.includes(filter.field)) return filter
+        if (group.calendar || filter.field !== group.output) invalidParams("无法将图表结果筛选还原为明细条件。")
+        return { ...filter, field: group.field }
+    })
+    const range = query.timeAxis ? bucketRange(value, window, source.engine, now, query, tables) : undefined
+    return { filters, column, value, range, predicate: group.predicate }
 }

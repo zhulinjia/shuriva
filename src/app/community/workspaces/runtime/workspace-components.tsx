@@ -17,12 +17,13 @@ import { CloseOnEdit } from "@/components/workspace-blocks/shared/edit-target"
 import { type WorkspaceDocument, type WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import { blockRegistry } from "@/components/workspace-blocks/registry"
 import { WorkspaceFilterControls } from "@/components/workspace-blocks/shared/filter-controls"
-import type { Controls } from "@/components/workspace-blocks/shared/control-values"
+import { pageControlDictionaries, type Controls } from "@/components/workspace-blocks/shared/control-values"
 import { workspaceCells } from "../workspace-grid"
 import { currentTableState, transition, type RowSelection, type TableState as State, type WorkspaceState } from "./workspace-events"
 import { BoundTable } from "./bound-table"
 import { StandaloneRecord } from "../database/record-actions"
 import { appliedPageFilters } from "./workspace-filter-state"
+import { PageFilterOutputContext, type PageFilterOutputs } from "./page-filter-outputs"
 import { BoundCount, BoundQuery } from "./bound-query"
 
 const OwnedPanel = lazy(() => import("./owned-panel"))
@@ -90,6 +91,7 @@ export function LiveWorkspaceComponents({
     commitBlock?: CommitBlock
 }) {
     const { bindings, applied, filtersById, tableStates, updateTableState, applyFilters } = useWorkspacePage(document, saved, versionScope)
+    const [pageOutputs, setPageOutputs] = useState<PageFilterOutputs>(() => new Map())
     // Assistant state changes replace the save handler, but don't change the rendered table.
     // Keep the latest handler for user actions and still propagate editing availability.
     const saveBlock = useEventCallback((block: Parameters<CommitBlock>[0]) => commitBlock?.(block))
@@ -130,11 +132,12 @@ export function LiveWorkspaceComponents({
     return (
         <WorkspaceDayContext value={serverToday}>
         <EditTargetContext value={versionScope ? undefined : editTarget}>
+        <PageFilterOutputContext value={setPageOutputs}>
         <div className="@container/blocks grid min-w-0 grid-cols-12 gap-4 pt-4 max-[880px]:pt-2">
             {bindings.controls.length > 0 && <section aria-label="页面筛选"
                 className="col-span-full min-w-0 rounded-lg border bg-card">
                 <WorkspaceFilterControls controls={bindings.controls} applied={applied} page controlKeys={bindings.filterKeys}
-                    onApply={applyFilters} />
+                    dictionaries={pageControlDictionaries(document, bindings.hidden, pageOutputs)} onApply={applyFilters} />
             </section>}
             <WorkspaceSections cells={workspaceCells(document)}>{({ component, span }) => {
                 const related = bindings.linkedTables.get(component.id)?.children
@@ -144,6 +147,7 @@ export function LiveWorkspaceComponents({
                 </div>
             }}</WorkspaceSections>
         </div>
+        </PageFilterOutputContext>
         </EditTargetContext>
         </WorkspaceDayContext>
     )

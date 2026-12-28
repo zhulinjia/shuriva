@@ -1,17 +1,24 @@
 import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
 import type { SourceAccess } from "../../../shared/schemas/source-access.js"
-import { allowField, physicalTable, policyTable, rowPredicate } from "../access-policy.js"
+import { allowField, physicalTable, policyTable } from "../access-policy.js"
 import type { QueryParameter, TableInfo } from "../contracts.js"
 import { queryDialect } from "../dialects/sql.js"
 import type { QueryRelation } from "../query-relations.js"
-import { direction, expression, type Expression } from "./expression.js"
-import { identifier, list, literal, node, parseStatement, reject, type Node } from "./syntax.js"
+import { expression, type Expression } from "./expression.js"
+import { identifier, list, node, parseRead, reject, type Node } from "./syntax.js"
+import { columnName, dateBucketField, describeOutput, limitClause, outputReference, sortOutputs, type Output } from "./projection.js"
 
 type Field = Omit<Expression, "sql"> & { name: string }
 type Dataset = { sql: string; fields: Field[]; base: string; referenced?: boolean }
 type Reference = { table: string; field: string }
-type Order = { field: string; direction: "asc" | "desc" }
 type Binding = { alias: string; fields: Field[] }
+type Bind = (value: QueryParameter) => string
+type Input = {
+    table: string
+    parentBind?: Bind
+    predicate?: (bind: Bind) => string
+    bucket?: { field: string; as: string; expression: string | ((bind: Bind) => string) }
+}
 type Context = {
     tables: readonly TableInfo[]
     relations: readonly QueryRelation[]
@@ -20,11 +27,23 @@ type Context = {
     used: Map<string, Set<string>>
     mappings: Set<string>
     parameters: QueryParameter[]
-    access?: SourceAccess
+    named: Record<string, QueryParameter>
+    placeholders: Set<string>
+    input?: Input
+    scans: number
     cost: number
+    calendarBytes: number
+    calendarBindings: number
 }
 
-function mappedJoin(conditions: unknown, resolve: (item: Node) => Expression, alias: string, context: Context) {
+function nameKey(name: string, engine: DatasourceEngine) {
+    return engine === "sqlite" || engine === "file"
+        ? name.replace(/[A-Z]/g, letter => letter.toLowerCase())
+        : name.toLowerCase()
+}
+
+function mappedJoin(conditions: unknown, resolve: (item: Node) => Expression, expr: (item: unknown) => Expression,
+    alias: string, context: Context) {
     const pairs: { left: Reference; right: Reference }[] = []
     let priorAlias: string | undefined
     function visit(input: unknown): string {
@@ -33,7 +52,12 @@ function mappedJoin(conditions: unknown, resolve: (item: Node) => Expression, al
         if (value.operator === "AND") return visit(value.left) + " AND " + visit(value.right)
         const a = node(value.left)
         const b = node(value.right)
-        if (value.operator !== "=" || !a.table || !b.table || (a.table === alias) === (b.table === alias)) reject()
+        if (a.type === "column_ref" && a.table && ["single_quote_string", "number", "bool", "null", "param"].includes(String(b.type))) {
+            return expr(value).sql
+        }
+        if (value.operator !== "=" || !a.table || !b.table || (a.table === alias) === (b.table === alias)) {
+            reject("JOIN 的 ON 子句需要明确两侧表别名和已确认的关联键。")
+        }
         const prior = identifier(a.table === alias ? b.table : a.table)
         if (priorAlias && priorAlias !== prior) reject()
         priorAlias = prior
@@ -55,7 +79,7 @@ function matchRelation(context: Context, pairs: { left: Reference; right: Refere
             const right = reverse ? pair.left : pair.right
             return left.table === r.fromTable && left.field === from && right.table === r.toTable && right.field === to
         }))))
-    if (!relation?.id) reject("JOIN 需要同一数据源内已确认的完整关联。")
+    if (!pairs.length || !relation?.id) reject("JOIN 需要同一数据源内已确认的完整关联。")
     context.mappings.add(relation.id)
 }
 
@@ -68,10 +92,10 @@ function bindSources(refs: unknown, context: Context, ctes: Map<string, Dataset>
     }
     const bindings: Binding[] = []
     let base = ""
+    let direct = true
     const resolve = (item: Node): Expression => {
-        node(item, "type table column parentheses")
-        if (item.type !== "column_ref") reject()
-        const name = identifier(item.column)
+        const name = columnName(item, context.engine)
+        if (!name) reject("需要明确引用字段。")
         const sources = bindings.filter(b => (!item.table || item.table === b.alias) && b.fields.some(f => f.name === name))
         if (sources.length !== 1) reject("引用了不可用或不唯一的字段，请核对字段和表别名。")
         const source = sources[0]!
@@ -79,10 +103,36 @@ function bindSources(refs: unknown, context: Context, ctes: Map<string, Dataset>
         if (field.origin) context.used.get(field.origin.table)!.add(field.origin.field)
         return { sql: quote(source.alias) + "." + quote(name), type: field.type, origin: field.origin }
     }
-    const expr = (item: unknown) => expression(item, {
-        resolve,
-        bind,
+    const functions = context.engine === "postgresql" ? new Map<string, Expression>() : undefined
+    const expr = (item: unknown, output?: Output[], onScan?: Bind): Expression => expression(item, {
+        engine: context.engine,
+        functions: onScan || output ? undefined : functions,
+        resolve(value) {
+            if (output && !value.table) {
+                const name = columnName(value, context.engine)
+                const field = output.find(f => f.name === name)
+                if (field) {
+                    if (!bindings.some(b => b.fields.some(f => f.name === name))) return { sql: quote(field.name), type: field.type }
+                    // A column absent from an AI projection can be present in the
+                    // complete catalog. Never silently rebind an aggregate alias.
+                    const physical = resolve(value)
+                    if (physical.sql !== field.sql) reject("HAVING 中字段与输出别名重名，请明确使用聚合表达式或限定表名。")
+                    return physical
+                }
+            }
+            const source = resolve(value)
+            if (!onScan) return source
+            if (!source.origin || source.origin.table !== base || bindings.length !== 1 || !direct) reject()
+            return { ...source, sql: quote(source.origin.field) }
+        },
+        bind: onScan ?? bind,
+        parameter(name) {
+            if (!Object.hasOwn(context.named, name)) reject("SQL 占位符缺少参数，请在 parameters 提供所有命名参数。")
+            context.placeholders.add(name)
+            return context.named[name]!
+        },
         subquery(value, operand) {
+            if (onScan) reject()
             const result = nested(value)
             const left = operand.origin
             const right = result.fields[0]?.origin
@@ -91,13 +141,14 @@ function bindSources(refs: unknown, context: Context, ctes: Map<string, Dataset>
             return { sql: result.sql, type: result.fields[0]!.type }
         },
     })
-    const from = list(refs, 5).map((input, index) => {
+    const from = list(refs, 8).map((input, index) => {
         const ref = node(input, "table as expr join on")
         const alias = identifier(ref.as ?? ref.table)
-        if (bindings.some(b => b.alias.toLowerCase() === alias.toLowerCase())) reject("表别名重复。")
+        if (bindings.some(b => nameKey(b.alias, context.engine) === nameKey(alias, context.engine))) reject("表别名重复。")
         let sql: string
         const derived = ref.expr ? nested(ref.expr) : ctes.get(identifier(ref.table))
         if (derived) {
+            direct = false
             base ||= derived.base
             derived.referenced = true
             sql = "(" + derived.sql + ")"
@@ -107,106 +158,188 @@ function bindSources(refs: unknown, context: Context, ctes: Map<string, Dataset>
             if (!table) reject("表不在当前数据源的可用范围。")
             base ||= table.name
             if (!context.used.has(table.name)) context.used.set(table.name, new Set())
-            sql = physicalTable(context.engine, context.qualifier, table, context.access)
-            const condition = rowPredicate(context.access, table, context.engine, bind)
-            if (condition) sql = "(SELECT * FROM " + sql + " WHERE " + condition + ")"
+            sql = physicalTable(context.engine, context.qualifier, table)
+            if (context.input && context.input.table === table.name) {
+                ++context.scans
+                // Only server-validated component inputs can bind here. Collect the actual projection before emitting SQL.
+                const condition = context.input.predicate?.(bind)
+                if (condition) sql = "(SELECT \0projection\0 FROM " + sql + " WHERE " + condition + ")"
+            }
             bindings.push({ alias, fields: table.columns.map(({ name, type }) => ({ name, type, origin: { table: table.name, field: name } })) })
         }
         sql += " AS " + quote(alias)
         if (!index && !ref.join && !ref.on) return sql
         if (ref.join !== "LEFT JOIN" && ref.join !== "INNER JOIN") reject("请使用有明确关联条件的 INNER JOIN 或 LEFT JOIN。")
-        return ref.join + " " + sql + " ON " + mappedJoin(ref.on, resolve, alias, context)
+        return ref.join + " " + sql + " ON " + mappedJoin(ref.on, resolve, expr, alias, context)
     }).join(" ")
-    return { base, from, resolve, expr }
+    return { base, from, resolve, expr, bind, direct: direct && bindings.length === 1, bindings }
 }
 
-function select(input: unknown, context: Context, inherited: Map<string, Dataset>, depth: number): Dataset & { order: Order[] } {
+function distinctFlag(input: unknown) {
+    const flag = input && typeof input === "object" ? node(input, "type").type : input
+    if (flag && flag !== "DISTINCT") reject("仅支持 SELECT 或 SELECT DISTINCT。")
+    return !!flag
+}
+
+function select(input: unknown, context: Context, inherited: Map<string, Dataset>, depth: number) {
     if (depth > 5 || ++context.cost > 16) reject("查询复杂度过高。")
     const statement = node(input, "type with distinct columns into from where groupby having orderby limit _next set_op")
-    if (statement.type !== "select" || (statement.distinct && statement.distinct !== "DISTINCT")) reject("查询只允许单条只读 SELECT。")
+    if (statement.type !== "select") reject("查询只允许单条只读 SELECT。")
     if (statement.into && Object.values(node(statement.into)).some(v => v != null)) reject()
-    const { quote } = queryDialect(context.engine)
+    const { engine } = context
+    const { quote, page } = queryDialect(engine)
+    const distinct = distinctFlag(statement.distinct)
     const ctes = new Map(inherited)
-    const nested = (value: unknown) => select(node(value, "ast tableList columnList parentheses").ast, context, ctes, depth + 1)
+    const nested = (value: unknown): Dataset => {
+        const inner = node(value)
+        return select(inner.type === "select" ? inner : node(value, "ast tableList columnList parentheses").ast, context, ctes, depth + 1)
+    }
     for (const item of statement.with ? list(statement.with, 5) : []) {
         const definition = node(item, "name stmt")
         const name = identifier(node(definition.name).value)
-        if (ctes.has(name) || context.tables.some(t => t.name.toLowerCase() === name.toLowerCase())) reject("临时结果名称不能与已有表名重复。")
+        if (ctes.has(name) || context.tables.some(t => nameKey(t.name, engine) === nameKey(name, engine))) reject("临时结果名称不能与已有表名重复。")
         ctes.set(name, nested(definition.stmt))
     }
-    const { base, from, resolve, expr } = bindSources(statement.from, context, ctes, nested)
-    const fields: Field[] = []
+    const { base, from, resolve, expr, bind, direct, bindings } = bindSources(statement.from, context, ctes, nested)
+    const fields: Output[] = []
+    const bucket = depth === 0 ? context.input?.bucket : undefined
     const columns = list(statement.columns).map(input => {
-        const column = node(input, "expr as")
+        const column = node(input, "type expr as")
+        if (column.type && column.type !== "expr") reject()
         const raw = node(column.expr)
-        const name = identifier(column.as ?? raw.column)
-        if (fields.some(f => f.name.toLowerCase() === name.toLowerCase()) ||
-            (context.engine === "postgresql" && Buffer.byteLength(name) > 63)) reject("结果列需要互不重复且长度有效的别名。")
-        const { sql, type, origin } = expr(raw)
-        fields.push({ name, type: type || "text", origin })
-        return sql + " AS " + quote(name)
+        const output = column.as ?? columnName(raw, engine)
+        if (!output) reject("请用 AS 为统计或计算表达式指定唯一的输出名称。")
+        const name = identifier(output)
+        if (fields.some(f => nameKey(f.name, engine) === nameKey(name, engine)) ||
+            (engine === "postgresql" && Buffer.byteLength(name) > 63)) reject("结果列需要互不重复且长度有效的别名。")
+        const field = expr(raw)
+        if (bucket?.as === name) {
+            if (!direct || dateBucketField(raw, engine) !== bucket.field) reject("时间轴应绑定单表的 DATE(时间字段) 输出。")
+            // A trusted, server-generated calendar can contain one bound label
+            // and multiple interval endpoints per slot. The SQL input and its
+            // own bound expressions keep their independent complexity limits.
+            const before = context.parameters.length
+            field.sql = typeof bucket.expression === "string" ? bucket.expression : bucket.expression(bind)
+            context.calendarBindings = context.parameters.length - before
+            context.calendarBytes = field.sql.length
+        }
+        fields.push({ ...field, name, raw })
+        return field.sql + " AS " + quote(name)
     })
-    let sql = "SELECT " + (statement.distinct ? "DISTINCT " : "") + columns.join(", ") + " FROM " + from
+    let sql = "SELECT " + (distinct ? "DISTINCT " : "") + columns.join(", ") + " FROM " + from
     if (statement.where) sql += " WHERE " + expr(statement.where).sql
+    const grouped = new Set<string>()
+    const groups = statement.groupby ? list(node(statement.groupby).columns, 16) : []
     if (statement.groupby) {
         const group = node(statement.groupby, "columns modifiers")
         if (group.modifiers && list(group.modifiers).some(Boolean)) reject()
-        sql += " GROUP BY " + list(group.columns, 16).map(col => expr(col).sql).join(", ")
+        sql += " GROUP BY " + groups.map(col => {
+            const item = node(col)
+            const ref = columnName(item, engine)
+            let output = outputReference(item, fields, engine)
+            if (ref && bindings.some(b => b.fields.some(f => f.name === ref))) {
+                const source = resolve(item)
+                if (output && output.sql !== source.sql) reject("GROUP BY 中字段与输出别名重名，请限定表名或使用列序号。")
+                output = fields.find(f => f.sql === source.sql)
+                if (!output) return source.sql
+            }
+            if (!output) return expr(item).sql
+            grouped.add(output.name)
+            return String(fields.indexOf(output) + 1)
+        }).join(", ")
     }
-    if (statement.having) sql += " HAVING " + expr(statement.having).sql
-    const order: Order[] = (statement.orderby ? list(statement.orderby, 8) : []).map(part => {
-        const sort = node(part, "expr type")
-        const column = node(sort.expr, "type table column")
-        if (column.type !== "column_ref") reject("请按输出字段或别名排序。")
-        const field = identifier(column.column)
-        const output = fields.find(f => f.name === field)
-        if (!output || (column.table && output.origin !== resolve(column).origin)) reject("请按输出字段或别名排序。")
-        return { field, direction: direction(sort.type) === "DESC" ? "desc" : "asc" }
-    })
-    if (order.length && (depth || statement.limit)) sql += " ORDER BY " + order.map(o => quote(o.field) + " " + o.direction).join(", ")
-    if (statement.limit) {
-        const limit = node(statement.limit, "value seperator")
-        const count = literal(list(limit.value, 1)[0])
-        if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 10000) reject("LIMIT 需为 1 至 10000，分页由工作台处理。")
-        sql += " LIMIT " + count
+    if (bucket && (!grouped.has(bucket.as) || groups.length !== grouped.size ||
+        fields.some(f => grouped.has(f.name) && f.name !== bucket.as && !f.origin))) {
+        reject("时间轴需要与单个 DATE 分组表达式和别名一致，其他分组需直接引用输出字段。")
     }
+    if (statement.having) sql += " HAVING " + expr(statement.having, engine === "postgresql" ? undefined : fields).sql
+    const order = sortOutputs(statement.orderby, fields, engine, resolve)
+    if (order.length) sql += " ORDER BY " + order.map(o => quote(o.field) + " " + o.direction).join(", ")
+    const limit = limitClause(statement.limit)
+    if (limit) sql += " " + page(limit.count, limit.offset)
     if (statement._next) {
-        if (order.length || statement.limit || (statement.set_op !== "union" && statement.set_op !== "union all")) reject()
-        const next = select(statement._next, context, ctes, depth + 1)
-        if (next.order.length || node(statement._next).limit || next.fields.length !== fields.length ||
+        if (order.length || limit || (statement.set_op !== "union" && statement.set_op !== "union all")) reject()
+        const next: Dataset = select(statement._next, context, ctes, depth + 1)
+        if (node(statement._next).orderby || limitClause(node(statement._next).limit) || next.fields.length !== fields.length ||
             fields.some((f, i) => f.type.toLowerCase() !== next.fields[i]!.type.toLowerCase())) reject("UNION 列数和类型需要一致，请对合并结果排序。")
         sql += " " + statement.set_op.toUpperCase() + " " + next.sql
         fields.forEach(f => { delete f.origin })
     }
-    if (sql.length > 65536) reject()
+    if (sql.length > 65536 + (depth === 0 ? context.calendarBytes : 0)) reject()
     for (const [name, value] of ctes) if (!inherited.has(name) && !value.referenced) reject("存在未引用的临时结果。")
-    return { sql, fields, order, base }
+    const annotations = statement._next ? undefined : describeOutput(fields, grouped, distinct, engine)
+    const simple = direct && !statement.with && !statement._next && !distinct && !statement.groupby && !statement.having &&
+        fields.every(field => field.origin) && context.cost === 1
+    // A chart may replay a group on a separate scan only when a single physical
+    // dimension and all row predicates survive unchanged. Rebuild the WHERE via
+    // the expression visitor so aliases and bound values belong to the target.
+    const key = depth === 0 && direct && context.cost === 1 && groups.length === 1 && !statement.having &&
+        !statement._next && !limit && !distinct ? fields.find(field => grouped.has(field.name)) : undefined
+    const physical = key?.origin?.field ?? (key && dateBucketField(key.raw, engine))
+    const predicate = statement.where ? (bind: Bind) => expr(statement.where, undefined, bind).sql : undefined
+    const grouping = key && physical ? {
+        output: key.name, field: physical, calendar: !key.origin, predicate,
+    } : undefined
+    const inspection = depth === 0 && direct && context.cost === 1 && !distinct && !limit && !statement.groupby &&
+        !statement.having && !statement._next && (simple || annotations?.measures?.length === fields.length) ? { predicate } : undefined
+    return { sql, fields, order, base, simple, annotations, grouping, inspection }
 }
 
 export function compileDataset(text: string, tables: readonly TableInfo[], engine: DatasourceEngine,
-    relations: readonly QueryRelation[] = [], qualifier = "", access?: SourceAccess) {
+    relations: readonly QueryRelation[] = [], qualifier = "", access?: SourceAccess,
+    parametersByName: Record<string, QueryParameter> = {}, input?: Input) {
     const dialect = queryDialect(engine)
-    const context: Context = { engine, tables, relations, qualifier, access, parameters: [], used: new Map(), mappings: new Set(), cost: 0 }
-    const result = select(parseStatement(text), context, new Map(), 0)
+    const context: Context = { engine, tables, relations, qualifier, named: parametersByName, input, scans: 0,
+        parameters: [], placeholders: new Set(), used: new Map(), mappings: new Set(), cost: 0, calendarBytes: 0, calendarBindings: 0 }
+    const result = select(parseRead(text, engine), context, new Map(), 0)
+    if (Object.keys(parametersByName).some(key => !context.placeholders.has(key))) reject("parameters 包含未引用的参数，请核对 SQL 占位符。")
     if (access) for (const [name, fields] of context.used) {
         const rule = policyTable(access, name)
-        for (const field of fields) allowField(rule, field, "sql")
+        for (const field of fields) allowField(rule, field)
+    }
+    if ((input?.predicate || input?.bucket) && (context.scans !== 1 || result.base !== input.table)) {
+        reject("组件输入必须绑定到唯一且明确的基表引用。")
     }
     const parameters: QueryParameter[] = []
-    // Inline derived tables in SQL order, including CTEs used more than once.
+    const positions = engine === "postgresql" ? new Map<string, string>() : undefined
+    // Bind in output SQL order, even when a derived table occurs more than once.
     const sql = result.sql.split("\0").map((fragment, index) => {
         if (index % 2 === 0) return fragment
-        if (parameters.length >= 500) reject()
-        const value = context.parameters[Number(fragment)]!
+        if (fragment === "projection") {
+            const fields = context.used.get(input!.table)!
+            return fields.size ? Array.from(fields, dialect.quote).join(", ") : "1 AS " + dialect.quote("row_value")
+        }
+        const prior = positions?.get(fragment)
+        if (prior) return prior
+        if (parameters.length >= 500 + context.calendarBindings || !/^\d+$/.test(fragment)) reject()
+        const value = context.parameters[Number(fragment)]
+        if (value === undefined || (typeof value === "number" && (!Number.isFinite(value) ||
+            (Number.isInteger(value) && !Number.isSafeInteger(value))))) reject("SQL 参数超出类型范围，大整数请用精确文本传入。")
         parameters.push(typeof value === "boolean" && (engine === "sqlite" || engine === "file") ? Number(value) : value)
-        return dialect.parameter(parameters.length)
+        const position = input?.parentBind ? input.parentBind(value) : dialect.parameter(parameters.length)
+        positions?.set(fragment, position)
+        return position
     }).join("")
     const name = result.base
-    if (!name) reject()
+    const base = tables.find(t => t.name === name)
+    if (!base) reject()
+    const keys = base.columns.filter(column => column.primaryKeyPosition)
+    const key = keys.length === 1 && keys[0]?.primaryKeyPosition === 1 && keys[0]?.nullable !== true && base.kind !== "view" ? keys[0] : undefined
+    const primary = result.simple && key && result.fields.find(f => f.origin?.field === key.name)
+    const identity = primary && key ? { table: name, field: key.name, output: primary.name } : undefined
     const table: TableInfo = { name, columns: result.fields.map(({ name, type, origin }) => {
         const source = origin && tables.find(t => t.name === origin.table)?.columns.find(c => c.name === origin.field)
-        return { name, type, nullable: true, ...(source?.type === type && source.unsigned && { unsigned: true as const }) }
+        const details = source && source.type === type ? source : undefined
+        return { name, type: type || "text", nullable: result.simple ? details?.nullable ?? true : true,
+            ...(identity?.output === name && { primaryKeyPosition: 1, nullable: false }),
+            ...(details?.unsigned && { unsigned: true as const }),
+            ...(details?.precision != null && { precision: details.precision }),
+            ...(details?.scale != null && { scale: details.scale }),
+            ...(details?.maxLength != null && { maxLength: details.maxLength }),
+            ...(details?.enumValues && { enumValues: details.enumValues }),
+        }
     }) }
     const origins = new Map(result.fields.map(f => [f.name, f.origin]))
-    return { sql, parameters, table, order: result.order, dependencies: context.used, relations: context.mappings, origins }
+    return { sql, parameters, table, identity, annotations: result.annotations, grouping: result.grouping, inspection: result.inspection, order: result.order,
+        dependencies: context.used, relations: context.mappings, origins }
 }

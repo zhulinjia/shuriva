@@ -1,7 +1,7 @@
 import type { ValueFormat } from "@shared/schemas/workspace-blocks/value-format"
 import { displayValue } from "./display-value.js"
 import { parseISO } from "date-fns/parseISO"
-import type { TableFormatOptions } from "@shared/schemas/workspace-blocks/table-format"
+import { currencyDisplay, displayScales, type TableFormatOptions } from "@shared/schemas/workspace-blocks/table-format"
 
 import { decimal } from "@shared/decimal"
 export { decimal }
@@ -17,17 +17,17 @@ export function compareNumbers(a: unknown, b: unknown) {
     return diff > 0n ? 1 : diff < 0n ? -1 : 0
 }
 
-const symbols = { CNY: "¥", USD: "$", EUR: "€", GBP: "£", JPY: "JP¥", HKD: "HK$" }
-
 export function formatNumber(value: unknown, options: TableFormatOptions) {
     const decimalValue = decimal(value)
     if (!decimalValue) return
-    const { format, currency = "CNY", scale } = options
+    const { format, scale } = options
+    const currency = format === "currency" ? currencyDisplay(options) : undefined
     const percentage = format === "percent" || format === "progress"
+    const unit = displayScales[scale ?? "unit"]
     const adjustment = percentage ? (format === "percent" && scale !== "percent" ? -2 : 0)
-        : scale === "cents" ? 2 : scale === "wan" ? 4 : 0
+        : unit.decimalPlaces
     const places = decimalValue.scale + adjustment
-    const exactPrecision = options.precision ?? (format === "currency" ? (currency === "JPY" ? 0 : 2) : undefined)
+    const exactPrecision = currency?.precision ?? options.precision
     const precision = exactPrecision ?? Math.max(0, places)
     const magnitude = decimalValue.units < 0n ? -decimalValue.units : decimalValue.units
     const shift = precision - places
@@ -38,8 +38,8 @@ export function formatNumber(value: unknown, options: TableFormatOptions) {
     const integer = digits.slice(0, point).replace(/\B(?=(\d{3})+(?!\d))/g, ",")
     const fraction = exactPrecision === undefined ? digits.slice(point).replace(/0+$/, "") : digits.slice(point)
     const sign = rounded && decimalValue.units < 0n ? "-" : ""
-    const prefix = format === "currency" ? symbols[currency] : ""
-    const suffix = percentage ? "%" : scale === "wan" ? "万" : ""
+    const prefix = currency?.symbol ?? ""
+    const suffix = percentage ? "%" : unit.suffix
     return sign + prefix + integer + (fraction ? "." + fraction : "") + suffix
 }
 

@@ -3,7 +3,7 @@ import { withReadTransaction } from "./connection.js"
 import { ResultBuffer } from "../result-rows.js"
 import { ServiceError } from "../../errors.js"
 import type { SchemaRead } from "../../../shared/schemas/datasource-metadata.js"
-import type { CompiledQuery, Datasource, QueryRow } from "../contracts.js"
+import type { CompiledQuery, Datasource, PreparedRead, QueryRow } from "../contracts.js"
 import { addWarning, applyKeys, groupColumns, MAX_COLUMNS, MAX_KEYS } from "../metadata.js"
 import type { ColumnRow, KeyRow } from "../metadata.js"
 
@@ -31,7 +31,11 @@ export function createPostgresPool(source: PostgresDatasource) {
         connectionTimeoutMillis: 5000,
         statement_timeout: 5000,
     })
-    pool.on("connect", (client) => client.setTypeParser(1082, (date: string) => date))
+    pool.on("connect", client => {
+        // DATE and TIMESTAMP WITHOUT TIME ZONE contain wall-clock fields.
+        // A JS Date would attach the host zone and discard microseconds.
+        for (const oid of [1082, 1114]) client.setTypeParser(oid, (text: string) => text)
+    })
     // An idle connection error is handled by pg-pool removing that client.
     pool.on("error", () => {})
     return pool
@@ -127,6 +131,28 @@ export function describePostgres(source: PostgresDatasource, pool: Pool, detaile
             return schema
         }
     })
+}
+
+// Use the driver's Submittable contract. The unnamed statement has no Bind, portal or Execute.
+export function preparePostgres(pool: Pool, query: CompiledQuery, signal?: AbortSignal): Promise<PreparedRead> {
+    return withConnection(pool, signal, client => new Promise<PreparedRead>((resolve, reject) => {
+        const request = new Query(query.sql)
+        let parameterCount: number | undefined
+        request.submit = connection => {
+            connection.once("parameterDescription", (description: { parameterCount: number }) => {
+                parameterCount = description.parameterCount
+            })
+            connection.parse({ text: query.sql, name: "", types: [] }, true)
+            connection.describe({ type: "S", name: "" }, true)
+            connection.close({ type: "S", name: "" }, true)
+            connection.sync()
+        }
+        request.on("error", reject)
+        request.on("end", result => resolve({
+            parameterCount, columns: result.fields.map(field => ({ name: field.name, type: String(field.dataTypeID) })),
+        }))
+        client.query(request)
+    }))
 }
 
 export function executePostgres(pool: Pool, query: CompiledQuery, signal?: AbortSignal): Promise<QueryRow[]> {

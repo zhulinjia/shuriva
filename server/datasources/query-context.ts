@@ -1,6 +1,6 @@
 import { ServiceError } from "../errors.js"
-import { canRead, fieldPolicy, type SourceAccess } from "../../shared/schemas/source-access.js"
-import { allowField, canUseOutput, guardJoin, guardRead, policyTable, restricted } from "./access-policy.js"
+import { type SourceAccess } from "../../shared/schemas/source-access.js"
+import { allowField, canUseOutput, guardJoin, policyTable, restricted } from "./access-policy.js"
 import { querySchema, WORKSPACE_QUERY_FILTER_LIMIT, workspaceRowKeySchema } from "../../shared/schemas/workspace.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { chartQueryParamsSchema, type ChartQueryParams } from "../../shared/schemas/workspace-query.js"
@@ -21,6 +21,7 @@ import { validateTableQuery } from "./table-query.js"
 export type QueryOptions = ExportRead & {
     pageInfo?: boolean; rowIdentity?: RowIdentity; parent?: ParentConstraint; table?: TableQueryParams;
     chart?: ChartQueryParams; link?: ChartLinkConstraint; access?: SourceAccess
+    scopeOwner?: WorkspaceQuery
     period?: Period
     evaluatedAt?: number
     inspect?: (visible: boolean) => void
@@ -28,10 +29,16 @@ export type QueryOptions = ExportRead & {
 
 export function validateChartQuery(input: ChartQueryParams, query: WorkspaceQuery) {
     const parsed = chartQueryParamsSchema.safeParse(input)
-    if (!parsed.success || !query.timeBucket) invalidParams("图表时间范围或分组无效。")
+    if (!parsed.success || !query.timeAxis) invalidParams("图表时间范围或分组无效。")
     if (parsed.data.range && query.filters.length + 2 > WORKSPACE_QUERY_FILTER_LIMIT) {
         invalidParams("固定条件和日期区间超出查询限制，请减少筛选条件。")
     }
+    return parsed.data
+}
+
+function checkedQuery(input: WorkspaceQuery) {
+    const parsed = querySchema.safeParse(input)
+    if (!parsed.success) invalidParams("查询格式或分页参数无效。")
     return parsed.data
 }
 
@@ -40,11 +47,8 @@ function validateRequest(source: Datasource, input: WorkspaceQuery, resultMode: 
     const {
         pageInfo = false, rowIdentity, parent, table: tableParams, chart: chartParams, link,
     } = params
-    const parsed = querySchema.safeParse(input)
-    if (!parsed.success) invalidParams("查询格式或分页参数无效。")
-    const query = parsed.data
+    const query = checkedQuery(input)
     const bounds: TimeBindings = new Map()
-    if (query.metricId || link?.query.metricId || parent?.query.metricId) invalidParams("指标需要先核对定义和授权。")
     if (query.api || parent?.query.api || link?.query.api) {
         throw new ServiceError("forbidden", "接口绑定不能参与数据库查询。")
     }
@@ -61,69 +65,44 @@ function validateRequest(source: Datasource, input: WorkspaceQuery, resultMode: 
         bindPeriod(bounds, query, query.filters, params.period, tables, now)
         // Paged results, totals and exports must keep the same bins even
         // when a reader requests a different page size.
-        const bucket = query.timeBucket
+        const bucket = query.timeAxis
         if (bucket && !bucket.unit && !chart && params.period.field === bucket.field) {
             const range = params.period.range
             bucket.unit = chartWindow({ range }, now, { query, tables, paged: true })?.unit
         }
     }
     const window = chart && chartWindow(chart, now, { query, tables })
-    if (chart?.range && query.timeBucket) {
-        bindPeriod(bounds, query, query.filters, { field: query.timeBucket.field, range: chart.range }, tables, now, window?.interval)
+    if (chart?.range && query.timeAxis) {
+        bindPeriod(bounds, query, query.filters, { field: query.timeAxis.field, range: chart.range }, tables, now, window?.interval)
     }
     const options = tableParams === undefined ? undefined : validateTableQuery(tableParams, query)
     if (link !== undefined && parent) invalidParams("关联列表不接受图表选点。")
-    if ((query.sql && (link || parent || rowIdentity)) || link?.query.sql || parent?.query.sql) invalidParams("SQL 结果不支持原表行绑定。")
     if (parent !== undefined && (rowIdentity || resultMode === "count")) invalidParams("关联列表不能用于行详情或计数卡。")
     return { query, options, chart: window ? { ...chart, unit: window.unit } : chart, bounds, alignment: window?.slots }
 }
 
-type Projection = ReturnType<typeof resolveQueryTable>
 type Selection = ReturnType<typeof resolveChartLink>
 type Related = ReturnType<typeof resolveParentConstraint>
 
 function checkSelection(access: SourceAccess, table: string, selection: Selection) {
     const policy = policyTable(access, table)
-    allowField(policy, selection.column.name, "filter")
-    for (const filter of selection.filters) allowField(policy, filter.field, "filter")
+    allowField(policy, selection.column.name)
+    for (const filter of selection.filters) allowField(policy, filter.field)
 }
 
-function authorize(query: WorkspaceQuery, projection: Projection, options: TableQueryParams | undefined,
-    { access, rowIdentity, link, parent }: QueryOptions, related?: Related, linked?: Selection) {
-    if (!access || projection.dataset) return
-    const masks = guardRead(access, query, projection.relation, options)
-    if (rowIdentity) allowField(policyTable(access, query.table), rowIdentity.field, "filter")
-    if (link) guardRead(access, link.query)
-    if (linked) checkSelection(access, query.table, linked)
+function authorize(query: WorkspaceQuery, { access, rowIdentity, link, parent }: QueryOptions, related?: Related, linked?: Selection) {
+    if (!access) return
+    if (rowIdentity) allowField(policyTable(access, query.table), rowIdentity.field)
+    if (link && linked) checkSelection(access, query.table, linked)
     if (parent && related) {
-        guardRead(access, parent.query)
         const { parentTable, childField, keyField } = related.relation
         guardJoin(access, query.table, childField, parentTable, keyField)
     }
-    return masks
 }
 
-function visibleTemplate(query: WorkspaceQuery, { table, dataset, relation }: Projection,
-    { parent, link, access }: QueryOptions, related?: Related) {
-    // Resolve physical dependencies before projecting away joins, subqueries or COUNT(*) inputs.
-    const dependencies = new Set(dataset?.dependencies.keys() ?? [table.name])
-    if (relation) dependencies.add(relation.toTable)
-    if (related) dependencies.add(related.relation.parentTable)
-    if (parent) dependencies.add(parent.query.table)
-    if (link) dependencies.add(link.query.table)
-    const protectedRows = [...dependencies].some(name => policyTable(access, name)?.row)
-    const aggregateOnly = query.aggregates?.some(({ fn, field }) => {
-        if (fn === "countRows") return false
-        const lookup = query.lookup?.fields.find(item => item.as === field)
-        const policy = policyTable(access, lookup && relation ? relation.toTable : table.name)
-        return !canRead(policy, fieldPolicy(policy, lookup?.field ?? field))
-    })
-    return !protectedRows && !aggregateOnly
-}
-
-function validateRowIdentity(query: WorkspaceQuery, inputTable: Projection["inputTable"], derived: boolean, rowIdentity: RowIdentity) {
+function validateRowIdentity(query: WorkspaceQuery, inputTable: TableInfo, rowIdentity: RowIdentity) {
     const keys = inputTable.columns.filter((column) => column.primaryKeyPosition)
-    if (derived || query.filters.length >= WORKSPACE_QUERY_FILTER_LIMIT || !workspaceRowKeySchema.safeParse(rowIdentity.value).success ||
+    if (query.identity !== rowIdentity.field || query.filters.length >= WORKSPACE_QUERY_FILTER_LIMIT || !workspaceRowKeySchema.safeParse(rowIdentity.value).success ||
         keys.length !== 1 || keys[0]?.name !== rowIdentity.field || keys[0].primaryKeyPosition !== 1 || keys[0].nullable === true) {
         invalidParams("行详情的主键条件无效。")
     }
@@ -145,30 +124,39 @@ export function resolveQueryContext(
     const dialect = sqlDialect(source)
     // A connection's private PostgreSQL schema is never part of the display template.
     if (inspect) dialect.qualifier = ""
-    const projection = resolveQueryTable(query, tables, source.engine, relations, undefined, dialect.qualifier, access)
-    const { table, inputTable, outputTable, relation, grouped, dataset } = projection
     if (link && linked) {
         const time = link.params.chart?.range
-        const period = time && link.query.timeBucket ? { field: link.query.timeBucket.field, range: time } : link.period
+        const period = time && link.query.timeAxis ? { field: link.query.timeAxis.field, range: time } : link.period
         if (period) bindPeriod(bounds, link.query, linked.filters, period, tables, now, linked.range?.interval)
     }
-    const derived = grouped || !!query.distinct
+    if (link) resolveQueryTable(link.query, tables, source.engine, relations, dialect.qualifier, access)
     const related = parent === undefined ? undefined : resolveParentConstraint(source, query, tables, relations, parent)
     if (parent?.period && related) {
         bindPeriod(bounds, parent.query, related.filters, parent.period, tables, now)
-        if (access) allowField(policyTable(access, parent.query.table), parent.period.field, "filter")
+        if (access) allowField(policyTable(access, parent.query.table), parent.period.field)
     }
-    const masks = authorize(query, projection, options, params, related, linked)
+    authorize(query, params, related, linked)
+    const base = tables.find(t => t.name === query.table)
+    if (!base) invalidParams("查询源表不可用。")
+    const projection = resolveQueryTable({ ...query, filters: query.filters.filter(f => !bounds.has(f)) }, tables, source.engine, relations, dialect.qualifier, access)
+    const { inputTable, outputTable, dataset, table } = projection
+    const owner = params.scopeOwner === undefined ? undefined : checkedQuery(params.scopeOwner)
+    if (owner && (owner.api || owner.datasourceId !== query.datasourceId || owner.table !== query.table)) invalidParams("明细和来源必须绑定同一张表。")
+    const inspection = owner && resolveQueryTable(owner, tables, source.engine, relations, dialect.qualifier, access).dataset?.inspection
+    if (owner && !inspection) invalidParams("无法准确还原明细范围，请使用单表直接投影或单行聚合。")
+    if (related && (!dataset?.inspection || dataset.annotations || query.fields.some(name => dataset.origins.get(name)?.field !== name))) {
+        invalidParams("关联列表需要单表原始投影，不能截断或重命名关联字段。")
+    }
+    if (!dataset) invalidParams("请提供只读 SQL。")
     const exportFields = params[allExportFields]
     if (exportFields) {
         if (resultMode !== "rows" || rowIdentity || chart || inspect || !exportFields.length ||
-            policyTable(access, query.table)?.export === false || (parent && policyTable(access, parent.query.table)?.export === false) ||
-            exportFields.some(field => !query.fields.includes(field) || !canUseOutput(access, query, field, "export", projection))) restricted()
+            exportFields.some(field => !query.fields.includes(field) || !canUseOutput(access, query, field, projection))) restricted()
     }
-    if (rowIdentity) validateRowIdentity(query, inputTable, derived, rowIdentity)
-    const visible = !!inspect && !masks?.size && visibleTemplate(query, projection, params, related)
+    if (rowIdentity) validateRowIdentity(query, table, rowIdentity)
+    const visible = !!inspect
     return {
         engine: source.engine, tables, rowIdentity, query, dialect, visible, table, inputTable, outputTable,
-        relation, grouped, dataset, masks, linked, related, derived, options, chart, bounds, alignment, access, exportFields,
+        inspection, dataset, linked, related, options, chart, bounds, alignment, access, exportFields, base, relations, parent, source,
     }
 }

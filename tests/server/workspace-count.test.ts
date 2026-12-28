@@ -45,12 +45,20 @@ test("workspace counts use shared filters and fixed conditions across all pages 
                 datasourceId: ordersId,
                 table: "sales_orders",
                 fields: ["reference_code"],
-                filters: [{ field: "fulfillment_state", operator: "ne", value: "archived" }],
-                orderBy: { field: "reference_code", direction: "asc" },
+                inputs: ["fulfillment_state", "placed_day"],
                 limit: 1,
-                offset: 1,
+                operation: { id: "data.query", version: 2 } as const,
+                sql: "SELECT reference_code FROM sales_orders WHERE fulfillment_state <> :p0 ORDER BY reference_code ASC",
+                parameters: {"p0":"archived"},
             },
-            { id: "inventory", datasourceId: inventoryId, table: "inventory", fields: ["sku_code"] },
+            {
+                id: "inventory",
+                datasourceId: inventoryId,
+                table: "inventory",
+                fields: ["sku_code"],
+                operation: { id: "data.query", version: 2 } as const,
+                sql: "SELECT sku_code FROM inventory",
+            },
         ],
         components: [table, count, stock],
     }
@@ -113,9 +121,15 @@ test("a count card intersects its own conditions with the query and shared contr
     }
     const datasourceId = await createSource(cookie, "orders", file)
     const query = {
-        id: "q", datasourceId, table: "orders", fields: ["id"], limit: 20,
-        filters: [{ field: "visible", operator: "eq", value: 1 }],
-        orderBy: { field: "id", direction: "asc" },
+        id: "q",
+        datasourceId,
+        table: "orders",
+        fields: ["id"],
+        limit: 20,
+        inputs: ["store", "payment", "amount", "active", "ordered", "recorded"],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT id FROM orders WHERE visible = :p0 ORDER BY id ASC",
+        parameters: {"p0":1},
     }
     const table = {
         id: "orders", type: "table", title: "订单", queryId: query.id,
@@ -151,10 +165,10 @@ test("a count card intersects its own conditions with the query and shared contr
     assert.deepEqual(await rows(pending.id, { controls: { store: "C" } }), [{ count: 0 }])
     assert.equal((await run(pending.id, { filters: [] })).statusCode, 400)
 
-    // The cap includes the query's condition and the store control even before a value is supplied.
+    // The page control reserves one slot. SQL predicates are validated separately.
     const withFilters = (filters: object[]) => ({ ...document, components: [table, total, { ...pending, filters }] })
-    assert.equal((await preview(withFilters(Array(18).fill(filter)))).statusCode, 200)
-    for (const filters of [[{ ...filter, field: "missing" }], [{ ...filter, operator: "contains", value: 5 }], Array(19).fill(filter)]) {
+    assert.equal((await preview(withFilters(Array(19).fill(filter)))).statusCode, 200)
+    for (const filters of [[{ ...filter, field: "missing" }], [{ ...filter, operator: "contains", value: 5 }], Array(20).fill(filter)]) {
         const invalid = withFilters(filters)
         assert.equal((await preview(invalid)).statusCode, 400)
         assert.equal((await post("/api/workspaces", invalid)).statusCode, 400)
@@ -177,7 +191,7 @@ test("a count card intersects its own conditions with the query and shared contr
         assert.equal(result.statusCode, 200, result.body)
         assert.deepEqual(result.json().rows, [{ count }])
     }
-    // New v2 writes validate fixed query conditions against the same field types as count conditions.
+    // Persisted conditions cannot bypass the binding checks.
     const legacyQuery = { ...query, filters: [{ field: "payment", operator: "eq", value: 0 }] }
     assert.equal((await post("/api/workspaces", { ...document, queries: [legacyQuery], components: [table, total] })).statusCode, 400)
 
@@ -192,17 +206,19 @@ test("a count card intersects its own conditions with the query and shared contr
     assert.equal(stale.json().code, "workspace_invalid_count_filter")
 })
 
-test("remote dialects compile a parameterized count without row selection, pagination or ordering", () => {
+test("remote dialects count the SQL result with bound parameters and no page restriction", () => {
     const id = "51d8c0b9-2f42-4b76-8ddb-12235e158f79"
     const query = querySchema.parse({
         id: "q",
         datasourceId: id,
         table: "orders",
         fields: ["status"],
-        filters: [{ field: "status", operator: "eq", value: "open" }],
-        orderBy: { field: "status", direction: "desc" },
+        filters: [],
         limit: 1,
         offset: 2,
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT status FROM orders WHERE status = :p0 ORDER BY status DESC",
+        parameters: {"p0":"open"},
     })
     const config = { host: "localhost", database: "db", user: "reader", password: "" }
     for (const engine of ["postgresql", "mysql"] as const) {
@@ -210,9 +226,8 @@ test("remote dialects compile a parameterized count without row selection, pagin
         const source = { ...datasourceInputSchema.parse(input), id }
         const compiled = compileQuery(source, query, [{ name: "orders", columns: [{ name: "status", type: "text" }] }], "count")
         assert.deepEqual(compiled.parameters, ["open"])
-        const expectedSql = engine === "mysql"
-            ? "SELECT /*+ MAX_EXECUTION_TIME(5000) */ COUNT(*) AS `count` FROM `orders` WHERE `status` = ?"
-            : 'SELECT COUNT(*) AS "count" FROM "public"."orders" WHERE "status" = $1'
-        assert.equal(compiled.sql, expectedSql)
+        assert.match(compiled.sql, /^SELECT .*COUNT\(\*\) AS [`"]count[`"] FROM \(SELECT /)
+        assert.match(compiled.sql, engine === "mysql" ? /`orders`\.`status` = \?/ : /"orders"\."status" = \$1/)
+        assert.doesNotMatch(compiled.sql, /\b(LIMIT|OFFSET)\b/i)
     }
 })

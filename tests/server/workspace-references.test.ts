@@ -41,7 +41,7 @@ function documentFor(datasourceId: string, alias?: string) {
         title: "Orders",
         queries: [{
             id: "q", datasourceId, table: "orders", fields: alias ? ["id", alias] : ["id"],
-            lookup: alias ? { relationId: randomUUID(), fields: [{ field: "name", as: alias }] } : undefined,
+            operation: { id: "data.query", version: 2 }, sql: alias ? "SELECT id, name AS " + alias + " FROM orders" : "SELECT id FROM orders",
         }],
         components: [{ type: "table", id: "t", queryId: "q", title: "Orders" }],
     })
@@ -59,9 +59,9 @@ test("migration indexes historical workspaces in batches and preserves unreadabl
     assert.equal(db.prepare("SELECT count(*) FROM workspace_references").pluck().get(), 35)
     assert.equal(db.prepare("SELECT document FROM workspaces WHERE id='broken'").pluck().get(), damaged)
     assert.throws(() => store.usesDatasource(randomUUID()), { reason: "workspace_document_unavailable" })
-    assert.throws(() => store.lookupAliases(source), { reason: "workspace_document_unavailable" })
+    assert.throws(() => store.usesDatasource(source), { reason: "workspace_document_unavailable" })
     db.prepare("UPDATE workspaces SET document=? WHERE id='broken'").run(JSON.stringify(documentFor(source, "customer")))
-    assert.deepEqual(store.lookupAliases(source), [{ tableName: "orders", alias: "customer" }])
+    assert.equal(store.usesDatasource(source), true)
     db.close()
     const reopened = open()
     assert.equal(reopened.store.usesDatasource(source), true)
@@ -80,11 +80,11 @@ test("direct imports invalidate references even without a revision bump and inva
     for (const invalid of ["{", JSON.stringify({ ...documentFor(b), queries: [] })]) {
         replace.run(invalid)
         assert.throws(() => store.usesDatasource(b), { reason: "workspace_document_unavailable" })
-        assert.throws(() => store.lookupAliases(a), { reason: "workspace_document_unavailable" })
+        assert.throws(() => store.usesDatasource(a), { reason: "workspace_document_unavailable" })
     }
     replace.run(JSON.stringify(documentFor(b)))
     assert.equal(store.usesDatasource(a), false)
-    assert.deepEqual(store.lookupAliases(a), [])
+    assert.equal(store.usesDatasource(a), false)
     assert.equal(store.usesDatasource(b), true)
     store.remove("restored", 1)
     assert.equal(store.usesDatasource(b), false)
@@ -106,7 +106,7 @@ test("document, summary and references change atomically under concurrent writer
     assert.throws(() => store.update(saved.id, 1, documentFor(b)), /index failure/)
     assert.equal(store.revision(saved.id), 1)
     assert.deepEqual(store.summaries()[0]?.datasourceIds, [a])
-    assert.deepEqual(store.lookupAliases(a), [{ tableName: "orders", alias: "customer" }])
+    assert.equal(store.usesDatasource(a), true)
     assert.equal(store.usesDatasource(b), false)
     db.exec("DROP TRIGGER fail_index")
     other.store.update(saved.id, 1, documentFor(b))

@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomBytes, randomUUID } from "node:crypto"
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
@@ -114,6 +115,9 @@ test("created connections, file sources and workspaces replay the committed oper
     assert.equal(different.statusCode, 409)
     await post("/api/file-import", { name: "sheet", files: [{name:"items.csv", content:Buffer.from("id,name\n1,A").toString("base64")}],
         tables: [{ fileIndex: 0, sheet: "items", table: "items", mode: "add" }] })
+    const schema = (await app.inject({ headers: db.headers, url: "/api/datasources/" + db.id + "/schema" })).json()
+    const grant = await app.inject({ method: "PUT", headers: db.headers, url: "/api/datasources/" + db.id + "/metadata", payload: { ...schema.preferences, access: { version: 3, tables: [{ name: "records", columns: ["id","name","status"].map(readableField) }] } } })
+    assert.equal(grant.statusCode, 200, grant.body)
     await post("/api/workspaces", documentFor(db.id))
     assert.equal(storage.db.prepare("SELECT id FROM datasources").all().length, 2)
     assert.equal(storage.db.prepare("SELECT id FROM workspaces").all().length, 1)

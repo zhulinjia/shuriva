@@ -5,14 +5,13 @@ import { Button } from "@/components/ui/button"
 import { fetchEvidencePage } from "@/services/api/ai"
 import { ApiError, apiErrorMessage } from "@/services/api/http"
 import type { AssistantContext } from "./use-assistant-context"
-import { RuleConfirmation } from "./rule-confirmation"
+import { modelNote } from "./creation-history"
 
 type Interactions = {
     context: AssistantContext
     onFill: (label: string, fromReference?: boolean) => void
     hasTableTarget?: boolean
     hasComponentTarget?: boolean
-    inputEmpty: boolean
     onSelect: () => void
     disabled: boolean
 }
@@ -38,7 +37,6 @@ function useEvidencePages(initial: EvidenceBlock, controls?: Interactions) {
             const page = await fetchEvidencePage(ref, controller.signal)
             if (controller.signal.aborted) return
             setPages((current) => [...current, page])
-            context.page(page)
         } catch (error) {
             if (controller.signal.aborted) return
             if (error instanceof ApiError && (error.assistant?.action === "refresh" || error.status === 403)) {
@@ -57,29 +55,26 @@ function useEvidencePages(initial: EvidenceBlock, controls?: Interactions) {
         if (!previous || !context) return
         setPages((current) => current.slice(0, -1))
         setFailure("")
-        context.page(previous)
     }
 
-    function select(label: string, ref: string) {
-        context?.select(label, ref)
-        // While resolving a table question, let the user confirm the original request without retyping it.
-        const pending = context?.reply?.blocks.some((item) => item.kind === "question" && !item.blocked && !item.options.length)
-        if (pending && controls?.inputEmpty && context?.next?.goal) controls.onFill(context.next.goal)
-        else controls?.onSelect()
+    function select(label: string, ref: string, focus?: EvidenceBlock["focus"]) {
+        context?.select(label, ref, focus)
+        controls?.onSelect()
     }
     return { context, block, pending, busy, failure, active, canGoBack: pages.length > 1, select, showPage, goBack }
 }
 
 function EvidenceTable({ initial, controls }: { initial: EvidenceBlock; controls?: Interactions }) {
     const { context, block, pending, busy, failure, active, canGoBack, select, showPage, goBack } = useEvidencePages(initial, controls)
-    const showActions = context && block.rows.some((row) => (!controls?.hasComponentTarget && row.objectRef) || row.pageRef)
+    const canSelect = context && !controls?.hasTableTarget && !controls?.hasComponentTarget && !context.selected?.limited
+    const showActions = context && block.rows.some((row) => (canSelect && row.objectRef) || row.pageRef)
     return (
         <section className="min-w-0">
             <div className="mb-2 flex flex-wrap items-center gap-2">
                 <h3 className="font-medium wrap-anywhere">{block.title}</h3>
-                {context && !controls?.hasTableTarget && !controls?.hasComponentTarget && block.objectRef && (
+                {canSelect && block.objectRef && (
                     <Button size="xs" variant="outline" disabled={busy} aria-pressed={context.selected?.ref === block.objectRef}
-                        onClick={() => select(block.title, block.objectRef!)}>
+                        onClick={() => select(block.title, block.objectRef!, block.focus)}>
                         {context.selected?.ref === block.objectRef
                             ? block.isApi ? "已选此接口" : "已选此表"
                             : block.isApi ? "选择此接口" : "选择此表"}
@@ -108,10 +103,10 @@ function EvidenceTable({ initial, controls }: { initial: EvidenceBlock; controls
                                                     <Button size="xs" variant="ghost" disabled={busy} aria-label={`展开 ${label}`}
                                                         onClick={() => void showPage(row.pageRef!)}>字段</Button>
                                                 )}
-                                                {!controls?.hasComponentTarget && row.objectRef && (
+                                                {canSelect && row.objectRef && (
                                                     <Button size="xs" variant="outline" disabled={busy} aria-label={`选择 ${label}`}
                                                         aria-pressed={context.selected?.ref === row.objectRef}
-                                                        onClick={() => select(label, row.objectRef!)}>
+                                                        onClick={() => select(label, row.objectRef!, row.focus)}>
                                                         {context.selected?.ref === row.objectRef ? "已选" : "选择"}
                                                     </Button>
                                                 )}
@@ -151,7 +146,9 @@ export function AssistantText({ text, withTable = false, conversation = false }:
     return <details><summary className="cursor-pointer text-label text-muted-foreground">查看助手原文</summary>{body}</details>
 }
 
-export function AssistantResults({ blocks, controls, conversation = false }: { blocks: AssistantBlock[]; controls?: Interactions; conversation?: boolean }) {
+export function AssistantResults({ blocks, controls, delivered, conversation = false }: {
+    blocks: AssistantBlock[]; controls?: Interactions; conversation?: boolean; delivered: boolean
+}) {
     const visible = blocks.filter((block) => block.kind !== "draft")
     if (!visible.length) return null
     return (
@@ -160,10 +157,6 @@ export function AssistantResults({ blocks, controls, conversation = false }: { b
             : "grid min-w-0 gap-3 text-body leading-relaxed wrap-anywhere"} aria-live="polite">
             {visible.map((block, index) => {
                 if (block.kind === "evidence") return <EvidenceTable key={index} initial={block} controls={controls} />
-                if (block.kind === "text" && block.ruleProposal) {
-                    return <RuleConfirmation key={index} proposal={block.ruleProposal} active={!!controls}
-                        selected={!!controls?.context.selected} onSaved={controls?.context.ruleSaved} disabled={!!controls?.disabled} />
-                }
                 if (block.kind === "sql") return <div key={index} className="grid justify-items-start gap-2">
                     <p>{block.text}</p>
                     <strong className="text-label">{block.operation.toUpperCase()} · {block.table}</strong>
@@ -172,48 +165,55 @@ export function AssistantResults({ blocks, controls, conversation = false }: { b
                 if (block.kind === "question" && !block.blocked && controls) {
                     return (
                         <div key={index} className="space-y-2">
+                            {block.modelText && <p className="text-caption text-muted-foreground">{modelNote(delivered, block.blocked)}</p>}
                             <p className="whitespace-pre-wrap">{block.text}</p>
                             <div className="flex flex-wrap gap-1.5">
-                                {block.options.map(({ label, ref }, i) => (
+                                {block.options.map(({ label, ref, focus }, i) => (
                                     <Button key={i} size="sm" variant="outline" disabled={controls.disabled}
                                         className="h-auto max-w-full py-1 text-left whitespace-normal"
                                         onClick={() => {
-                                            controls.context.select(label, ref, true)
-                                            controls.onFill(label, !!ref)
+                                            const locked = controls.hasTableTarget || controls.hasComponentTarget || controls.context.selected?.limited
+                                            controls.context.select(label, locked ? undefined : ref, focus, i)
+                                            controls.onFill(label, !!ref && !locked)
                                         }}>{label}</Button>
                                 ))}
                             </div>
                         </div>
                     )
                 }
-                return <AssistantText key={index} conversation={conversation} text={block.text} withTable={visible.some((item) => item.kind === "evidence")} />
+                return <div key={index} className={block.modelText ? "space-y-1 border-l-2 pl-3" : undefined}>
+                    {block.modelText && <p className="text-caption text-muted-foreground">{modelNote(delivered, block.blocked)}</p>}
+                    <AssistantText conversation={conversation} text={block.text} withTable={visible.some((item) => item.kind === "evidence")} />
+                </div>
             })}
         </section>
     )
 }
 
-export function AssistantSelection({ context, disabled, conversation = false }: { context: AssistantContext; disabled: boolean; conversation?: boolean }) {
+export function AssistantSelection({ context, disabled }: { context: AssistantContext; disabled: boolean }) {
     const expired = context.warning?.expiredLabel
     if (expired) {
         return (
             <div role="alert" className="flex flex-wrap items-center gap-2 py-1.5 text-label text-warning">
-                <span className="min-w-0 flex-1 wrap-anywhere">「{expired}」已失效。清除后将使用当前勾选的数据源，请重新指定目标表。</span>
-                <Button type="button" size="xs" variant="outline" disabled={disabled} onClick={context.clear}>清除选择</Button>
+                <span className="min-w-0 flex-1 wrap-anywhere">{context.warning?.component
+                    ? "上次的组件限制已失效。请重新选择组件，或清除选择以允许调整整个工作台。"
+                    : `「${expired}」已失效。清除后将使用当前勾选的数据源，请重新指定目标表。`}</span>
+                <Button type="button" size="xs" variant="outline" disabled={disabled} onClick={context.release}>清除选择</Button>
             </div>
         )
     }
     if (context.warning) return <p role="alert" className="text-label text-warning">{context.warning.message}</p>
-    if (!context.next || (conversation && !context.selected && (context.reply || !context.next.goal))) return null
-    const hint = !context.reply && context.next.goal ? `继续原需求「${context.next.goal}」` : "可继续补充需求，或另起问题"
+    if (!context.selected) return null
     return (
         <div className="flex min-w-0 flex-wrap items-center gap-2 py-1.5 text-caption text-muted-foreground">
             <span className="min-w-0 flex-1 wrap-anywhere">
-                <span>{context.selected ? `已选择 ${context.selected.label}` : hint}</span>
-                {(!conversation || !context.reply) && context.next.clarification && <span className="block">已补充「{context.next.clarification}」</span>}
+                {context.selected.limited ? "仅限" : "本轮关注"} · {context.selected.label}
             </span>
-            <Button type="button" size="xs" variant="ghost" disabled={disabled} onClick={context.selected ? context.clear : context.startOver}>
-                {context.selected ? "清除选择" : "另起问题"}
-            </Button>
+            {context.selected.subject !== true && <Button type="button" size="xs" variant="outline" disabled={disabled}
+                aria-pressed={context.selected.limited} onClick={() => context.restrict(!context.selected?.limited)}>
+                {context.selected.limited ? "解除限制" : "仅限此表"}
+            </Button>}
+            <Button type="button" size="xs" variant="ghost" disabled={disabled} onClick={context.release}>清除选择</Button>
         </div>
     )
 }

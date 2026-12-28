@@ -1,3 +1,5 @@
+import { readableField } from "../fixtures/native-query.js"
+import { fixturePrepareRead } from "../fixtures/assistant-input.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
@@ -17,16 +19,17 @@ const sources = {
     getPublic: (id: string) => ({ id, engine: "sqlite" as const, name: id }),
     describe: async (id: string) => {
         const preferences = emptyDatasourcePreferences()
-        if (id === hidden) preferences.aiScope = { mode: "selected", tables: [] }
+        if (id !== hidden) preferences.access = { version: 3, tables: [{ name, columns: [readableField("asset")] }] }
         return {
             preferences, tables: [{ name, columns: [{ name: "asset", type: "TEXT" }] }],
             warnings: id === limited ? [{ code: "tables_truncated" as const, message: "private" }] : [],
         }
     },
+    prepareRead: fixturePrepareRead,
     isScopeCurrent: () => true,
 }
 const signal = new AbortController().signal
-const query = { id: "q", operation: queryOperation, datasourceId: ready, table: name, fields: ["asset"] }
+const query = { id: "q", operation: queryOperation, datasourceId: ready, table: name, fields: ["asset"], sql: 'SELECT asset FROM "' + name + '"' }
 const draft = {
     version: 2, title: "资产", queries: [query],
     components: [{ type: "table", id: "list", queryId: "q", title: "资产" }],
@@ -41,7 +44,7 @@ test("read actions are scoped per source, omit identifiers outside scope and do 
     assert.ok(all.ok)
     const { capabilities } = all.data as { capabilities: { action: ReadAction[] } }
     assert.deepEqual(capabilities.action.map((item) => [item.sourceId, item.id, item.version]), [
-        [ready, "schema.describe", 1], [ready, "data.query", 1], [limited, "schema.describe", 1],
+        [ready, "schema.describe", 1], [ready, "data.query", 2], [limited, "schema.describe", 1],
     ])
     assert.ok(!JSON.stringify(all).includes(name) && !JSON.stringify(all).includes(hidden))
     assert.deepEqual(list(hidden), list(randomUUID()))
@@ -64,14 +67,15 @@ test("discovery provides versioned bindings, never authorizes an unseen or disab
             },
         }), { catalog }).turn(input(), turnOptions)
 
-    const [block] = await withCandidate(draft)
+    const proposal = { ...draft, queries: [{ id: query.id, datasourceId: ready, sql: query.sql }] }
+    const [block] = await withCandidate(proposal)
     assert.ok(block?.kind === "draft" && block.presentation === "live")
     assert.deepEqual(block.document.queries[0]?.operation, queryOperation)
     assert.equal(workspaceDocumentSchema.safeParse({ ...draft, version: 1 }).success, false)
-    assertClarification(await withCandidate(draft, false))
+    assertClarification(await withCandidate(proposal, false))
     assertClarification(await withCandidate(draft, true, new ReadActionCatalog(["schema.describe"])))
     assertClarification(await withCandidate({ ...draft, queries: [{ ...query, datasourceId: limited }] }))
-    for (const operation of [{ id: "data.update", version: 1 }, { id: "data.query", version: 2 }, { ...queryOperation, sql: "raw" }]) {
+    for (const operation of [{ id: "data.update", version: 1 }, { id: "data.query", version: 1 }, { ...queryOperation, sql: "raw" }]) {
         assert.equal(querySchema.safeParse({ ...query, operation }).success, false)
         assertClarification(await withCandidate({ ...draft, queries: [{ ...query, operation }] }))
     }

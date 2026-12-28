@@ -1,75 +1,68 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { completeTimeGrouping } from "../../server/ai/proposal-queries.js"
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput, finishDraft, type MockContext, scriptedDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { fixturePrepareRead, fixtureSchema, assistantInput, finishDraft, type MockContext, scriptedDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const table = "activity"
 const timeline = {
-    id: "daily", datasourceId: id, table, fields: ["day", "events"],
-    timeBucket: { field: "started", as: "day", unit: "day" },
-    aggregates: [{ field: "seq", fn: "count", as: "events" }],
-    orderBy: { field: "day", direction: "asc" },
+    id: "daily", datasourceId: id, inputs: ["region"],
+    sql: "SELECT DATE(started) AS day, COUNT(seq) AS events FROM activity GROUP BY DATE(started) ORDER BY day",
+    timeAxis: { field: "started", as: "day", unit: "day" },
 }
 const line = { type: "chart", id: "trend", queryId: timeline.id, title: "走势", xField: "day", yField: "events", chartType: "line" }
 const sources = {
     getPublic: () => ({ id, name: "统计", engine: "sqlite" as const }),
+    prepareRead: fixturePrepareRead,
     isScopeCurrent: () => true,
-    describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+    describe: async () => fixtureSchema({
+        warnings: [],
         tables: [{ name: table, columns: [{ name: "seq", type: "INTEGER" }, { name: "started", type: "DATETIME" },
             { name: "region", type: "TEXT" }] }],
     }),
 }
 
-test("creation and incremental additions bind the single declared time dimension before normal validation", async () => {
-    const draft = await scriptedDraft(sources, { instruction: "逐天看下趋势", datasourceIds: [id] }, "create",
-        () => ({ version: 2, title: "每日趋势", queries: [timeline], components: [line] }), table)
-    assert.deepEqual(draft.queries[0]?.groupBy, ["day"])
-    const current = workspaceDocumentSchema.parse({ version: 2, title: "流水",
-        queries: [{ id: "list", datasourceId: id, table, fields: ["seq", "started"] }],
-        components: [{ type: "table", id: "original", queryId: "list", title: "流水" }] })
-    for (const query of [timeline, { ...timeline, groupBy: ["day"] }]) {
-        const result = await scriptedDraft(sources, { current, instruction: "保留流水，另加按日趋势", datasourceIds: [id] },
-            "operations", () => ({ operations: [
-                { type: "query.add", query }, { type: "component.add", component: line, beforeId: "original" },
-            ] }), table)
-        assert.deepEqual(result.queries.find(q => q.id === "daily")?.groupBy, ["day"])
-        assert.deepEqual(result.queries.find(q => q.id === "list"), current.queries[0])
-        assert.deepEqual(result.components.find(c => c.id === "original"), current.components[0])
-    }
-    assert.equal("groupBy" in timeline, false)
+test("a native projection preserves the exact date expression, alias and declared time axis", async () => {
+    const doc = await scriptedDraft(sources, { instruction: "按周", datasourceIds: [id] }, "create", () => ({
+        version: 2, title: "趋势", queries: [timeline], components: [line],
+    }), table)
+    assert.equal(doc.queries[0]?.sql, timeline.sql)
+    assert.deepEqual(doc.queries[0]?.timeAxis, timeline.timeAxis)
+    assert.deepEqual(doc.queries[0]?.fields, ["day", "events"])
 })
 
-test("never infer undeclared dimensions or correct unrelated queries", () => {
-    for (const patch of [{ timeBucket: undefined }, { groupBy: ["started"] }, { groupBy: ["seq"] }, { groupBy: ["started", "seq"] },
-        { fields: ["day", "events", "seq"] }, { fields: ["day", "day"] }, { distinct: true },
-        { timeBucket: { field: "started", as: "day", unit: "invalid" } }, { sql: "SELECT 1" }]) {
-        const query = { ...timeline, ...patch }
-        assert.equal(completeTimeGrouping(query), query)
-    }
+test("a title never injects a grouping, date expression or a missing time axis", async () => {
+    const sql = "SELECT started AS day, seq AS events FROM activity"
+    const doc = await scriptedDraft(sources, { instruction: "合计每天的数量", datasourceIds: [id] }, "create", () => ({
+        version: 2, title: "按天汇总", queries: [{ id: timeline.id, datasourceId: id, sql }], components: [line],
+    }), table)
+    assert.equal(doc.queries[0]?.sql, sql)
+    assert.equal(doc.queries[0]?.timeAxis, undefined)
 })
 
 async function addChart(fixed = false, settings = {}, chartSettings = {}, shared = false) {
     const original = workspaceDocumentSchema.parse({ version: 2, title: "流水",
-        queries: [{ id: "list", datasourceId: id, table, fields: ["seq", "started"], orderBy: { field: "started", direction: "desc" },
-            filters: fixed ? [{ field: "region", operator: "eq", value: "private-constant" }] : [] }],
+        queries: [{ id: "list", datasourceId: id, table, fields: ["seq", "started"], operation: queryOperation, inputs: ["region"],
+            sql: "SELECT seq, started FROM activity" + (fixed ? " WHERE region = :private" : "") + " ORDER BY started DESC",
+            ...fixed && { parameters: { private: "sql-region-value" } } }],
         components: [{ type: "table", id: "original", queryId: "list", title: "流水", ...settings }] })
     const plan = { actions: [{ kind: "addView" as const, targetId: "original", position: "before" as const, chartType: "line" as const }] }
     const assistant = new WorkspaceAssistant(sources, () => ({
         async planEdit(input) {
             assert.doesNotMatch(JSON.stringify(input), /private-constant|2025-04-(11|23)/)
+            if (fixed) assert.match(JSON.stringify(input), /sql-region-value/)
             return toolCall("plan_workspace", plan)
         },
         async request(input) {
             assert.doesNotMatch(JSON.stringify(input), /private-constant|2025-04-(11|23)/)
+            if (fixed) assert.match(JSON.stringify(input), /sql-region-value/)
             const { results } = input as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
+            if (results.length === 1) return toolCall("describe_dataset", {sourceId:id,tableName:table})
             if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
             return toolCall("propose_workspace", { mode: "operations", candidate: { placement: "start", operations: [
                 ...shared ? [] : [{ type: "query.add", query: timeline }],
@@ -82,10 +75,11 @@ async function addChart(fixed = false, settings = {}, chartSettings = {}, shared
     return { reply, original, plan }
 }
 
-test("table views inherit private conditions but cannot drop control defaults or invent page filters", async () => {
+test("a new view receives the original SQL definition without automatically inheriting its parameters or dropping control defaults", async () => {
     const { reply, original } = await addChart(true)
     assert.ok(reply?.kind === "draft")
-    assert.deepEqual(reply.document.queries.find(q => q.id === timeline.id)?.filters, original.queries[0]?.filters)
+    assert.equal(reply.document.queries.find(q => q.id === timeline.id)?.parameters, undefined)
+    assert.deepEqual(reply.document.queries.find(q => q.id === "list"), original.queries[0])
     const control = { id: "area", label: "地区", field: "region", operator: "eq", valueType: "text" }
     const same = { pageFilters: [control] }
     assert.equal((await addChart(false, same, same)).reply?.kind, "draft")
@@ -129,8 +123,7 @@ test("a grouped chart can be a table view without replacing its list or changing
     assert.deepEqual(doc.queries.find(q => q.id === "list"), original.queries[0])
     assert.ok(matchesPlan(original, doc, plan))
     const query = doc.queries.find(q => q.id === timeline.id)!
-    for (const change of [{ datasourceId: randomUUID() }, { table: "another" }, { aggregates: [{ ...query.aggregates![0], field: "private" }] },
-        { timeBucket: { ...query.timeBucket, field: "unrelated" } }, { filters: [{ field: "seq", operator: "eq", value: 1 }] }]) {
+    for (const change of [{ datasourceId: randomUUID() }, { table: "another" }]) {
         const altered = workspaceDocumentSchema.parse({ ...doc, queries: [original.queries[0], { ...query, ...change }] })
         assert.equal(matchesPlan(original, altered, plan), false)
     }

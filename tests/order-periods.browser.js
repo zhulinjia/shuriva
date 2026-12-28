@@ -56,8 +56,10 @@ export default async function orderPeriods(page, origin) {
     assert.deepEqual(table.controls.map(c => [c.field, c.operator]), [["id", "contains"], ["status", "eq"]])
     await page.getByRole("cell", { name: "SO-09" }).waitFor()
 
-    const saving = page.waitForResponse(r => r.url() === workspace && r.request().method() === "POST").catch(() => null)
-    const edited = await send("描述工作台需求", "还需要做几个统计总数的 今天订单、昨天订单、最近7天、最近30天，我们只需要那种支付成功的。")
+    const [response, edited] = await Promise.all([
+        page.waitForResponse(r => r.url() === workspace && r.request().method() === "POST", { timeout: 90_000 }),
+        send("描述工作台需求", "还需要做几个统计总数的 今天订单、昨天订单、最近7天、最近30天，我们只需要那种支付成功的。"),
+    ])
     assert.equal(turns[1].conversationId, turns[0].conversationId)
     assert.equal(turns[1].dialogueRef, first.ref)
     assert.deepEqual(edited.document.components.find(c => c.type === "table"), table)
@@ -65,33 +67,30 @@ export default async function orderPeriods(page, origin) {
     const metrics = edited.document.components.filter(c => c.type === "metric")
     assert.equal(metrics.length, 4)
     assert.ok(metrics.every(c => c.field === "paid_order_total" && c.queryId === "stats"))
-    const response = await saving
-    assert.ok(response?.ok())
+    assert.ok(response.ok(), await response.text())
     const saved = await response.json()
     assert.deepEqual(saved.document, edited.document)
     await page.waitForURL(origin + "/community?workspace=" + saved.id)
     await checkMetrics()
 
-    const updating = page.waitForResponse(r => r.url() === workspace + "/" + saved.id && r.request().method() === "PUT").catch(() => null)
-    const work = await send("描述工作台需求", "再增加两张独立统计卡，分别显示所有工单的总工时和平均工时。")
+    const [updated, work] = await Promise.all([
+        page.waitForResponse(r => r.url() === workspace + "/" + saved.id && r.request().method() === "PUT", { timeout: 90_000 }),
+        send("描述工作台需求", "再增加两张独立统计卡，分别显示所有工单的总工时和平均工时。"),
+    ])
     assert.equal(turns[2].conversationId, turns[0].conversationId)
     assert.equal(turns[2].dialogueRef, edited.ref)
     assert.equal(work.document.components.find(c => c.id === "hours_sum").field, "total_hours")
     assert.equal(work.document.components.find(c => c.id === "hours_avg").field, "average_hours")
-    const updated = await updating
-    assert.ok(updated?.ok())
+    assert.ok(updated.ok(), await updated.text())
     assert.deepEqual((await updated.json()).document, work.document)
 
-    // Inspect the same redacted traces as the user. Empty business rules are
-    // already known, and neither correction should need a second proposal.
+    // Each invalid output must be replaced explicitly by the model.
     const { items } = await (await page.request.get(workspace + "/" + saved.id + "/logs?kind=ai")).json()
     for (const { requestId } of turns.slice(1)) {
         const trace = items.find(item => item.requestId === requestId)
         assert.equal(trace?.repair, "accepted")
         const events = trace.events.map(entry => entry.event)
-        assert.ok(!events.some(e => e.kind === "tool" && e.tool === "get_business_rules"))
-        assert.equal(events.filter(e => e.kind === "model" && e.tool === "repair_workspace").length, 1)
-        assert.equal(events.filter(e => e.kind === "model" && e.tool === "propose_workspace").length, 1)
+        assert.equal(events.filter(e => e.kind === "model" && e.tool === "propose_workspace").length, 2)
     }
     await page.reload()
     await checkMetrics(true)

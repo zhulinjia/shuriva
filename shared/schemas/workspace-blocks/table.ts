@@ -1,3 +1,4 @@
+import { publicRule } from "../protocol-fields.js"
 import { periodSchema } from "../time-range.js"
 import { recordViewSchema } from "./record-view.js"
 import { recordFormSchema } from "../database.js"
@@ -38,14 +39,14 @@ const publicColumn = z.strictObject({
     align: z.enum(["left", "center", "right"]).optional(),
     group: z.string().trim().max(80).optional(),
     hint: z.string().trim().max(240).optional(),
-}).refine((item) => !item.format || compatibleScale(item), "显示单位与列格式不匹配。")
-    .refine(({ field: _field, ...settings }) => Object.values(settings).some((value) => value !== undefined), "请提供列展示配置。")
+}).refine((item) => !item.format || compatibleScale(item), publicRule("显示单位与列格式不匹配。"))
+    .refine(({ field: _field, ...settings }) => Object.values(settings).some((value) => value !== undefined), publicRule("请提供列展示配置。"))
 const tableColumnSchema = publicColumn.safeExtend({ displayPlan: displayPlanSchema.optional() })
 export const proposalColumnsSchema = z.array(publicColumn).min(1).max(100)
-    .refine((items) => new Set(items.map(({ field }) => field)).size === items.length, "每个字段只能有一项展示配置。")
+    .refine((items) => new Set(items.map(({ field }) => field)).size === items.length, publicRule("每个字段只能有一项展示配置。"))
 export type WorkspaceTableColumn = z.infer<typeof tableColumnSchema>
 export const tableColumnsSchema = z.array(tableColumnSchema).min(1).max(100)
-    .refine((items) => new Set(items.map(({ field }) => field)).size === items.length, "每个字段只能有一项展示配置。")
+    .refine((items) => new Set(items.map(({ field }) => field)).size === items.length, publicRule("每个字段只能有一项展示配置。"))
 
 export const interactiveTable = tableSchema
     .extend({

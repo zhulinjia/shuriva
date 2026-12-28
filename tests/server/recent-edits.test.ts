@@ -10,8 +10,16 @@ const id = randomUUID()
 const source = randomUUID()
 const document = workspaceDocumentSchema.parse({
     version: 2, title: "统计",
-    queries: [{ id: "q", datasourceId: source, table: "private-table", fields: ["day", "total"],
-        filters: [{ field: "day", operator: "eq", value: "private-value" }] }],
+    queries: [{
+        id: "q",
+        datasourceId: source,
+        table: "private-table",
+        fields: ["day", "total"],
+        filters: [],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT day, total FROM \"private-table\" WHERE day = :p0",
+        parameters: {"p0":"private-value"},
+    }],
     components: [{ id: "trend", title: "private-title", type: "chart", chartType: "line", queryId: "q", xField: "day", yField: "total" }],
 })
 
@@ -24,7 +32,7 @@ test("focus follows three acknowledged edits, resolves only visible identifiers,
     third.components[0]!.title = "new private-title"
     const updated = recordEdit(second, { id, revision: 3, document: third }, first)
     const filtered = structuredClone(second)
-    filtered.queries[0]!.filters[0]!.value = "private-filter"
+    filtered.queries[0]!.parameters!.p0 = "private-filter"
     const changed = recordEdit(second, { id, revision: 3, document: filtered }, first)
     assert.deepEqual(changed.turns[0]?.map((item) => item.id), ["trend", "sibling"])
     assert.doesNotMatch(JSON.stringify(changed), /private-/)

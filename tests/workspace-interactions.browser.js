@@ -97,7 +97,6 @@ export default async function runScenario(page, origin) {
         const generated = (await generation.json()).blocks.find((block) => block.kind === "draft").document
         assert(generated?.version === 2 && generated.title === title, "The fixture must generate the v2 workspace")
         await main.getByRole("heading", { name: title, exact: true }).waitFor()
-        await button("打开实时预览").click()
         await assertRows("Alpha", "Beta")
 
         const nameFilter = main.getByLabel("名称", { exact: true })
@@ -139,9 +138,11 @@ export default async function runScenario(page, origin) {
         assert(await newPrompt.inputValue() === "", "Create should open a fresh workspace")
         await testPage.reload()
         await newPrompt.waitFor()
-        await testPage.getByRole("button", { name: "我的工作台", exact: true }).first().click()
+        await testPage.getByRole("list", { name: "主导航" }).getByRole("button", { name: "我的工作台", exact: true }).click()
+        const entry = main.getByRole("list", { name: "工作台列表" }).getByRole("button", { name: title, exact: true })
+        await entry.waitFor()
         const savedQueryPath = `/api/workspaces/${encodeURIComponent(workspace.id)}/query`
-        const reopened = await postFromUi(savedQueryPath, () => main.getByRole("button", { name: title, exact: true }).click())
+        const reopened = await postFromUi(savedQueryPath, () => entry.click())
         assert(reopened.request().postDataJSON()?.revision === workspace.revision, "Expected the saved workspace revision")
         await assertRows("Alpha", "Beta")
 
@@ -153,7 +154,7 @@ export default async function runScenario(page, origin) {
         assert(usageResponse.ok(), "Could not read fixture model usage")
         const modelRequests = (await usageResponse.json()).generationRequests
         assert(generationRequests === 1, `Expected one generation request, received ${generationRequests}`)
-        assert(modelRequests === 3, `Expected three model requests for creation, received ${modelRequests}`)
+        assert(modelRequests === 2, `Expected two model requests for creation, received ${modelRequests}`)
         const dailyGenerationRequests = generationRequests - 1
 
         await button("展开 AI").click()
@@ -191,7 +192,7 @@ export default async function runScenario(page, origin) {
         const persisted = await (await testPage.request.get(workspaceUrl)).json()
         assert(persisted.revision === workspace.revision + 2 && persisted.document.title === modifiedTitle, "Wrong saved revision or title")
         const finalUsage = await (await testPage.request.get(`${origin}/test-info`)).json()
-        assert(generationRequests === 3 && finalUsage.generationRequests === 9,
+        assert(generationRequests === 3 && finalUsage.generationRequests === 8,
             `Expected creation plus plan, describe, propose per edit. Received ${generationRequests} turns and ${finalUsage.generationRequests} calls`)
         assert(errors.length === 0, `Browser errors: ${errors.join("; ")}`)
         return {

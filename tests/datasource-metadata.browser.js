@@ -1,3 +1,5 @@
+import assert from "node:assert/strict"
+
 export default async function runScenario(page, origin) {
     const context = await page
         .context()
@@ -10,9 +12,6 @@ export default async function runScenario(page, origin) {
         if (request.url().endsWith("/schema")) schemaRequests++
     })
     testPage.on("pageerror", (error) => errors.push(error.message))
-    const assert = (condition, message) => {
-        if (!condition) throw new Error(message)
-    }
     try {
         await testPage.goto(`${origin}/`)
         const info = await (await testPage.request.get(`${origin}/test-info`)).json()
@@ -26,7 +25,7 @@ export default async function runScenario(page, origin) {
         await add.click()
         await testPage.getByLabel("名称", { exact: true }).fill("结构验收示例库")
         // This scenario exercises manual editing starting with empty notes.
-        await testPage.getByRole("checkbox", { name: "AI 自动补全表和字段说明" }).uncheck()
+        await testPage.getByRole("checkbox", { name: "AI 自动分析与补全" }).uncheck()
         await testPage.getByLabel("服务器上的数据库文件路径").fill(info.metadataPath)
         await testPage.getByRole("button", { name: "测试并添加" }).click()
         await testPage.getByText("连接已添加。", { exact: true }).waitFor()
@@ -56,15 +55,6 @@ export default async function runScenario(page, origin) {
         const tab = name => testPage.getByRole("tab", { name, exact: true })
         const search = testPage.getByLabel("搜索表或视图")
         const orders = testPage.getByRole("heading", { name: "orders", exact: true })
-        async function chooseAiScope(name) {
-            const trigger = testPage.getByRole("button", { name: "AI 范围", exact: true })
-            await trigger.click()
-            const radio = testPage.getByRole("radio", { name, exact: true })
-            await radio.click()
-            await radio.waitFor({ state: "hidden" })
-            const label = name === "仅选择的表和字段" ? "仅选中字段" : "全部授权字段"
-            assert((await trigger.innerText()).includes(label), "The scope summary must reflect the selected option")
-        }
         const edit = testPage.getByRole("button", { name: "编辑说明" })
         const ask = testPage.getByRole("button", { name: "用此表提问" })
         await search.waitFor()
@@ -89,17 +79,8 @@ export default async function runScenario(page, origin) {
             "Composite foreign key must be visible",
         )
         const selectTable = name => testPage.locator("main aside").getByRole("button", { name: new RegExp("^" + name) }).click()
-        await tab("业务规则").click()
-        const term = testPage.getByLabel("业务术语", { exact: true })
-        await term.fill("订单状态")
-        await search.fill("customers")
-        assert(await orders.isVisible(), "Searching must not silently redirect an incomplete rule")
-        await selectTable("customers")
-        assert(await term.inputValue() === "", "Do not reuse another table's rule")
-        await search.clear()
-        await selectTable("orders")
-        assert(await term.inputValue() === "订单状态", "A table change should preserve an incomplete rule")
-        await term.clear()
+        const settings = testPage.getByRole("tablist", { name: "数据表设置" })
+        assert.deepEqual(await settings.getByRole("tab").allTextContents(), ["字段结构", "权限与分析", "表关系"])
         await tab("字段结构").click()
         await edit.click()
         const save = testPage.getByRole("button", { name: "保存更改" })
@@ -113,35 +94,19 @@ export default async function runScenario(page, origin) {
         await testPage.getByLabel("字段 amount 的业务说明").clear()
         assert(await save.isDisabled(), "Clearing previously blank notes should restore a clean form")
         await tab("权限与分析").click()
-        await chooseAiScope("仅选择的表和字段")
-        await chooseAiScope("全部授权字段（默认）")
-        assert(await save.isDisabled(), "Restoring the original scope should clear the draft")
-        await chooseAiScope("仅选择的表和字段")
-        await testPage.getByLabel("amount AI").uncheck()
-        await chooseAiScope("全部授权字段（默认）")
+        assert(await testPage.getByLabel("允许读取此表").isChecked(), "New sources should be readable before any manual grants")
+        assert(await testPage.getByLabel("允许读取当前结果中的全部表和字段").isChecked(), "Every discovered table should be enabled")
+        assert(!await testPage.getByLabel("当前结果全部AI 取值").isChecked(), "Skipping analysis should leave value access off")
+        assert(await testPage.getByRole("button", { name: "AI 重新分析本表" }).isEnabled(), "Disabling automatic fill should not hide the schema")
+        await testPage.getByLabel("amount AI 取值").check()
+        await save.click()
+        await testPage.getByText("已保存，刷新页面后仍会保留。").waitFor()
         await tab("字段结构").click()
-        await tab("权限与分析").click()
-        await chooseAiScope("仅选择的表和字段")
-        assert(!(await testPage.getByLabel("amount AI").isChecked()), "Switching tabs should retain a previous exclusion")
-        await testPage.getByLabel("amount AI").check()
-        await chooseAiScope("全部授权字段（默认）")
-        await testPage.getByLabel("amount AI").uncheck()
-        await testPage.getByLabel("amount AI").check()
-        assert(await save.isDisabled(), "Reverting an AI-only change must not enable access control")
-        await testPage.getByRole("button", { name: "批量设置" }).click()
-        await testPage.getByLabel("批量操作").selectOption("inherit")
-        await testPage.getByLabel("选择 amount", { exact: true }).check()
-        await testPage.getByRole("button", { name: "应用", exact: true }).click()
-        assert(await save.isDisabled(), "Inheriting an untouched field must not create an empty policy")
-        await tab("字段结构").click()
+        if (await edit.isVisible()) await edit.click()
         await testPage.getByLabel("表的业务说明").fill("每条记录代表一笔订单")
         await testPage.getByLabel("字段 amount 的业务说明").fill("订单实付金额")
         await tab("权限与分析").click()
-        await chooseAiScope("仅选择的表和字段")
-        await testPage.getByLabel("amount AI").uncheck()
-        await chooseAiScope("全部授权字段（默认）")
-        await chooseAiScope("仅选择的表和字段")
-        assert(!(await testPage.getByLabel("amount AI").isChecked()), "Switching scope must preserve the field selection")
+        assert(await testPage.getByLabel("amount AI 取值").isChecked(), "Switching scope must preserve the field selection")
         await tab("表关系").click()
         await testPage.getByRole("button", { name: "添加关系", exact: true }).click()
         await testPage.getByLabel("目标表", { exact: true }).selectOption("customers")
@@ -181,8 +146,9 @@ export default async function runScenario(page, origin) {
         assert((await testPage.getByLabel("字段 amount 的业务说明").inputValue()) === "订单实付金额", "Field note must persist")
         const note = testPage.getByLabel("表的业务说明")
         await note.fill("冲突后准备放弃的说明")
-        await tab("业务规则").click()
-        await term.fill("冲突后准备放弃的术语")
+        await tab("表关系").click()
+        await testPage.getByRole("button", { name: "添加关系", exact: true }).click()
+        await testPage.getByLabel("关系说明（选填）").fill("冲突后准备放弃的关系")
         await tab("字段结构").click()
         await testPage.route("**/api/datasources/*/metadata", (route) => route.fulfill({
             status: 409, json: { error: "配置已更新" },
@@ -202,8 +168,8 @@ export default async function runScenario(page, origin) {
         }
         await testPage.getByText("有未保存的修改", { exact: true }).waitFor({ state: "hidden" })
         assert(await note.inputValue() === "每条记录代表一笔订单", "Conflict reload should restore the saved note")
-        await tab("业务规则").click()
-        assert(await term.inputValue() === "", "Discarding local changes should also clear incomplete rules")
+        await tab("表关系").click()
+        assert.ok(!await testPage.getByLabel("关系说明（选填）").isVisible(), "Discarding local changes should clear incomplete relationships")
         await tab("字段结构").click()
         await testPage.route("**/api/datasources/*/schema", async (route) => {
             const response = await route.fetch()
@@ -220,13 +186,13 @@ export default async function runScenario(page, origin) {
         await staleNote.waitFor({ state: "hidden" })
         assert((await testPage.getByLabel("字段 amount 的业务说明").inputValue()) === "订单实付金额", "Restoring a column must retain its note")
         await tab("权限与分析").click()
-        assert(!(await testPage.getByLabel("amount AI").isChecked()), "Selected scope must persist")
+        assert(await testPage.getByLabel("amount AI 取值").isChecked(), "Selected scope must persist")
         await tab("表关系").click()
         assert(await testPage.getByText("订单对应客户", { exact: true }).isVisible(), "Confirmed relation must persist")
         await tab("权限与分析").click()
-        await testPage.getByLabel("tenant_id AI").uncheck()
-        await testPage.getByLabel("tenant_id AI").check()
-        assert(await save.isDisabled(), "Reselecting a field must not count the selection order as an edit")
+        await testPage.getByLabel("amount AI 取值").uncheck()
+        await testPage.getByLabel("amount AI 取值").check()
+        assert(await save.isDisabled(), "Restoring a manual value grant should clear the draft")
         await tab("字段结构").click()
         await testPage.getByLabel("表的业务说明").fill("尚未保存的输入")
         await testPage.getByRole("button", { name: "返回数据源" }).click()
@@ -250,17 +216,9 @@ export default async function runScenario(page, origin) {
         await testPage.getByRole("button", { name: /^wide_fields/ }).click()
         await testPage.getByRole("heading", { name: "wide_fields", exact: true }).waitFor()
         await tab("权限与分析").click()
-        await testPage.getByRole("button", { name: "高级设置", exact: true }).click()
         const tableRead = testPage.getByRole("checkbox", { name: "允许读取此表", exact: true })
-        assert(await tableRead.isChecked(), "Views are readable on an unrestricted source")
-        const exportView = testPage.getByRole("checkbox", { name: "允许导出", exact: true })
-        await exportView.uncheck()
-        assert(!await tableRead.isChecked(), "A new policy requires explicit authorization to keep reading the view")
-        await tableRead.check()
-        assert(await tableRead.isChecked(), "It should be possible to explicitly allow the view")
-        await exportView.check()
-        assert(await testPage.getByRole("button", { name: "应用", exact: true }).isDisabled(), "Reverted settings do not enable a policy")
-        await testPage.getByRole("button", { name: "取消", exact: true }).click()
+        assert(await tableRead.isChecked())
+        assert(!await testPage.getByLabel("当前结果全部AI 取值").isChecked(), "The untouched view should retain its initial grants")
         await tab("字段结构").click()
         await edit.click()
         const columnNote = testPage.getByLabel("字段 field_39 的业务说明", { exact: true })
@@ -280,7 +238,8 @@ export default async function runScenario(page, origin) {
         await ask.click()
         await testPage.getByRole("button", { name: /已选择 1 个数据源，结构验收示例库/ }).waitFor()
         const question = testPage.getByRole("textbox", { name: "描述你想完成的业务任务" })
-        await testPage.getByText("目标表 · wide_fields", { exact: true }).waitFor()
+        await testPage.getByText("本轮关注 · wide_fields", { exact: true }).waitFor()
+        await testPage.getByRole("button", { name: "仅限此表", exact: true }).click()
         assert(await question.evaluate((field) => field === document.activeElement))
         assert((await question.inputValue()) === "", "The table must not overwrite the question")
         const turns = []
@@ -295,32 +254,79 @@ export default async function runScenario(page, origin) {
         await question.fill("再看下一页")
         await send.click()
         await testPage.getByRole("cell", { name: "field_40", exact: true }).waitFor()
-        assert(turns[1].continuation?.pageRef && !turns[1].tableTarget, "Use the signed page target only once")
+        assert(turns[1].tableTarget?.tableName === "wide_fields" && !turns[1].continuation?.pageRef)
         await question.fill("确认当前表")
         await send.click()
         await testPage.getByRole("button", { name: /结构验收示例库 · wide_fields/ }).click()
         await question.fill("查看选定表的字段")
-        await testPage.getByText("目标表 · wide_fields", { exact: true }).waitFor()
+        await testPage.getByText("仅限此表 · wide_fields", { exact: true }).waitFor()
         await send.click()
         await testPage.getByRole("cell", { name: "field_39", exact: true }).waitFor()
-        assert(turns[3].tableTarget?.tableName === "wide_fields" && turns[3].continuation?.choicesRef
+        assert(turns[3].tableTarget?.tableName === "wide_fields" && !turns[3].continuation?.choicesRef
             && !turns[3].continuation?.objectRef, "Editing a suggestion must retain the original scope and clear the temporary choice")
         await testPage.reload()
-        await testPage.getByText("目标表 · 上次选择的表", { exact: true }).waitFor()
+        await testPage.getByText("仅限此表 · 上次选择的表", { exact: true }).waitFor()
         await question.fill("查看选定表的字段")
         await send.click()
         await testPage.getByRole("cell", { name: "field_39", exact: true }).waitFor()
         assert(turns[4].conversationId === turns[3].conversationId, "Reload must keep the conversation")
+        assert.equal(turns[4].restoreHistory, true)
         assert(turns[4].resumeTable === true, "Reload must resume the selected table")
         assert(turns[4].dialogueRef && !turns[4].tableTarget && !turns[4].continuation,
             "Only the sealed conversation may restore the table scope")
+        await question.fill("确认当前表")
+        await send.click()
+        await testPage.getByRole("button", { name: /结构验收示例库 · wide_fields/ }).click()
+        const endpoint = origin + "/api/assistant/turns"
+        // A direct option click carries its signed choice. Free text must not replay that ticket.
+        await testPage.route(endpoint, route => {
+            const { requestId, dialogueRef } = route.request().postDataJSON()
+            return route.fulfill({ json: { requestId, dialogueRef, traceId: crypto.randomUUID(),
+                feedback: { action: "retry", notices: [] },
+                blocks: [{ kind: "text", blocked: "repeat_read", text: "未生成结果。", refs: [] }] } })
+        }, { times: 1 })
+        await send.click()
+        await testPage.getByText("未生成结果。", { exact: true }).waitFor()
+        assert.equal(await testPage.getByRole("button", { name: "继续原任务", exact: true }).count(), 0)
+        const picked = turns.at(-1)
+        assert(picked.resumeTable && picked.continuation?.optionIndex === 0 && picked.continuation?.choicesRef)
+        assert(!picked.focus && !picked.tableTarget && !picked.continuation.objectRef)
+        await question.fill("查看选定表的字段")
+        await send.click()
+        await testPage.getByRole("cell", { name: "field_39", exact: true }).waitFor()
+        assert.equal(turns.at(-1).taskAction, undefined)
+        assert.equal(turns.at(-1).dialogueRef, picked.dialogueRef)
+        assert.equal(turns.at(-1).resumeTable, true)
+        assert.equal(turns.at(-1).continuation, undefined)
+        await testPage.route(endpoint, route => route.fulfill({ status: 409, json: {
+            requestId: route.request().postDataJSON().requestId, traceId: crypto.randomUUID(), error: "这段对话暂时无法读取。",
+            code: "ai_dialogue_unavailable", stage: "input", action: "none", retryable: false,
+        } }), { times: 1 })
+        await question.fill("再看下一页")
+        await send.click()
+        await testPage.getByText(/这段对话暂时无法读取/).waitFor()
+        await testPage.getByText(/上次选择的表.*已失效/).waitFor()
+        await testPage.reload()
+        await testPage.getByText(/上次选择的表.*已失效/).waitFor()
+        await testPage.route(endpoint, route => route.fulfill({ json: {
+            requestId: route.request().postDataJSON().requestId, traceId: crypto.randomUUID(),
+            blocks: [{ kind: "text", text: "请重新选择范围后再查看。", refs: [] }],
+        } }), { times: 1 })
+        await question.fill("为什么失败了？")
+        await send.click()
+        await testPage.getByText("请重新选择范围后再查看。").waitFor()
+        assert.equal(turns.at(-1).conversationId, picked.conversationId)
+        assert.equal(turns.at(-1).dialogueRef, undefined)
+        assert.equal(turns.at(-1).consultation, true)
+        assert.equal(turns.at(-1).resumeTable, undefined)
+        assert.deepEqual(turns.at(-1).events, ["failed"])
         assert(errors.length === 0, `Browser errors: ${errors.join("; ")}`)
         return {
             realSqlite: true,
             compositeForeignKey: true,
             notesPersist: true,
             confirmedRelation: true,
-            aiScope: true,
+            aiValuePermission: true,
             draftPreserved: true,
             mobile: true,
             browserErrors: errors.length,

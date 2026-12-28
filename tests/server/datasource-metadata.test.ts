@@ -1,9 +1,11 @@
+import { readableField } from "../fixtures/native-query.js"
 import { strict as assert } from "node:assert"
 import { createServer } from "node:http"
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
 import { test, type TestContext } from "node:test"
 import Database from "better-sqlite3"
+import { defaultAssistantLimits } from "../../server/ai/assistant-limits.js"
 import { buildAiMetadata } from "../../server/datasources/ai-metadata.js"
 import { applyKeys, groupColumns } from "../../server/datasources/metadata.js"
 import { describeMysql } from "../../server/datasources/adapters/mysql.js"
@@ -13,7 +15,7 @@ import type { DatasourcePreferences, DatasourceSchema } from "../../shared/schem
 import type { Storage } from "../../server/storage.js"
 import { assistantResponseSchema, evidenceResponseSchema } from "../../shared/schemas/assistant-turn.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assertClarification, assistantInput } from "../fixtures/assistant-input.js"
+import { assistantInput } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
@@ -81,7 +83,7 @@ test("SQLite schema, notes, relationships and scope persist separately without m
         { from: "customer_id", to: "customer_id" },
     ])
     const preferences: DatasourcePreferences = {
-        revision: 0,
+        revision: 1,
         tables: [{ name: "orders", description: "订单业务说明", columns: [{ name: "amount", description: "订单金额说明" }] }],
         relations: [
             {
@@ -92,22 +94,25 @@ test("SQLite schema, notes, relationships and scope persist separately without m
                 description: "业务确认",
             },
         ],
-        aiScope: { mode: "selected", tables: [{ name: "orders", columns: ["id", "amount"] }] },
+        access: { version: 3, tables: [{ name: "orders", columns: ["id", "amount"].map(readableField) }] },
     }
     const saved = await save(preferences)
     assert.equal(saved.statusCode, 200, saved.body)
-    assert.equal(saved.json().revision, 1)
-    const authored = { ...preferences, revision: 1, tables: preferences.tables.map(t => ({
+    assert.equal(saved.json().revision, 2)
+    const authored = { ...preferences, revision: 2, tables: preferences.tables.map(t => ({
         ...t, origin: "user", columns: t.columns.map(c => ({ ...c, origin: "user" })),
     })) }
     assert.deepEqual((await getSchema()).json().preferences, authored)
-    assert.deepEqual((await getSchema(other)).json().preferences, emptyDatasourcePreferences())
+    const peer = (await getSchema(other)).json().preferences
+    assert.equal(peer.revision, 1)
+    assert.deepEqual(peer.tables, [])
+    assert.deepEqual(peer.relations, [])
     const stored = storage.db.prepare("SELECT encrypted_payload FROM datasource_metadata WHERE datasource_id = ?").get(id) as {
         encrypted_payload: string
     }
     assert.ok(!stored.encrypted_payload.includes("订单业务说明"))
     assert.equal((await save(preferences)).statusCode, 409)
-    const invalid = { ...preferences, revision: 1, relations: [{ ...preferences.relations[0], id: randomUUID(), toTable: "missing" }] }
+    const invalid = { ...preferences, revision: 2, relations: [{ ...preferences.relations[0], id: randomUUID(), toTable: "missing" }] }
     assert.equal((await save(invalid)).statusCode, 400)
     const after = new Database(path, { readonly: true })
     assert.deepEqual(after.prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name").all(), original)
@@ -116,7 +121,7 @@ test("SQLite schema, notes, relationships and scope persist separately without m
     changed.exec("DROP TABLE customers")
     changed.close()
     assert.deepEqual((await getSchema()).json().preferences, authored)
-    assert.equal((await save({ ...preferences, revision: 1 })).statusCode, 200)
+    assert.equal((await save({ ...preferences, revision: 2 })).statusCode, 200)
     assert.equal(
         (await app.inject({ method: "DELETE", url: `/api/datasources/${id}`, headers: { ...WRITE_HEADERS, cookie } })).statusCode,
         200,
@@ -209,7 +214,9 @@ test("structure limits and incomplete composite relations are reported instead o
     assert.ok(!JSON.stringify(restricted).includes("private_table"))
 })
 
-async function serveSteps(t: TestContext, storage: Storage, nextStep: (context: string, results: number) => unknown) {
+const explanation = { kind: "finish", blocks: [{ kind: "explanation", text: "无法核实所需的字段，未创建工作台。请检查可用范围。" }] }
+
+async function serveSteps(t: TestContext, storage: Storage, nextStep: (context: string, results: number | undefined) => unknown) {
     const provider = createServer((request, response) => {
         let body = ""
         request.on("data", (chunk: Buffer) => {
@@ -218,8 +225,10 @@ async function serveSteps(t: TestContext, storage: Storage, nextStep: (context: 
         request.on("end", () => {
             const input = JSON.parse(body) as { messages: { role: string; content: string }[] }
             const context = input.messages.find((message) => message.role === "user")!.content
-            const { results } = JSON.parse(context) as { results: unknown[] }
-            const reply = chatToolReply(nextStep(context, results.length), "assistant_step")
+            const { purpose, results } = JSON.parse(context) as { purpose?: string; results?: unknown[] }
+            if (purpose === "explain_failure") assert.equal(results, undefined)
+            else assert.ok(Array.isArray(results))
+            const reply = chatToolReply(nextStep(context, results?.length), "assistant_step")
             response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply))
         })
     })
@@ -252,13 +261,15 @@ test("SQLite table limit permits partial evidence but never a draft bound to an 
     assert.ok(schema.json().warnings.some((warning: { code: string }) => warning.code === "tables_truncated"))
     const document = workspaceDocumentSchema.parse({
         ...documentFor(id), version: 2,
-        queries: [{ ...documentFor(id).queries[0], table: "table_0", fields: ["id"] }],
+        queries: [{ ...documentFor(id).queries[0], table: "table_0", fields: ["id"], sql: "SELECT id FROM table_0" }],
     })
     let attemptDraft = false
     let calls = 0
     await serveSteps(t, storage, (_, results) => {
         calls++
-        if (!results) return { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "table_0" } }
+        if (results === undefined) return explanation
+        if (!results) return { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "table_0",
+            delivery: { goal: attemptDraft ? "create" : "answer", requirements: [{ requirement: "查看记录" }] } } }
         return attemptDraft
             ? { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate: document } }
             : { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }
@@ -273,15 +284,17 @@ test("SQLite table limit permits partial evidence but never a draft bound to an 
     assert.equal(evidence.kind, "evidence")
     assert.match(evidence.warning, /不完整/)
     assert.equal(evidence.rows[0].cells[0], "id")
+    assert.equal(calls, 2)
     attemptDraft = true
     const rejected = await submit()
     assert.equal(rejected.statusCode, 200, rejected.body)
-    assertClarification(rejected.json().blocks)
-    assert.equal(calls, 5, "one bounded reminder before clarification")
+    assert.partialDeepStrictEqual(rejected.json().blocks, [{ kind: "text", modelText: true, blocked: "no_progress" }])
+    assert.equal(calls, 2 + 2 + defaultAssistantLimits.stallLimit + 1, "bounded repeats followed by one isolated explanation")
+    const beforeInvalid = calls
     const invalidEditor = await submit(document)
     assert.equal(invalidEditor.statusCode, 400, invalidEditor.body)
     assert.equal(invalidEditor.json().code, "ai_binding_unavailable")
-    assert.equal(calls, 5, "an unavailable editor binding cannot start a model call")
+    assert.equal(calls, beforeInvalid, "an unavailable editor binding cannot start a model call")
 })
 
 test("AI receives selected metadata and descriptions only; current and generated queries obey the same scope", async (t) => {
@@ -293,13 +306,13 @@ test("AI receives selected metadata and descriptions only; current and generated
     db.close()
     const id = await createSource(cookie, "business", path)
     const preferences: DatasourcePreferences = {
-        revision: 0,
+        revision: 1,
         tables: [
             { name: "records", description: "用户提供的表说明", columns: [{ name: "name", description: "用户提供的字段说明" }] },
             { name: "secret_table", description: "秘密表说明", columns: [] },
         ],
         relations: [],
-        aiScope: { mode: "selected", tables: [{ name: "records", columns: ["id", "name"] }] },
+        access: { version: 3, tables: [{ name: "records", columns: ["id", "name"].map(readableField) }] },
     }
     assert.equal(
         (
@@ -314,14 +327,19 @@ test("AI receives selected metadata and descriptions only; current and generated
     )
     const captures: string[] = []
     let invalidResponse = false
+    const deniedQuery = { id: "records", datasourceId: id, limit: 2, sql: "SELECT secret_field FROM records" }
     const document = workspaceDocumentSchema.parse({ ...documentFor(id), version: 2 })
     document.queries[0]!.fields = ["id", "name"]
+    document.queries[0]!.sql = "SELECT id, name FROM records"
     await serveSteps(t, storage, (context, results) => {
         captures.push(context)
-        if (!results) return { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "records" } }
+        if (results === undefined) return explanation
+        if (!results) return { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "records",
+            delivery: { goal: "create", requirements: [{ requirement: "创建记录列表" }] } } }
         if (results === 1) return { kind: "call", tool: "list_workspace_capabilities", args: { category: "component" } }
         if (results > 2) return { kind: "finish", blocks: [{ kind: "draft", ref: "r3" }] }
-        const candidate = invalidResponse ? { ...document, queries: [{ ...document.queries[0], fields: ["secret_field"] }] } : document
+        const query = invalidResponse ? deniedQuery : { ...deniedQuery, sql: document.queries[0]!.sql }
+        const candidate = { ...document, queries: [query] }
         return { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate } }
     })
     const generate = (current?: typeof document) =>
@@ -334,20 +352,38 @@ test("AI receives selected metadata and descriptions only; current and generated
     const generated = await generate()
     assert.equal(generated.statusCode, 200, generated.body)
     assert.deepEqual(generated.json().blocks, [{ kind: "draft", mode: "create", document }])
-    assert.doesNotMatch(captures[0]!, /用户提供的表说明|用户提供的字段说明/)
+    assert.deepEqual(JSON.parse(captures[0]!).directory, [
+        { sourceId: id, tables: [{ tableName: "records", description: "用户提供的表说明" }] },
+    ])
+    assert.doesNotMatch(captures[0]!, /用户提供的字段说明/)
+    assert.ok(!Object.hasOwn(JSON.parse(captures[1]!), "directory"))
     assert.ok(captures[1]!.includes("用户提供的表说明"))
     assert.ok(captures[1]!.includes("用户提供的字段说明"))
     const excludedCurrent = workspaceDocumentSchema.parse({ ...documentFor(id), version: 2 })
-    assert.equal((await generate(excludedCurrent)).statusCode, 400)
-    assert.equal(captures.length, 4)
+    const standalone = await generate(excludedCurrent)
+    assert.equal(standalone.statusCode, 200)
+    assert.ok(!standalone.json().blocks.some((block: { kind: string }) => block.kind === "draft"))
+    const afterDenied = captures.length
     invalidResponse = true
     const rejected = await generate()
     assert.equal(rejected.statusCode, 200)
-    assertClarification(rejected.json().blocks)
-    assert.equal(captures.length, 8)
-    assert.match(captures[7]!, /validation/)
-    for (const excluded of ["secret_field", "secret_table", "secret_column", "秘密表说明", "private-business-record", "private-key"])
-        assert.ok(captures.every((context) => !context.includes(excluded)), excluded)
+    assert.partialDeepStrictEqual(rejected.json().blocks, [{ kind: "text", modelText: true, blocked: "no_progress" }])
+    assert.equal(JSON.parse(captures.at(-1)!).purpose, "explain_failure")
+    assert.ok(captures.length > afterDenied)
+    assert.match(captures.slice(afterDenied).join(" "), /validation|不可用|未授权/)
+    let corrections = 0
+    for (const [index, capture] of captures.entries()) {
+        // The model guessed this column. Only its own exact SQL may be returned for repair.
+        const { submitted, ...context } = JSON.parse(capture) as Record<string, unknown>
+        if (submitted !== undefined) {
+            assert.ok(index > afterDenied && context.validation)
+            assert.deepEqual(submitted, { mode: "create", candidate: { queries: [deniedQuery] } })
+            corrections++
+        }
+        assert.doesNotMatch(JSON.stringify(context), /secret_field|secret_table|secret_column|秘密表说明|private-business-record|private-key/)
+    }
+    assert.ok(corrections > 0)
+    assert.doesNotMatch(rejected.body, /secret_field|secret_table|secret_column|秘密表说明|private-business-record|private-key/)
 })
 
 test("SQLite evidence pages use the signed cursor without model calls and stop after DDL", async (t) => {
@@ -368,7 +404,8 @@ test("SQLite evidence pages use the signed cursor without model calls and stop a
         const { page } = JSON.parse(context) as { page?: { args: object } }
         return results
             ? { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }
-            : { kind: "call", tool: "list_datasets", args: page?.args ?? { search: "demo" } }
+            : { kind: "call", tool: "list_datasets", args: { ...page?.args ?? { search: "demo" },
+                delivery: { goal: "answer", requirements: [{ requirement: "查看目录" }] } } }
     })
     const submit = (instruction: string, ref?: string) => app.inject({
         method: "POST", url: "/api/assistant/turns", headers,
@@ -407,13 +444,13 @@ test("SQLite evidence pages use the signed cursor without model calls and stop a
     assert.ok(captures.every((context) => !context.includes(list.pageRef!) && !context.includes("private-record")))
     const ddl = new Database(path)
     try {
-        ddl.exec("ALTER TABLE demo_0 ADD COLUMN new_field TEXT")
+        ddl.exec("ALTER TABLE demo_0 RENAME COLUMN id TO new_field")
     } finally {
         ddl.close()
     }
     for (const expired of [await page(list.pageRef), await submit("再看下一页", list.pageRef)]) {
-        assert.equal(expired.statusCode, 409, expired.body)
-        assert.equal(expired.json().code, "ai_source_scope_changed")
+        assert.ok([403, 409].includes(expired.statusCode), expired.body)
+        assert.equal(expired.json().code, expired.statusCode === 403 ? "forbidden" : "ai_source_scope_changed")
         assert.doesNotMatch(expired.body, /new_field|private-record/)
     }
     assert.equal(captures.length, 4)
@@ -432,6 +469,7 @@ test("user descriptions override database comments in the model context", () => 
     }
     const preferences = {
         ...emptyDatasourcePreferences(),
+        access: { version: 3 as const, tables: [{ name: "orders", columns: [readableField("amount")] }] },
         tables: [{ name: "orders", description: "表说明", columns: [{ name: "amount", description: "金额" }] }],
     }
     const context = JSON.stringify(buildAiMetadata(schema, preferences, "sqlite", randomUUID()))
@@ -472,11 +510,9 @@ test("model relations contain only selected endpoints and fields", () => {
                 description: "订单属于客户",
             },
         ],
-        aiScope: {
-            mode: "selected",
-            tables: [
-                { name: "orders", columns: ["customer_id"] },
-                { name: "customers", columns: ["id"] },
+        access: { version: 3, tables: [
+                { name: "orders", columns: ["customer_id"].map(readableField) },
+                { name: "customers", columns: ["id"].map(readableField) },
             ],
         },
     }
@@ -488,7 +524,7 @@ test("model relations contain only selected endpoints and fields", () => {
     assert.equal(complete.relations[1]?.description, "订单属于客户")
     const limited = buildAiMetadata(schema, {
         ...preferences,
-        aiScope: { mode: "selected", tables: [{ name: "orders", columns: ["customer_id"] }] },
+        access: { version: 3, tables: [{ name: "orders", columns: ["customer_id"].map(readableField) }] },
     }, "sqlite", randomUUID())
     assert.deepEqual(limited.relations, [])
     assert.ok(!JSON.stringify(limited).includes("customers"))

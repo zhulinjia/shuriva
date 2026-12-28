@@ -32,13 +32,14 @@ async function checkCreation(page, origin) {
 
 async function createDashboard(page, origin, headers) {
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
-    const base = { datasourceId: source.id, table: "records" }
+    const base = { operation: { id: "data.query", version: 2 }, datasourceId: source.id, table: "records" }
     const chart = { type: "chart", queryId: "groups", xField: "status", yField: "n" }
     const saved = await page.request.post(origin + "/api/workspaces", { headers, data: {
         version: 2, title: "光标验收",
         queries: [
-            { ...base, id: "groups", fields: ["status", "n"], groupBy: ["status"], aggregates: [{ fn: "count", field: "id", as: "n" }] },
-            { ...base, id: "records", fields: ["id", "status"] },
+            { ...base, id: "groups", fields: ["status", "n"], sql: "SELECT status, COUNT(id) AS n FROM records GROUP BY status",
+                annotations: { dimensions: ["status"], measures: [{ fn: "count", field: "id", as: "n" }] } },
+            { ...base, id: "records", fields: ["id", "status"], sql: "SELECT id, status FROM records", identity: "id" },
         ],
         components: [
             { ...chart, id: "pie", title: "点击查看", chartType: "pie" },

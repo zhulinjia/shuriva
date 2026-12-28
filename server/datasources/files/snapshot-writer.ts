@@ -49,6 +49,7 @@ export function writeSnapshot(
             if (db.pragma("user_version", { simple: true }) !== expectedRevision)
                 throw new ServiceError("conflict", "文件数据源已更新，请读取最新结构后重试。", "file_revision_conflict")
             const names = new Set<string>()
+            const initialTables: { name: string; columns: { name: string }[] }[] = []
             for (const selection of selections) {
                 const lower = selection.table.toLowerCase()
                 if (names.has(lower)) throw new ServiceError("invalid_input", "一批导入中的目标表名必须互不相同。")
@@ -56,6 +57,7 @@ export function writeSnapshot(
                 const table = tables.find((table) => table.fileIndex === selection.fileIndex && table.sheet === selection.sheet)
                 if (!table) throw new ServiceError("invalid_input", "文件中没有选中的表，请重新预览。")
                 applyTable(db, selection, table)
+                if (!expectedRevision) initialTables.push({ name: selection.table, columns: table.columns.map(name => ({ name })) })
             }
             const totals = db.prepare(`SELECT COUNT(DISTINCT tables.name) AS tables, COUNT(*) AS columns
                 FROM sqlite_schema AS tables, pragma_table_info(tables.name) AS fields WHERE tables.type = 'table'`).get() as
@@ -63,9 +65,8 @@ export function writeSnapshot(
             if (totals.tables > MAX_TABLES || totals.columns > MAX_COLUMNS)
                 throw new ServiceError("invalid_input", "数据源中的表或字段过多，请拆分为不同的数据源。")
             if (relations.length) assertFileRelations(db, relations)
-            const nextRevision = expectedRevision + 1
-            db.pragma(`user_version = ${nextRevision}`)
-            return nextRevision
+            db.pragma(`user_version = ${expectedRevision + 1}`)
+            return initialTables
         }).immediate()
     } finally {
         db.close()

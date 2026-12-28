@@ -20,7 +20,7 @@ test("Chrome on PostgreSQL: a confirmed parent note clears the child, independen
         INSERT INTO public.visits VALUES (1,1,'首次到访'),(2,2,'再次到访');
         GRANT SELECT ON public.visits TO reader`)
     const { sourceId, resourceId } = grant
-    const base = { table: "members", scope: "all" as const, revision: 1, enabled: true, sourceId }
+    const base = { table: "members", revision: 1, enabled: true, sourceId }
     const workflows: WorkflowPilot = {
         reviewer: "local-operator",
         exports: () => [{ ...base, columns: ["id", "nickname"] }],
@@ -46,7 +46,15 @@ test("Chrome on PostgreSQL: a confirmed parent note clears the child, independen
         ]
         const combined = workspaceDocumentSchema.parse({
             ...document, title: "跨操作验收", actions: [...document.actions!, ...actions],
-            queries: [...document.queries, { id: "visits", datasourceId: sourceId, table: "visits", fields: ["id", "label"] }],
+            queries: [...document.queries, {
+                id: "visits",
+                datasourceId: sourceId,
+                table: "visits",
+                fields: ["id", "label"],
+                operation: { id: "data.query", version: 2 } as const,
+                sql: "SELECT id, label FROM visits",
+                identity: "id",
+            }],
             components: [...document.components, { id: "child", type: "table", title: "到访历史", queryId: "visits", rowsFrom }],
         })
         await seed.workspaces.create(combined)

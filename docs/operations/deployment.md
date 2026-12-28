@@ -32,24 +32,26 @@ Compose 只向应用传递列出的设置。未设置 `SHURIVA_AI_ALLOWED_ORIGIN
 
 ## 助手每轮限制
 
-创建、编辑和查询使用同一组设置。用户每发送一次消息开始新的一轮。默认由助手按任务进展决定工具调用和模型请求次数，超时、连续无进展、数据大小和实例每日额度仍会限制本轮执行。一次模型请求可以提出多个工具调用，两者分别计数。
+每条用户消息启动一轮，创建、编辑和查询共用设置。默认不单独限制模型请求、工具调用和自动纠错次数。超时、连续无进展、请求和结果大小、实例每日额度仍生效。一批元数据读取只占一次模型请求，实际执行的工具逐项计数。
 
-在启动目录的 `.env` 或进程环境中设置以下变量，进程环境优先。省略变量使用默认值。填写十进制正整数，仅自动纠错次数允许为 0。空值和无效值会在打开数据库前阻止启动。修改后重启服务，使用 Compose 时执行 `docker compose up -d --wait`。
+在启动目录的 `.env` 或进程环境中设置以下变量，进程环境优先。省略变量使用默认值。填写十进制正整数，仅 `SHURIVA_AI_REPAIRS` 允许留空或设为 0。其他空值和无效值会在打开数据库前阻止启动。修改后重启服务，使用 Compose 时执行 `docker compose up -d --wait`。
 
 | 环境变量 | 默认值 | 含义 |
 | --- | ---: | --- |
 | `SHURIVA_AI_TOOL_CALLS` | 自动 | 每轮工具调用次数上限 |
 | `SHURIVA_AI_MODEL_REQUESTS` | 自动 | 每轮模型请求次数上限 |
 | `SHURIVA_AI_TIMEOUT_SECONDS` | 90 | 单轮超时秒数 |
-| `SHURIVA_AI_REPAIRS` | 2 | 模型每轮纠错次数。0 关闭模型纠错，仍执行可确定的本地绑定与校验 |
-| `SHURIVA_AI_STALL_LIMIT` | 2 | 连续无进展的次数上限 |
+| `SHURIVA_AI_REPAIRS` | 不单独限制 | 省略或留空使用默认值。正整数限制每轮模型纠错次数，0 关闭模型纠错。程序仍执行绑定与校验 |
+| `SHURIVA_AI_INPUT_TOKENS` | 不单独限制 | 每轮模型累计输入 Token 上限 |
+| `SHURIVA_AI_OUTPUT_TOKENS` | 不单独限制 | 每轮模型累计输出 Token 上限，单次请求最多使用剩余额度 |
+| `SHURIVA_AI_STALL_LIMIT` | 2 | 连续无进展的次数上限。修改 SQL 或绑定后仍命中同一规则，不会仅因错误码相同被判为重复 |
 | `SHURIVA_AI_PROMPT_KIB` | 128 | 单次动态上下文上限，单位 KiB |
 | `SHURIVA_AI_REQUEST_KIB` | 1024 | 每轮累计完整请求体上限，含提示词和工具定义，单位 KiB |
 | `SHURIVA_AI_TOOL_INPUT_BYTES` | 100000 | 单次工具参数字节数上限 |
 | `SHURIVA_AI_TOOL_OUTPUT_BYTES` | 64000 | 单次工具返回字节数上限 |
 | `SHURIVA_AI_TOTAL_TOOL_OUTPUT_BYTES` | 192000 | 每轮工具返回的累计字节数上限 |
 
-单次限制和累计限制分别检查，先达到的限制先起作用。1 KiB 等于 1024 字节。字节数和模型计费的 Token 数没有固定换算关系。需要限制实例当日用量时，单独配置 `SHURIVA_AI_DAILY_REQUESTS` 和 `SHURIVA_AI_DAILY_TOKENS`。
+单次限制和累计限制分别检查，先达到的限制先起作用。1 KiB 等于 1024 字节。设置 Token 限额后，发送前用完整请求字节数保守预留输入额度，并预留剩余输出额度。收到供应商的有效用量后，按输入和输出分别结算一次。缺少哪项回执，就保留哪项预留，因此可能提前停止。预留量不能作为实际计费量。实例当日用量另由 `SHURIVA_AI_DAILY_REQUESTS` 和 `SHURIVA_AI_DAILY_TOKENS` 控制。
 
 ## 健康检查
 

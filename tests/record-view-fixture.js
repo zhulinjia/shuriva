@@ -1,3 +1,4 @@
+import { grantFixture } from "./fixtures/browser-access.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import Database from "better-sqlite3"
@@ -37,10 +38,11 @@ export async function openRecordViews(page, origin, views, invalid, pivots = {})
     const path = info.path + "." + randomUUID() + ".sqlite"
     seed(path)
     const source = await post("/api/datasources", { name: "任务视图", engine: "sqlite", config: { path } })
-    const base = { datasourceId: source.id, table: "tasks" }
+    await grantFixture(page, origin, source.id)
+    const base = { operation: { id: "data.query", version: 2 }, datasourceId: source.id, table: "tasks" }
     const rows = {
         ...base, id: "rows", fields: ["id", "name", "parent_id", "planned", "team", "stage", "amount", "note"],
-        orderBy: { field: "id", direction: "asc" },
+        sql: "SELECT id, name, parent_id, planned, team, stage, amount, note FROM tasks ORDER BY id", identity: "id",
     }
     const component = (id, recordView) => ({
         id, type: "table", title: id, recordView,

@@ -3,7 +3,7 @@ import {
     apiReadParamsSchema, type ApiOperation, type ApiReadParams, type ApiSource, type ApiValues,
 } from "../../../shared/schemas/api-source.js"
 import { apiPageResultSchema, type ApiPageResult } from "../../../shared/schemas/api-workspace.js"
-import { queryModel, querySchema, type ApiQuery, type WorkspaceQuery } from "../../../shared/schemas/workspace-query.js"
+import { querySchema, type ApiQuery, type WorkspaceQuery } from "../../../shared/schemas/workspace-query.js"
 import { ServiceError } from "../../errors.js"
 import { invalid, parameters } from "./parameters.js"
 import { projectResponse, upstream } from "./result.js"
@@ -65,9 +65,9 @@ export class ApiReads {
         signal.throwIfAborted()
         const parsed = querySchema.safeParse(input)
         const runtime = apiReadParamsSchema.safeParse(request)
-        const model = parsed.success && queryModel(parsed.data)
-        if (!model || model.kind !== "api" || !runtime.success || !scope) invalid("接口查询参数无效。")
-        const { query } = model
+        const model = parsed.success && parsed.data
+        if (!model || !model.api || !runtime.success || !scope) invalid("接口查询参数无效。")
+        const query = { ...model, api: model.api }
         const { source, revisions } = store.load(query.datasourceId)
         checkRevision(query, revisions)
         const params = runtime.data

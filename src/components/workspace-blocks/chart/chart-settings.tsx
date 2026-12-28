@@ -149,7 +149,7 @@ export default function ChartSettings({ component, query, commitChart, document,
             <form className="flex min-h-0 flex-col" noValidate onSubmit={(event) => { event.preventDefault(); apply() }}>
                 <div className="min-h-0 divide-y overflow-auto overscroll-contain px-4 text-label [&>*]:py-4">
                     <Appearance draft={draft} update={update} />
-                    {query.timeBucket?.as === draft.xField && <DefaultTime time={defaultTime(draft.time, query.timeBucket.unit)} fixed={!!draft.transforms?.length}
+                    {query.timeAxis?.as === draft.xField && <DefaultTime time={defaultTime(draft.time, query.timeAxis.unit)} fixed={!!draft.transforms?.length}
                         change={(time) => update({ ...draft, time })} />}
                     <SettingsFields chart={draft} query={query} update={update} />
                     <AnalysisSettings chart={draft} update={update} query={query} />

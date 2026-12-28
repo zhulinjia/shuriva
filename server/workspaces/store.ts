@@ -41,9 +41,6 @@ export class WorkspaceStore {
         return this.#references.usesDatasource(datasourceId)
     }
 
-    lookupAliases(datasourceId: string) {
-        return this.#references.lookupAliases(datasourceId)
-    }
 
     get(id: string): StoredWorkspace | null {
         const row = this.#db.prepare<[string], WorkspaceRow>(

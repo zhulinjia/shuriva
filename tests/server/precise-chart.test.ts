@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test, { type TestContext } from "node:test"
@@ -8,15 +9,14 @@ import { compileQuery } from "../../server/datasources/query.js"
 import { chartLinkParamsSchema, chartQueryParamsSchema, querySchema, type ChartQueryParams } from "../../shared/schemas/workspace-query.js"
 
 const source: Datasource = { id: randomUUID(), engine: "sqlite", name: "订单", config: { path: ":memory:" } }
-const details = querySchema.parse({ id: "details", datasourceId: source.id, table: "orders", fields: ["id"] })
+const details = querySchema.parse({ id: "details", datasourceId: source.id, table: "orders", fields: ["id"], operation: { id: "data.query", version: 2 } as const, sql: "SELECT id FROM orders" })
 const orders = querySchema.parse({
-    ...details, id: "orders", fields: ["period", "events", "people"], groupBy: ["period"],
-    timeBucket: { field: "placed", as: "period", unit: "day" },
-    filters: [{ field: "state", operator: "eq", value: "paid" }],
-    aggregates: [{ fn: "count", field: "id", as: "events" }, { fn: "countDistinct", field: "buyer", as: "people" }],
-    orderBy: { field: "period", direction: "asc" },
+    ...details, id: "orders", fields: ["period", "events", "people"],
+    timeAxis: { field: "placed", as: "period", unit: "day" },
+    sql: "SELECT DATE(placed) AS period, COUNT(id) AS events, COUNT(DISTINCT buyer) AS people FROM orders WHERE state = :state AND tenant = :tenant GROUP BY DATE(placed) ORDER BY period",
+    parameters: { state: "paid", tenant: "north" },
 })
-const access = { tables: [{ name: "orders", row: { field: "tenant", value: "north" } }] }
+const access = { version: 3 as const, tables: [{ name: "orders", columns: ["id","buyer","placed","state","tenant"].map(readableField) }] }
 const anchor = new Date(2026, 0, 1, 0, 45, 0, 123).getTime()
 const rolling = { range: { type: "rolling", unit: "minute", count: 90 }, unit: "hour", anchor } as const
 const first = "2025-12-31 23:00:00"
@@ -83,7 +83,7 @@ test("a 90-minute previous interval aligns rows before grouping, DISTINCT, HAVIN
     assert.deepEqual(read(rolling), current)
     assert.deepEqual(read(compare), previous)
     assert.deepEqual(read(compare, querySchema.parse({ ...orders, limit: 1, offset: 1 })), previous.slice(1))
-    assert.deepEqual(read(compare, querySchema.parse({ ...orders, having: [{ field: "events", operator: "gt", value: 3 }] })), previous.slice(1))
+    assert.deepEqual(read(compare, querySchema.parse({ ...orders, sql: orders.sql!.replace(" ORDER BY", " HAVING COUNT(id) > 3 ORDER BY") })), previous.slice(1))
     for (const [i, day] of ["2025-12-31", "2026-01-01"].entries()) {
         const clip = clipDay(day)
         assert.deepEqual(read({ ...rolling, clip }), [current[i]])
@@ -167,8 +167,8 @@ test("comparison and drilling cannot bypass field access, source binding or the 
     const clip = clipDay("2026-01-01")
     const compare = { ...rolling, clip, compare: "previous" } as const
     for (const chart of [rolling, { ...rolling, clip }, compare]) {
-        for (const column of [{ name: "placed", filter: false }, { name: "buyer", aggregate: false }]) {
-            const restricted = { tables: [{ name: "orders", columns: [column] }] }
+        for (const column of ["placed", "buyer"]) {
+            const restricted = { version: 3 as const, tables: [{ name: "orders", columns: access.tables[0]!.columns.filter(c => c.name !== column) }] }
             assert.throws(() => compileQuery(source, orders, tables, "rows", [], { chart, access: restricted }), { code: "forbidden" })
         }
         assert.throws(() => compileQuery(source, { ...orders, datasourceId: randomUUID() }, tables, "rows", [], { chart }))

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
 import type { DatabasePreview, DatabaseStatus, FormInput, RecordForm } from "@shared/schemas/database"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import { Button } from "@/components/ui/button"
@@ -194,18 +194,40 @@ function RecordEditor(props: RecordDialogProps) {
     </>
 }
 
-export function RecordActions({ config, binding, page, selected, canPrefill }: {
+export function RecordActions({ config, binding, page, selected, canPrefill, fullPage, allowRowEdit, children }: {
     config: RecordForm; binding: Binding; page: ActionPage; canPrefill: boolean; selected: WorkspaceQueryRow[]
+    fullPage: boolean; allowRowEdit: boolean
+    children: (toolbar: ReactNode, editRow?: (row: WorkspaceQueryRow) => ReactNode) => ReactNode
 }) {
-    const [draft, setDraft] = useState<Draft>()
-    if (draft && !draft.submitted && !includesRows(page, draft.pageId, draft.rows, config.keyField)) setDraft(undefined)
+    const [draft, setDraft] = useState<Draft & { workspace: Binding["workspace"] }>()
+    const { workspace } = binding
+    if (draft && (draft.workspace.id !== workspace.id || draft.workspace.revision !== workspace.revision ||
+        !draft.submitted && (!includesRows(page, draft.pageId, draft.rows, config.keyField) ||
+            draft.operation === "update" && draft.rows.length === 1 && !canPrefill))) setDraft(undefined)
+
+    // Only the toolbar reads the selection. Row and card triggers always capture one explicit record.
+    function open(operation: Operation, rows: WorkspaceQueryRow[]) {
+        if (page?.ready && !draft) setDraft({ workspace, pageId: page.id, operation, rows })
+    }
+    const toolbarOperations = config.operations.filter(op => op === "insert" || fullPage && (op !== "update" || config.updateEntry !== "row"))
+    const showRowEdit = allowRowEdit && (config.updateEntry === "row" || config.updateEntry === "both")
     const valid = selected.length > 0 && selected.length <= 100 && selected.every(row => recordKey(row, config.keyField) !== undefined)
     const blockedPrefill = selected.length === 1 && !canPrefill
-    return <>
-        {config.operations.map(operation => <Button size="sm" variant="outline" key={operation} disabled={!page?.ready || operation !== "insert" && !valid || operation === "update" && blockedPrefill}
-            onClick={() => page?.ready && setDraft({ pageId: page.id, operation, rows: operation === "insert" ? [] : selected })}>{labels[operation]}</Button>)}
-        {blockedPrefill && valid && config.operations.includes("update") &&
+    const toolbar = <>
+        {toolbarOperations.map(operation => <Button size="sm" variant="outline" key={operation} disabled={!page?.ready || operation !== "insert" && !valid || operation === "update" && blockedPrefill}
+            onClick={() => open(operation, operation === "insert" ? [] : selected)}>{labels[operation]}</Button>)}
+        {(!canPrefill && showRowEdit || blockedPrefill && valid && toolbarOperations.includes("update")) &&
             <span className="text-caption text-muted-foreground">编辑前请显示表单原始字段并移除对应替换规则或脚本。</span>}
+        {!allowRowEdit && config.updateEntry === "row" &&
+            <span className="text-caption text-muted-foreground">请切换为表格后逐条编辑。</span>}
+    </>
+    function editRow(row: WorkspaceQueryRow) {
+        if (recordKey(row, config.keyField) === undefined) return <span>记录标识不可用</span>
+        return <Button type="button" size="sm" variant="outline" aria-haspopup="dialog" aria-label="编辑此条记录"
+            disabled={!page?.ready || !canPrefill} onClick={() => open("update", [row])}>编辑</Button>
+    }
+    return <>
+        {children(toolbar, showRowEdit ? editRow : undefined)}
         {draft && <RecordEditor config={config} draft={draft} binding={binding} ready={!!page?.ready}
             submitted={() => setDraft({ ...draft, rows: [], submitted: true })} close={() => setDraft(undefined)} />}
     </>

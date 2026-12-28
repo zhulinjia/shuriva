@@ -138,9 +138,9 @@ test("only the target's type and lineage bind a script within the same component
     assert.notEqual(original, transformFingerprint({ ...table, id: "other" }, query, spec, "sqlite", projection))
     assert.notEqual(original, transformFingerprint({ ...table, queryId: "other" }, { ...query, id: "other" }, spec, "sqlite", projection))
     assert.notEqual(original, fingerprint(query, projection, { ...spec, scope: "page" }))
-    assert.notEqual(original, fingerprint({ ...query, distinct: true }))
+    assert.notEqual(original, fingerprint({ ...query, sql: query.sql!.replace("SELECT", "SELECT DISTINCT") }))
     for (const fields of [["name"], ["status", "name", "id"]]) {
-        const edited = { ...query, fields }
+        const edited = { ...query, fields, sql: "SELECT " + fields.join(", ") + " FROM records", identity: fields.includes("id") ? query.identity : undefined }
         assert.equal(original, fingerprint(edited, resolveQueryTable(edited, [records], "sqlite")))
     }
     const blob = { ...records, columns: records.columns.map((c) => c.name === "status" ? { ...c, type: "BLOB" } : c) }
@@ -154,7 +154,7 @@ test("only the target's type and lineage bind a script within the same component
         ...projection, outputTable: { ...projection.outputTable, columns: records.columns.filter((c) => c.name !== "name") },
     }), { reason: "workspace_transform_binding" })
     const grouped = (field: string, fn: "count" | "countDistinct") => {
-        const input = { ...query, fields: ["name", "total"], groupBy: ["name"], aggregates: [{ fn, field, as: "total" }] }
+        const input = { ...query, fields: ["name", "total"], sql: "SELECT name, COUNT(" + (fn === "countDistinct" ? "DISTINCT " : "") + field + " ) AS total FROM records GROUP BY name", identity: undefined, annotations: { dimensions: ["name"], measures: [{ fn, field, as: "total" }] } }
         return fingerprint(input, resolveQueryTable(input, [records], "sqlite"), {
             ...spec, target: "total",
         })
@@ -163,8 +163,7 @@ test("only the target's type and lineage bind a script within the same component
     assert.notEqual(grouped("id", "count"), grouped("status", "count"))
     const relationId = randomUUID()
     const related = (toTable: string) => {
-        const lookup = { relationId, fields: [{ field: "status", as: "linked" }] }
-        const input = { ...query, fields: ["name", "linked"], lookup }
+        const input = { ...query, fields: ["name", "linked"], identity: undefined, sql: "SELECT r.name, c.status AS linked FROM records r JOIN " + toTable + " c ON r.id = c.id" }
         const relation = { id: relationId, fromTable: records.name, toTable, mappings: [{ from: "id", to: "id" }] }
         return fingerprint(input, resolveQueryTable(input, [records, { ...records, name: toTable }], "sqlite", [relation]), {
             ...spec, target: "linked",

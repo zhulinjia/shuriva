@@ -3,12 +3,19 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { columnChanges } from "../../shared/table-presentation.js"
-import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { componentReadKey } from "../../src/app/community/workspaces/runtime/workspace-filter-state.js"
 
 const original = workspaceDocumentSchema.parse({
     version: 2, title: "记录",
-    queries: [{ id: "q", datasourceId: randomUUID(), table: "items", fields: ["id", "name"] }],
+    queries: [{
+        id: "q",
+        datasourceId: randomUUID(),
+        table: "items",
+        fields: ["id", "name"],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT id, name FROM items",
+    }],
     components: [{ id: "t", type: "table", queryId: "q", title: "列表", columns: [{ field: "name", label: "姓名" }] }],
 })
 function appearance(columns: unknown[]) {

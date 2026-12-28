@@ -105,15 +105,14 @@ async function checkTable(client: Client, target: NoteTarget, plan: ReturnType<t
          ORDER BY a.attnum`,
         [target.table],
     )
-    const { keyField, noteField, versionField, scopeField } = target
+    const { keyField, noteField, versionField } = target
     const fields = new Map(rows.map((row) => [row.name, row]))
     const key = fields.get(keyField)
     const version = fields.get(versionField)
-    ensure(new Set([keyField, noteField, versionField, scopeField]).size === 4)
+    ensure(new Set([keyField, noteField, versionField]).size === 3)
     ensure(key?.kind === "integer" && key.primary && key.required && key.readable)
     ensure(version?.kind === "integer" && version.required && version.readable)
     ensure(fields.get(noteField)?.kind === "text" && fields.get(noteField)?.readable)
-    ensure(fields.get(scopeField)?.kind === "text" && fields.get(scopeField)?.readable)
     ensure(rows.every((row) => row.writable === (row.name === noteField || row.name === versionField)))
     for (const { field } of target.filters) {
         const column = fields.get(field)
@@ -125,11 +124,11 @@ async function checkTable(client: Client, target: NoteTarget, plan: ReturnType<t
 }
 
 function rowPlan(target: NoteTarget, key: number) {
-    const { keyField, noteField, versionField, scopeField, scopeValue, filters } = target
-    ensure(notePrepareSchema.shape.key.safeParse(key).success && scopeValue.trim() && !/[\0\p{Surrogate}]/u.test(scopeValue))
+    const { keyField, noteField, versionField, filters } = target
+    ensure(notePrepareSchema.shape.key.safeParse(key).success)
     ensure(filters.length <= WORKSPACE_QUERY_FILTER_LIMIT)
-    const conditions = [`${identifier(keyField)} = $1`, `${identifier(scopeField)} COLLATE "C" = $2`]
-    const values: (number | string | boolean)[] = [key, scopeValue]
+    const conditions = [`${identifier(keyField)} = $1`]
+    const values: (number | string | boolean)[] = [key]
     for (const { field, operator, value } of filters) {
         ensure(operator === "eq" && value !== null && value !== "")
         ensure(typeof value === "string" || typeof value === "boolean" || Number.isFinite(value))

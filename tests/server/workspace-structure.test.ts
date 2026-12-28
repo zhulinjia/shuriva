@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { changedBindingQueries } from "../../server/workspaces/bindings.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
-import { additionScope, matchesAddition, prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
@@ -11,9 +11,14 @@ const datasourceId = randomUUID()
 const original = workspaceDocumentSchema.parse({
     version: 2, title: "用户列表",
     queries: [{
-        id: "users", datasourceId, table: "users", fields: ["id", "status"],
-        filters: [{ field: "status", operator: "eq", value: "private-value" }],
-        orderBy: { field: "id", direction: "desc" },
+        id: "users",
+        datasourceId,
+        table: "users", identity: "id",
+        fields: ["id", "status"],
+        filters: [],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT id, status FROM users WHERE status = :p0 ORDER BY id DESC",
+        parameters: {"p0":"private-value"},
     }],
     components: [{
         id: "list", type: "table", title: "列表", queryId: "users",
@@ -27,12 +32,18 @@ const original = workspaceDocumentSchema.parse({
     }],
 })
 const totals = {
-    id: "totals", datasourceId, table: "payments", fields: ["amount", "times"],
-    aggregates: [{ fn: "sum", field: "paid_amount", as: "amount" }, { fn: "count", field: "id", as: "times" }],
+    id: "totals",
+    datasourceId,
+    table: "payments",
+    fields: ["amount", "times"],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT SUM(paid_amount) AS amount, COUNT(id) AS times FROM payments",
+    annotations: { measures: [{ fn: "sum", field: "paid_amount", as: "amount" }, { fn: "count", field: "id", as: "times" }] },
 }
 const daily = {
-    ...totals, id: "daily", fields: ["day", ...totals.fields], groupBy: ["day"],
-    timeBucket: { field: "paid_at", unit: "day", as: "day" }, orderBy: { field: "day", direction: "asc" },
+    ...totals, id: "daily", fields: ["day", ...totals.fields], annotations: { ...totals.annotations, dimensions: ["day"] },
+    sql: "SELECT DATE(paid_at) AS day, SUM(paid_amount) AS amount, COUNT(id) AS times FROM payments GROUP BY DATE(paid_at) ORDER BY day ASC",
+    timeAxis: { field: "paid_at", unit: "day", as: "day" },
 }
 const amount = { id: "amount", type: "metric", title: "累计充值金额", queryId: "totals", field: "amount" }
 const times = { ...amount, id: "times", title: "充值笔数", field: "times" }
@@ -70,9 +81,9 @@ test("one batch appends two aggregate queries and inserts three blocks above the
         ...original, queries: [...original.queries, totals, daily], components: [amount, times, trend, ...original.components],
     }))
     assert.equal(matchesEdit(original, parsed, result.target), true)
-    parsed.queries[0]!.filters = []
+    parsed.queries[0]!.parameters = { p0: "changed" }
     assert.equal(matchesEdit(original, parsed, result.target), false)
-    assert.equal(original.queries[0]!.filters.length, 1)
+    assert.deepEqual(original.queries[0]!.parameters, { p0: "private-value" })
 })
 
 test("updates and moves are replayable and affect only the selected display properties", () => {
@@ -114,7 +125,8 @@ test("an incremental row detail shares its parent query and cannot become a sepa
 })
 
 test("a batch preserves row ownership, and independent counts can outlive the table", () => {
-    const details = { id: "details", table: "users", datasourceId, fields: ["id"] }
+    const details = { id: "details", table: "users", datasourceId, fields: ["id"], identity: "id",
+        operation: { id: "data.query", version: 2 } as const, sql: "SELECT id FROM users" }
     const detail = { id: "detail", queryId: "details", title: "用户", type: "detail", rowFrom: { componentId: "list", keyField: "id" } }
     const related = {
         id: "related", type: "table", title: "充值明细", queryId: "details",
@@ -139,7 +151,7 @@ test("a batch preserves row ownership, and independent counts can outlive the ta
     assert.deepEqual(retained?.document.components, [count])
     assert.deepEqual(retained?.document.queries, original.queries)
     for (const item of [detail, related]) {
-        const query = { ...details, table: item === related ? "payments" : "users" }
+        const query = item === related ? { ...details, table: "payments", sql: "SELECT id FROM payments" } : details
         const current = workspaceDocumentSchema.parse({
             ...original, actions: [], components: [...original.components, item],
             queries: [...original.queries, query],
@@ -154,7 +166,20 @@ test("a batch preserves row ownership, and independent counts can outlive the ta
     }
 })
 
-test("unknown targets, id reuse, orphaned queries, mixed scopes and private bindings reject the whole batch", () => {
+test("a title and structure batch replays atomically and cannot rename a restricted workspace", () => {
+    const operations = [...above, { type: "workspace.rename", title: "用户与充值" }]
+    const result = edit(operations)
+    assert.ok(result)
+    const expected = workspaceDocumentSchema.parse({
+        ...original, title: "用户与充值", queries: [...original.queries, totals, daily],
+        components: [amount, times, trend, ...original.components],
+    })
+    assert.deepEqual(result.document, expected)
+    assert.equal(matchesEdit(original, expected, result.target), true)
+    assert.equal(prepareWorkspaceEdit(original, { operations }, true), undefined)
+})
+
+test("unknown targets, id reuse, orphaned queries, conflicting titles and private bindings reject the whole batch", () => {
     const table = { id: "new", type: "table", queryId: "users", title: "新表" }
     const invalid = [
         [add(amount)], [addQuery(totals)], [addQuery({ ...totals, id: "users" })],
@@ -164,7 +189,8 @@ test("unknown targets, id reuse, orphaned queries, mixed scopes and private bind
         [change("list", { field: "id" })], [change("trend", { queryId: "totals" })], [change("trend", {})],
         [change("amount", { chartType: "line" })], [change("amount", { style: "display:none" })], [change("unknown", { title: "错误" })],
         [add({ ...table, rowsFrom: { componentId: "list", relationId: randomUUID() } })], [add({ ...table, views: [] })],
-        [add({ ...table, actions: original.actions })], [{ type: "workspace.rename", title: "错误" }],
+        [add({ ...table, actions: original.actions })],
+        [{ type: "workspace.rename", title: "标题一" }, { type: "workspace.rename", title: "标题二" }],
         [{ type: "query.addFilter", queryId: "users", filter: { field: "id", operator: "eq", value: 1 } }],
     ]
     for (const tail of invalid) assert.equal(edit([...above, ...tail]), undefined, JSON.stringify(tail))
@@ -215,11 +241,7 @@ test("a top insertion can redundantly name the visible first component without c
     assert.ok(matchesEdit(batch.insertion.base, batch.document, batch.target))
     assert.deepEqual(candidate, before)
     const plain = { placement: "start", operations: [addQuery(totals), add(amount), add(times), addQuery(daily), add(trend)] }
-    const withAnchor = additionScope(candidate, original)!
-    const withoutAnchor = additionScope(plain, original)!
-    assert.ok(matchesAddition(withAnchor, plain, original))
-    assert.ok(matchesAddition(withoutAnchor, candidate, original))
-    assert.ok(!matchesAddition(withoutAnchor, candidate))
+    assert.deepEqual(prepareWorkspaceEdit(original, plain)?.document, batch.document)
     assert.equal(prepareWorkspaceEdit(original, candidate, true), undefined)
     assert.equal(prepareWorkspaceEdit(original, { ...candidate, placement: "end" }), undefined)
     assert.equal(prepareWorkspaceEdit(original, { ...candidate, operations: [addQuery(totals), add(amount, "missing")] }), undefined)
@@ -230,26 +252,11 @@ test("filling a missing chart may not redirect an anchor by swapping display IDs
         addQuery(totals), addQuery(daily), add({ ...amount, id: left }), add({ ...times, id: right }),
         add({ ...amount, id: "other" }, before), ...(filled ? [add(trend)] : []),
     ] })
-    const original = additionScope(batch("a", "b", "a", false))
-    assert.ok(original)
-    assert.ok(matchesAddition(original, batch("b", "a", "b", true)))
-    assert.ok(!matchesAddition(original, batch("b", "a", "a", true)))
-})
-
-test("an aggregate repair cannot add a timestamp dimension, change page size or substitute a different measure", () => {
-    const scope = (query: object, chart = trend) => additionScope({ operations: [addQuery(query), add(chart)] })
-    const base = scope({ ...daily, fields: totals.fields })
-    assert.ok(base)
-    assert.deepEqual(base, scope(daily))
-    assert.notDeepEqual(base, scope({ ...daily, groupBy: ["day", "paid_at"] }))
-    assert.notDeepEqual(base, scope({ ...daily, limit: 1 }))
-    assert.notDeepEqual(base, scope(daily, { ...trend, yField: "times" }))
-    assert.notDeepEqual(base, scope(daily, { ...trend, chartType: "bar" }))
-    const resize = { type: "layout.update", componentId: trend.id, width: "half" }
-    const resized = additionScope({ operations: [addQuery(daily), add(trend), resize] })
-    assert.ok(resized)
-    assert.deepEqual(resized, additionScope({ operations: [addQuery(daily), add({ ...trend, layout: { width: "half" } })] }))
-    assert.equal(additionScope({ operations: [addQuery(daily), add(trend), { ...resize, componentId: "list" }] }), undefined)
+    const result = prepareWorkspaceEdit(null, batch("a", "b", "a", true), true)
+    assert.ok(result)
+    assert.equal(result.document.components[0]!.id, "other")
+    assert.equal(prepareWorkspaceEdit(null, batch("a", "a", "a", true), true), undefined)
+    assert.equal(prepareWorkspaceEdit(null, { operations: [addQuery(daily), add(trend), { type: "layout.update", componentId: "list", width: "half" }] }, true), undefined)
 })
 
 test("positioned additions can share visible queries without widening restricted insertions", () => {

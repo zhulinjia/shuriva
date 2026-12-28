@@ -1,4 +1,6 @@
-import { assertClarification, assertDraft, scriptedTurn, assistantInput, scriptedDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, assistantInput, scriptedDraft, toolCall, turnOptions, fixtureAccess,
+    fixturePrepareRead, finishDraft, type MockContext } from "../fixtures/assistant-input.js"
+import type { GenerationSources } from "../../server/ai/generation-sources.js"
 import { strict as assert } from "node:assert"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
@@ -21,13 +23,45 @@ const other = randomUUID()
 const schema: DatasourceSchema = {
     tables: [{ name: "shops", kind: "table", columns: [{ name: "store", type: "TEXT" }] }],
     warnings: [],
-    preferences: emptyDatasourcePreferences(),
+    preferences: { ...emptyDatasourcePreferences(), access: fixtureAccess({ shops: ["store"] }) },
 }
-const query = { id: "q", datasourceId: id, table: "shops", fields: ["store"], filters: [{ field: "store", value: "A", operator: "eq" }] }
+const query = {
+    id: "q",
+    datasourceId: id,
+    table: "shops",
+    fields: ["store"],
+    filters: [],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT store FROM shops",
+}
 const card = { type: "count", id: "first", title: "门店", queryId: "q" }
 const doc = workspaceDocumentSchema.parse({ version: 2, title: "门店", queries: [query], components: [card] })
 const source = { getPublic: (id: string) => ({ id, engine: "sqlite" as const, name: "样例" }),
-    describe: async () => schema, isScopeCurrent: () => true }
+    describe: async () => schema, isScopeCurrent: () => true, prepareRead: fixturePrepareRead }
+
+const read = { id: query.id, datasourceId: id, sql: query.sql }
+type Task = Parameters<typeof assistantInput>[0]
+
+async function propose(task: Task, candidate: unknown, mode: "create" | "replace" | "operations" = "create",
+    sources: GenerationSources = source) {
+    const input = assistantInput(task)
+    const steps = [...(task.current ? [toolCall("describe_workspace", {})] : []),
+        toolCall("describe_dataset", { sourceId: id, tableName: "shops" }), toolCall("propose_workspace", { mode, candidate })]
+    const prompts: MockContext[] = []
+    const assistant = new WorkspaceAssistant(sources, () => ({
+        async request(context) {
+            const prompt = context as MockContext
+            prompts.push(prompt)
+            const next = steps.shift()
+            if (next) return next
+            const last = prompt.results.at(-1)
+            if (last?.tool === "propose_workspace" && (last.data as { accepted?: boolean }).accepted) return finishDraft(last.ref)
+            return { kind: "finish", blocks: [{ kind: "question", text: "方案待核实", options: [] }] }
+        },
+    }))
+    const blocks = await assistant.turn(input, turnOptions)
+    return { blocks, prompts }
+}
 
 test("new previews use the sole checked document without delivering invalid citations or changing saved edits", () => {
     const results = new TurnResults()
@@ -37,11 +71,11 @@ test("new previews use the sole checked document without delivering invalid cita
     const incorrect = { kind: "text" as const, refs: ["r1"], text: "unverified" }
     assert.deepEqual(results.deliver([incorrect], draft), [draft])
     const question = { kind: "question" as const, text: "请确认口径", options: [] }
-    assert.deepEqual(results.deliver([question], draft), [draft])
-    assert.deepEqual(results.deliver([question, question, { kind: "draft", ref: "r1" }], draft), [draft])
+    assert.deepEqual(results.deliver([question], draft), [draft, question])
+    assert.throws(() => results.deliver([question, question, { kind: "draft", ref: "r1" }], draft), { reason: "ai_invalid_response" })
     const unverified = { ...question, options: [{ label: "不可用", ref: "r8:2" }] }
-    assert.deepEqual(results.deliver([unverified]), [question])
-    assert.deepEqual(results.deliver([unverified], draft), [draft])
+    assert.throws(() => results.deliver([unverified]), { reason: "ai_invalid_reference" })
+    assert.deepEqual(results.deliver([unverified], draft), [draft, question])
     assert.deepEqual(results.deliver([{ kind: "draft", ref: "missing" }], draft), [draft])
     assert.throws(() => results.deliver([incorrect]))
     assert.deepEqual(results.deliver([incorrect], edit), [edit])
@@ -50,54 +84,66 @@ test("new previews use the sole checked document without delivering invalid cita
     const evidence = { kind: "evidence" as const, ref: "r2", title: "结构", columns: [], rows: [] }
     results.add({ observation: { ref: "r2", tool: "describe_dataset", data: {} }, evidence })
     const fact = { ...valid, text: "核实了字段", refs: ["r2"] }
-    assert.deepEqual(results.deliver([fact, question], draft), [evidence, fact, draft])
+    assert.deepEqual(results.deliver([fact, question], draft), [evidence, fact, draft, question])
     assert.deepEqual(results.deliver([fact, incorrect, { kind: "draft", ref: "r8" }], draft), [evidence, fact, draft])
     const cited = { kind: "evidence" as const, ref: "r2" }
     assert.deepEqual(results.deliver([cited, cited], draft), [evidence, draft])
 })
 
 test("typed query, count and HAVING predicates survive different wording with no literal evidence", async () => {
-    const catalog = { ...source, describe: async () => ({ ...schema, tables: [{ name: "shops", columns: [
-        { name: "store", type: "TEXT" }, { name: "rank", type: "INTEGER" }, { name: "amount", type: "REAL" },
-    ] }] }) }
-    const filters = [{ field: "rank", operator: "eq", value: 2 }, { field: "amount", operator: "gt", value: 100 }]
-    const cardFilters = [{ field: "store", operator: "ne", value: null }]
-    const having = [{ field: "sum", operator: "gt", value: 25 }]
-    const candidate = workspaceDocumentSchema.parse({ ...doc, queries: [
-        { ...query, filters },
-        { ...query, id: "summary", fields: ["sum"], aggregates: [{ field: "amount", fn: "sum", as: "sum" }], filters: [], having },
-    ], components: [
-        { ...card, filters: cardFilters },
-        { type: "metric", id: "revenue", title: "销售额", queryId: "summary", field: "sum" },
-    ] })
+    const tables = [{ name: "shops", kind: "table" as const, columns: [
+        { name: "store", type: "TEXT" }, { name: "tier", type: "INTEGER" }, { name: "amount", type: "REAL" },
+    ] }]
+    const preferences = { ...emptyDatasourcePreferences(), access: fixtureAccess({ shops: ["store", "tier", "amount"] }) }
+    const catalog = { ...source, describe: async () => ({ ...schema, tables, preferences }) }
+    const reads = [
+        { ...read, sql: "SELECT store FROM shops WHERE tier = :tier AND amount > :min", parameters: { tier: 2, min: 100 } },
+        { ...read, id: "summary", sql: "SELECT SUM(amount) AS total FROM shops HAVING SUM(amount) > :min", parameters: { min: 25 } },
+    ]
+    const components = [
+        { ...card, filters: [{ field: "store", operator: "ne", value: null }] },
+        { type: "metric", id: "revenue", title: "销售额", queryId: "summary", field: "total" },
+    ]
     for (const instruction of ["只统计金额超过一百、门店不为空的二级记录", "Tier two with known stores", "rank=20, state=2"]) {
-        const actual = await scriptedDraft(catalog, { instruction, datasourceIds: [id] }, "create", () => candidate, "shops")
-        assert.deepEqual(actual, candidate)
+        const turn = await propose({ instruction, datasourceIds: [id] }, { ...doc, queries: reads, components }, "create", catalog)
+        const actual = assertDraft(turn.blocks)
+        assert.deepEqual(actual.queries.map(({ sql, parameters }) => ({ sql, parameters })), reads.map(({ sql, parameters }) => ({ sql, parameters })))
+        assert.deepEqual(actual.components, components)
     }
 })
 
 test("stored values and predicates are not inferred from a new request or component title", async () => {
     const controls = [{ id: "s", field: "store", valueType: "text", operator: "eq", label: "门店", defaultValue: "west" }]
-    const candidate = workspaceDocumentSchema.parse({ ...doc, queries: [{ ...query, filters: [] }],
-        components: [{ id: "table", type: "table", queryId: "q", title: "东区", controls }] })
+    const components = [{ id: "table", type: "table", queryId: "q", title: "东区", controls }]
     const task = { instruction: "先选西边的店", datasourceIds: [id] }
-    const actual = await scriptedDraft(source, task, "create", () => candidate, "shops")
-    assert.deepEqual(actual, candidate)
+    const actual = assertDraft((await propose(task, { ...doc, queries: [read], components })).blocks)
+    assert.deepEqual(actual.components, components)
+    assert.deepEqual(actual.queries, doc.queries)
 })
 
 test("retained filters survive caption edits and unused queries are rejected", async () => {
-    const changed = { ...doc, queries: [{ ...doc.queries[0]!, filters: [] }] }
-    const submit = (result: unknown, task: Parameters<typeof assistantInput>[0]) => scriptedTurn(source, task, task.current ? "replace" : "create", () => result, "shops")
-    assertClarification(await submit(changed, { current: doc, instruction: "只改标题", datasourceIds: [id] }))
-    assertClarification(await submit(changed, { current: doc, instruction: "把 store 的标题改为门店状态", datasourceIds: [id] }))
-    assertClarification(await submit(changed, { current: doc, instruction: "不要清除所有固定条件", datasourceIds: [id] }))
-    assert.match(assertClarification(await submit(changed, { current: doc, instruction: "移除 store 的固定条件", datasourceIds: [id] })).text, /已保存.*store/)
-    const named = { ...doc, queries: [{ ...doc.queries[0]!, fields: ["名称"], filters: [{ operator: "eq" as const, field: "名称", value: "A" }] }] }
-    const context = { ...source, describe: async () => ({ ...schema, tables: [{ ...schema.tables[0]!, columns: [{ name: "名称", type: "TEXT" }] }] }) }
-    const cleared = { ...named, queries: [{ ...named.queries[0]!, filters: [] }] }
-    const namedSubmit = (task: Parameters<typeof assistantInput>[0]) => scriptedTurn(context, task, "replace", () => cleared)
-    assert.match(assertClarification(await namedSubmit({ current: named, instruction: "移除名称的筛选条件，标题保持不变", datasourceIds: [id] })).text, /已保存.*名称/)
-    assertClarification(await namedSubmit({ current: named, instruction: "把名称的标题改为客户名称", datasourceIds: [id] }))
+    for (const field of ["store", "名称"]) {
+        const metadata: DatasourceSchema = {
+            ...schema, tables: [{ ...schema.tables[0]!, columns: [{ name: field, type: "TEXT" }] }],
+            preferences: { ...schema.preferences, access: fixtureAccess({ shops: [field] }) },
+        }
+        const context = { ...source, describe: async () => metadata }
+        const sql = 'SELECT "' + field + '" FROM shops'
+        const current = workspaceDocumentSchema.parse({ ...doc, queries: [{ ...query, fields: [field],
+            sql: sql + ' WHERE "' + field + '" = :p', parameters: { p: "stored_value" } }] })
+        const caption = { ...doc, title: "新标题", queries: [{ id: query.id }] }
+        const rename = await propose({ current, instruction: "只改标题", datasourceIds: [id] }, caption, "replace", context)
+        assert.deepEqual(assertDraft(rename.blocks).queries, current.queries)
+        assert.match(JSON.stringify(rename.prompts), /stored_value/)
+        for (const instruction of ["只改标题", "把" + field + "的标题改为门店状态", "不要清除所有固定条件", "移除" + field + "的固定条件"]) {
+            const turn = await propose({ current, instruction, datasourceIds: [id] },
+                { ...doc, queries: [{ ...read, sql }] }, "replace", context)
+            const result = assertDraft(turn.blocks)
+            assert.equal(result.queries[0]?.sql, sql)
+            assert.equal(result.queries[0]?.parameters, undefined)
+            assert.match(JSON.stringify(turn.prompts), /stored_value/)
+        }
+    }
     const unused = { ...doc, queries: [...doc.queries, { ...query, id: "other" }] }
     assert.equal(workspaceDocumentSchema.safeParse(unused).success, false)
     assert.equal(storedWorkspaceDocumentSchema.safeParse(unused).success, false)
@@ -105,10 +151,9 @@ test("retained filters survive caption edits and unused queries are rejected", a
 
 test("template-like TEXT literals remain bound values throughout generation and execution", async t => {
     const literal = "{{store}}"
-    const candidate = workspaceDocumentSchema.parse({ ...doc, queries: [{ ...query, filters: [
-        { field: "store", operator: "eq", value: literal },
-    ] }] })
-    const result = await scriptedDraft(source, { instruction: "按门店标识筛选", datasourceIds: [id] }, "create", () => candidate, "shops")
+    const candidate = { ...doc, queries: [{ ...read, sql: read.sql + " WHERE store = :value", parameters: { value: literal } }] }
+    const turn = await propose({ instruction: "按门店标识筛选", datasourceIds: [id] }, candidate)
+    const result = assertDraft(turn.blocks)
     const { sql, parameters } = compileQuery({ ...source.getPublic(id), config: { path: ":memory:" } }, result.queries[0]!, schema.tables)
     assert.deepEqual(parameters, [literal])
     assert.ok(!sql.includes(literal))
@@ -119,55 +164,37 @@ test("template-like TEXT literals remain bound values throughout generation and 
     assert.deepEqual(db.prepare(sql).all(...parameters), [{ store: literal }])
 })
 
-test("new SQL constants require a reviewable SELECT and an outer predicate cannot disappear from that preview", async () => {
+test("fixed predicates survive preflight and obsolete outer filters cannot disappear from a preview", async () => {
     const simple = "SELECT store FROM shops WHERE store IS NOT NULL"
-    const revised = simple + " AND store = 'west'"
-    const extra = { field: "store", operator: "eq", value: "west" }
-    const current = workspaceDocumentSchema.parse({ ...doc, queries: [{ ...query, filters: [] }] })
+    const revised = simple + " AND store = :state"
     for (const mode of ["create", "replace", "operations"] as const) {
-        for (const layered of [false, true]) {
-            const read = { ...query, id: "stores", sql: simple, filters: layered ? [extra] : [] }
-            const table = { type: "table", id: "new", title: "门店清单", queryId: read.id }
-            const candidate = mode === "operations" ? { operations: [
-                { type: "query.add", query: read }, { type: "component.add", component: table },
-            ] } : { version: 2, title: "门店", queries: [read], components: [table] }
-            const task = assistantInput({ instruction: "显示门店清单", datasourceIds: [id], current: mode === "create" ? undefined : current })
-            const steps = [
-                ...(mode === "create" ? [] : [toolCall("describe_workspace", {})]),
-                toolCall("describe_dataset", { sourceId: id, tableName: "shops" }),
-                toolCall("propose_workspace", { mode, presentation: "live", candidate }),
-                ...(layered ? [toolCall("replan", {}), toolCall("propose_sql", { sourceId: id, sql: revised })] : []),
-            ]
-            const assistant = new WorkspaceAssistant(source, () => ({
-                async request(context, { tools }) {
-                    const next = steps.shift()
-                    assert.ok(next)
-                    if (next.tool === "replan") {
-                        assert.ok(tools.replan)
-                        assert.ok(context && typeof context === "object" && "validation" in context)
-                        assert.ok(!JSON.stringify(context).includes(extra.value))
-                    }
-                    return next
-                },
-            }))
-            const blocks = await assistant.turn(task, turnOptions)
-            const [preview] = blocks
-            assert.ok(blocks.length === 1 && preview?.kind === "sql", `${mode} layered=${layered} produced ${preview?.kind}`)
-            assert.equal(preview.operation, "select")
-            assert.equal(preview.sql, layered ? revised : simple)
-            assert.equal(steps.length, 0)
+        const table = { type: "table", id: "new", title: "门店清单", queryId: "stores" }
+        const candidate = (query: object) => mode === "operations" ? { operations: [
+            { type: "query.add", query }, { type: "component.add", component: table },
+        ] } : { version: 2, title: "门店", queries: mode === "replace" ? [{ id: read.id }, query] : [query],
+            components: mode === "replace" ? [card, table] : [table] }
+        const task = { instruction: "显示门店清单", datasourceIds: [id], current: mode === "create" ? undefined : doc }
+        const item = { ...read, id: "stores", sql: simple }
+        const obsolete = await propose(task, candidate({ ...item, filters: [{ field: "store", operator: "eq", value: "west" }] }), mode)
+        assert.ok(!obsolete.blocks.some(b => b.kind === "draft" || b.kind === "sql"))
+        assert.doesNotMatch(JSON.stringify(obsolete.prompts), /west/)
+        for (const next of [item, { ...item, sql: revised, parameters: { state: "west" } }]) {
+            const turn = await propose(task, candidate(next), mode)
+            const approved = assertDraft(turn.blocks)
+            assert.partialDeepStrictEqual(approved.queries.find(q => q.id === next.id), next)
+            if (task.current) assert.deepEqual(approved.queries[0], task.current.queries[0])
         }
     }
 })
 
 test("assistant creation and replacement reject an unsupported document version before accepting the draft", async () => {
-    const current = { ...doc, queries: [{ ...doc.queries[0]!, filters: [] }] }
-    const candidate = { ...current, title: "新标题" }
     for (const mode of ["create", "replace"] as const) {
-        const task = { instruction: "使用新标题", datasourceIds: [id], current: mode === "replace" ? current : undefined }
-        const submit = (version: number) => scriptedTurn(source, task, mode, () => ({ ...candidate, version }), "shops")
-        assert.deepEqual(assertDraft(await submit(2)), candidate)
-        assertClarification(await submit(1))
+        const task = { instruction: "使用新标题", datasourceIds: [id], current: mode === "replace" ? doc : undefined }
+        const candidate = { ...doc, title: "新标题", queries: [mode === "replace" ? { id: "q" } : read] }
+        assert.deepEqual(assertDraft((await propose(task, candidate, mode)).blocks), { ...doc, title: candidate.title })
+        const invalid = await propose(task, { ...candidate, version: 1 }, mode)
+        assertClarification(invalid.blocks)
+        assert.ok(!invalid.blocks.some(b => b.kind === "draft"))
     }
 })
 
@@ -197,7 +224,10 @@ test("generation preserves source conflicts and enforces a byte budget before mo
     const changed = new WorkspaceAssistant({ ...source, describe: async () => { throw conflict } }, model)
     await assert.rejects(changed.turn(assistantInput({ instruction: "显示", datasourceIds: [id] }), turnOptions), (e) => e === conflict)
     const columns = Array.from({ length: 400 }, (_, index) => ({ name: String(index), type: "TEXT", comment: "字".repeat(300) }))
-    const large = new WorkspaceAssistant({ ...source, describe: async () => ({ ...schema, tables: [{ ...schema.tables[0]!, columns }] }) }, model)
+    const large = new WorkspaceAssistant({ ...source, describe: async () => ({
+        ...schema, tables: [{ ...schema.tables[0]!, columns }],
+        preferences: { ...schema.preferences, access: fixtureAccess({ shops: columns.map(c => c.name) }) },
+    }) }, model)
     await large.turn(assistantInput({ instruction: "显示", datasourceIds: [id] }), turnOptions)
     assert.equal(calls, 1, "wide tables are not sent in the initial request")
     assertClarification(await large.turn(assistantInput({ instruction: "字".repeat(50000), datasourceIds: [id] }), turnOptions))
@@ -220,12 +250,10 @@ test("provider updates use the revision that was actually edited and preserve lo
 
 test("typed NULL and string values are distinct regardless of language or punctuation", async () => {
     for (const value of [null, "null", "阳光", "阳光店", "07"]) {
-        const candidate = workspaceDocumentSchema.parse({ ...doc, queries: [{ ...query, filters: [
-            { field: "store", operator: "eq", value },
-        ] }] })
-        const actual = await scriptedDraft(source, { instruction: "按刚才选中的门店查看", datasourceIds: [id] },
-            "create", () => candidate, "shops")
-        assert.deepEqual(actual.queries[0]?.filters[0]?.value, value)
+        const item = { ...read, sql: read.sql + " WHERE store = :value", parameters: { value } }
+        const turn = await propose({ instruction: "按刚才选中的门店查看", datasourceIds: [id] }, { ...doc, queries: [item] })
+        const actual = assertDraft(turn.blocks)
+        assert.equal(actual.queries[0]?.parameters?.value, value)
     }
 })
 
@@ -241,31 +269,46 @@ test("describe_dataset can read subsequent relations independently of field page
     assert.equal(page.data.nextRelationCursor, null)
 })
 
-test("targeted lookup edits see only the authorized target columns projected by this query", async () => {
+test("targeted join edits see only the authorized target columns projected by this query", async () => {
     const relationId = randomUUID()
     const queryWithLookup = {
         ...query, fields: ["store", "state"], filters: [],
-        lookup: { relationId, fields: [{ as: "state", field: "status" }] },
+        sql: "SELECT s.store, c.status AS state FROM shops s LEFT JOIN catalog c ON s.store = c.id",
     }
     const current = workspaceDocumentSchema.parse({ ...doc, queries: [queryWithLookup] })
     const metadata: DatasourceSchema = {
         ...schema,
         tables: [...schema.tables, { name: "catalog", kind: "table", columns: [
-            { name: "id", type: "TEXT" }, { name: "status", type: "TEXT" }, { name: "private_note", type: "TEXT" },
+            { name: "id", type: "TEXT", primaryKeyPosition: 1, nullable: false }, { name: "status", type: "TEXT" }, { name: "private_note", type: "TEXT" },
         ] }],
         preferences: {
             ...emptyDatasourcePreferences(),
+            access: fixtureAccess({ shops: ["store"], catalog: ["id", "status"] }),
             relations: [{ id: relationId, fromTable: "shops", toTable: "catalog", mappings: [{ from: "store", to: "id" }], description: "" }],
             tables: [{ name: "catalog", description: "", columns: [{ name: "status", description: "待付款的值为 P。", origin: "user" }] }],
         },
     }
-    const draft = await scriptedDraft({
+    const input = assistantInput({ current, datasourceIds: [id], targetComponentId: "first", instruction: "只统计待付款" })
+    const assistant = new WorkspaceAssistant({
         ...source, getPublic: () => ({ id, engine: "file", name: "file" }), describe: async () => metadata,
-    }, { current, datasourceIds: [id], targetComponentId: "first", instruction: "只统计待付款" }, "count", (context) => {
-        const serialized = JSON.stringify(context)
-        assert.ok(serialized.includes("待付款的值为 P"))
-        assert.ok(!serialized.includes("private_note"))
-        return { filters: [{ field: "state", operator: "eq", value: "P" }] }
-    })
+    }, () => ({
+        async request(context) {
+            const { results } = context as MockContext
+            const serialized = JSON.stringify(context)
+            assert.doesNotMatch(serialized, /private_note|待付款的值为 P/)
+            assert.match(serialized, /LEFT JOIN catalog/)
+            if (!results.length) return toolCall("describe_workspace", {})
+            assert.match(serialized, /"state"/)
+            assert.doesNotMatch(JSON.stringify(results), /private_note/)
+            if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
+            return toolCall("propose_workspace", { mode: "count", candidate: { filters: [{ field: "state", operator: "eq", value: "P" }] } })
+        },
+    }), { assertSavedEditor: () => current })
+    const initial = assertDraft(await assistant.turn(input, turnOptions))
+    assert.deepEqual(initial.queries, current.queries)
+    const editor = { ...input.editor!, kind: "saved" as const, workspaceId: randomUUID(), revision: 1 }
+    const draft = assertDraft(await assistant.turn({ ...input, requestId: randomUUID(), editor }, turnOptions))
     assert.equal(draft.components[0]?.type, "count")
+    assert.deepEqual(draft.components[0]?.filters, [{ field: "state", operator: "eq", value: "P" }])
+    assert.deepEqual(draft.queries, current.queries)
 })

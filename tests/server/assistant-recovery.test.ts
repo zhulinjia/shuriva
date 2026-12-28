@@ -1,3 +1,4 @@
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
@@ -5,34 +6,33 @@ import { defaultAssistantLimits } from "../../server/ai/assistant-limits.js"
 import { aiFailure } from "../../server/ai/failure.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { ServiceError } from "../../server/errors.js"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { assistantResponseSchema, assistantTurnSchema } from "../../shared/schemas/assistant-turn.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { fixturePrepareRead, fixtureSchema, assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const task = { datasourceIds: [id], instruction: "看看有多少人订单" }
 const target = { sourceId: id, tableName: "orders" }
 const sources = {
     getPublic: () => ({ id, name: "测试", engine: "sqlite" as const }),
-    describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+    describe: async () => fixtureSchema({
+        warnings: [],
         tables: [{ name: "orders", columns: [{ name: "buyer_id", type: "INTEGER" }] }],
     }),
+    prepareRead: fixturePrepareRead,
     isScopeCurrent: () => true,
 }
 const inspect = toolCall("describe_dataset", target)
 const marker = "rejected-" + randomUUID()
 const people = {
     version: 2, title: "下单人数",
-    queries: [{ id: "q", datasourceId: id, table: "orders", fields: ["people"],
-        aggregates: [{ field: "buyer_id", fn: "countDistinct", as: "people" }] }],
+    queries: [{ id: "q", datasourceId: id, operation: queryOperation, table: "orders", fields: ["people"], sql: "SELECT COUNT(DISTINCT buyer_id) AS people FROM orders" }],
     components: [{ type: "metric", id: "card", queryId: "q", field: "people", title: "下单人数" }],
 }
 const propose = (title: string) => toolCall("propose_workspace", {
-    mode: "create", presentation: "live", candidate: { ...people, title },
+    mode: "create", presentation: "live", candidate: { ...people, title, queries: people.queries.map(({ id, datasourceId, sql }) => ({ id, datasourceId, sql })) },
 })
-const mixed = { kind: "metadata", calls: [toolCall("get_business_rules", target), propose(marker)] }
+const mixed = { kind: "metadata", calls: [toolCall("describe_dataset", target), propose(marker)] }
 
 test("a mixed batch runs no calls and one new decision can use the already observed order fields", async () => {
     const catalog = { kind: "metadata", calls: [toolCall("list_datasets", {}), toolCall("list_workspace_capabilities", {})] }
@@ -55,7 +55,7 @@ test("a mixed batch runs no calls and one new decision can use the already obser
     assert.deepEqual(sent[3]?.results.map(item => item.tool), tools.slice(0, 3))
     assert.ok(!JSON.stringify([sent, draft]).includes(marker))
     assert.ok(draft?.kind === "draft" && draft.document.title === people.title)
-    assert.deepEqual(draft.document.queries[0]?.aggregates, people.queries[0]?.aggregates)
+    assert.deepEqual(draft.document.queries[0]?.sql, people.queries[0]?.sql)
 })
 
 test("an expanded reply with too many evidence blocks can be corrected before HTTP serialization", async () => {
@@ -65,7 +65,7 @@ test("an expanded reply with too many evidence blocks can be corrected before HT
         ({ kind: "text", text: "字段信息", refs: ["r" + (i + 1), "r" + (i + 2)] })) }
     const steps = [batch, oversized, { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }]
     const assistant = new WorkspaceAssistant({
-        ...sources, describe: async () => ({ tables, preferences: emptyDatasourcePreferences(), warnings: [] }),
+        ...sources, describe: async () => fixtureSchema({ tables, warnings: [] }),
     }, () => ({ async request() { return steps.shift() } }))
     const input = assistantInput(task)
     const blocks = await assistant.turn(input, turnOptions)
@@ -74,7 +74,7 @@ test("an expanded reply with too many evidence blocks can be corrected before HT
     assert.equal(assistantResponseSchema.safeParse({ requestId: input.requestId, traceId: randomUUID(), blocks }).success, true)
 })
 
-test("a selected table is checked before handing a field question back to the user", async () => {
+test("a selected table does not replace an explicit model question with a server-generated field lookup", async () => {
     const calls: string[] = []
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(raw) {
@@ -86,8 +86,8 @@ test("a selected table is checked before handing a field question back to the us
     const [block] = await assistant.turn({ ...assistantInput(task), tableTarget: target }, {
         ...turnOptions, onToolEvent: event => calls.push(event.tool),
     })
-    assert.equal(block?.kind, "evidence")
-    assert.deepEqual(calls, ["describe_dataset"])
+    assert.ok(block?.kind === "question" && block.text === "下单人的标识是哪一列？")
+    assert.deepEqual(calls, [])
 })
 
 test("a malformed single metadata read gets one chance to correct before any tool runs", async () => {
@@ -105,7 +105,8 @@ test("a malformed single metadata read gets one chance to correct before any too
 test("the optional summary cannot discard a valid draft or bypass an explicit cancellation", async () => {
     for (const mode of ["invalid", "unavailable", "quota", "cancel", "slow"] as const) {
         const controller = new AbortController()
-        const steps = [inspect, propose(people.title)]
+        const submit = propose(people.title)
+        const steps = [inspect, { ...submit, args: { ...submit.args, followUp: true } }]
         const assistant = new WorkspaceAssistant(sources, () => ({
             async request(_context, { tools, signal }) {
                 if (steps.length) return steps.shift()
@@ -125,62 +126,65 @@ test("the optional summary cannot discard a valid draft or bypass an explicit ca
         else {
             const [draft] = await result
             assert.ok(draft?.kind === "draft" && draft.document.title === people.title)
-            assert.deepEqual(draft.document.queries[0]?.aggregates, people.queries[0]?.aggregates)
+            assert.deepEqual(draft.document.queries[0]?.sql, people.queries[0]?.sql)
         }
     }
 })
 
 for (const surface of ["create", "edit"] as const) {
-    test(`${surface} marks malformed decisions as a resumable interruption`, async () => {
+    test(`${surface} keeps malformed decisions out of dialogue but retains the prior request and failure`, async () => {
         const current = surface === "edit" ? workspaceDocumentSchema.parse(people) : undefined
-        const input = assistantInput({ ...task, current })
-        type Prompt = { goal?: string; instruction: string; question?: string }
+        const input = { ...assistantInput({ ...task, current }), conversationId: randomUUID() }
+        type Prompt = { dialogue?: { user?: string; blocked?: string }[]; instruction: string; question?: string }
         const sent: Prompt[] = []
         const assistant = new WorkspaceAssistant(sources, () => ({
             async request(raw, { beforeSend }) {
                 beforeSend(Buffer.byteLength(JSON.stringify(raw)))
                 sent.push(raw as Prompt)
-                if (sent.length <= 2) return { kind: "malformed", text: marker }
+                if (sent.length <= 3) return { kind: "malformed", text: marker }
                 return { kind: "finish", blocks: [{ kind: "text", text: "已收到统计口径。" }] }
             },
         }))
-        const blocks = await assistant.turn(input, turnOptions)
+        let dialogueRef: string | undefined
+        const blocks = await assistant.turn(input, { ...turnOptions, onDialogue(value) { dialogueRef = value } })
         const response = assistantResponseSchema.parse({ requestId: input.requestId, traceId: randomUUID(), blocks })
-        assert.equal(sent.length, 2)
+        assert.equal(sent.length, 3)
         assert.equal(response.blocks.length, 1)
         const [question] = response.blocks
-        assert.ok(question?.kind === "question" && question.choicesRef)
-        assert.equal(question.blocked, "missing_step")
+        assert.ok(question?.kind === "question" && !question.options.length)
+        assert.equal(question.blocked, "no_progress")
         assert.doesNotMatch(question.text, /ai_invalid|propose_workspace|query_dataset|finish_turn/)
         assert.doesNotMatch(question.text, /[？?]|请确认|请补充/)
         const next = assistantTurnSchema.parse({
             ...input, requestId: randomUUID(), instruction: "按下单人去重",
-            continuation: { goal: input.instruction, choices: question.options, choicesRef: question.choicesRef },
+            dialogueRef,
         })
         assert.equal((await assistant.turn(next, turnOptions))[0]?.kind, "text")
-        assert.equal(sent.length, 3)
-        assert.equal(sent[2]?.question, question.text)
-        assert.equal(sent[2]?.goal, input.instruction)
-        assert.equal(sent[2]?.instruction, next.instruction)
+        assert.equal(sent.length, 4)
+        assert.equal(sent[3]?.question, undefined)
+        assert.partialDeepStrictEqual(sent[3]?.dialogue?.[0], { user: input.instruction, blocked: "no_progress" })
+        assert.ok(!("pendingTask" in sent[3]!))
+        assert.equal(sent[3]?.instruction, next.instruction)
         assert.ok(!JSON.stringify([sent, blocks]).includes(marker))
     })
 
     test(`${surface} does not bounce a repeated technical failure back as a new task clarification`, async () => {
         const current = surface === "edit" ? workspaceDocumentSchema.parse(people) : undefined
-        const input = assistantInput({ ...task, current })
+        const input = { ...assistantInput({ ...task, current }), conversationId: randomUUID() }
         let requests = 0
         const assistant = new WorkspaceAssistant(sources, () => ({
             async request() { requests++; return { kind: "malformed" } },
         }))
-        const [first] = await assistant.turn(input, turnOptions)
-        assert.ok(first?.kind === "question" && first.choicesRef)
-        assert.equal(first.blocked, "missing_step")
+        let dialogueRef: string | undefined
+        const [first] = await assistant.turn(input, { ...turnOptions, onDialogue(value) { dialogueRef = value } })
+        assert.ok(first?.kind === "question" && !first.options.length)
+        assert.equal(first.blocked, "no_progress")
         const [second] = await assistant.turn({
             ...input, requestId: randomUUID(), instruction: "重试",
-            continuation: { goal: input.instruction, choices: first.options, choicesRef: first.choicesRef },
+            dialogueRef,
         }, turnOptions)
-        assert.equal(requests, 4)
-        assert.ok(second?.kind === "text" && second.text !== first.text)
+        assert.equal(requests, 6)
+        assert.ok(second?.kind === "text" || second?.kind === "question" && !second.options.length)
         assert.equal(second.blocked, first.blocked)
         assert.ok(second.text.includes(first.text))
         assert.doesNotMatch(second.text, /[？?]|请确认|请补充/)
@@ -189,7 +193,7 @@ for (const surface of ["create", "edit"] as const) {
 
 test("repeated invalid planning stops on stalled progress even with extra repair allowance", async () => {
     const current = workspaceDocumentSchema.parse(people)
-    for (const [repairs, stallLimit, expected] of [[6, 2, 2], [0, 5, 1], [1, 5, 2]] as const) {
+    for (const [repairs, stallLimit, expected] of [[6, 2, 3], [0, 5, 1], [1, 5, 2]] as const) {
         let calls = 0
         const assistant = new WorkspaceAssistant(sources, () => ({
             async planEdit() { calls++; return toolCall("plan_workspace", { actions: [] }) },
@@ -201,11 +205,11 @@ test("repeated invalid planning stops on stalled progress even with extra repair
     }
 })
 
-test("reusing an observed single measure fills only the new card's omitted field", async () => {
+test("reusing an observed single measure binds only the explicit output", async () => {
     const current = workspaceDocumentSchema.parse(people)
     const steps = [toolCall("describe_workspace", {}), inspect, toolCall("propose_workspace", {
         mode: "operations", presentation: "live", candidate: { operations: [
-            { type: "component.add", component: { id: "second", type: "metric", title: "用户总数", queryId: "q" } },
+            { type: "component.add", component: { id: "second", type: "metric", title: "用户总数", queryId: "q", field:"people" } },
         ] },
     })]
     const assistant = new WorkspaceAssistant(sources, () => ({ async request() { return steps.shift() } }))
@@ -218,7 +222,7 @@ test("reusing an observed single measure fills only the new card's omitted field
 
 test("a claimed edit without a proposal gets one reminder and can still deliver the planned change", async () => {
     const current = workspaceDocumentSchema.parse({ version: 2, title: "下单记录",
-        queries: [{ id: "q", datasourceId: id, table: "orders", fields: ["buyer_id"] }],
+        queries: [{ id: "q", datasourceId: id, operation: queryOperation, table: "orders", fields: ["buyer_id"], sql: "SELECT buyer_id FROM orders" }],
         components: [{ id: "list", type: "table", title: "订单列表", queryId: "q" }],
     })
     const input = assistantInput({ ...task, current, instruction: "为订单列表加一个总数卡片" })
@@ -229,7 +233,7 @@ test("a claimed edit without a proposal gets one reminder and can still deliver 
             calls++
             if (calls === 1) return toolCall("describe_workspace", {})
             if (calls === 2) return { kind: "finish", blocks: [{ kind: "text", text: "已复制。" }] }
-            assert.ok("missingStep" in (raw as object))
+            assert.ok("validation" in (raw as object))
             assert.ok(!JSON.stringify(raw).includes("已复制。"))
             const component = { type: "count", id: "total", title: "总数", queryId: "q" }
             return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [{ type: "component.add", component }] } })
@@ -240,26 +244,28 @@ test("a claimed edit without a proposal gets one reminder and can still deliver 
     assert.ok(block?.kind === "draft" && block.document.components[1]?.id === "total")
 })
 
-test("a repeated prose question gets one chance to use a signed answer", async () => {
+test("the model sees the prior question and the new answer without a keyword-based rewrite", async () => {
     let calls = 0
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(raw) {
             calls++
             if (calls === 1) return { kind: "finish", blocks: [{ kind: "question", text: "按哪一列去重？" }] }
-            if (calls === 2) return { kind: "finish", blocks: [{ kind: "text", text: "按哪一列去重？" }] }
-            assert.ok("invalidQuestion" in (raw as object))
-            return { kind: "finish", blocks: [{ kind: "text", text: "已收到你的统计口径。" }] }
+            assert.equal(calls, 2)
+            assert.match(JSON.stringify(raw), /按哪一列去重？/)
+            assert.partialDeepStrictEqual(raw, { instruction: "按 buyer_id 去重" })
+            return { kind: "finish", blocks: [{ kind: "text", text: "按哪一列去重？" }] }
         },
     }))
-    const input = assistantInput(task)
-    const [first] = await assistant.turn(input, turnOptions)
-    assert.ok(first?.kind === "question" && first.choicesRef)
+    const input = { ...assistantInput(task), conversationId: randomUUID() }
+    let dialogueRef: string | undefined
+    const [first] = await assistant.turn(input, { ...turnOptions, onDialogue(value) { dialogueRef = value } })
+    assert.ok(first?.kind === "question" && dialogueRef)
     const [second] = await assistant.turn({
         ...input, requestId: randomUUID(), instruction: "按 buyer_id 去重",
-        continuation: { goal: input.instruction, choices: first.options, choicesRef: first.choicesRef },
+        dialogueRef,
     }, turnOptions)
-    assert.equal(calls, 3)
-    assert.ok(second?.kind === "text" && second.text.includes("已收到"))
+    assert.equal(calls, 2)
+    assert.partialDeepStrictEqual(second, { kind: "text", text: first.text, modelText: true })
 })
 
 for (const change of ["schema", "session"] as const) {

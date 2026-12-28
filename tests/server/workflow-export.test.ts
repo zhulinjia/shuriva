@@ -1,3 +1,4 @@
+import { testAccess } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
@@ -91,7 +92,7 @@ test("saved export enforces grant, component, revision, current page, session an
     assert.doesNotMatch(JSON.stringify(audit), /不可导出|更改|阿岚|internal/)
 })
 
-test("an identical managed file replacement invalidates the ticket and a scope requires the exact fixed equality", async (t) => {
+test("an identical managed file replacement invalidates the ticket and the exported page respects its query predicates", async (t) => {
     const fixture = await workflowFixture(t)
     const { app, post } = await workflowHttp(fixture)
     fixture.resources.defer(() => app.close())
@@ -100,19 +101,24 @@ test("an identical managed file replacement invalidates the ticket and a scope r
     const response = await post("/api/file-import", { name: "导出验收", files, tables: [{ ...selection, mode: "add" }] })
     assert.equal(response.statusCode, 201, response.body)
     const sourceId = response.json().id
-    fixture.grants.push({ ...fixture.grants[0]!, sourceId, scope: { field: "buyer", value: "Lee" } })
+    fixture.grants.push({ ...fixture.grants[0]!, sourceId })
     const services = createApplication(fixture.storage, undefined, fixture.workflows)
     fixture.resources.defer(() => services.close())
-    const { tables } = await services.sources.describe(sourceId)
-    const query = { ...fixture.candidate.queries[0]!, datasourceId: sourceId }
-    const bind = (value: string) => services.catalog.bind(pageAction, {
-        ...query, filters: [{ field: "buyer", operator: "eq", value }],
-    }, tables)
+    const { tables, preferences } = await services.sources.describe(sourceId)
+    const access = testAccess(tables)
+    await services.sources.updateMetadata(sourceId, { ...preferences, access })
+    const query = { ...fixture.candidate.queries[0]!, identity: undefined, datasourceId: sourceId }
+    const byBuyer = (buyer: string) => ({ ...query, sql: "SELECT id, buyer, internal FROM payments WHERE buyer = :buyer ORDER BY id", parameters: { buyer } })
+    const bind = (value: string) => services.catalog.bind(pageAction, byBuyer(value), tables, access)
     assert.throws(() => services.catalog.bind(pageAction, query, tables))
-    assert.throws(() => bind("Other"))
+    assert.doesNotThrow(() => bind("Other"))
+    for (const sql of [
+        "SELECT id, internal AS buyer, buyer AS internal FROM payments",
+        "SELECT id, UPPER(internal) AS buyer, internal FROM payments",
+    ]) assert.throws(() => services.catalog.bind(pageAction, { ...query, sql }, tables, access))
     const saved = await services.workspaces.create(workspaceDocumentSchema.parse({
         ...fixture.candidate, title: "文件验收", actions: [bind("Lee")],
-        queries: [{ ...query, filters: [{ field: "buyer", operator: "eq", value: "Lee" }] }],
+        queries: [byBuyer("Lee")],
     }))
     const path = "/api/workspaces/" + saved.id + "/actions/csv/export/"
     const input = { revision: 1, idempotencyKey: randomUUID() }

@@ -44,7 +44,7 @@ export function scopeRejected(error: unknown): error is ApiError {
 
 function localBindingFailure(error: unknown) {
     return error instanceof ApiError && ["file_relation_unavailable", "workspace_relation_unavailable",
-        "workspace_invalid_rows_binding", "workspace_action_unavailable", "workspace_metric_unavailable",
+        "workspace_invalid_rows_binding", "workspace_action_unavailable",
         "workspace_transform_denied"].includes(error.code ?? "")
 }
 

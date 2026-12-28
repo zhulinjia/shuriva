@@ -198,7 +198,17 @@ export default async function aiSettingsRegression(page, origin) {
             version: 2,
             title: "连接测试工作台",
             queries: [
-                { id: "records", datasourceId: sources[0].id, table: "records", fields: ["id", "name", "status"], filters: [], limit: 2 },
+                {
+                    id: "records",
+                    datasourceId: sources[0].id,
+                    table: "records",
+                    fields: ["id", "name", "status"],
+                    filters: [],
+                    limit: 2,
+                    operation: { id: "data.query", version: 2 },
+                    sql: "SELECT id, name, status FROM records",
+                    identity: "id",
+                },
             ],
             components: [{ id: "records", type: "table", title: "记录", queryId: "records" }],
         }
@@ -251,7 +261,6 @@ export default async function aiSettingsRegression(page, origin) {
         await chooser.selectOption("")
         await testPage.getByRole("button", { name: "发送", exact: true }).click()
         await testPage.getByRole("heading", { name: "记录工作台", exact: true }).waitFor()
-        await testPage.getByRole("button", { name: "打开实时预览" }).click()
         await testPage.getByText("Alpha", { exact: true }).waitFor()
         const freshPage = await context.newPage()
         await freshPage.route("**/api/settings/ai/providers", (route) =>

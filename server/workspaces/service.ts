@@ -171,14 +171,14 @@ export class WorkspaceService {
     }
 
     async create(document: WorkspaceDocument, operation?: CreateOperation, assertCurrent?: () => void, initialDocument?: WorkspaceDocument,
-        changes?: TransformChange[], actor?: TransformActor) {
+        changes?: TransformChange[], actor?: TransformActor, saveTask?: (saved: StoredWorkspace) => () => void) {
         this.assertCreateInput(document, initialDocument)
         const edit = changes && this.prepareTransform(document, changes, actor)
-        return this.persist(document, operation, assertCurrent, initialDocument, edit)
+        return this.persist(document, operation, assertCurrent, initialDocument, edit, saveTask)
     }
 
     private async persist(document: WorkspaceDocument, operation?: CreateOperation, assertCurrent?: () => void,
-        initialDocument?: WorkspaceDocument, edit?: TransformWrite) {
+        initialDocument?: WorkspaceDocument, edit?: TransformWrite, saveTask?: (saved: StoredWorkspace) => () => void) {
         const assigned = new Map<string, string>()
         if (initialDocument) initialDocument = prepareDisplayWrite(initialDocument, undefined, assigned)
         const initial = initialDocument && await validateWorkspaceForSave(this.#sources, initialDocument, this.#catalog)
@@ -197,7 +197,7 @@ export class WorkspaceService {
             }
             edit?.validate()
             const created = this.#store.create(document, initialDocument)
-            const publish = edit?.commit(created.id)
+            const publish = saveTask?.(created) ?? edit?.commit(created.id)
             return { saved: operation?.complete(created) ?? created, publish }
         })
         // Memory grants and one-shot trials cannot roll back with SQLite.
@@ -207,7 +207,7 @@ export class WorkspaceService {
 
     async update(id: string, revision: number, change: WorkspaceDocument | WorkspaceHistoryRequest,
         assertCurrent?: (catalogVersion: (id: string) => string | undefined) => void,
-        displayChanges?: DisplayChanges, transforms = false, changes?: TransformChange[], actor?: TransformActor) {
+        displayChanges?: DisplayChanges, transforms = false, changes?: TransformChange[], actor?: TransformActor, saveTask?: (saved: StoredWorkspace) => () => void) {
         const baseline = this.#store.requireWorkspace(id)
         if (baseline.revision !== revision) {
             throw new ServiceError("conflict", "工作台已更新，请读取当前版本。", "workspace_revision_conflict")
@@ -241,7 +241,7 @@ export class WorkspaceService {
             edit?.validate()
             const unchanged = !step && (displayChanges || edit) && isDeepStrictEqual(baseline.document, document)
             const saved = unchanged ? this.#store.history.withStatus(baseline) : this.#store.update(id, revision, document, step)
-            const publish = edit?.commit(id)
+            const publish = saveTask?.(saved) ?? edit?.commit(id)
             if (!unchanged) this.transforms?.collect(saved)
             return { saved, publish }
         })

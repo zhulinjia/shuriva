@@ -1,17 +1,19 @@
+import { bindNativeRead, recordIdentity, resolveQueryTable } from "../datasources/query-binding.js"
+import { recordConditions } from "../datasources/sql/record-conditions.js"
 import { datasourceFieldType } from "../datasources/field-capabilities.js"
 import { formMutation } from "./record-form.js"
+import { blocksRecordWrites } from "../../shared/datasource-metadata.js"
 import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
 import { workspaceSourceIds } from "../../shared/workspace-sources.js"
 import { insertFingerprints } from "./database-inserts.js"
 import { grantResultSchema, insertReviewSchema, type ReconcileInsert } from "../../shared/schemas/database.js"
 import { databasePreviewSchema, statementResultSchema, type DatabaseApproval, type GrantInput, type DatabaseInput, type SqlInput, type WriteGrant } from "../../shared/schemas/database.js"
 import type { TableAccess } from "../../shared/schemas/source-access.js"
-import { buildAiMetadata } from "../datasources/ai-metadata.js"
+import { getQueryRelations } from "../datasources/query-relations.js"
 import type { Datasource } from "../datasources/contracts.js"
 import { isApiEngine } from "../../shared/schemas/datasource.js"
 import type { DatasourceService } from "../datasources/service.js"
-import { compileDataset } from "../datasources/sql/select.js"
-import { parseStatement } from "../datasources/sql/syntax.js"
+import { isReadStatement } from "../datasources/sql/syntax.js"
 import { planMutation } from "../datasources/sql/mutation.js"
 import { bindWrite, checkGrant, unavailableWrite, type ChangeRow } from "../datasources/sql/write-plan.js"
 import { runMutation, writeIdentity } from "../datasources/sql/write-driver.js"
@@ -25,16 +27,10 @@ type Table = Pick<GrantInput, "datasourceId" | "table">
 
 // The approval preview must be possible under the same policy when a grant is issued and when it is used.
 function previewFields(rule: TableAccess | undefined, key: string, grant: WriteGrant) {
-    if (grant.operations.some(operation => rule?.[operation] === false)) restricted()
-    if (grant.scope) allowField(rule, grant.scope.field, "filter")
-    if (rule?.row && grant.scope && (rule.row.field !== grant.scope.field || rule.row.value !== grant.scope.value)) restricted()
-    const scope = rule?.row ?? grant.scope
-    const visible = [...new Set([key, ...grant.columns, ...(scope ? [scope.field] : [])])]
-    for (const name of visible) if (allowField(rule, name, "display")?.mask) restricted()
-    // A non-writable field may still be needed for a WHERE condition.
-    const writable = grant.columns.filter(name => allowField(rule, name, "display")?.write !== false)
-    const canInsert = grant.operations.includes("insert") && (scope ? writable.includes(scope.field) : writable.length > 0)
-    const canUpdate = grant.operations.includes("update") && writable.some(name => name !== key && name !== scope?.field)
+    const visible = [...new Set([key, ...grant.columns])]
+    for (const name of visible) allowField(rule, name)
+    const canInsert = grant.operations.includes("insert") && grant.columns.length > 0
+    const canUpdate = grant.operations.includes("update") && grant.columns.some(name => name !== key)
     if (!grant.operations.includes("delete") && !canInsert && !canUpdate) restricted()
     return visible
 }
@@ -67,16 +63,19 @@ export class DatabaseService {
         const { sql, datasourceId: id } = input
         caller.assertCurrent()
         const source = this.source(id)
-        if (parseStatement(sql).type === "select") {
+        if (isReadStatement(sql)) {
             const schema = await this.sources.describe(id)
             caller.assertCurrent()
-            const { tables, relations } = buildAiMetadata(schema, schema.preferences, source.engine, id)
-            const { table } = compileDataset(sql, tables, source.engine, relations)
-            // Private row-policy fields may be absent from the assistant projection.
-            if (schema.preferences.access) compileDataset(sql, schema.tables, source.engine, relations, "", schema.preferences.access)
-            return statementResultSchema.parse({ kind: "query", table: table.name,
-                fields: table.columns.map(({ name, type }) => ({ name, type })) })
+            const relations = getQueryRelations(schema.tables, schema.preferences.relations, source.engine, id)
+            const access = effectiveAccess(schema.preferences.access, schema.tables)
+            const { query, columns } = bindNativeRead({ id: "inspect", datasourceId: id, sql, parameters: input.parameters },
+                schema.tables, source.engine, relations, access)
+            await this.sources.prepareRead(query, undefined, { prepared: { id, schema } })
+            caller.assertCurrent()
+            return statementResultSchema.parse({ kind: "query", table: query.table, identity: query.identity, annotations: query.annotations,
+                fields: columns.map(({ name, type }) => ({ name, type })) })
         }
+        if (input.parameters) throw new ServiceError("invalid_input", "写入提案不接受查询参数。")
         const { table, operation } = planMutation(sql)
         if (source.engine === "file") unavailableWrite()
         // The admin must be able to identify and revoke an existing grant even if the target is offline.
@@ -108,7 +107,7 @@ export class DatabaseService {
             // Use a single table read for both the visible controls and the signed binding.
             view = {
                 snapshot: this.grantSnapshot(binding, prior.revision, caller.session),
-                editor: { metadataRevision: metadata, columns: target.columns.map(({ name, type }) => ({ name, type })) },
+                editor: { metadataRevision: metadata, columns: target.columns.filter(column => rule.columns.some(c => c.name === column.name)).map(({ name, type }) => ({ name, type })) },
             }
         } catch (error) {
             status = error instanceof ServiceError && error.code === "forbidden" ? "stale" : "unavailable"
@@ -139,7 +138,7 @@ export class DatabaseService {
         if (!this.sources.isScopeCurrent(datasourceId, schema.preferences.revision) || this.identity(this.source(datasourceId)) !== identity) {
             throw new ServiceError("conflict", "数据源已变化，请重新检查权限。")
         }
-        const rule = policyTable(effectiveAccess(schema.preferences.access, schema.tables, source.engine), table)
+        const rule = policyTable(effectiveAccess(schema.preferences.access, schema.tables), table)
         const binding = this.storage.fingerprint(JSON.stringify([identity, target, schema.preferences.revision]))
         return { source, target, binding, identity, rule, metadata: schema.preferences.revision }
     }
@@ -176,15 +175,29 @@ export class DatabaseService {
         if (allowed.binding !== binding) {
             throw new ServiceError("forbidden", "写入授权已失效。请在 SQL 编辑器打开「表权限」，核对范围后重新授权。", "database_grant_stale")
         }
-        const plan = bindWrite(source, target, { ...allowed.grant, scope: rule?.row ?? allowed.grant.scope }, mutation)
+        let saved: Parameters<typeof bindWrite>[4]
+        if (form) {
+            // Re-validate the saved projection and its real key on every
+            // preview and dispatch, even after a fresh grant was issued.
+            if (blocksRecordWrites(target)) unavailableWrite()
+            const { dataset } = resolveQueryTable(form.query, [target], source.engine, [], "", { version: 3, tables: [rule] })
+            if (!dataset || recordIdentity(dataset) !== form.key) unavailableWrite()
+            if (mutation.operation !== "insert") {
+                const fields = recordConditions(form.query, source.engine).map(c => c.field)
+                const predicate = dataset.inspection?.predicate
+                if (!dataset.inspection || !!fields.length !== !!predicate) unavailableWrite()
+                if (predicate) saved = { fields, predicate }
+            }
+        }
+        const plan = bindWrite(source, target, allowed.grant, mutation, saved)
         if (form && "keys" in input) {
             const type = datasourceFieldType(target.columns.find(column => column.name === plan.key)!.type, source.engine)
             if (form.key !== plan.key || input.keys.some(key => typeof key === "number" && type !== "integer") ||
                 new Set(input.keys.map(String)).size !== input.keys.length) unavailableWrite()
         }
         const visible = previewFields(rule, plan.key, allowed.grant)
-        for (const field of mutation.columns) if (allowField(rule, field, "display")?.write === false) restricted()
-        for (const condition of mutation.conditions) allowField(rule, condition.field, "filter")
+        for (const field of mutation.columns) allowField(rule, field)
+        for (const condition of mutation.conditions) allowField(rule, condition.field)
         const stamp = this.storage.fingerprint(JSON.stringify([binding, metadata, allowed.revision, input, plan]))
         const check = () => {
             caller.assertCurrent()

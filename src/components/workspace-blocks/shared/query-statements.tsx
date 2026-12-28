@@ -11,7 +11,7 @@ const engines = { file: "文件 · SQLite", sqlite: "SQLite", mysql: "MySQL", po
 const modes = { count: "统计查询结果行数", tableTotal: "统计分页前的总条数", rows: "读取当前结果" }
 const features = {
     custom: "自定义查询", group: "分组或聚合", distinct: "去重", filters: "条件筛选", sort: "排序",
-    link: "图表明细", related: "关联记录", selection: "选中行", lookup: "关联字段",
+    link: "图表明细", related: "关联记录", selection: "选中行",
 }
 const types = { string: "文本", number: "数值", boolean: "布尔值", null: "空值" }
 
@@ -45,7 +45,7 @@ function Statement({ detail, source }: { detail: QueryDetails; source?: string }
                 </dd></>}
         </dl>
         {isApiEngine(engine) ? null : !sql ? <p role="status" className="rounded-lg bg-muted p-3 text-muted-foreground">
-            查询包含受保护的字段或行范围，已隐藏 SQL 和参数。
+            当前无法展示查询语句和参数。。
         </p> : <>
             <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">

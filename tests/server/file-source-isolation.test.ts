@@ -1,3 +1,4 @@
+import { testAccess } from "../fixtures/native-query.js"
 import { strict as assert } from "node:assert"
 import { randomUUID } from "node:crypto"
 import { existsSync, linkSync, symlinkSync, unlinkSync } from "node:fs"
@@ -30,6 +31,9 @@ test("file import uses the authenticated Community boundary and only exposes man
     const imported = await app.inject({ method: "POST", url: "/api/file-import", headers, payload: create })
     assert.equal(imported.statusCode, 201, imported.body)
     const { id } = imported.json<{ id: string }>()
+    const fileSchema = (await app.inject({ method: "GET", headers, url: "/api/datasources/" + id + "/schema" })).json()
+    const granted = await app.inject({ method: "PUT", headers, url: "/api/datasources/" + id + "/metadata", payload: { ...fileSchema.preferences, access: testAccess(fileSchema.tables), expectedFileRevision: fileSchema.fileRevision } })
+    assert.equal(granted.statusCode, 200, granted.body)
     assert.deepEqual(imported.json(), { id, name: "Sales", engine: "file", fileRevision: 1 })
     const path = fileDatasourcePath(storage, id)
     const alias = join(directory, "linked")
@@ -47,7 +51,7 @@ test("file import uses the authenticated Community boundary and only exposes man
     unlinkSync(hardLink)
     const source = await app.inject({ method: "POST", url: "/api/datasources", headers, payload: { name: "Other", engine: "file", config: { path } } })
     assert.equal(source.statusCode, 400)
-    const query = { id: "q", datasourceId: id, table: "orders", fields: ["value"] }
+    const query = { id: "q", datasourceId: id, table: "orders", fields: ["value"], operation: { id: "data.query", version: 2 } as const, sql: "SELECT \"value\" FROM orders" }
     const document = { version: 2, title: "Sales", queries: [query], components: [{ id: "c", type: "table", title: "Orders", queryId: "q" }] }
     const workspace = await app.inject({ method: "POST", url: "/api/workspaces", headers, payload: document })
     assert.equal(workspace.statusCode, 201, workspace.body)

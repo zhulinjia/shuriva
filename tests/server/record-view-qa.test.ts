@@ -1,16 +1,16 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { describeForModel } from "../../server/ai/candidates.js"
+import { describeForModel } from "../../server/ai/candidate-editor.js"
 import { retainChartConfig, validateRetainedValues } from "../../server/ai/chart-config.js"
 import { displayScope } from "../../server/ai/display-scope.js"
-import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { changedBindingQueries } from "../../server/workspaces/bindings.js"
 import {
     getWorkspaceComponentBinding, validateWorkspaceComponentBinding, type WorkspaceBindingSource,
 } from "../../server/workspaces/runtime-validation.js"
 import { versionLayout } from "../../server/workspaces/version-preview.js"
-import type { FieldAccess } from "../../shared/schemas/source-access.js"
+import { testAccess } from "../fixtures/native-query.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const datasourceId = randomUUID()
@@ -20,7 +20,7 @@ const columns = [
 ]
 const tables = [{ name: "orders", columns }]
 const source: WorkspaceBindingSource = { engine: "sqlite", tables, primaryKeyTables: tables }
-const query = { id: "q", table: "orders", datasourceId, fields: columns.map(c => c.name) }
+const query = { id: "q", table: "orders", datasourceId, fields: columns.map(c => c.name), operation: { id: "data.query", version: 2 }, sql: "SELECT id, name, amount, parent, start FROM orders" }
 const table = { id: "list", type: "table", queryId: query.id, title: "订单" }
 const alert = { kind: "alert", valueField: "amount", operator: "gt", threshold: 946753 }
 const insight = { kind: "insight", valueField: "amount" }
@@ -31,32 +31,30 @@ function document(recordView?: object, data = query) {
     })
 }
 
-function validate(input: ReturnType<typeof document>, field?: FieldAccess, metadata = source, name = query.table) {
-    const access = field ? { tables: [{ name, columns: [field] }] } : undefined
+function validate(input: ReturnType<typeof document>, field?: string, metadata = source, name = query.table) {
+    const access = testAccess(metadata.tables)
+    const target = access.tables.find(t => t.name === name)!
+    target.columns = target.columns.filter(c => c.name !== field)
     return validateWorkspaceComponentBinding(getWorkspaceComponentBinding(input, table.id),
         new Map([[datasourceId, { ...metadata, access }]]))
 }
 
-test("switching a saved table to a record view rechecks field usage without blocking plain reads", () => {
+test("switching a saved table to a record view rechecks field usage under the same read grant", () => {
     const original = document()
-    for (const [view, field, use] of [
-        [insight, "amount", "aggregate"],
-        [alert, "amount", "filter"],
-        [{ kind: "kanban", titleField: "id", groupField: "name" }, "name", "filter"],
-        [{ kind: "calendar", titleField: "name", dateField: "start" }, "start", "filter"],
-        [{ kind: "tree", titleField: "name", idField: "id", parentField: "parent" }, "parent", "filter"],
-        [{ kind: "tree", titleField: "name", idField: "id", parentField: "parent" }, "id", "filter"],
+    for (const [view, field] of [
+        [insight, "amount"],
+        [alert, "amount"],
+        [{ kind: "kanban", titleField: "id", groupField: "name" }, "name"],
+        [{ kind: "calendar", titleField: "name", dateField: "start" }, "start"],
+        [{ kind: "tree", titleField: "name", idField: "id", parentField: "parent" }, "parent"],
+        [{ kind: "tree", titleField: "name", idField: "id", parentField: "parent" }, "id"],
     ] as const) {
-        const rule = { name: field, [use]: false }
         const next = document(view)
         assert.deepEqual([...changedBindingQueries(next, original)], [query.id])
-        assert.doesNotThrow(() => validate(original, rule))
+        assert.throws(() => validate(original, field), { code: "forbidden" })
         assert.doesNotThrow(() => validate(next))
-        assert.throws(() => validate(next, rule), { code: "forbidden" })
-        assert.throws(() => validate(next, { name: field, mask: "full" }), { code: "forbidden" })
+        assert.throws(() => validate(next, field), { code: "forbidden" })
     }
-    assert.doesNotThrow(() => validate(document(alert), { name: "amount", aggregate: false }))
-    assert.doesNotThrow(() => validate(document(insight), { name: "amount", filter: false }))
     for (const view of [alert, insight]) {
         assert.throws(() => validate(document({ ...view, valueField: "name" })), { code: "invalid_input" })
     }
@@ -64,19 +62,19 @@ test("switching a saved table to a record view rechecks field usage without bloc
 
 test("record view checks resolve aggregation and related-table aliases to their physical columns", () => {
     const grouped = {
-        ...query, fields: ["name", "total"], groupBy: ["name"], aggregates: [{ fn: "sum", field: "amount", as: "total" }],
+        ...query, fields: ["name", "total"], sql: "SELECT name, SUM(amount) AS total FROM orders GROUP BY name",
     }
     const aggregate = document({ ...alert, valueField: "total" }, grouped)
     assert.doesNotThrow(() => validate(aggregate))
-    assert.throws(() => validate(aggregate, { name: "amount", filter: false }), { code: "forbidden" })
+    assert.throws(() => validate(aggregate, "amount"), { code: "forbidden" })
 
     const relation = { id: randomUUID(), fromTable: "orders", toTable: "customers", mappings: [{ from: "parent", to: "id" }] }
-    const data = { ...query, fields: ["parent", "balance"], lookup: { relationId: relation.id, fields: [{ field: "amount", as: "balance" }] } }
+    const data = { ...query, fields: ["parent", "balance"], sql: "SELECT o.parent, c.amount AS balance FROM orders o JOIN customers c ON o.parent = c.id" }
     const metadata: WorkspaceBindingSource = {
         ...source, engine: "file", relations: [relation], tables: [...tables, { name: relation.toTable, columns }],
     }
     const related = document({ ...insight, valueField: "balance" }, data)
-    const rule = { name: "amount", aggregate: false }
+    const rule = "amount"
     assert.doesNotThrow(() => validate(related, rule, metadata))
     assert.throws(() => validate(related, rule, metadata, relation.toTable), { code: "forbidden" })
 })
@@ -112,7 +110,7 @@ test("AI sees an alert's shape but not its stored threshold and can retain it on
     assert.doesNotMatch(JSON.stringify(visible), /946753|threshold/)
     assert.deepEqual(visible.components[0], { ...table, recordView: { kind: "alert", valueField: "amount", operator: "gt" } })
     assert.equal(displayScope(input).project("预警值 946,753"), undefined)
-    const restored = workspaceDocumentSchema.parse(retainChartConfig(input, visible))
+    const restored = workspaceDocumentSchema.parse(retainChartConfig(input, { ...visible, queries: input.queries }))
     assert.deepEqual(restored, input)
     const edit = prepareWorkspaceEdit(input, { operations: [{ type: "component.rename", componentId: table.id, title: "新名称" }] })
     assert.ok(edit)
@@ -136,6 +134,7 @@ test("an alert cannot silently reuse a private threshold on a different existing
     })
     const issue = validateRetainedValues(next, original)
     assert.equal(issue?.code, "invalid_binding")
-    assert.equal(issue.repairable, true)
+    assert.equal(issue.diagnostic?.stage, "binding")
+    assert.doesNotMatch(JSON.stringify(issue.diagnostic), /946753/)
     assert.deepEqual(issue.path, ["components", 0, "recordView", "threshold"])
 })

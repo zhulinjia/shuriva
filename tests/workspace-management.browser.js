@@ -7,7 +7,15 @@ async function createWorkspace(page, origin) {
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const created = await page.request.post(origin + "/api/workspaces", { headers, data: {
         version: 2, title: "记录明细",
-        queries: [{ id: "records", datasourceId: source.id, table: "records", fields: ["id", "name"] }],
+        queries: [{
+            id: "records",
+            datasourceId: source.id,
+            table: "records",
+            fields: ["id", "name"],
+            operation: { id: "data.query", version: 2 },
+            sql: "SELECT id, name FROM records",
+            identity: "id",
+        }],
         components: [{ id: "table", type: "table", title: "记录", queryId: "records" }],
     } })
     assert.ok(created.ok())

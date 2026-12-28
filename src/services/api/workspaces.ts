@@ -14,12 +14,20 @@ import { createClientId } from "@/lib/client-id"
 import { workspaceSummaryListSchema, workspaceManagedSchema, workspaceManageSchema, type WorkspaceManage } from "@shared/schemas/workspace-summary"
 import { duplicateWorkspaceSchema, type DuplicateWorkspace } from "@shared/schemas/workspace-duplicate"
 import { queryDetailsSchema, workspaceQueryPageSchema, workspaceQueryResultSchema, workspaceQueryTotalSchema } from "@shared/schemas/workspace-results"
+import { memoryChangeSchema, workspaceMemorySchema, type MemoryChange } from "@shared/schemas/workspace-memory"
 import { workspaceResponseSchema, type StoredWorkspace } from "@shared/schemas/workspace-response"
 import { api, ApiError } from "./http"
 import { comparableDisplayDocument, displayChanges } from "@shared/display-plan/document"
 
 const workspaceResponse = { schema: workspaceResponseSchema, message: "服务端返回了无法读取的工作台文档。" }
 const summaryListResponse = { schema: workspaceSummaryListSchema, message: "无法读取工作台目录。" }
+
+export function workspaceMemory(id: string, change?: MemoryChange) {
+    return api(`/workspaces/${encodeURIComponent(id)}/assistant-memory`, {
+        ...(change && { method: "POST", body: memoryChangeSchema.parse(change) }),
+        response: { schema: workspaceMemorySchema, message: "无法读取制作进度和业务规则。" },
+    })
+}
 
 export const getWorkspaces = () => api("/workspaces", { response: summaryListResponse })
 export const getTrashedWorkspaces = () => api("/workspaces/trash", { response: summaryListResponse })
@@ -52,7 +60,7 @@ export const createWorkspace = (body: CreateWorkspaceRequest, key: string, draft
 export const restoreWorkspace = (id: string, body: WorkspaceHistoryRequest) =>
     api(`/workspaces/${encodeURIComponent(id)}`, { method: "PUT", body, response: workspaceResponse })
 
-export async function updateWorkspace(saved: Pick<StoredWorkspace, "id" | "revision" | "document">, document: WorkspaceDocument) {
+export async function updateWorkspace(saved: Pick<StoredWorkspace, "id" | "revision" | "document">, document: WorkspaceDocument, taskReceipt?: string) {
     const { id, revision } = saved
     const changes = displayChanges(saved.document, document)
     const expected = comparableDisplayDocument(document)
@@ -64,7 +72,7 @@ export async function updateWorkspace(saved: Pick<StoredWorkspace, "id" | "revis
     try {
         const result = await api(`/workspaces/${encodeURIComponent(id)}`, {
             method: "PUT",
-            body: { revision, document, displayChanges: changes } satisfies UpdateWorkspaceRequest,
+            body: { revision, document, displayChanges: changes, taskReceipt } satisfies UpdateWorkspaceRequest,
             response: workspaceResponse,
         })
         if (!confirms(result)) throw unknown()

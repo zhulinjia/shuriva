@@ -9,7 +9,7 @@ async function prepare(page, origin) {
     }
     await post("/api/auth/login", { username: "admin", password: "shuriva" })
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
-    const base = { datasourceId: source.id, table: "records", fields: ["id", "name"], orderBy: { field: "id", direction: "asc" } }
+    const base = { datasourceId: source.id, table: "records", fields: ["id", "name"], operation: { id: "data.query", version: 2 }, sql: "SELECT id, name FROM records ORDER BY id", identity: "id" }
     return post("/api/workspaces", {
         version: 2, title: "组件管理",
         queries: ["main", "number", "child"].map(id => ({ ...base, id })),
@@ -31,7 +31,12 @@ export default async function componentManagement(page, origin) {
     const layout = page.getByRole("dialog", { name: /调整布局/ })
     const edit = async (title, action) => {
         await button("管理组件 " + title).click()
+        if (title === "原列表") {
+            await page.getByRole("menu").waitFor()
+            assert.equal(await page.getByRole("menuitem", { name: "应用业务规则" }).count(), 0)
+        }
         await page.getByRole("menuitem", { name: action, exact: true }).click()
+        await page.getByRole("menu").waitFor({ state: "hidden" })
     }
     const commit = async (act = () => button("应用布局").click()) => {
         const write = page.waitForResponse(r => r.url() === url && r.request().method() === "PUT")
@@ -50,14 +55,15 @@ export default async function componentManagement(page, origin) {
     })
     await page.goto(origin + "/community?workspace=" + saved.id)
     await button("交给 AI 修改：原列表").click()
-    await page.getByText("正在修改「原列表」").waitFor()
+    await page.getByText("本轮关注「原列表」").waitFor()
     await button("取消选中").click()
     await button("查看详情：1").click()
     await button("交给 AI 修改：行资料").click()
-    await page.getByText("正在修改「行资料」").waitFor()
+    await page.getByText("本轮关注「行资料」").waitFor()
     await button("查看明细").click()
     await button("交给 AI 修改：子列表").click()
-    await page.getByText("正在修改「子列表」").waitFor()
+    await page.getByText("本轮关注「子列表」").waitFor()
+    await button("仅限此组件").click()
     await page.getByLabel("描述工作台需求").fill("改名为指定明细")
     const renamed = await commit(() => button("发送").click())
     assert.equal(turns[0].editor.targetComponentId, "rows")
@@ -68,6 +74,7 @@ export default async function componentManagement(page, origin) {
     assert.deepEqual(renamed.queries, saved.document.queries)
     await button("调整布局").click()
     await edit("指定明细", "隐藏组件")
+    assert.equal(await layout.getByRole("button", { name: "添加指标" }).count(), 0)
     await edit("原列表", "隐藏组件")
     await layout.getByLabel("原列表宽度").selectOption("half")
     const hidden = await commit()
@@ -88,7 +95,10 @@ export default async function componentManagement(page, origin) {
     const copy = duplicated.components.find(item => item.title === "复制列表")
     assert.notEqual(copy.queryId, "main")
     assert.ok(duplicated.components.some(item => item.rowFrom?.componentId === copy.id))
-    await page.getByText("正在修改「复制列表」").waitFor()
+    // Reselecting a component after a reload retains the explicit restriction.
+    await page.getByText("仅限「复制列表」", { exact: true }).waitFor()
+    await button("解除限制").click()
+    await page.getByText("本轮关注「复制列表」").waitFor()
     await button("调整布局").click()
     await edit("复制列表", "删除组件")
     await edit("指定明细", "显示组件")

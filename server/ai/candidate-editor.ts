@@ -1,6 +1,5 @@
-import type { RecordView } from "../../shared/schemas/workspace-blocks/record-view.js"
 import { triggerQuery } from "../actions/bindings.js"
-import { publicColumns } from "./table-presentation.js"
+import { publicColumns, publicRecordView } from "./table-presentation.js"
 import { publicAnalysis, publicAppearance } from "./chart-config.js"
 import { publicChartTime, publicPeriod, publicTimeCaptions } from "./time-projection.js"
 import { resolveRowsRelation } from "../datasources/related-rows.js"
@@ -14,8 +13,10 @@ import { prepareCountEdit } from "./workspace-count-edit.js"
 import { redactFilters } from "./workspace-filter-values.js"
 import { projectTarget } from "./targeted-edit.js"
 
-export function publicRecordView(view: RecordView) {
-    return view.kind === "alert" ? { kind: view.kind, valueField: view.valueField, operator: view.operator } : view
+export function publicPanel(component: WorkspaceDocument["components"][number]) {
+    if (component.type === "placeholder" || !component.panel) return {}
+    const { id, title, mode, tab } = component.panel
+    return { panel: { id, title, mode, ...(tab !== undefined && { tab }) } }
 }
 
 /** Expose references, never the server's mapping snapshot. */
@@ -24,8 +25,8 @@ export function describeForModel(document: WorkspaceDocument) {
     const { components, queries: bindings } = rootBindings(document)
     const queries = bindings.map(({ api: _api, ...query }) => query)
     const actions = document.actions?.map(({ id, operation, version, trigger }) => ({ id, operation, version, trigger }))
-    const visible = { version, title, description, queries, ...(actions && { actions }), components: components.map((component) => {
-        const scope = component.type !== "placeholder" && component.period ? { period: publicPeriod(component.period) } : {}
+    const visible = { version, title, description, ...(actions && { actions }), components: components.map((component) => {
+        const scope = { ...publicPanel(component), ...(component.type !== "placeholder" && component.period && { period: publicPeriod(component.period) }) }
         if (component.type === "chart") {
             const { transforms: _private, time, appearance, analysis, ...visible } = component
             const style = publicAppearance(appearance)
@@ -48,7 +49,39 @@ export function describeForModel(document: WorkspaceDocument) {
             ...(rowsFrom && { rowsFrom: { componentId: rowsFrom.componentId, relationId: rowsFrom.relationId } }),
         }
     }) }
-    return publicTimeCaptions(document, visible)
+    return { ...publicTimeCaptions(document, visible), queries }
+}
+
+// Only definitions belonging to roots on the authorized surface are available.
+// The original SQL and static parameters are separate from runtime values.
+export function queryDefinitions(document: WorkspaceDocument) {
+    return rootBindings(document).queries.flatMap(({ id, datasourceId, sql, parameters, limit, inputs, timeAxis }) =>
+        sql ? [{ id, datasourceId, sql, limit, ...(parameters && { parameters }), ...(inputs && { inputs }),
+            ...(timeAxis && { timeAxis }) }] : [])
+}
+
+export function workspaceDescription(document: WorkspaceDocument, count: boolean, outputBytes: number, queryId?: string) {
+    const fits = (data: unknown) => Buffer.byteLength(JSON.stringify({ ok: true, data })) <= outputBytes
+    const visible = describeForModel(document)
+    if (queryId) {
+        const result = { queries: visible.queries.filter(q => q.id === queryId) }
+        if (!result.queries.length) return
+        if (fits(result)) return result
+        const selected = { queries: queryDefinitions(document).filter(q => q.id === queryId) }
+        if (selected.queries.length && fits(selected)) return selected
+        return { queries: [], message: "该查询定义超过单次工具输出上限，无法完整读取。请保留原查询或说明所需信息。" }
+    }
+    const full = count ? { component: visible.components[0], query: visible.queries[0] } : visible
+    if (fits(full)) return full
+    const queries = visible.queries.map(({ id, datasourceId }) => ({ id, datasourceId }))
+    const compact = {
+        version: visible.version, title: visible.title, queries,
+        components: visible.components.map(c => ({
+            id: c.id, type: c.type, title: c.title, ...(c.type !== "placeholder" && { queryId: c.queryId }),
+        })),
+        message: "当前返回组件和查询目录。使用 describe_workspace 并传入 queryId 读取完整查询定义。",
+    }
+    return fits(compact) ? compact : { queries, message: compact.message }
 }
 
 export function prepareEditor(editor: AssistantTurn["editor"], selection?: GenerationTarget) {
@@ -138,7 +171,7 @@ export function validateEditor(editor: Editor, scope: GenerationScope) {
         }
         return []
     } catch {
-        throw new ServiceError("invalid_input", "当前工作台包含不可用的数据绑定，请确认数据源和 AI 可见范围。", "ai_binding_unavailable")
+        throw new ServiceError("invalid_input", "当前工作台包含不可用的数据绑定，请确认所选数据源、读取权限和接口授权。", "ai_binding_unavailable")
     }
 }
 

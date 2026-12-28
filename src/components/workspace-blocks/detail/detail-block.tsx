@@ -1,6 +1,4 @@
-import type { WorkspaceQuery } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
-import { indexLookupFields, isUnmatched } from "../shared/lookup-fields"
 import { formattedValue } from "../shared/scalar"
 import type { ValueFormat } from "@shared/schemas/workspace-blocks/value-format"
 import { QueryBlock } from "../shared/query-content"
@@ -10,21 +8,20 @@ import type { BlockConfig, BlockResult, QueryBlockProps } from "../shared/types"
 export function DetailBlock({ component, query, source, result }: QueryBlockProps<"detail">) {
     return (
         <QueryBlock id={component.id} title={component.title} source={source} query={query} result={result}>
-            {(rows) => <WorkspaceDetailValues component={component} result={result} lookup={query.lookup} fields={query.fields} row={rows[0]!} />}
+            {(rows) => <WorkspaceDetailValues component={component} result={result} fields={query.fields} row={rows[0]!} />}
         </QueryBlock>
     )
 }
 
-type DetailProps = { fields: readonly string[]; row: WorkspaceQueryRow; lookup?: WorkspaceQuery["lookup"] } & (
+type DetailProps = { fields: readonly string[]; row: WorkspaceQueryRow } & (
     { component: BlockConfig<"detail">; result: BlockResult } | { component?: never; result?: never }
 )
 
-export function WorkspaceDetailValues({ fields, row, lookup, component, result }: DetailProps) {
-    const lookupFields = indexLookupFields(fields, lookup)
+export function WorkspaceDetailValues({ fields, row, component, result }: DetailProps) {
     function value(field: string, format?: ValueFormat) {
         const transformed = component && transformColumn(component, field, result.transforms, 1)
         if (transformed) return transformText(transformed, 0, format)
-        return isUnmatched(row, field, lookupFields) ? "未匹配" : formattedValue(row[field], format)
+        return formattedValue(row[field], format)
     }
     const groups = component?.sections ?? []
     const seen = new Set(groups.flatMap(group => group.fields.map(item => item.field)))

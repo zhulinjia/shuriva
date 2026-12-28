@@ -10,20 +10,30 @@ export type Mutation = {
     conditions: Condition[]
 }
 
-function conditions(input: unknown, depth = 0): Condition[] {
+type Operands = { field(value: unknown): string; scalar(value: unknown): QueryParameter }
+const mutationOperands: Operands = {
+    field(input) {
+        const ref = node(input, "type column")
+        if (ref.type !== "column_ref") reject()
+        return identifier(ref.column)
+    },
+    scalar: literal,
+}
+
+// Both a mutation and a saved record query must be representable by exactly
+// the same conjunction in the locked preview and in the approved write.
+export function conditions(input: unknown, operands: Operands = mutationOperands, depth = 0): Condition[] {
     if (depth > 16) reject()
     const { type, operator, left, right } = node(input, "type operator left right parentheses")
     if (type !== "binary_expr") reject()
-    if (operator === "AND") return [...conditions(left, depth + 1), ...conditions(right, depth + 1)]
-    const ref = node(left, "type column")
-    if (ref.type !== "column_ref") reject()
-    const field = identifier(ref.column)
+    if (operator === "AND") return [...conditions(left, operands, depth + 1), ...conditions(right, operands, depth + 1)]
+    const field = operands.field(left)
     if (operator === "IN") {
         const values = node(right, "type value")
         if (values.type !== "expr_list") reject()
-        return [{ field, operator, values: list(values.value).map(literal) }]
+        return [{ field, operator, values: list(values.value).map(operands.scalar) }]
     }
-    const value = literal(right)
+    const value = operands.scalar(right)
     const supported = value === null ? ["IS", "IS NOT"] : ["=", "!=", "<>", ">", ">=", "<", "<="]
     if (typeof operator !== "string" || !supported.includes(operator)) reject("写入条件只支持字段比较、IN、IS NULL 和 AND。")
     return [{ field, operator, values: [value] }]

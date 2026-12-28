@@ -11,8 +11,6 @@ export type NoteTarget = {
     keyField: string
     noteField: string
     versionField: string
-    scopeField: string
-    scopeValue: string
     filters: WorkspaceQuery["filters"]
     writer: Credentials
     verifier: Credentials

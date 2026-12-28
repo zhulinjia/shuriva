@@ -1,3 +1,4 @@
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
@@ -7,10 +8,9 @@ import { seedModelService } from "../fixtures/model-service.js"
 import { DatasourceService } from "../../server/datasources/service.js"
 import { redactFilters, restoreFilters } from "../../server/ai/workspace-filter-values.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { assistantResponseSchema } from "../../shared/schemas/assistant-turn.js"
-import { assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { fixtureAccess, assistantInput, toolCall } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
@@ -32,10 +32,10 @@ test("HTTP schema then people: records are filtered, distinct, private and paged
         payload: {
             ...emptyDatasourcePreferences(), revision,
             tables: [{ name: "flow", description: "充值流水", columns: [{ name: "stage", description: "posted 表示成功入账，failed 失败。" }] }],
-            aiScope: { mode: "selected", tables: [{ name: "flow", columns }] },
+            access: fixtureAccess({ flow: columns }),
         },
     })
-    assert.equal((await saveScope(0, ["person", "stage"])).statusCode, 200)
+    assert.equal((await saveScope(1, ["person", "stage"])).statusCode, 200)
     const post = (path: string, payload: object, session = cookie) => app.inject({
         method: "POST", url: "/api/" + path, headers: { ...WRITE_HEADERS, cookie: session, "x-shuriva-page-info": "1" }, payload,
     })
@@ -44,13 +44,13 @@ test("HTTP schema then people: records are filtered, distinct, private and paged
     const show = { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }
     const candidate = {
         version: 2, title: "入账用户",
-        queries: [{ id: "people", datasourceId: id, table: "flow", fields: ["person"], distinct: true,
-            filters: [{ field: "stage", operator: "eq", value: "posted" }], limit: 1 }],
+        queries: [{ id: "people", datasourceId: id, sql: "SELECT DISTINCT person FROM flow WHERE stage = :stage ORDER BY person", parameters: { stage: "posted" }, limit: 1 }],
         components: [{ id: "list", type: "table", title: "名单", queryId: "people" }],
     }
     const proposal = toolCall("propose_workspace", { mode: "create", presentation: "live", candidate })
-    const steps = [describe, show, toolCall("list_datasets", {}), describe,
-        toolCall("list_workspace_capabilities", { category: "component" }), proposal, finishDraft("r4"), describe, show]
+    const schema = toolCall("describe_dataset", { ...target, delivery: { goal: "answer", requirements: [{ requirement: input.instruction }] } })
+    const steps = [schema, show, toolCall("list_datasets", { delivery: { goal: "create", requirements: [{ requirement: "有哪些充值的人" }] } }), describe,
+        toolCall("list_workspace_capabilities", { category: "component" }), proposal, schema, show]
     const sent: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
         sent.push(String(init.body))
@@ -65,7 +65,7 @@ test("HTTP schema then people: records are filtered, distinct, private and paged
     const response = assistantResponseSchema.parse(next.json())
     const [draft] = response.blocks
     assert.ok(draft?.kind === "draft" && draft.presentation === "live")
-    assert.equal(draft.document.queries[0]?.distinct, true)
+    assert.match(draft.document.queries[0]?.sql ?? "", /SELECT DISTINCT/)
     assert.doesNotMatch(next.body, /personal-|restricted-private/)
     const page = (offset: number, session = cookie) => post("workspaces/preview", {
         document: draft.document, componentId: "list", params: { offset },
@@ -78,105 +78,22 @@ test("HTTP schema then people: records are filtered, distinct, private and paged
     assert.equal((await page(0, "")).statusCode, 401)
     assert.equal((await page(1_000_001)).statusCode, 400)
     assert.equal((await post("assistant/records-page", { requestId: randomUUID(), pageRef: "expired" })).statusCode, 404)
-    assert.equal(sent.length, 7)
+    assert.equal(sent.length, 6)
     const created = await post("workspaces", draft.document)
     assert.equal(created.statusCode, 201, created.body)
     const { id: workspaceId, revision } = created.json()
     const reopened = await post("workspaces/" + workspaceId + "/query", { revision, componentId: "list" })
     assert.deepEqual(reopened.json(), firstPage.json())
-    assert.equal(sent.length, 7)
+    assert.equal(sent.length, 6)
     assert.equal((await post("assistant/turns", { ...input, requestId: randomUUID() })).statusCode, 200)
-    assert.equal(sent.length, 9)
+    assert.equal(sent.length, 8)
     assert.doesNotMatch(sent.join(""), /query_records|internal_note|personal-|restricted-private/)
-    assert.equal((await saveScope(1, ["stage"])).statusCode, 200)
+    assert.equal((await saveScope(2, ["stage"])).statusCode, 200)
     for (const offset of [0, 1]) {
         const denied = await page(offset)
         assert.equal(denied.statusCode, 400)
         assert.doesNotMatch(denied.body, /personal-|restricted-private/)
     }
-})
-
-function scenario(engine: "mysql" | "sqlite" = "sqlite", type = "TEXT", instruction = "列出符合条件的对象", field = "key_" + randomUUID()) {
-    const sourceId = randomUUID()
-    const tableName = "events_" + randomUUID()
-    const target = { sourceId, tableName }
-    const plan = { id: "q", datasourceId: sourceId, table: tableName, fields: [field], limit: 1 }
-    const input = assistantInput({ instruction, datasourceIds: [sourceId] })
-    const state = { queries: 0, schemaChanged: false }
-    const columns = [field, ...Array.from({ length: 40 }, (_, index) => "extra_" + index)]
-    const sources = {
-        getPublic: () => ({ id: sourceId, engine, name: "测试" }),
-        describe: async () => ({
-            tables: [{ name: tableName, columns: [...columns, "hidden"].map((name) => ({ name, type: state.schemaChanged ? "INT" : type })) }],
-            preferences: {
-                ...emptyDatasourcePreferences(),
-                aiScope: { mode: "selected" as const, tables: [{ name: tableName, columns }] },
-            },
-            warnings: [],
-        }),
-        isScopeCurrent: () => true,
-        async execute() {
-            state.queries++
-            throw new Error("Model turns cannot execute queries")
-        },
-    }
-    function run(args: object, options: { skipDescribe?: boolean; changeSchema?: boolean; layout?: boolean; defaultValue?: string } = {}) {
-        const assistant = new WorkspaceAssistant(sources, () => ({
-            async request(context) {
-                if ((context as MockContext).results.at(-1)?.tool === "propose_workspace") return finishDraft("r2")
-                if (!options.skipDescribe && !(context as MockContext).results.length) return toolCall("describe_dataset", target)
-                if (options.changeSchema) state.schemaChanged = true
-                return toolCall("propose_workspace", { mode: "create", presentation: options.layout ? undefined : "live", candidate: {
-                    version: 2, title: "示例", queries: [{ ...plan, ...args }],
-                    components: [{ type: "table", id: "list", title: "表", queryId: "q",
-                        controls: options.defaultValue && [{ id: "c", label: "状态", operator: "eq", field, valueType: "text", defaultValue: options.defaultValue }],
-                    }],
-                } })
-            },
-        }))
-        return { response: assistant.turn(input, turnOptions) }
-    }
-    return { run, state, field }
-}
-
-test("only observed authorized projections and typed filters can reach the database", async () => {
-    const { run, state, field } = scenario()
-    const filter = (field: string) => ({ filters: [{ field, operator: "eq", value: "unknown" }] })
-    for (const args of [
-        { datasourceId: randomUUID() }, { fields: ["hidden"] }, filter("hidden"), { fields: ["extra_39"] },
-        { fields: [field, field] }, { limit: 201 }, { sql: "raw" }, { lookup: {} }, { offset: -1 }, { aggregates: [{ fn: "count", as: "n", field: "hidden" }], fields: ["n"] },
-    ]) {
-        assertClarification(await run(args).response)
-    }
-    const [draft] = await run(filter(field)).response
-    assert.ok(draft?.kind === "draft")
-    assert.deepEqual(draft.document.queries[0]?.filters, filter(field).filters)
-    assertClarification(await run({}, { skipDescribe: true }).response)
-    await assert.rejects(run({}, { changeSchema: true }).response, { reason: "ai_source_scope_changed" })
-    assert.equal(state.queries, 0)
-})
-
-test("record filters respect the same field types and exact integer limits as saved queries", async () => {
-    for (const [type, value] of [["TEXT", 0], ["BIGINT", "18446744073709551616"], ["BIGINT", Number.MAX_SAFE_INTEGER + 1]] as const) {
-        const { run, state, field } = scenario("mysql", type, "查值为 " + value + " 的记录")
-        assertClarification(await run({ filters: [{ field, operator: "eq", value }] }).response)
-        assert.equal(state.queries, 0)
-    }
-    const value = "9007199254740993"
-    const { run, field } = scenario("mysql", "BIGINT", "查值为 " + value + " 的记录")
-    const [draft] = await run({ filters: [{ field, operator: "eq", value }] }).response
-    assert.ok(draft?.kind === "draft" && draft.document.queries[0]?.filters[0]?.value === value)
-})
-
-test("fixed literals are validated without comparing a substring against the instruction", async () => {
-    const { run, state, field } = scenario("sqlite", "TEXT", "我想查查有哪些「充值」的人")
-    const filter = (value: string) => ({ filters: [{ field, operator: "eq", value }] })
-    for (const value of ["充", "充值", "另一个值"]) {
-        const [draft] = await run(filter(value)).response
-        assert.ok(draft?.kind === "draft")
-        assert.deepEqual(draft.document.queries[0]?.filters, filter(value).filters)
-    }
-    assert.equal(state.queries, 0)
 })
 
 test("revoking a session during the shared preview prevents delivery even after the database responds", async (t) => {
@@ -185,7 +102,7 @@ test("revoking a session during the shared preview prevents delivery even after 
     const headers = { ...WRITE_HEADERS, cookie }
     const datasourceId = await createSource(cookie, "临时", createSqliteFile("ok", ["private-row"]))
     const document = {
-        version: 2, title: "示例", queries: [{ id: "q", datasourceId, table: "records", fields: ["name"] }],
+        version: 2, title: "示例", queries: [{ id: "q", operation: queryOperation, datasourceId, table: "records", fields: ["name"], sql: "SELECT name FROM records" }],
         components: [{ id: "c", type: "table", queryId: "q", title: "列表" }],
     }
     const execute = DatasourceService.prototype.execute
@@ -200,57 +117,16 @@ test("revoking a session during the shared preview prevents delivery even after 
     assert.doesNotMatch(result.body, /private-row/)
 })
 
-test("aggregate filter tokens stay on their original measure and cannot be moved or silently removed", () => {
-    const doc = workspaceDocumentSchema.parse({
-        version: 2, title: "汇总", components: [{ type: "table", id: "view", queryId: "q", title: "汇总" }],
-        queries: [{ id: "q", table: "ledger", datasourceId: randomUUID(), fields: ["total"],
-            aggregates: [{ fn: "sum", field: "net", as: "total" }], having: [{ field: "total", operator: "gt", value: 876543 }] }],
-    })
-    const { current, values } = redactFilters(doc)
-    assert.ok(current && !JSON.stringify(current).includes("876543"))
-    assert.deepEqual(restoreFilters(current, values), doc)
-    const other = structuredClone(current)
-    other.queries[0]!.aggregates![0]!.field = "tax"
-    assert.throws(() => restoreFilters(other, values))
-    other.queries[0]!.having = []
-    assert.throws(() => restoreFilters(other, values))
-})
-
-test("the submitted constants survive layout, grouped and default-value compilation", async () => {
-    const { run, state, field } = scenario()
-    for (const instruction of ["使用默认值", "默认状态不要设为已审核", "do not default to PAID"]) {
-        const source = scenario("sqlite", "TEXT", instruction, "stage")
-        const [reply] = await source.run({}, { defaultValue: "PAID" }).response
-        assert.ok(reply?.kind === "draft")
-        const table = reply.document.components[0]
-        assert.ok(table?.type === "table" && table.controls?.[0]?.defaultValue === "PAID")
-    }
-    const grouped = { groupBy: [field], filters: [{ field, operator: "eq", value: "guess" }] }
-    for (const item of [
-        run({ filters: grouped.filters }, { layout: true }),
-        run(grouped, { layout: true }),
-    ]) {
-        const [draft] = await item.response
-        assert.ok(draft?.kind === "draft")
-        assert.deepEqual(draft.document.queries[0]?.filters, grouped.filters)
-    }
-    assert.equal(state.queries, 0)
-})
-
-test("reusing a grouped alias cannot rebind a protected threshold to another physical dimension", () => {
-    const doc = workspaceDocumentSchema.parse({
-        version: 2, title: "汇总", components: [{ type: "table", id: "view", queryId: "q", title: "汇总" }],
-        queries: [{ id: "q", table: "ledger", datasourceId: randomUUID(), fields: ["dimension", "total"],
-            lookup: { relationId: randomUUID(), fields: [{ field: "city", as: "dimension" }] },
-            groupBy: ["dimension"], aggregates: [{ fn: "sum", field: "net", as: "total" }],
-            having: [{ field: "total", operator: "gt", value: 33 }] }],
-    })
+test("SQL and named bindings are passed intact without allocating private control tokens", () => {
+    const query = { id: "row", operation: queryOperation, datasourceId: randomUUID(), table: "flow", fields: ["person"],
+        sql: "SELECT person FROM flow WHERE stage = :stage", parameters: { stage: "private-state" } }
+    const doc = workspaceDocumentSchema.parse({ version: 2, title: "查询", queries: [query],
+        components: [{ type: "table", id: "list", title: "明细", queryId: "row" }] })
     const { current, values } = redactFilters(doc)
     assert.ok(current)
-    const changed = structuredClone(current)
-    changed.queries[0]!.lookup!.fields[0]!.field = "region"
-    assert.throws(() => restoreFilters(changed, values))
-    const swapped = structuredClone(current)
-    swapped.queries[0]!.lookup!.relationId = randomUUID()
-    assert.throws(() => restoreFilters(swapped, values))
+    assert.deepEqual(current.queries, doc.queries)
+    assert.equal(values.size, 0)
+    assert.deepEqual(restoreFilters(current, values), doc)
+    const changed = { ...current, queries: [{ ...current.queries[0]!, parameters: { stage: "next" } }] }
+    assert.deepEqual(restoreFilters(changed, values), changed)
 })

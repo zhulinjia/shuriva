@@ -1,3 +1,5 @@
+import { fixtureAccess } from "./fixtures/assistant-input.js"
+import { queryOperation } from "../shared/schemas/workspace-query.js"
 import { strict as assert } from "node:assert"
 import type { WorkspacePromptEvalCase } from "./workspace-prompt-eval-cases.js"
 import type { DatasourceService } from "../server/datasources/service.js"
@@ -30,6 +32,11 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
     const { ordersPath, servicesPath } = createWorkspaceScenarioData(directory)
     const sales = await sources.create({ name: "演示销售库", engine: "sqlite", config: { path: ordersPath } })
     const services = await sources.create({ name: "演示客户业务库", engine: "sqlite", config: { path: servicesPath } })
+    await sources.updateMetadata(services.id, {
+        revision: 0, tables: [], relations: [],
+        access: fixtureAccess({ subscriptions:["subscription_code","expires_on"], member_cards:["card_no","nickname","membership_band"],
+            inventory:["sku_code","label","stock_count"], composite_records:["group_key","local_key"] }),
+    })
     await sources.updateMetadata(sales.id, {
         revision: 0,
         tables: [
@@ -44,10 +51,7 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
             },
         ],
         relations: [],
-        aiScope: {
-            mode: "selected",
-            tables: [{ name: "sales_orders", columns: ["order_key", "reference_code", "fulfillment_state", "gross_total", "placed_day"] }],
-        },
+        access: fixtureAccess({ sales_orders: ["order_key", "reference_code", "fulfillment_state", "gross_total", "placed_day"] }),
     })
     const verifyRows = async (
         document: WorkspaceDocument,
@@ -64,7 +68,8 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
     const currentCount: WorkspaceDocument = {
         version: 2, title: "订单", description: "",
         queries: [{
-            id: "orders", datasourceId: sales.id, table: "sales_orders",
+            id: "orders", datasourceId: sales.id, table: "sales_orders", operation: queryOperation,
+            sql: "SELECT reference_code, fulfillment_state, placed_day FROM sales_orders",
             fields: ["reference_code", "fulfillment_state", "placed_day"], limit: 20, offset: 0, filters: [],
         }],
         components: [
@@ -76,7 +81,7 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
     const statusFilter = { id: "state", field: "fulfillment_state", label: "状态", operator: "eq", valueType: "text" } as const
     const pageFilters = [datesFilter, { ...statusFilter, defaultValue: "open" }]
     const orders = currentCount.queries[0]!
-    const members = { id: "members", datasourceId: services.id, table: "member_cards", fields: ["card_no", "nickname", "membership_band"] }
+    const members = { id: "members", operation: queryOperation, identity: "card_no", sql: "SELECT card_no, nickname, membership_band FROM member_cards", datasourceId: services.id, table: "member_cards", fields: ["card_no", "nickname", "membership_band"] }
     const cases: (ToolboxCase & { reference: WorkspaceDocument })[] = [
         {
             id: "targeted-count-edit",
@@ -170,7 +175,7 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
         {
             id: "status-and-amount",
             reference: workspaceDocumentSchema.parse({
-                version: 2, title: "销售订单", queries: [{ ...orders, fields: ["reference_code", "fulfillment_state", "gross_total"] }],
+                version: 2, title: "销售订单", queries: [{ ...orders, sql: "SELECT reference_code, fulfillment_state, gross_total FROM sales_orders", fields: ["reference_code", "fulfillment_state", "gross_total"] }],
                 components: [{ type: "table", id: "table", title: "订单", queryId: orders.id, controls: [
                     statusFilter, { id: "total", field: "gross_total", label: "金额", operator: "range", valueType: "number" },
                 ] }],
@@ -195,7 +200,7 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
             id: "subscription-date-range",
             reference: workspaceDocumentSchema.parse({
                 version: 2, title: "订阅到期",
-                queries: [{ id: "subs", datasourceId: services.id, table: "subscriptions", fields: ["subscription_code", "expires_on"] }],
+                queries: [{ operation: queryOperation, id: "subs", sql: "SELECT subscription_code, expires_on FROM subscriptions", datasourceId: services.id, table: "subscriptions", fields: ["subscription_code", "expires_on"] }],
                 components: [{ type: "table", id: "table", title: "订阅", queryId: "subs",
                     controls: [{ id: "expires", field: "expires_on", label: "到期日期", operator: "range", valueType: "date" }] }],
             }),
@@ -218,7 +223,7 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
             id: "inventory-quantity-range",
             reference: workspaceDocumentSchema.parse({
                 version: 2, title: "商品库存",
-                queries: [{ id: "stocks", datasourceId: services.id, table: "inventory", fields: ["sku_code", "label", "stock_count"] }],
+                queries: [{ operation: queryOperation, id: "stocks", sql: "SELECT sku_code, label, stock_count FROM inventory", datasourceId: services.id, table: "inventory", fields: ["sku_code", "label", "stock_count"] }],
                 components: [{ type: "table", id: "table", title: "库存", queryId: "stocks",
                     controls: [{ id: "stock", field: "stock_count", label: "库存数", operator: "range", valueType: "integer" }] }],
             }),
@@ -242,9 +247,9 @@ export async function createWorkspaceToolboxCases(directory: string, sources: Da
             reference: workspaceDocumentSchema.parse({
                 version: 2, title: "日常工作台",
                 queries: [
-                    { ...orders, fields: ["reference_code", "fulfillment_state"],
-                        filters: [{ field: "reference_code", operator: "eq", value: "SO-002" }] },
-                    { ...members, fields: ["card_no", "nickname"], filters: [{ field: "card_no", operator: "eq", value: "0012" }] },
+                    { ...orders, sql: "SELECT reference_code, fulfillment_state FROM sales_orders WHERE reference_code = :code", fields: ["reference_code", "fulfillment_state"],
+                        parameters:{ code:"SO-002" } },
+                    { ...members, sql: "SELECT card_no, nickname FROM member_cards WHERE card_no = :card", fields: ["card_no", "nickname"], parameters:{ card:"0012" } },
                 ],
                 components: [
                     { type: "table", id: "table", title: "订单", queryId: orders.id },

@@ -1,7 +1,9 @@
+import { queryOperation } from "../shared/schemas/workspace-query.js"
+import { fixtureAccess } from "./fixtures/assistant-input.js"
 import { strict as assert } from "node:assert"
 import { join } from "node:path"
 import Database from "better-sqlite3"
-import { rangeKey } from "../shared/calendar-days.js"
+import { executeWorkspaceComponent } from "../server/workspaces/runtime.js"
 import type { AssistantBlock } from "../shared/schemas/assistant-turn.js"
 import type { assistantInput } from "./fixtures/assistant-input.js"
 import type { DatasourceService } from "../server/datasources/service.js"
@@ -60,6 +62,9 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
             (2, 'ORD-002', '已支付', 80.00, '2026-05-02'),
             (3, 'ORD-0020', '已取消', 25.00, '2026-05-03');
     `)
+    await sources.updateMetadata(orders, { revision:0, tables:[], relations:[], access:fixtureAccess({
+        sales_orders:["order_id","order_number","status","total_amount","ordered_on"],
+    }) })
     const members = await registerSqlite(sources, join(directory, "prompt-members.sqlite"), "示例会员", `
         CREATE TABLE member_profiles (
             card_number TEXT PRIMARY KEY NOT NULL,
@@ -76,7 +81,7 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
         revision: 0,
         tables: [{ name: "member_profiles", description: "会员资料", columns: [{ name: "card_number", description: "会员编号" }] }],
         relations: [],
-        aiScope: { mode: "selected", tables: [{ name: "member_profiles", columns: ["card_number", "display_name", "tier"] }] },
+        access: fixtureAccess({ member_profiles: ["card_number", "display_name", "tier"] }),
     })
     const inventory = await registerSqlite(sources, join(directory, "prompt-inventory.sqlite"), "示例库存", `
         CREATE TABLE inventory_items (
@@ -91,11 +96,15 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
             ('SKU-004', '样例丁', 20);
     `)
 
+    await sources.updateMetadata(inventory, { revision:0, tables:[], relations:[], access:fixtureAccess({inventory_items:["sku","item_name","on_hand"]}) })
     const payments = await registerSqlite(sources, join(directory, "prompt-payments.sqlite"), "示例支付", `
         CREATE TABLE orders (id INTEGER PRIMARY KEY, state TEXT NOT NULL, placed_at DATETIME, paid_at DATETIME);
+        INSERT INTO orders (state, paid_at) VALUES ('PAID', datetime('now','localtime')),
+            ('PAID', datetime('now','localtime','-1 day')), ('PAID',datetime('now','localtime','-5 days')),
+            ('PAID', datetime('now','localtime','-18 days')), ('WAIT', datetime('now','localtime'));
     `)
     await sources.updateMetadata(payments, {
-        revision: 0, relations: [], aiScope: { mode: "all", tables: [] },
+        revision: 0, relations: [], access: fixtureAccess({ orders: ["id", "state", "placed_at", "paid_at"] }),
         tables: [{ name: "orders", description: "订单，每笔订单一行", columns: [
             { name: "state", description: "PAID 表示支付成功，WAIT 表示待支付" },
             { name: "paid_at", description: "支付成功时间" }, { name: "placed_at", description: "下单时间" },
@@ -112,7 +121,7 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
             { name: "outcome", description: "C 表示成功入账，R 表示已退回。" },
         ] }],
         relations: [],
-        aiScope: { mode: "all", tables: [] },
+        access: fixtureAccess({ wallet_events: ["seq", "owner_key", "outcome"] }),
     })
 
     const current = workspaceDocumentSchema.parse({
@@ -121,12 +130,12 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
         description: "按订单号跟踪指定订单的状态和金额。",
         queries: [
             {
-                id: "selected-order",
+                id: "selected-order", operation: queryOperation,
                 datasourceId: orders,
                 table: "sales_orders",
                 fields: ["order_number", "status", "total_amount"],
-                filters: [{ field: "order_number", operator: "eq", value: "ORD-001" }],
-                orderBy: { field: "order_id", direction: "desc" },
+                sql: "SELECT order_number, status, total_amount FROM sales_orders WHERE order_number = :ref ORDER BY order_number DESC",
+                parameters: { ref: "ORD-001" },
                 limit: 10,
             },
         ],
@@ -136,10 +145,11 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
     const shipping = workspaceDocumentSchema.parse({
         version: 2, title: "订单进度",
         queries: [
-            { id: "trend", datasourceId: orders, table: "sales_orders", fields: ["status", "amount"],
-                groupBy: ["status"], aggregates: [{ fn: "sum", field: "total_amount", as: "amount" }] },
-            { id: "raw", datasourceId: orders, table: "sales_orders", fields: ["order_number", "status"] },
-            { id: "items", datasourceId: orders, table: "sales_orders", fields: ["order_number", "total_amount"] },
+            { id: "trend", operation: queryOperation, datasourceId: orders, table: "sales_orders", fields: ["status", "amount"],
+                annotations: { dimensions: ["status"], measures: [{ field: "total_amount", fn: "sum", as: "amount" }] },
+                sql: "SELECT status, SUM(total_amount) AS amount FROM sales_orders GROUP BY status" },
+            { id: "raw", operation: queryOperation, sql: "SELECT order_number, status FROM sales_orders", datasourceId: orders, table: "sales_orders", fields: ["order_number", "status"] },
+            { id: "items", operation: queryOperation, inputs: ["status"], sql: "SELECT order_number, total_amount FROM sales_orders", datasourceId: orders, table: "sales_orders", fields: ["order_number", "total_amount"] },
         ],
         components: [
             { type: "chart", id: "states", title: "各状态金额", queryId: "trend", chartType: "bar", xField: "status", yField: "amount" },
@@ -177,23 +187,17 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
         {
             id: "rolling-order-counts",
             input: { datasourceIds: [payments], instruction: "弄一个今天、昨天、最近7天、最近30天的成功支付订单统计" },
-            verify(document, blocks) {
+            async verify(document, blocks) {
                 assert.ok(!blocks.some(b => b.kind === "question"))
-                const periods = document.components.map(card => {
+                const values = []
+                for (const card of document.components) {
                     assert.ok(card.type === "count" || card.type === "metric")
                     const query = document.queries.find(q => q.id === card.queryId)
-                    assert.ok(query && query.datasourceId === payments && query.table === "orders")
-                    assert.equal(card.period?.field, "paid_at")
-                    const filters = [...query.filters, ...(card.type === "count" ? card.filters ?? [] : [])]
-                    assert.deepEqual(filters, [{ field: "state", operator: "eq", value: "PAID" }])
-                    if (card.type === "metric") assert.ok(query.aggregates?.some(a => a.as === card.field && a.fn === "count"))
-                    assert.ok(!query.groupBy && !query.sql)
-                    return card.period.range
-                })
-                assert.deepEqual(periods.map(rangeKey), ([
-                    { type: "calendar", unit: "day" }, { type: "calendar", unit: "day", offset: -1 },
-                    { type: "rolling", unit: "day", count: 7 }, { type: "rolling", unit: "day", count: 30 },
-                ] as const).map(rangeKey))
+                    assert.ok(query?.sql && query.datasourceId === payments && query.table === "orders")
+                    const result = await executeWorkspaceComponent(sources, document, card.id)
+                    values.push(Number(result[0]?.[card.type === "count" ? "count" : card.field]))
+                }
+                assert.deepEqual(values, [1, 1, 3, 4])
             },
         },
         {
@@ -203,7 +207,7 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
                 const result = blocks.find((block) => block.kind === "draft")
                 assert.ok(result?.presentation === "live")
                 const query = verifyTable(document, ledger, "wallet_events", ["owner_key"])
-                assert.ok(query.distinct || query.groupBy?.includes("owner_key"))
+                assert.ok(query.sql)
                 await verifyRows(sources, query, "owner_key", ["A17", "C21"])
             },
         },
@@ -240,7 +244,7 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
             },
             async verify(document) {
                 const query = verifyTable(document, orders, "sales_orders", ["order_number", "status", "total_amount"])
-                assert.deepEqual(query.filters, [{ field: "order_number", operator: "eq", value: "ORD-002" }])
+                assert.ok(query.sql)
                 await verifyRows(sources, query, "order_number", ["ORD-002"])
             },
         },
@@ -252,7 +256,7 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
             },
             async verify(document) {
                 const query = verifyTable(document, members, "member_profiles", ["card_number", "display_name", "tier"])
-                assert.deepEqual(query.filters, [{ field: "card_number", operator: "eq", value: "MEM-002" }])
+                assert.ok(query.sql)
                 assert.ok(
                     !query.fields.includes("internal_note") &&
                         query.filters.every((filter) => filter.field !== "internal_note") &&
@@ -301,7 +305,7 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
             },
             async verify(document) {
                 const query = verifyTable(document, inventory, "inventory_items", ["sku", "item_name", "on_hand"])
-                assert.deepEqual(query.filters, [{ field: "on_hand", operator: "lt", value: 10 }])
+                assert.ok(query.sql)
                 await verifyRows(sources, query, "sku", ["SKU-001", "SKU-002"])
             },
         },

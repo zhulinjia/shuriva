@@ -20,14 +20,15 @@ export default async function workspaceForm(page, origin) {
     })
     assert.equal(authorized.status(), 200, await authorized.text())
     assert.deepEqual((await authorized.json()).grant, grant)
-    const form = { keyField: "id", operations, fields: [{ field: "id", input: "number" },
+    const form = { keyField: "id", operations, updateEntry: "both", fields: [{ field: "id", input: "number" },
         { field: "name", label: "姓名", required: true },
         // A date input normalizes the original non-date string to empty. Unedited fields must not be submitted.
         { field: "status", input: "date", label: "可选日期" }] }
     const created = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
             version: 2, title: "记录操作",
-            queries: [{ id: "q", ...target, fields: ["id", "name", "status"], orderBy: { field: "id", direction: "asc" } }],
+            queries: [{ id: "q", ...target, fields: ["id", "name", "status"], operation: { id: "data.query", version: 2 }, identity: "id",
+                sql: "SELECT id, name, status FROM records ORDER BY id" }],
             components: [{ id: "table", type: "table", title: "原始记录", queryId: "q", form,
                 columns: [{ field: "id", hidden: true }] }],
         },
@@ -56,6 +57,7 @@ export default async function workspaceForm(page, origin) {
     const button = name => page.getByRole("button", { name, exact: true })
     const table = page.getByRole("region", { name: "原始记录" })
     const cell = name => table.getByText(name, { exact: true })
+    const editRow = table.getByRole("button", { name: "编辑此条记录", exact: true })
     const dialog = page.getByRole("dialog")
     const input = dialog.getByRole("textbox", { name: /姓名/ })
     async function click(name, action) {
@@ -103,6 +105,22 @@ export default async function workspaceForm(page, origin) {
     if (await button("收起 AI").isVisible()) await button("收起 AI").click()
     assert.ok(await button("编辑记录").isDisabled())
     assert.ok(await button("删除记录").isDisabled())
+    assert.equal(await editRow.count(), 3)
+    // The single-row shortcut must ignore an existing selection, even when two records are checked.
+    await select(1)
+    await table.getByRole("checkbox", { name: "选择第 3 行", exact: true }).click()
+    await editRow.nth(1).click()
+    assert.equal(await input.inputValue(), "Beta")
+    await input.fill("Changed Beta")
+    const request = page.waitForRequest(r => r.url() === database + "prepare")
+    const beta = await prepare("update", "更新")
+    assert.deepEqual((await request).postDataJSON().keys, [2])
+    assert.match(await dialog.getByTestId("sql-results").innerText(), /Beta.*Changed Beta/s)
+    assert.equal((await click("取消写入", "cancel")).state, "cancelled")
+    await dialog.waitFor({ state: "hidden" })
+    assert.ok(await table.getByRole("checkbox", { name: "选择第 1 行", exact: true }).isChecked())
+    assert.ok(await table.getByRole("checkbox", { name: "选择第 3 行", exact: true }).isChecked())
+    verify()
     await select(1)
     await button("编辑记录").click()
     assert.equal(await input.inputValue(), "Alpha")
@@ -141,7 +159,7 @@ export default async function workspaceForm(page, origin) {
     await confirm("删除", remove)
     await cell("Delta").waitFor({ state: "hidden" })
     await cell("Approved").waitFor()
-    assert.deepEqual(cancellations, [cancelled])
+    assert.deepEqual(cancellations, [beta, cancelled])
 
     // The user authorized this attempt, but the execute request never reached
     // the server. Its real status is still pending and cancellation must work.
@@ -167,7 +185,7 @@ export default async function workspaceForm(page, origin) {
     assert.equal(finalStatus.executionId, interrupted)
     assert.equal(finalStatus.state, "cancelled")
     await dialog.waitFor({ state: "hidden" })
-    assert.deepEqual(cancellations, [cancelled, interrupted])
+    assert.deepEqual(cancellations, [beta, cancelled, interrupted])
     verify()
 
     // In a partial view insertion is independent of selection. A hidden editable
@@ -175,7 +193,8 @@ export default async function workspaceForm(page, origin) {
     const partial = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
             version: 2, title: "部分视图记录操作",
-            queries: [{ id: "q", ...target, fields: ["id", "name", "status"], orderBy: { field: "id", direction: "asc" } }],
+            queries: [{ id: "q", ...target, fields: ["id", "name", "status"], operation: { id: "data.query", version: 2 }, identity: "id",
+                sql: "SELECT id, name, status FROM records ORDER BY id" }],
             components: [{ id: "table", type: "table", title: "原始记录", queryId: "q", form,
                 columns: [{ field: "status", hidden: true }],
                 recordView: { kind: "alert", valueField: "id", operator: "gt", threshold: 1 } }],
@@ -187,6 +206,7 @@ export default async function workspaceForm(page, origin) {
     await cell("Beta").waitFor()
     if (await button("收起 AI").isVisible()) await button("收起 AI").click()
     assert.equal(await table.getByRole("checkbox").count(), 0)
+    assert.equal(await editRow.count(), 0)
     assert.equal(await button("编辑记录").count(), 0)
     assert.equal(await button("删除记录").count(), 0)
     await button("新增记录").click()
@@ -196,6 +216,8 @@ export default async function workspaceForm(page, origin) {
     await button("切换为表格").click()
     await select(1)
     assert.ok(await button("编辑记录").isDisabled())
+    assert.ok(await editRow.nth(1).isDisabled())
+    await table.getByText(/编辑前请显示表单原始字段/).waitFor()
     await table.getByRole("checkbox", { name: "选择第 2 行", exact: true }).click()
     await button("编辑记录").click()
     await dialog.getByRole("checkbox", { name: /姓名/ }).click()
@@ -209,6 +231,83 @@ export default async function workspaceForm(page, origin) {
     assert.deepEqual(response.request().postDataJSON().keys, [1, 2])
     assert.equal((await response.json()).count, 2)
     assert.equal((await click("取消写入", "cancel")).state, "cancelled")
+    await dialog.waitFor({ state: "hidden" })
+    verify()
+
+    // Card and list views use the same saved revision and confirmation path as the table.
+    for (const kind of ["cards", "list"]) {
+        const view = await page.request.post(origin + "/api/workspaces", {
+            headers, data: {
+                version: 2, title: "逐条编辑 " + kind, queries: saved.document.queries,
+                components: [{ ...saved.document.components[0], recordView: { kind, titleField: "name" },
+                    form: { ...form, operations: ["update"], updateEntry: "row" } }],
+            },
+        })
+        assert.equal(view.status(), 201, await view.text())
+        const workspace = await view.json()
+        await page.goto(origin + "/community?workspace=" + workspace.id)
+        await cell("Approved").waitFor()
+        if (await button("收起 AI").isVisible()) await button("收起 AI").click()
+        await select(1)
+        assert.equal(await button("编辑记录").count(), 0)
+        assert.equal(await editRow.count(), 3)
+        await table.locator("article").nth(1).getByRole("button", { name: "编辑此条记录" }).click()
+        assert.equal(await input.inputValue(), expected[1][1])
+        await input.fill("Edited " + kind)
+        const [rowPreview] = await Promise.all([
+            page.waitForResponse(r => r.url() === database + "prepare"),
+            button("预览修改").click(),
+        ])
+        assert.equal(rowPreview.status(), 200, await rowPreview.text())
+        const payload = rowPreview.request().postDataJSON()
+        assert.deepEqual(payload.workspace, { id: workspace.id, revision: workspace.revision })
+        assert.deepEqual(payload.keys, [2])
+        assert.deepEqual(payload.values, { name: "Edited " + kind })
+        await button("确认更新 1 条").waitFor()
+        verify()
+        if (kind === "cards") {
+            expected[1][1] = "Edited cards"
+            await confirm("更新", (await rowPreview.json()).executionId)
+        } else {
+            assert.equal((await click("取消写入", "cancel")).state, "cancelled")
+            await dialog.waitFor({ state: "hidden" })
+            verify()
+        }
+        await cell("Edited cards").waitFor()
+        await button("切换为表格").click()
+        await editRow.nth(1).click()
+        assert.equal(await input.inputValue(), "Edited cards")
+        await page.keyboard.press("Escape")
+        await dialog.waitFor({ state: "hidden" })
+        assert.equal(await button("编辑记录").count(), 0)
+    }
+
+    // A display replacement is local to its table. It must not allow raw values to be
+    // prefilled in a row editor, nor disable normal editing on an independent table.
+    const protectedViews = await page.request.post(origin + "/api/workspaces", {
+        headers, data: {
+            version: 2, title: "记录操作范围", queries: saved.document.queries,
+            components: [
+                { ...saved.document.components[0], recordView: { kind: "cards", titleField: "name" },
+                    columns: [{ field: "name", label: "姓名", displayPlan: { version: 1, rules: [{
+                        id: crypto.randomUUID(), when: { op: "text.eq", input: { op: "cell" }, expected: "Approved" },
+                        then: { op: "literal", value: "姓名已替换" },
+                    }] } }] },
+                { ...saved.document.components[0], id: "independent", title: "工具栏编辑", form: { ...form, updateEntry: "toolbar" } },
+            ],
+        },
+    })
+    assert.equal(protectedViews.status(), 201, await protectedViews.text())
+    await page.goto(origin + "/community?workspace=" + (await protectedViews.json()).id)
+    await cell("姓名已替换").waitFor()
+    assert.ok(await editRow.first().isDisabled())
+    await table.getByText(/编辑前请显示表单原始字段/).waitFor()
+    const independent = page.getByRole("region", { name: "工具栏编辑" })
+    await independent.getByRole("checkbox", { name: "选择第 1 行", exact: true }).click()
+    assert.equal(await independent.getByRole("button", { name: "编辑此条记录" }).count(), 0)
+    await independent.getByRole("button", { name: "编辑记录" }).click()
+    assert.equal(await input.inputValue(), "Approved")
+    await page.keyboard.press("Escape")
     await dialog.waitFor({ state: "hidden" })
     verify()
 
@@ -262,19 +361,18 @@ export default async function workspaceForm(page, origin) {
     assert.equal(await dialog.count(), 0)
     verify()
 
-    await select(1)
-    await button("编辑记录").click()
+    await editRow.first().click()
     await input.fill("Revoked")
     const revoked = await prepare("update", "更新")
     assert.match(await changes.innerText(), /Approved.*Revoked/s)
     const resource = origin + "/api/datasources/" + source.id
     const { preferences } = await (await page.request.get(resource + "/schema")).json()
-    const access = { tables: [{ name: "records", columns: [{ name: "name", read: false }] }] }
+    const access = { version: 3, tables: [{ name: "records", columns: [{ name: "id", allowAiValues: false, permissionOrigin: "auto" }] }] }
     const restricted = await page.request.put(resource + "/metadata", { headers, data: { ...preferences, access } })
     assert.equal(restricted.status(), 200, await restricted.text())
     const [denied] = await Promise.all([resetSource(), cancelledPreview(revoked)])
     assert.ok([400, 403, 409].includes(denied.status()))
-    assert.doesNotMatch(await denied.text(), /Approved|Beta|Gamma/)
+    assert.doesNotMatch(await denied.text(), /Approved|Beta|Edited cards|Gamma/)
     await dialog.waitFor({ state: "hidden" })
     await cell("Approved").waitFor({ state: "hidden" })
     assert.equal(await page.getByTestId("sql-results").count(), 0)

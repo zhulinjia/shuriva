@@ -55,7 +55,7 @@ export class SharedReads implements WorkspaceSources {
     }
 
     getPublic(id: string) { return this.#sources.getPublic(id) }
-    policy(id: string) { return this.#sources.policy?.(id) }
+    policy(id: string) { return this.#sources.policy?.(id) ?? { version: 3 as const, tables: [] } }
 
     describe(id: string, signal?: AbortSignal) {
         if (this.getPublic(id)?.engine === "file") return this.#sources.describe(id, signal)
@@ -79,7 +79,7 @@ export class SharedReads implements WorkspaceSources {
             : ranges.some(Boolean) ? localDay(new Date(evaluatedAt)) : undefined
         const key = JSON.stringify([
             query, mode, options.pageInfo, options.rowIdentity, options.parent, options.table, options.chart, options.link,
-            options.period, clock, options.metricOwner, prepared.schema.preferences.revision,
+            options.period, clock, options.scopeOwner, prepared.schema.preferences.revision,
         ])
         return this.#rows.read(key, options.signal, (signal) => this.#sources.execute(query, mode, { ...options, prepared, signal, evaluatedAt }))
     }

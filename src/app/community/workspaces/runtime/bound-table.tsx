@@ -13,6 +13,7 @@ import { WorkspaceQueryContent, WorkspaceSource } from "@/components/workspace-b
 import type { BlockConfig } from "@/components/workspace-blocks/shared/types"
 import { actionPage } from "./action-page"
 import { useTablePage } from "./use-table-page"
+import { usePageFilterOutputs } from "./page-filter-outputs"
 import { tableReadParams } from "./workspace-events"
 import { workflowPageParams } from "./workflow-page"
 import { useWorkspaceComponent, type QueryContext } from "./use-workspace-component"
@@ -38,7 +39,7 @@ function bindTableActions(
     { context, component, query, relatedRows, enabledActionIds, tableExportsEnabled }: TableBinding,
     request: WorkspaceRuntimeParams,
     { result, displayed }: ReturnType<typeof useTablePage>,
-): Pick<TableBlockProps, "toolbar" | "rowActions" | "exportControl"> & { hasActions: boolean } {
+): Pick<TableBlockProps, "formActions" | "toolbar" | "rowActions" | "exportControl"> & { hasActions: boolean } {
     const actionScope = actionPage(request, result)
     const workflow = workflowPageParams(displayed)
     const pageReady = result.status === "ready" && !result.pending && !result.retained
@@ -51,48 +52,46 @@ function bindTableActions(
     const refund = actions?.find((action) => action.operation === "refund.request")
     const keyField = note?.keyField ?? refund?.keyField
     const version = !pageExport && tableExportsEnabled && context.scope.kind === "saved" ? context.scope.version : undefined
+    const form = component.form
 
     return {
         hasActions: !!actions?.length,
         exportControl: version ? page => <TableExport page={page} component={component}
             workspaceId={version.id} query={{ revision: version.revision, componentId: component.id, params: request }}
             ready={pageReady && !!page.rows.length} updatedAt={result.updatedAt} /> : undefined,
-        toolbar: (page) => {
-            const form = component.form && !page.fullPage
-                ? { ...component.form, operations: component.form.operations.filter(op => op === "insert") }
-                : component.form
-            return <>
-                {!!form?.operations.length && context.scope.kind === "saved" && (enabledActionIds ?
-                    <RecordActions key={context.scope.version.revision} config={form}
-                        binding={{ workspace: context.scope.version, componentId: component.id, datasourceId: context.datasourceId }}
-                        page={actionScope}
-                        canPrefill={form.fields.every(({ field }) => field === form.keyField || page.visibleFields.includes(field) &&
-                            !hasDisplayOverride(component, field))}
-                        selected={page.selected.map(index => page.rows[index]!)} /> :
-                    <span className="text-caption text-muted-foreground">工作台保存完成后可操作记录</span>)}
-                {!workflow && (refund || note || page.fullPage && pageExport) ? (
-                    <p className="text-xs text-muted-foreground">当前查询条件不支持业务操作。请清除搜索、筛选或多列排序后再试。</p>
-                ) : workflow && page.fullPage && pageExport && (
-                    <ExportPage actionId={pageExport.id} page={page} context={context} query={query}
-                        params={workflow} enabledActionIds={enabledActionIds} ready={ready} />
-                )}
-            </>
-        },
+        formActions: form ? (page, render) => {
+            if (context.scope.kind !== "saved" || !enabledActionIds) {
+                return render(<span className="text-caption text-muted-foreground">工作台保存完成后可操作记录</span>)
+            }
+            return <RecordActions config={form} page={actionScope} fullPage={page.fullPage} allowRowEdit={page.allowRowEdit}
+                binding={{ workspace: context.scope.version, componentId: component.id, datasourceId: context.datasourceId }}
+                canPrefill={form.fields.every(({ field }) => field === form.keyField || page.visibleFields.includes(field) &&
+                    !hasDisplayOverride(component, field))}
+                selected={page.selected.map(index => page.rows[index]!)}>
+                {render}
+            </RecordActions>
+        } : undefined,
+        toolbar: (page) => !workflow && (refund || note || page.fullPage && pageExport) ? (
+            <p className="text-xs text-muted-foreground">当前查询条件不支持业务操作。请清除搜索、筛选或多列排序后再试。</p>
+        ) : workflow && page.fullPage && pageExport && (
+            <ExportPage actionId={pageExport.id} page={page} context={context} query={query}
+                params={workflow} enabledActionIds={enabledActionIds} ready={ready} />
+        ),
         rowActions: keyField ? {
             keyField: workflow && keyField,
-            render: (renderRows) => (
+            render: (renderRows, hideKey) => (
                 <NoteActionRows
                     context={context}
                     table={query.table}
                     binding={note}
                     page={workflow ? actionScope : undefined}
-                    keyTransformed={hasDisplayOverride(component, note?.keyField)}
+                    keyTransformed={hideKey || hasDisplayOverride(component, note?.keyField)}
                     enabledActionIds={enabledActionIds}
                     onUpdated={() => relatedRows?.select()}
                 >
                     {(noteButton) => (
                         <RefundActionRows context={context} query={query} params={workflow} binding={refund}
-                            keyTransformed={hasDisplayOverride(component, refund?.keyField)}
+                            keyTransformed={hideKey || hasDisplayOverride(component, refund?.keyField)}
                             enabledActionIds={enabledActionIds} ready={ready}>
                             {(refundButton) => renderRows(workflow ? (row) => <>{noteButton?.(row)}{refundButton?.(row)}</> : undefined)}
                         </RefundActionRows>
@@ -117,14 +116,18 @@ export function BoundTable(props: TableBinding) {
     const page = useTablePage(context, component.id, request,
         onPage, !component.rowsFrom || Boolean(parent))
     const { result, pagination, displayed } = page
-    const { hasActions, toolbar, rowActions, exportControl } = bindTableActions(props, request, page)
+    usePageFilterOutputs(component, result.failure ? undefined : result.filterOptions)
+    const { hasActions, formActions, toolbar, rowActions, exportControl } = bindTableActions(props, request, page)
     const owner = component.rowsFrom
         ? context.document.components.find((c) => c.id === component.rowsFrom?.componentId) : undefined
+    // The child cannot tell if a card's key was omitted or temporarily hidden by its parent.
+    const hideParentKey = owner?.type === "table" && (hasDisplayOverride(owner, component.rowsFrom?.keyField) ||
+        owner.recordView?.kind === "cards" || owner.recordView?.kind === "list")
 
     return (
         <blockRegistry.table
             {...view}
-            parentKeyTransformed={context.scope.kind === "version" || owner?.type === "table" && hasDisplayOverride(owner, component.rowsFrom?.keyField)}
+            parentKeyTransformed={context.scope.kind === "version" || hideParentKey}
             formula={context.scope.kind !== "version" && view.commitTable ? {
                 compile: checkDisplayFormula,
                 templates: component.columns?.flatMap(({ field, label, displayPlan, hidden }) =>
@@ -146,6 +149,7 @@ export function BoundTable(props: TableBinding) {
             pagination={pagination}
             displayed={displayed}
             state={state}
+            formActions={formActions}
             toolbar={toolbar}
             exportControl={exportControl}
             rowActions={rowActions}
@@ -191,7 +195,7 @@ function WorkspaceRowDetail({
             </div>
         </div>
         <WorkspaceQueryContent result={result} emptyMessage="这条记录已不存在或不在当前范围内。">
-            {(rows) => <WorkspaceDetailValues component={component} result={result} lookup={query.lookup} fields={query.fields} row={rows[0]!} />}
+            {(rows) => <WorkspaceDetailValues component={component} result={result} fields={query.fields} row={rows[0]!} />}
         </WorkspaceQueryContent>
         </>
     )

@@ -21,8 +21,8 @@ test("PostgreSQL note pilot on a fresh, loopback-only cluster", async (t) => {
     const { admin, source, writer, verifier, resourceId } = db
     const target: NoteTarget = {
         source: { ...source, id: randomUUID() }, writer, verifier, resourceId, table: "members", keyField: "id",
-        noteField: "note", versionField: "version", scopeField: "scope", scopeValue: "enabled",
-        filters: [{ field: "nickname", operator: "eq", value: "小林" }],
+        noteField: "note", versionField: "version",
+        filters: [{ field: "nickname", operator: "eq", value: "小林" }, { field: "scope", operator: "eq", value: "enabled" }],
     }
 
     await t.test("database grants and RLS enforce separate reader, writer and receipt roles", async () => {
@@ -66,8 +66,8 @@ test("PostgreSQL note pilot on a fresh, loopback-only cluster", async (t) => {
     const prepared = await driver.inspect(target, 1)
     assert.equal(prepared.before, "原备注")
     assert.equal(prepared.version, 7)
-    await t.test("fixed predicates, scope, ordinary table, entire primary key and fingerprint are mandatory", async () => {
-        await assert.rejects(driver.inspect({ ...target, filters: [] }, 2))
+    await t.test("fixed predicates, ordinary table, entire primary key and fingerprint are mandatory", async () => {
+        await assert.rejects(driver.inspect(target, 2))
         await assert.rejects(driver.inspect({ ...target, noteField: "nickname" }, 1))
         await assert.rejects(driver.inspect({ ...target, table: 'members" --' }, 1))
         await assert.rejects(driver.inspect({ ...target, filters: [{ field: "nickname", operator: "eq", value: "' OR true --" }] }, 1))

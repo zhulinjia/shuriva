@@ -132,7 +132,9 @@ test("each preset uses its own protocol for connection tests and controlled work
             const cookie = await login()
             const rowName = `private-${provider}-record`
             const sourceId = await createSource(cookie, "private-source", createSqliteFile(provider, [rowName]))
-            const document = { ...documentFor(sourceId), version: 2 }
+            const document = workspaceDocumentSchema.parse(documentFor(sourceId))
+            const { id, datasourceId, sql, limit } = document.queries[0]!
+            const proposal = { ...document, queries: [{ id, datasourceId, sql, limit }] }
             let mode: "normal" | "invalid-workspace" | "unauthorized" | "redirect" = "normal"
             const model = await providerFixture(t, (call, response) => {
                 if (mode === "unauthorized") {
@@ -152,7 +154,8 @@ test("each preset uses its own protocol for connection tests and controlled work
                 const context = JSON.parse(textContent(user?.content)) as { purpose?: string; results?: { ref: string; tool: string }[] }
                 if (context.purpose === "connection_test") return reply(response, call, { ok: true })
                 const evidence = context.results?.find(({ tool }) => tool === "describe_dataset")
-                if (!evidence) return reply(response, call, { kind: "call", tool: "describe_dataset", args: { sourceId, tableName: "records" } })
+                if (!evidence) return reply(response, call, { kind: "call", tool: "describe_dataset",
+                    args: { sourceId, tableName: "records", delivery: { goal: "create", requirements: [{ requirement: "Show records" }] } } })
                 if (!context.results?.some(({ tool }) => tool === "list_workspace_capabilities")) {
                     return reply(response, call, { kind: "call", tool: "list_workspace_capabilities", args: { category: "component" } })
                 }
@@ -162,10 +165,10 @@ test("each preset uses its own protocol for connection tests and controlled work
                     { kind: "draft", ref: draft.ref },
                 ] })
                 const candidate = mode === "invalid-workspace"
-                    ? { ...document, components: [{ id: "bad", type: "html", html: "injected-script" }] }
-                    : document
+                    ? { ...proposal, components: [{ id: "bad", type: "html", html: "injected-script" }] }
+                    : proposal
                 reply(response, call, { kind: "call", tool: "propose_workspace", args: {
-                    mode: "create", candidate,
+                    mode: "create", followUp: true, candidate,
                 } })
             })
             const settings = {
@@ -227,7 +230,8 @@ test("each preset uses its own protocol for connection tests and controlled work
             const generated = await generate()
             assert.equal(generated.statusCode, 200, generated.body)
             const draft = generated.json().blocks.find((block: { kind: string }) => block.kind === "draft")
-            assert.deepEqual(draft.document, workspaceDocumentSchema.parse(document))
+            assert.ok(draft, generated.body)
+            assert.deepEqual(draft.document, document)
             assert.deepEqual(generated.json().blocks.map((block: { kind: string }) => block.kind), ["evidence", "text", "draft"])
             assert.equal(model.calls.length, 5)
             const generation = model.calls[1]!.body

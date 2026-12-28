@@ -3,10 +3,9 @@ import { isClockUnit } from "../../shared/time-grain.js"
 import type { CalendarBounds } from "../../shared/schemas/time-range.js"
 import { chartCalendar } from "../datasources/chart-window.js"
 import { containingSubview } from "../../shared/workspace-subviews.js"
-import { hasAccessPolicy, tablePolicy } from "../../shared/schemas/source-access.js"
 import { workflowPageSupported } from "../../shared/schemas/workflow.js"
 import { isSelectableRowKey, querySchema, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
-import { canUseOutput, tableCapabilities } from "../datasources/access-policy.js"
+import { canUseOutput } from "../datasources/access-policy.js"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery, WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
 import { stableTransformGrouping } from "../../shared/schemas/browser-transform.js"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
@@ -19,14 +18,14 @@ import { applyTableOrder } from "../datasources/query-binding.js"
 import { validateTableQuery } from "../datasources/table-query.js"
 import { normalizeParentKey } from "../datasources/related-rows.js"
 import { ServiceError } from "../errors.js"
-import { controlField } from "../datasources/field-capabilities.js"
+import { tableFilterOptions } from "./filter-options.js"
 import type { FilterOption } from "../../shared/schemas/workspace-results.js"
 import { assertReadEnabled, changedBindingQueries } from "./bindings.js"
-import { assertMetricReferences } from "./metric-reference.js"
 import { transformProjection } from "./transform-policy.js"
 import type { TransformProjection } from "./transform-access.js"
 import { getControlFilters } from "./filter-values.js"
-import { getFixedRowFilters, getWorkspaceComponentBinding, validateWorkspaceComponentBinding } from "./runtime-validation.js"
+import { getWorkspaceComponentBinding, validateWorkspaceComponentBinding } from "./runtime-validation.js"
+import { componentRead } from "./component-plan.js"
 import { readBindingSource, linkedChart, bindingMetadata, type ReadSource, type WorkspaceSources } from "./runtime-source.js"
 
 export type ActionTarget = { identity: RowIdentity; purpose: "page" | "status" }
@@ -34,7 +33,7 @@ export type ComponentReadOptions = QueryExecutionOptions & {
     calendar?: (bounds: CalendarBounds) => void
     tableTotal?: boolean
     exportFields?: (fields: string[]) => void
-    defaults?: (fields: ReturnType<typeof tableCapabilities> & { filterOptions?: FilterOption[] }) => void
+    defaults?: (fields: { filterOptions?: FilterOption[] }) => void
     capture?: (value: TransformProjection) => void
 }
 export type ComponentOrigin = ({ kind: "saved"; target?: ActionTarget }
@@ -105,7 +104,7 @@ function resolveRequest({ document, componentId, params, options, origin }: Read
         if (params.table.sorts && params.orderBy) invalidParams("只能指定一种排序方式。")
     }
     if (params.chart !== undefined) {
-        if (component.type !== "chart" || component.xField !== query.timeBucket?.as ||
+        if (component.type !== "chart" || component.xField !== query.timeAxis?.as ||
             (origin.kind === "saved" && origin.target)) {
             invalidParams("时间查询只能用于已绑定日期分组横轴的图表。")
         }
@@ -119,8 +118,8 @@ function resolveRequest({ document, componentId, params, options, origin }: Read
     // The script fingerprint includes the original grouping. A different grain cannot reuse or issue a grant for it.
     const settings = component.type === "chart" ? component.time : undefined
     const requested = params.chart ?? settings
-    const regrouped = component.type === "chart" && !!query.timeBucket && (!!params.chart?.clip ||
-        (query.timeBucket.unit ?? "day") !== "day" || (settings?.unit && settings.unit !== "day") ||
+    const regrouped = component.type === "chart" && !!query.timeAxis && (!!params.chart?.clip ||
+        (query.timeAxis.unit ?? "day") !== "day" || (settings?.unit && settings.unit !== "day") ||
         (requested?.unit ? requested.unit !== "day" : !!requested?.range && !component.transforms?.length))
     if (regrouped && component.transforms?.length) invalidParams("请先移除图表脚本，再更改时间粒度。")
     return { binding, view, linked, selection, requestedControls, regrouped }
@@ -160,38 +159,17 @@ function authorizeSelection({ params, options, origin, document, componentId }: 
         (projection) => {
             const access = source.prepared.schema.preferences.access
             if (component.type === "table" && options.exportFields) {
-                const denied = tablePolicy(access, query.table)?.export === false ||
-                    parent && tablePolicy(access, parent.query.table)?.export === false
-                options.exportFields(denied ? [] : query.fields.filter(name => canUseOutput(access, query, name, "export", projection)))
+                options.exportFields(query.fields.filter(name => canUseOutput(access, query, name, projection)))
             }
             if (component.type === "table" && options.defaults) {
-                const defaults = hasAccessPolicy(access) ? tableCapabilities(access, query, projection) : {}
-                const filterOptions: FilterOption[] = []
-                if (options.pageInfo && !(origin.kind === "preview" && origin.snapshot) && !query.api && !query.sql) {
-                    for (const column of projection.outputTable.columns) {
-                        if (!canUseOutput(access, query, column.name, "filter", projection)) continue
-                        const type = controlField(column.type, source.engine)
-                        if (type?.valueType === "date") filterOptions.push({ field: column.name, date: true })
-                        if (type?.kind === "uuid" || type?.kind === "enum") filterOptions.push({ field: column.name, equalityOnly: true })
-                    }
-                    const base = source.prepared.schema.tables.find(t => t.name === query.table)
-                    for (const control of component.controls ?? []) {
-                        if (control.operator !== "eq" || query.lookup?.fields.some(f => f.as === control.field) ||
-                            !canUseOutput(access, query, control.field, "filter", projection)) continue
-                        const values = base?.columns.find(c => c.name === control.field)?.enumValues
-                        if (values) {
-                            const option = filterOptions.find(hint => hint.field === control.field)
-                            if (option) option.values = values
-                            else filterOptions.push({ field: control.field, values, equalityOnly: true })
-                        }
-                    }
-                }
-                options.defaults({ ...defaults, ...(filterOptions.length && { filterOptions }) })
+                const filterOptions = options.pageInfo && !(origin.kind === "preview" && origin.snapshot)
+                    ? tableFilterOptions(binding, projection, access, source.engine) : []
+                options.defaults({ ...(filterOptions.length && { filterOptions }) })
             }
             if (!target || target.type === "count" || target.type === "placeholder" || options.tableTotal) return
             options.capture?.({
                 projection: transformProjection(target, query, source.engine, projection,
-                    field => canUseOutput(source.prepared.schema.preferences.access, query, field, "script", projection)),
+                    field => canUseOutput(source.prepared.schema.preferences.access, query, field, projection)),
                 metadata: source.prepared.schema.preferences.revision, snapshot: source.prepared.schema.fileRevision,
                 related: !!parent, document, params,
             })
@@ -202,8 +180,9 @@ function authorizeSelection({ params, options, origin, document, componentId }: 
 type Authorization = ReturnType<typeof authorizeSelection>
 
 function buildQueryPlan({ params, options, origin }: ReadRequest, { binding, requestedControls }: RequestBinding,
-    source: ReadSource, { keyType, link }: Authorization) {
-    const { query, row, component, parent } = binding
+    source: ReadSource, { keyType, link }: Authorization, base: ReturnType<typeof componentRead>) {
+    const { row, component, parent } = binding
+    const { query, resultMode } = base
     const prepared = source.prepared
     if (row) {
         if (!isSelectableRowKey(params.rowKey) || requestedControls || params.orderBy || params.offset !== undefined) {
@@ -211,12 +190,7 @@ function buildQueryPlan({ params, options, origin }: ReadRequest, { binding, req
         }
         if (!keyType ) throw new ServiceError("invalid_input", "行主键不可用。", "workspace_invalid_row_binding")
         const key = keyType === "text" && typeof params.rowKey === "string" ? params.rowKey : parseFilterValue(params.rowKey, keyType, source.engine)
-        return queryPlan({
-            ...query,
-            filters: getFixedRowFilters(query, row),
-            limit: 1,
-            offset: 0,
-        }, "rows", { signal: options.signal, prepared: source.prepared, link, rowIdentity: { field: row.keyField, value: key } })
+        return queryPlan(query, resultMode, { signal: options.signal, prepared, link, rowIdentity: { field: row.keyField, value: key } })
     }
 
     if (component.type !== "table" && component.type !== "count") {
@@ -224,20 +198,14 @@ function buildQueryPlan({ params, options, origin }: ReadRequest, { binding, req
         const filtered = requestedControls ? {
             ...query, filters: [...query.filters, ...controlFilters(binding.controls, params.controls, source.engine)],
         } : query
-        if (component.type === "chart") {
-            const time = component.time
-            const requested = params.chart ?? (time && query.timeBucket ? { range: time.range, unit: time.unit ?? (time.range ? undefined : "day") } : undefined)
-            const chart = component.transforms?.length && requested?.range && !requested.unit
-                ? { range: requested.range, unit: "day" as const, anchor: requested.anchor } : requested
-            return queryPlan(filtered, "rows", { signal: options.signal, pageInfo: options.pageInfo, prepared, chart, link })
-        }
-        return queryPlan(filtered, "rows", { signal: options.signal, prepared, link })
+        return queryPlan(filtered, resultMode, { signal: options.signal, prepared, link,
+            ...(component.type === "chart" && { pageInfo: options.pageInfo }) })
     }
     if (component.type === "count" && (params.offset !== undefined || params.orderBy)) invalidParams("统计指标只接受绑定的筛选条件。")
     if (params.orderBy && !query.fields.includes(params.orderBy.field)) invalidParams("只能按当前表格的显示字段排序。")
     const filters = [...query.filters]
     if (requestedControls) filters.push(...controlFilters(binding.controls, params.controls, source.engine))
-    if (component.type === "count") return queryPlan({ ...query, filters }, "count", { signal: options.signal, prepared, link })
+    if (component.type === "count") return queryPlan({ ...query, filters }, resultMode, { signal: options.signal, prepared, link })
     if (origin.kind === "saved" && origin.target) {
         // Leave space for the primary key check even when controls add runtime predicates.
         if (parent || filters.length >= WORKSPACE_QUERY_FILTER_LIMIT) unavailable()
@@ -275,13 +243,13 @@ export async function prepareComponentQuery(
     options: ComponentReadOptions,
     origin: ComponentOrigin,
 ) {
-    if (origin.kind === "preview" && !origin.snapshot) assertMetricReferences(origin.baseline, document)
     const request = { document, componentId, params, options, origin }
     const resolved = resolveRequest(request)
     const source = await readBindingSource(sources, resolved.binding.query.datasourceId, options.signal)
     const authorization = authorizeSelection(request, resolved, source)
-    const plan = buildQueryPlan(request, resolved, source, authorization)
-    if (resolved.binding.period) plan.options.period = resolved.binding.period
+    const base = componentRead(resolved.binding, params.chart)
+    const plan = buildQueryPlan(request, resolved, source, authorization, base)
+    Object.assign(plan.options, base.options)
     const { chart, period, link, parent } = plan.options
     if (chart?.range || period || link?.period || link?.params.chart?.range || parent?.period) {
         const now = new Date()
@@ -290,6 +258,5 @@ export async function prepareComponentQuery(
             options.calendar(chartCalendar(chart, now, { query: plan.query, tables: source.prepared.schema.tables }))
         }
     }
-    if (resolved.view?.event === "inspect" && resolved.binding.metricOwner) plan.options.metricOwner = resolved.binding.metricOwner
     return plan
 }

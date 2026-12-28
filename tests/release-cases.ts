@@ -4,6 +4,7 @@ import { executeWorkspaceComponent } from "../server/workspaces/runtime.js"
 import type { AssistantBlock, AssistantContinuation } from "../shared/schemas/assistant-turn.js"
 import { workspaceDocumentSchema } from "../shared/schemas/workspace.js"
 import { releaseDatasets, type ReleaseDataset } from "./fixtures/release-data.js"
+import { nativeQuery } from "./fixtures/native-query.js"
 import { readCases } from "./fixtures/release-queries.js"
 import type { WorkspacePromptEvalCase } from "./workspace-prompt-eval-cases.js"
 
@@ -19,8 +20,9 @@ function edits(sources: DatasourceService, d: ReleaseDataset): ReleaseCase[] {
     const current = workspaceDocumentSchema.parse({
         version: 2, title: label + "概览",
         queries: [
-            { id: "detail", table, datasourceId, fields: [code, amount, status] },
-            { id: "stats", table, datasourceId, fields: [status, "metric_total"], groupBy: [status], aggregates: [{ field: amount, fn: "sum", as: "metric_total" }] },
+            nativeQuery(datasourceId, `SELECT ${code}, ${amount}, ${status} FROM ${table}`, table, [code, amount, status], { id: "detail", identity: code }),
+            nativeQuery(datasourceId, `SELECT ${status}, SUM(${amount}) AS metric_total FROM ${table} GROUP BY ${status}`, table,
+                [status, "metric_total"], { id: "stats", annotations: { dimensions: [status], measures: [{ field: amount, fn: "sum", as: "metric_total" }] } }),
         ],
         components: [
             { type: "table", id: "rows", queryId: "detail", title: label + "明细" },
@@ -45,7 +47,6 @@ function edits(sources: DatasourceService, d: ReleaseDataset): ReleaseCase[] {
         ] } },
     ]
     return options.map(({ instruction, targetComponentId, expected }, index) => {
-        const goal = index === 2 ? "帮我改一下这张图的标题" : "调整刚做好的" + label + "工作台"
         const after = workspaceDocumentSchema.parse({ ...current, ...expected })
         const verify = (document: typeof current) => {
             assert.deepEqual(document, after)
@@ -53,14 +54,13 @@ function edits(sources: DatasourceService, d: ReleaseDataset): ReleaseCase[] {
         }
         return {
             category: "edit", id: "edit-" + table + "-" + (index + 1), holdout: d.holdout,
-            continuation: { goal, previousInstruction: goal, clarification: index === 2 ? "标题用什么名字？" : "需要怎么调整？" },
             input: { datasourceIds: [datasourceId], instruction, current: structuredClone(current), targetComponentId },
             verify,
             async checkFixture() {
                 verify(after)
                 assert.throws(() => verify(current), assert.AssertionError)
                 const rows = await executeWorkspaceComponent(sources, after, "summary")
-                assert.equal(rows.find(row => row[status] === "ok")?.metric_total, 35 * d.factor)
+                assert.equal(rows.find(row => row[status] === "ok")?.metric_total, 35 * d.factor + 99999)
             },
         }
     })

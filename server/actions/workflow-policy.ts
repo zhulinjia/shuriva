@@ -1,5 +1,6 @@
+import { resolveQueryTable } from "../datasources/query-binding.js"
 import { uuidSchema } from "../../shared/schemas/identifiers.js"
-import { canRead, fieldPolicy, tablePolicy, type SourceAccess } from "../../shared/schemas/source-access.js"
+import { fieldPolicy, tablePolicy, type SourceAccess } from "../../shared/schemas/source-access.js"
 import type { ActionReference, WorkflowBinding } from "../../shared/schemas/action-binding.js"
 import type { DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import type { ExportRequest, RefundRequest } from "../../shared/schemas/workflow.js"
@@ -23,22 +24,24 @@ type Grant = {
     table: string
     enabled: boolean
     revision: number
-    scope: "all" | { field: string; value: string | number | boolean }
 }
 export type ExportGrant = Grant & { columns: readonly string[] }
 export type RefundGrant = Grant & { resourceId: string; keyField: string }
 
 function allowedExportColumns(grant: ExportGrant, access?: SourceAccess) {
     const rule = tablePolicy(access, grant.table)
-    if (rule?.export === false || !canRead(rule)) return []
-    if (grant.scope !== "all") {
-        const key = fieldPolicy(rule, grant.scope.field)
-        if (!canRead(rule, key) || key?.mask || key?.filter === false) return []
+    return grant.columns.filter(name => fieldPolicy(rule, name))
+}
+
+// An export can be page-based on a keyless file. A label matching a granted column
+// is insufficient: every projected value must come directly from that physical column.
+export function assertExportProjection(query: WorkspaceQuery, source: Datasource, tables: readonly DatasourceTable[], access?: SourceAccess) {
+    const { dataset } = resolveQueryTable(query, tables, source.engine, [], "", access)
+    if (!dataset || dataset.dependencies.size !== 1 || !dataset.dependencies.has(query.table)) unavailable()
+    for (const name of query.fields) {
+        const origin = dataset.origins.get(name)
+        if (origin?.table !== query.table || origin.field !== name) unavailable()
     }
-    return grant.columns.filter(name => {
-        const col = fieldPolicy(rule, name)
-        return canRead(rule, col) && !col?.mask && col?.export !== false
-    })
 }
 
 export type Sandbox = { protocol: "idempotent-refund-status-v1"; serviceId: string; port: number; secret: string; grants(): readonly RefundGrant[] }
@@ -55,8 +58,8 @@ function single<G extends Grant>(grants: readonly G[], id: string) {
     const matches = grants.filter((grant) => grant.sourceId === id)
     const grant = matches[0]
     if (matches.length !== 1 || !grant?.table || grant.enabled !== true || !Number.isSafeInteger(grant.revision) || grant.revision < 1) unavailable()
-    if (grant.scope !== "all" && (!grant.scope?.field || !["number", "boolean", "string"].includes(typeof grant.scope.value) ||
-        grant.scope.value === "" || (typeof grant.scope.value === "number" && !Number.isFinite(grant.scope.value)))) unavailable()
+    const keys = "columns" in grant ? ["columns"] : ["keyField", "resourceId"]
+    if (Object.keys(grant).some(key => !["sourceId", "table", "enabled", "revision", ...keys].includes(key))) unavailable()
     return grant
 }
 
@@ -95,29 +98,28 @@ export class WorkflowPolicy {
             const table = tables.find((item) => item.name === grant.table && item.kind === "table")
             if (!table) return
             const visible = new Set(table.columns.map(({ name }) => name))
-            if (grant.scope !== "all" && !visible.has(grant.scope.field)) return
-            const scope = grant.scope === "all" ? {} : { scopeField: grant.scope.field }
             if ("columns" in grant) {
                 const columns = allowedExportColumns(grant, access).filter(name => visible.has(name))
-                if (columns.length) return { ...scope, table: grant.table, columns, savedOnly: true as const }
+                if (columns.length) return { table: grant.table, columns, savedOnly: true as const }
                 return
             }
             const keys = table.columns.filter(({ primaryKeyPosition }) => primaryKeyPosition)
             const key = keys[0]
-            if (keys.length !== 1 || key?.name !== grant.keyField || key.nullable !== false ||
+            if (!fieldPolicy(tablePolicy(access, grant.table), grant.keyField) || keys.length !== 1 || key?.name !== grant.keyField || key.nullable !== false ||
                 !/^(?:integer|int4|int)$/i.test(key.type)) return
-            return { ...scope, table: grant.table, keyField: grant.keyField, sandbox: true as const, savedOnly: true as const }
+            return { table: grant.table, keyField: grant.keyField, sandbox: true as const, savedOnly: true as const }
         } catch { return }
     }
 
-    bind(reference: Reference, query: WorkspaceQuery, tables: readonly DatasourceTable[]): WorkflowBinding {
-        const descriptor = this.describe(query.datasourceId, reference.operation, tables)
+    bind(reference: Reference, query: WorkspaceQuery, tables: readonly DatasourceTable[], access?: SourceAccess): WorkflowBinding {
+        const descriptor = this.describe(query.datasourceId, reference.operation, tables, access)
         if (!descriptor || descriptor.table !== query.table) unavailable()
-        const { stamp } = this.resolve(query.datasourceId, reference.operation)
+        const { stamp, source } = this.resolve(query.datasourceId, reference.operation)
+        if (reference.operation === "file.export") assertExportProjection(query, source, tables, access)
         const binding = reference.operation === "file.export"
             ? { ...reference, bindingFingerprint: stamp }
-            : { ...reference, bindingFingerprint: stamp, keyField: "keyField" in descriptor ? descriptor.keyField : unavailable() }
-        this.authorize(query, binding)
+            : { ...reference, bindingFingerprint: stamp, keyField: descriptor.keyField ?? unavailable() }
+        this.authorize(query, binding, access)
         return binding
     }
 
@@ -125,15 +127,11 @@ export class WorkflowPolicy {
         const target = this.resolve(query.datasourceId, action.operation)
         const { grant } = target
         if (target.stamp !== action.bindingFingerprint || grant.table !== query.table) unavailable()
-        if (grant.scope !== "all") {
-            const scope = grant.scope
-            if (!query.fields.includes(scope.field) ||
-                !query.filters.some((f) => f.field === scope.field && f.operator === "eq" && f.value === scope.value)) unavailable()
-        }
+        if (!tablePolicy(access, grant.table)) unavailable()
         if ("columns" in grant) {
             const allowed = allowedExportColumns(grant, access)
             if (action.operation !== "file.export" || !query.fields.some(name => allowed.includes(name))) unavailable()
-        } else if (action.operation !== "refund.request" || action.keyField !== grant.keyField ||
+        } else if (!fieldPolicy(tablePolicy(access, grant.table), grant.keyField) || action.operation !== "refund.request" || action.keyField !== grant.keyField ||
             !query.fields.includes(grant.keyField) || query.filters.length >= WORKSPACE_QUERY_FILTER_LIMIT) unavailable()
         return target
     }

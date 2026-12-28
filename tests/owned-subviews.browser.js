@@ -11,9 +11,9 @@ export default async function ownedSubviews(page, origin) {
     }
     await post("/api/auth/login", { username: "admin", password: "shuriva" })
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
-    const base = { datasourceId: source.id, table: "orders" }
+    const base = { operation: { id: "data.query", version: 2 }, datasourceId: source.id, table: "orders" }
     const records = {
-        ...base, fields: ["id", "reference", "status", "placed_day"], orderBy: { field: "id", direction: "asc" }, limit: 2,
+        ...base, fields: ["id", "reference", "status", "placed_day"], identity: "id", sql: "SELECT id, reference, status, placed_day FROM orders ORDER BY id", limit: 2,
     }
     const open = { id: "state", label: "订单状态", field: "status", valueType: "text", operator: "eq", defaultValue: "open" }
     const subview = { ownerId: "trend", event: "point", mode: "drawer", title: "当天订单" }
@@ -21,11 +21,13 @@ export default async function ownedSubviews(page, origin) {
         version: 2, title: "独立明细验收",
         queries: [
             {
-                ...base, id: "days", fields: ["day", "n"], groupBy: ["day"], timeBucket: { field: "placed_day", as: "day", unit: "day" },
-                aggregates: [{ fn: "count", field: "id", as: "n" }], orderBy: { field: "day", direction: "asc" },
+                ...base, id: "days", fields: ["day", "n"], inputs: ["status"],
+                timeAxis: { field: "placed_day", as: "day", unit: "day" },
+                sql: "SELECT DATE(placed_day) AS day, COUNT(id) AS n FROM orders GROUP BY DATE(placed_day) ORDER BY day",
+                annotations: { dimensions: ["day"], measures: [{ fn: "count", field: "id", as: "n" }] },
             },
             { ...records, id: "publicList" }, { ...records, id: "dayList" }, { ...records, id: "dayCount" },
-            { ...records, id: "paid", filters: [{ field: "status", operator: "eq", value: "paid" }] },
+            { ...records, id: "paid", sql: "SELECT id, reference, status, placed_day FROM orders WHERE status = :status ORDER BY id", parameters: { status: "paid" } },
             { ...records, id: "paidList" },
         ],
         components: [
@@ -85,6 +87,9 @@ export default async function ownedSubviews(page, origin) {
     await close(settings)
 
     // Prepare a recognizable page, sort, selection and search unrelated to the chart's filter.
+    await button(list, "id").click()
+    await list.locator('th[aria-sort="ascending"]').waitFor()
+    await cell(list, "SO-01")
     await button(list, "id").click()
     await cell(list, "SO-13")
     await search(list, "status", "paid")

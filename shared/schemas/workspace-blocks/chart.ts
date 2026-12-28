@@ -1,4 +1,5 @@
 import { valueFormatSchema } from "./value-format.js"
+import { defaultCurrency } from "./table-format.js"
 import { fieldLabel, statisticLabels } from "./statistic-labels.js"
 import { comparisonModeSchema, periodSchema, timeRangeSchema } from "../time-range.js"
 import { chartTimeUnits } from "../workspace-query.js"
@@ -63,7 +64,8 @@ export const chartSchema = z.strictObject({
 }).describe("展示查询返回的有序数据点，xField 为横轴，yField 为数值列。")
 
 function comparable(format?: ChartSeries["format"]) {
-    return [format?.format === "currency" ? format.currency ?? "CNY" : format?.format === "percent" ? "percent" : "number", format?.scale ?? "unit"].join("/")
+    const unit = format?.format === "currency" ? format.currency ?? defaultCurrency : format?.format === "percent" ? "percent" : "number"
+    return [unit, format?.scale ?? "unit"].join("/")
 }
 
 export function chartTypeIssue(chart: z.infer<typeof chartSchema>) {

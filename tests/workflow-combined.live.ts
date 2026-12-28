@@ -21,14 +21,13 @@ const name = "recipient_alias"
 function step({ results }: MockContext, sourceId: string) {
     const previous = results.at(-1)
     if (previous?.tool === "propose_workspace") return finishDraft(previous.ref)
-    if (!previous) return toolCall("list_workspace_capabilities", { category: "action", sourceId })
+    if (!previous) return toolCall("list_workspace_capabilities", { delivery: { goal: "create", requirements: [{ requirement: "创建结算清单" }] }, category: "action", sourceId })
     if (results.length === 1) return toolCall("describe_dataset", { sourceId, tableName: table })
     return toolCall("propose_workspace", {
         mode: "create", presentation: "live",
         candidate: {
             version: 2, title: "组合验收",
-            queries: [{ id: "items", datasourceId: sourceId, table, fields: [key, name, "memo"],
-                limit: 2, orderBy: { field: key, direction: "asc" } }],
+            queries: [{ id: "items", datasourceId: sourceId, sql: `SELECT ${key}, ${name}, memo FROM ${table} ORDER BY ${key}`, limit: 2 }],
             components: [{ type: "table", id: "list", queryId: "items", title: "结算清单" }],
             actions: [pageAction, requestAction],
         },
@@ -49,7 +48,8 @@ async function installModels({ storage, resources, sourceId, workflows }: Workfl
             serialized.includes(workflows.refunds!.secret)) leaked = true
         const binding = context.actionBindings?.find((item: { operation: string }) => item.operation === "refund.request")
         const action = context.purpose === "edit_plan"
-            ? toolCall("plan_workspace", { actions: [{ kind: "removeAction", actionId: binding?.actionId, targetId: binding?.targetId }] })
+            ? toolCall("plan_workspace", { delivery: { goal: "edit", requirements: [{ requirement: "移除退款操作" }] },
+                actions: [{ kind: "removeAction", actionId: binding?.actionId, targetId: binding?.targetId }] })
             : step(context, sourceId)
         const reply = chatToolReply(action, "assistant_step")
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(reply))

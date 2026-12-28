@@ -40,8 +40,7 @@ export const workspaceResultsKey = (datasourceId: string) => ["live-workspace-qu
 
 // A reset also invalidates pages still visible while a replacement query is pending.
 // Cancelling an individual query (for example, typing a new filter) does not.
-type SourceReset = "source" | "rule"
-type ResetReason = "results" | SourceReset
+type ResetReason = "results" | "source"
 type ResetListener = (client: QueryClient, datasourceId: string, reason: ResetReason) => void
 const resetListeners = new Set<ResetListener>()
 
@@ -52,9 +51,9 @@ export function onWorkspaceResultsReset(listener: ResetListener) {
 
 // Row writes and stale workspace revisions invalidate displayed results, not
 // the source permissions and structure that an assistant conversation relies on.
-export function onSourceScopeReset(listener: (client: QueryClient, datasourceId: string, reason: SourceReset) => void) {
+export function onSourceScopeReset(listener: (client: QueryClient, datasourceId: string) => void) {
     return onWorkspaceResultsReset((client, id, reason) => {
-        if (reason !== "results") listener(client, id, reason)
+        if (reason === "source") listener(client, id)
     })
 }
 
@@ -102,7 +101,7 @@ export function subscribeToSourceChanges(client: QueryClient) {
             resetWorkspaceResults(client, message.id, "source")
             return
         }
-        if (message.kind !== "descriptions") resetWorkspaceResults(client, message.id, message.kind === "rule" ? "rule" : "source")
+        if (message.kind !== "descriptions") resetWorkspaceResults(client, message.id, "source")
         void client.invalidateQueries({ queryKey: schemaQueryKey(message.id) })
     }
     return () => channel.close()
@@ -112,18 +111,14 @@ export function updateSourcePreferencesCache(client: QueryClient, source: Public
     const queryKey = schemaQueryKey(source.id)
     const previous = client.getQueryData<DatasourceSchema>(queryKey)
     const relationsChanged = JSON.stringify(previous?.preferences.relations) !== JSON.stringify(preferences.relations)
-    const scopeChanged = JSON.stringify(previous?.preferences.aiScope) !== JSON.stringify(preferences.aiScope)
     const accessChanged = JSON.stringify(previous?.preferences.access) !== JSON.stringify(preferences.access)
-    const rulesChanged = JSON.stringify(previous?.preferences.semantics) !== JSON.stringify(preferences.semantics)
-    if (relationsChanged || scopeChanged || accessChanged || rulesChanged) {
-        resetWorkspaceResults(client, source.id, "source")
-    }
+    if (relationsChanged || accessChanged) resetWorkspaceResults(client, source.id, "source")
     if (previous) client.setQueryData(queryKey, { ...previous, preferences })
-    if (accessChanged || rulesChanged || relationsChanged) void client.invalidateQueries({ queryKey })
+    if (accessChanged || relationsChanged) void client.invalidateQueries({ queryKey })
     notifySourceChange(client, source.id)
 }
 
-type Change = "preferences" | "removed" | "connection" | "descriptions" | "grant" | "rule"
+type Change = "preferences" | "removed" | "connection" | "descriptions" | "grant"
 
 export function notifySourceChange(client: QueryClient, id: string, kind: Change = "preferences") {
     // Metadata revisions affect write grants even when a description edit leaves query results valid.
@@ -143,10 +138,10 @@ function broadcast(id: string, kind: Change, table?: string) {
     }
 }
 
-export function refreshSourceContent(client: QueryClient, id: string, kind: "preferences" | "connection" | "rule" = "preferences") {
+export function refreshSourceContent(client: QueryClient, id: string, kind: "preferences" | "connection" = "preferences") {
     // After a replacement or rebind, the previous table list and revision cannot be reused.
     void client.resetQueries({ queryKey: schemaQueryKey(id) })
-    resetWorkspaceResults(client, id, kind === "rule" ? "rule" : "source")
+    resetWorkspaceResults(client, id, "source")
     if (kind === "connection") {
         void client.resetQueries({ queryKey: connectionCheckKey(id) })
         void client.invalidateQueries({ queryKey: datasourceListQuery.queryKey })

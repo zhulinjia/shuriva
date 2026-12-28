@@ -1,5 +1,27 @@
 import type { WorkspaceDocument, WorkspaceQuery } from "./schemas/workspace.js"
 
+function recordForms(document: WorkspaceDocument) {
+    const queries = new Map(document.queries.map(query => [query.id, query]))
+    return new Map(document.components.flatMap(component => {
+        if (component.type !== "table" || !component.form) return []
+        const query = queries.get(component.queryId)
+        return [[component.id, { title: component.title, form: component.form, query }] as const]
+    }))
+}
+
+// Moving or renaming a component is harmless. The same form on a new query may target different records.
+export function changedRecordForms(before: WorkspaceDocument, after: WorkspaceDocument) {
+    const previous = recordForms(before)
+    const current = recordForms(after)
+    return [...new Set([...previous.keys(), ...current.keys()])].flatMap(id => {
+        const prior = previous.get(id)
+        const next = current.get(id)
+        const sameQuery = JSON.stringify(prior?.query) === JSON.stringify(next?.query)
+        if (sameQuery && JSON.stringify(prior?.form) === JSON.stringify(next?.form)) return []
+        return [{ prior, next, sameQuery }]
+    })
+}
+
 // Compare saved values locally. Summaries must never include SQL, parameters or revision tokens.
 export function queryBindingChange(before: WorkspaceQuery, after: WorkspaceQuery) {
     if (after.api) {
@@ -7,7 +29,8 @@ export function queryBindingChange(before: WorkspaceQuery, after: WorkspaceQuery
         if (before.api.revision !== after.api.revision) return "重新绑定了接口查询"
     } else if (after.sql) {
         if (before.sql !== after.sql) return "修改了 SQL 查询"
-    } else if (before.api || before.sql) return "改用结构化查询"
+        if (JSON.stringify(before.parameters) !== JSON.stringify(after.parameters)) return "修改了 SQL 参数"
+    }
 }
 
 export function apiActionsChanged(before: WorkspaceDocument, after: WorkspaceDocument) {

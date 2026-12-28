@@ -1,20 +1,21 @@
+import { nativeQuery, testAccess, readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { createHash, randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { NotePolicy, type NoteGrant } from "../../server/actions/note-policy.js"
 import { ReadActionCatalog } from "../../server/actions/read-catalog.js"
 import { WorkflowPolicy, type ExportGrant, type RefundGrant, type WorkflowPilot } from "../../server/actions/workflow-policy.js"
-import { describeForModel, prepareEditor } from "../../server/ai/candidates.js"
+import { describeForModel, prepareEditor } from "../../server/ai/candidate-editor.js"
 import { prepareSources } from "../../server/ai/generation-sources.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { querySchema, workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { assertClarification, assertDraft, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { fixturePrepareRead, assertClarification, assertDraft, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const sourceId = randomUUID()
 const other = randomUUID()
 const table = "claims_" + randomUUID()
-const query = { id: "records", datasourceId: sourceId, table, fields: ["serial", "summary", "memo"] }
+const query = { id: "records", datasourceId: sourceId, sql: `SELECT serial, summary, memo FROM "${table}"` }
 const page = { id: "page", operation: "file.export", version: 1, trigger: { componentId: "items", event: "pageSubmit" } } as const
 const refund = { id: "request", operation: "refund.request", version: 1, trigger: { componentId: "items", event: "rowSubmit" } } as const
 const note = { ...refund, id: "note", operation: "support.note.update" }
@@ -31,14 +32,17 @@ const revoked = { reason: "ai_source_scope_changed" }
 function fixture(warnings: { code: string; message: string }[] = []) {
     const resourceId = randomUUID()
     const preferences = emptyDatasourcePreferences()
-    const sources = {
-        getPublic: (id: string) => ({ id, name: "服务", engine: "postgresql" as const }),
-        describe: async () => ({ preferences, warnings, tables: [{ name: table, kind: "table" as const, columns: [
+    const tables = [{ name: table, kind: "table" as const, columns: [
             { name: "serial", type: "integer", nullable: false, primaryKeyPosition: 1 },
             { name: "summary", type: "text" }, { name: "memo", type: "text" },
             { name: "rev", type: "integer", nullable: false }, { name: "stage", type: "text" },
             ...Array.from({ length: 36 }, (_, i) => ({ name: "field" + i, type: "text" })),
-        ] }] }),
+        ] }]
+    preferences.access = testAccess(tables)
+    const sources = {
+        prepareRead: fixturePrepareRead,
+        getPublic: (id: string) => ({ id, name: "服务", engine: "postgresql" as const }),
+        describe: async () => ({ preferences, warnings, tables }),
         isScopeCurrent: () => true,
     }
     const requireSource = (id: string) => ({ ...sources.getPublic(id), config: {
@@ -46,12 +50,11 @@ function fixture(warnings: { code: string; message: string }[] = []) {
         user: "reader", password: "fixture-reader",
     } })
     const storage = { fingerprint: (value: string) => createHash("sha256").update(value).digest("hex") }
-    const grant = { sourceId, table, scope: "all" as const, revision: 1, enabled: true }
+    const grant = { sourceId, table, revision: 1, enabled: true }
     const download: ExportGrant = { ...grant, columns: ["summary", "serial"] }
     const request: RefundGrant = { ...grant, keyField: "serial", resourceId }
     const notes: NoteGrant = {
-        sourceId, table, resourceId, keyField: "serial", versionField: "rev", noteField: "memo", scopeField: "stage",
-        scopeValue: "private-stage", writer: { user: "writer", password: "fixture-writer" },
+        sourceId, table, resourceId, keyField: "serial", versionField: "rev", noteField: "memo", writer: { user: "writer", password: "fixture-writer" },
         verifier: { user: "verifier", password: "fixture-verifier" }, canReadDiff: true, revision: 1, enabled: true,
     }
     const refunds = { protocol: "idempotent-refund-status-v1" as const, port: 12345, secret: "x".repeat(36), serviceId: randomUUID(), grants: () => [request] }
@@ -60,7 +63,7 @@ function fixture(warnings: { code: string; message: string }[] = []) {
         new NotePolicy({ grants: () => [notes], reviewer: "local-operator" }, requireSource, storage),
         new WorkflowPolicy(pilot, requireSource, storage))
 
-    async function propose(draft: object, calls = [inspect(), fields()], current?: WorkspaceDocument, onFinish?: () => void) {
+    async function propose(draft: object, calls = [inspect(), fields()], current?: WorkspaceDocument, onDelivery?: () => void) {
         const assistant = new WorkspaceAssistant(sources, () => ({
             async request(context, { tools }) {
                 const { results } = context as MockContext
@@ -70,18 +73,14 @@ function fixture(warnings: { code: string; message: string }[] = []) {
                 for (const { operation } of candidate.actions) assert.equal(Object.hasOwn(tools, operation), false)
                 const next = calls[results.length]
                 if (next) return next
-                const last = results.at(-1)
-                if (last?.tool === "propose_workspace") {
-                    onFinish?.()
-                    return finishDraft(last.ref)
-                }
+                assert.notEqual(results.at(-1)?.tool, "propose_workspace")
                 return toolCall("propose_workspace", { mode: current ? "replace" : "create", candidate: draft })
             },
         }), { catalog })
         return assistant.turn(assistantInput({
             datasourceIds: [sourceId, other], current,
             instruction: current ? "重新核实操作和列表" : "生成售后列表，可以导出当前页、在测试服务申请退款和修改客服备注",
-        }), turnOptions)
+        }), { ...turnOptions, onStage(stage) { if (stage === "delivery") onDelivery?.() } })
     }
     return { sources, catalog, download, request, preferences, propose }
 }
@@ -93,7 +92,7 @@ test("one ordinary table can carry three distinct references without handing exe
     assert.equal(new Set(document.actions?.map((item) => item.bindingFingerprint)).size, 3)
     const references = describeForModel(document)
     assert.deepEqual("actions" in references && references.actions, candidate.actions)
-    const edit = assertDraft(await propose({ ...references, title: "新标题" }, [toolCall("describe_workspace", {})], document))
+    const edit = assertDraft(await propose({ ...references, title: "新标题", queries: [{ id: query.id }] }, [toolCall("describe_workspace", {})], document))
     assert.deepEqual(edit.actions, document.actions)
     const resized = { ...references, queries: [{ ...query, limit: 10 }] }
     assertClarification(await propose(resized, [fields()], document))
@@ -123,7 +122,11 @@ async function removalFixture() {
         const assistant = new WorkspaceAssistant(sources, () => ({
             async planEdit(context, { tools }) {
                 plans++
-                assert.deepEqual(Object.keys(tools), ["plan_workspace"])
+                assert.deepEqual(Object.keys(tools).sort(), [
+                    "describe_dataset", "describe_workspace",
+                    "list_datasets", "list_workspace_capabilities", "plan_workspace",
+                    "propose_sql", "propose_workspace", "replan", "update_task_progress", "validate_query",
+                ])
                 assert.ok(context && typeof context === "object" && "actionBindings" in context)
                 assert.deepEqual(context.actionBindings, [page, refund].map(item => ({
                     targetId: item.trigger.componentId, actionId: item.id, operation: item.operation,
@@ -169,7 +172,7 @@ test("a mismatched table, unknown action or mixed plan cannot remove an operatio
 test("editing a separate selected source hides the original action bindings and preserves them even after revocation", async () => {
     const { sources, catalog, propose, request } = fixture()
     const current = assertDraft(await propose(candidate))
-    current.queries.push({ ...current.queries[0]!, id: "second", datasourceId: other, fields: ["summary"] })
+    current.queries.push({ ...nativeQuery(other, `SELECT summary FROM "${table}"`, table, ["summary"], { id: "second" }) })
     current.components.push({ type: "table", id: "other", queryId: "second", title: "独立列表" })
     request.enabled = false
     const assistant = new WorkspaceAssistant(sources, () => ({
@@ -214,8 +217,8 @@ test("new actions require their own source's catalog and the observed columns, e
     }
     assertClarification(await propose({ ...candidate, actions: [{ ...page, trigger: refund.trigger }] }))
     assertClarification(await propose({ ...candidate, actions: [{ ...refund, trigger: page.trigger }] }))
-    assertClarification(await propose({ ...candidate, actions: [page], queries: [{ ...query, fields: ["memo"] }] }))
-    assertClarification(await propose({ ...candidate, actions: [refund], queries: [{ ...query, fields: ["summary"] }] }))
+    assertClarification(await propose({ ...candidate, actions: [page], queries: [{ ...query, sql: `SELECT memo FROM "${table}"` }] }))
+    assertClarification(await propose({ ...candidate, actions: [refund], queries: [{ ...query, sql: `SELECT summary FROM "${table}"` }] }))
     assertClarification(await propose({ ...candidate, queries: [{ ...query, datasourceId: other }] }, [inspect(), fields(other)]))
 })
 
@@ -223,10 +226,10 @@ test("export only needs the authorized projection, and refund cannot borrow the 
     const { propose, download, preferences, sources, catalog } = fixture()
     download.columns = ["summary", "field35"]
     const current = assertDraft(await propose({ ...candidate, actions: [] }))
-    const draft = { ...candidate, actions: [page] }
+    const draft = { ...candidate, actions: [page], queries: [{ id: query.id }] }
     assertDraft(await propose(draft, [inspect(), fields(sourceId, 1)], current))
     assertClarification(await propose({ ...draft, actions: [page, refund] }, [inspect(), fields(sourceId, 1)], current))
-    preferences.aiScope = { mode: "selected", tables: [{ name: table, columns: ["memo"] }] }
+    preferences.access = { version: 3, tables: [{ name: table, columns: [readableField("memo")] }] }
     const scope = await prepareSources(sources, new Set([sourceId]), signal, undefined, catalog)
     assert.doesNotMatch(JSON.stringify(scope.toolSources()), /summary|serial|field35|file\.export|refund\.request|support\.note\.update/)
 })
@@ -243,25 +246,28 @@ test("each grant is checked again at delivery and a changed binding needs fresh 
         const changed = renewed.actions?.filter((item, index) => item.bindingFingerprint !== current.actions?.[index]?.bindingFingerprint)
         assert.deepEqual(changed?.map((item) => item.operation), [name === "download" ? page.operation : refund.operation])
         await assert.rejects(f.propose(candidate, [inspect(), fields()], renewed, () => { grant.enabled = false }), revoked)
-        await assert.rejects(f.propose(candidate, [], renewed), { reason: "ai_binding_unavailable" })
+        assert.ok(assertClarification(await f.propose(candidate, [], renewed)).blocked)
         assertClarification(await f.propose(candidate))
     }
 })
 
-test("a protected fixed scope survives a whole-document edit without disclosing its operand to the model", async () => {
-    const { sources, catalog, download, request } = fixture()
-    download.scope = request.scope = { field: "stage", value: "private-stage" }
-    const scoped = querySchema.parse({ ...query, fields: [...query.fields, "stage"], filters: [{ ...request.scope, operator: "eq" }] })
-    const { tables } = await sources.describe()
-    const actions = [page, refund].map((ref) => catalog.bind(ref, scoped, tables))
+test("a whole-document edit exposes authorized SQL parameters but preserves private action bindings", async () => {
+    const { sources, catalog } = fixture()
+    const scoped = nativeQuery(sourceId, query.sql + " WHERE stage = :stage", table, ["serial", "summary", "memo"],
+        { id: query.id, identity: "serial", parameters: { stage: "defined-stage" } })
+    const { tables, preferences } = await sources.describe()
+    const actions = [page, refund].map((ref) => catalog.bind(ref, scoped, tables, preferences.access))
     const current = workspaceDocumentSchema.parse({ ...candidate, queries: [scoped], actions })
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(context) {
-            assert.doesNotMatch(JSON.stringify(context), /private-stage|bindingFingerprint/)
+            assert.partialDeepStrictEqual(context, { queries: [{ id: query.id, sql: scoped.sql, parameters: scoped.parameters }] })
+            const payload = JSON.stringify(context)
+            assert.doesNotMatch(payload, /private-stage|bindingFingerprint|fixture-|executionId|idempotencyKey/)
+            for (const action of actions) assert.ok(!payload.includes(action.bindingFingerprint))
             const { results } = context as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
             if (results.length === 1) {
-                return toolCall("propose_workspace", { mode: "replace", candidate: { ...results[0]!.data as object, title: "新标题" } })
+                return toolCall("propose_workspace", { mode: "replace", candidate: { ...results[0]!.data as object, title: "新标题", queries: [{ id: query.id }] } })
             }
             return finishDraft(results[1]!.ref)
         },
@@ -298,34 +304,10 @@ test("partial metadata suppresses all saved operations even when read tools can 
     }
 })
 
-test("a new grant's scope field must be observed this turn even when the projection was retained", async () => {
+test("a stale action grant with unrecognized attributes cannot supply new operations", async () => {
     const { request, download, sources, catalog } = fixture()
-    download.scope = request.scope = { field: "field35", value: "private-stage" }
+    Object.assign(download, { scope: { field: "field35", value: "private-stage" } })
+    Object.assign(request, { scope: "all" })
     const scope = await prepareSources(sources, new Set([sourceId]), signal, undefined, catalog)
-    const serialized = JSON.stringify(scope.toolSources())
-    assert.match(serialized, /"scopeField":"field35"/)
-    assert.doesNotMatch(serialized, /private-stage/)
-    const scoped = querySchema.parse({ ...query, fields: [...query.fields, "field35"], filters: [{ ...request.scope, operator: "eq" }] })
-    const current = workspaceDocumentSchema.parse({ ...candidate, queries: [scoped], actions: [] })
-    async function propose(includeScope: boolean) {
-        const calls = [toolCall("describe_workspace", {}), inspect(), fields()]
-        if (includeScope) calls.push(fields(sourceId, 40))
-        const assistant = new WorkspaceAssistant(sources, () => ({
-            async request(context) {
-                assert.doesNotMatch(JSON.stringify(context), /private-stage|bindingFingerprint/)
-                const { results } = context as MockContext
-                const next = calls[results.length]
-                if (next) return next
-                if (results.length === calls.length) {
-                    return toolCall("propose_workspace", { mode: "replace", candidate: { ...results[0]!.data as object, actions: [page, refund] } })
-                }
-                return finishDraft(results.at(-1)!.ref)
-            },
-        }), { catalog })
-        return assistant.turn(assistantInput({ instruction: "新增两项操作", datasourceIds: [sourceId], current }), turnOptions)
-    }
-    assertClarification(await propose(false))
-    const [edit] = await propose(true)
-    assert.ok(edit?.kind === "draft" && edit.document.version === 2)
-    assert.equal(edit.document.actions?.length, 2)
+    assert.doesNotMatch(JSON.stringify(scope.toolSources()), /file\.export|refund\.request|private-stage/)
 })

@@ -5,7 +5,9 @@ export default async function tableHistory(page, origin) {
     const { id, button, errors } = await openTable(page, origin)
     const endpoint = origin + "/api/workspaces/" + id
     const { document, revision } = await (await page.request.get(endpoint)).json()
-    document.queries[0].filters = Array.from({ length: 20 }, (_, i) => ({ field: "id", operator: "gt", value: -i }))
+    // Predicates in the saved SQL do not consume slots reserved for interactive filters.
+    const conditions = Array.from({ length: 20 }, (_, i) => "id > " + (-i)).join(" AND ")
+    document.queries[0].sql = "SELECT id, name, status FROM records WHERE " + conditions + " ORDER BY id"
     const update = await page.request.put(endpoint, {
         headers: { origin, "x-shuriva-request": "1" }, data: { document, revision },
     })
@@ -34,7 +36,8 @@ export default async function tableHistory(page, origin) {
     const search = history.getByRole("searchbox", { name: "搜索表格" })
     await search.fill("Alpha")
     await search.press("Enter")
-    await history.getByRole("alert").filter({ hasText: "最多 20 项" }).waitFor({ timeout: 5000 })
-    assert.deepEqual(reads, [])
+    await history.getByRole("cell", { name: "Beta" }).waitFor({ state: "hidden" })
+    await history.getByRole("cell", { name: "Alpha" }).waitFor()
+    assert.deepEqual(reads.at(-1).params.table.search, { fields: ["id", "name", "status"], value: "Alpha" })
     assert.deepEqual(errors, [])
 }

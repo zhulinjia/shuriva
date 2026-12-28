@@ -8,6 +8,14 @@ import { createApplication } from "../dist-server/server/application.js"
 import { createStorage } from "../dist-server/server/storage.js"
 import { workspaceDocumentSchema } from "../dist-server/shared/schemas/workspace.js"
 
+async function grantRead(sources, id) {
+    const { preferences, tables } = await sources.describe(id)
+    const access = { version: 3, tables: tables.map(({ name, columns }) => ({
+        name, columns: columns.map(column => ({ name: column.name, allowAiValues: false, permissionOrigin: "auto" })),
+    })) }
+    await sources.updateMetadata(id, { ...preferences, access })
+}
+
 // Exercise every SQLite worker entry in a disposable instance, including the grant and receipt path.
 async function verifyWrite({ sources, database }, directory) {
     const path = join(directory, "worker-check.sqlite")
@@ -15,6 +23,7 @@ async function verifyWrite({ sources, database }, directory) {
     try {
         fixture.exec("CREATE TABLE records(id INTEGER PRIMARY KEY, name TEXT); INSERT INTO records VALUES(1,'initial')")
         const { id: datasourceId } = await sources.create({ name: "Temporary", engine: "sqlite", config: { path } })
+        await grantRead(sources, datasourceId)
         const target = { datasourceId, table: "records" }
         const caller = { session: randomUUID(), assertCurrent() {} }
         const { snapshot } = await database.grant(target, caller)
@@ -43,9 +52,10 @@ try {
                 files: [{ name: "orders.csv", content: Buffer.from("id\n1\n2\n").toString("base64") }],
                 tables: [{ fileIndex: 0, sheet: "orders", table: "orders", mode: "add" }],
             })
+            await grantRead(app.sources, id)
             const saved = await workspaces.create(workspaceDocumentSchema.parse({
                 version: 2, title: "Orders",
-                queries: [{ id: "orders", datasourceId: id, table: "orders", fields: ["id"] }],
+                queries: [{ id: "orders", datasourceId: id, operation: { id: "data.query", version: 2 }, table: "orders", fields: ["id"], sql: "SELECT id FROM orders" }],
                 components: [{ type: "count", id: "counter", title: "Total", queryId: "orders" }],
             }))
             assert.deepEqual(await workspaces.query(saved.id, saved.revision, "counter"), [{ count: 2 }])

@@ -144,6 +144,22 @@ export function migrateStorage(db: Database.Database, codec: SecretCodec) {
                 denied INTEGER NOT NULL DEFAULT 0
             );
         `)
+        if (version < 12) db.exec(`
+            CREATE TABLE IF NOT EXISTS assistant_dialogue_snapshots (
+                branch TEXT PRIMARY KEY,
+                session_hash TEXT NOT NULL REFERENCES sessions(token_hash) ON DELETE CASCADE,
+                encrypted_payload TEXT NOT NULL,
+                bytes INTEGER NOT NULL CHECK (bytes > 0 AND bytes <= 33554432)
+            );
+            CREATE INDEX IF NOT EXISTS dialogue_session ON assistant_dialogue_snapshots(session_hash);
+        `)
+        if (version < 13) db.exec(`
+            CREATE TABLE IF NOT EXISTS workspace_assistant_memory (
+                workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+                revision INTEGER NOT NULL CHECK(revision > 0),
+                encrypted_payload TEXT NOT NULL
+            );
+        `)
         if (version < currentVersion) db.pragma(`user_version = ${currentVersion}`)
         expireReceipts(db)
     }).immediate()

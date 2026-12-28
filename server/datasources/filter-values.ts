@@ -1,7 +1,7 @@
 import type { WorkspaceControl, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import type { TableFilterRule } from "../../shared/schemas/table-query.js"
-import { normalizeFieldType } from "../../shared/row-scope.js"
+import { normalizeFieldType } from "../../shared/field-types.js"
 import { controlField, supportsExactIntegerText } from "./field-capabilities.js"
 import type { DatasourceColumn, DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import { ServiceError } from "../errors.js"

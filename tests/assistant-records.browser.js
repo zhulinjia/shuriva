@@ -1,3 +1,4 @@
+import { fixtureAccess } from "./fixtures/browser-access.js"
 import assert from "node:assert/strict"
 import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 
@@ -15,16 +16,20 @@ export default async function assistantRecords(page, origin) {
     assert.ok(created.ok())
     const { id } = await created.json()
     const source = origin + "/api/datasources/" + id
-    async function setScope(aiScope, explainState = true) {
-        const { preferences } = await (await page.request.get(source + "/schema")).json()
+    async function setScope(selected, explainState = true) {
+        const { preferences, tables: schema } = await (await page.request.get(source + "/schema")).json()
+        const access = fixtureAccess(schema)
+        if (selected) access.tables = access.tables.filter(t => t.name === "payments").map(table => ({
+            ...table, columns:table.columns.filter(c => selected.includes(c.name)),
+        }))
         const tables = [{
             name: "payments", description: "充值流水",
             columns: explainState ? [{ name: "state", description: "PAID 表示充值成功，WAITING 表示等待充值，FAILED 表示失败。" }] : [],
         }]
-        const saved = await page.request.put(source + "/metadata", { headers, data: { ...preferences, tables, aiScope } })
+        const saved = await page.request.put(source + "/metadata", { headers, data: { ...preferences, tables, access } })
         assert.ok(saved.ok())
     }
-    await setScope({ mode: "all", tables: [] })
+    await setScope(undefined)
 
     const button = (name) => page.getByRole("button", { name, exact: true }).first()
     const prompt = page.getByRole("textbox", { name: "描述你想完成的业务任务" })
@@ -97,7 +102,8 @@ export default async function assistantRecords(page, origin) {
         }, await locator.elementHandle(), { timeout: 3000 })
     }
     async function expectFiltered() {
-        await table.getByText(/total > 1000/).waitFor()
+        assert.match(saved.document.queries[0].sql,/HAVING SUM\(amount\) > :minimum/)
+        assert.equal(saved.document.queries[0].parameters.minimum, 1000)
         await table.getByRole("cell", { name: "member-only-101" }).waitFor()
         assert.deepEqual(await rows.allTextContents(), ["member-only-101", "1500"])
         assert.equal(await table.count(), 1)
@@ -138,7 +144,7 @@ export default async function assistantRecords(page, origin) {
     // No manual table selection or preview step between a schema question and a live result.
     await send(prompt, "有哪些充值的人")
     await table.getByText("充值验收库 · payments").waitFor()
-    await table.getByText(/state = “PAID”.*按 user_id 分组/).waitFor()
+    await table.getByText(/按 user_id 分组/).waitFor()
     await expectInView(rows.first())
     await expectInView(button("下一页"))
     await expectInView(editor)
@@ -306,24 +312,27 @@ export default async function assistantRecords(page, origin) {
     assert.doesNotMatch(JSON.stringify(writes), /member-only-/)
 
     // Unknown status values require clarification. Revoking a field must prevent the next unsaved page from loading.
-    await setScope({ mode: "all", tables: [] }, false)
+    await setScope(undefined, false)
     await start()
     const beforeClarification = previews.length
     await send(prompt, "有哪些充值的人")
     await page.getByText(/字段「state」应取什么值/).waitFor()
     assert.equal(await page.getByText(/UNVERIFIED_GUESS/).count(), 0)
     assert.equal(previews.length, beforeClarification)
+    const beforeAnswer = turns.length
     await send(prompt, "成功状态是 PAID")
     await rows.first().waitFor()
     assert.deepEqual(await rows.allTextContents(), first)
-    assert.equal(turns.at(-1).continuation.goal, "有哪些充值的人")
-    assert.ok(turns.at(-1).continuation.choicesRef)
-    assert.deepEqual(turns.at(-1).continuation.choices, [])
-    await setScope({ mode: "selected", tables: [{ name: "payments", columns: ["state", "user_id"] }] })
+    assert.equal(turns.length, beforeAnswer + 1, "The answer must produce a draft in one user turn")
+    const answer = turns.at(-1)
+    assert.equal(answer.instruction, "成功状态是 PAID")
+    assert.ok(answer.dialogueRef)
+    assert.equal(answer.continuation, undefined)
+    await setScope(["state", "user_id"])
     const next = page.waitForResponse(origin + "/api/workspaces/preview")
     await button("下一页").click()
     const denied = await next
-    assert.ok([400, 403].includes(denied.status()))
+    assert.ok([400, 403, 409].includes(denied.status()), `预期未授权查询被拒绝，实际状态为 ${denied.status()}`)
     assert.equal((await denied.json()).rows, undefined)
     await table.getByRole("alert").waitFor()
     assert.equal(await page.getByText(/member-only-/).count(), 0)

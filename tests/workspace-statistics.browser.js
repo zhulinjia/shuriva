@@ -1,3 +1,4 @@
+import { grantFixture } from "./fixtures/browser-access.js"
 import assert from "node:assert/strict"
 
 export default async function workspaceStatistics(page, origin) {
@@ -10,9 +11,11 @@ export default async function workspaceStatistics(page, origin) {
     await post("/api/auth/login", { username: "admin", password: "shuriva" })
     const { paymentPath } = await (await page.request.get(origin + "/test-info")).json()
     const source = await post("/api/datasources", { name: "指标验收库", engine: "sqlite", config: { path: paymentPath } })
-    const payments = { datasourceId: source.id, table: "payments", filters: [{ field: "state", operator: "eq", value: "PAID" }] }
-    const rows = { ...payments, id: "rows", fields: ["amount", "state", "paid_at"], orderBy: { field: "amount", direction: "asc" } }
-    const sum = { ...payments, id: "sum", fields: ["total"], aggregates: [{ fn: "sum", field: "amount", as: "total" }] }
+    await grantFixture(page, origin, source.id)
+    const payments = { datasourceId: source.id, table: "payments", operation: { id: "data.query", version: 2 }, parameters: { state: "PAID" } }
+    const rows = { ...payments, id: "rows", fields: ["amount", "state", "paid_at"], sql: "SELECT amount, state, paid_at FROM payments WHERE state = :state ORDER BY amount" }
+    const sum = { ...payments, id: "sum", fields: ["total"], sql: "SELECT SUM(amount) AS total FROM payments WHERE state = :state",
+        annotations: { measures: [{ fn: "sum", field: "amount", as: "total" }] } }
     const amount = {
         id: "money", type: "metric", title: "支付金额", queryId: sum.id, field: "total",
         kpi: { target: 4000, baseline: 2000, warning: { operator: "gt", value: 2500 } },

@@ -4,7 +4,8 @@ import Database from "better-sqlite3"
 import { SourceAccess } from "../../server/datasources/adapters/source-access.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
-import type { TableAccess } from "../../shared/schemas/source-access.js"
+import { nativeQuery } from "../fixtures/native-query.js"
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { queryDetailsSchema } from "../../shared/schemas/workspace-results.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
@@ -13,7 +14,6 @@ const root = "/api/workspaces"
 const endpoint = root + "/query-details"
 const privateValues = /private-(?:row|state|tenant|search|literal|label)|7649102|7260000|\.sqlite\b/i
 const table = { type: "table", id: "list", queryId: "list", title: "List" }
-const filters = [{ field: "id", operator: "gte", value: 7260000 }]
 const totals = [{ fn: "sum", field: "amount", as: "total" }]
 const params = {
     offset: 1, controls: { state: "private-state" },
@@ -44,14 +44,17 @@ async function fixture(t: TestContext) {
     const post = (url: string, payload: object, extra = {}) => app.inject({
         method: "POST", url, payload, headers: { ...headers, ...extra },
     })
-    const base = { datasourceId, table: "records", filters }
+    const base = { datasourceId, table: "records", parameters: { minimum: 7260000 }, operation: queryOperation }
     const document = workspaceDocumentSchema.parse({
         version: 2, title: "private-label",
         queries: [
-            { ...base, id: "list", fields: ["id", "name", "status", "amount"], limit: 3 },
-            { ...base, id: "privateList", fields: ["id", "name", "status", "amount"], limit: 3 },
-            { ...base, id: "amount", fields: ["total"], aggregates: totals },
-            { ...base, id: "groups", fields: ["status", "total"], groupBy: ["status"], aggregates: totals },
+            { ...base, id: "list", fields: ["id", "name", "status", "amount"], limit: 3,
+                sql: "SELECT id, name, status, amount FROM records WHERE id >= :minimum", identity: "id" },
+            { ...base, id: "privateList", fields: ["id", "name", "status", "amount"], limit: 3,
+                sql: "SELECT id, name, status, amount FROM records WHERE id >= :minimum", identity: "id" },
+            { ...base, id: "amount", fields: ["total"], sql: "SELECT SUM(amount) AS total FROM records WHERE id >= :minimum", annotations: { measures: totals } },
+            { ...base, id: "groups", fields: ["status", "total"], sql: "SELECT status, SUM(amount) AS total FROM records WHERE id >= :minimum GROUP BY status",
+                annotations: { dimensions: ["status"], measures: totals } },
         ],
         components: [
             { ...table, controls: [{ id: "state", field: "status", label: "Status", valueType: "text", operator: "eq" }] },
@@ -69,11 +72,12 @@ async function fixture(t: TestContext) {
     const saved = { kind: "saved", id, revision }
     const draft = { kind: "draft", document, baseline: { id, revision } }
     const details = (payload: object, extra = {}) => post(endpoint, payload, extra)
-    async function restrict(rule: Omit<TableAccess, "name">) {
+    async function restrict(field: string) {
         const url = "/api/datasources/" + datasourceId
         const { preferences } = (await app.inject({ url: url + "/schema", headers })).json<DatasourceSchema>()
         const result = await app.inject({ method: "PUT", url: url + "/metadata", headers, payload: {
-            ...preferences, access: { tables: [{ name: "records", ...rule }] },
+            ...preferences, access: { version: 3, tables: [{ name: "records",
+                columns: preferences.access.tables[0]!.columns.filter(column => column.name !== field) }] },
         } })
         assert.equal(result.statusCode, 200, result.body)
     }
@@ -137,7 +141,7 @@ test("drafts use their own queries and SQL datasets expose compiled placeholders
     await compare("list", "page", params, { document, baseline: draft.baseline })
     const sql = "SELECT id, name FROM records WHERE status = 'private-literal'"
     const dataset = workspaceDocumentSchema.parse({
-        version: 2, title: "SQL", queries: [{ id: "list", table: "records", datasourceId, fields: ["id", "name"], sql }],
+        version: 2, title: "SQL", queries: [nativeQuery(datasourceId, sql, "records", ["id", "name"], { id: "list" })],
         components: [table],
     })
     const result = await compare("list", "rows", {}, { document: dataset })
@@ -147,38 +151,27 @@ test("drafts use their own queries and SQL datasets expose compiled placeholders
     const stale = await details({ ...draft, componentId: "list", mode: "page",
         baseline: { ...draft.baseline, revision: draft.baseline.revision + 1 } })
     assert.equal(stale.statusCode, 409, stale.body)
-    await restrict({ row: { field: "owner", value: "private-tenant" } })
+    await restrict("status")
     const before = calls.callCount()
     const protectedSql = await details({ kind: "draft", document: dataset, componentId: "list", mode: "rows" })
-    assert.equal(protectedSql.statusCode, 200, protectedSql.body)
-    const hidden = queryDetailsSchema.parse(protectedSql.json())
-    assert.equal(hidden.sql, null)
-    assert.deepEqual(hidden.parameters, [])
-    assert.deepEqual(hidden.features, [])
+    assert.ok([400, 403].includes(protectedSql.statusCode), protectedSql.body)
+    assert.doesNotMatch(protectedSql.body, /SELECT|private-literal|parameters/)
     assert.doesNotMatch(protectedSql.body, privateValues)
     assert.equal(calls.callCount(), before)
 })
 
-test("row policies, masked fields and aggregate-only inputs never reveal the protected statement or its parameters", async t => {
+test("column revocation blocks inspection of every dependent statement, including aggregates", async t => {
     const { saved, draft, restrict, details, calls } = await fixture(t)
     async function hidden(input: object) {
         const response = await details(input)
-        assert.equal(response.statusCode, 200, response.body)
+        assert.ok([400, 403].includes(response.statusCode), response.body)
         assert.doesNotMatch(response.body, privateValues)
-        assert.doesNotMatch(response.body, /\bowner\b|\bSELECT\b/i)
-        const metadata = queryDetailsSchema.parse(response.json())
-        assert.equal(metadata.sql, null)
-        assert.deepEqual(metadata.parameters, [])
-        assert.deepEqual(metadata.features, [])
-        assert.equal("rows" in metadata, false)
+        assert.doesNotMatch(response.body, /\bowner\b|\bSELECT\b|parameters|rows/i)
     }
-    await restrict({ row: { field: "owner", value: "private-tenant" } })
+    await restrict("amount")
     await hidden({ ...saved, componentId: "list", mode: "page", params })
     await hidden({ ...draft, componentId: "list", mode: "total", params })
     await hidden({ ...saved, componentId: "count", mode: "rows" })
-    await restrict({ columns: [{ name: "name", mask: "full" }] })
-    await hidden({ ...saved, componentId: "list", mode: "rows" })
-    await restrict({ columns: [{ name: "amount", read: false, aggregate: true }] })
     await hidden({ ...saved, componentId: "sum", mode: "rows" })
     for (const source of [saved, draft]) {
         const denied = await details({ ...source, componentId: "list", mode: "rows" })
@@ -231,10 +224,10 @@ test("a current revision number cannot legitimize an older workspace returned by
     assert.equal(calls.callCount(), 0)
 })
 
-test("a runtime sort cannot bypass a revoked saved sort permission on a saved table", async t => {
+test("a runtime sort cannot bypass a revoked saved column permission on a saved table", async t => {
     const { datasourceId, store, restrict, post, details, calls } = await fixture(t)
     const storedTable = workspaceDocumentSchema.parse(documentFor(datasourceId))
-    storedTable.queries[0]!.orderBy = { field: "name", direction: "asc" }
+    storedTable.queries[0]!.sql += " ORDER BY name"
     const { id, revision } = store.create(storedTable)
     const request = { revision, componentId: "table", params: { orderBy: { field: "id", direction: "desc" } } }
     const read = () => post(root + "/" + id + "/query", request)
@@ -243,7 +236,7 @@ test("a runtime sort cannot bypass a revoked saved sort permission on a saved ta
     const allowed = await inspect()
     assert.equal(allowed.statusCode, 200, allowed.body)
     assert.match(allowed.json().sql, /ORDER BY .*id.*DESC/i)
-    await restrict({ columns: [{ name: "name", sort: false }] })
+    await restrict("name")
     const before = calls.callCount()
     const denied = await read()
     assert.ok([400, 403].includes(denied.statusCode), denied.body)

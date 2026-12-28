@@ -1,78 +1,70 @@
-import { createHash } from "node:crypto"
+import { createHmac, randomBytes } from "node:crypto"
+import { autoAllowsAiValues } from "../../shared/datasource-metadata.js"
 import { isApiEngine } from "../../shared/schemas/datasource.js"
-import { datasourcePreferencesSchema, type DatasourcePreferences } from "../../shared/schemas/datasource-metadata.js"
-import type { DescriptionBatchResult, DescriptionTable } from "../../shared/schemas/source-descriptions.js"
+import { datasourcePreferencesSchema, METADATA_REQUEST_BODY_BYTES, type DatasourcePreferences, type DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
+import { fieldPolicy, tablePolicy } from "../../shared/schemas/source-access.js"
+import type { DescriptionBatchRequest, DescriptionBatchResult, DescriptionTable } from "../../shared/schemas/source-descriptions.js"
 import { missingDescriptions } from "../datasources/ai-metadata.js"
 import type { DatasourceService } from "../datasources/service.js"
-import { DEFAULT_REQUEST_BODY_BYTES } from "../request-limits.js"
 import { ServiceError } from "../errors.js"
 import { aiFailure, cancellationFailure } from "./failure.js"
 import { defaultAssistantLimits, type AssistantLimits } from "./assistant-limits.js"
+import { checkedSlotValues, generatePrivate } from "./private-generation.js"
+import { rejectedInput, rejectionFeedback, parseToolInput } from "./validation-feedback.js"
 import { TurnBudget } from "./model-budget.js"
-import { DESCRIPTION_BATCH_SIZE, generatedDescriptionsSchema, type DescriptionCorrection, type DescriptionGenerator, type DescriptionTarget } from "./schemas/source-descriptions.js"
+import { DictionaryBatches, dictionaryCandidates, supportsMapping } from "./source-dictionary-batches.js"
+import type { DictionaryGenerator } from "./schemas/source-dictionary.js"
+import { DESCRIPTION_BATCH_SIZE, DESCRIPTION_TEXT_LIMIT, generatedDescriptionsSchema, type DescriptionGenerator, type DescriptionTarget, type GeneratedDescription } from "./schemas/source-descriptions.js"
 
 type Sources = Pick<DatasourceService, "describe" | "getPublic" | "isScopeCurrent" | "updateMetadata">
-type Model = { version: string; generate: DescriptionGenerator }
-
-function checkDescriptions(targets: DescriptionTarget[], output: unknown): Map<number, string> | DescriptionCorrection {
-    const parsed = generatedDescriptionsSchema.safeParse(output)
-    if (!parsed.success) {
-        const field = parsed.error.issues[0]?.path.at(-1)
-        return {
-            code: "invalid_response",
-            path: field === "text" ? "descriptions.text" : field === "index" ? "descriptions.index" : "descriptions",
-            reason: "通过 fill_descriptions 返回全部目标，每个编号一次，说明为 1 至 160 字的单行文本。",
-        }
-    }
-    const byIndex = new Map<number, string>()
-    const duplicate = new Set<number>()
-    for (const { index, text } of parsed.data.descriptions) {
-        if (byIndex.has(index)) duplicate.add(index)
-        byIndex.set(index, text)
-    }
-    const missing = targets.filter(t => !byIndex.has(t.index)).map(t => t.index)
-    if (missing.length || duplicate.size || byIndex.size !== targets.length) return {
-        code: "invalid_indices", path: "descriptions.index", missing,
-        duplicate: targets.filter(t => duplicate.has(t.index)).map(t => t.index),
-        reason: "编号与目标不一致。请完整重交本批，只用 targets 中的编号，每个编号一次。",
-    }
-    return byIndex
+type Model = { version: string; generate: DescriptionGenerator; dictionary?: DictionaryGenerator }
+type Options = Pick<DescriptionBatchRequest, "reanalyze" | "dictionaries"> & {
+    session?: string
+    dictionaryField?: string
 }
+type ColumnNote = DatasourcePreferences["tables"][number]["columns"][number]
+
+const emptyCounts = { fields: 0, tables: 0, analyzed: 0, sensitive: 0, uncertain: 0, autoEnabled: 0 }
 
 async function requestDescriptions(generate: DescriptionGenerator, targets: DescriptionTarget[], current: () => void,
     signal: AbortSignal, budget: TurnBudget) {
-    let correction: DescriptionCorrection | undefined
-    for (;;) {
-        current()
-        budget.begin({ targets, correction })
-        let output: unknown
-        try {
-            output = await generate(targets, signal, bytes => {
+    try {
+        return await generatePrivate("fill_descriptions", {
+            request(validation) {
                 current()
-                if (bytes > budget.limits.promptKiB * 1024) budget.stop("context")
-                budget.reserve(bytes)
-            }, correction)
-        } catch (error) {
-            if (!(error instanceof ServiceError && error.reason === "ai_invalid_response")) throw error
-        }
-        current()
-        const checked = checkDescriptions(targets, output)
-        if (checked instanceof Map) return checked
-        if (JSON.stringify(checked) !== JSON.stringify(correction)) budget.advanced()
-        if (budget.stalled() || !budget.correct()) throw new ServiceError("upstream_failure",
-            checked.code === "invalid_indices" ? "模型返回的说明编号重复、缺失或超出范围，本批未保存。" : "模型未按要求返回完整的单行说明，本批未保存。",
-            "ai_invalid_response")
-        correction = checked
+                budget.begin({ targets, validation })
+                return generate(targets, signal, bytes => {
+                    current()
+                    if (bytes > budget.limits.promptKiB * 1024) budget.stop("context")
+                    budget.reserve(bytes)
+                }, validation, { onTokens: usage => budget.tokens(usage), maxOutputTokens: budget.remainingOutputTokens })
+            },
+            validate(raw) {
+                const parsed = parseToolInput(generatedDescriptionsSchema, raw)
+                if (!parsed.success) throw rejectedInput(parsed.validation)
+                checkedSlotValues(targets.map(t => t.index),
+                    parsed.data.descriptions.map(({ index, text }) => [index, text.trim()]), "descriptions", "index", true)
+                for (const [position, entry] of parsed.data.descriptions.entries()) {
+                    if ((entry.analysis !== undefined) !== (targets[entry.index - 1]?.field !== undefined))
+                        throw rejectedInput([{ code: "invalid_type", path: ["descriptions", position, "analysis"],
+                            stage: "contract", reason: "字段必须填写分析，表说明不填写分析。" }])
+                }
+                return new Map(parsed.data.descriptions.map(entry => [entry.index, entry]))
+            },
+            recheck: current,
+        }, budget)
+    } catch (error) {
+        const issue = rejectionFeedback(error)?.[0]
+        if (!issue) throw error
+        throw new ServiceError("upstream_failure", "模型生成的说明未通过校验，本批未保存。" + issue.reason, "ai_invalid_response")
     }
 }
 
-function mergeDescriptions(preferences: DatasourcePreferences, targets: DescriptionTarget[], byIndex: Map<number, string>) {
+function prepareDescriptions(preferences: DatasourcePreferences, targets: DescriptionTarget[], reanalyze?: boolean) {
     const next = structuredClone(preferences)
     const tables = new Map(next.tables.map(table => [table.name, table]))
-    let fields = 0
+    const pending = new Map<DescriptionTarget, ColumnNote>()
     for (const target of targets) {
-        const description = byIndex.get(target.index)
-        if (!description) throw aiFailure("ai_invalid_response")
         let table = tables.get(target.table)
         if (!table) {
             table = { name: target.table, description: "", columns: [] }
@@ -80,37 +72,69 @@ function mergeDescriptions(preferences: DatasourcePreferences, targets: Descript
             next.tables.push(table)
         }
         if (target.field === undefined) {
-            table.description = description
-            table.origin = "ai"
+            pending.set(target, table)
         } else {
-            const column = table.columns.find(column => column.name === target.field)
-            if (column) {
-                column.description = description
-                column.origin = "ai"
-            } else table.columns.push({ name: target.field, description, origin: "ai" })
-            fields++
+            let column = table.columns.find(column => column.name === target.field)
+            if (!column) {
+                column = { name: target.field, description: "" }
+                table.columns.push(column)
+            }
+            pending.set(target, column)
         }
     }
     const result = datasourcePreferencesSchema.safeParse(next)
     if (!result.success) throw new ServiceError("invalid_input", "说明数量或标识符已超出数据源配置限制。")
-    // A generated configuration must remain editable through PUT /metadata.
-    if (Buffer.byteLength(JSON.stringify(result.data)) > DEFAULT_REQUEST_BODY_BYTES - 32 * 1024)
+    // Reserve the worst JSON encoding of this batch and room for a later manual edit before billing.
+    const batchBytes = pending.size * (3 * DESCRIPTION_TEXT_LIMIT * 6 + 128)
+    if (Buffer.byteLength(JSON.stringify(next)) + batchBytes > METADATA_REQUEST_BODY_BYTES - 32 * 1024)
         throw new ServiceError("invalid_input", "说明接近配置大小上限，已停止自动补全，保留手动编辑空间。")
-    return { next: result.data, fields }
+    return (byIndex: Map<number, GeneratedDescription>) => {
+        const counts = { ...emptyCounts }
+        for (const [target, note] of pending) {
+            const entry = byIndex.get(target.index)
+            if (!entry) throw aiFailure("ai_invalid_response")
+            if (!target.preserveDescription) {
+                note.description = entry.text.trim()
+                note.origin = "ai"
+                if (target.field === undefined) counts.tables++
+                else counts.fields++
+            }
+            if (target.field === undefined) continue
+            if (!entry.analysis) throw aiFailure("ai_invalid_response")
+            // Backfilling missing dictionary eligibility alone must not lift an
+            // existing restriction. Explicit reanalysis can revisit sensitivity.
+            const prior = note.analysis
+            const analysis = !reanalyze && prior && prior.sensitivity !== "normal" && entry.analysis.sensitivity === "normal"
+                ? { ...prior, dictionary: entry.analysis.dictionary } : entry.analysis
+            const { sensitivity } = analysis
+            const grant = fieldPolicy(tablePolicy(next.access, target.table), target.field)
+            if (grant?.permissionOrigin === "auto") {
+                grant.allowAiValues = autoAllowsAiValues(analysis)
+                if (grant.allowAiValues) counts.autoEnabled++
+            }
+            note.analysis = analysis
+            counts.analyzed++
+            if (sensitivity !== "normal") counts[sensitivity]++
+        }
+        return { next, counts }
+    }
 }
 
 export class SourceDescriptions {
     readonly #active = new Set<string>()
+    readonly #cursorKey = randomBytes(32)
+    readonly #dictionaries = new DictionaryBatches()
     constructor(private readonly sources: Sources, private readonly model: () => Model,
         private readonly limits: AssistantLimits = defaultAssistantLimits) {}
 
-    async fill(id: string, cursor: string | undefined, assertSession: () => void, request: AbortSignal, table?: DescriptionTable): Promise<DescriptionBatchResult> {
+    async fill(id: string, cursor: string | undefined, assertSession: () => void, request: AbortSignal,
+        table?: DescriptionTable, options: Options = {}): Promise<DescriptionBatchResult> {
         if (this.#active.has(id)) throw new ServiceError("conflict", "该数据源正在补全说明，请稍后刷新。")
         if (this.#active.size >= 3) throw new ServiceError("rate_limited", "正在处理其他数据源，请稍后再试。")
         this.#active.add(id)
         const signal = AbortSignal.any([request, AbortSignal.timeout(this.limits.timeoutSeconds * 1000)])
         try {
-            return await this.batch(id, cursor, assertSession, signal, table)
+            return await this.batch(id, cursor, assertSession, signal, table, options)
         } catch (error) {
             if (signal.aborted) throw cancellationFailure(signal)
             throw error
@@ -119,11 +143,13 @@ export class SourceDescriptions {
         }
     }
 
-    private async batch(id: string, cursor: string | undefined, assertSession: () => void, signal: AbortSignal, table?: DescriptionTable) {
+    private async batch(id: string, cursor: string | undefined, assertSession: () => void, signal: AbortSignal,
+        table: DescriptionTable | undefined, options: Options) {
         assertSession()
         const source = this.sources.getPublic(id)
         if (!source) throw new ServiceError("not_found", "数据源不存在，请刷新列表。")
         if (isApiEngine(source.engine)) throw new ServiceError("invalid_input", "接口说明请在数据源的接口配置中编辑。")
+        if (options.dictionaryField !== undefined && !table) throw aiFailure("ai_source_scope_changed")
         const schema = await this.sources.describe(id, signal)
         const { preferences, fileRevision, warnings } = schema
         if (warnings.some(w => w.code === "details_unavailable"))
@@ -131,30 +157,59 @@ export class SourceDescriptions {
         const partialSchema = warnings.some(w => w.code === "tables_truncated" || w.code === "columns_truncated")
         if (table && !cursor && (table.revision !== preferences.revision || table.fileRevision !== fileRevision))
             throw aiFailure("ai_source_scope_changed")
-        const { total, targets, structure, eligible } = missingDescriptions(schema, id, source.engine, DESCRIPTION_BATCH_SIZE, table?.name)
-        if (table && !eligible) throw new ServiceError("forbidden", "本表没有已授权、可读且未脱敏的字段，请核对 AI 范围和权限。")
-        if (!total && cursor) throw aiFailure("ai_source_scope_changed")
-        if (!total) return { tables: 0, fields: 0, remaining: 0, partialSchema }
-        const { generate, version } = this.model()
-        const stamp = (revision: number) => createHash("sha256")
-            .update(JSON.stringify([id, revision, fileRevision, structure, version, table?.name])).digest("hex")
-        if (cursor && cursor !== stamp(preferences.revision)) throw aiFailure("ai_source_scope_changed")
+        const offset = cursor ? Number(cursor.split(":")[0]) : 0
+        const page = (latest: DatasourceSchema) => {
+            const result = missingDescriptions(latest, id, source.engine, DESCRIPTION_BATCH_SIZE, table?.name, options.reanalyze, offset)
+            const { targets } = result
+            while (targets.length > 1 && Buffer.byteLength(JSON.stringify(targets)) > this.limits.promptKiB * 1024 - 4096)
+                targets.pop()
+            return result
+        }
+        const { total, targets, structure, eligible } = page(schema)
+        if (table && !eligible) throw new ServiceError("forbidden", "本表没有可读字段，请核对字段权限。")
+        if (!total && cursor && !options.dictionaries) throw aiFailure("ai_source_scope_changed")
+        const candidates = (notes: DatasourcePreferences) => dictionaryCandidates(schema, notes, table?.name, options.dictionaryField)
+        const pending = !total && !options.dictionaries ? candidates(preferences) : undefined
+        if (pending && !pending.length) return { ...emptyCounts, remaining: 0, partialSchema }
+        const merge = total && !options.dictionaries ? prepareDescriptions(preferences, targets, options.reanalyze) : undefined
+        const { generate, version, dictionary } = this.model()
+        const stamp = (revision: number, skipped: number) => skipped + ":" + createHmac("sha256", this.#cursorKey)
+            .update(JSON.stringify([id, revision, fileRevision, structure, version, table?.name,
+                table?.revision, table?.fileRevision, !!options.reanalyze, options.session, options.dictionaryField, skipped])).digest("hex")
         const current = () => {
             signal.throwIfAborted()
             assertSession()
             if (!this.sources.isScopeCurrent(id, preferences.revision, fileRevision)) throw aiFailure("ai_source_scope_changed")
             if (this.model().version !== version) throw new ServiceError("conflict", "默认模型已更改，请重新开始补全。")
         }
+        if (options.dictionaries) {
+            if (!dictionary || !supportsMapping(this.sources)) throw aiFailure("ai_source_scope_changed")
+            const target = { id, engine: source.engine, metadataRevision: preferences.revision, fileRevision, structure }
+            const batch = await this.#dictionaries.next(this.sources, target, stamp(preferences.revision, 0),
+                cursor, dictionary, signal, current)
+            return { ...emptyCounts, ...batch, partialSchema }
+        }
+        if (cursor && cursor !== stamp(preferences.revision, offset)) throw aiFailure("ai_source_scope_changed")
+        const issue = (saved: DatasourcePreferences) => {
+            if (!dictionary || !supportsMapping(this.sources)) return
+            const items = pending ?? candidates(saved)
+            const rotation = createHmac("sha256", this.#cursorKey).update(JSON.stringify([
+                id, options.session, table?.name, options.dictionaryField, structure, fileRevision,
+            ])).digest("hex")
+            if (items.length) return this.#dictionaries.start(id, stamp(saved.revision, 0), rotation, items, this.limits)
+        }
+        if (!merge) return { ...emptyCounts, remaining: 0, partialSchema, ...issue(preferences) }
         const descriptions = await requestDescriptions(generate, targets, current, signal, new TurnBudget(this.limits))
-        const { next, fields } = mergeDescriptions(preferences, targets, descriptions)
+        const { next, counts } = merge(descriptions)
         const saved = await this.sources.updateMetadata(id, next, current, latest => {
             // Database comments can change independently of the stored metadata revision.
-            const check = missingDescriptions(latest, id, source.engine, DESCRIPTION_BATCH_SIZE, table?.name)
+            const check = page(latest)
             if (latest.warnings.some(w => w.code === "details_unavailable") || check.structure !== structure ||
                 JSON.stringify(check.targets) !== JSON.stringify(targets))
                 throw aiFailure("ai_source_scope_changed")
-        })
+        }, "analysis")
         const remaining = total - targets.length
-        return { fields, tables: targets.length - fields, remaining, partialSchema, ...(remaining ? { cursor: stamp(saved.revision) } : {}) }
+        const skipped = options.reanalyze ? offset + counts.analyzed : 0
+        return { ...counts, remaining, partialSchema, ...(remaining ? { cursor: stamp(saved.revision, skipped) } : issue(saved)) }
     }
 }

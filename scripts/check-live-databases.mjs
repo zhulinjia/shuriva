@@ -10,12 +10,13 @@ import { createStorage } from "../dist-server/server/storage.js"
 import { datasourceInputSchema } from "../dist-server/shared/schemas/datasource.js"
 import { workspaceDocumentSchema } from "../dist-server/shared/schemas/workspace.js"
 import { rotateTemporaryReader, startMysql, startPostgres, temporaryDirectory } from "./temporary-databases.mjs"
+import { grantFixture, readFixture } from "./live-fixtures.mjs"
 import { verifyFieldControls } from "./verify-field-controls.mjs"
 import { verifyTableExports } from "./verify-table-exports.mjs"
 
 const fields = ["id", "origin", "label"]
 const label = "O'Hara!_%"
-const unavailable = { code: "invalid_input", reason: "workspace_field_unavailable" }
+const unavailable = { code: "invalid_input", reason: "workspace_invalid_params" }
 
 async function prepare(sources, engine, { admin, config }) {
     const postgres = engine === "postgresql"
@@ -42,12 +43,17 @@ async function prepare(sources, engine, { admin, config }) {
     }
 
     const source = await sources.create(datasourceInputSchema.parse({ engine, name: engine, config }))
-    const { tables, warnings } = await sources.describe(source.id)
+    const { tables, warnings, preferences } = await sources.describe(source.id)
     assert.deepEqual(warnings, [])
     assert.deepEqual(tables.map(({ name }) => name), ["records"])
     assert.deepEqual(tables[0].columns.map(({ name }) => name), fields)
     assert.equal(tables[0].columns[0].primaryKeyPosition, 1)
-    await assert.rejects(sources.execute({ id: engine, datasourceId: source.id, table: "restricted_records", fields: ["id"] }), unavailable)
+    assert.equal(preferences.revision, 0)
+    assert.deepEqual(preferences.access, { version: 3, tables: [
+        { name: "records", columns: fields.map(name => ({ name, allowAiValues: false, permissionOrigin: "auto" })) },
+    ] })
+    const deniedQuery = readFixture({ id: engine, datasourceId: source.id, table: "restricted_records", fields: ["id"], sql: "SELECT id FROM restricted_records" })
+    await assert.rejects(sources.execute(deniedQuery), unavailable)
     console.log(engine, "allowed schema and primary key verified, reads of restricted table and INSERT denied")
     return source
 }
@@ -80,9 +86,9 @@ function documentFor(sources) {
     return workspaceDocumentSchema.parse({
         version: 2,
         title: "Live databases",
-        queries: sources.map(({ id, engine }) => ({
+        queries: sources.map(({ id, engine }) => readFixture({
             id: engine, datasourceId: id, table: "records", fields, limit: 2,
-            filters: [{ field: "id", operator: "gt", value: 0 }],
+            sql: "SELECT id, origin, label FROM records WHERE id > 0", identity: "id",
         })),
         components: sources.flatMap(({ engine }) => [
             {
@@ -119,11 +125,11 @@ async function verify(read, origin, ids) {
 }
 
 async function verifyDistinct(sources, { engine, id }, signal) {
-    const query = {
-        id: "unique", datasourceId: id, table: "records", fields: ["origin", "label"], distinct: true, limit: 1,
-        filters: [{ field: "id", operator: "lt", value: 5 }, { field: "origin", operator: "eq", value: engine }],
-        orderBy: { field: "label", direction: "asc" },
-    }
+    const query = readFixture({
+        id: "unique", datasourceId: id, table: "records", fields: ["origin", "label"], limit: 1,
+        sql: "SELECT DISTINCT origin, label FROM records WHERE id < 5 AND origin = :source ORDER BY label", parameters: { source: engine },
+    })
+    await sources.prepareRead(query, signal)
     const options = { pageInfo: true, signal }
     const first = await sources.execute(query, "rows", options)
     const next = await sources.execute({ ...query, offset: 1 }, "rows", options)
@@ -152,26 +158,25 @@ async function verifyAggregates(sources, { id, engine }, { admin }, signal) {
             ? `GRANT SELECT ON ${table} TO reader`
             : `GRANT SELECT ON acceptance.${table} TO 'reader'@'127.0.0.1'`)
     }
+    await grantFixture(sources, id, ["records", "sales", "units"])
     const schema = await sources.describe(id, signal)
     const metadata = buildAiMetadata(schema, schema.preferences, engine, id)
     const relation = metadata.relations.find(({ fromTable }) => fromTable === "sales")
     assert.ok(relation?.id, "the live primary-key relation must be visible")
-    const query = {
+    const query = readFixture({
         id: "grouped", datasourceId: id, table: "sales", fields: ["day", "area", "total", "events"], limit: 1,
-        lookup: { relationId: relation.id, fields: [{ field: "region", as: "area" }] },
-        filters: [{ field: "area", operator: "eq", value: "East" }],
-        timeBucket: { unit: "day", field: "happened_at", as: "day" },
-        groupBy: ["day", "area"],
-        aggregates: [{ fn: "sum", field: "amount", as: "total" }, { fn: "count", field: "id", as: "events" }],
-        having: [{ field: "total", operator: "gte", value: 30 }],
-        orderBy: { field: "total", direction: "desc" },
-    }
-    const matches = await sources.execute({
-        id: "matched", datasourceId: id, table: "sales", fields: ["id", "area"], limit: 2,
-        lookup: query.lookup, filters: [{ field: "id", operator: "gte", value: 5 }],
-        orderBy: { field: "id", direction: "asc" },
-    }, "rows", { signal })
-    assert.deepEqual(matches.map((row) => [row.area, row.__shuriva_lookup_matched]), [[null, 0], ["East", 1]])
+        sql: `SELECT DATE(s.happened_at) AS day, u.region AS area, SUM(s.amount) AS total, COUNT(s.id) AS events
+            FROM sales s LEFT JOIN units u ON s.unit_id = u.id WHERE u.region = :area
+            GROUP BY DATE(s.happened_at), u.region HAVING SUM(s.amount) >= 30 ORDER BY total DESC, day ASC`,
+        parameters: { area: "East" },
+    })
+    await sources.prepareRead(query, signal)
+    const matches = await sources.execute(readFixture({
+        id: "matched", datasourceId: id, table: "sales", fields: ["id", "area", "matched"], limit: 2,
+        sql: `SELECT s.id, u.region AS area, CASE WHEN u.id IS NULL THEN 0 ELSE 1 END AS matched
+            FROM sales s LEFT JOIN units u ON s.unit_id = u.id WHERE s.id >= 5 ORDER BY s.id ASC`,
+    }), "rows", { signal })
+    assert.deepEqual(matches.map((row) => [row.area, Number(row.matched)]), [[null, 0], ["East", 1]])
     const page = await sources.execute(query, "rows", { signal, pageInfo: true })
     assert.deepEqual(page.map(({ day, area, total, events }) => [day, area, Number(total), Number(events)]), [
         ["2026-01-01", "East", 30, 2], ["2026-01-02", "East", 30, 1],
@@ -187,16 +192,15 @@ async function verifyRelatedRows(sources, { id, engine }, admin, tables, relatio
     assert.ok(mapping)
     const parent = {
         relationId, mappingFingerprint: mapping.mappingFingerprint, key: 1,
-        query: {
-            id: "units", datasourceId: id, table: "units", fields: ["id", "region"],
-            filters: [{ field: "region", operator: "eq", value: "East" }],
-        },
+        query: readFixture({
+            id: "units", datasourceId: id, table: "units", fields: ["id", "region"], identity: "id",
+            sql: "SELECT id, region FROM units WHERE region = :area", parameters: { area: "East" },
+        }),
     }
-    const child = {
-        id: "sales", datasourceId: id, table: "sales", fields: ["id", "amount"],
-        filters: [{ field: "amount", operator: "gte", value: 10 }],
-        orderBy: { field: "happened_at", direction: "desc" }, limit: 2,
-    }
+    const child = readFixture({
+        id: "sales", datasourceId: id, table: "sales", fields: ["id", "amount", "unit_id", "happened_at"], identity: "id", limit: 2,
+        sql: "SELECT id, amount, unit_id, happened_at FROM sales WHERE amount >= 10 ORDER BY happened_at DESC, id DESC",
+    })
     const read = (constraint, offset = 0) => sources.execute({ ...child, offset }, "rows", {
         parent: constraint, pageInfo: true, signal,
     })
@@ -210,11 +214,11 @@ async function verifyRelatedRows(sources, { id, engine }, admin, tables, relatio
     await admin.query(engine === "postgresql"
         ? "REVOKE SELECT ON units FROM reader"
         : "REVOKE SELECT ON acceptance.units FROM 'reader'@'127.0.0.1'")
-    await assert.rejects(read(parent), { reason: "workspace_relation_unavailable" })
+    await assert.rejects(read(parent), { code: "forbidden" })
     console.log(engine, "related rows respect both filters, parent key, order, pagination, mapping and revoked parent access")
 }
 
-async function verifyTableRuntime(workspaces, source, admin, signal) {
+async function verifyTableRuntime(sources, workspaces, source, admin, signal) {
     const { id, engine } = source
     await admin.query("CREATE TABLE precise_events (id INTEGER PRIMARY KEY, stamp TIMESTAMP(6), amount DECIMAL(22,6), code BIGINT, label VARCHAR(20))")
     await admin.query(`INSERT INTO precise_events VALUES
@@ -225,10 +229,11 @@ async function verifyTableRuntime(workspaces, source, admin, signal) {
         (5, NULL, NULL, NULL, 'sale%')`)
     await admin.query(engine === "postgresql" ? "GRANT SELECT ON precise_events TO reader"
         : "GRANT SELECT ON acceptance.precise_events TO 'reader'@'127.0.0.1'")
+    await grantFixture(sources, id, ["records", "precise_events"])
     const saved = await workspaces.create(workspaceDocumentSchema.parse({
         version: 2, title: "Table runtime",
-        queries: [{ id: "q", datasourceId: id, table: "precise_events", fields: ["id", "stamp", "amount", "code", "label"],
-            filters: [{ field: "id", operator: "lt", value: 5 }], limit: 1 }],
+        queries: [readFixture({ id: "q", datasourceId: id, table: "precise_events", fields: ["id", "stamp", "amount", "code", "label"],
+            sql: "SELECT id, stamp, amount, code, label FROM precise_events WHERE id < 5", identity: "id", limit: 1 })],
         components: [{ id: "t", title: "Events", type: "table", queryId: "q" }],
     }))
     const search = { fields: ["label"], value: "%" }
@@ -280,7 +285,7 @@ async function check() {
             controller.signal.throwIfAborted()
             const server = await start(resources, root, bin)
             const source = await prepare(sources, engine, server)
-            await verifyTableRuntime(workspaces, source, server.admin, controller.signal)
+            await verifyTableRuntime(sources, workspaces, source, server.admin, controller.signal)
             await verifyFieldControls(sources, workspaces, source, server.admin, controller.signal)
         }
         return
@@ -303,8 +308,8 @@ async function check() {
     await verifyDistinct(sources, b, controller.signal)
     await verifyAggregates(sources, a, postgres, controller.signal)
     await verifyAggregates(sources, b, mysqlServer, controller.signal)
-    await verifyTableRuntime(workspaces, a, postgres.admin, controller.signal)
-    await verifyTableRuntime(workspaces, b, mysqlServer.admin, controller.signal)
+    await verifyTableRuntime(sources, workspaces, a, postgres.admin, controller.signal)
+    await verifyTableRuntime(sources, workspaces, b, mysqlServer.admin, controller.signal)
     await verifyFieldControls(sources, workspaces, a, postgres.admin, controller.signal)
     await verifyFieldControls(sources, workspaces, b, mysqlServer.admin, controller.signal)
     async function read(component, params) {
@@ -319,7 +324,7 @@ async function check() {
     controller.signal.throwIfAborted()
     await postgres.admin.query("REVOKE SELECT ON records FROM reader")
     const [, isolated] = await Promise.all([
-        assert.rejects(read("table_postgresql"), unavailable),
+        assert.rejects(read("table_postgresql"), { code: "forbidden" }),
         read("count_mysql"),
     ])
     assert.deepEqual(isolated, { rows: [{ count: 6 }] })

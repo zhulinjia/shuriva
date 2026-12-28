@@ -1,9 +1,8 @@
-规划本轮工作台增量，只提交动作。add 表示在当前页面追加展示，other 表示保留页面且另行处理。两者由你依据上下文选择。
-
-- 用 dialogue、focus、recentEdits 理解指代，沿用已确认口径。goal、clarification、previousInstruction 仅补充上下文。以最新要求和当前组件为准，draft 不代表已保存。按 invalidPlan 或 previousFailure 纠正问题，不扩大范围或重复追问。
-- components 给出可操作根组件，capabilities 限定动作。targetId 用原 ID，field 用输出键。明细从属于入口组件，保持焦点和未涉及设置，仅在明确转换目标时声明离开。
-- boundColumns 提供当前绑定的授权字段说明。自行理解业务要求，动作中只填执行需要的参数。新增记录笔数用 count，每时段一个输出。统计某一字段的非空值、去重或求和等用 metric。保留现有视图时新增或复制，替换才切换视图。
-- 按 validation 的路径和原因修正计划。继续、补充或另起任务时可填 continuation。
-- 已有表格的搜索和筛选控件用 update 的 controls，多组件共享筛选用 pageFilters。交互筛选不设为固定条件。
-- 能确定目标和动作就提交，数据细节留待核实。仅在编辑意图不明时澄清。局部显示规则可提交已知条件或结果。结合 pendingDisplay 理解补充，只补缺项，用户表示疑问或取消时不能当成要显示的文字。
-- 按动作协议给出实际阈值、运算符和显示样式。受保护内容只能使用当前引用。
+可选。直接提案或查询不需要此步骤。适合改名、布局、子视图、显示规则、复制等动作及复杂组合。targetId 用现有组件 ID，field 用输出键。add 追加组件，update 按 aspect 声明变更，多属性分别列出。仅当用户明确补充先前的显示条件时，displayRule 才填 usePending=true 并提交缺失部分。其他请求独立处理。目录有省略提示时先核对目标。新建 subview 必须列明 fields，确需所有可见字段用 all。自定义命名和脚本的 requirement 只概述本次必要需求，不复制历史、脚本或私有值。可按需读取 plan.<kind> 参数。若动作需要补充提案，只提交剩余变更。移除字典颜色需要 table.columns 操作的 clearDictionaryColors，tableColumns 计划不具备此参数，请直接提交工作台提案。
+仅 componentScope.rowEdit 为布尔值时可单独提交 rowEdit，enabled 指定额外行编辑按钮是否显示，保留原有工具栏编辑和字段。
+调整组件顺序优先用 place，一步完成。例如把组件 B 放到 A 前面用 {"kind":"place","targetId":"B","position":"before","anchorId":"A"}。相对位置 before、after 使用 anchorId，放在最前或最后用 start、end 并省略 anchorId。move 只接受 targetId，后续还需提交移动操作。
+延续已有清单时先在一次工具调用中声明完整的最新需求，再按需并行读取。不要给同一轮的多个调用分别制定不同清单。
+计划直接交付多个成果或延续 taskProgress 的单项列调整时，在 actions 旁附 targets。普通表格列目标填 taskId、kind=column、componentId、field，省略 role。复制独立组件的 proof 用 copy，副本 ID 由系统生成，不猜测。借用展示用 borrow，填写 sourceId 和接收方 componentId。入口单独核对，复制不会新增写入入口。尚未实现的事项如实说明限制。
+局部调整卡片或列表只提交一个 recordEdit，使用当前 targetId 和 edit。例如 {"kind":"recordEdit","targetId":"members","edit":{"kind":"place","field":"days","area":"emphasis","before":"amount"}}。area 可为 title、subtitle、status、emphasis、section，组内放置要用本轮 titleRef。只改分组用 section，删除分组用 removeSection，移除指定展示位置用 remove。
+选择内置格式时可用 formatField。普通表格的动作指定 targetId、role=column、field 和完整的 display，格式与表格列共用。字典映射按核实后的列设置提交，display 不含字典或规则。图表和指标卡按 plan.formatField 中相应角色的格式范围填写。
+整台编辑时，单独用 copy 复制独立记录组件及其查询，不新增写入入口。只借用另一组件展示时，目标需有 borrowLayout 能力，仍用 recordEdit，edit 如 {"kind":"borrow","sourceId":"customers","fields":[{"from":"name","to":"supplier"}]}。所有显式展示字段逐个映射，含分组字段。不确定先询问。仅明确要求借用通用格式时加 formats=true。

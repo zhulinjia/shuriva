@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util"
 import { notePreviewSchema, type NotePrepare, type NoteExecute } from "../../shared/schemas/note-action.js"
+import type { SourceAccess } from "../../shared/schemas/source-access.js"
 import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
 import type { NoteDriver, NoteTarget } from "../datasources/note-contracts.js"
 import { ServiceError } from "../errors.js"
@@ -13,7 +14,8 @@ type Dependencies = {
     ledger: NoteLedger
     driver: NoteDriver
     workspace(id: string): StoredWorkspace
-    restricted?(id: string, table: string): boolean
+    access(id: string): SourceAccess
+    assertTarget(id: string, revision: number, component: string, field: string, key: number): Promise<void>
 }
 
 async function inspect(driver: NoteDriver, target: NoteTarget, key: number) {
@@ -37,13 +39,13 @@ export class NoteService {
         const document = saved.document
         const binding = document.actions?.find((item) => item.id === actionId)
         if (binding?.operation !== "support.note.update") denied()
-        const { target, policy: stamp } = policy.authorize(triggerQuery(document, binding), binding)
-        if (this.deps.restricted?.(target.source.id, target.table)) denied()
-        return { target, stamp, driver, ledger }
+        const query = triggerQuery(document, binding)
+        const { target, stamp } = policy.authorize(query, binding, this.deps.access(query.datasourceId))
+        return { target, stamp, driver, ledger, component: binding.trigger.componentId }
     }
 
     private request(location: Location, body: NotePrepare, caller: ActionCaller) {
-        const { target, stamp, driver, ledger } = this.resolve(location, body.revision, caller)
+        const { target, stamp, driver, ledger, component } = this.resolve(location, body.revision, caller)
         const input = {
             workspaceId: location.id, actionId: location.actionId, revision: body.revision,
             key: body.key, note: body.note, idempotencyKey: body.idempotencyKey, session: caller.session,
@@ -52,11 +54,16 @@ export class NoteService {
         const assertCurrent = () => {
             if (this.resolve(location, body.revision, caller).stamp !== stamp) denied()
         }
-        return { target, driver, ledger, input, assertCurrent }
+        const assertTarget = async () => {
+            await this.deps!.assertTarget(location.id, body.revision, component, target.keyField, body.key)
+            assertCurrent()
+        }
+        return { target, driver, ledger, input, assertCurrent, assertTarget }
     }
 
     async prepare(location: Location, body: NotePrepare, caller: ActionCaller) {
-        const { target, driver, ledger, input, assertCurrent } = this.request(location, body, caller)
+        const { target, driver, ledger, input, assertCurrent, assertTarget } = this.request(location, body, caller)
+        await assertTarget()
         const snapshot = await inspect(driver, target, body.key)
         assertCurrent()
         if (snapshot.before === body.note) throw new ServiceError("invalid_input", "备注没有变化，请修改后再预检。")
@@ -73,7 +80,7 @@ export class NoteService {
     }
 
     async execute(location: Location, body: NoteExecute, caller: ActionCaller) {
-        const { target, driver, ledger, input, assertCurrent } = this.request(location, body, caller)
+        const { target, driver, ledger, input, assertCurrent, assertTarget } = this.request(location, body, caller)
         const claim = ledger.claim(input, body.confirmation)
         if (!claim.dispatch) {
             if (caller.progress) caller.progress.dispatched = ["dispatching", "unknown", "succeeded"].includes(claim.status.state)
@@ -82,6 +89,7 @@ export class NoteService {
         let outcome: "succeeded" | "failed" | "unknown" = "failed"
         try {
             // Recheck the reader independently. The writer also locks and verifies the same snapshot.
+            await assertTarget()
             const current = await inspect(driver, target, body.key)
             assertCurrent()
             if (isDeepStrictEqual(current, claim.snapshot)) {
@@ -103,10 +111,13 @@ export class NoteService {
         try {
             const row = this.deps.ledger.get(executionId)
             const location = { id: row.workspaceId, actionId: row.actionId }
-            const { target, driver, stamp } = this.resolve(location, row.revision, caller)
-            if (stamp !== row.policy || target.source.id !== row.sourceId) denied()
+            const { target, driver, component, stamp } = this.resolve(location, row.revision, caller)
+            if (stamp !== row.policy || target.source.id !== row.sourceId ||
+                target.resourceId !== row.resourceId || target.table !== row.table) denied()
+            await this.deps.assertTarget(location.id, row.revision, component, target.keyField, row.key)
+            if (this.resolve(location, row.revision, caller).stamp !== stamp) denied()
             await inspect(driver, target, row.key)
-            this.resolve(location, row.revision, caller)
+            if (this.resolve(location, row.revision, caller).stamp !== stamp) denied()
             return this.deps.ledger.get(executionId).status
         } catch {
             caller.assertCurrent()

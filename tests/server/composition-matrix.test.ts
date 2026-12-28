@@ -1,27 +1,35 @@
+import { testAccess } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { checkDraft } from "../../server/ai/draft-validation.js"
-import { preflightEdit } from "../../server/ai/edit-preflight.js"
+import { preflightEdit } from "../../server/workspaces/editing/edit-preflight.js"
 import { matchesPlan } from "../../server/ai/edit-result.js"
-import { compileComposition } from "../../server/ai/presentation-plan.js"
-import { editPlanSchema, type EditPlan } from "../../server/ai/schemas/edit-plan.js"
-import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { compileComposition } from "../../server/workspaces/editing/presentation-plan.js"
+import { editPlanSchema, type EditPlan } from "../../server/workspaces/editing/schemas/edit-plan.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { redactFilters } from "../../server/ai/workspace-filter-values.js"
 import { workspaceOperationsSchema } from "../../server/workspaces/editing/schemas/operations.js"
 import { validateWorkspaceBindings } from "../../server/workspaces/runtime-validation.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const datasourceId = randomUUID()
-const tables = [{ name: "orders", columns: [
-    { name: "id", type: "INTEGER", primaryKeyPosition: 1 },
+const tables = [{ name: "orders", kind: "table" as const, columns: [
+    { name: "id", type: "INTEGER", primaryKeyPosition: 1, nullable: false },
     { name: "region", type: "TEXT" }, { name: "amount", type: "INTEGER" },
 ] }]
-const sources = new Map([[datasourceId, { engine: "sqlite" as const, tables, primaryKeyTables: tables }]])
-const rows = { datasourceId, id: "rows", table: "orders", fields: ["id", "region", "amount"] }
+const sources = new Map([[datasourceId, { engine: "sqlite" as const, tables, access:testAccess(tables), primaryKeyTables: tables }]])
+const rows = {
+    datasourceId,
+    id: "rows",
+    table: "orders",
+    fields: ["id", "region", "amount"],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT id, region, amount FROM orders",identity:"id",
+}
 const grouped = {
-    ...rows, id: "grouped", fields: ["region", "total", "orders"], groupBy: ["region"],
-    aggregates: [{ fn: "sum", field: "amount", as: "total" }, { fn: "count", field: "id", as: "orders" }],
+    ...rows, id: "grouped", fields: ["region", "total", "orders"], identity:undefined,sql:"SELECT region, SUM(amount) AS total, COUNT(id) AS orders FROM orders GROUP BY region",
+    annotations: { dimensions:["region"],measures: [{ fn: "sum", field: "amount", as: "total" }, { fn: "count", field: "id", as: "orders" }] },
 }
 const chart = {
     id: "chart", type: "chart", title: "地区销售", queryId: grouped.id,
@@ -45,7 +53,7 @@ const matrix: Record<string, Partial<Record<Aspect, object>>> = {
     table: {
         pageFilters, presentation: panel,
         recordView: { recordView: { kind: "cards", titleField: "region" } },
-        form: { form: { keyField: "id", operations: ["update"], fields: [{ field: "region" }] } },
+        form: { form: { keyField: "id", operations: ["update"], updateEntry: "toolbar", fields: [{ field: "region" }] } },
         controls: { controls: [{ ...region, id: "localRegion" }] },
         columns: { columns: [{ field: "amount", label: "金额" }] },
     },
@@ -73,7 +81,7 @@ function replay(before: typeof original, plan: EditPlan, operations: object[], e
     const protectedDraft = redactFilters(before)
     const edit = prepareWorkspaceEdit(protectedDraft.current, { operations }, false, plan)
     assert.ok(edit, "Unable to compile " + JSON.stringify(operations))
-    const checked = checkDraft(edit.document, protectedDraft, sources, { instruction: "订单金额 amount > 0" },
+    const checked = checkDraft(edit.document, protectedDraft, sources, {},
         undefined, edit.target)
     assert.ok("document" in checked, "issues" in checked ? JSON.stringify(checked.issues) : "")
     const result = checked.document

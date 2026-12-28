@@ -12,7 +12,13 @@ type SqlDialect = {
     textType: "TEXT" | "CHAR"
     selectHint: string
     tieBreakers: (expression: string) => string[]
+    page: (count: number, offset?: number) => string
     timeBucket: (expression: string, unit: ChartTimeUnit) => string
+}
+
+// Both the parsed SELECT and its outer result window supply validated row counts.
+function limitOffset(count: number, offset?: number) {
+    return "LIMIT " + count + (offset === undefined ? "" : " OFFSET " + offset)
 }
 
 function quoteStandard(name: string) {
@@ -39,6 +45,7 @@ const sqlite: SqlDialect = {
     textType: "TEXT",
     selectHint: "",
     tieBreakers: (field) => [`typeof(${field})`, `CAST(${field} AS BLOB)`],
+    page: limitOffset,
     timeBucket(source, unit) {
         // Only an explicit zone represents an instant. A local wall date must not shift.
         const field = `(CASE WHEN ${sqliteHasZone(source)} THEN shuriva_local_time(UNIXEPOCH(${source})) ELSE ${source} END)`
@@ -71,6 +78,7 @@ const dialects = {
         textType: "TEXT",
         selectHint: "",
         tieBreakers: (field) => [`CAST(${field} AS TEXT) COLLATE "C"`],
+        page: limitOffset,
         timeBucket(field, unit) {
             if (unit === "day") return `CAST(${field} AS DATE)`
             // Use the session's calendar for timestamptz. A timestamp without a zone keeps its own wall time.
@@ -91,6 +99,7 @@ const dialects = {
         textType: "CHAR",
         selectHint: " /*+ MAX_EXECUTION_TIME(5000) */",
         tieBreakers: (field) => [`CAST(${field} AS BINARY)`],
+        page: limitOffset,
         timeBucket(field, unit) {
             if (isClockUnit(unit)) {
                 const { part, step, prefix, suffix, mysql } = clockPart(unit)

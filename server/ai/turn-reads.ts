@@ -1,212 +1,281 @@
-import { rejectedInput, schemaFeedback } from "./validation-feedback.js"
-import type { Turn } from "./turn-loop.js"
-import type { AssistantBlock, EvidenceBlock } from "../../shared/schemas/assistant-turn.js"
-import type { ModelStep } from "./schemas/model-output.js"
-import { aiFailure } from "./failure.js"
+import { rejectedInput, parseToolInput, rejectionFeedback } from "./validation-feedback.js"
+import { modelToolSchema } from "../../shared/schemas/assistant-trace.js"
+import { listCapabilitiesInputSchema } from "./schemas/capability-contracts.js"
+import { taskProgressPageSchema } from "./schemas/task-progress-page.js"
+import { directoryTools, isDirectoryRead } from "./tools/directory-tools.js"
+import type { Call } from "./turn-state.js"
+import type { TurnBudget } from "./model-budget.js"
+import type { EvidenceBlock } from "../../shared/schemas/assistant-turn.js"
 import {
-    describeDatasetInputSchema, listApiActionsInputSchema, listCapabilitiesInputSchema, listDatasetsInputSchema, ruleLookupSchema, workspaceDescriptionSchema,
+    describeDatasetInputSchema, historyLookupSchema, listApiActionsInputSchema, workspaceDescriptionSchema,
 } from "./schemas/workspace-tool-input.js"
 
-const readTools = ["list_api_actions", "describe_workspace", "describe_dataset", "list_datasets", "list_workspace_capabilities", "get_business_rules"] as const
-type ReadTool = typeof readTools[number]
+const historyTools = {
+    search_conversation: "parallel", read_conversation: "parallel",
+    get_previous_attempts: "parallel", get_workspace_changes: "parallel",
+} as const
+export function historyItems(tool: string, data: unknown) {
+    if (!Object.hasOwn(historyTools, tool) || !data || typeof data !== "object" ||
+        !("items" in data) || !Array.isArray(data.items)) return
+    return data.items as unknown[]
+}
+
+// A read can require its own step without losing lookup, reuse or paging.
+const readTools = {
+    ...historyTools,
+    list_api_actions: "parallel", describe_workspace: "parallel", describe_dataset: "parallel",
+    list_workspace_capabilities: "parallel",
+    read_task_progress: "parallel", read_workspace_rules: "parallel",
+} satisfies Record<string, "parallel" | "single">
+type ReadTool = keyof typeof readTools | keyof typeof directoryTools
 
 export function isReadTool(tool: string): tool is ReadTool {
-    return readTools.some(name => name === tool)
+    return Object.hasOwn(readTools, tool) || isDirectoryRead(tool)
 }
-type Read = { tool: ReadTool; key: string; search?: boolean; sourceId?: string }
-type Reference = { tool: ReadTool; ref: string }
-type VerifiedRead = Reference & { evidence?: EvidenceBlock }
 
-export type ReadDecision = Reference & { action: "reuse" | "clarify" | "stalled" }
+export function canBatchRead(tool: string) {
+    if (!isReadTool(tool)) return false
+    return (isDirectoryRead(tool) ? directoryTools[tool].mode : readTools[tool]) === "parallel"
+}
+
+// Validate before applying any declaration, target, evidence or operation.
+export function checkBatch(names: readonly string[], single: boolean) {
+    if (names.length < 2) return
+    const firstInvalid = single ? 1 : names.findIndex(name => !canBatchRead(name))
+    if (firstInvalid < 0) return
+    const safe = (name: string) => modelToolSchema.safeParse(name).data ?? "unknown_tool"
+    const tool = safe(names[firstInvalid]!)
+    const cause = single ? "当前每步仅允许一次调用。" : "第 " + (firstInvalid + 1) + " 项 " + tool + " 必须单独调用。"
+    throw rejectedInput([{
+        code: "metadata_only", stage: "contract", tool, callIndex: firstInvalid, path: ["calls", firstInvalid],
+        reason: cause + "本批全部未执行。下一步只提交一个调用，等待结果后再决定后续操作。已有资料可直接复用。",
+        batch: { mode: single ? "single" : "reads", tools: names.slice(0, 12).map(safe), count: names.length, firstInvalid, executed: false },
+    }])
+}
+type Read = { tool: ReadTool; key: string; scope?: unknown[]; first?: boolean }
+type Reference = { tool: ReadTool | "validate_query"; ref?: string }
+type VerifiedRead = Reference & { evidence?: EvidenceBlock; miss?: boolean; emptyPage?: boolean }
+type ReadDetail = "same_request" | "same_result" | "empty_page" | "validated"
+type Reuse = VerifiedRead & { detail: ReadDetail; cached: boolean; callIndex?: number }
+
+export type ReadDecision = Reference & { action: "reuse" | "stalled" }
 
 // Only canonicalize validated metadata reads. Never trim a physical identifier, merge
 // pages or treat a read for one source as evidence for another.
 export function metadataRead(tool: string, args: Record<string, unknown>, onlySource?: string): Read | undefined {
     if (tool === "propose_workspace" || tool === "query_dataset") return
+    if (isDirectoryRead(tool)) {
+        const input = parseToolInput(directoryTools[tool].inputSchema, args)
+        if (!input.success) throw rejectedInput(input.validation.map(issue => ({ ...issue, tool })))
+        const { sourceId = onlySource, cursor = 0, search = "" } = input.data
+        return { tool, key: JSON.stringify([tool, sourceId, cursor, search.toLowerCase()]), scope: [sourceId], first: cursor === 0 }
+    }
     switch (tool) {
-        case "describe_workspace": {
-            const input = workspaceDescriptionSchema.safeParse(args)
-            if (!input.success) throw rejectedInput(schemaFeedback(input.error))
-            return { tool, key: tool }
+        case "read_workspace_rules": case "read_task_progress": {
+            const input = parseToolInput(taskProgressPageSchema, args)
+            if (!input.success) throw rejectedInput(input.validation.map(issue => ({ ...issue, tool })))
+            const { cursor = 0, offset = 0 } = input.data
+            return { tool, key: JSON.stringify([tool, cursor, offset]), scope: [], first: cursor === 0 && offset === 0 }
         }
-        case "get_business_rules": {
-            const input = ruleLookupSchema.safeParse(args)
-            if (!input.success) throw rejectedInput(schemaFeedback(input.error))
-            const { sourceId, tableName, field, cursor = 0 } = input.data
-            return { tool, key: JSON.stringify([tool, sourceId, tableName, field, cursor]) }
+        case "search_conversation": case "read_conversation": case "get_previous_attempts": case "get_workspace_changes": {
+            const input = parseToolInput(historyLookupSchema, args)
+            if (!input.success) throw rejectedInput(input.validation.map(issue => ({ ...issue, tool })))
+            const { cursor = 0, search, offset = 0 } = input.data
+            return { tool, key: JSON.stringify([tool, search?.toLowerCase(), cursor, offset]), scope: [], first: cursor === 0 && offset === 0 }
+        }
+        case "describe_workspace": {
+            const input = parseToolInput(workspaceDescriptionSchema, args)
+            if (!input.success) throw rejectedInput(input.validation.map(issue => ({ ...issue, tool })))
+            return { tool, key: JSON.stringify([tool, input.data.queryId]) }
         }
         case "describe_dataset": {
-            const input = describeDatasetInputSchema.safeParse(args)
-            if (!input.success) throw rejectedInput(schemaFeedback(input.error))
+            const input = parseToolInput(describeDatasetInputSchema, args)
+            if (!input.success) throw rejectedInput(input.validation.map(issue => ({ ...issue, tool })))
             const { sourceId, tableName, cursor = 0, relationCursor = 0 } = input.data
-            return { tool, key: JSON.stringify([tool, sourceId, tableName, cursor, relationCursor]) }
+            return { tool, key: JSON.stringify([tool, sourceId, tableName, cursor, relationCursor]), scope: [sourceId, tableName] }
         }
         case "list_api_actions": {
-            const input = listApiActionsInputSchema.safeParse(args)
-            if (!input.success) throw rejectedInput(schemaFeedback(input.error))
+            const input = parseToolInput(listApiActionsInputSchema, args)
+            if (!input.success) throw rejectedInput(input.validation.map(issue => ({ ...issue, tool })))
             const { sourceId = onlySource, cursor, search } = input.data
-            return { tool, key: JSON.stringify([tool, sourceId, cursor, search?.toLowerCase()]) }
-        }
-        case "list_datasets": {
-            const input = listDatasetsInputSchema.safeParse(args)
-            if (!input.success) throw rejectedInput(schemaFeedback(input.error))
-            const { sourceId = onlySource, cursor = 0, search = "" } = input.data
-            return { tool, key: JSON.stringify([tool, sourceId, cursor, search.toLowerCase()]), sourceId, search: !!search && !cursor }
+            return { tool, key: JSON.stringify([tool, sourceId, cursor, search?.toLowerCase()]), scope: [sourceId], first: cursor === 0 }
         }
         case "list_workspace_capabilities": {
-            const input = listCapabilitiesInputSchema.safeParse(args)
-            if (!input.success) throw rejectedInput(schemaFeedback(input.error))
+            const input = parseToolInput(listCapabilitiesInputSchema, args)
+            if (!input.success) throw rejectedInput(input.validation.map(issue => ({ ...issue, tool })))
             const { sourceId = onlySource, category } = input.data
-            return { tool, key: JSON.stringify([tool, sourceId, category]) }
+            return { tool, key: JSON.stringify([tool, sourceId, category, input.data.contract]) }
         }
     }
 }
 
-// A different cursor is not progress if no usable information arrived.
-export function emptyPage(tool: string, data: unknown) {
+// The first negative lookup answers a real question. Walking past the end of
+// a catalog does not, even if each request uses a different cursor.
+function emptyPage(tool: string, data: unknown) {
     if (!data || typeof data !== "object") return false
-    if (tool === "list_datasets") return "datasets" in data && Array.isArray(data.datasets) && !data.datasets.length
-    if (tool === "get_business_rules") return "rules" in data && Array.isArray(data.rules) && !data.rules.length
+    if (tool === "read_task_progress" || tool === "read_workspace_rules" || Object.hasOwn(historyTools, tool))
+        return "items" in data && Array.isArray(data.items) && !data.items.length
+    if (isDirectoryRead(tool)) return directoryTools[tool].empty(data)
     if (tool === "list_api_actions") return "actions" in data && Array.isArray(data.actions) && !data.actions.length
     return tool === "describe_dataset" && "columns" in data && Array.isArray(data.columns) && !data.columns.length &&
         "relations" in data && Array.isArray(data.relations) && !data.relations.length
 }
 
-/** One turn owns its verified references. A new observation allows another reminder
- * for an older read, but alternating the same requests cannot reset the guard. */
+type Batch = { advanced: boolean; reused: Reuse[] }
+
+/** Store only this turn's authorized, object-scoped references. Model-facing
+ * reminders never include memoization keys, raw requests or evidence rows. */
 export class TurnReads {
     readonly #verified = new Map<string, VerifiedRead>()
     readonly #catalog = new Map<string, VerifiedRead>()
-    readonly #emptyRules = new Map<string, VerifiedRead>()
-    #reuse?: Reference
+    readonly #tables = new Set<string>()
+    readonly #sourceFacts = new Map<string, number>()
+    #workspaceFacts = 0
+    #actionFacts = 0
+    #batch: Batch = { advanced: false, reused: [] }
+    #last: Reuse[] = []
+    readonly #preflights = new Map<string, "select" | "mutation">()
+    #validated?: "select" | "mutation"
 
-    // Search spelling is not task progress. Keep a single selectable reference
-    // for an identical authorized result within the same source and page.
+    get observed() { return this.#tables.size }
+    get reused() { return this.#last.length > 0 }
+    get repeatedHelp() { return this.#last.some(item => item.tool === "list_workspace_capabilities") }
+    get validated() { return this.#validated }
+
+    // A help page or search result cannot change what the server may bind.
+    // A SELECT depends only on definitions and field evidence on its source.
+    dependencies({ tool, args }: Call) {
+        if (tool === "validate_query" || tool === "propose_sql" || tool === "query_dataset") {
+            return [this.#workspaceFacts, typeof args.sourceId === "string" ? this.#sourceFacts.get(args.sourceId) : undefined]
+        }
+        if (tool === "propose_workspace") return [this.#workspaceFacts, this.#actionFacts, [...this.#sourceFacts]]
+    }
+
     equivalent(read: Read, data: unknown) {
-        if (read.tool !== "list_datasets" || !read.search || emptyPage(read.tool, data)) return
-        const earlier = this.#catalog.get(JSON.stringify([read.sourceId, data]))
+        if (!read.scope || !read.first && emptyPage(read.tool, data)) return
+        const earlier = this.#catalog.get(JSON.stringify([read.tool, read.scope, data]))
         if (earlier) this.#verified.set(read.key, earlier)
         return earlier
     }
 
-    get reuse() { return this.#reuse }
-
-    record(read: Read | undefined, ref: string, evidence?: EvidenceBlock, data?: unknown) {
-        this.#reuse = undefined
-        // Empty rule counts apply only to this authorized table and its observed columns.
-        if (read?.tool === "describe_dataset" && data && typeof data === "object" &&
-            "businessRuleCount" in data && data.businessRuleCount === 0 &&
-            "sourceId" in data && "name" in data && "columns" in data && Array.isArray(data.columns)) {
-            for (const field of [undefined, ...data.columns.map(c => c.name)]) {
-                const key = JSON.stringify(["get_business_rules", data.sourceId, data.name, field, 0])
-                this.#emptyRules.set(key, { tool: read.tool, ref })
-            }
-        }
-        if (!read) return
-        const verified = { tool: read.tool, ref, evidence }
+    record(read: Read, ref: string, evidence: EvidenceBlock | undefined, data: unknown) {
+        const empty = emptyPage(read.tool, data)
+        const verified: VerifiedRead = { tool: read.tool, ref, evidence,
+            miss: isDirectoryRead(read.tool) && read.first && empty, emptyPage: empty && !read.first }
         this.#verified.set(read.key, verified)
-        if (read.tool === "list_datasets" && read.search && !emptyPage(read.tool, data)) {
-            this.#catalog.set(JSON.stringify([read.sourceId, data]), verified)
+        if (empty && !read.first) {
+            this.#batch.reused.push({ ...verified, detail: "empty_page", cached: false })
+            return
         }
-    }
-
-    get inspectedWorkspace() {
-        return this.#verified.has("describe_workspace")
+        this.#batch.advanced = true
+        if (read.scope) this.#catalog.set(JSON.stringify([read.tool, read.scope, data]), verified)
+        if (!data || typeof data !== "object") return
+        if (read.tool === "describe_workspace" || historyItems(read.tool, data)?.some(item =>
+            !!item && typeof item === "object" && "query" in item && !!item.query)) this.#workspaceFacts++
+        if (read.tool === "list_api_actions" && !empty ||
+            read.tool === "list_workspace_capabilities" && "capabilities" in data && data.capabilities &&
+            typeof data.capabilities === "object" && "action" in data.capabilities) this.#actionFacts++
+        if (read.tool !== "describe_dataset" || !("sourceId" in data) || typeof data.sourceId !== "string" ||
+            !("name" in data) || !("columns" in data) || !Array.isArray(data.columns)) return
+        this.#tables.add(JSON.stringify([data.sourceId, data.name]))
+        this.#sourceFacts.set(data.sourceId, (this.#sourceFacts.get(data.sourceId) ?? 0) + 1)
     }
 
     find(read?: Read) {
-        return read && (this.#verified.get(read.key) ?? this.#emptyRules.get(read.key))
+        return read && this.#verified.get(read.key)
     }
 
-    // Validate every request before starting any read. Reusing only known
-    // requests must still go through the ordinary no-progress guard.
-    pending(calls: Extract<ModelStep, { kind: "call" }>[], onlySource?: string) {
-        const unique = new Map<string, (typeof calls)[number]>()
-        for (const call of calls) {
-            const read = metadataRead(call.tool, call.args, onlySource)
-            if (!read) throw aiFailure("ai_invalid_tool_call")
-            if (!this.find(read)) unique.set(read.key, call)
+    // Validate the whole batch before dispatch. Preserve all distinct requests,
+    // including cached ones. A later item can also be answered by an earlier one.
+    pending(calls: Call[], onlySource?: string) {
+        checkBatch(calls.map(call => call.tool), false)
+        const unique = new Map<string, Call>()
+        for (const [callIndex, call] of calls.entries()) {
+            try {
+                const read = metadataRead(call.tool, call.args, onlySource)
+                if (!read) throw new Error("Missing metadata reader for registered tool")
+                if (!unique.has(read.key)) unique.set(read.key, call)
+            } catch (error) {
+                const issues = rejectionFeedback(error)
+                if (!issues) throw error
+                throw rejectedInput(issues.map(issue => ({ ...issue, callIndex })))
+            }
         }
-        return unique.size ? [...unique.values()] : [calls[0]!]
+        return [...unique.values()]
     }
 
-    resumePlanning() { this.#reuse = undefined }
-
-    remind({ tool, ref }: Reference) {
-        this.#reuse = { tool, ref }
-        return true
+    reuse(prior: VerifiedRead, callIndex?: number, equivalent = false, restored = false) {
+        if (restored && !prior.emptyPage && !prior.miss) this.#batch.advanced = true
+        this.#batch.reused.push({ ...prior, callIndex, cached: !equivalent,
+            detail: prior.emptyPage ? "empty_page" : equivalent ? "same_result" : "same_request" })
     }
 
-    prompt(remainingRequests: number, remainingTools: number, canEdit: boolean, accepted: boolean) {
-        if (!this.#verified.size) return
-        const completed = Array.from(new Set(this.#verified.values()), ({ tool, ref }) => ({ tool, ref }))
+    preflight(ref: string, operation?: "select" | "mutation") {
+        if (operation) this.#preflights.set(ref, operation)
+        else this.#batch.reused.push({ tool: "validate_query", ref, detail: "validated", cached: true })
+        this.#validated = this.#preflights.get(ref)
+    }
+
+    complete() {
+        const batch = this.#batch
+        this.#last = batch.reused
+        this.#batch = { advanced: false, reused: [] }
+        return batch
+    }
+
+    discardBatch() {
+        this.#batch = { advanced: false, reused: [] }
+        this.#last = []
+    }
+
+    resumePlanning() {
+        this.discardBatch()
+        this.#validated = undefined
+    }
+
+    prompt(budget: TurnBudget, remainingTools: number, accepted: boolean, correcting: boolean | "objects", reviewNeeded = false) {
+        const remainingRequests = budget.remainingRequests
+        const finalRequest = remainingRequests === 1
+        const finalCorrection = correcting && !budget.canCorrect
+        const lastChance = !accepted && budget.shouldDeliver(reviewNeeded)
+        if (!this.#verified.size && !this.reused && !this.#validated && !correcting && !lastChance && remainingTools > 1) return
+        const reusedReads = this.#last.map(({ tool, ref, detail, callIndex }) => ({ tool, ref, detail, callIndex }))
+        const first = reusedReads[0]
+        const repeatWouldStop = budget.progress.lastChanceToAdvance
+        const canSubmit = !accepted && remainingTools > 0 && correcting !== "objects"
+        const instruction = [
+            reusedReads.some(item => item.detail === "same_result") && "不同检索返回了相同目录或字段，请参考已有结果。",
+            reusedReads.some(item => item.detail === "empty_page") && "请求的页为空，停止翻页。",
+            canSubmit && this.#validated === "select" && "已通过预检的只读查询尚未提交。根据交付目标，用 propose_workspace 提交工作台，仅独立查询用 propose_sql。不要重复预检。",
+            canSubmit && this.#validated === "mutation" && "写入提案只核对了结构，尚未执行。仅在用户明确要求时用 propose_sql 提交待确认提案。",
+            first && "可引用已有结果，避免重复读取。只查仍缺少的资料。",
+            !accepted && repeatWouldStop && "再次重复读取或重复相同错误会停止本轮。请停止重复查询，立即使用已有结果。",
+            !accepted && !remainingTools && "工具次数已用完，只可依据现有结果答复。",
+            !accepted && finalRequest && "这是本轮最后一次请求，调用工具后没有机会再作答。",
+            lastChance && !finalRequest && (reviewNeeded
+                ? "当前预算可能仅够提交和复核。请留出复核机会，停止非必要查阅。"
+                : "按本轮请求大小和耗时估算，预算可能不足以继续查阅。"),
+            !accepted && finalCorrection && !finalRequest && "这是本轮最后一次修正机会。",
+            !accepted && (repeatWouldStop || lastChance || finalCorrection || remainingTools <= 1) &&
+                (remainingTools ? "有可独立使用的部分时立即交付完整可验证的子集，多项需求附 taskProgress，标明缺口、原因和下一步。" : "") +
+                "无可交付内容时现在就用 explanation 说明已核实的事实、未完成原因和下一步，必要时附 question。",
+        ].filter(Boolean).join("")
+        this.#last = []
         return {
-            reuse: this.#reuse,
-            ...(this.#reuse && { instructionOnReuse: "该请求已有结果。请直接引用已有结果回答，或采取不同的下一步。不要重复同一次读取。" }),
+            ...(first && { reuse: { tool: first.tool, ref: first.ref }, reusedReads }),
+            ...(instruction && { instructionOnReuse: instruction }),
             progress: {
-                completed,
+                // Ordinary reads already have their tool and ref in results.
+                ...(first && { completed: Array.from(new Set(this.#verified.values()), ({ tool, ref }) => ({ tool, ref })) }),
                 ...(Number.isFinite(remainingRequests) && { remainingRequests }),
                 ...(Number.isFinite(remainingTools) && { remainingTools }),
-                next: accepted || !remainingTools ? "finish" : canEdit ? "operations" : "use_results",
+                remainingBytes: budget.remainingBytes, remainingMs: budget.remainingMs,
+                ...(lastChance && { lastChance }),
+                ...(reviewNeeded && !accepted && { reserveForReview: true }),
+                ...(repeatWouldStop && { repeatWouldStop }),
+                ...(finalCorrection && { finalCorrection }),
+                next: accepted || !remainingTools ? "finish" : "use_results",
             },
         }
     }
-
-    blockedAfterReuse() {
-        const prior = Array.from(this.#verified.values()).find(item => item.ref === this.#reuse?.ref)
-        if (prior) return this.clarification(prior)
-    }
-
-    clarification(prior: VerifiedRead): AssistantBlock[] {
-        // Do not offer a selectable table from a different read or source.
-        const evidence = prior.evidence
-        if (prior.tool === "list_datasets" && evidence?.rows.length && evidence.rows.length > 1 &&
-            !Array.from(this.#verified.values()).some(item => item.tool === "describe_dataset")) {
-            return [evidence, { kind: "question", text: "找到多个候选表，本次要使用哪一张？", options: [] }]
-        }
-        return [...(evidence?.rows.length ? [evidence] : []), { kind: "question", blocked: "repeat_read",
-            text: "助手反复读取已有资料，仍未生成可验证的结果。已保留本次任务。", options: [] }]
-    }
-}
-
-/** A second identical miss cannot identify a table. Offer the scoped catalog without selecting a table for the user. */
-function clarifyTable(turn: Turn, reads: TurnReads, sourceId: string | undefined, index: number): AssistantBlock[] {
-    const { tools, evidence, scope, options } = turn
-    const args = { sourceId }
-    let catalog = reads.find(metadataRead("list_datasets", args))?.evidence
-    if (!catalog) {
-        const page = tools.run("list_datasets", args)
-        if (!page.ok) {
-            if (page.code === "budget_exhausted") throw aiFailure("ai_tool_budget_exhausted")
-            if (page.code === "output_limit") throw aiFailure("ai_context_too_large")
-            throw aiFailure("ai_invalid_tool_call")
-        }
-        turn.check()
-        catalog = evidence.block(options.session, scope, "list_datasets", args, "r" + index)
-    }
-    if (!catalog?.rows.length) throw aiFailure("ai_no_progress")
-    return [catalog, { kind: "question", text: "没有找到与关键词直接匹配的表。请在上方选择要查看的表，再发送原问题。", options: [] }]
-}
-
-export async function reuseRead(turn: Turn, reads: TurnReads, read: Read, prior: VerifiedRead, index: number) {
-    const { scope, signal, check, usage, candidates, options: { onStage } } = turn
-    await scope.assertStructureCurrent(signal)
-    check()
-    const miss = read.search && !prior.evidence?.rows.length
-    const consecutiveMiss = miss && prior.ref === "r" + (index - 1)
-    const reuse = !consecutiveMiss && turn.budget.remainingRequests > 0 && !turn.budget.stalled() && reads.remind(prior)
-    const decisions = usage.readDecisions ??= []
-    const decision: ReadDecision = { tool: read.tool, ref: prior.ref, action: reuse ? "reuse" : "stalled" }
-    decisions.push(decision)
-    if (reuse) {
-        turn.options.record?.({ kind: "decision", reason: "reuse" })
-        return
-    }
-    if (candidates.accepted) throw aiFailure("ai_no_progress")
-    onStage?.("delivery")
-    check()
-    const blocks = miss ? clarifyTable(turn, reads, read.sourceId, index) : reads.clarification(prior)
-    turn.options.record?.({ kind: "decision", reason: miss ? "empty_search" : "repeat_read" })
-    decision.action = "clarify"
-    return blocks
 }

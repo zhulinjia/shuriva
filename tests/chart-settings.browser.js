@@ -1,24 +1,24 @@
+import { grantFixture } from "./fixtures/browser-access.js"
+import { createChartSource } from "./fixtures/chart-source.js"
 import assert from "node:assert/strict"
 import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 
 export default async function chartSettings(page, origin) {
-    const headers = { origin, "x-shuriva-request": "1" }
-    const post = async (path, data) => {
-        const response = await page.request.post(origin + path, { headers, data })
-        assert.ok(response.ok(), await response.text())
-        return response.json()
-    }
-    await post("/api/auth/login", { username: "admin", password: "shuriva" })
-    const { paymentPath } = await (await page.request.get(origin + "/test-info")).json()
-    const source = await post("/api/datasources", { name: "支付验收库", engine: "sqlite", config: { path: paymentPath } })
+    const { post, source } = await createChartSource(page, origin)
+    await grantFixture(page, origin, source.id)
     const format = { format: "currency", scale: "cents", currency: "CNY" }
     const saved = await post("/api/workspaces", {
         version: 2, title: "支付趋势",
         queries: [{
-            id: "daily", datasourceId: source.id, table: "payments", fields: ["period", "total", "largest"],
-            timeBucket: { field: "paid_at", as: "period", unit: "day" }, groupBy: ["period"],
-            aggregates: [{ fn: "sum", field: "amount", as: "total" }, { fn: "max", field: "amount", as: "largest" }],
-            orderBy: { field: "period", direction: "asc" }, limit: 100,
+            id: "daily",
+            datasourceId: source.id,
+            table: "payments",
+            fields: ["period", "total", "largest"],
+            limit: 100,
+            operation: { id: "data.query", version: 2 },
+            sql: "SELECT DATE(paid_at) AS period, SUM(amount) AS total, MAX(amount) AS largest FROM payments GROUP BY DATE(paid_at) ORDER BY period ASC",
+            timeAxis: { field: "paid_at", as: "period", unit: "day" },
+            annotations: { measures: [{ fn: "sum", field: "amount", as: "total" }, { fn: "max", field: "amount", as: "largest" }], dimensions: ["period"] },
         }],
         components: [{
             id: "trend", type: "chart", title: "申请金额", queryId: "daily", chartType: "line",
@@ -220,8 +220,15 @@ export default async function chartSettings(page, origin) {
     const period = { field: "paid_at", range: { type: "calendar", unit: "month" } }
     const rollover = await post("/api/workspaces", {
         version: 2, title: "服务端跨日刷新",
-        queries: [{ id: "q", datasourceId: source.id, table: "payments", fields: ["payment_id", "amount"], limit: 2,
-            orderBy: { field: "payment_id", direction: "asc" } }],
+        queries: [{
+            id: "q",
+            datasourceId: source.id,
+            table: "payments",
+            fields: ["payment_id", "amount"],
+            limit: 2,
+            operation: { id: "data.query", version: 2 },
+            sql: "SELECT payment_id, amount FROM payments ORDER BY payment_id ASC",
+        }],
         components: [
             { type: "table", id: "rows", title: "月内订单", queryId: "q", period },
             { type: "count", id: "month", title: "月内笔数", queryId: "q", period },

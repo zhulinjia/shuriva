@@ -13,7 +13,7 @@ function exactFilter(field: string, value: unknown, options: object = {}) {
     return { where: { join: "and", groups: [{ join: "and", rules: [{ ...rule, ...options }] }] } }
 }
 
-test("SQLite precise filters preserve timestamps, scalars and saved row restrictions", async (t) => {
+test("SQLite precise filters preserve timestamps, scalars and the saved SQL predicate", async (t) => {
     const { directory, app, login, createSource } = await createFixture(t)
     const path = join(directory, "exact-filters.sqlite")
     const db = new Database(path)
@@ -35,7 +35,8 @@ test("SQLite precise filters preserve timestamps, scalars and saved row restrict
     const datasourceId = await createSource(cookie, "exact-filters", path)
     const fields = ["id", "stamp", "active", "amount", "code"]
     const query = {
-        id: "base", table: "events", fields, datasourceId, filters: [{ field: "scope", operator: "eq", value: "visible" }],
+        id: "base", table: "events", fields, datasourceId, operation: { id: "data.query", version: 2 }, identity: "id",
+        sql: "SELECT id, stamp, active, amount, code FROM events WHERE scope = :scope ORDER BY id", parameters: { scope: "visible" },
     }
     const component = { id: "rows", title: "Events", type: "table", queryId: "base" }
     const document = { version: 2, title: "Events", queries: [query], components: [component] }
@@ -83,7 +84,7 @@ test("SQLite precise filters preserve timestamps, scalars and saved row restrict
 
 test("PostgreSQL and MySQL filters bind exact timestamps and high precision numeric values", () => {
     const id = randomUUID()
-    const query = querySchema.parse({ id: "events", table: "events", datasourceId: id, fields: ["item"] })
+    const query = querySchema.parse({ id: "events", table: "events", datasourceId: id, fields: ["item"], operation: { id: "data.query", version: 2 } as const, sql: "SELECT item FROM events" })
     const config = { database: "db", host: "localhost", port: 1, user: "user", password: "", ssl: false, schema: "public" }
     const compile = (engine: "postgresql" | "mysql", type: string, options: object) =>
         compileQuery({ id, name: "db", engine, config }, query, [{ name: "events", columns: [{ name: "item", type }] }],

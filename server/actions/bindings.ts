@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util"
 import type { ActionBinding, ActionReference } from "../../shared/schemas/action-binding.js"
-import { isPlainRowsQuery, type WorkspaceDocument, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
+import { hasRowIdentity, type WorkspaceDocument, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
 import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
 
@@ -17,9 +17,8 @@ export function triggerQuery(document: Document, reference: ActionReference) {
     const table = document.components.find(({ id }) => id === reference.trigger.componentId)
     if (table?.type !== "table" || table.rowsFrom) unavailable()
     const query = document.queries.find(({ id }) => id === table.queryId)
-    if (!query || !isPlainRowsQuery(query)) unavailable()
-    if (reference.operation === "support.note.update" &&
-        (table.period || query.filters.some(({ operator, value }) => operator !== "eq" || value === null || value === ""))) unavailable()
+    if (!query?.sql || reference.operation !== "file.export" && !hasRowIdentity(query)) unavailable()
+    if (reference.operation === "support.note.update" && table.period) unavailable()
     return query
 }
 

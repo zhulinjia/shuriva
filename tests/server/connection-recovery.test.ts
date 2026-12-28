@@ -1,3 +1,4 @@
+import { testAccess } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test, { type TestContext } from "node:test"
@@ -41,6 +42,9 @@ async function setup(t: TestContext, engine: "mysql" | "postgresql") {
     assert.equal(created.statusCode, 201)
     const id = created.json<{ id: string }>().id
     const url = "/api/datasources/" + id
+    const schema = (await app.inject({ method: "GET", headers, url: url + "/schema" })).json()
+    const granted = await app.inject({ method: "PUT", headers, url: url + "/metadata", payload: { ...schema.preferences, access: testAccess([records]) } })
+    assert.equal(granted.statusCode, 200, granted.body)
     const change = (method: "POST" | "PUT", payload: object) => app.inject({ method, headers, url: url + "/connection", payload })
     const remove = () => app.inject({ method: "DELETE", url, headers })
     const table = { datasourceId: id, table: records.name }
@@ -64,7 +68,7 @@ async function setup(t: TestContext, engine: "mysql" | "postgresql") {
     ledger.claim({ executionId, token, confirmed: true }, session)
     password = "fixture-replacement"
     const update = (settings = {}, name = connection.name) => ({
-        revision: 0, connection: { ...connection, name, config: { ...config, password, ...settings } },
+        revision: 1, connection: { ...connection, name, config: { ...config, password, ...settings } },
     })
     return { input, issue, session, ledger, executionId, post, change, current, update, authorize, remove }
 }
@@ -89,7 +93,7 @@ for (const engine of ["mysql", "postgresql"] as const) {
         const repaired = await change("PUT", update())
         assert.equal(repaired.statusCode, 200, repaired.body)
         assert.doesNotMatch(repaired.body, /fixture-/)
-        assert.equal(connectionCheckSchema.parse(repaired.json()).revision, 1)
+        assert.equal(connectionCheckSchema.parse(repaired.json()).revision, 2)
         assert.equal(ledger.status(executionId, session).state, "unknown")
         assert.equal((await remove()).json().code, "database_operation_pending")
         assert.equal((await current()).status, "stale")

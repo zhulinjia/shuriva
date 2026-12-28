@@ -1,22 +1,40 @@
 import type { WorkspaceQuery, WorkspaceTableColumn } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
-import { indexLookupFields } from "../shared/lookup-fields.js"
 import { cellContent, type DisplayPage } from "../table/cells/display-page.js"
 import { formatCellText } from "../table/cells/format-value.js"
 
 export type RecordPage = ReturnType<typeof recordPage>
-export function recordPage(rows: WorkspaceQueryRow[], query: WorkspaceQuery, columns: readonly WorkspaceTableColumn[], decisions: DisplayPage) {
-    const lookup = indexLookupFields(query.fields, query.lookup)
+export function recordPage(rows: WorkspaceQueryRow[], _query: WorkspaceQuery, columns: readonly WorkspaceTableColumn[],
+    decisions: DisplayPage, snapshotAt?: number) {
     const visible = new Map(columns.map(c => [c.field, c]))
-    const cell = (index: number, field: string) => {
+    function read(index: number, column: WorkspaceTableColumn) {
         const row = rows[index]
-        const column = visible.get(field)
-        if (!row || !column) return
-        const decision = cellContent(row, column, lookup, decisions.get(field)?.[index])
+        if (!row) return
+        const { field } = column
+        const decision = cellContent(row, column, decisions.get(field)?.[index])
         if (decision.kind === "error") return
-        if (decision.kind === "text") return { text: decision.value, value: undefined }
-        const value = row[field]
-        return { text: formatCellText(value, column, row), value }
+        return decision.kind === "text" ? { text: decision.value } : { value: row[field] }
+    }
+    function cell(index: number, field: string) {
+        const column = visible.get(field)
+        if (!column) return
+        const resolved = read(index, column)
+        if (!resolved) return
+        return { text: resolved.text ?? formatCellText(resolved.value, column, undefined, snapshotAt), value: resolved.value }
+    }
+    // Only values actually shown by this card may participate in conditional formatting.
+    // A replacement or expired script has no underlying value available to the renderer.
+    function card(index: number) {
+        const values: WorkspaceQueryRow = Object.create(null)
+        const text = new Map<string, string>()
+        for (const column of columns) {
+            const resolved = read(index, column)
+            if (!resolved) continue
+            if (resolved.text !== undefined) text.set(column.field, resolved.text)
+            else if (column.format === "maskedPhone") text.set(column.field, formatCellText(resolved.value, column))
+            else if (resolved.value !== undefined) values[column.field] = resolved.value
+        }
+        return { values, text }
     }
     // Only expose a page-local ordinal. Display replacements must never reveal
     // a protected axis value, even when two distinct groups use the same label.
@@ -28,7 +46,7 @@ export function recordPage(rows: WorkspaceQueryRow[], query: WorkspaceQuery, col
         if (!identities.has(key)) identities.set(key, identities.size)
         return identities.get(key)
     }
-    return { columns, visible, cell, group, indices: rows.map((_, i) => i) }
+    return { columns, visible, cell, card, snapshotAt, group, indices: rows.map((_, i) => i) }
 }
 
 export function pivotAxes(page: RecordPage) {

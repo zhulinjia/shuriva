@@ -6,7 +6,7 @@ import { ServiceError } from "../errors.js"
 import { buildAiMetadata } from "../datasources/ai-metadata.js"
 import { getWorkspaceComponentBinding, validateWorkspaceComponentBinding } from "./runtime-validation.js"
 import { bindingMetadata } from "./runtime-source.js"
-import { automaticRepair, queryDependencies, visitDisplayFields, visitQueryFields, type FieldComponent } from "./field-bindings.js"
+import { automaticRepair, projectionSql, directProjection, queryDependencies, visitDisplayFields, visitQueryFields, type FieldComponent } from "./field-bindings.js"
 
 type Issue = SourceImpact["items"][number]["issues"][number]
 type Mapping = SourceRepair["mappings"][number]
@@ -68,7 +68,7 @@ function scanFields(document: WorkspaceDocument, sourceId: string, schema: Datas
         const { table } = query
         const items = components(document, query)
         const names = physical.get(table)
-        const safe = automaticRepair(document, query, items)
+        const safe = automaticRepair(document, query, items, engine)
         const used = occupied.get(table) ?? new Set<string>()
         occupied.set(table, used)
         for (const item of items) {
@@ -77,7 +77,7 @@ function scanFields(document: WorkspaceDocument, sourceId: string, schema: Datas
                 issues.push({ ...target, reason: schema.warnings.length ? "结构不完整，请重新读取。" : "表已不存在，请重新绑定。" })
                 continue
             }
-            const dependencies = query.sql ? [] : [...queryDependencies(query, item)]
+            const dependencies = directProjection(query, engine) ? [...queryDependencies(query, item)] : []
             const missing = dependencies.filter(name => !names.has(name))
             if (missing.length) {
                 for (const name of [...dependencies, ...query.fields]) used.add(name)
@@ -92,8 +92,7 @@ function scanFields(document: WorkspaceDocument, sourceId: string, schema: Datas
             else if (schema.catalog?.changed.includes(table)) issues.push({ ...target, reason: "表结构发生变化，现有绑定有效，请核对业务含义。" })
         }
     }
-    const choices = new Map(accessible.map(t => [t.name, t.columns.filter(c => !c.capabilities?.masked &&
-        c.capabilities?.read !== false && !occupied.get(t.name)?.has(c.name)).map(c => c.name)]))
+    const choices = new Map(accessible.map(t => [t.name, t.columns.filter(c => !occupied.get(t.name)?.has(c.name)).map(c => c.name)]))
     for (const issue of issues) {
         if (!issue.field) continue
         const options = blocked.has(key(issue.table, issue.field)) ? [] : choices.get(issue.table) ?? []
@@ -113,7 +112,7 @@ function blockedBindings(document: WorkspaceDocument, sourceId: string, schema: 
         const names = new Set(schema.tables.find(t => t.name === query.table)?.columns.map(c => c.name))
         for (const item of components(document, query)) {
             const target = { componentId: item.id, title: item.title, table: query.table, reason }
-            const missing = query.sql || schema.warnings.length ? [] : [...queryDependencies(query, item)].filter(name => !names.has(name))
+            const missing = schema.warnings.length ? [] : query.fields.filter(name => !names.has(name))
             if (!missing.length) issues.push(target)
             for (const field of missing) issues.push({ ...target, field })
         }
@@ -175,9 +174,10 @@ export function mapFields(original: WorkspaceDocument, sourceId: string, schema:
             }
         }
         if (!applied.size) continue
-        if (!automaticRepair(document, query, items)) reject()
+        if (!automaticRepair(document, query, items, engine)) reject()
         const rename = (field: string) => applied.get(field) ?? field
         visitQueryFields(query, rename)
+        query.sql = projectionSql(query, engine)
         for (const item of items) visitDisplayFields(item, rename)
     }
     const parsed = workspaceDocumentSchema.safeParse(document)

@@ -109,7 +109,7 @@ export function LiveWorkspacesPage({
                 initialAiModel={generated?.aiModel}
                 onSaved={onSaved}
                 onBack={() => onSelect(null)}
-                onDiscardNew={() => setGenerated(null)}
+                onDiscardNew={() => { inputs.discardDraft(); setGenerated(null) }}
                 onDirtyChange={onDirtyChange}
             />
         </DraftLogContext>

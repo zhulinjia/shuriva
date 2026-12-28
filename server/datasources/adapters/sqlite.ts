@@ -5,14 +5,15 @@ import { ServiceError } from "../../errors.js"
 import { sqliteProcess } from "../sqlite-process.js"
 import type { Storage } from "../../storage.js"
 import type { SchemaRead } from "../../../shared/schemas/datasource-metadata.js"
-import type { CompiledQuery, Datasource, QueryRow } from "../contracts.js"
+import type { CompiledQuery, Datasource, PreparedRead, QueryRow } from "../contracts.js"
 import { fileDatasourcePath } from "../files/snapshot.js"
 
 export type SqliteJob =
     | { path: string; operation: "schema"; detailed: boolean }
+    | { path: string; operation: "prepare"; sql: string; parameters: (string | number | null)[] }
     | { path: string; operation: "query"; sql: string; parameters: (string | number | null)[]; resultBudget?: CompiledQuery["resultBudget"] }
 
-type WorkerReply<T> = { result: T } | { error: true; reason?: string }
+type WorkerReply<T> = { result: T } | { error: true; reason?: string; diagnostic?: string }
 
 type SqliteSource = Extract<Datasource, { engine: "sqlite" | "file" }>
 
@@ -59,6 +60,9 @@ async function runWorker<T>(job: SqliteJob, signal?: AbortSignal): Promise<T> {
     const file = import.meta.url.endsWith(".ts") ? "./sqlite-worker.ts" : "./sqlite-worker.js"
     const reply = await sqliteProcess<WorkerReply<T>>(new URL(file, import.meta.url), job, { signal, timeout: 7000 })
     if ("result" in reply) return reply.result
+    if (job.operation === "prepare" && reply.reason === "sql_invalid" && reply.diagnostic) {
+        throw new ServiceError("invalid_input", reply.diagnostic, "sql_invalid")
+    }
     if (reply.reason === "query_result_too_large") {
         throw new ServiceError("invalid_input", "查询结果过大，请减少行数或字段。", reply.reason)
     }
@@ -67,6 +71,13 @@ async function runWorker<T>(job: SqliteJob, signal?: AbortSignal): Promise<T> {
 
 export function describeSqlite(source: SqliteSource, storage: Pick<Storage, "dataDir">, detailed = true, signal?: AbortSignal): Promise<SchemaRead> {
     return runWorker({ operation: "schema", path: resolveDatasourcePath(source, storage), detailed }, signal)
+}
+
+export function prepareSqlite(source: SqliteSource, query: CompiledQuery, storage: Pick<Storage, "dataDir">, signal?: AbortSignal): Promise<PreparedRead> {
+    return runWorker({
+        operation: "prepare", path: resolveDatasourcePath(source, storage), sql: query.sql,
+        parameters: query.parameters.map(value => typeof value === "boolean" ? Number(value) : value),
+    }, signal)
 }
 
 export function executeSqlite(source: SqliteSource, query: CompiledQuery, storage: Pick<Storage, "dataDir">, signal?: AbortSignal): Promise<QueryRow[]> {

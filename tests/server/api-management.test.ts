@@ -7,13 +7,13 @@ import { discoveredFields } from "../../src/app/community/datasources/api-discov
 test("REST discovery preserves known paths and permissions, skips null samples and blocks ambiguous keys", () => {
     const op = operation({ automatic: true, identity: "id", fields: [
         { key: "id", type: "integer", path: ["id"] },
-        { key: "alias", type: "string", path: ["profile", "name"], mask: true, label: "名称", ai: false },
+        { key: "alias", type: "string", path: ["profile", "name"], label: "名称", ai: false },
     ] })
     const found = inferStructure({ items: [{ id: 1, profile: null, total: null }, { id: 2, profile: { name: "x" }, total: 5 }] }, [])
     const change = discoveredFields(op, found).change
     assert.ok(change)
     assert.deepEqual(change.fields?.slice(0, 2), op.fields)
-    assert.deepEqual(change.fields?.slice(2), [{ key: "total", path: ["total"], type: "number", nullable: true, mask: true, ai: false }])
+    assert.deepEqual(change.fields?.slice(2), [{ key: "total", path: ["total"], type: "number", nullable: true, ai: false }])
     assert.equal(({ ...op, ...change }).identity, "id")
     assert.ok(!change.enabled && !change.ai && !change.automatic)
     assert.equal(discoveredFields(op, { ...found, result: ["other"] }).change, undefined)

@@ -9,7 +9,8 @@ import { applyCountEdit, prepareCountEdit } from "../../server/ai/workspace-coun
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { queryDatasetInputSchema } from "../../server/ai/schemas/workspace-tool-input.js"
 import { localDay, rangeLabel, resolveTimeRange, shiftDay } from "../../shared/calendar-days.js"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { fixtureSchema, fixtureAccess,fixturePrepareRead } from "../fixtures/assistant-input.js"
+import {queryOperation} from "../../shared/schemas/workspace-query.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { workspaceResponseSchema } from "../../shared/schemas/workspace-response.js"
 import { componentReadKey } from "../../src/app/community/workspaces/runtime/workspace-filter-state.js"
@@ -32,8 +33,13 @@ const status = { field: "payment_status", operator: "eq", value: "paid" }
 const request = (sourceId: string) => ({ sourceId, tableName: "orders", mode: "count", title: "支付成功的订单",
     filters: [status], periods: { field, ranges } })
 const orders = (datasourceId: string) => ({
-    id: "orders", datasourceId, table: "orders", fields: ["id"], filters: [status],
+    id: "orders", datasourceId, table: "orders",operation:queryOperation,fields:["id"],sql:"SELECT id FROM orders WHERE payment_status = :state",parameters:{state:"paid"},
 })
+
+const submit = (id:string) => {
+    const {datasourceId,sql,parameters}=orders(id)
+    return { id:"orders",datasourceId,sql,parameters }
+}
 
 test("rolling dates include today across months, leap days and years", () => {
     assert.deepEqual(days(periods.week, "2024-03-01"), { from: "2024-02-24", to: "2024-03-01" })
@@ -47,11 +53,11 @@ test("rolling dates include today across months, leap days and years", () => {
 })
 
 test("a time-scoped table cannot offer writes that would drop its period", () => {
-    const base = { ...orders(randomUUID()), fields: ["id", "amount"], filters: [] }
+    const base = { ...orders(randomUUID()),fields:["id","amount"],sql:"SELECT id, amount FROM orders",parameters:undefined,identity:"id" }
     const table = { id: "table", queryId: base.id, type: "table", title: "记录" }
     const period = { field, range: periods.today }
     for (const operations of [["update"], ["delete"], ["insert", "update"]]) {
-        const form = { keyField: "id", fields: [{ field: "amount" }], operations }
+        const form = { keyField: "id", fields: [{ field: "amount" }], operations, ...(operations.includes("update") && { updateEntry: "toolbar" }) }
         const document = { version: 2, title: "记录", queries: [base], components: [{ ...table, form }] }
         assert.ok(workspaceDocumentSchema.safeParse(document).success)
         assert.equal(workspaceDocumentSchema.safeParse({ ...document, components: [{ ...table, form, period }] }).success, false)
@@ -65,8 +71,7 @@ test("the assistant uses authorized fields and model-supplied filter values rega
     const run = async (known: boolean, unseen = false) => {
         const assistant = new WorkspaceAssistant({
             getPublic: () => ({ id: sourceId, engine: "sqlite", name: "记录" }),
-            describe: async () => ({
-                preferences: emptyDatasourcePreferences(), warnings: [],
+            prepareRead:fixturePrepareRead,describe:async()=>fixtureSchema({warnings:[],
                 tables: [{ name: "orders", columns: [
                     { name: "id", type: "INTEGER" },
                     { name: status.field, type: "TEXT", comment: known ? "paid 表示支付成功" : undefined },
@@ -78,13 +83,17 @@ test("the assistant uses authorized fields and model-supplied filter values rega
         }, () => ({
             async request(raw) {
                 const { results } = raw as MockContext
-                if (!results.length) return { kind: "finish", blocks: [{ kind: "question", text: "请填写 sourceId 以便选择订单表" }] }
+                if (!results.length) return toolCall("list_datasets",{})
                 assert.doesNotMatch(JSON.stringify(raw), /以便选择订单表/)
                 if (results.length === 1) {
                     assert.equal(results[0]?.tool, "list_datasets")
                     return toolCall("describe_dataset", { sourceId, tableName: "orders" })
                 }
-                return toolCall("query_dataset", request(sourceId))
+                if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
+                return toolCall("propose_workspace",{mode:"create",presentation:"live",candidate:{
+                    version:2,title:"订单统计",queries:[submit(sourceId)],
+                    components:ids.map(key=>({id:key,title:rangeLabel(periods[key]),queryId:"orders",type:"count",period:{field,range:periods[key]}})),
+                }})
             },
         }))
         return assistant.turn(input, { ...turnOptions, record(event) { if (event.kind === "decision") decisions.push(event.reason) } })
@@ -93,25 +102,25 @@ test("the assistant uses authorized fields and model-supplied filter values rega
     assert.ok(result?.kind === "draft" && result.presentation === "live")
     assert.deepEqual(result.document.components.map(c => c.type === "count" && c.period?.range), ranges)
     assert.equal(result.document.queries.length, 1)
-    assert.deepEqual(result.document.queries[0]?.filters, [status])
+    assert.deepEqual(result.document.queries[0]?.parameters, {state:"paid"})
     assert.ok(!decisions.includes("model_question"))
     const [unknown] = await run(false)
     assert.ok(unknown?.kind === "draft")
-    assert.deepEqual(unknown.document.queries[0]?.filters, [status])
+    assert.deepEqual(unknown.document.queries[0]?.parameters, {state:"paid"})
     assertClarification(await run(true, true))
 })
 
 test("the assistant preserves exact fixed windows, independent titles and status conditions on creation", async () => {
     const id = randomUUID()
     const candidate = {
-        version: 2, title: "订单统计", queries: [orders(id)],
+        version: 2, title: "订单统计", queries: [submit(id)],
         components: ids.map((key, index) => ({ id: key, title: rangeLabel(ranges[(index + 1) % ranges.length]), queryId: "orders", type: "count",
             period: { field, range: { type: "fixed", ...days(periods[key], "2026-12-20") } } })),
     }
     for (const type of ["DATE", "DATETIME"]) {
         const assistant = new WorkspaceAssistant({
             getPublic: () => ({ id, engine: "sqlite", name: "记录" }),
-            describe: async () => ({ preferences: emptyDatasourcePreferences(), warnings: [], tables: [{ name: "orders", columns: [
+            prepareRead:fixturePrepareRead,describe:async()=>fixtureSchema({warnings:[], tables: [{ name: "orders", columns: [
                 { name: "id", type: "INTEGER" }, { name: field, type },
                 { name: status.field, type: "TEXT", comment: "paid 表示支付成功" },
             ] }] }),
@@ -126,7 +135,7 @@ test("the assistant preserves exact fixed windows, independent titles and status
         }))
         const [draft] = await assistant.turn(assistantInput({ instruction, datasourceIds: [id] }), turnOptions)
         assert.ok(draft?.kind === "draft", type)
-        assert.deepEqual(draft.document, workspaceDocumentSchema.parse(candidate))
+        assert.deepEqual(draft.document, workspaceDocumentSchema.parse({...candidate,queries:[orders(id)]}))
     }
 })
 
@@ -149,11 +158,11 @@ test("selected count edits never derive title changes from calendar labels", () 
 
 test("a checked card preview survives a redundant question and the next turn can edit just one period", async () => {
     const id = randomUUID()
-    const candidate = { version: 2, title: "统计", queries: [orders(id)], components: ids.map(id =>
+    const candidate = { version: 2, title: "统计", queries: [submit(id)], components: ids.map(id =>
         ({ id, title: rangeLabel(periods[id]), type: "count", period: { field, range: periods[id] }, queryId: "orders" })) }
     const assistant = new WorkspaceAssistant({
         getPublic: () => ({ id, engine: "sqlite", name: "记录" }),
-        describe: async () => ({ preferences: emptyDatasourcePreferences(), warnings: [], tables: [{ name: "orders", columns: [
+        prepareRead:fixturePrepareRead,describe:async()=>fixtureSchema({warnings:[], tables: [{ name: "orders", columns: [
             { name: "id", type: "INTEGER" }, { name: field, type: "TIMESTAMP" },
             { name: status.field, type: "TEXT", comment: "paid 表示支付成功" },
         ] }] }),
@@ -161,7 +170,6 @@ test("a checked card preview survives a redundant question and the next turn can
     }, () => ({
         async planEdit(prompt) {
             assert.ok(prompt && typeof prompt === "object")
-            if (!("invalidPlan" in prompt)) return toolCall("plan_workspace", { actions: [{ kind: "clarify", question: "请提供 targetId" }] })
             return toolCall("plan_workspace", { actions: [{ kind: "update", aspect: "period", targetId: "today" }] })
         },
         async request(raw) {
@@ -210,11 +218,12 @@ test("SQLite previews, saved counts, aggregates and their details share the peri
         add.run(day + " invalid", "paid")
     } finally { db.close() }
     const datasourceId = await createSource(cookie, "订单", path)
-    const base = orders(datasourceId)
+    const base = { ...orders(datasourceId),identity:"id" }
     const period = { field, range: periods.today }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "记录", queries: [base, { ...base, id: "sum", fields: ["value"],
-            aggregates: [{ field: "amount", fn: "sum", as: "value" }] }, { ...base, id: "rows", filters: [] }],
+        version: 2, title: "记录", queries: [base, { ...orders(datasourceId), id: "sum", fields: ["value"],
+            sql:"SELECT SUM(amount) AS value FROM orders WHERE payment_status = :state",
+            annotations:{measures:[{field:"amount",fn:"sum",as:"value"}]} },{...base,id:"rows"} ],
         components: [
             ...ids.map(id => ({ id, type: "count", title: rangeLabel(periods[id]), queryId: "orders", period: { field, range: periods[id] } })),
             { id: "copy", type: "count", title: "今天", queryId: "orders", period },
@@ -247,7 +256,7 @@ test("SQLite previews, saved counts, aggregates and their details share the peri
         assert.deepEqual((await read(componentId)).json().rows, [{ count: expected }])
     }
     assert.deepEqual((await read("sum")).json().rows, [{ value: today * 10 }])
-    assert.deepEqual((await read("rows")).json().rows, sameDay ? [{ id: 6 }, { id: 8 }, { id: 11 }] : [{ id: 6 }, { id: 8 }])
+    assert.deepEqual((await read("rows")).json().rows.sort((a:{id:number}, b:{id:number}) => a.id - b.id), sameDay ? [{ id: 6 }, { id: 8 }, { id: 11 }] : [{ id: 6 }, { id: 8 }])
     const change = (field: string) => workspaceDocumentSchema.parse({ ...document, components: document.components.map(c =>
         c.id === "today" || c.id === "sum" ? { ...c, period: { field, range: periods.yesterday } } : c) })
     const next = change(field)
@@ -255,13 +264,13 @@ test("SQLite previews, saved counts, aggregates and their details share the peri
         assert.notEqual(componentReadKey(next, id), componentReadKey(version.document, id))
     }
     assert.equal(componentReadKey(next, "week"), componentReadKey(version.document, "week"))
-    assert.deepEqual((await post("/preview", { document: next, componentId: "rows" })).json().rows,
+    assert.deepEqual((await post("/preview", { document: next, componentId: "rows" })).json().rows.sort((a:{id:number}, b:{id:number}) => a.id - b.id),
         sameDay ? [{ id: 5 }] : [{ id: 5 }, { id: 11 }])
     assert.equal((await post("", change("amount"))).statusCode, 400)
     const url = "/api/datasources/" + datasourceId
     const { preferences } = (await app.inject({ url: url + "/schema", headers })).json()
     const blocked = await app.inject({ method: "PUT", url: url + "/metadata", headers,
-        payload: { ...preferences, access: { tables: [{ name: "orders", columns: [{ name: field, filter: false }] }] } } })
+        payload: { ...preferences, access:fixtureAccess({orders:["id","amount","payment_status"]}) } })
     assert.equal(blocked.statusCode, 200, blocked.body)
     for (const componentId of ["today", "sum", "rows"]) {
         assert.equal((await read(componentId)).statusCode, 403)

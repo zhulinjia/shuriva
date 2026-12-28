@@ -9,7 +9,9 @@ import { groupColumns } from "../../server/datasources/metadata.js"
 import { compileQuery, getQueryRelations, type QueryRelation } from "../../server/datasources/query.js"
 import { normalizeParentKey, resolveRowsRelation } from "../../server/datasources/related-rows.js"
 import { querySchema, WORKSPACE_ROW_KEY_MAX_LENGTH } from "../../shared/schemas/workspace.js"
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import { createFixture } from "./fixture.js"
+import { testAccess } from "../fixtures/native-query.js"
 
 const unavailable = { reason: "workspace_relation_unavailable" }
 const key = "A'!_%"
@@ -37,12 +39,23 @@ test("SQLite restricts related rows to the parent key and both filters, and reje
     const { sources } = createApplication(storage)
     try {
         const { id } = await sources.create({ name: "maintenance", engine: "sqlite", config: { path } })
+        const initial = await sources.describe(id)
+        await assert.rejects(sources.updateMetadata(id, { ...initial.preferences, access: testAccess(initial.tables) }),
+            { code: "forbidden" })
+        await sources.updateMetadata(id, { ...initial.preferences, access: testAccess(initial.tables.filter(t => t.kind === "table")) })
         const schema = await sources.describe(id)
         // SQLite reports both virtual and shadow tables as tables in sqlite_schema.
         assert.equal(schema.tables.find(({ name }) => name === "device_notes")?.kind, "unknown")
         assert.equal(schema.tables.find(({ name }) => name === "device_notes_data")?.kind, "unknown")
-        const notes = querySchema.parse({ id: "notes", datasourceId: id, table: "device_notes", fields: ["note"] })
-        assert.deepEqual(await sources.execute(notes), [{ note: "tested" }])
+        const notes = querySchema.parse({
+            id: "notes",
+            datasourceId: id,
+            table: "device_notes",
+            fields: ["note"],
+            operation: { id: "data.query", version: 2 } as const,
+            sql: "SELECT note FROM device_notes",
+        })
+        await assert.rejects(sources.execute(notes), { code: "forbidden" })
         const relations = getQueryRelations(schema.tables, [], "sqlite", id)
         const relationId = relations[0]?.id
         assert.ok(relationId)
@@ -52,18 +65,28 @@ test("SQLite restricts related rows to the parent key and both filters, and reje
             relationId, key, mappingFingerprint: mapping.mappingFingerprint,
             query: querySchema.parse({
                 id: "parent", datasourceId: id, table: "devices", fields: ["serial", "name"],
-                filters: [{ field: "active", operator: "eq", value: 1 }, { field: "name", operator: "contains", value: "Tw" }],
+                operation: queryOperation, identity: "serial", inputs: ["name"],
+                sql: "SELECT serial, name FROM devices WHERE active = :active AND name LIKE :name",
+                parameters: { active: 1, name: "%Tw%" },
             }),
         }
         const child = querySchema.parse({
-            id: "child", datasourceId: id, table: "repairs", fields: ["id"], limit: 1,
-            filters: [{ field: "approved", operator: "eq", value: 1 }], orderBy: { field: "created", direction: "desc" },
+            id: "child",
+            datasourceId: id,
+            table: "repairs",
+            fields: ["id", "created"],
+            limit: 1,
+            filters: [],
+            operation: { id: "data.query", version: 2 } as const,
+            sql: "SELECT id, created FROM repairs WHERE approved = :p0 ORDER BY created DESC",
+            identity: "id",
+            parameters: {"p0":1},
         })
         const read = (constraint: ParentConstraint, offset = 0) =>
             sources.execute({ ...child, offset }, "rows", { parent: constraint, pageInfo: true })
-        assert.deepEqual(await read(parent), [{ id: 2 }, { id: 1 }])
-        assert.deepEqual(await read(parent, 1), [{ id: 1 }])
-        assert.deepEqual(await read({ ...parent, key: "B" }), [{ id: 4 }])
+        assert.deepEqual(await read(parent), [{ id: 2, created: 20 }, { id: 1, created: 10 }])
+        assert.deepEqual(await read(parent, 1), [{ id: 1, created: 10 }])
+        assert.deepEqual(await read({ ...parent, key: "B" }), [{ id: 4, created: 40 }])
         for (const value of ["C", "D", "unknown", "x' OR TRUE --"]) assert.deepEqual(await read({ ...parent, key: value }), [])
         const wrongName = { field: "name", operator: "eq" as const, value: "Other" }
         assert.deepEqual(await read({ ...parent, query: { ...parent.query, filters: [wrongName] } }), [])
@@ -76,7 +99,7 @@ test("SQLite restricts related rows to the parent key and both filters, and reje
         const selected = resolveRowsRelation(id, "sqlite", schema.tables, savedRelations, saved.id)
         assert.ok(selected)
         const constraint = { ...parent, relationId: saved.id, mappingFingerprint: selected.mappingFingerprint }
-        assert.deepEqual(await read(constraint), [{ id: 2 }, { id: 1 }])
+        assert.deepEqual(await read(constraint), [{ id: 2, created: 20 }, { id: 1, created: 10 }])
         await sources.updateMetadata(id, {
             ...preferences, relations: [{ ...saved, mappings: [{ from: "backup", to: "serial" }] }],
         })
@@ -113,7 +136,8 @@ test("SQLite resolves only ASCII case variants in foreign keys and rejects colli
     const { sources } = createApplication(storage)
     try {
         const { id } = await sources.create({ name: "identifiers", engine: "sqlite", config: { path } })
-        const { tables } = await sources.describe(id)
+        const { tables, preferences } = await sources.describe(id)
+        await sources.updateMetadata(id, { ...preferences, access: testAccess(tables) })
         const relations = getQueryRelations(tables, [], "sqlite", id)
         const relationId = relations[0]?.id
         assert.ok(relationId)
@@ -121,8 +145,24 @@ test("SQLite resolves only ASCII case variants in foreign keys and rejects colli
         assert.equal(binding?.parentTable, "äParent")
         assert.equal(binding.keyField, "äKey")
         assert.equal(binding.childField, "äLink")
-        const query = querySchema.parse({ id: "parent", datasourceId: id, table: "äParent", fields: ["ÄKey", "äKey"] })
-        const child = querySchema.parse({ id: "child", datasourceId: id, table: "children", fields: ["id"] })
+        const query = querySchema.parse({
+            id: "parent",
+            datasourceId: id,
+            table: "äParent",
+            fields: ["ÄKey", "äKey"],
+            identity: "äKey",
+            operation: { id: "data.query", version: 2 } as const,
+            sql: "SELECT \"ÄKey\", \"äKey\" FROM \"äParent\"",
+        })
+        const child = querySchema.parse({
+            id: "child",
+            datasourceId: id,
+            table: "children",
+            fields: ["id"],
+            operation: { id: "data.query", version: 2 } as const,
+            sql: "SELECT id FROM children",
+            identity: "id",
+        })
         const read = (key: string) => sources.execute(child, "rows", {
             parent: { query, key, relationId, mappingFingerprint: binding.mappingFingerprint },
         })
@@ -156,8 +196,17 @@ const relation: QueryRelation = {
 const tables = [orders, customer]
 const sqlite: Datasource = { id, engine: "sqlite", config: { path: ":memory:" }, name: "local" }
 const child = querySchema.parse({
-    id: "orders", datasourceId: id, table: "orders", fields: ["id"], limit: 3, offset: 3,
-    filters: [{ field: "status", operator: "eq", value: "paid" }], orderBy: { field: "id", direction: "desc" },
+    id: "orders",
+    datasourceId: id,
+    table: "orders",
+    fields: ["id"],
+    limit: 3,
+    offset: 3,
+    filters: [],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT id FROM orders WHERE status = :p0 ORDER BY id DESC",
+    identity: "id",
+    parameters: {"p0":"paid"},
 })
 function constraint(source: Datasource): ParentConstraint {
     const binding = resolveRowsRelation(id, source.engine, tables, [relation], relationId)
@@ -167,26 +216,28 @@ function constraint(source: Datasource): ParentConstraint {
         relationId, mappingFingerprint: binding.mappingFingerprint, key: 7,
         query: querySchema.parse({
             id: "customers", datasourceId: id, table: "customers", fields: ["id", "label"],
-            filters: [{ field: "label", operator: "contains", value: key }, { field: "id", operator: "ne", value: null }],
+            operation: queryOperation, identity: "id", inputs: ["label"],
+            sql: "SELECT id, label FROM customers WHERE id IS NOT NULL",
+            filters: [{ field: "label", operator: "contains", value: key }],
         }),
     }
 }
 
-test("all SQL dialects qualify the correlated columns and bind child, key and parent values in statement order", () => {
+test("all SQL dialects qualify the correlated columns and bind parent, key and child values in statement order", () => {
     const config = { host: "localhost", database: "db", user: "reader", password: "", ssl: false }
     const postgres: Datasource = { ...sqlite, engine: "postgresql", config: { ...config, port: 5432, schema: 'shop"one' } }
     const mysql: Datasource = { ...sqlite, engine: "mysql", config: { ...config, port: 3306 } }
     for (const source of [sqlite, postgres, mysql]) {
         const parent = constraint(source)
         const { sql, parameters } = compileQuery(source, child, tables, "rows", [relation], { parent, pageInfo: true })
-        assert.deepEqual(parameters, ["paid", 7, "%A'!!!_!%%"])
+        assert.deepEqual(parameters, ["%A'!!!_!%%", 7, "paid"])
         assert.ok(!sql.includes(key))
         assert.match(sql, /EXISTS \(SELECT 1 FROM /)
-        assert.match(sql.replaceAll("\x60", '"'), /ORDER BY s\."id" DESC LIMIT 4 OFFSET 3$/)
+        assert.match(sql.replaceAll("\x60", '"'), /ORDER BY "id" desc LIMIT 4 OFFSET 3$/i)
         if (source.engine === "postgresql") {
-            assert.match(sql, /FROM "shop""one"\."orders" AS s WHERE s\."status" = \$1/)
-            assert.match(sql, /FROM "shop""one"\."customers" AS p WHERE p\."id" = s\."payer""id" AND p\."id" = \$2/)
-            assert.match(sql, /CAST\(p\."label" AS TEXT\) LIKE \$3 ESCAPE '!' AND p\."id" IS NOT NULL/)
+            assert.match(sql, /FROM ONLY "shop""one"\."orders" WHERE EXISTS .*"orders"\."status" = \$3/)
+            assert.match(sql, /FROM ONLY "shop""one"\."customers" .*linked_parent\."id" = "orders"\."payer""id" AND linked_parent\."id" = \$2/)
+            assert.match(sql, /CAST\("label" AS TEXT\) LIKE \$1 ESCAPE '!'.*"customers"\."id" IS NOT NULL/)
         } else {
             assert.equal(sql.match(/\?/g)?.length, parameters.length)
             if (source.engine === "mysql") assert.match(sql, /^SELECT \/\*\+ MAX_EXECUTION_TIME\(5000\) \*\//)
@@ -242,7 +293,7 @@ test("invalid keys, parent plans, hidden columns, source swaps and derived queri
     ]) assert.throws(() => run({ query: { ...parent.query, ...change } }), { code: "invalid_input" })
     assert.throws(() => run({ mappingFingerprint: "x".repeat(43) }), unavailable)
     assert.throws(() => compileQuery(sqlite, child, tables, "rows", [], { parent }), unavailable)
-    assert.throws(() => compileQuery(sqlite, { ...child, distinct: true }, tables, "rows", [relation], { parent }))
+    assert.throws(() => compileQuery(sqlite, { ...child, sql: child.sql!.replace("SELECT", "SELECT DISTINCT") }, tables, "rows", [relation], { parent }))
     assert.throws(() => compileQuery(sqlite, child, tables, "count", [relation], { parent }))
     assert.throws(() => compileQuery(sqlite, child, tables, "rows", [relation], { parent, rowIdentity: { field: "id", value: 1 } }))
 })

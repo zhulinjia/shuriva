@@ -6,6 +6,8 @@ import { receiveJob, finishJob } from "../sqlite-ipc.js"
 import type { DatasourceRelation, SchemaRead } from "../../../shared/schemas/datasource-metadata.js"
 import { addWarning, MAX_COLUMNS, MAX_KEYS, MAX_TABLES } from "../metadata.js"
 import type { SqliteJob } from "./sqlite.js"
+import type { PreparedRead } from "../contracts.js"
+import { preflightError } from "./preflight.js"
 
 const job = await receiveJob<SqliteJob>()
 const quoteIdentifier = (value: string) => `"${value.replaceAll('"', '""')}"`
@@ -132,10 +134,20 @@ function readForeignKeys(db: Database.Database, schema: SchemaRead) {
 
 try {
     const db = new Database(job.path, { readonly: true, fileMustExist: true, timeout: 5000 })
-    let result: SchemaRead | ReturnType<typeof readResultRows>
+    let result: SchemaRead | ReturnType<typeof readResultRows> | PreparedRead
     try {
         if (job.operation === "schema") result = readSchema(db, job.detailed)
-        else {
+        else if (job.operation === "prepare") {
+            registerSqliteCalendar(db)
+            const statement = db.prepare(job.sql)
+            if (!statement.readonly || !statement.reader) throw new ServiceError("invalid_input", "查询必须返回只读结果。", "sql_invalid")
+            try { statement.bind(...job.parameters) }
+            catch { throw new ServiceError("invalid_input", "请核对占位符数量和参数类型。", "sql_invalid") }
+            result = {
+                columns: statement.columns().map(({ name, type }) => ({ name, type: type ?? undefined })),
+                parameterCount: job.parameters.length,
+            }
+        } else {
             registerSqliteCalendar(db)
             const rows = db.prepare(job.sql).safeIntegers().iterate(...job.parameters) as Iterable<Record<string, unknown>>
             result = readResultRows(rows, job.resultBudget)
@@ -145,5 +157,7 @@ try {
     }
     finishJob({ result })
 } catch (error) {
-    finishJob({ error: true, reason: error instanceof ServiceError ? error.reason : undefined })
+    const safe = job.operation === "prepare" ? preflightError(error) : error
+    finishJob({ error: true, reason: safe instanceof ServiceError ? safe.reason : undefined,
+        diagnostic: safe instanceof ServiceError && safe.reason === "sql_invalid" ? safe.message : undefined })
 }

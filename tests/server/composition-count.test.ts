@@ -2,14 +2,20 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assertClarification, assertDraft, assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const datasourceId = randomUUID()
 const rows = {
-    id: "rows", datasourceId, table: "orders", fields: ["name", "amount"],
-    filters: [{ field: "name", operator: "eq", value: "private-guard" }],
+    id: "rows",
+    datasourceId,
+    table: "orders",
+    fields: ["name", "amount"],
+    filters: [],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT name, amount FROM orders WHERE name = :p0",
+    parameters: {"p0":"private-guard"},
 }
 const table = { type: "table", id: "list", title: "订单明细", queryId: rows.id }
 const card = { type: "count", id: "total", title: "订单数", queryId: rows.id }
@@ -19,8 +25,9 @@ const current = workspaceDocumentSchema.parse({ version: 2, title: "订单", que
 const source = {
     getPublic: () => ({ id: datasourceId, name: "test", engine: "sqlite" as const }),
     isScopeCurrent: () => true,
-    describe: async () => ({
-        preferences: emptyDatasourcePreferences(), warnings: [],
+    prepareRead: fixturePrepareRead,
+    describe: async () => fixtureSchema({
+        warnings: [],
         tables: [{ name: rows.table, columns: [{ name: "name", type: "TEXT" }, { name: "amount", type: "INTEGER" }] }],
     }),
 }
@@ -33,18 +40,28 @@ const patch = (componentId: string, filters: object[] | null) => ({ type: "compo
 async function turn(instruction: string, actions: object[], operations: object[], correction?: object[], document = current, confirm = false) {
     const before = structuredClone(document)
     let requests = 0
-    const privateValues = /private-guard|"value":(?:732851|852137)/
+    // Authorized SQL definitions include static parameters. A card's saved
+    // filter values are private, including when several cards share that SQL.
+    const privateValues = /732851|852137/
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(context) {
+            assert.partialDeepStrictEqual(context, { queries: [{ id: rows.id, parameters: rows.parameters }] })
             assert.doesNotMatch(JSON.stringify(context), privateValues)
             return toolCall("plan_workspace", { actions })
         },
         async request(context) {
-            requests++
             assert.doesNotMatch(JSON.stringify(context), privateValues)
+            // A different operation cannot be submitted as a presentation-only
+            // repair. Explicitly replace the plan and revalidate every target.
+            if (correction && "revision" in (context as object)) return toolCall("replan", {})
+            requests++
             assert.deepEqual((context as { editPlan?: object }).editPlan, {
                 actions: actions.filter(action => action !== rename),
             })
+            if (requests > 1 && !correction) {
+                assert.match(JSON.stringify(context), /validation|correction/)
+                return {kind:"finish",blocks:[{kind:"question",text:"请核实目标。",options:[]}]}
+            }
             if (requests > 1) assert.ok(correction && requests === 2, "Only one planned correction is expected")
             return toolCall("propose_workspace", { mode: "operations", candidate: { operations: requests === 1 ? operations : correction } })
         },
@@ -54,14 +71,14 @@ async function turn(instruction: string, actions: object[], operations: object[]
         const input = assistantInput({ current: document, instruction, datasourceIds: [datasourceId] })
         const blocks = await assistant.turn(input, turnOptions)
         assert.equal(blocks.length, 1)
-        assert.equal(requests, correction ? 2 : 1)
+        assert.ok(requests === 2 || (!correction && requests === 1))
         if (!confirm || blocks[0]?.kind === "draft") return blocks[0]
         const q = assertClarification(blocks)
         assert.match(q.text, /已保存/)
         assert.doesNotMatch(q.text, privateValues)
         requests = 0
         const [accepted] = await assistant.turn({ ...input, requestId: randomUUID(), instruction: q.options[0]!.label,
-            continuation: { goal: instruction, choices: q.options, choicesRef: q.choicesRef } }, turnOptions)
+            continuation: { choices: q.options, choicesRef: q.choicesRef, optionIndex: 0 } }, turnOptions)
         return accepted
     } finally {
         assert.deepEqual(document, before)

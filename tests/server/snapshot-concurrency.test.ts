@@ -1,3 +1,4 @@
+import { testAccess } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { readdirSync } from "node:fs"
@@ -113,6 +114,8 @@ test("application shutdown drains snapshot workers and leaves other instances in
     const { storage } = await createFixture(t)
     const first = createApplication(storage)
     const { id } = await first.fileImports.create(input)
+    const snapshot = await first.sources.describe(id)
+    await first.sources.updateMetadata(id, { ...snapshot.preferences, access: testAccess(snapshot.tables) })
     const second = createApplication(storage)
     const workers = observeWorkers(t)
     const preview = () => first.sources.previewRelation(id, relation)
@@ -138,7 +141,11 @@ async function relationPreview(t: TestContext) {
     const created = await app.inject({ method: "POST", url: "/api/file-import", headers, payload: input })
     assert.equal(created.statusCode, 201, created.body)
     const { id } = created.json<{ id: string }>()
-    const url = `/api/datasources/${id}/file-relations/preview`
+    const endpoint = "/api/datasources/" + id
+    const schema = (await app.inject({ method: "GET", headers, url: endpoint + "/schema" })).json()
+    const granted = await app.inject({ method: "PUT", headers, url: endpoint + "/metadata", payload: { ...schema.preferences, access: testAccess(schema.tables), expectedFileRevision: schema.fileRevision } })
+    assert.equal(granted.statusCode, 200, granted.body)
+    const url = endpoint + "/file-relations/preview"
     const preview = () => app.inject({ method: "POST", url, headers, payload: relation })
     return { preview, storage, id }
 }

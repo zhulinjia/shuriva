@@ -255,7 +255,7 @@ async function measure(page, files, timing) {
     const field = page.getByLabel("字段 col0 的业务说明")
     await field.fill("1")
     await sample("field", () => type(field, "abcd"), {
-        ColumnField: 4, DirectoryRow: 0, SourceDirectory: 0, SourceRules: 0, SourceRelations: 0, RelationSuggestions: 0,
+        ColumnField: 4, DirectoryRow: 0, SourceDirectory: 0, SourceRelations: 0, RelationSuggestions: 0,
     })
     assert.equal(await field.inputValue(), "1abcd")
     await visit("?workspace=new")
@@ -331,7 +331,7 @@ async function measure(page, files, timing) {
     await page.waitForFunction(() => window.printGap !== undefined)
     assert.ok(await page.evaluate(() => window.printGap > 0 && window.printComplete))
     for (const name of ["WorkspaceCatalogCard", "DirectoryRow", "ColumnField", "renderTableValue", "WorkspaceRows",
-        "cellContent", "SourceDirectory", "SourceRules", "SourceRelations", "RelationSuggestions", "WorkspacePreview",
+        "cellContent", "SourceDirectory", "SourceRelations", "RelationSuggestions", "WorkspacePreview",
         "LiveAiSidebar", "InstructionForm", "TrendTemplate", "ExampleScenarios", "displayPage", "RowCheckbox", "WorkspaceRow", "RowCells"]) {
         assert.ok(seen.has(name), "Missing coverage for " + name)
     }

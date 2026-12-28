@@ -6,10 +6,11 @@ import {
     foreground, privateKey, runtimeVersion, transformScheduler, watchRuntime,
 } from "@/app/community/workspaces/runtime/transforms/runtime"
 import { browserSession } from "@/services/api/session-lifecycle"
-import { getLookupMatchField } from "@shared/file-lookup"
+import { queryOperation } from "@shared/schemas/workspace-query"
 import type { TransformBinding, TransformSpec } from "@shared/schemas/browser-transform"
 import type { WorkspaceQuery } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
+import { hundredthDisplay } from "./transform-example"
 
 const scheduler = transformScheduler()
 const key = (component: string, version = "a") => privateKey("test-workspace", component, version.repeat(43))
@@ -43,48 +44,47 @@ function run(target: string, job = single, options: { signal?: AbortSignal; expl
 
 async function projection() {
     const query: WorkspaceQuery = {
-        id: "q", table: "t", datasourceId: crypto.randomUUID(), fields: ["id", "label", "alias", "__shuriva_lookup_matched"],
-        lookup: { relationId: crypto.randomUUID(), fields: [{ field: "key", as: "alias" }] },
+        id: "q", table: "t", datasourceId: crypto.randomUUID(), fields: ["id", "label", "alias"],
+        operation: queryOperation, sql: "SELECT id, label, alias FROM t",
         limit: 50, offset: 0, filters: [],
     }
-    const match = getLookupMatchField(query.fields)
     const spec: TransformSpec = {
         version: 1, kind: "browser-js", target: "label", scope: "page", output: "text",
     }
     const table = { type: "table", title: "table", id: "table", queryId: query.id } as const
-    const rows: WorkspaceQueryRow[] = [0, 1, 0, 1, 0].map((matched, i) => ({
-        id: 5, label: "r" + i, alias: i === 3 ? "9007199254740993.00" : null, [match]: matched,
-        extra: "not-selected", __shuriva_lookup_matched: 1,
+    const rows: WorkspaceQueryRow[] = [0, 1, 0, 1, 0].map((_, i) => ({
+        id: 5, label: "r" + i, alias: i === 3 ? "9007199254740993.00" : null,
+        extra: "not-selected",
     }))
     const before = JSON.stringify(rows)
     const fields = ["label", "alias"]
     const prepared = projectTransform(table, query, spec, fields, rows)
     assert(prepared, "valid table projection rejected")
-    equal(prepared.inputs, [{ label: "r1", alias: null }, { label: "r3", alias: "9007199254740993.00" }], "field isolation")
+    equal(prepared.inputs, rows.map(({ label, alias }) => ({ label, alias })), "authorized SQL nulls preserve position")
     const result = await run(key("projection"), {
         ...single, scope: "page", inputs: prepared.inputs,
         source: "function transform(rows) { return rows.map((r, index) => ({index, value: index + '/' + r.label})) }",
     })
     assert(result.ok, "projected page execution failed")
     const restored = prepared.restore(result.values)
-    assert(restored.length === 5 && restored[0] === undefined && restored[2] === undefined && restored[4] === undefined,
-        "restore first, middle and last unmatched rows")
-    assert(restored[1] === "0/r1" && restored[3] === "1/r3", "duplicate row IDs changed order")
+    equal(restored, rows.map(({ label }, index) => index + "/" + label), "duplicate row IDs changed order")
     const sibling = { ...table, id: "other" }
     const value: TransformSpec = { ...spec, scope: "value" }
     const all = projectTransform(sibling, query, value, ["label"], rows)
     equal(all?.inputs, rows.map(({ label }) => ({ label })), "unrelated lookup filtered a sibling component")
+    const scaled = await run(key("value-proposal"), {
+        ...single, source: hundredthDisplay, inputs: [{ value: 12345 }, { value: 0 }, { value: null }],
+    })
+    assert(scaled.ok, "value proposal failed in the worker")
+    equal(scaled.values, ["123.45", "0", null], "value proposal must receive scalars")
     assert(JSON.stringify(rows) === before, "shared query mutated")
     const hidden = { ...table, columns: [{ field: "alias", hidden: true }] }
     assert(!projectTransform(hidden, query, spec, fields, rows), "hidden dependency")
     assert(!projectTransform(table, { ...query, id: "another" }, spec, fields, rows), "unbound query")
     assert(!projectTransform(table, query, spec, [...fields, "extra"], rows),
         "unselected input")
-    const withoutMatches = projectTransform(table, query, spec, fields, rows.filter((row) => row[match] === 0))
-    assert(withoutMatches?.inputs.length === 0, "no matches must yield no guest work")
-    assert(!projectTransform(table, query, spec, fields, [{ [match]: 0, alias: null }]), "missing target on unmatched row")
-    assert(!projectTransform(table, query, spec, fields, [{ label: "", alias: null }]), "missing lookup marker")
-    assert(!projectTransform(table, query, spec, fields, [{ ...rows[0], [match]: 2 }]), "invalid lookup marker")
+    assert(!projectTransform(table, query, spec, fields, [{ alias: null }]), "missing target")
+    assert(!projectTransform(table, query, spec, fields, [{ label: "" }]), "missing alias")
     assert(!projectTransform(table, query, value, ["label"], [{ label: "ok" }, {}]), "partial missing field")
     assert(!projectTransform(table, query, value, ["label"], Array(201).fill({ label: "a" })), "unbounded row projection")
     let invalidLength = false
@@ -255,7 +255,7 @@ async function display(mode: "history" | "denied" | "leased" | "orphan") {
         await displayTransform({
             workspace: "test-workspace", read: "r".repeat(43), confirmed: mode === "leased", history: mode === "history", binding,
             component: { id: "private", type: "table", title: "private", queryId: "q", transforms: [binding] },
-            query: { id: "q", table: "t", fields: ["label"], datasourceId: crypto.randomUUID(), limit: 50, offset: 0, filters: [] },
+            query: { id: "q", sql: "SELECT label FROM t", operation: queryOperation, table: "t", fields: ["label"], datasourceId: crypto.randomUUID(), limit: 50, offset: 0, filters: [] },
             rows: [{ label: "local-input-sentinel", extra: "not-selected" }],
         }, lifetime.signal, (update) => updates.push(update))
         if (mode === "orphan") {

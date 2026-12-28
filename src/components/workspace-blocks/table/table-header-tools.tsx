@@ -3,30 +3,30 @@ import type { DisplayDecision } from "@shared/display-plan/evaluate"
 import { DisplayStatus } from "./display-status"
 import { Button } from "@/components/ui/button"
 import { WorkspaceComponentTitle, WorkspaceQueryActions, WorkspaceQueryDescription } from "../shared/query-content"
+import { outputFilterOptions } from "../shared/control-values"
 import { ColumnSettings, type TableLayout } from "./columns"
 import { TableSearch } from "./filters"
 import { TableViews } from "./views"
-import type { TableBlockProps } from "./table-block"
+import type { TableBlockProps, TablePageActions } from "./table-block"
 
 type HeaderProps = Pick<TableBlockProps, "component" | "query" | "source" | "state" | "commitTable" | "result" | "parent" |
     "parentTitle" | "parentKeyTransformed" | "relatedRows" | "toolbar" | "exportControl" | "formula"> & {
     layout: TableLayout
+    visible: TableLayout["visible"]
     decisions: ReadonlyMap<string, DisplayDecision[]>
-    selection: { selected: number[] }
-    fullPage: boolean
+    page: TablePageActions
+    formTools?: ReactNode
     fullscreen: ReactNode
 }
 
 export function TableHeaderTools({
     component, query, source, result, state, relatedRows, parent, parentTitle, toolbar, exportControl, commitTable,
-    layout, selection, fullPage, fullscreen, decisions, formula, parentKeyTransformed,
+    layout, visible, page, formTools, fullscreen, decisions, formula, parentKeyTransformed,
 }: HeaderProps) {
     const view = state.activeView
     const { fixedCount } = state
-    const visible = layout.visible
-    const page = { fullPage, rows: fullPage ? result.rows : [], selected: selection.selected, visibleFields: visible.map(column => column.field) }
     const searchable = visible.map(c => c.field).filter(field => !result.disabledFields?.filter.includes(field))
-    const hints = new Map(result.filterOptions?.map(option => [option.field, option]))
+    const hints = outputFilterOptions(query, result.filterOptions)
     const filterColumns = layout.columns.map(c => ({ ...c, filter: hints.get(c.field) }))
     return (
         <div className="@container/table-header flex flex-wrap items-center gap-1.5 border-b px-3 py-2 max-[540px]:px-2">
@@ -51,6 +51,7 @@ export function TableHeaderTools({
                     })} />
                 {!!searchable.length && <TableSearch key={view?.name ?? ""} fields={searchable} columns={filterColumns}
                     fixedCount={fixedCount} value={state.options} onChange={state.apply} />}
+                {formTools}
                 {toolbar?.(page)}
                 {state.options?.sorts && (
                     <Button size="xs" variant="ghost" onClick={() => state.apply({ ...state.options, sorts: undefined })}>恢复默认排序</Button>
@@ -70,7 +71,7 @@ export function TableHeaderTools({
                 })} />
             </div>
             <WorkspaceQueryActions id={component.id} title={component.title} result={result} leading={result.transformControl}
-                paused={selection.selected.length > 0 || relatedRows?.selected !== undefined}>
+                paused={page.selected.length > 0 || relatedRows?.selected !== undefined}>
                 {exportControl?.(page)}
                 {fullscreen}
             </WorkspaceQueryActions>

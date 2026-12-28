@@ -1,7 +1,7 @@
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import type { WorkspaceControl } from "../../shared/schemas/workspace.js"
 import { supportsWorkspaceControl, workspaceControlTypes } from "../../shared/workspace-controls.js"
-import { normalizeFieldType, textOrNumericType } from "../../shared/row-scope.js"
+import { normalizeFieldType, textOrNumericType } from "../../shared/field-types.js"
 
 export function datasourceFieldType(
     type: string,

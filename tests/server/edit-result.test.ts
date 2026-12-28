@@ -6,7 +6,14 @@ import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const before = workspaceDocumentSchema.parse({
     version: 2, title: "图表",
-    queries: [{ id: "q", datasourceId: randomUUID(), table: "data", fields: ["date", "n"] }],
+    queries: [{
+        id: "q",
+        datasourceId: randomUUID(),
+        table: "data",
+        fields: ["date", "n"], identity: "date",
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT \"date\", n FROM data",
+    }],
     components: [
         { id: "line", type: "chart", title: "趋势", queryId: "q", chartType: "line", xField: "date", yField: "n" },
         { id: "table", type: "table", title: "明细", queryId: "q" },
@@ -76,7 +83,7 @@ test("copy, update, move and removal cannot silently substitute for each other",
 
 test("shared query changes require all retained users, and every planned action must be satisfied", () => {
     const changed = { ...before, queries: [{ ...before.queries[0]!, limit: 1 }] }
-    const update = { kind: "update" as const, targetId: "table", aspect: "query" as const, queryChanges: { limit: true as const } }
+    const update = { kind: "update" as const, targetId: "table", aspect: "query" as const }
     assert.equal(matchesPlan(before, changed, { actions: [update] }), false)
     assert.ok(matchesPlan(before, changed, { actions: [update, { ...update, targetId: "line" }] }))
     const copy = { ...before, components: [line, table, { ...line, id: "copy" }] }
@@ -126,7 +133,7 @@ test("layout, presentation, query and rebinding each require their own effect an
     const limited = { ...solo, queries: [{ ...solo.queries[0]!, limit: 7 }] }
     const binding = { kind: "update" as const, targetId: "table", aspect: "binding" as const }
     assert.ok(!matchesPlan(solo, limited, { actions: [binding] }))
-    const query = { ...binding, aspect: "query" as const, queryChanges: { limit: true as const } }
+    const query = { ...binding, aspect: "query" as const }
     assert.ok(matchesPlan(solo, limited, { actions: [query] }))
     assert.ok(!matchesPlan(solo, { ...limited, components: [{ ...table, title: "changed" }] }, { actions: [query] }))
     const count = { type: "count" as const, id: "total", queryId: "q", title: "总数" }
@@ -176,18 +183,18 @@ test("generic document matching requires a verifier for every planned action", (
 
 test("appending fields preserves sibling counts independently for each query in either plan order", () => {
     function document(append: boolean) {
-        const queries = ["one", "two"].map(id => ({ ...before.queries[0]!, id, table: id, fields: append ? ["date", "n"] : ["date"] }))
+        const queries = ["one", "two"].map(id => ({ ...before.queries[0]!, id, table: id, sql: `SELECT "date"${append ? ", n" : ""} FROM "${id}"`, fields: append ? ["date", "n"] : ["date"] }))
         const components = queries.flatMap(({ id }) => [
             { type: "table", id, queryId: id, title: id, ...(append ? { columns: [{ field: "n", label: "数量" }] } : {}),
                 controls: [{ id: "day", label: "日期", field: "date", operator: "eq", valueType: "text" }] },
             { type: "count", id: id + "Count", queryId: id + "Source", title: "总数" },
         ])
-        const counts = queries.map(q => ({ ...q, id: q.id + "Source", fields: ["date"] }))
+        const counts = queries.map(q => ({ ...q, id: q.id + "Source", sql: `SELECT "date" FROM "${q.id}"`, fields: ["date"] }))
         return workspaceDocumentSchema.parse({ ...before, queries: [...queries, ...counts], components })
     }
     const base = document(false)
     const result = document(true)
-    const actions = base.queries.slice(0, 2).map(({ id }) => ({ kind: "update" as const, aspect: "appendFields" as const, targetId: id }))
+    const actions = base.queries.slice(0, 2).flatMap(({ id }) => (["query", "columns"] as const).map(aspect => ({ kind: "update" as const, aspect, targetId: id })))
     assert.ok(matchesPlan(base, result, { actions }))
     assert.ok(matchesPlan(base, result, { actions: [...actions].reverse() }))
     assert.ok(!matchesPlan(base, result, { actions: actions.slice(0, 1) }))

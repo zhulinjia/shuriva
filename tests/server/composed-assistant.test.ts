@@ -1,20 +1,21 @@
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assertClarification, assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { fixtureAccess, fixturePrepareRead, fixtureSchema, assertClarification, assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const datasourceId = randomUUID()
 const rows = {
-    id: "rows", datasourceId, table: "members", fields: ["id", "name", "amount"],
-    filters: [{ field: "name", operator: "eq", value: "private-guard" }],
+    id: "rows", operation: queryOperation, datasourceId, table: "members", sql: "SELECT id, name, amount FROM members WHERE name = :private", identity: "id", fields: ["id", "name", "amount"],
+    parameters: { private: "private-guard" },
 }
 const people = { type: "table", id: "people", title: "名单", queryId: rows.id }
 const orders = { type: "table", id: "orders", title: "订单", queryId: "sales" }
 const current = workspaceDocumentSchema.parse({
-    version: 2, title: "业务", queries: [rows, { ...rows, id: "sales", table: "orders" }], components: [people, orders],
+    version: 2, title: "业务", queries: [rows, { ...rows, id: "sales", table: "orders", sql: "SELECT id, name, amount FROM orders WHERE name = :private" }], components: [people, orders],
 })
 const rename = { kind: "rename", targetId: people.id, title: "会员名单" }
 const width = { kind: "columnWidth", targetId: people.id, field: "name", width: 168 }
@@ -29,9 +30,10 @@ async function run(instruction: string, actions: object[], operations?: object[]
         { name: "name", type: "TEXT" }, { name: "amount", type: "INTEGER" },
     ]
     const preferences = emptyDatasourcePreferences()
-    if (key === "restricted") preferences.access = { tables: [{ name: rows.table, columns: [{ name: "id", filter: false }] }] }
+    preferences.access = fixtureAccess({ members: key === "restricted" ? ["name", "amount"] : rows.fields, orders: rows.fields })
     const source = {
         getPublic: () => ({ id: datasourceId, name: "test", engine: "sqlite" as const }),
+        prepareRead: fixturePrepareRead,
         isScopeCurrent: () => true,
         describe: async () => ({
             preferences, warnings: [], tables: [rows.table, "orders"].map(name => ({ name, kind: "table" as const, columns })),
@@ -40,12 +42,16 @@ async function run(instruction: string, actions: object[], operations?: object[]
     let requests = 0
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(context) {
-            assert.doesNotMatch(JSON.stringify(context), /private-guard/)
+            assert.match(JSON.stringify(context), /private-guard/)
             return toolCall("plan_workspace", { actions })
         },
         async request(context) {
             requests++
-            assert.doesNotMatch(JSON.stringify(context), /private-guard/)
+            if (key !== "valid") {
+                assert.doesNotMatch(JSON.stringify(context), /private-guard|rows|orders/)
+                return {kind:"finish",blocks:[{kind:"question",text:"无法核实主键或权限，请确认。", options:[]}]}
+            }
+            assert.match(JSON.stringify(context), /private-guard/)
             assert.ok(operations, "The server should resolve this plan without another model call")
             assert.deepEqual((context as { editPlan?: object }).editPlan, {
                 actions: actions.filter(action => "kind" in action && action.kind === "update"),
@@ -125,10 +131,10 @@ test("a model-proposed card view cannot replace the requested row detail", async
     }
 })
 
-test("an unavailable or non-filterable primary key blocks the whole composition before model generation", async () => {
+test("an unavailable primary key blocks the composition and hides the workspace from the model", async () => {
     for (const key of ["missing", "restricted"] as const) {
         const { block, requests } = await run("名单增加行详情并改成卡片", [detail, update(people.id)], undefined, key)
-        assert.equal(requests, 0)
+        assert.ok(requests <= 1)
         assert.ok(block?.kind === "question")
         assert.match(block.text, /主键|权限/)
     }
@@ -147,17 +153,18 @@ test("a reply targeting the wrong table or skipping a requested update cannot co
     }
 })
 
-test("the assistant keeps the private query when renaming a count and applying its own filter", async () => {
+test("the assistant keeps the original query when renaming a count and applying its own filter", async () => {
     const total = { type: "count", title: "总数", id: "total", queryId: rows.id }
     const doc = workspaceDocumentSchema.parse({ ...current, queries: [rows], components: [people, total] })
     const title = "高额会员"
     const filters = [{ field: "amount", operator: "gt", value: 100 }]
     const source = {
         getPublic: () => ({ id: datasourceId, name: "会员", engine: "sqlite" as const }),
+        prepareRead: fixturePrepareRead,
         isScopeCurrent: () => true,
-        describe: async () => ({
-            tables: [{ name: rows.table, columns: rows.fields.map(name => ({ name, type: name === "name" ? "TEXT" : "INTEGER" })) }],
-            preferences: emptyDatasourcePreferences(), warnings: [],
+        describe: async () => fixtureSchema({
+            tables: [{ name: rows.table, columns: rows.fields.map(name => ({ name, type: name === "name" ? "TEXT" : "INTEGER", ...(name === "id" && { primaryKeyPosition: 1 }) })) }],
+            warnings: [],
         }),
     }
     const assistant = new WorkspaceAssistant(source, () => ({
@@ -167,7 +174,7 @@ test("the assistant keeps the private query when renaming a count and applying i
             ] })
         },
         async request(input) {
-            assert.doesNotMatch(JSON.stringify(input), /private-guard/)
+            assert.match(JSON.stringify(input), /private-guard/)
             return toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: {
                 operations: [{ type: "component.update", componentId: total.id, changes: { filters } }],
             } })

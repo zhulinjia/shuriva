@@ -32,9 +32,11 @@ export function inspectInstance(path: string, key: Buffer) {
             UNION ALL SELECT encrypted_payload FROM datasource_metadata
             UNION ALL SELECT encrypted_payload FROM datasource_baselines
             UNION ALL SELECT encrypted_payload FROM datasource_rule_history
+            UNION ALL SELECT encrypted_payload FROM assistant_dialogue_snapshots
+            UNION ALL SELECT encrypted_payload FROM workspace_assistant_memory
             UNION ALL SELECT payload FROM workspace_history
             UNION ALL SELECT payload FROM workspace_transform_sources
-            UNION ALL SELECT value FROM settings WHERE key='ai'
+            UNION ALL SELECT value FROM settings WHERE key='ai' OR key GLOB 'source-dictionary:*'
         `)
         for (const row of encrypted.iterate()) secrets.open(row.value)
         const files = db.prepare<[], { id: string; encrypted_config: string }>(
@@ -60,12 +62,15 @@ export function revokeRestoredSessions(path: string) {
     const db = new Database(path, { fileMustExist: true, timeout: 0 })
     try {
         db.pragma("trusted_schema = OFF")
-        if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='sessions' COLLATE NOCASE").get()) invalid()
+        if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name COLLATE NOCASE IN ('sessions','assistant_dialogue_snapshots')").get()) invalid()
         db.pragma("synchronous = FULL")
-        db.prepare("DELETE FROM sessions").run()
+        db.transaction(() => {
+            db.prepare("DELETE FROM assistant_dialogue_snapshots").run()
+            db.prepare("DELETE FROM sessions").run()
+        }).immediate()
         db.pragma("wal_checkpoint(TRUNCATE)")
     } finally { db.close() }
     inspect(path, checked => {
-        if (checked.prepare("SELECT 1 FROM sessions LIMIT 1").get()) invalid()
+        if (checked.prepare("SELECT 1 FROM sessions UNION ALL SELECT 1 FROM assistant_dialogue_snapshots LIMIT 1").get()) invalid()
     })
 }

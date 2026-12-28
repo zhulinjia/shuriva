@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util"
-import { apiActionsChanged } from "../../shared/workspace-binding-changes.js"
+import { apiActionsChanged, changedRecordForms } from "../../shared/workspace-binding-changes.js"
 import { hasTransforms } from "../../shared/schemas/browser-transform.js"
 import type { WorkspaceHistoryRequest } from "../../shared/schemas/workspace-requests.js"
 import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
@@ -13,7 +13,7 @@ import type { TransformWrite } from "./transform-write.js"
 
 function reviewHistoryBindings(before: WorkspaceDocument, after: WorkspaceDocument) {
     const actionsChanged = changedActionBindings(after, before).length || changedActionBindings(before, after).length ||
-        apiActionsChanged(before, after)
+        apiActionsChanged(before, after) || changedRecordForms(before, after).length
     const relations = (doc: WorkspaceDocument) => doc.components.flatMap((item) => item.type === "table" && item.rowsFrom ? [[item.id, item.rowsFrom]] : [])
     const relationsChanged = JSON.stringify(relations(before)) !== JSON.stringify(relations(after))
     if (!actionsChanged && !relationsChanged) return

@@ -11,7 +11,6 @@ import { resolveRowsRelation } from "../../server/datasources/related-rows.js"
 import { changedBindingQueries } from "../../server/workspaces/bindings.js"
 import { WorkspaceService } from "../../server/workspaces/service.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
-import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
 import { workspaceDocumentSchema, type WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
 import { createFixture, tablePreview, WRITE_HEADERS } from "./fixture.js"
@@ -47,7 +46,7 @@ async function setup(t: TestContext) {
     const relation = (from: string) => ({
         id: relationId, fromTable: "repairs", toTable: "devices", mappings: [{ from, to: "asset" }], description: "",
     })
-    const preferences = await sources.updateMetadata(datasourceId, { ...emptyDatasourcePreferences(), relations: [relation("device")] })
+    const preferences = await sources.updateMetadata(datasourceId, { ...(await sources.describe(datasourceId)).preferences, relations: [relation("device")] })
     async function binding() {
         const schema = await sources.describe(datasourceId)
         const relations = getQueryRelations(schema.tables, schema.preferences.relations, "sqlite", datasourceId)
@@ -57,12 +56,25 @@ async function setup(t: TestContext) {
         return { componentId: "devices", relationId, keyField, keyType, childField, mappingFingerprint }
     }
     const parent = {
-        id: "assets", datasourceId, table: "devices", fields: ["asset", "label"],
-        filters: [{ field: "enabled", operator: "eq", value: 1 }],
+        id: "assets", identity: "asset", inputs: ["region"],
+        datasourceId,
+        table: "devices",
+        fields: ["asset", "label"],
+        filters: [],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT asset, label FROM devices WHERE enabled = :p0",
+        parameters: {"p0":1},
     }
     const child = {
-        id: "jobs", datasourceId, table: "repairs", fields: ["ref", "cost"], limit: 1,
-        orderBy: { field: "ref", direction: "desc" }, filters: [{ field: "outcome", operator: "eq", value: "done" }],
+        id: "jobs", identity: "ref",
+        datasourceId,
+        table: "repairs",
+        fields: ["ref", "cost"],
+        limit: 1,
+        filters: [],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT ref, cost FROM repairs WHERE outcome = :p0 ORDER BY ref DESC",
+        parameters: {"p0":"done"},
     }
     const devices = {
         id: "devices", type: "table", title: "设备", queryId: parent.id,
@@ -162,7 +174,7 @@ test("related reads reject missing, foreign or malformed controls and cannot be 
     assert.equal((await post("/api/workspaces/preview", unbound)).statusCode, 200)
     assert.equal((await post("/api/workspaces/preview", { ...unbound, params: selection })).statusCode, 400)
     const otherSource = await connectOther()
-    await sources.updateMetadata(otherSource, { ...preferences, revision: 0 })
+    await sources.updateMetadata(otherSource, { ...preferences, revision: (await sources.describe(otherSource)).preferences.revision })
     const otherQueries = draft.queries.map((query) => ({ ...query, datasourceId: otherSource }))
     const wrongMapping = (changed: object) => ({
         ...draft, components: [devices, { ...jobs, rowsFrom: { ...jobs.rowsFrom, ...changed } }],
@@ -171,9 +183,10 @@ test("related reads reject missing, foreign or malformed controls and cannot be 
         wrongMapping({ componentId: jobs.id }), wrongMapping({ childField: "replacement" }), wrongMapping({ keyType: "text" }),
         wrongMapping({ mappingFingerprint: "x".repeat(43) }), wrongMapping({ relationId: randomUUID() }),
         { ...draft, queries: [parent, otherQueries[1]] }, { ...draft, queries: otherQueries },
-        { ...draft, queries: [{ ...parent, distinct: true }, child] },
-        { ...draft, queries: [{ ...parent, fields: ["label"], groupBy: ["label"] }, child] },
-        { ...draft, queries: [parent, { ...child, distinct: true }] },
+        { ...draft, queries: [{ ...parent, sql: parent.sql.replace("SELECT", "SELECT DISTINCT") }, child] },
+        { ...draft, queries: [{ ...parent, fields: ["label"], identity: undefined,
+            sql: "SELECT label FROM devices WHERE enabled = :p0 GROUP BY label" }, child] },
+        { ...draft, queries: [parent, { ...child, sql: child.sql.replace("SELECT", "SELECT DISTINCT") }] },
         { ...draft, components: [devices, jobs, { id: "n", type: "count", title: "计数", queryId: child.id }] },
         { ...draft, components: [devices, jobs, { ...jobs, id: "copy", rowsFrom: undefined }] },
         { ...draft, components: [devices, jobs, { id: "d", type: "detail", title: "详情", queryId: "d",
@@ -186,44 +199,45 @@ test("related reads reject missing, foreign or malformed controls and cannot be 
     assert.deepEqual((await preview(document)).json(), first)
 })
 
-test("narrowing assistant scope preserves saved administration reads but parent edits revalidate both ends", async (t) => {
+test("revoking a relation key invalidates saved reads and parent edits revalidate both ends", async (t) => {
     const { sources, datasourceId, parent, child, devices, jobs, preferences, document, draft, open, preview } = await setup(t)
     const { id, revision, query, update } = await open()
     const baseline = { id, revision }
-    await sources.updateMetadata(datasourceId, {
-        ...preferences, aiScope: { mode: "selected", tables: [
-            { name: "devices", columns: ["asset", "label", "region", "enabled"] },
-            { name: "repairs", columns: ["ref", "cost", "outcome"] },
-        ] },
-    })
     assert.deepEqual((await query()).json(), first)
     assert.deepEqual((await preview(document, selection, baseline)).json(), first)
-    assert.equal((await preview(document)).statusCode, 400)
+    await sources.updateMetadata(datasourceId, {
+        ...preferences, access: { version: 3, tables: preferences.access.tables.map(t => ({
+            ...t, columns: t.columns.filter(c => t.name === "devices" || ["ref", "cost", "outcome"].includes(c.name)),
+        })) },
+    })
+    assert.equal((await query()).statusCode, 403)
+    assert.equal((await preview(document, selection, baseline)).statusCode, 403)
+    assert.equal((await preview(document)).statusCode, 403)
     for (const modified of [
-        { ...draft, queries: [{ ...parent, filters: [] }, child] },
+        { ...draft, queries: [{ ...parent, parameters: { p0: 0 } }, child] },
         { ...draft, components: [{ ...devices, controls: [] }, jobs] },
     ]) {
         const parsed = workspaceDocumentSchema.parse(modified)
         assert.deepEqual(changedBindingQueries(parsed, document), new Set([parent.id, child.id]))
-        assert.equal((await preview(modified, { ...selection, offset: 1 }, baseline)).statusCode, 400)
-        assert.equal((await update(modified)).statusCode, 400)
+        assert.equal((await preview(modified, { ...selection, offset: 1 }, baseline)).statusCode, 403)
+        assert.equal((await update(modified)).statusCode, 403)
     }
     const styled = { ...draft, components: [{ ...devices, title: "新设备",
         columns: [{ field: "asset", width: 144 }],
         views: [{ name: "按设备查看", columns: [{ field: "asset", order: 0 }] }],
     }, jobs] }
     assert.deepEqual(changedBindingQueries(workspaceDocumentSchema.parse(styled), document), new Set())
-    assert.deepEqual((await preview(styled, selection, baseline)).json(), first)
-    assert.equal((await update(styled)).statusCode, 200)
+    assert.equal((await preview(styled, selection, baseline)).statusCode, 403)
+    assert.equal((await update(styled)).statusCode, 403)
 })
 
-test("count-only conditions do not rebind a child outside the current AI scope", async (t) => {
+test("count-only conditions do not rebind a child without AI value access", async (t) => {
     const { sources, preferences, datasourceId, parent, devices, jobs, count, draft, document, preview, open, post } = await setup(t)
     const { id, revision, update, url } = await open()
     await sources.updateMetadata(datasourceId, {
-        ...preferences, aiScope: { mode: "selected", tables: [
-            { name: "devices", columns: ["asset", "label", "region", "enabled"] },
-        ] },
+        ...preferences, access: { version: 3, tables: preferences.access.tables.map(t => ({
+            ...t, columns: t.columns.map(c => ({ ...c, allowAiValues: t.name === "devices", permissionOrigin: "user" })),
+        })) },
     })
     const card = { ...count, filters: [{ field: "asset", operator: "eq", value: 1 }] }
     const edited = workspaceDocumentSchema.parse({ ...draft, components: [devices, jobs, card] })
@@ -263,7 +277,14 @@ test("relation replacement under one ID blocks the old mapping without breaking 
 
 test("an offline parent source cannot block a table from an independent source", async (t) => {
     const { independent, draft, workspaces, path, jobs, devices } = await setup(t)
-    const separate = { id: "teams", datasourceId: await independent(), table: "records", fields: ["name"] }
+    const separate = {
+        id: "teams",
+        datasourceId: await independent(),
+        table: "records",
+        fields: ["name"],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT name FROM records",
+    }
     const { id, revision } = await workspaces.create(workspaceDocumentSchema.parse({
         ...draft, queries: [...draft.queries, separate],
         components: [...draft.components, { id: "teams", type: "table", title: "部门", queryId: separate.id }],
@@ -385,8 +406,18 @@ test("logout during binding validation prevents both a create receipt and a work
 
 test("an independent chart cannot override parent and child conditions in saved reads, totals or previews", async t => {
     const { devices, jobs, draft, post, preview, save, datasourceId, app, headers, sources, preferences } = await setup(t)
-    const regions = { id: "regions", datasourceId, table: "devices", fields: ["region", "n"], groupBy: ["region"],
-        aggregates: [{ field: "asset", fn: "count", as: "n" }], filters: [{ field: "asset", operator: "lt", value: 3 }] }
+    const regions = {
+        id: "regions",
+        datasourceId,
+        table: "devices",
+        fields: ["region", "n"],
+        inputs: ["label"],
+        filters: [],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT region, COUNT(asset) AS n FROM devices WHERE asset < :p0 GROUP BY region",
+        parameters: {"p0":3},
+        annotations: { measures: [{ field: "asset", fn: "count", as: "n" }], dimensions: ["region"] },
+    }
     const chart = { id: "distribution", type: "chart", chartType: "bar", title: "区域设备", queryId: regions.id,
         xField: "region", yField: "n",
         pageFilters: [{ id: "deviceName", field: "label", label: "名称", operator: "eq", valueType: "text" }] }
@@ -423,24 +454,25 @@ test("an independent chart cannot override parent and child conditions in saved 
         assert.equal((await read(params)).statusCode, 400)
         assert.equal((await preview(document, params)).statusCode, 400)
     }
-    await sources.updateMetadata(datasourceId, { ...preferences, access: { tables: [
-        { name: "devices", columns: [{ name: "region", filter: false }] },
-    ] } })
+    const access = structuredClone(preferences.access)
+    for (const table of access.tables) table.columns = table.columns.filter(c => c.name !== "region")
+    await sources.updateMetadata(datasourceId, { ...preferences, access })
     assert.ok([400, 403].includes((await read({ parent: { key: 1, link: east } })).statusCode))
 })
 
 test("chart selection narrows a pivot before grouping and counts the filtered groups", async t => {
     const { datasourceId, save, post, headers, app } = await setup(t)
-    const base = { datasourceId, table: "devices", aggregates: [{ field: "asset", fn: "count", as: "n" }] }
+    const measures = [{ field: "asset", fn: "count", as: "n" }]
+    const base = { datasourceId, table: "devices", operation: { id: "data.query", version: 2 } }
     const chart = { id: "regions", title: "区域", queryId: "areas", type: "chart", chartType: "bar",
         xField: "region", yField: "n" }
     const table = { id: "pivot", title: "状态", type: "table", queryId: "groups",
         subview: { ownerId: chart.id, event: "point", mode: "drawer", title: "分组" },
         recordView: { kind: "pivot", rowField: "region", columnField: "label", valueField: "n" } }
     const saved = await save({ version: 2, title: "透视", components: [chart, table], queries: [
-        { ...base, id: "areas", groupBy: ["region"], fields: ["region", "n"] },
-        { ...base, id: "groups", groupBy: ["region", "label"], fields: ["region", "label", "n"],
-            filters: [{ field: "enabled", operator: "eq", value: 1 }] },
+        { ...base, id: "areas", fields: ["region", "n"], annotations: { dimensions: ["region"], measures }, sql: "SELECT region, COUNT(asset) AS n FROM devices GROUP BY region" },
+        { ...base, id: "groups", fields: ["region", "label", "n"], annotations: { dimensions: ["region","label"], measures },
+            sql: "SELECT region, label, COUNT(asset) AS n FROM devices WHERE enabled = 1 GROUP BY region, label" },
     ] })
     assert.equal(saved.statusCode, 201, saved.body)
     const { id, revision } = saved.json<{ id: string; revision: number }>()

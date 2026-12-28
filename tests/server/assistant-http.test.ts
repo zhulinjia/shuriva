@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { randomUUID } from "node:crypto"
 import { DatasourceService } from "../../server/datasources/service.js"
+import { WorkspaceAssistant } from "../../server/ai/service.js"
+import { aiFailure } from "../../server/ai/failure.js"
 import { ServiceError } from "../../server/errors.js"
 import { seedModelService } from "../fixtures/model-service.js"
 import { assistantErrorSchema, assistantResponseSchema, evidenceResponseSchema } from "../../shared/schemas/assistant-turn.js"
@@ -20,7 +22,7 @@ test("saved targeted edits keep sibling sources, private settings and shared que
     const original = documentFor(id)
     const current = workspaceDocumentSchema.parse({
         ...original, title: "private-page", description: "private-description",
-        queries: [{ ...original.queries[0], filters: [{ field: "status", operator: "eq", value: "private-filter" }] },
+        queries: [{ ...original.queries[0], sql: original.queries[0]!.sql + " WHERE status = :status", parameters: {status: "private-filter"} },
             { ...original.queries[0], datasourceId: other, id: "private-second" }],
         components: [
             { ...original.components[0], layout: { hidden: true } },
@@ -36,7 +38,7 @@ test("saved targeted edits keep sibling sources, private settings and shared que
     const messages: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
         messages.push(String(init.body))
-        return Response.json(chatToolReply(toolCall("plan_workspace", { actions: [
+        return Response.json(chatToolReply(toolCall("plan_workspace", { delivery: { goal: "edit", requirements: [{ requirement: input.instruction }] }, actions: [
             { kind: "rename", targetId: "table", title: "订单" },
         ] }), "assistant_step"))
     })
@@ -52,7 +54,8 @@ test("saved targeted edits keep sibling sources, private settings and shared que
     assert.ok(block?.kind === "draft", response.body)
     assert.deepEqual(block.document, { ...current, components: current.components.map(c => c.id === "table" ? { ...c, title: "订单" } : c) })
     assert.equal(messages.length, 1)
-    assert.doesNotMatch(messages[0]!, /private-/)
+    assert.match(messages[0]!, /private-filter/)
+    assert.doesNotMatch(messages[0]!, /private-(?:page|description|second|sibling|title|detail|row)/)
     assert.ok(!messages[0]!.includes(other))
     assert.equal((await ask([other])).statusCode, 409)
     assert.equal(messages.length, 1)
@@ -73,9 +76,16 @@ test("HTTP evidence pages do not rerun the model, while a natural-language conti
         assert.ok(!body.includes("private-business-value"))
         const context = JSON.parse(JSON.parse(body).messages.at(-1).content)
         sends++
+        if (context.consultation) {
+            assert.deepEqual(context.sources, [])
+            assert.deepEqual(context.events, ["sources_unavailable"])
+            assert.doesNotMatch(body, /private-business-value|temporary failure|示例库/)
+            return Response.json(chatToolReply({ kind: "finish", blocks: [{ kind: "text", text: "当前连接不可用，可以重新选择来源。" }] }, "assistant_step"))
+        }
+        const delivery = { goal: "answer", requirements: [{ requirement: context.instruction }] }
         const step = context.results.length
             ? { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }
-            : context.page ? toolCall(context.page.tool, context.page.args) : toolCall("list_datasets", {})
+            : context.page ? toolCall(context.page.tool, { ...context.page.args, delivery }) : toolCall("list_datasets", { delivery })
         return Response.json(chatToolReply(step, "assistant_step"))
     })
     const missingSource = await post("turns", { ...input, datasourceIds: [] })
@@ -83,7 +93,10 @@ test("HTTP evidence pages do not rerun the model, while a natural-language conti
     assert.equal(sends, 0)
     const reply = await post("turns", input)
     assert.equal(reply.statusCode, 200, reply.body)
-    const [catalog] = assistantResponseSchema.parse(reply.json()).blocks
+    const parsed = assistantResponseSchema.parse(reply.json())
+    const [catalog] = parsed.blocks
+    assert.ok(parsed.activity?.some(item => item.kind === "tool" && item.tool === "list_datasets" && item.code === "ok"))
+    assert.doesNotMatch(JSON.stringify(parsed.activity), /private-business-value|sample/)
     assert.ok(catalog?.kind === "evidence")
     const pageRef = catalog.rows[0]?.pageRef
     assert.ok(pageRef)
@@ -97,6 +110,13 @@ test("HTTP evidence pages do not rerun the model, while a natural-language conti
     assert.equal(offline.statusCode, 503, offline.body)
     assert.equal(assistantErrorSchema.parse(offline.json()).action, "retry")
     assert.equal(sends, 2)
+    const consultation = await post("turns", { ...input, conversationId: randomUUID(), requestId: randomUUID(),
+        consultation: true, events: ["sources_unavailable"], instruction: "为什么失败？" })
+    assert.equal(consultation.statusCode, 200, consultation.body)
+    const explanation = assistantResponseSchema.parse(consultation.json())
+    assert.ok(explanation.dialogueRef && explanation.blocks[0]?.kind === "text")
+    assert.ok(!explanation.activity?.some(item => item.kind === "tool"))
+    assert.equal(sends, 3)
     outage.mock.restore()
     const timeout = t.mock.method(DatasourceService.prototype, "describe", async () => {
         throw new ServiceError("upstream_failure", "模型服务响应超时", "ai_timeout")
@@ -106,15 +126,15 @@ test("HTTP evidence pages do not rerun the model, while a natural-language conti
     assert.equal(failureOnPage.action, "retry")
     assert.equal(failureOnPage.stage, "sources")
     assert.match(failureOnPage.error, /数据源结构超时/)
-    assert.equal(sends, 2)
+    assert.equal(sends, 3)
     timeout.mock.restore()
     const page = await post("evidence-page", { requestId: randomUUID(), pageRef })
     const { block } = evidenceResponseSchema.parse(page.json())
     assert.ok(block.rows.some(({ cells }) => cells[0] === "status"))
-    assert.equal(sends, 2)
+    assert.equal(sends, 3)
     const next = await post("turns", { ...input, requestId: randomUUID(), instruction: "继续查字段", continuation: { pageRef } })
     assert.equal(next.statusCode, 200, next.body)
-    assert.equal(sends, 4)
+    assert.equal(sends, 5)
     const denied = await post("evidence-page", { requestId: randomUUID(), pageRef: pageRef + "x" })
     assert.equal(denied.statusCode, 409)
     assert.equal(assistantErrorSchema.parse(denied.json()).action, "refresh")
@@ -123,7 +143,27 @@ test("HTTP evidence pages do not rerun the model, while a natural-language conti
     const failure = assistantErrorSchema.parse(stale.json())
     assert.equal(failure.requestId, input.requestId)
     assert.equal(failure.action, "reselect")
-    assert.equal(sends, 4)
+    assert.equal(sends, 5)
+})
+
+test("HTTP recovery actions match the failing service or scope and expose only safe text", async t => {
+    const { app, login } = await createFixture(t)
+    const headers = { ...WRITE_HEADERS, cookie: await login() }
+    const payload = assistantInput({ instruction: "查询", datasourceIds: [randomUUID()] })
+    const cases = {
+        ai_access_denied: "configure", ai_model_unavailable: "configure", ai_endpoint_redirect: "configure",
+        ai_request_rejected: "reselect", ai_connection_failed: "retry", ai_dialogue_unavailable: "none",
+        ai_source_scope_changed: "refresh", ai_response_too_large: "narrow",
+    } as const
+    for (const key of Object.keys(cases) as (keyof typeof cases)[]) {
+        const service = t.mock.method(WorkspaceAssistant.prototype, "turn", async () => { throw aiFailure(key) })
+        const reply = await app.inject({ method: "POST", url: "/api/assistant/turns", headers, payload })
+        service.mock.restore()
+        const failure = assistantErrorSchema.parse(reply.json())
+        assert.equal(failure.code, key)
+        assert.equal(failure.action, cases[key])
+        assert.equal(failure.retryable, cases[key] === "retry")
+    }
 })
 
 for (const change of ["logout", "profile", "revision"] as const) {
@@ -148,7 +188,7 @@ for (const change of ["logout", "profile", "revision"] as const) {
             } else {
                 await workspaces.update(saved.id, saved.revision, { ...saved.document, title: "已修改" })
             }
-            return Response.json(chatToolReply(toolCall("describe_workspace", {}), "assistant_step"))
+            return Response.json(chatToolReply(toolCall("describe_workspace", { delivery: { goal: "answer", requirements: [{ requirement: input.instruction }] } }), "assistant_step"))
         })
         const payload = { ...input, editor: { ...input.editor, kind: "saved", workspaceId: saved.id, revision: saved.revision } }
         const reply = await app.inject({ method: "POST", url: "/api/assistant/turns", headers, payload })

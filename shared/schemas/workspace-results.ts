@@ -14,6 +14,8 @@ const rows = z.custom<WorkspaceQueryRow[]>((value) =>
 
 const filterOptionSchema = z.strictObject({
     field: z.string().min(1).max(255),
+    // Only the SQL compiler can associate a pre-projection input with a visible output.
+    outputField: z.string().min(1).max(255).optional(),
     date: z.literal(true).optional(),
     equalityOnly: z.literal(true).optional(),
     values: z.array(z.string().min(1).max(128)).min(1).max(64).optional(),
@@ -41,6 +43,6 @@ export const queryDetailsSchema = z.strictObject({
     sql: z.string().min(1).nullable(),
     parameters: z.array(z.strictObject({ type: z.enum(["string", "number", "boolean", "null"]) })),
     page: z.strictObject({ limit: z.int().positive(), offset: z.int().nonnegative(), extraRow: z.boolean() }).optional(),
-    features: z.array(z.enum(["custom", "group", "distinct", "filters", "sort", "link", "related", "selection", "lookup"])),
+    features: z.array(z.enum(["custom", "group", "distinct", "filters", "sort", "link", "related", "selection"])),
 }).refine(detail => detail.sql !== null || !detail.parameters.length && !detail.features.length)
 export type QueryDetails = z.infer<typeof queryDetailsSchema>

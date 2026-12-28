@@ -42,8 +42,22 @@ test("text row identities reject SQLite display collisions and have their own li
     const document = {
         version: 2, title: "Cards",
         queries: [
-            { id: "list", datasourceId, table: "member_cards", fields: ["card_no"] },
-            { id: "detail", datasourceId, table: "member_cards", fields: ["nickname"] },
+            {
+                id: "list",
+                datasourceId,
+                table: "member_cards",
+                fields: ["card_no"], identity: "card_no",
+                operation: { id: "data.query", version: 2 } as const,
+                sql: "SELECT card_no FROM member_cards",
+            },
+            {
+                id: "detail",
+                datasourceId,
+                table: "member_cards",
+                fields: ["card_no", "nickname"], identity: "card_no",
+                operation: { id: "data.query", version: 2 } as const,
+                sql: "SELECT card_no, nickname FROM member_cards",
+            },
         ],
         components: [
             { id: "list", queryId: "list", type: "table", title: "Cards" },
@@ -54,7 +68,7 @@ test("text row identities reject SQLite display collisions and have their own li
         payload: { document, componentId: "detail", params: { rowKey } } })
     const listed = await app.inject({ method: "POST", url: "/api/workspaces/preview", headers: { ...WRITE_HEADERS, cookie },
         payload: { document, componentId: "list" } })
-    assert.equal(listed.statusCode, 200)
+    assert.equal(listed.statusCode, 200, listed.body)
     const { rows } = listed.json<{ rows: { card_no: string }[] }>()
     for (const marker of ["[二进制 · 2 字节]", "a\uFFFDb"]) {
         const ambiguous = rows.filter((row) => row.card_no === marker)
@@ -64,10 +78,10 @@ test("text row identities reject SQLite display collisions and have their own li
         assert.equal(refused.statusCode, 400)
         assert.equal("rows" in refused.json(), false)
     }
-    assert.deepEqual((await preview("")).json().rows, [{ nickname: "样例丁" }])
+    assert.deepEqual((await preview("")).json().rows, [{ card_no: "", nickname: "样例丁" }])
     const found = await preview(key)
     assert.equal(found.statusCode, 200, found.body)
-    assert.deepEqual(found.json().rows, [{ nickname: "long key" }])
+    assert.deepEqual(found.json().rows, [{ card_no: key, nickname: "long key" }])
     assert.equal((await preview(key + "x")).statusCode, 400)
     const filter = { field: "card_no", operator: "eq", value: key }
     assert.equal(workspaceDocumentSchema.safeParse({ ...document, queries: document.queries.map((q) => ({ ...q, filters: [filter] })) }).success, false)
@@ -116,14 +130,44 @@ test("interactive workspaces filter, sort, resolve keys and persist independentl
                 datasourceId: sales,
                 table: "sales_orders",
                 fields: ["order_key", "reference_code", "fulfillment_state", "gross_total"],
-                filters: [{ field: "fulfillment_state", operator: "ne", value: "archived" }],
-                orderBy: { field: "gross_total", direction: "asc" },
+                identity: "order_key",
                 limit: 2,
+                operation: { id: "data.query", version: 2 } as const,
+                sql: "SELECT order_key, reference_code, fulfillment_state, gross_total FROM sales_orders WHERE fulfillment_state <> :p0 ORDER BY gross_total ASC",
+                parameters: {"p0":"archived"},
             },
-            { id: "order-detail", datasourceId: sales, table: "sales_orders", fields: ["reference_code", "placed_day", "gross_total"] },
-            { id: "members", datasourceId: services, table: "member_cards", fields: ["card_no", "nickname", "membership_band"] },
-            { id: "subscriptions", datasourceId: services, table: "subscriptions", fields: ["subscription_code", "expires_on"] },
-            { id: "stock", datasourceId: services, table: "inventory", fields: ["sku_code", "stock_count"] },
+            {
+                id: "order-detail",
+                datasourceId: sales,
+                table: "sales_orders",
+                fields: ["order_key", "reference_code", "placed_day", "gross_total"], identity: "order_key",
+                operation: { id: "data.query", version: 2 } as const,
+                sql: "SELECT order_key, reference_code, placed_day, gross_total FROM sales_orders",
+            },
+            {
+                id: "members",
+                datasourceId: services,
+                table: "member_cards",
+                fields: ["card_no", "nickname", "membership_band"], identity: "card_no",
+                operation: { id: "data.query", version: 2 } as const,
+                sql: "SELECT card_no, nickname, membership_band FROM member_cards",
+            },
+            {
+                id: "subscriptions",
+                datasourceId: services,
+                table: "subscriptions",
+                fields: ["subscription_code", "expires_on"],
+                operation: { id: "data.query", version: 2 } as const,
+                sql: "SELECT subscription_code, expires_on FROM subscriptions",
+            },
+            {
+                id: "stock",
+                datasourceId: services,
+                table: "inventory",
+                fields: ["sku_code", "stock_count"],
+                operation: { id: "data.query", version: 2 } as const,
+                sql: "SELECT sku_code, stock_count FROM inventory",
+            },
         ],
         components: [
             {
@@ -203,7 +247,7 @@ test("interactive workspaces filter, sort, resolve keys and persist independentl
     )
     assert.deepEqual(orders(await preview("orders", { controls: { state: "archived" } })), [])
     assert.deepEqual(orders(await preview("order-detail", { rowKey: "9007199254740993" })), [
-        { reference_code: "SO-002", placed_day: "2026-06-01", gross_total: 10.5 },
+        { order_key: "9007199254740993", reference_code: "SO-002", placed_day: "2026-06-01", gross_total: 10.5 },
     ])
     assert.deepEqual(orders(await preview("order-detail", { rowKey: 200 })), [])
     assert.deepEqual(orders(await preview("members", { controls: { card: "0012" } })).map((row) => row.card_no), ["0012"])

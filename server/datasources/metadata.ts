@@ -1,7 +1,8 @@
 import type { DatasourcePreferences, DatasourceRelation, DatasourceTable, MetadataWarning, SchemaRead } from "../../shared/schemas/datasource-metadata.js"
+import { DATASOURCE_COLUMN_LIMIT } from "../../shared/schemas/source-access.js"
 
 export const MAX_TABLES = 500
-export const MAX_COLUMNS = 10_000
+export const MAX_COLUMNS = DATASOURCE_COLUMN_LIMIT
 export const MAX_KEYS = 10_000
 const MAX_COMMENT_LENGTH = 1500
 

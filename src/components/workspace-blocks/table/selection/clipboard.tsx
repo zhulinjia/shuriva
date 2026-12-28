@@ -43,7 +43,6 @@ export function handleCellKey(
     event: KeyboardEvent<HTMLTableSectionElement>,
     rows: readonly WorkspaceQueryRow[],
     columns: readonly WorkspaceTableColumn[],
-    lookup: Parameters<typeof copyCellText>[2],
     write: ReturnType<typeof useClipboard>["write"],
     decisions?: DisplayPage,
     snapshotAt?: number,
@@ -58,7 +57,7 @@ export function handleCellKey(
         event.preventDefault()
         const column = columns[Number(cell.dataset.copyColumn)]
         if (rows[index] && column && !event.repeat) {
-            void write(copyCellText(rows[index], column, lookup, decisions?.get(column.field)?.[index], snapshotAt), "已复制单元格")
+            void write(copyCellText(rows[index], column, decisions?.get(column.field)?.[index], snapshotAt), "已复制单元格")
         }
         return
     }

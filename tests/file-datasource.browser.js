@@ -18,7 +18,7 @@ export default async function runScenario(page, origin) {
             items.map((row) => Array.from(row.querySelectorAll('td:not(:has([role="checkbox"]))'), (td) => td.textContent)),
         )
         assert(rows.length === 5, "Looking up customer names must preserve all five orders")
-        const expected = { "SO-01": customerName, "SO-02": "一号", "SO-03": "—", "SO-04": "未匹配", "SO-05": "未匹配" }
+        const expected = { "SO-01": customerName, "SO-02": "一号", "SO-03": "—", "SO-04": "—", "SO-05": "—" }
         for (const [orderId, name] of Object.entries(expected)) {
             assert(rows.find(([id]) => id === orderId)?.[2] === name, `Incorrect lookup on ${orderId}: ${JSON.stringify(rows)}`)
         }
@@ -82,6 +82,7 @@ export default async function runScenario(page, origin) {
         await form.getByRole("button", { name: "确认导入" }).click()
         await dialog.waitFor({ state: "hidden" })
         await sourceEntry.waitFor()
+        await view.locator("li").filter({ hasText: sourceName }).getByText(/已补全.*张表/).waitFor()
         assert(schemaRequests === 0, "Listing and importing sources must not request a schema before opening a source")
         view.off("request", countSchemas)
         await sourceEntry.click()
@@ -89,6 +90,14 @@ export default async function runScenario(page, origin) {
         const navigation = view.locator("main aside")
         await navigation.getByRole("button", { name: /^订单/ }).click()
         assert(await navigation.getByRole("button", { name: /^导入说明/ }).count() === 0, "Unselected sheet must not appear in the source")
+        assert(await view.getByRole("checkbox", { name: "允许读取当前结果中的全部表和字段", exact: true }).isChecked(), "Imported tables should be readable immediately")
+        for (const name of [/^客户/, /^订单/]) {
+            await navigation.getByRole("button", { name }).click()
+            await view.getByRole("tab", { name: "权限与分析" }).click()
+            assert(await view.getByLabel("当前结果全部读取").isChecked(), "Imported fields should be readable")
+            assert(await view.getByLabel("当前结果全部AI 取值").isChecked(), "All fields classified as normal should allow value probes after analysis")
+            assert(await button("AI 重新分析本表").isEnabled(), "AI should be able to reanalyze the imported fields")
+        }
         stage = "confirm relation"
         await view.getByRole("tab", { name: "表关系" }).click()
         await button("添加关系").click()
@@ -109,7 +118,6 @@ export default async function runScenario(page, origin) {
         await view.getByRole("textbox", { name: "描述你想完成的业务任务" }).fill("生成文件订单工作台，显示每笔订单的金额和客户名称，并统计订单总数")
         await button("发送").click()
         await view.getByRole("heading", { name: "文件订单工作台" }).waitFor()
-        await button("打开实时预览").click()
         await checkRows("青禾")
         const workspaceUrl = new URL("/api/workspaces", view.url()).href
         const [created] = await Promise.all([
@@ -175,7 +183,10 @@ export default async function runScenario(page, origin) {
             openWorkspace(view, separateLookupTitle),
         ])
         assert(response.status() === 400, "A saved independent lookup must recheck its relation")
-        await view.getByRole("alert").filter({ hasText: "查询引用的文件表关系已失效" }).waitFor()
+        const failure = await response.json()
+        assert(["sql_invalid", "file_relation_unavailable", "workspace_relation_unavailable"].includes(failure.code),
+            "Removing the relationship should invalidate the join: " + JSON.stringify(failure))
+        await view.getByRole("alert").first().waitFor()
         assert(await view.getByRole("cell", { name: "青禾更新", exact: true }).count() === 0, "A independent workspace must discard old joined rows")
         assert(errors.length === 0, `Unhandled browser errors: ${errors.join("; ")}`)
         return { csv: true, xlsxSheets: 2, importedTables: 2, orders: 5, amount: 50, matched: 3, emptyKeys: 1, orphanKeys: 1,

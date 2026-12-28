@@ -3,7 +3,7 @@ import type { WorkspaceQuery } from "@shared/schemas/workspace"
 import { decimal } from "../../../../shared/decimal.js"
 import { aggregateLabels } from "./query-description.js"
 
-function measure(fn: NonNullable<WorkspaceQuery["aggregates"]>[number]["fn"], field: string) {
+function measure(fn: NonNullable<NonNullable<WorkspaceQuery["annotations"]>["measures"]>[number]["fn"], field: string) {
     if (fn === "countRows") return "行计数，包含空值所在行"
     if (fn === "count") return field + " 非空计数，重复值分别计算"
     if (fn === "countDistinct") return field + " 非空去重计数，相同值只计一次"
@@ -11,7 +11,7 @@ function measure(fn: NonNullable<WorkspaceQuery["aggregates"]>[number]["fn"], fi
 }
 
 function aggregateNotes(query: WorkspaceQuery, rows: WorkspaceQueryRow[], scripted?: ReadonlyMap<string, unknown>) {
-    return (query.aggregates ?? []).map(({ as, fn, field }) => {
+    return (query.annotations?.measures ?? []).map(({ as, fn, field }) => {
         const description = as + " 按 " + measure(fn, field)
         if (scripted?.has(as)) return description + "。显示值由脚本处理，不推断原始值。"
         if (!rows.length) return description
@@ -27,10 +27,10 @@ function aggregateNotes(query: WorkspaceQuery, rows: WorkspaceQueryRow[], script
 }
 
 function countScope(query: WorkspaceQuery) {
-    if (query.sql) return "统计自定义查询的输出行数。"
-    if (query.distinct) return "统计所有输出列组合去重后的行数。"
-    if (query.groupBy?.length) return "统计分组后的组数，组内记录不重复计入组数。"
-    if (query.aggregates?.length) return "统计聚合后的输出行数，原表为空也可能返回一行。"
+    if (query.annotations?.unique) return "统计所有输出列组合去重后的行数。"
+    if (query.annotations?.dimensions?.length) return "统计分组后的组数，组内记录不重复计入组数。"
+    if (query.annotations?.measures?.length) return "统计聚合后的输出行数，原表为空也可能返回一行。"
+    if (query.sql) return "统计查询的输出行数。"
     return "统计符合条件的记录数。"
 }
 
@@ -46,9 +46,8 @@ export function queryEvidence(detail: QueryDetails, query: WorkspaceQuery | unde
     const notes = [rows.length ? "本次返回 " + rows.length + " 行。" : "当前范围未返回记录，不能视为统计值为零。"]
     if (hasMore) notes.push("还有数据未展示，不能按当前结果推断全部记录。")
     else if (detail.page?.offset) notes.push("前面还有页面，本页不代表全部结果。")
-    if (query.sql) return [...notes, "自定义 SQL 的统计范围请核对下方语句。"]
-    if (query.distinct) notes.push("按所有输出列组合去重。")
-    if (query.groupBy?.length) notes.push("按 " + query.groupBy.join("、") + " 分组。")
-    if (query.metricId) notes.push("使用数据源中已确认的指标定义。")
+    if (query.sql && !query.annotations) return [...notes, "统计范围请核对下方 SQL。"]
+    if (query.annotations?.unique) notes.push("按所有输出列组合去重。")
+    if (query.annotations?.dimensions?.length) notes.push("按 " + query.annotations?.dimensions.join("、") + " 分组。")
     return [...notes, ...aggregateNotes(query, rows, scripted)]
 }

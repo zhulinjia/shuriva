@@ -1,3 +1,4 @@
+import { testAccess } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { readdirSync } from "node:fs"
@@ -63,8 +64,8 @@ test("revoked data source requests withhold schema and cannot register or change
     const id = await createSource(await login(), "source", path)
     const base = "/api/datasources/" + id
     await revoke("GET", base + "/schema")
-    await revoke("PUT", base + "/metadata", { ...emptyDatasourcePreferences(), aiScope: { mode: "selected", tables: [] } })
-    assert.equal(catalog.getScope(id)?.revision, 0)
+    await revoke("PUT", base + "/metadata", { ...emptyDatasourcePreferences(), revision: 1 })
+    assert.equal(catalog.getScope(id)?.revision, 1)
 })
 
 test("the retired SQLite path endpoint cannot replace a registered source", async t => {
@@ -91,12 +92,13 @@ test("logout withholds file previews and discards unpublished new and replacemen
     const created = await app.inject({ method: "POST", url: "/api/file-import", headers, payload: fileInput })
     assert.equal(created.statusCode, 201, created.body)
     const { id } = created.json<{ id: string }>()
+    const fileSchema = (await app.inject({ method: "GET", headers, url: "/api/datasources/" + id + "/schema" })).json()
+    const granted = await app.inject({ method: "PUT", headers, url: "/api/datasources/" + id + "/metadata", payload: { ...fileSchema.preferences, access: testAccess(fileSchema.tables), expectedFileRevision: fileSchema.fileRevision } })
+    assert.equal(granted.statusCode, 200, granted.body)
     const base = "/api/datasources/" + id
-    for (const to of ["id", "missing"]) {
-        await revoke("POST", base + "/file-relations/preview", {
-            fromTable: "orders", toTable: "customers", mappings: [{ from: "customer", to }],
-        }, "snapshot")
-    }
+    await revoke("POST", base + "/file-relations/preview", {
+        fromTable: "orders", toTable: "customers", mappings: [{ from: "customer", to: "id" }],
+    }, "snapshot")
     const update = {
         revision: 1, files: [{ name: "orders.csv", content: Buffer.from("customer\n9\n").toString("base64") }],
         tables: [{ ...fileInput.tables[0], mode: "replace" }],

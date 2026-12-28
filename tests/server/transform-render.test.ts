@@ -31,9 +31,9 @@ test("table display, single-cell and selected-row copy prefer inert transform te
     const text = ["=1+1", "<b>文本</b>", null, undefined] as const
     const decisions = tableDecisions(new Map(), component, { rows, transforms: new Map([["email", ready(...text)]]) })
     const page = decisions.get("email")!
-    const contents = rows.map((row, index) => cellContent(row, column, undefined, page[index]))
+    const contents = rows.map((row, index) => cellContent(row, column, page[index]))
     assert.deepEqual(contents.map((cell) => cell.kind === "text" && cell.value), ["=1+1", "<b>文本</b>", "—", "未匹配"])
-    assert.deepEqual(copyCellText(rows[0]!, column, undefined, page[0]), { text: "'=1+1" })
+    assert.deepEqual(copyCellText(rows[0]!, column, page[0]), { text: "'=1+1" })
     assert.deepEqual(copySelectedText({ fields, columns: [column], rows, decisions }, [3, 1, 0, 2]), {
         text: "邮箱\n'=1+1\n<b>文本</b>\n—\n未匹配",
     })
@@ -41,7 +41,7 @@ test("table display, single-cell and selected-row copy prefer inert transform te
     assert.equal(rows[0]?.email, original)
     // Lease expires after rendering and before keydown. Clipboard must check it again.
     page[0]!.deadline = 0
-    assert.ok("error" in copyCellText(rows[0]!, column, undefined, page[0]))
+    assert.ok("error" in copyCellText(rows[0]!, column, page[0]))
     assert.ok("error" in copySelectedText({ fields, columns: [column], rows, decisions }, [0, 1]))
 })
 
@@ -55,8 +55,8 @@ test("missing, paused, expired and malformed displays override even an inherited
         const transforms = state && new Map([["email", state]])
         const decisions = tableDecisions(new Map([["email", [{ kind: "inherit" }]]]), component, { rows, transforms })
         const decision = decisions.get("email")?.[0]
-        assert.equal(cellContent(rows[0]!, column, undefined, decision).kind, "error")
-        assert.ok("error" in copyCellText(rows[0]!, column, undefined, decision))
+        assert.equal(cellContent(rows[0]!, column, decision).kind, "error")
+        assert.ok("error" in copyCellText(rows[0]!, column, decision))
         assert.ok("error" in copySelectedText({ fields, columns: [column], rows, decisions }, [0]))
     }
 })

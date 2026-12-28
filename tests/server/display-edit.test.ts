@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { applyDisplayEdit, displayFeedback } from "../../server/ai/display-edit.js"
-import { editPlanSchema } from "../../server/ai/schemas/edit-plan.js"
+import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
 import { matchesDisplayEdit } from "../../server/ai/display-result.js"
 import { displayColumns } from "../../shared/display-plan/document.js"
 import { compileDisplayPlan } from "../../shared/display-plan/evaluate.js"
@@ -12,8 +12,16 @@ import { uuidSchema } from "../../shared/schemas/identifiers.js"
 type Action = Parameters<typeof applyDisplayEdit>[1]
 const base = workspaceDocumentSchema.parse({
     version: 2, title: "Rules", description: "",
-    queries: [{ id: "q", datasourceId: randomUUID(), table: "t", fields: ["address", "label", "internal"],
-        filters: [{ field: "internal", operator: "eq", value: "private" }] }],
+    queries: [{
+        id: "q",
+        datasourceId: randomUUID(),
+        table: "t",
+        fields: ["address", "label", "internal"],
+        filters: [],
+        operation: { id: "data.query", version: 2 } as const,
+        sql: "SELECT address, label, internal FROM t WHERE internal = :p0",
+        parameters: {"p0":"private"},
+    }],
     components: [{
         id: "a", title: "A", type: "table", queryId: "q",
         columns: [{ field: "address", label: "地址", width: 160, format: "plain" }, { field: "internal", hidden: true }],

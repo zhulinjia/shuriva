@@ -47,13 +47,14 @@ export function componentReadKey(document: WorkspaceDocument, id: string) {
     const controls = rowsFrom && table?.type === "table" ? table.controls : undefined
     // Private reads depend on the owning query and its filter bindings.
     const view = subviewOf(component) ?? subviewOf(table)
+    const record = component.type === "table" ? component.recordView : undefined
     const source = view ? document.components.find(c => c.id === view.ownerId) : undefined
     return JSON.stringify([
         source && source.type !== "placeholder" ? [view, source, document.queries.find(q => q.id === source.queryId)] : undefined,
         document.version, component.type, query, "pageFilters" in component ? component.pageFilters?.map(controlBinding) : undefined,
         component.type === "chart" ? [component.xField, component.yField, component.chartType === "scatter",
             component.splitBy, component.series?.map((s) => s.field)] : undefined,
-        "recordView" in component ? component.recordView : undefined,
+        record?.kind === "cards" || record?.kind === "list" ? undefined : record,
         "controls" in component ? component.controls?.map(controlBinding) : undefined,
         component.type === "count" ? [component.filters, component.display?.type] : undefined,
         "period" in component ? component.period : undefined,
@@ -74,7 +75,7 @@ export function pageFilterBindings(document: WorkspaceDocument) {
             controls.set(control.id, control)
             const list = receivers.get(control.id) ?? []
             list.push(JSON.stringify([component.id, component.type, component.queryId, query?.datasourceId,
-                query?.table, query?.lookup, controlBinding(control)]))
+                query?.table, query?.sql, controlBinding(control)]))
             receivers.set(control.id, list)
         }
     }

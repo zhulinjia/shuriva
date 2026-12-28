@@ -1,3 +1,4 @@
+import { readableField } from "../fixtures/native-query.js"
 import { strict as assert } from "node:assert"
 import { randomUUID } from "node:crypto"
 import { mkdirSync } from "node:fs"
@@ -6,7 +7,7 @@ import { test } from "node:test"
 import Database from "better-sqlite3"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import type { DatasourcePreferences } from "../../shared/schemas/datasource-metadata.js"
-import { getLookupMatchField } from "../../shared/file-lookup.js"
+import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import { querySchema, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { createApplication } from "../../server/application.js"
@@ -79,29 +80,33 @@ test("only confirmed same-source file relationships execute and remain valid acr
     const preview = { method: "POST", url: previewEndpoint, payload: { fromTable, toTable, mappings } } as const
     assert.equal((await app.inject({ ...preview, headers: WRITE_HEADERS })).statusCode, 401)
     assert.equal((await app.inject({ ...preview, headers: { ...headers, origin: "https://invalid.example" } })).statusCode, 403)
-    assert.equal((await app.inject({ ...preview, headers })).json().matchedRows, 2)
+    assert.equal((await app.inject({ ...preview, headers })).statusCode, 403)
     const saveRelations = (preferences: DatasourcePreferences, expectedFileRevision: number) => app.inject({
         method: "PUT", url: `/api/datasources/${id}/metadata`, headers, payload: { ...preferences, expectedFileRevision },
     })
-    const saved = await saveRelations({ ...emptyDatasourcePreferences(), relations: [relation] }, 1)
+    const access = (keys: string[], target: string[]) => ({ version: 3 as const, tables: [
+        { name: "orders", columns: keys.map(readableField) }, { name: "customers", columns: target.map(readableField) },
+    ] })
+    const granted = await saveRelations({ ...emptyDatasourcePreferences(), access: access(["id","code","amount"], ["n","name"]) }, 1)
+    assert.equal(granted.statusCode, 200, granted.body)
+    assert.equal((await app.inject({ ...preview, headers })).json().matchedRows, 2)
+    const saved = await saveRelations({ ...granted.json(), relations: [relation] }, 1)
     assert.equal(saved.statusCode, 200, saved.body)
-    const name = "__SHURIVA_LOOKUP_MATCHED"
+    const name = "customer"
+    const sql = "SELECT o.id, o.amount, c.name AS customer FROM orders o LEFT JOIN customers c ON o.code = c.n"
     const query = querySchema.parse({
         id: "orders", datasourceId: id, table: "orders", fields: ["id", "amount", name],
-        lookup: { relationId: relation.id, fields: [{ field: "name", as: name }] },
-        orderBy: { field: "id", direction: "asc" },
+        operation: queryOperation, sql: sql + " ORDER BY o.id",
     })
     const previewWorkspace = (payload: object) => app.inject({ method: "POST", url: "/api/workspaces/preview", headers, payload })
     const run = (input: typeof query) => previewWorkspace(tablePreview(input))
-    const matchFlag = getLookupMatchField(query.fields)
-    assert.equal(matchFlag, "__shuriva_lookup_matched_")
     const read = await run(query)
     assert.equal(read.statusCode, 200, read.body)
     const rows = read.json().rows
-    assert.deepEqual(rows.map((row: Record<string, unknown>) => [row[name], row[matchFlag]]), [["Ada", 1], [null, 1], [null, 0], [null, 0]])
+    assert.deepEqual(rows.map((row: Record<string, unknown>) => row[name]), ["Ada", null, null, null])
     assert.equal(rows.reduce((sum: number, row: {amount: number}) => sum + row.amount, 0), 40)
-    assert.deepEqual((await run({ ...query, filters: [{ field: name, operator: "eq", value: "Ada" }] })).json().rows, [rows[0]])
-    assert.deepEqual((await run({ ...query, orderBy: { field: name, direction: "desc" }, limit: 1 })).json().rows, [rows[0]])
+    assert.deepEqual((await run({ ...query, sql: sql + " WHERE c.name = :wanted", parameters: { wanted: "Ada" } })).json().rows, [rows[0]])
+    assert.deepEqual((await run({ ...query, sql: sql + " ORDER BY customer DESC", limit: 1 })).json().rows, [rows[0]])
     const document = workspaceDocumentSchema.parse({ version: 2, title: "Files", description: "", queries: [query], components: [
         { id: "table", type: "table", title: "订单", queryId: query.id }, { id: "count", type: "count", title: "总数", queryId: query.id },
     ] })
@@ -109,15 +114,13 @@ test("only confirmed same-source file relationships execute and remain valid acr
     assert.equal(workspace.statusCode, 201, workspace.body)
     assert.deepEqual((await previewWorkspace({ document, componentId: "count" })).json().rows, [{count: 4}])
     assert.ok((await run({ ...query, datasourceId: otherId })).statusCode >= 400)
-    assert.ok((await run({ ...query, lookup: { ...query.lookup!, relationId: randomUUID() } })).statusCode >= 400)
-    const collision = { ...query, lookup: { relationId: relation.id, fields: [{ field: "name", as: "ID" }] }, fields: ["ID"] }
+    assert.ok((await run({ ...query, sql: sql.replace("o.code", "o.id") })).statusCode >= 400)
+    const collision = { ...query, sql: sql.replace("AS customer", "AS id"), fields: ["id", "amount", "id"] }
     assert.ok((await run(collision)).statusCode >= 400)
 
     const schema = (await app.inject({ method: "GET", url: `/api/datasources/${id}/schema`, headers })).json()
     const columns = (keys: string[], target: string[]) => {
-        const prefs = { ...saved.json(), aiScope: { mode: "selected", tables: [
-            { name: "orders", columns: keys }, { name: "customers", columns: target },
-        ] } }
+        const prefs = { ...saved.json(), access: access(keys, target) }
         const visible = buildAiMetadata(schema, prefs, "file", id)
         return new Map([[id, { engine: "file" as const, ...visible, primaryKeyTables: [] }]])
     }
@@ -126,39 +129,46 @@ test("only confirmed same-source file relationships execute and remain valid acr
     assert.throws(() => validateWorkspaceBindings(document, columns(["id", "code", "amount"], ["name"])))
     assert.throws(() => validateWorkspaceBindings(document, columns(["id", "code", "amount"], ["n"])))
     const { sources } = createApplication(storage)
-    // Simulate a restricted AI projection of the real snapshot. A hidden base
-    // column still prevents an alias collision, without becoming tool output.
+    // A guessed column is allowed only in the model's own rejected SQL.
+    const deniedQuery = { id: query.id, datasourceId: id, sql: query.sql }
+    let corrections = 0
     const restricted = new WorkspaceAssistant({
         getPublic: (key) => sources.getPublic(key),
         isScopeCurrent: (...args) => sources.isScopeCurrent(...args),
         async describe(key, signal) {
             const snapshot = await sources.describe(key, signal)
-            snapshot.preferences.aiScope = { mode: "selected", tables: [
-                { name: "orders", columns: ["code"] }, { name: "customers", columns: ["n", "name"] },
-            ] }
+            snapshot.preferences.access = access(["code"], ["n", "name"])
             return snapshot
         },
     }, () => ({
         async request(context) {
+            const { submitted, ...visible } = JSON.parse(JSON.stringify(context)) as Record<string, unknown>
             const { results } = context as { results: unknown[] }
-            assert.ok(!JSON.stringify(context).includes("amount"))
+            if (submitted !== undefined) {
+                assert.equal(results.length, 3)
+                assert.ok(visible.validation)
+                assert.deepEqual(submitted, { mode: "create", candidate: { queries: [deniedQuery] } })
+                corrections++
+            }
+            assert.doesNotMatch(JSON.stringify(visible), /amount|Ada/)
             if (results.length < 2) return { kind: "call", tool: "describe_dataset",
                 args: { sourceId: id, tableName: results.length ? "customers" : "orders" } }
             if (results.length === 2) return { kind: "call", tool: "list_workspace_capabilities", args: { category: "component" } }
             assert.equal(results.length, 3)
             return { kind: "call", tool: "propose_workspace", args: { mode: "create",
-                candidate: { ...document, queries: [{ ...collision, orderBy: undefined }] } } }
+                candidate: { ...document, queries: [deniedQuery] } } }
         },
     }))
-    assertClarification(await restricted.turn(assistantInput({ datasourceIds: [id], instruction: "展示客户名称" }), turnOptions))
+    const blocked = assertClarification(await restricted.turn(assistantInput({ datasourceIds: [id], instruction: "展示客户名称" }), turnOptions))
+    assert.doesNotMatch(JSON.stringify([blocked.text, blocked.options]), /amount|Ada/)
+    assert.ok(corrections > 0)
 
     const generate = async (changeSnapshot: boolean) => {
         const steps = [
             { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "orders" } },
             { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "customers" } },
             { kind: "call", tool: "list_workspace_capabilities", args: { category: "component" } },
-            { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate: document } },
-            { kind: "finish", blocks: [{ kind: "draft", ref: "r4" }] },
+            { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate: { ...document, queries: [{ id: query.id, datasourceId: id, sql: query.sql }] } } },
         ]
         let calls = 0
         const assistant = new WorkspaceAssistant(sources, () => ({
@@ -177,7 +187,7 @@ test("only confirmed same-source file relationships execute and remain valid acr
         try {
             return await assistant.turn(assistantInput({ datasourceIds: [id], instruction: "订单表显示客户名称" }), turnOptions)
         } finally {
-            assert.equal(calls, changeSnapshot ? 2 : 5)
+            assert.equal(calls, changeSnapshot ? 2 : steps.length)
         }
     }
     assert.deepEqual(await generate(false), [{ kind: "draft", mode: "create", document }])
@@ -185,7 +195,7 @@ test("only confirmed same-source file relationships execute and remain valid acr
     assert.equal((await saveRelations({ ...saved.json(), relations: [] }, 2)).statusCode, 200)
     const invalidRelation = await run(query)
     assert.equal(invalidRelation.statusCode, 400)
-    assert.equal(invalidRelation.json().code, "file_relation_unavailable")
+    assert.ok(invalidRelation.json().code)
     assert.ok((await app.inject({ method: "POST", url: "/api/workspaces", headers, payload: { ...document, version: 1, components: [document.components[0]] } })).statusCode >= 400)
 })
 

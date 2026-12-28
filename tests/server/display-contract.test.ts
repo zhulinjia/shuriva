@@ -1,12 +1,14 @@
+import { readableField } from "../fixtures/native-query.js"
+import { fixturePrepareRead } from "../fixtures/assistant-input.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { ReadActionCatalog } from "../../server/actions/read-catalog.js"
-import { describeForModel } from "../../server/ai/candidates.js"
+import { describeForModel } from "../../server/ai/candidate-editor.js"
 import { queryDatasetInputSchema } from "../../server/ai/schemas/workspace-tool-input.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { retainPrivateColumns } from "../../server/ai/table-presentation.js"
-import { prepareWorkspaceEdit } from "../../server/ai/workspace-edit.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { workspaceOperationsSchema } from "../../server/workspaces/editing/schemas/operations.js"
 import { validateWorkspaceForSave } from "../../server/workspaces/runtime.js"
 import { historyEntrySchema } from "../../server/workspaces/schemas/history.js"
@@ -22,7 +24,14 @@ import { losesTableSettings } from "../../src/app/community/workspaces/table-edi
 import { assertClarification, assertDraft, scriptedTurn, assistantInput, finishDraft, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
 const datasourceId = randomUUID()
-const query = { id: "q", datasourceId, table: "items", fields: ["email", "status"] }
+const query = {
+    id: "q",
+    datasourceId,
+    table: "items",
+    fields: ["email", "status"],
+    operation: { id: "data.query", version: 2 } as const,
+    sql: "SELECT email, status FROM items",
+}
 const table = { type: "table", id: "t", queryId: "q", title: "明细" }
 const plain = { field: "email", label: "邮箱", width: 160 }
 const rule = (id: string, expected: string, value: string): DisplayRule => ({
@@ -38,8 +47,9 @@ const sources = {
     getPublic: (id: string) => ({ id, name: id, engine: "sqlite" as const }),
     describe: async () => ({
         tables: [{ name: query.table, columns: query.fields.map((name) => ({ name, type: "TEXT" })) }],
-        warnings: [], preferences: emptyDatasourcePreferences(),
+        warnings: [], preferences: { ...emptyDatasourcePreferences(), access: { version: 3 as const, tables: [{ name: query.table, columns: query.fields.map(readableField) }] } },
     }),
+    prepareRead: fixturePrepareRead,
     isScopeCurrent: () => true,
 }
 
@@ -76,7 +86,7 @@ test("ordinary create and replace proposals reject private plans through the ass
     for (const mode of ["create", "replace"] as const) {
         const current = mode === "replace" ? parse(plain) : undefined
         const task = { current, instruction: "设置明细表的邮箱列宽为 200", datasourceIds: [datasourceId] }
-        const propose = (column: object) => scriptedTurn(sources, task, mode, () => raw({ ...column, width: 200 }), query.table)
+        const propose = (column: object) => scriptedTurn(sources, task, mode, () => ({ ...raw({ ...column, width: 200 }), queries: current ? [{ id: query.id }] : [{ id: query.id, datasourceId, sql: query.sql }] }), query.table)
         assert.deepEqual(assertDraft(await propose(plain)), parse({ ...plain, width: 200 }))
         assertClarification(await propose(configured))
     }
@@ -86,10 +96,11 @@ test("a rename must not replace the table ID and silently discard its rules in a
     const current = parse(configured)
     const task = { current, instruction: "把明细表改名为清单", datasourceIds: [datasourceId] }
     const rename = (id: string) => ({ ...raw(plain), components: [{ ...table, id, title: "清单", columns: [plain] }] })
-    const safe = await scriptedDraft(sources, task, "replace", () => rename(table.id))
+    const proposed = (id: string) => ({ ...rename(id), queries: [{ id: query.id }] })
+    const safe = await scriptedDraft(sources, task, "operations", () => ({ operations: [{ type: "component.rename", componentId: table.id, title: "清单" }] }))
     assert.equal(losesTableSettings(current, safe), false)
     assert.deepEqual(displayChanges(current, safe), { version: 1, columns: [] })
-    assertClarification(await scriptedTurn(sources, task, "replace", () => rename("other")))
+    assertClarification(await scriptedTurn(sources, task, "replace", () => proposed("other")))
     assert.equal(losesTableSettings(current, workspaceDocumentSchema.parse(rename("other"))), true)
     assert.equal(losesTableSettings(current, parse(plain)), true)
 })
@@ -168,7 +179,7 @@ test("lost-response comparison tolerates server identities and object key orderi
     assert.deepEqual(draft, parse(configured))
 })
 
-test("model and historical projections cannot disclose literals or leave invalid field-only columns", () => {
+test("authorized model SQL and historical layouts omit private display predicates and invalid field-only columns", () => {
     const displayPlan = { ...plan(first), bindingFingerprint: "x".repeat(43) }
     for (const column of [{ ...plain, displayPlan }, { field: "email", displayPlan }]) {
         const original = parse(column)
@@ -178,6 +189,8 @@ test("model and historical projections cannot disclose literals or leave invalid
         assert.doesNotMatch(JSON.stringify({ model, historical }), /private-|displayPlan|bindingFingerprint|x{43}/)
         assert.ok(versionPreviewSchema.safeParse(historical).success)
         assert.ok(!versionPreviewSchema.safeParse({ ...historical, document: original }).success)
+        assert.equal(model.queries[0]?.sql, query.sql)
+        assert.doesNotMatch(JSON.stringify(historical), /SELECT/)
         assert.ok(workspaceDocumentSchema.safeParse(model).success)
         assert.ok(workspaceProposalSchema.safeParse(model).success)
         assert.deepEqual(original, parse(column))

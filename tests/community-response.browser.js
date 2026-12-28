@@ -39,7 +39,15 @@ export default async function communityResponse(page, origin) {
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const document = {
         version: 2, title: "协议错误恢复测试",
-        queries: [{ id: "q", datasourceId: source.id, table: "records", fields: ["name"], limit: 1 }],
+        queries: [{
+            id: "q",
+            datasourceId: source.id,
+            table: "records",
+            fields: ["name"],
+            limit: 1,
+            operation: { id: "data.query", version: 2 },
+            sql: "SELECT name FROM records",
+        }],
         components: [{ id: "t", type: "table", title: "记录列表", queryId: "q" }],
     }
     await openWorkspaceCreation(page)
@@ -96,7 +104,8 @@ export default async function communityResponse(page, origin) {
     await button("保存工作台").click()
     await refused
     await uncertain.waitFor()
-    assert.ok(await page.getByLabel("描述工作台需求", { exact: true }).isDisabled())
+    assert.ok(await page.getByLabel("描述工作台需求", { exact: true }).isEnabled())
+    await page.getByText(/当前仅可对话/).waitFor()
     await button("保存工作台").click()
     await page.waitForURL((url) => url.searchParams.has("workspace") && url.searchParams.get("workspace") !== "new")
     await button("收起 AI").waitFor()
@@ -118,25 +127,59 @@ export default async function communityResponse(page, origin) {
     await button("重试").click()
     await page.getByRole("heading", { name: "记录列表" }).waitFor()
     await button("展开 AI").click()
+    await button("交给 AI 修改：记录列表").click()
+    await button("仅限此组件").click()
     await button("AI 数据源 · 1").click()
     await page.getByLabel("选择 编辑备选库").check()
     await page.getByLabel("选择 " + source.name).uncheck()
     await button("确认选择").click()
     await page.getByLabel("描述工作台需求").fill("修改标题")
+    // The original selection must travel with the unsent instruction before the first turn.
+    await button("返回工作台列表").click()
+    await page.locator("#main-content").getByRole("button", { name: document.title, exact: true }).click()
+    await button("展开 AI").click()
+    await button("解除限制").waitFor()
+    assert.equal(await page.getByLabel("描述工作台需求").inputValue(), "修改标题")
     await button("发送").click()
-    await page.getByRole("dialog", { name: "选择工作台数据源" }).waitFor()
-    assert.equal(generations.length, 1, "An unselected binding must not be sent to AI")
+    await page.getByRole("alert").filter({ hasText: "当前仅可对话，未应用返回的操作" }).waitFor()
+    assert.equal(generations.length, 2)
+    assert.equal(generations[1].consultation, true)
+    assert.equal(generations[1].editor, undefined)
+    assert.equal(generations[1].focus, undefined)
+    assert.ok(!generations[1].datasourceIds.includes(source.id))
+    await button("解除限制").click()
+    await button("取消选中").click()
+    await page.getByText(/未选齐工作台数据源，本轮仅可独立查询/).waitFor()
+    // Simulate an invalid edit reply to an independent query. It must never reach autosave.
+    const edits = []
+    page.on("request", request => {
+        if (request.method() === "PUT" && request.url() === origin + "/api/workspaces/" + stored[0].id) edits.push(request)
+    })
+    const instruction = page.getByLabel("描述工作台需求")
+    await instruction.fill("查看备选库")
+    await button("发送").click()
+    await page.getByRole("alert").filter({ hasText: "本轮仅可独立查询，未应用返回的修改" }).waitFor()
+    assert.equal(generations.length, 3)
+    assert.ok(!generations[2].datasourceIds.includes(source.id))
+    assert.equal(generations[2].editor.targetComponentId, undefined)
+    assert.equal(await instruction.inputValue(), "查看备选库")
+    assert.equal(await page.getByText("已保存新的标题。").count(), 0)
+    assert.equal(edits.length, 0)
+    await page.getByRole("heading", { name: document.title }).waitFor()
+    await button("AI 数据源 · 1").click()
     await page.getByLabel("选择 " + source.name).check()
     await button("确认选择").click()
     await button("AI 数据源 · 2").waitFor()
     await page.getByText("已绑定 1 个数据源", { exact: true }).waitFor()
+    await instruction.fill("修改标题")
     await checkSaveErrors("**/api/workspaces/" + stored[0].id, "保存修改", [
         "workspace_document_unavailable", "workspace_missing_display", "file_source_changed", "workspace_deleted", "unknown_conflict",
     ], "发送")
     await page.getByRole("heading", { name: "修改后的工作台" }).waitFor()
     assert.equal(await page.getByText("已保存新的标题。").count(), 0)
-    assert.equal(generations[1].datasourceIds.length, 2)
-    assert.equal(generations[1].editor.document.queries[0].datasourceId, source.id)
+    assert.equal(generations.length, 4)
+    assert.equal(generations[3].datasourceIds.length, 2)
+    assert.equal(generations[3].editor.document.queries[0].datasourceId, source.id)
     await button("放弃修改").click()
     await button("AI 数据源 · 1").waitFor()
     await page.getByRole("heading", { name: document.title }).waitFor()

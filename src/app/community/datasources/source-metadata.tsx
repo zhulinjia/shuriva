@@ -10,14 +10,10 @@ import { getDatasourceSchema, saveDatasourceMetadata } from "@/services/api/data
 import { useReportPending } from "../use-report-dirty"
 import type { DatasourcePreferences } from "@shared/schemas/datasource-metadata"
 import { FileImportDialog } from "./file-import-dialog"
-import { removeDraftShells } from "./field-permission-model"
-import { hasAccessPolicy } from "@shared/schemas/source-access"
 import { DescriptionStatus } from "./source-descriptions"
-import { useSourceDescriptions } from "./use-source-descriptions"
-import { SourceDefaults } from "./source-defaults"
+import { analyzingFields, useSourceDescriptions } from "./use-source-descriptions"
 import { SourceImpactButton } from "./source-impact"
-import { SourceMetadataScope, type ScopeMemory } from "./source-metadata-scope"
-import type { TableInputs } from "./source-table"
+import type { RelationForm } from "./source-relations"
 import { engineName } from "./source-display"
 import { MetadataEditor } from "./source-metadata-editor"
 
@@ -35,27 +31,8 @@ type Props = {
 
 function nonemptyNotes(tables: DatasourcePreferences["tables"]) {
     return tables
-        .map((table) => ({ ...table, columns: table.columns.filter((column) => column.description) }))
+        .map((table) => ({ ...table, columns: table.columns.filter((column) => column.description || column.analysis) }))
         .filter((table) => table.description || table.columns.length)
-}
-
-function sameScope(original: DatasourcePreferences["aiScope"], next: DatasourcePreferences["aiScope"]) {
-    if (original === next) return true
-    const disabled = new Set(original.excludedTables)
-    if (disabled.size !== (next.excludedTables?.length ?? 0) || next.excludedTables?.some(name => !disabled.has(name))) return false
-    if (original.mode !== next.mode || !sameSelection(original.excluded ?? [], next.excluded ?? [])) return false
-    if (original.mode === "all") return true
-    return sameSelection(original.tables, next.tables)
-}
-
-type Selection = DatasourcePreferences["aiScope"]["tables"]
-function sameSelection(original: Selection, next: Selection) {
-    if (original.length !== next.length) return false
-    const selection = new Map(original.map(({ name, columns }) => [name, new Set(columns)]))
-    return next.every(({ name, columns }) => {
-        const previous = selection.get(name)
-        return previous?.size === columns.length && columns.every((column) => previous.has(column))
-    })
 }
 
 function matchesSavedPreferences(original: DatasourcePreferences, next: DatasourcePreferences) {
@@ -64,8 +41,7 @@ function matchesSavedPreferences(original: DatasourcePreferences, next: Datasour
         const notes = nonemptyNotes(original.tables)
         if (replaceEqualDeep(notes, nonemptyNotes(next.tables)) !== notes) return false
     }
-    return sameScope(original.aiScope, next.aiScope) && replaceEqualDeep(original.access, next.access) === original.access &&
-        replaceEqualDeep(original.semantics, next.semantics) === original.semantics
+    return replaceEqualDeep(original.access, next.access) === original.access
 }
 
 function useMetadataDraft({ source, draft, onDraft, onPendingChange }: Props, updatingSource: boolean) {
@@ -73,8 +49,8 @@ function useMetadataDraft({ source, draft, onDraft, onPendingChange }: Props, up
     const queryKey = schemaQueryKey(source.id)
     const schema = useQuery({ queryKey, queryFn: ({ signal }) => getDatasourceSchema(source.id, signal) })
     const [reloading, setReloading] = useState(false)
-    // Only committed suggestions/relationships belong in preferences. Keep incomplete inputs local to this source.
-    const [forms, setForms] = useState(() => new Map<string, TableInputs>())
+    // Keep incomplete relationships out of the saved preferences.
+    const [forms, setForms] = useState(() => new Map<string, RelationForm>())
     const save = useMutation({
         mutationFn: (value: MetadataDraft) => saveDatasourceMetadata(source.id, value.preferences, value.fileRevision),
         onSuccess: (preferences) => {
@@ -93,17 +69,16 @@ function useMetadataDraft({ source, draft, onDraft, onPendingChange }: Props, up
         if (!original) return
         if (!isIdle) reset()
         onDraft((previous) => {
-            const updated = update(previous?.preferences ?? original)
-            const next = { ...updated, access: removeDraftShells(original.access, updated.access) }
+            const next = update(previous?.preferences ?? original)
             // A refetch may show an identically shaped replacement. Never rebase local changes on it.
             const fileRevision = previous?.fileRevision ?? current?.fileRevision
             return matchesSavedPreferences(original, next) ? null : { preferences: next, fileRevision }
         })
     }
-    function updateForm(key: string, input: TableInputs) {
+    function updateForm(key: string, input?: RelationForm) {
         setForms(previous => {
             const next = new Map(previous)
-            if (input.rule || input.relation) next.set(key, input)
+            if (input) next.set(key, input)
             else next.delete(key)
             return next
         })
@@ -131,8 +106,7 @@ function MetadataHeader({ source, onBack, openImport, state, filling }: Pick<Pro
     state: ReturnType<typeof useMetadataDraft>
     filling: boolean
 }) {
-    const { current, preferences, pending, reloading, schema, change, save } = state
-    const [scopeMemory, setScopeMemory] = useState<ScopeMemory>()
+    const { current, preferences, pending, reloading, schema, save } = state
     const fileSource = source.engine === "file"
     return (
         <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-2.5 md:px-5">
@@ -147,12 +121,6 @@ function MetadataHeader({ source, onBack, openImport, state, filling }: Pick<Pro
             </div>
             <div className="flex items-center gap-1 sm:gap-2">
                 {current && preferences && <>
-                    <SourceDefaults disabled={pending || filling || reloading || schema.isFetching || schema.isError} file={fileSource}
-                        preferences={preferences} current={current} change={change} />
-                    <SourceMetadataScope disabled={pending || filling || reloading || schema.isFetching || schema.isError}
-                        memory={{ last: scopeMemory, remember: setScopeMemory }} revision={preferences.revision}
-                        tables={current.tables} scope={preferences.aiScope}
-                        onChange={aiScope => change(previous => ({ ...previous, aiScope }))} />
                     {current.catalog?.baseline === current.catalog?.version && <SourceImpactButton id={source.id}
                         disabled={pending || filling || reloading || schema.isFetching || schema.isError}
                         hasDraft={preferences !== current.preferences} />}
@@ -181,16 +149,16 @@ export function SourceMetadata(props: Props) {
     const [lastImport, setLastImport] = useState(importMessage)
     const fileSource = source.engine === "file"
     const status = useSourceDescriptions().progress.get(source.id)
-    const filling = !!status?.busy
+    const filling = analyzingFields(status)
     const state = useMetadataDraft(props, updatingSource)
     const { schema, current, preferences, save, reloading, reloadAfterConflict, forms, updateForm, change } = state
     const incomplete = current?.warnings.some(({ code }) => code === "tables_truncated" || code === "columns_truncated")
 
     return (
         <div className="flex h-dvh min-h-[26rem] min-w-0 flex-col">
-            <MetadataHeader source={source} onBack={onBack} openImport={() => setImportOpen(true)} state={state} filling={filling} />
-            {status?.table && <div className="border-b bg-muted/40 px-4 py-1.5">
-                <DescriptionStatus id={source.id} />
+            <MetadataHeader source={source} onBack={onBack} openImport={() => setImportOpen(true)} state={state} filling={!!status?.busy} />
+            {status && <div className="border-b bg-muted/40 px-4 py-1.5">
+                <DescriptionStatus id={source.id} allowResume={!draft && !state.pending && !schema.isFetching && !schema.isError} />
             </div>}
             {lastImport && <p role="status" className="px-4 py-2 text-sm text-success">{lastImport}</p>}
             {importOpen && current?.fileRevision !== undefined && (
@@ -230,15 +198,14 @@ export function SourceMetadata(props: Props) {
                         editing={editing}
                         toggleEdit={() => setEditing(!editing)}
                         hasDraft={!!draft}
-                        onAskTable={!draft && !incomplete && schema.isSuccess && !schema.isFetching ? onAskTable : undefined}
+                        onAskTable={!draft && !incomplete && !filling && schema.isSuccess && !schema.isFetching ? onAskTable : undefined}
                         fileSourceId={fileSource ? source.id : undefined}
                         refreshFailed={schema.isRefetchError}
-                        saving={save.isPending || reloading || filling || (!!status?.table && schema.isFetching)}
+                        saving={save.isPending || reloading || filling || (!!status && schema.isFetching)}
                         onChange={change}
                     />
                     {(editing || draft || save.isSuccess) && (
                         <MetadataSaveActions draft={draft} save={save} fileSource={fileSource} reloading={reloading}
-                            activatingPolicy={!hasAccessPolicy(current.preferences.access) && hasAccessPolicy(draft?.preferences.access)}
                             onReload={reloadAfterConflict} />
                     )}
                 </>
@@ -250,14 +217,12 @@ export function SourceMetadata(props: Props) {
 function MetadataSaveActions({
     draft,
     save,
-    activatingPolicy,
     fileSource,
     reloading,
     onReload,
 }: {
     draft?: MetadataDraft
     save: UseMutationResult<DatasourcePreferences, Error, MetadataDraft>
-    activatingPolicy: boolean
     fileSource: boolean
     reloading: boolean
     onReload: () => void
@@ -270,9 +235,6 @@ function MetadataSaveActions({
             <Button className="order-last" disabled={!draft || save.isPending || reloading} onClick={() => draft && save.mutate(draft)}>
                 {save.isPending ? "正在保存…" : "保存更改"}
             </Button>
-            {activatingPolicy && <span role="status" className="mr-auto text-xs leading-5 text-warning">
-                首次设置权限后，视图和生成列需单独授权，分区父表暂停读取。
-            </span>}
             {draft && <span className="text-sm text-muted-foreground">有未保存的修改</span>}
             {save.isSuccess && !draft && (
                 <span role="status" className="text-sm text-success">

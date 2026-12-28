@@ -3,13 +3,15 @@ import { isDeepStrictEqual } from "node:util"
 import { canInspect, containingSubview, ownedBlocks, ownedTable, subviewOf } from "../../shared/workspace-subviews.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { WORKSPACE_QUERY_FIELD_LIMIT } from "../../shared/schemas/table-query.js"
-import { querySchema } from "../../shared/schemas/workspace-query.js"
+import { compileReadInput } from "./proposal-queries.js"
+import { quoteIdentifier } from "../datasources/query.js"
 import type { GenerationScope } from "./generation-sources.js"
-import { editPlanSchema, type EditPlan } from "./schemas/edit-plan.js"
+import { editPlanSchema, type EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
 import { publicColumns } from "./table-presentation.js"
 import { checkedNames } from "./statistic-labels.js"
 import { patchTableColumns } from "../workspaces/editing/structure.js"
 import { PLAN_BYTES } from "./model-budget.js"
+import { taskRequirement } from "./display-scope.js"
 
 type Action = Extract<EditPlan["actions"][number], { kind: "subview" }>
 type Names = Map<string, string>
@@ -45,7 +47,7 @@ export function describeSubview(document: WorkspaceDocument, ownerId: string) {
     return { ...current, ...(columns?.length && { columns }), fields: document.queries.find(q => q.id === table.queryId)?.fields }
 }
 
-type ViewHint = { ownerId: string; fields?: string[]; columns?: ReturnType<typeof publicColumns> }
+type ViewHint = { ownerId: string; fields?: string[]; columns?: ReturnType<typeof publicColumns>; omitted?: string }
 
 // Compact the disposable projection only. Never send a partial list of fields as if it were complete.
 export function fitSubviewContext(plan: { components: { subview?: ViewHint | null }[] }, focus?: string, planBytes = PLAN_BYTES) {
@@ -61,10 +63,21 @@ export function fitSubviewContext(plan: { components: { subview?: ViewHint | nul
             for (const view of group) {
                 const before = bytes(view)
                 if (part === "settings") {
-                    view.columns = view.columns?.flatMap(({ field, label }) =>
+                    if (!view.columns?.length) continue
+                    const labels = view.columns.flatMap(({ field, label }) =>
                         typeof field === "string" && typeof label === "string" ? [{ field, label }] : [])
-                } else if (part === "columns") delete view.columns
-                else delete view.fields
+                    if (isDeepStrictEqual(labels, view.columns)) continue
+                    view.columns = labels
+                    view.omitted = "列设置已精简"
+                } else if (part === "columns") {
+                    if (!view.columns) continue
+                    delete view.columns
+                    view.omitted = "列设置超出容量"
+                } else {
+                    if (!view.fields) continue
+                    delete view.fields
+                    view.omitted = "明细字段与列设置超出容量"
+                }
                 size += bytes(view) - before
                 if (size <= planBytes) return
             }
@@ -118,8 +131,8 @@ export function scopedAction(actions: EditPlan["actions"]): Action | ColumnActio
     return combined?.kind === "subview" || combined?.kind === "tableColumns" ? combined : undefined
 }
 
-// Validate all keys before requesting labels. Only output keys and ephemeral references leave the process.
-async function columnPatches(table: Table, fields: string[], action: ColumnAction | Action, names: NameColumns) {
+// Never forward the conversation or saved private captions to the naming step.
+async function columnPatches(original: WorkspaceDocument, table: Table, fields: string[], action: ColumnAction | Action, names: NameColumns) {
     const patches = new Map(action.columns?.map(column => [column.field, column]))
     if (action.columns?.some(c => !fields.includes(c.field))) return
     if (action.language === "zh") {
@@ -128,7 +141,10 @@ async function columnPatches(table: Table, fields: string[], action: ColumnActio
         const pending = fields.filter(field => !patches.get(field)?.label)
             .map((field, index) => ({ field, ref: "f" + (index + 1) }))
         if (pending.length) {
-            const prompt = { purpose: table.subview ? "subview_labels" : "table_labels", language: "zh", groups: [{ fields: pending }] }
+            const instruction = taskRequirement(original, action.requirement)
+            if (action.requirement && !instruction) return
+            const prompt = { purpose: table.subview ? "subview_labels" : "table_labels", language: "zh",
+                groups: [{ fields: pending }], ...(instruction && { instruction }) }
             const resolved = await names(prompt, raw => checkedNames(pending.map(c => c.ref), "zh", raw))
             if (!resolved) return
             for (const { field, ref } of pending) patches.set(field, { ...patches.get(field), field, label: resolved.get(ref)! })
@@ -137,7 +153,7 @@ async function columnPatches(table: Table, fields: string[], action: ColumnActio
     return [...patches.values()]
 }
 
-export async function planTableColumns(original: WorkspaceDocument, action: ColumnAction, names: NameColumns) {
+export async function planTableColumns(original: WorkspaceDocument, action: ColumnAction, names: NameColumns, full = original) {
     const owner = original.components.find(c => c.id === action.targetId)
     if (!owner || containingSubview(original, owner)) return
     const table = action.part === "subview"
@@ -145,7 +161,7 @@ export async function planTableColumns(original: WorkspaceDocument, action: Colu
     if (!table || table.type !== "table") return
     const fields = original.queries.find(q => q.id === table.queryId)?.fields
     if (!fields) return
-    const columns = await columnPatches(table, fields, action, names)
+    const columns = await columnPatches(full, table, fields, action, names)
     if (!columns) return
     const draft = structuredClone(original)
     const target = draft.components.find(c => c.id === table.id)
@@ -156,9 +172,9 @@ export async function planTableColumns(original: WorkspaceDocument, action: Colu
 }
 
 function subviewFields(action: Action, dataset: NonNullable<ReturnType<GenerationScope["getDataset"]>>, previous?: WorkspaceDocument["queries"][number]) {
-    const allowed = dataset.columns.filter(c => c.capabilities?.read !== false)
-    const fields = action.fields === "all" ? allowed.map(c => c.name) :
-        action.fields ?? previous?.fields ?? allowed.filter(c => c.defaultVisible !== false).map(c => c.name)
+    const allowed = dataset.columns
+    const fields = action.fields === "all" ? allowed.map(c => c.name) : action.fields ?? previous?.fields
+    if (!fields) return clarify("新建明细需要明确显示哪些字段。请选择所需字段，或明确使用全部授权字段。")
     if (fields.length > WORKSPACE_QUERY_FIELD_LIMIT) return clarify("可读字段较多，请选择明细需要展示的字段。")
     if (!fields.length || fields.some(name => !allowed.some(c => c.name === name)) || new Set(fields).size !== fields.length) {
         return clarify("请确认明细要显示的可读字段，或选择全部已授权字段。")
@@ -168,7 +184,7 @@ function subviewFields(action: Action, dataset: NonNullable<ReturnType<Generatio
 
 function removeSubview(original: WorkspaceDocument, action: Action, prior?: { id: string; queryId: string }) {
     if (!prior) return { kind: "text" as const, refs: [], text: "这个组件还没有单独的明细入口。" }
-    if (action.fields || action.title || action.mode || action.columns || action.language) return clarify("请确认是移除入口还是修改明细。")
+    if (action.fields || action.title || action.mode || action.columns || action.language || action.requirement) return clarify("请确认是移除入口还是修改明细。")
     const parsed = workspaceDocumentSchema.safeParse({
         ...original, queries: original.queries.filter(q => q.id !== prior.queryId),
         components: original.components.filter(c => c.id !== prior.id && !(c.type === "detail" && c.rowFrom?.componentId === prior.id)),
@@ -177,7 +193,7 @@ function removeSubview(original: WorkspaceDocument, action: Action, prior?: { id
 }
 
 // Only the owner is addressable. IDs, query, records and predicates never come from the model.
-export async function planSubview(original: WorkspaceDocument, action: Action, scope: GenerationScope, nameColumns: NameColumns) {
+export async function planSubview(original: WorkspaceDocument, action: Action, scope: GenerationScope, nameColumns: NameColumns, full = original) {
     const owner = original.components.find(c => c.id === action.targetId)
     if (!owner || !canInspect(owner, original) || owner.type === "placeholder") {
         return clarify("请指定要打开明细的图表或指标卡。原有列表保持不变。")
@@ -194,9 +210,16 @@ export async function planSubview(original: WorkspaceDocument, action: Action, s
     if (action.remove) return removeSubview(original, action, prior)
     const fields = subviewFields(action, dataset, previous)
     if (!Array.isArray(fields)) return fields
-    const query = previous ? { ...previous, fields } : querySchema.parse({
-        id: "detail_" + randomUUID().replaceAll("-", ""), datasourceId: base.datasourceId, table: base.table, fields,
-    })
+    const source = scope.bindings.get(base.datasourceId)
+    if (!source || !base.sql) return clarify("该来源不支持明细查询。")
+    // An owned subview can request a projection of its owner's physical table only.
+    const quote = (field: string) => quoteIdentifier(field, source.engine)
+    const query = previous && isDeepStrictEqual(previous.fields, fields) ? previous : compileReadInput({
+        id: previous?.id ?? "detail_" + randomUUID().replaceAll("-", ""),
+        datasourceId: base.datasourceId, limit: previous?.limit,
+        sql: "SELECT " + fields.map(quote).join(", ") + " FROM " + quote(base.table),
+    }, scope.bindings, ["queries"])
+    if ("diagnostic" in query) return clarify(query.diagnostic.reason)
     const title = action.title ?? prior?.subview?.title ?? owner.title.slice(0, 115) + "明细"
     const subview = { ownerId: owner.id, event: owner.type === "chart" ? "point" : "inspect",
         mode: action.mode ?? prior?.subview?.mode ?? "drawer", title } as const
@@ -213,7 +236,7 @@ export async function planSubview(original: WorkspaceDocument, action: Action, s
     }
     const queries = previous ? original.queries.map(q => q.id === query.id ? query : q) : [...original.queries, query]
     const invalid = clarify("明细列设置与当前字段不匹配，请检查显示格式并至少保留一列。")
-    const columns = await columnPatches(child, fields, action, nameColumns)
+    const columns = await columnPatches(full, child, fields, action, nameColumns)
     if (!columns) return clarify("未能完整生成明细表的中文表头，未保存本轮修改。可重试。")
     if (columns.length && !patchTableColumns({ ...original, queries }, child, columns)) return invalid
     const parsed = workspaceDocumentSchema.safeParse({

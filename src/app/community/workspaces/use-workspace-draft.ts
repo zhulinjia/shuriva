@@ -14,7 +14,7 @@ import { workspaceListQuery } from "../queries"
 
 export type OnEditSaved = (workspace: StoredWorkspace) => void
 export type TransformRestore = { transformMode?: "pause" | "enable"; transformLeases?: string[] }
-type SaveInput = { document: WorkspaceDocument; automatic: boolean; onEditSaved?: OnEditSaved }
+type SaveInput = { document: WorkspaceDocument; automatic: boolean; onEditSaved?: OnEditSaved; taskReceipt?: string }
     | (TransformRestore & { history: HistoryDirection; confirmBindings?: true })
     | (TransformRestore & { history: "restore"; targetRevision: number; confirmBindings?: true })
 export type OnWorkspaceRestored = (document: WorkspaceDocument, direction?: HistoryAction) => void
@@ -25,6 +25,7 @@ function bindingRefused(error: Error | null) {
 
 function rejectedDraft(error: Error | null) {
     if (!(error instanceof ApiError)) return false
+    if (error.code === "workspace_progress_expired") return true
     if (bindingRefused(error)) return error.status === 400 || error.status === 409
     return (error.status === 400 || error.status === 422) && (error.code === "invalid_input" || error.code?.startsWith("workspace_invalid_"))
 }
@@ -82,8 +83,9 @@ function useDraftState(
                 return restoreWorkspace(saved.id, { revision: saved.revision, ...input })
             }
             const { document } = input
-            if (saved) return updateWorkspace(saved, document)
-            const body = workspaceCreateBody(initialDocumentRejected.current ? undefined : initialDocument, document, initialBindingRejected.current)
+            if (saved) return updateWorkspace(saved, document, input.taskReceipt)
+            const create = workspaceCreateBody(initialDocumentRejected.current ? undefined : initialDocument, document, initialBindingRejected.current)
+            const body = input.taskReceipt ? { ...("document" in create ? create : { document }), taskReceipt: input.taskReceipt } : create
             return createWorkspace(body, creation.key(body), draftId)
         },
         onError: (error, input) => {
@@ -239,6 +241,7 @@ export function useWorkspaceDraft(
     stored: StoredWorkspace | null,
     initialDocument: WorkspaceDocument | undefined,
     onSaved: (workspace: StoredWorkspace) => void,
+    initialReceipt?: string,
 ) {
     const state = useDraftState(stored, initialDocument, onSaved)
     const {
@@ -272,15 +275,23 @@ export function useWorkspaceDraft(
             setTitleOverride(title)
             persist(state, { document: { ...draft, title }, automatic: true })
         },
-        applyEdit(document: WorkspaceDocument, onEditSaved?: OnEditSaved) {
+        applyEdit(document: WorkspaceDocument, onEditSaved?: OnEditSaved, taskReceipt?: string) {
             const next = replaceEqualDeep(draft, document)
             if (next === draft) return false
             replaceDraft(next)
-            persist(state, { document: next, automatic: true, onEditSaved })
+            persist(state, { document: next, automatic: true, onEditSaved, taskReceipt })
             return true
         },
         saveDraft() {
-            if (draft && dirty) persist(state, { document: draft, automatic: false })
+            if (!draft || !dirty) return
+            // Retain the original assistant receipt only when retrying the exact
+            // same immutable draft. A manual change or another proposal supersedes it.
+            const pending = save.isError && save.variables && "document" in save.variables ? save.variables : undefined
+            const onEditSaved = pending?.document === draft ? pending.onEditSaved : undefined
+            const expired = save.error instanceof ApiError && save.error.code === "workspace_progress_expired"
+            const taskReceipt = expired ? undefined : pending?.document === draft ? pending.taskReceipt
+                : !saved && draft === initialDocument ? initialReceipt : undefined
+            persist(state, { document: draft, automatic: false, onEditSaved, taskReceipt })
         },
         restore() {
             if (!saved || conflict) return

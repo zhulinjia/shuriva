@@ -2,7 +2,7 @@ import type { ReadAction } from "../../actions/read-catalog.js"
 import type { ApiActionDefinition } from "../../../shared/schemas/api-action.js"
 import type { Tool } from "ai"
 import type { ToolContract } from "./declarations.js"
-import type { EditPlan } from "../schemas/edit-plan.js"
+import type { EditPlan } from "../../workspaces/editing/schemas/edit-plan.js"
 import type { z } from "zod"
 import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
 import type { DatasourceColumn, DatasourceTable } from "../../../shared/schemas/datasource-metadata.js"
@@ -25,32 +25,39 @@ export type WorkspaceToolResult<T> =
     | { ok: true; data: T }
     | { ok: false; code: WorkspaceToolError; message: string; issues?: readonly WorkspaceDraftIssue[]; validation?: import("../validation-feedback.js").Feedback[] }
 
+export type ToolEvidence = "apiAction" | `contract:${string}`
+
 export type ToolStep = {
     target: "new" | "edit" | "insert" | "count"
-    evidence: ReadonlySet<"workspace" | "dataset" | "apiAction">
+    evidence: ReadonlySet<ToolEvidence>
     editPlan?: EditPlan
-    repairMode?: string
+    componentOnly: boolean
+    partialEdit: boolean
+    standaloneOnly: boolean
+    append: boolean
+    sqlSources: readonly WorkspaceToolSource[]
+    apiSources: readonly WorkspaceToolSource[]
     defaults?: { sourceId?: string; tableName?: string }
 }
 
 export type WorkspaceToolDefinition<Name extends string, Schema extends z.ZodType, Output> = ToolContract & {
     name: Name
     inputSchema: Schema
-    provides?: "workspace" | "dataset" | "apiAction"
-    /** Optional model-facing detail. Execution always parses the original contract. */
-    parametersForStep?(step: ToolStep): z.ZodType
+    provides?(data: unknown): ToolEvidence | undefined
+    /** Resolve the executable input and its optional compact declaration together. */
+    forStep?(step: ToolStep): { inputSchema?: z.ZodType; outline?: z.ZodType; description?: string }
     execute(input: z.output<Schema>, context: WorkspaceToolContext): WorkspaceToolResult<Output>
 }
 
 export type WorkspaceToolSource = {
     id: string
+    engine?: DatasourceEngine
     actions?: readonly ReadAction[]
     tables: readonly Pick<DatasourceTable, "name" | "kind" | "description">[]
 }
 
 export type WorkspaceToolDataset = {
     api?: DatasourceTable["api"]
-    businessRules?: DatasourceTable["businessRules"]
     name: string
     kind?: DatasourceTable["kind"]
     description?: string
@@ -65,34 +72,40 @@ export type WorkspaceToolDataset = {
 export type WorkspaceDraftIssue = {
     /** Bound to the signed choice, never exposed as a model argument. */
     filterApproval?: string
-    controlConstraint?: "operator" | "unsupported" | "default" | "uuid" | "enum"
+    diagnostic?: Pick<import("../validation-feedback.js").Feedback, "code" | "reason" | "constraint"> & {
+        stage: "contract" | "analysis" | "prepare" | "binding"
+    }
     rule?: import("../../../shared/schemas/assistant-trace.js").DraftRule
-    repairable?: true
-    /** Server-owned validation text only. Never include it in model repair inputs. */
-    parameterIssue?: true
-    missingPages?: { sourceId: string; tableName: string; cursor: number }[]
+    targetBlocked?: true
     options?: { label: string }[]
     code: "invalid_document" | "invalid_filter" | "invalid_binding" | "unconfirmed_query_value"
     path: readonly (string | number)[]
     message: string
 }
 
+export type InspectionReference = {
+    targetRef: string
+    sourceDictionary?: number
+    dictionaryReuse?: import("../../../shared/schemas/source-dictionary.js").DictionarySummary["reuse"]
+    dictionaryHint?: "recommended" | "classify" | "excluded" | "disabled"
+}
+
 export type WorkspaceToolContext = {
+    standaloneOnly?: boolean
     /** Server-selected destination. The model cannot set or redirect an append target. */
     appendTo?(): import("../../../shared/schemas/workspace.js").WorkspaceDocument | undefined
-    task?: import("../workspace-task.js").WorkspaceTask
     selectedSourceId?: string
-    visibleQueries?: readonly import("../../../shared/schemas/workspace.js").WorkspaceQuery[]
     apiActions?: readonly (ApiActionDefinition & { datasourceId: string })[]
     recordApiAction?(datasourceId: string, operationId: string, revision: string): void
     sources: readonly WorkspaceToolSource[]
     getDataset(sourceId: string, tableName: string): WorkspaceToolDataset | undefined
+    inspectionTarget?(sourceId: string, tableName: string, field: string): InspectionReference | undefined
     recordAction?(action: ReadAction): void
     recordPage?(id: string, table: string, columns: string[], relations: WorkspaceToolDataset["relations"]): void
     observedColumns?(id: string, table: string): ReadonlySet<string> | undefined
-    describeSql?(id: string, sql: string): WorkspaceToolResult<import("./propose-sql.js").SqlDescription>
-    describeWorkspace?(): unknown
-    propose?(input: import("../schemas/workspace-tool-input.js").Proposal): readonly WorkspaceDraftIssue[]
+    describeSql?(id: string, sql: string, parameters?: import("../../../shared/schemas/workspace.js").WorkspaceQuery["parameters"]): WorkspaceToolResult<import("./propose-sql.js").SqlDescription>
+    describeWorkspace?(queryId?: string): unknown
+    propose?(input: import("../schemas/workspace-tool-input.js").Proposal, staged?: boolean): readonly WorkspaceDraftIssue[]
 }
 
 export type WorkspaceToolEvent = {
