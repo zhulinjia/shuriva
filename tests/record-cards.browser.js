@@ -1,3 +1,4 @@
+import { displayProposal } from "./fixtures/display-proposal.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import Database from "better-sqlite3"
@@ -46,17 +47,9 @@ async function workspace(page, origin) {
         form: { keyField: "id", operations: ["update"], updateEntry: "row", fields: [{ field: "internal" }] },
         columns: [
             { field: "name", label: "会员" }, { field: "tier", label: "等级" },
-            { field: "state", label: "状态", format: "badge", dictionary: [{ value: "renew", label: "即将到期", color: "orange" }] },
-            { field: "days", label: "剩余天数", rules: [{ when: [{ operator: "lt", value: 7 }], color: "orange", icon: "alert" }] },
-            { field: "spent", label: "累计消费", format: "currency", currency: "CNY", rules: [
-                { when: [{ field: "internal", operator: "eq", value: "omitted-note" }], color: "purple", icon: "alert" },
-                { when: [{ field: "contact", operator: "eq", value: "original-contact" }], color: "blue", icon: "alert" },
-            ] },
-            { field: "progress", label: "会员进度", format: "progress" }, { field: "expires", label: "到期日", format: "date" },
-            { field: "contact", label: "联系方式", displayPlan: { version: 1, rules: [{
-                id: randomUUID(), when: { op: "text.eq", input: { op: "cell" }, expected: "original-contact" },
-                then: { op: "literal", value: "已替换" },
-            }] } },
+            { field: "state", label: "状态" }, { field: "days", label: "剩余天数" },
+            { field: "spent", label: "累计消费" }, { field: "progress", label: "会员进度" },
+            { field: "expires", label: "到期日" }, { field: "contact", label: "联系方式" },
         ],
     }
     const inventory = {
@@ -64,7 +57,7 @@ async function workspace(page, origin) {
         recordView: { kind: "list", titleField: "item", subtitleField: "sku", statusField: "state", emphasis: ["available", "minimum", "incoming"] },
         columns: [
             { field: "id", hidden: true },
-            { field: "available", label: "现有", rules: [{ when: [{ operator: "lt", compareField: "minimum" }], color: "red", icon: "alert", scope: "row" }] },
+            { field: "available", label: "现有" },
             { field: "minimum", label: "安全库存" }, { field: "incoming", label: "在途" },
             { field: "warehouse", label: "仓库", group: "仓储位置", order: 8 },
             { field: "shelf", label: "货架", group: "仓储位置", order: 7 },
@@ -85,12 +78,12 @@ async function checkProjection(page, members) {
     await button(members, "复制所选").click()
     await members.getByText("已复制 1 行及表头").waitFor()
     assert.equal(await page.evaluate(() => window.copied),
-        "会员\t等级\t状态\t剩余天数\t累计消费\t会员进度\t到期日\t联系方式\n张三\t黄金会员\t即将到期\t3\t¥12,800.00\t86%\t2026-12-30\t已替换")
+        "会员\t等级\t状态\t剩余天数\t累计消费\t会员进度\t到期日\t联系方式\n张三\t黄金会员\t即将到期\t3\t12800\t86\t2026-12-30\t已替换")
     await button(members, "导出数据").click()
     const dialog = page.getByRole("dialog", { name: /导出数据/ })
     await dialog.getByLabel("导出范围").waitFor()
-    assert.equal(await dialog.getByRole("checkbox", { checked: true }).count(), 7)
-    for (const field of ["internal", "id", "联系方式 (contact)"]) {
+    assert.equal(await dialog.getByRole("checkbox", { checked: true }).count(), 6)
+    for (const field of ["internal", "id", "联系方式 (contact)", "状态 (state)"]) {
         assert.equal(await dialog.getByRole("checkbox", { name: field, exact: true }).isChecked(), false)
     }
     await button(dialog, "取消").click()
@@ -137,19 +130,25 @@ export default async function recordCards(page, origin) {
     if (await button(page, "收起 AI").isVisible()) await button(page, "收起 AI").click()
     await item.getByText("无线蓝牙耳机").waitFor()
     assert.deepEqual([...reads].sort(), ["inventory", "members"])
+    assert.equal(await card.locator("[data-slot=badge]").count(), 0)
+    await displayProposal(page, origin, saved.id, "会员续费中为状态显示徽标", "state")
+    await card.getByText("即将到期", { exact: true }).waitFor()
+    await displayProposal(page, origin, saved.id, "会员续费里联系方式按要求匿名", "contact")
+    await card.getByText("已替换", { exact: true }).waitFor()
+    const baseline = reads.length
     assert.equal(await card.locator("[data-slot=badge]").innerText(), "即将到期")
-    assert.equal(await card.getByRole("progressbar").getAttribute("value"), "86")
-    assert.equal(await card.locator("time").innerText(), "2026-12-30")
-    assert.equal(await card.locator("dd svg").count(), 1)
-    assert.match(await card.innerText(), /黄金会员.*剩余天数.*¥12,800.00.*续费安排.*联系信息.*已替换/s)
+    assert.equal(await card.getByRole("progressbar").count(), 0)
+    assert.match(await card.innerText(), /2026-12-30/)
+    assert.equal(await card.locator("dd svg").count(), 0)
+    assert.match(await card.innerText(), /黄金会员.*剩余天数.*12800.*续费安排.*联系信息.*已替换/s)
     assert.doesNotMatch(await card.evaluate(node => node.outerHTML), /original-contact|omitted-note|bg-purple-100|bg-blue-100/)
     assert.ok(await button(card, "编辑此条记录").isDisabled())
     assert.match(await item.innerText(), /SKU-10086.*库存不足.*安全库存.*在途.*仓储位置.*货架.*仓库/s)
-    assert.equal(await item.locator("dd svg").count(), 1)
+    assert.equal(await item.locator("dd svg").count(), 0)
     assert.equal(await inventory.locator("article").nth(1).locator("dd svg").count(), 0)
     assert.equal(await item.locator("header").evaluate(node => getComputedStyle(node.parentElement).flexDirection), "row")
     await checkProjection(page, members)
-    assert.equal(reads.length, 2)
+    assert.equal(reads.length, baseline)
     await page.setViewportSize({ width: 390, height: 820 })
     assert.equal(await item.locator("header").evaluate(node => getComputedStyle(node.parentElement).flexDirection), "column")
     for (const article of [card, item]) {
@@ -157,6 +156,6 @@ export default async function recordCards(page, origin) {
     }
     await button(members, "下一页").click()
     await card.getByText("王五").waitFor()
-    assert.equal(reads.length, 3)
+    assert.equal(reads.length, baseline + 1)
     assert.deepEqual(errors, [])
 }

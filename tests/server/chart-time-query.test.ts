@@ -1,3 +1,4 @@
+import { scriptProposals } from "../fixtures/script-proposals.js"
 import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
@@ -172,7 +173,8 @@ test("chart options reject raw fields, unauthenticated or stale reads, foreign b
     assert.doesNotMatch(hidden.body, /"rows"|99999/)
 })
 
-test("a regrouped chart cannot issue or reuse a browser script grant for its original daily binding", async (t) => {
+test("grouped tables and analytical charts receive independent reads at every supported grain", async (t) => {
+    const propose = scriptProposals(t)
     const prior = process.env.SHURIVA_BROWSER_TRANSFORMS
     process.env.SHURIVA_BROWSER_TRANSFORMS = "1"
     t.after(() => {
@@ -189,7 +191,7 @@ test("a regrouped chart cannot issue or reuse a browser script grant for its ori
     }, ask)
     assert.equal(autoTable.statusCode, 200, autoTable.body)
     assert.ok(autoTable.json().rows.length)
-    assert.ok(!("transformRead" in autoTable.json()))
+    assert.ok(autoTable.json().transformRead)
     const read = (unit: string, revision = request.revision) =>
         post(url + "/query", { ...request, revision, params: { chart: { ...day, unit } } }, ask)
     const analysis = await post(root + "/preview", {
@@ -197,17 +199,17 @@ test("a regrouped chart cannot issue or reuse a browser script grant for its ori
     }, ask)
     assert.equal(analysis.statusCode, 200, analysis.body)
     assert.ok(analysis.json().rows.length)
-    assert.ok(!("transformRead" in analysis.json()))
+    assert.ok(analysis.json().transformRead)
     const token = (await read("day")).json().transformRead
     assert.ok(token)
     const changed = await read("month")
     assert.equal(changed.statusCode, 200, changed.body)
-    assert.ok(!("transformRead" in changed.json()))
+    assert.ok(changed.json().transformRead)
     const candidate = {
         componentId: chart.id, source: "opaque bytes", confirmed: true,
-        spec: { version: 1, kind: "browser-js", target: chart.yField, scope: "value", output: "number" },
+        spec: { version: 1, kind: "browser-js", target: chart.yField, scope: "value", output: "text" },
     }
-    const trial = await post(root + "/transforms/trial", { ...candidate, read: token }, ask)
+    const trial = await post(root + "/transforms/trial", propose.withProposal({ ...candidate, read: token }), ask)
     assert.equal(trial.statusCode, 200, trial.body)
     assert.deepEqual(trial.json().fields, [chart.yField])
     const change = { ...candidate, action: "apply", priorDigest: null, trial: trial.json().trial }
@@ -219,11 +221,15 @@ test("a regrouped chart cannot issue or reuse a browser script grant for its ori
     assert.ok((await read("day", saved.json().revision)).json().transformRead)
     const clipped = await post(url + "/query", { ...request, revision: saved.json().revision,
         params: { chart: { ...day, clip: { key: "2026-01-01 23:00:00", unit: "hour" } } } }, ask)
-    assert.equal(clipped.statusCode, 400, clipped.body)
-    assert.doesNotMatch(clipped.body, /"rows"|opaque bytes|transformRead/)
-    const denied = await read("month", saved.json().revision)
-    assert.equal(denied.statusCode, 400, denied.body)
-    assert.doesNotMatch(denied.body, /"rows"|opaque bytes|transformRead/)
+    assert.equal(clipped.statusCode, 200, clipped.body)
+    const regrouped = await read("month", saved.json().revision)
+    assert.equal(regrouped.statusCode, 200, regrouped.body)
+    const lease = (read: string) => post(root + "/transforms/run", {
+        componentId: chart.id, target: chart.yField, digest: trial.json().digest, read,
+    }, ask)
+    assert.equal((await lease(token)).statusCode, 409)
+    assert.equal((await lease(regrouped.json().transformRead)).statusCode, 200)
+    assert.equal((await read("invalid", saved.json().revision)).statusCode, 400)
 })
 
 test("time SQL uses validated units, bound dates and one stable group expression in every dialect", () => {

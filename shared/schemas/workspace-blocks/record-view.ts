@@ -2,6 +2,7 @@ import { z } from "zod"
 import type { WorkspaceQuery } from "../workspace-query.js"
 import { publicRule } from "../protocol-fields.js"
 import { identifier } from "./common.js"
+import { warningOperatorSchema } from "./warning.js"
 
 const titleField = identifier
 const recordSection = z.strictObject({
@@ -30,7 +31,7 @@ export const recordViewSchema = z.discriminatedUnion("kind", [
     z.strictObject({ kind: z.literal("calendar"), titleField, dateField: identifier }),
     z.strictObject({ kind: z.literal("pivot"), rowField: identifier, columnField: identifier, valueField: identifier }),
     z.strictObject({ kind: z.literal("insight"), valueField: identifier }),
-    z.strictObject({ kind: z.literal("alert"), valueField: identifier, operator: z.enum(["lt", "gt"]), threshold: z.number() }),
+    z.strictObject({ kind: z.literal("alert"), valueField: identifier, operator: warningOperatorSchema, threshold: z.number() }),
     z.strictObject({ kind: z.literal("tree"), titleField, idField: identifier, parentField: identifier }),
 ])
 export type RecordView = z.infer<typeof recordViewSchema>
@@ -69,14 +70,6 @@ export function recordVisibleFields(view: RecordView | undefined, visible: reado
     return fields
 }
 
-// The display script produces text. Never recover the original number or key
-// from behind it to calculate an insight, select alerts or group a tree.
-export function needsTableDisplay(view?: RecordView, transforms?: readonly { target: string }[]) {
-    if (!view || !transforms?.length) return false
-    if (view.kind === "tree") return transforms.some(t => t.target === view.idField || t.target === view.parentField)
-    if (view.kind === "alert" || view.kind === "insight") return transforms.some(t => t.target === view.valueField)
-    return false
-}
 
 export const viewLabels = {
     list: "列表", cards: "卡片", timeline: "时间线", tree: "树形", kanban: "看板",

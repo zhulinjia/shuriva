@@ -35,10 +35,6 @@ export function visitDisplayFields(item: FieldComponent, rename: Rename) {
         for (const control of item.controls ?? []) control.field = rename(control.field)
         for (const column of item.columns ?? []) {
             column.field = rename(column.field)
-            for (const rule of column.rules ?? []) for (const test of rule.when) {
-                if (test.field) test.field = rename(test.field)
-                if (test.compareField) test.compareField = rename(test.compareField)
-            }
         }
         if (item.recordView) visitView(item.recordView, rename)
     }
@@ -86,7 +82,7 @@ export function automaticRepair(document: WorkspaceDocument, query: WorkspaceQue
         || item.type === "detail" && item.rowFrom && ids.has(item.rowFrom.componentId))) return false
     return items.every(item => {
         if ("transforms" in item && item.transforms?.length) return false
-        if (item.type === "table") return !item.form && !item.views && !item.rowsFrom && !item.columns?.some(c => c.displayPlan)
+        if (item.type === "table") return !item.form && !item.views && !item.rowsFrom
         return item.type !== "detail" || !item.rowFrom
     })
 }

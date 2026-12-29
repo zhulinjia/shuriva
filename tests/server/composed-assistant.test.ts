@@ -81,7 +81,7 @@ test("a server-compiled rename and a model-proposed view update on another table
     }
 })
 
-test("a provider echoing a local rename cannot suppress, replace or override the remaining card edit", async () => {
+test("a provider echo can deliver the compiled rename alone or with a further change, conflicting titles still fail", async () => {
     const actions = [rename, update(orders.id)]
     const instruction = "名单改名为会员名单，订单改成卡片"
     const echo = { type: "component.rename", componentId: people.id, title: rename.title }
@@ -90,15 +90,17 @@ test("a provider echoing a local rename cannot suppress, replace or override the
         assert.ok(block?.kind === "draft")
         assert.deepEqual(block.document.components, [{ ...people, title: rename.title }, { ...orders, recordView: cards }])
     }
-    assertClarification([(await run(instruction, actions, [echo])).block!])
+    const partial = (await run(instruction, actions, [echo])).block
+    assert.ok(partial?.kind === "draft")
+    assert.deepEqual(partial.document.components, [{ ...people, title: rename.title }, orders])
     assertClarification([(await run(instruction, actions, [{ ...echo, title: "错改" }, patch(orders.id)])).block!])
 })
 
-test("a view update retains the planned size, column width and number format on the same table", async () => {
-    const display = { format: "number", precision: 2 }
-    const { block } = await run("名单改卡片，组件占半行，姓名列宽 168，金额保留两位小数", [
+test("a view update retains the planned size, column width and heading on the same table", async () => {
+    const display = { label: "总额" }
+    const { block } = await run("名单改卡片，组件占半行，姓名列宽 168，金额改名总额", [
         width, update(people.id), { kind: "resize", targetId: people.id, width: "half" },
-        { kind: "formatField", targetId: people.id, field: "amount", role: "column", display },
+        { kind: "tableColumns", targetId: people.id, columns: [{ field: "amount", ...display }] },
     ], [patch(people.id)])
     assert.ok(block?.kind === "draft")
     assert.deepEqual(block.document.components, [{
@@ -140,17 +142,19 @@ test("an unavailable primary key blocks the composition and hides the workspace 
     }
 })
 
-test("a reply targeting the wrong table or skipping a requested update cannot commit a partial edit", async () => {
+test("a revised proposal may change targets while respecting previously compiled fields", async () => {
     const change = update(orders.id)
-    for (const [actions, operations] of [
-        [[rename, change], [patch(people.id)]],
-        [[width, change, update(people.id)], [patch(orders.id)]],
-        [[rename, change], [patch(orders.id), { type: "component.update", componentId: people.id, changes: { title: "另一个名字" } }]],
-    ] as const) {
-        const { block, requests } = await run("按要求同时调整两张表", [...actions], [...operations])
-        assert.ok(requests > 0)
-        assert.equal(block?.kind, "question")
-    }
+    const first = await run("调整两张表", [rename, change], [patch(people.id)])
+    assert.ok(first.block?.kind === "draft")
+    assert.deepEqual(first.block.document.components, [{ ...people, title: rename.title, recordView: cards }, orders])
+    const second = await run("调整两张表", [width, change, update(people.id)], [patch(orders.id)])
+    assert.ok(second.block?.kind === "draft")
+    assert.deepEqual(second.block.document.components, [{ ...people, columns: [{ field: "name", width: width.width }] },
+        { ...orders, recordView: cards }])
+    const conflict = await run("调整两张表", [rename, change], [patch(orders.id),
+        { type: "component.update", componentId: people.id, changes: { title: "另一个名字" } }])
+    assert.ok(conflict.requests > 0)
+    assert.equal(conflict.block?.kind, "question")
 })
 
 test("the assistant keeps the original query when renaming a count and applying its own filter", async () => {

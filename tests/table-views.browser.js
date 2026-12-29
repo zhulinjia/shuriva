@@ -22,7 +22,7 @@ export default async function tableViews(page, origin) {
                 identity: "id",
             }],
             components: [{ id: "list", type: "table", title: "记录列表", queryId: "records", columns: [
-                { field: "name", label: "姓名" }, { field: "status", label: "状态", format: "badge" },
+                { field: "name", label: "姓名" }, { field: "status", label: "状态" },
             ] }],
         },
     })

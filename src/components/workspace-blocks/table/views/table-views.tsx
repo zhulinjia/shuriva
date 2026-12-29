@@ -3,7 +3,7 @@ import { Check, ChevronDown, RefreshCw, Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Popover, PopoverContent, PopoverDescription, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
-import type { TableQueryParams } from "@shared/schemas/table-query"
+import { WORKSPACE_QUERY_FILTER_LIMIT, type TableQueryParams } from "@shared/schemas/table-query"
 import type { WorkspaceTableColumn } from "@shared/schemas/workspace"
 import { DEFAULT_TABLE_VIEW, tableViewsSchema, validateViewReferences, type TableView } from "@shared/schemas/workspace-blocks/table-views"
 import { captureView } from "./view-columns"
@@ -63,7 +63,7 @@ function useViewMenu({ fields, columns, value, views = [], fixedCount, onSelect,
             return
         }
         if (!validateViewReferences(parsed.data, fields, fixedCount)) {
-            setError("只能保存查询输出列上的条件，请核对搜索、筛选与排序，合计条件不能超过 20 项。")
+            setError(`只能保存查询输出列上的条件，请核对搜索、筛选与排序，合计条件不能超过 ${WORKSPACE_QUERY_FILTER_LIMIT} 项。`)
             return
         }
         setOpen(false)

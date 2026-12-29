@@ -1,5 +1,7 @@
 import { fixtureAccess } from "./fixtures/browser-access.js"
+import { activateProposal } from "./fixtures/display-proposal.js"
 import { checkEditDialogue } from "./fixtures/edit-dialogue.js"
+import { headers as transformHeaders } from "./fixtures/transform-editor.js"
 import assert from "node:assert/strict"
 
 // Isolated SQLite and scripted tool decisions. No changes to the configured user instance.
@@ -222,20 +224,33 @@ export default async function workspaceIncrement(page, origin) {
     await checkLabels()
     await table.getByText("member-only-101", { exact: true }).waitFor()
     await button("展开 AI").click()
-    await checkEditDialogue(restored, async (message, write) => {
+    await checkEditDialogue(restored, async (message, kind) => {
         const response = page.waitForResponse(origin + "/api/assistant/turns")
         await editor.fill(message)
-        if (write) {
+        if (kind === "draft") {
             const saved = await save("发送")
             const answer = await (await response).json()
             return { block: answer.blocks.find((item) => item.kind === "draft")?.kind, saved }
         }
         await button("发送").click()
         const answer = await (await response).json()
-        return { block: answer.blocks[0].kind, saved: await (await page.request.get(url)).json() }
+        if (kind === "proposal") {
+            const { proposal } = answer
+            assert.equal(proposal?.candidate.componentId, "amount")
+            assert.equal(proposal.candidate.spec.target, "total")
+            await amount.getByText("12000", { exact: true }).waitFor()
+            const saved = await activateProposal(page, origin, initial.id, proposal)
+            await amount.getByText("12000.00", { exact: true }).waitFor()
+            await button("展开 AI").click()
+            return { block: "proposal", saved }
+        }
+        const current = await page.request.get(url, { headers: transformHeaders })
+        assert.ok(current.ok())
+        return { block: answer.blocks[0].kind, saved: await current.json() }
     })
     await page.reload()
     await region("每日变化").locator(".recharts-line-curve").waitFor()
-    await amount.getByText("12,000.00", { exact: true }).waitFor()
+    await amount.getByText("12000.00", { exact: true }).waitFor()
+    assert.doesNotMatch(await amount.innerText(), /[¥￥$]|人民币|元|12,000/)
     assert.deepEqual(errors, [])
 }

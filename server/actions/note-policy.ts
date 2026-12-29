@@ -1,3 +1,4 @@
+import { noteOperation } from "../../shared/action-operations.js"
 import type { NoteBinding, NoteReference } from "../../shared/schemas/note-action.js"
 import type { DatasourceTable } from "../../shared/schemas/datasource-metadata.js"
 import { fieldPolicy, tablePolicy, type SourceAccess } from "../../shared/schemas/source-access.js"
@@ -68,7 +69,7 @@ export class NotePolicy {
         const { host, database, port, schema, user } = source.config
         if (host !== "127.0.0.1" || database !== "shuriva_note_" + grant.resourceId.replaceAll("-", "") ||
             schema !== "public" || !/^[a-f0-9]{32}$/.test(database.slice(13))) denied()
-        const policy = this.#storage.fingerprint(JSON.stringify(["support.note.update", 1, id, host, port, database, schema, user,
+        const policy = this.#storage.fingerprint(JSON.stringify([noteOperation.id, noteOperation.version, id, host, port, database, schema, user,
             grant.revision, grant.resourceId, grant.table, grant.keyField, grant.noteField, grant.versionField,
             grant.writer?.user, grant.verifier.user]))
         const target: NoteTarget = {

@@ -4,15 +4,13 @@ import { datasetDefaults } from "../tool-defaults.js"
 import { describeDataset } from "./describe-dataset.js"
 import { directoryTools } from "./directory-tools.js"
 import { listApiActions } from "./list-api-actions.js"
-import { listWorkspaceCapabilities } from "./list-workspace-capabilities.js"
+import { canDescribeSql, listWorkspaceCapabilities } from "./list-workspace-capabilities.js"
 import { queryDataset } from "./query-dataset.js"
 import { proposeSql, validateQuery } from "./propose-sql.js"
 import { describeWorkspace, proposeWorkspace } from "./workspace.js"
 import type { ToolStep, WorkspaceToolContext } from "./types.js"
 
 export type ToolScope = WorkspaceToolContext & {
-    target?: ToolStep["target"]
-    componentOnly?: boolean
     partialEdit?: boolean
 }
 
@@ -24,7 +22,7 @@ export function toolCatalog(scope: ToolScope) {
     const readable = sources.filter(source => !source.actions || source.actions.some(action => action.id === "data.query"))
     const sqlSources = readable.filter(source => !source.engine || !isApiEngine(source.engine))
     const apiSources = readable.filter(source => source.engine && isApiEngine(source.engine))
-    const sql = !componentOnly && target !== "count" && !!scope.describeSql && !!sqlSources.length
+    const sql = canDescribeSql(scope) && !!sqlSources.length
     const documents = !standaloneOnly && !!scope.propose
     const definitions = [
         listWorkspaceCapabilities,

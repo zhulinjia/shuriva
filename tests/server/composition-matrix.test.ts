@@ -4,12 +4,11 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { checkDraft } from "../../server/ai/draft-validation.js"
 import { preflightEdit } from "../../server/workspaces/editing/edit-preflight.js"
-import { matchesPlan } from "../../server/ai/edit-result.js"
+import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { compileComposition } from "../../server/workspaces/editing/presentation-plan.js"
 import { editPlanSchema, type EditPlan } from "../../server/workspaces/editing/schemas/edit-plan.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { redactFilters } from "../../server/ai/workspace-filter-values.js"
-import { workspaceOperationsSchema } from "../../server/workspaces/editing/schemas/operations.js"
 import { validateWorkspaceBindings } from "../../server/workspaces/runtime-validation.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
@@ -86,7 +85,7 @@ function replay(before: typeof original, plan: EditPlan, operations: object[], e
     assert.ok("document" in checked, "issues" in checked ? JSON.stringify(checked.issues) : "")
     const result = checked.document
     assert.deepEqual(result, expected)
-    assert.ok(matchesPlan(before, result, plan, workspaceOperationsSchema.parse({ operations }).operations))
+    return edit.target
 }
 
 const patch = (componentId: string, changes: object) => ({ type: "component.update", componentId, changes })
@@ -100,9 +99,9 @@ for (const [targetId, changes] of Object.entries(matrix)) {
             const plan = editPlanSchema.parse({ actions: [{ kind: "update", targetId, aspect: first }] })
             const result = workspaceDocumentSchema.parse(single)
             assert.equal(preflightEdit(original, plan), undefined)
-            replay(original, plan, [patch(targetId, changes[first]!)], result)
-            assert.ok(matchesPlan(original, result, plan))
-            assert.ok(!matchesPlan(original, original, plan))
+            const target = replay(original, plan, [patch(targetId, changes[first]!)], result)
+            assert.ok(matchesEdit(original, result, target))
+            assert.ok(!matchesEdit(original, original, target))
         })
         for (const second of aspects.slice(index + 1)) {
             const pair = { ...changes[first], ...changes[second] }
@@ -124,16 +123,16 @@ for (const [targetId, changes] of Object.entries(matrix)) {
                     const plan = editPlanSchema.parse({ actions: order.map(aspect => ({ kind: "update", targetId, aspect })) })
                     assert.equal(preflightEdit(original, plan), undefined)
                     replay(original, plan, order.map(aspect => patch(targetId, changes[aspect]!)), result)
-                    replay(original, plan, [patch(targetId, pair)], result)
-                    assert.ok(matchesPlan(original, result, plan))
-                    assert.ok(!matchesPlan(original, extra, plan), "unplanned resize")
+                    const target = replay(original, plan, [patch(targetId, pair)], result)
+                    assert.ok(matchesEdit(original, result, target))
+                    assert.ok(!matchesEdit(original, extra, target), "unplanned resize")
                     if (unplanned) {
                         const unrelated = workspaceDocumentSchema.parse(candidate(targetId, { ...pair, ...changes[unplanned] }))
-                        assert.ok(!matchesPlan(original, unrelated, plan), `unplanned ${unplanned}`)
+                        assert.ok(!matchesEdit(original, unrelated, target), `unplanned ${unplanned}`)
                     }
                     for (const aspect of order) {
                         const partial = workspaceDocumentSchema.parse(candidate(targetId, changes[aspect]!))
-                        assert.ok(!matchesPlan(original, partial, plan), `only ${aspect} applied`)
+                        assert.ok(!matchesEdit(original, partial, target), `only ${aspect} applied`)
                     }
                 }
             })
@@ -152,12 +151,12 @@ test("switching the original bar to a line and adding a separate pie are indepen
     for (const actions of [[change, add], [add, change]]) {
         const plan = editPlanSchema.parse({ actions })
         assert.equal(preflightEdit(original, plan), undefined)
-        replay(original, plan, actions.map(action => action.kind === "changeView"
+        const target = replay(original, plan, actions.map(action => action.kind === "changeView"
             ? patch(chart.id, { chartType: action.chartType })
             : { type: "component.add", component: pie, beforeId: "table" }), result)
-        assert.ok(matchesPlan(original, result, plan))
+        assert.ok(matchesEdit(original, result, target))
         for (const components of [[line, ...rest], [chart, pie, ...rest]]) {
-            assert.ok(!matchesPlan(original, workspaceDocumentSchema.parse({ ...original, components }), plan))
+            assert.ok(!matchesEdit(original, workspaceDocumentSchema.parse({ ...original, components }), target))
         }
     }
 })
@@ -171,28 +170,27 @@ test("an explicit page filter can accompany a view change without authorizing un
     for (const actions of [[change, filters], [filters, change]]) {
         const plan = editPlanSchema.parse({ actions })
         assert.equal(preflightEdit(original, plan), undefined)
-        replay(original, plan, actions.map(action => patch(chart.id, action.kind === "changeView"
+        const target = replay(original, plan, actions.map(action => patch(chart.id, action.kind === "changeView"
             ? { chartType: change.chartType } : pageFilters)), result)
-        assert.ok(matchesPlan(original, result, plan))
+        assert.ok(matchesEdit(original, result, target))
         const extra = workspaceDocumentSchema.parse(candidate(chart.id, { ...next, yField: "orders" }))
-        assert.ok(!matchesPlan(original, extra, plan))
-        assert.ok(!matchesPlan(original, result, editPlanSchema.parse({ actions: [change] })))
+        assert.ok(!matchesEdit(original, extra, target))
     }
 })
 
-test("echoing a card title cannot prove that a second presentation change was applied", () => {
+test("an identical card title does not block a valid filter change", () => {
     const plan = editPlanSchema.parse({ actions: [
         { kind: "update", targetId: "count", aspect: "presentation" },
         { kind: "update", targetId: "count", aspect: "pageFilters" },
     ] })
     const partial = workspaceDocumentSchema.parse(candidate("count", pageFilters))
     const card = original.components.find(c => c.id === "count")!
-    assert.ok(!matchesPlan(original, partial, plan, [
+    replay(original, plan, [
         { type: "component.update", componentId: card.id, changes: { title: card.title, ...pageFilters } },
-    ]))
+    ], partial)
 })
 
-test("a shared filter already present on the table requires explicit replay when also adding it to a card", () => {
+test("a shared filter already present on the table need not be repeated when adding it to a card", () => {
     const before = workspaceDocumentSchema.parse(candidate("table", pageFilters))
     const result = workspaceDocumentSchema.parse({
         ...before, components: before.components.map(c => c.id === "count" ? { ...c, ...pageFilters } : c),
@@ -207,12 +205,10 @@ test("a shared filter already present on the table requires explicit replay when
     assert.equal(preflightEdit(before, plan), undefined)
     replay(before, plan, [table, card], result)
     replay(before, plan, [card, table], result)
-    assert.ok(matchesPlan(before, result, plan, [table, card]))
-    assert.ok(matchesPlan(before, result, plan, [card, table]))
-    assert.ok(!matchesPlan(before, result, plan, [card]))
-    assert.ok(!matchesPlan(before, result, plan))
-    assert.ok(!matchesPlan(before, result, plan, [{ ...table, componentId: "detail" }, card]))
-    assert.ok(!matchesPlan(before, result, plan, [{ ...table, changes: { pageFilters: null } }, card]))
+    const target = replay(before, plan, [card], result)
+    assert.ok(matchesEdit(before, result, target))
+    assert.ok(!matchesEdit(before, result, { ...target, operations: [{ ...table, componentId: "detail" }, card] }))
+    assert.ok(!matchesEdit(before, result, { ...target, operations: [{ ...table, changes: { pageFilters: null } }, card] }))
 })
 
 test("renaming a count card leaves an incremental path to apply its own filters", () => {
@@ -234,5 +230,5 @@ test("renaming a count card leaves an incremental path to apply its own filters"
     const result = workspaceDocumentSchema.parse(edit.document)
     assert.deepEqual(result, expected)
     validateWorkspaceBindings(result, sources)
-    assert.ok(matchesPlan(base.document, result, prefix.pending, workspaceOperationsSchema.parse({ operations: pending }).operations))
+    assert.ok(matchesEdit(original, result, edit.target))
 })

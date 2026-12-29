@@ -1,3 +1,4 @@
+import { noteOperation } from "../../shared/action-operations.js"
 import { isDeepStrictEqual } from "node:util"
 import { notePreviewSchema, type NotePrepare, type NoteExecute } from "../../shared/schemas/note-action.js"
 import type { SourceAccess } from "../../shared/schemas/source-access.js"
@@ -38,7 +39,7 @@ export class NoteService {
         if (saved.revision !== revision) throw new ServiceError("conflict", "工作台已变更，请刷新后重新预检。", "workspace_revision_conflict")
         const document = saved.document
         const binding = document.actions?.find((item) => item.id === actionId)
-        if (binding?.operation !== "support.note.update") denied()
+        if (binding?.operation !== noteOperation.id) denied()
         const query = triggerQuery(document, binding)
         const { target, stamp } = policy.authorize(query, binding, this.deps.access(query.datasourceId))
         return { target, stamp, driver, ledger, component: binding.trigger.componentId }
@@ -69,7 +70,7 @@ export class NoteService {
         if (snapshot.before === body.note) throw new ServiceError("invalid_input", "备注没有变化，请修改后再预检。")
         if (snapshot.version >= 2147483647 || (snapshot.before !== null && snapshot.before.length > 4000)) denied()
         return notePreviewSchema.parse({
-            ...ledger.prepare(input, snapshot), actionName: "修改客服备注", sourceId: target.source.id, sourceName: target.source.name, table: target.table,
+            ...ledger.prepare(input, snapshot), actionName: noteOperation.label, sourceId: target.source.id, sourceName: target.source.name, table: target.table,
             keyField: target.keyField, key: body.key, field: target.noteField, affected: 1, before: snapshot.before, after: body.note,
         })
     }

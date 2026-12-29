@@ -272,6 +272,12 @@ test("evidence pages stop each stream independently and reject changed, malforme
     const scope = await prepareSources(sources, new Set([id]), signal)
     const first = evidence.block(session, scope, "describe_dataset", { sourceId: id, tableName: "wide" }, "r1")!
     assert.equal(first.rows.length, 48)
+    const reduced = evidence.block(session, scope, "describe_dataset", { sourceId: id, tableName: "wide" }, "r2",
+        { columns: ["untrusted", "untrusted"], relations: ["untrusted"] })!
+    assert.deepEqual(reduced.rows, [first.rows[0], first.rows[1], first.rows[40]])
+    const more = await evidence.page(session, reduced.pageRef!, signal)
+    assert.equal(more.rows[0]?.cells[0], "field2")
+    assert.equal(more.rows[39]?.cells.at(-1), "link 1")
     const second = await evidence.page(session, first.pageRef!, signal)
     assert.equal(second.rows.length, 9)
     assert.equal(second.rows[0]?.cells[0], "field40")

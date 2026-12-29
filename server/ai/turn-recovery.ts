@@ -1,9 +1,22 @@
 import type { AssistantBlock, EvidenceBlock } from "../../shared/schemas/assistant-turn.js"
-import { modelToolSchema, type BlockedReason } from "../../shared/schemas/assistant-trace.js"
+import { toolIssueLabels, toolIssueSchema } from "../../shared/schemas/assistant-activity.js"
+import { modelToolSchema, workspaceBindingIssueSchema, type BlockedReason } from "../../shared/schemas/assistant-trace.js"
 import { ServiceError } from "../errors.js"
+import { aiFailure } from "./failure.js"
 import { isDirectoryRead } from "./tools/directory-tools.js"
 import type { Turn } from "./turn-state.js"
 import { recordProgress } from "./task-delivery.js"
+import { scriptReasons } from "./schemas/transform-plan.js"
+import { proposalSchema } from "./schemas/workspace-tool-input.js"
+import type { Feedback } from "./validation-feedback.js"
+
+export const unchangedReason = "提案与当前配置相同，未产生修改，尚不能据此确认用户要求已满足。"
+export const editConstraintReason = "提交的操作重复了已有设置，未改变预期的组件或属性。"
+
+export function missingMapping(): Feedback {
+    return { tool: "apply_field_dictionary", code: "dictionary_unavailable", path: ["mappings"],
+        reason: "已取得值引用，请用 apply_field_dictionary 按 ref 提交映射。不要输出原值。" }
+}
 
 type Stall = {
     reason: "repeat_read" | "no_progress"
@@ -14,14 +27,25 @@ type Stall = {
     evidence?: EvidenceBlock
 }
 
+// A failed submission does not commit its goal. The contract still knows
+// exactly which of the registered modes this delivery could have used.
+export function rejectedModes(issue?: Feedback) {
+    if (issue?.tool !== "propose_workspace" || issue.path[0] !== "mode") return
+    const allowedModes = issue.constraint?.choices?.filter(mode => proposalSchema.shape.mode.safeParse(mode).success)
+    if (!allowedModes?.length) return
+    return { section: "mode", goal: allowedModes.includes("create") ? "create" : "edit", allowedModes }
+}
+
 // Translate the failed check, never its raw payload, driver exception or rejected identifier.
 function rejectedBinding(turn: Turn) {
     const issue = turn.failures.primary
     if (!issue) return
     const { code, path, stage, tool } = issue
+    const toolIssue = toolIssueSchema.safeParse(code).data
+    if (toolIssue) return toolIssueLabels[toolIssue] + "。"
     if (issue.batch) return "助手同时提交了需要分开处理的操作，这批操作均未执行。"
-    if (code === "too_big" && tool === "describe_dataset" && path[0] === "calls")
-        return "本批表结构合计过大，需分次读取。"
+    if (code === "too_big" && path[0] === "calls")
+        return "本批读取超出剩余额度，整批未执行。可减少本批读取或复用已核实的资料。"
     if (code === "too_big" && tool === "recall_results" && path[0] === "refs")
         return "本次选取的资料合计过大，需分次取回。"
     if (path[0] === "targets") {
@@ -29,8 +53,9 @@ function rejectedBinding(turn: Turn) {
         const detail = path[2] === "role" ? "展示位置" : path[2] === "kind" ? "成果类型" : "设置"
         return `${target}的${detail}未通过检查。可重新生成或选中组件单独调整。`
     }
-    if (path[0] === "mode" && tool === "propose_workspace" && (turn.delivery?.goal === "create" || turn.delivery?.goal === "edit")) {
-        const goal = turn.delivery?.goal === "create" ? "新建工作台" : "修改当前工作台"
+    const modes = rejectedModes(issue)
+    if (modes) {
+        const goal = modes.goal === "create" ? "新建工作台" : "修改当前工作台"
         return code === "invalid_type" ? `助手没有正确填写${goal}的提交方式。`
             : `助手选择的提交方式与本轮${goal}的目标不符。`
     }
@@ -42,7 +67,7 @@ function rejectedBinding(turn: Turn) {
     const operation = position >= 0 && typeof index === "number" ? `第 ${index + 1} 项修改未通过检查。` : ""
     if (code === "missing_proposal") return turn.preflight
         ? preflightMessage(turn.preflight === "mutation") : "助手没有提交通过检查的方案。"
-    if (code === "missing_edit") return "助手列出了修改计划，但没有提交可应用的修改。"
+    if (code === "missing_edit") return "助手列出了修改计划，但未交付可应用的修改。"
     if (code === "invalid_reference") return "助手引用了本次没有取得的结果。"
     if (code === "missing_row_identity") return "当前查询没有返回可用的单列主键，无法打开行详情。请核对表格和主键字段权限。"
     if (code === "query_input_alias") return operation + "助手把查询输出名当成了原表字段，筛选绑定未通过校验。"
@@ -51,12 +76,18 @@ function rejectedBinding(turn: Turn) {
     if (code === "control_enum") return "筛选框的初始值不在该字段允许的枚举值中。"
     if (code === "control_uuid") return "筛选框的初始值需要完整的 UUID。"
     if (code === "unknown_target") return "找不到要修改的组件。请重新选中目标组件。"
-    if (code === "output_count") return "编辑计划中的组件数量和要创建的内容不一致。"
     if (code === "duplicate_change" || code === "view_conflict") return "编辑计划里有相互冲突的设置，无法一次应用。"
-    if (path.includes("editPlan")) return "提交的修改与编辑计划要求的目标或属性不一致。"
-    if (code === "destination" || code === "sql_destination" || path.at(-1) === "destination") return "助手选择的交付方式与当前任务不符，未提交修改或执行查询。"
-    if (tool === "plan_workspace") return "助手拟定的编辑计划无法应用到当前组件或设置。"
+    if (code === "review_incomplete") return "实际展示与本轮要求未能核对一致，本次修改未交付。"
+    if (code === "unchanged") return unchangedReason
+    if (code === "edit_constraint" && path[0] === "editPlan") return editConstraintReason
+    if (code === "destination" || code === "sql_destination" || path.at(-1) === "destination") return "助手选择的交付方式与当前任务不符，未应用修改或执行查询。"
     if (code === "scope_restricted") return "生成的方案引用了授权范围以外的表、字段或关联。请核对所选范围。"
+    if (tool === "plan_workspace") {
+        const action = path[0] === "actions" && typeof path[1] === "number" ? `计划中的第 ${path[1] + 1} 项操作` : "助手拟定的编辑计划"
+        if (code === "invalid_type") return action + "缺少必填设置或使用了错误的参数类型。"
+        if (code === "unrecognized_keys") return action + "包含未声明的属性。"
+        return action + "无法应用到当前组件或设置。"
+    }
     if (code === "workspace_invalid_params") return "查询条件和参数没有一一对应，查询未执行。"
     if (code === "workspace_field_unavailable" || code === "unavailable_dependency" || code === "unknown_query")
         return "无法核实查询引用的表、字段或关联，查询未执行。"
@@ -73,6 +104,7 @@ function rejectedBinding(turn: Turn) {
         return label + "未匹配到查询中的可筛选字段。"
     }
     if (code === "invalid_filter") return "筛选条件和查询字段不匹配，无法应用本次筛选设置。"
+    if (workspaceBindingIssueSchema.safeParse(code).success && stage === "binding") return operation + issue.reason
     if (stage === "binding" || code === "invalid_binding") return "组件需要的字段与查询能提供的结果不匹配。"
     if (path.includes("title") && (code === "too_small" || code === "too_big"))
         return operation + (code === "too_small" ? "助手生成的标题字符数不足。" : "助手生成的标题字符数超过上限。")
@@ -89,20 +121,23 @@ function rejectedBinding(turn: Turn) {
 }
 
 function preflightMessage(mutation?: boolean) {
-    return mutation ? "写入语句只完成了检查，助手没有提交待确认的写入提案。数据未更改。"
-        : "助手只完成了查询预检，没有提交可运行的查询。查询未执行，尚无统计结果。"
+    return mutation ? "写入语句通过了预检，尚未交付待确认的写入提案。数据未更改。"
+        : "查询通过了预检，尚未交付可运行的查询。查询未执行，尚无查询结果。"
 }
 
 function stalled(stall: Stall) {
     if (stall.tool === "validate_query") return preflightMessage(stall.mutation)
     if (stall.miss) return "在当前可见范围内没有搜到匹配的表。可核对表名和所选数据源。"
     if (stall.reason === "no_progress") return "继续翻页没有找到更多可用信息，已停止重复读取。"
-    if (stall.tool === "describe_workspace") return "助手重复查看了相同的工作台设置，没有提交修改。"
-    if (stall.tool === "list_workspace_capabilities") return "助手重复核对了相同的功能说明，没有提交可执行的方案。"
-    if (stall.tool === "list_api_actions") return "助手重复查看了相同的接口目录，没有提交查询。"
+    if (stall.tool === "describe_workspace") return "助手重复查看了相同的工作台设置，未交付修改。"
+    if (stall.tool === "list_workspace_capabilities") return "助手重复核对了相同的功能说明，未交付可执行的方案。"
+    if (stall.tool === "list_api_actions") return "助手重复查看了相同的接口目录，未交付查询。"
     if (stall.tool === "get_workspace_changes" || stall.tool === "get_previous_attempts" ||
         stall.tool === "search_conversation" || stall.tool === "read_conversation") return "助手重复查看了已有记录，未能据此完成本次请求。"
-    if (stall.tool && isDirectoryRead(stall.tool) && !stall.observed) return "助手只查看了表目录，反复查找后仍未选定要用的表。"
+    if (stall.tool === "read_task_progress") return "助手重复查看了已有的任务进度，未能据此完成本次请求。"
+    if (stall.tool === "read_workspace_rules") return "助手重复查看了已有的工作台规则，未能据此完成本次请求。"
+    if (stall.tool && isDirectoryRead(stall.tool)) return "助手重复查阅了相同的表目录，未能据此完成本次请求。"
+    if (stall.tool !== "describe_dataset") return "助手重复查阅了已有资料，未能据此完成本次请求。"
     const checked = stall.observed ? `已查看 ${stall.observed} 张表的字段。` : "已查看表结构。"
     return checked + "助手重复读取了相同的字段信息，没有生成可运行的查询，因此还没有查询结果。"
 }
@@ -152,10 +187,16 @@ export async function checkDelivery(turn: Turn) {
 }
 
 // Only a checked deliverable can survive a subsequent model failure.
-export function optionalSummaryFailed(error: unknown) {
-    return error instanceof ServiceError && (recoverable(error) ||
-        error.reason === "ai_connection_failed" || error.reason === "ai_provider_unavailable" || error.reason === "ai_daily_budget_exhausted" ||
-        error.reason === "ai_timeout" || error.reason === "ai_rate_limited" || error.reason === "ai_request_rejected")
+export function optionalSummaryFailed(error: unknown, turn?: Turn) {
+    if (!(error instanceof ServiceError)) return false
+    if (recoverable(error)) return true
+    const { reason } = error
+    if (reason !== "ai_connection_failed" && reason !== "ai_provider_unavailable" && reason !== "ai_daily_budget_exhausted" &&
+        reason !== "ai_timeout" && reason !== "ai_rate_limited" && reason !== "ai_request_rejected") return false
+    // Use only local, allowlisted copy. Do not issue another optional request
+    // to the interrupted provider, regardless of the delivery policy.
+    if (turn) turn.modelInterruption = aiFailure(reason).message
+    return true
 }
 
 export async function recoverCheckpoint(turn: Turn, question?: string): Promise<AssistantBlock[]> {
@@ -170,10 +211,13 @@ export async function recoverCheckpoint(turn: Turn, question?: string): Promise<
 
 // Stale evidence, authorization, cancellation and storage failures must propagate.
 export async function recoverTurn(turn: Turn, error: unknown, privateTask = turn.privateTask, stall?: Stall): Promise<AssistantBlock[]> {
-    if (turn.checkpoint && optionalSummaryFailed(error)) return recoverCheckpoint(turn)
+    if (turn.checkpoint && optionalSummaryFailed(error, turn)) return recoverCheckpoint(turn)
     if (!(error instanceof ServiceError) || !recoverable(error)) throw error
     turn.options.onStage?.("delivery")
     await checkDelivery(turn)
+    // The last authorized lookup may have spent the final request. A
+    // successful lookup is not evidence that the mapping was applied.
+    if (turn.inspections?.active && !turn.failures.primary) turn.failures.rejectPlan([missingMapping()])
     const issue = turn.failures.primary
     const limited = error.reason === "ai_tool_budget_exhausted" || error.reason === "ai_context_too_large" || error.reason === "ai_response_too_large"
     const reason: BlockedReason = stall?.reason ?? (issue?.code === "missing_edit" ? "missing_edit" : issue?.code === "missing_proposal" ? "missing_step"
@@ -184,9 +228,12 @@ export async function recoverTurn(turn: Turn, error: unknown, privateTask = turn
     const tool = issue?.tool
     if (!stall) turn.options.record?.({ kind: "decision", reason, tool: modelToolSchema.safeParse(tool).data,
         stage: issue?.stage, issue: issue?.code, ...(issue?.batch && { batch: issue.batch }) })
-    const privateText = privateTask === "labels" || tool === "name_fields" ? "字段名称或引用未通过校验，原工作台已保留。请重新指定要命名的字段。"
-        : privateTask === "script" || tool === "plan_transform" ? "未能生成可试运行的脚本，工作台未修改。请重新指定目标组件和输入字段。"
-        : turn.candidates.displayQuestion ? "显示规则未通过检查，原工作台已保留。请重新指定显示条件和效果。" : undefined
+    const scriptBlock = issue?.constraint?.transformBlocked
+    const privateText = privateTask === "labels" || tool === "name_fields" ? "字段名称或引用未通过校验，原工作台已保留。"
+        : scriptBlock ? scriptReasons[scriptBlock] + "未生成可试运行的脚本，工作台未修改。"
+        : tool === "write_transform" ? "脚本生成结果未通过格式校验，未生成可试运行的提案。"
+        : privateTask === "script" || tool === "plan_transform" ? "未能生成可试运行的脚本，工作台未修改。"
+        : undefined
     const limit = limited ? limitReason(turn) ?? interruptions[error.reason] : ""
     if (privateText) return [{ kind: "question", blocked: reason, text: limit + privateText, options: [], privateContext: true }]
     const outcome = turn.context.surface === "edit" ? "原工作台已保留。" : "尚未生成预览。"

@@ -1,3 +1,4 @@
+import { transformProjection } from "./transform-policy.js"
 import { containingSubview, subviewOf } from "../../shared/workspace-subviews.js"
 import { canUseOutput } from "../datasources/access-policy.js"
 import type { WorkspaceDocument, WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
@@ -8,10 +9,9 @@ import { sourceSnapshot, type BindingRevisions } from "../datasources/service.js
 import { ServiceError } from "../errors.js"
 import { planMutation } from "../datasources/sql/mutation.js"
 import { assertReadEnabled, changedBindingQueries } from "./bindings.js"
-import { assertStoredDisplayLimits } from "./display-write.js"
 import { workspaceSourceIds } from "../../shared/workspace-sources.js"
 import { getWorkspaceComponentBinding, validateWorkspaceBindings, validateWorkspaceComponentBinding, type WorkspaceBindingSource } from "./runtime-validation.js"
-import { readBindingSource, linkedChart, bindingMetadata, type WorkspaceSources } from "./runtime-source.js"
+import { readBindingSource, bindingMetadata, type WorkspaceSources } from "./runtime-source.js"
 import { prepareComponentQuery, type ComponentReadOptions, type ComponentOrigin } from "./runtime-read.js"
 import { componentPreflights } from "./component-plan.js"
 
@@ -19,13 +19,19 @@ export type { WorkspaceSources } from "./runtime-source.js"
 export { prepareComponentQuery, type ComponentReadOptions, type ComponentOrigin, type ActionTarget } from "./runtime-read.js"
 
 export async function resolveApiComponent(sources: WorkspaceSources, document: WorkspaceDocument, componentId: string,
-    draft: boolean, signal: AbortSignal) {
+    draft: boolean, signal: AbortSignal, capture?: ComponentReadOptions["capture"]) {
     const binding = getWorkspaceComponentBinding(document, componentId)
     const { query } = binding
     if (!query.api) throw new ServiceError("invalid_input", "组件未绑定 API 查询。")
     const source = await readBindingSource(sources, query.datasourceId, signal)
-    validateWorkspaceComponentBinding(binding, new Map([[query.datasourceId, bindingMetadata(source, draft)]]),
-        draft ? "draft" : "stored")
+    const target = document.components.find(item => item.id === componentId)
+    validateWorkspaceComponentBinding(binding, new Map([[query.datasourceId, bindingMetadata(source, draft)]]), projection => {
+        if (!capture || !target || target.type === "placeholder") return
+        const { preferences, fileRevision } = source.prepared.schema
+        capture({ document, params: {}, metadata: preferences.revision, snapshot: fileRevision, related: false,
+            projection: transformProjection(target, query, source.engine, projection,
+                field => canUseOutput(preferences.access, query, field, projection)) })
+    })
     return query
 }
 
@@ -33,15 +39,15 @@ export async function resolveApiComponent(sources: WorkspaceSources, document: W
 export async function validateTransformSource(sources: WorkspaceSources, document: WorkspaceDocument, componentId: string, target: string) {
     const item = document.components.find(c => c.id === componentId)
     if (item && containingSubview(document, item)) invalidParams("子视图不支持显示脚本。")
-    if (linkedChart(document, componentId)) invalidParams("已配置点选明细的图表不能使用显示脚本。")
     const binding = getWorkspaceComponentBinding(document, componentId)
     const id = binding.query.datasourceId
     const source = await readBindingSource(sources, id)
     // Saved script access follows the same read and script projection as its saved component.
     // AI visibility still gates draft queries. Never validate source access against a partial schema.
     const { fileRevision, preferences } = source.prepared.schema
-    validateWorkspaceComponentBinding(binding, new Map([[id, bindingMetadata(source, false, true)]]), "stored", projection => {
-        if (!canUseOutput(preferences.access, binding.query, target, projection)) {
+    validateWorkspaceComponentBinding(binding, new Map([[id, bindingMetadata(source, false, true)]]), projection => {
+        const allowed = (field: string) => canUseOutput(preferences.access, binding.query, field, projection)
+        if (item?.type === "count" ? target !== "count" || !binding.query.fields.every(allowed) : !allowed(target)) {
             throw new ServiceError("forbidden", "当前字段不允许使用脚本。", "workspace_transform_denied")
         }
     })
@@ -76,8 +82,7 @@ function bindingChanges(document: WorkspaceDocument, previous: WorkspaceDocument
     const related = new Set<string>()
     for (const component of document.components) {
         if (component.type === "table" && component.rowsFrom) related.add(component.queryId)
-        if (restoring && (("transforms" in component && component.transforms?.length)
-            || (component.type === "table" && component.columns?.some((column) => column.displayPlan)))) {
+        if (restoring && "transforms" in component && component.transforms?.length) {
             changed.add(component.queryId)
         }
     }
@@ -119,7 +124,7 @@ export async function validateWorkspaceForSave(
             const id = query.datasourceId
             if (selected.has(query.id) && !bindings.has(id)) bindings.set(id, bindingMetadata(metadata.get(id)!, scoped))
         }
-        validateWorkspaceBindings(document, bindings, selected, restoring ? "stored" : "write")
+        validateWorkspaceBindings(document, bindings, selected)
         if (scoped) for (const { query, action } of actions) {
             const source = bindings.get(query.datasourceId)
             if (!source || source.warnings?.length) unavailable()
@@ -136,7 +141,6 @@ export async function validateWorkspaceForSave(
             await sources.prepareRead(plan.query, undefined, { ...plan.options, prepared: source.prepared }, plan.resultMode)
         }
     }
-    assertStoredDisplayLimits(document)
     const revisions = new Map([...metadata].map(([id, source]) => {
         const { fileRevision, preferences } = source.prepared.schema
         return [id, { snapshot: fileRevision, metadata: preferences.revision }]

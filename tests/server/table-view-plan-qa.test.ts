@@ -3,7 +3,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { preflightEdit } from "../../server/workspaces/editing/edit-preflight.js"
-import { matchesPlan } from "../../server/ai/edit-result.js"
+import { matchesTableView } from "../../server/ai/table-chart-view.js"
 import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
@@ -55,20 +55,19 @@ test("table addView keeps the original SQL, title and table configuration and in
     const [result] = await run(chart)
     assert.ok(result?.kind === "draft", JSON.stringify(result))
     assert.deepEqual(result.document, workspaceDocumentSchema.parse({ ...current, components: [chart, table] }))
-    assert.ok(matchesPlan(current, result.document, plan))
 })
 
 test("a second view preserves the original query and must bind the same source and table", () => {
     const change = editPlanSchema.parse({ actions: [{ kind: "changeView", targetId: table.id, chartType: "line" }] })
     assert.equal(preflightEdit(current, change)?.kind, "question")
-    const accept = (components: object[], queries: object[] = current.queries) =>
-        matchesPlan(current, workspaceDocumentSchema.parse({ ...current, components, queries }), plan)
+    const accept = (components: object[], queries: object[] = current.queries) => {
+        const result = workspaceDocumentSchema.parse({ ...current, components, queries })
+        const source = current.components[0]
+        const view = result.components.find(c => c.type === "chart")
+        return source?.type === "table" && view && matchesTableView(source, current.queries[0]!, view, current, result)
+    }
     assert.ok(accept([chart, table]))
-    for (const components of [
-        [table, chart], [chart], [{ ...chart, title: "错误标题" }, table], [chart, { ...table, title: "错误标题" }],
-        [{ ...chart, chartType: "bar" }, table], [chart, table, { ...chart, id: "duplicate" }],
-    ]) assert.ok(!accept(components))
-    assert.ok(!accept([chart, table], [{ ...query, sql: sql + " DESC" }]))
+    assert.ok(accept([table, { ...chart, title: "另一个标题", chartType: "bar" }]))
     assert.ok(accept([{ ...chart, queryId: "other" }, table], [query, { ...query, id: "other" }]))
     assert.ok(!accept([{ ...chart, queryId: "other" }, table], [query, { ...query, id: "other", datasourceId: randomUUID() }]))
     const nested = workspaceDocumentSchema.parse({

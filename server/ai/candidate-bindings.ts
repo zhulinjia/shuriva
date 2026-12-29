@@ -20,11 +20,9 @@ export function invalidTarget(): WorkspaceDraftIssue[] {
 /** Resolve visible mappings now. Action policies require restored filter values, which only checkDraft can provide. */
 function prepareProposal(candidate: Proposal["candidate"], scope: GenerationScope): { document: object; actions?: ActionReference[] } | WorkspaceDraftIssue[] {
     // The fast path below delegates validation to the persisted document schema.
-    // No model proposal can supply server-owned display plans, even on ordinary tables.
+    // Model proposals cannot install browser bindings directly.
     if (Array.isArray(candidate.components) && candidate.components.some((item) =>
-        (item && typeof item === "object" && "transforms" in item) ||
-        Array.isArray(item?.columns) && item.columns.some((column: unknown) =>
-            column && typeof column === "object" && "displayPlan" in column))) {
+        item && typeof item === "object" && "transforms" in item)) {
         return [draftIssue("invalid_document", ["components"], "组件包含服务端管理的私有属性。只能提交公开组件协议中声明的属性。")]
     }
     if (!("actions" in candidate) && (!Array.isArray(candidate.components) ||

@@ -30,7 +30,6 @@ export async function updateWorkspace(
         input.revision,
         "history" in input ? input : input.document,
         () => assertSessionCurrent(request, sessions),
-        "displayChanges" in input ? input.displayChanges : undefined,
         request.headers[TRANSFORM_HEADER] === TRANSFORM_PROTOCOL,
         changes,
         actor,

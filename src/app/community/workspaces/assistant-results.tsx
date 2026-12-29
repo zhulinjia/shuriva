@@ -1,11 +1,11 @@
 import { useLayoutEffect, useRef, useState } from "react"
 import { SqlButton } from "./database/button"
-import type { AssistantBlock, EvidenceBlock } from "@shared/schemas/assistant-turn"
+import type { AssistantActivity, AssistantBlock, EvidenceBlock } from "@shared/schemas/assistant-turn"
 import { Button } from "@/components/ui/button"
 import { fetchEvidencePage } from "@/services/api/ai"
 import { ApiError, apiErrorMessage } from "@/services/api/http"
 import type { AssistantContext } from "./use-assistant-context"
-import { modelNote } from "./creation-history"
+import { replyNote } from "./creation-history"
 
 type Interactions = {
     context: AssistantContext
@@ -146,8 +146,8 @@ export function AssistantText({ text, withTable = false, conversation = false }:
     return <details><summary className="cursor-pointer text-label text-muted-foreground">查看助手原文</summary>{body}</details>
 }
 
-export function AssistantResults({ blocks, controls, delivered, conversation = false }: {
-    blocks: AssistantBlock[]; controls?: Interactions; conversation?: boolean; delivered: boolean
+export function AssistantResults({ blocks, controls, delivered, activity, conversation = false }: {
+    blocks: AssistantBlock[]; controls?: Interactions; conversation?: boolean; delivered: boolean; activity?: AssistantActivity[]
 }) {
     const visible = blocks.filter((block) => block.kind !== "draft")
     if (!visible.length) return null
@@ -162,10 +162,11 @@ export function AssistantResults({ blocks, controls, delivered, conversation = f
                     <strong className="text-label">{block.operation.toUpperCase()} · {block.table}</strong>
                     <SqlButton proposal={block} />
                 </div>
+                const note = replyNote(block, delivered, activity)
                 if (block.kind === "question" && !block.blocked && controls) {
                     return (
                         <div key={index} className="space-y-2">
-                            {block.modelText && <p className="text-caption text-muted-foreground">{modelNote(delivered, block.blocked)}</p>}
+                            {note && <p className="text-caption text-muted-foreground">{note}</p>}
                             <p className="whitespace-pre-wrap">{block.text}</p>
                             <div className="flex flex-wrap gap-1.5">
                                 {block.options.map(({ label, ref, focus }, i) => (
@@ -182,7 +183,7 @@ export function AssistantResults({ blocks, controls, delivered, conversation = f
                     )
                 }
                 return <div key={index} className={block.modelText ? "space-y-1 border-l-2 pl-3" : undefined}>
-                    {block.modelText && <p className="text-caption text-muted-foreground">{modelNote(delivered, block.blocked)}</p>}
+                    {note && <p className="text-caption text-muted-foreground">{note}</p>}
                     <AssistantText conversation={conversation} text={block.text} withTable={visible.some((item) => item.kind === "evidence")} />
                 </div>
             })}

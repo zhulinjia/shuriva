@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util"
+import { sqlLimits } from "./capabilities.js"
 import type { WorkspaceQuery } from "../../../shared/schemas/workspace.js"
 import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
 import { identifier, list, literal, node, reject, type Node } from "./syntax.js"
@@ -67,7 +68,7 @@ export function outputReference(item: Node, fields: Output[], engine: Datasource
 
 export function sortOutputs(input: unknown, fields: Output[], engine: DatasourceEngine, resolve: (item: Node) => Expression) {
     const order: Order[] = []
-    for (const part of input ? list(input, 16) : []) {
+    for (const part of input ? list(input, sqlLimits.orderBy) : []) {
         const sort = node(part, "expr type")
         const item = node(sort.expr)
         let output = outputReference(item, fields, engine)
@@ -90,10 +91,11 @@ export function limitClause(value: unknown): { count: number; offset?: number } 
     if (pair && limit.seperator !== "offset" && limit.seperator !== ",") reject()
     if (!pair && limit.seperator) reject("OFFSET 需要同时指定 LIMIT。")
     const count = literal(entries[limit.seperator === "," ? 1 : 0])
-    if (typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > 10000) reject("LIMIT 需为 0 至 10000。")
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 0 || count > sqlLimits.limit)
+        reject("LIMIT 需为 0 至 " + sqlLimits.limit + "。")
     if (!pair) return { count }
     const offset = literal(entries[limit.seperator === "," ? 0 : 1])
-    if (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0 || offset > 1000000) reject("OFFSET 超过可接受范围。")
+    if (typeof offset !== "number" || !Number.isInteger(offset) || offset < 0 || offset > sqlLimits.offset) reject("OFFSET 超过可接受范围。")
     return { count, offset }
 }
 
@@ -101,6 +103,6 @@ export function dateBucketField(raw: Node, engine: DatasourceEngine) {
     if (raw.type !== "function" || raw.over || !raw.args) return
     const name = identifier(node(list(node(raw.name).name, 1)[0]).value)
     if (name.toUpperCase() !== "DATE") return
-    const args = list(node(raw.args).value, 16, 0)
+    const args = list(node(raw.args).value, sqlLimits.functionArgs, 0)
     if (args.length === 1) return columnName(node(args[0]), engine)
 }

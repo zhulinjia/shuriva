@@ -1,4 +1,3 @@
-import { usesClock } from "../../shared/calendar-days.js"
 import { isClockUnit } from "../../shared/time-grain.js"
 import type { CalendarBounds } from "../../shared/schemas/time-range.js"
 import { chartCalendar } from "../datasources/chart-window.js"
@@ -7,7 +6,6 @@ import { workflowPageSupported } from "../../shared/schemas/workflow.js"
 import { isSelectableRowKey, querySchema, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
 import { canUseOutput } from "../datasources/access-policy.js"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery, WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
-import { stableTransformGrouping } from "../../shared/schemas/browser-transform.js"
 import type { DatasourceEngine } from "../../shared/schemas/datasource.js"
 import { unavailable } from "../actions/bindings.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
@@ -26,7 +24,7 @@ import type { TransformProjection } from "./transform-access.js"
 import { getControlFilters } from "./filter-values.js"
 import { getWorkspaceComponentBinding, validateWorkspaceComponentBinding } from "./runtime-validation.js"
 import { componentRead } from "./component-plan.js"
-import { readBindingSource, linkedChart, bindingMetadata, type ReadSource, type WorkspaceSources } from "./runtime-source.js"
+import { readBindingSource, bindingMetadata, type ReadSource, type WorkspaceSources } from "./runtime-source.js"
 
 export type ActionTarget = { identity: RowIdentity; purpose: "page" | "status" }
 export type ComponentReadOptions = QueryExecutionOptions & {
@@ -109,40 +107,31 @@ function resolveRequest({ document, componentId, params, options, origin }: Read
             invalidParams("时间查询只能用于已绑定日期分组横轴的图表。")
         }
         validateChartQuery(params.chart, query)
-        if (component.transforms?.length && (params.chart.clip || params.chart.anchor !== undefined && params.chart.range && !usesClock(params.chart.range))) invalidParams("已绑定脚本的图表不支持时间下钻。")
         if (params.chart.compare && (component.analysis?.comparison !== params.chart.compare ||
-            component.transforms?.length || origin.kind === "preview" && origin.snapshot)) {
+            origin.kind === "preview" && origin.snapshot)) {
             invalidParams("请使用当前图表配置的对比方式。")
         }
     }
-    // The script fingerprint includes the original grouping. A different grain cannot reuse or issue a grant for it.
-    const settings = component.type === "chart" ? component.time : undefined
-    const requested = params.chart ?? settings
-    const regrouped = component.type === "chart" && !!query.timeAxis && (!!params.chart?.clip ||
-        (query.timeAxis.unit ?? "day") !== "day" || (settings?.unit && settings.unit !== "day") ||
-        (requested?.unit ? requested.unit !== "day" : !!requested?.range && !component.transforms?.length))
-    if (regrouped && component.transforms?.length) invalidParams("请先移除图表脚本，再更改时间粒度。")
-    return { binding, view, linked, selection, requestedControls, regrouped }
+    return { binding, view, linked, selection, requestedControls }
 }
 
 type RequestBinding = ReturnType<typeof resolveRequest>
 
 function authorizeSelection({ params, options, origin, document, componentId }: ReadRequest,
     request: RequestBinding, source: ReadSource) {
-    const { binding, view, linked, selection, regrouped } = request
+    const { binding, view, linked, selection } = request
     const { query, component, parent } = binding
-    const display = component.type === "table" && "columns" in component && component.columns?.some((column) => column.displayPlan)
     const transforms = "transforms" in component && component.transforms?.length
-    const scoped = origin.kind === "preview" && ((origin.snapshot && (display || !!transforms))
+    const scoped = origin.kind === "preview" && ((origin.snapshot && !!transforms)
         || changedBindingQueries(document, origin.baseline).has(query.id))
     const metadata = new Map([[query.datasourceId, bindingMetadata(source, scoped, scoped || !!options.exportFields)]])
     let link: ChartLinkConstraint | undefined
     if (view?.event === "inspect") {
         const owner = getWorkspaceComponentBinding(document, view.ownerId)
-        validateWorkspaceComponentBinding(owner, metadata, origin.kind === "saved" ? "stored" : "draft")
+        validateWorkspaceComponentBinding(owner, metadata)
     }
     if (linked && selection) {
-        validateWorkspaceComponentBinding(linked, metadata, origin.kind === "saved" ? "stored" : "draft")
+        validateWorkspaceComponentBinding(linked, metadata)
         // Resolve controls against the source chart. Target and parent controls have separate namespaces.
         const { controls, ...params } = selection
         const filters = [...linked.query.filters, ...controlFilters(linked.controls, controls, source.engine)]
@@ -153,9 +142,8 @@ function authorizeSelection({ params, options, origin, document, componentId }: 
         link = { query: checkedQuery({ ...linked.query, filters }), params, period: linked.period }
         if (params.chart) validateChartQuery(params.chart, link.query)
     }
-    const target = options.capture && !view && !regrouped && !linkedChart(document, componentId) && document.components.find((item) => item.id === componentId &&
-            stableTransformGrouping(item, query))
-    const keyType = validateWorkspaceComponentBinding(binding, metadata, origin.kind === "saved" || origin.snapshot ? "stored" : "draft",
+    const target = options.capture && !view && document.components.find(item => item.id === componentId)
+    const keyType = validateWorkspaceComponentBinding(binding, metadata,
         (projection) => {
             const access = source.prepared.schema.preferences.access
             if (component.type === "table" && options.exportFields) {
@@ -166,7 +154,7 @@ function authorizeSelection({ params, options, origin, document, componentId }: 
                     ? tableFilterOptions(binding, projection, access, source.engine) : []
                 options.defaults({ ...(filterOptions.length && { filterOptions }) })
             }
-            if (!target || target.type === "count" || target.type === "placeholder" || options.tableTotal) return
+            if (!target || target.type === "placeholder" || options.tableTotal) return
             options.capture?.({
                 projection: transformProjection(target, query, source.engine, projection,
                     field => canUseOutput(source.prepared.schema.preferences.access, query, field, projection)),

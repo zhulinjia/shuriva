@@ -1,10 +1,9 @@
 import { runSandbox } from "@/app/community/workspaces/runtime/transforms/sandbox"
-import type { SandboxJob, SandboxReply } from "@/app/community/workspaces/runtime/transforms/protocol"
-import { compileDisplayPlan } from "@shared/display-plan/evaluate"
+import { partitions, type SandboxJob, type SandboxReply } from "@/app/community/workspaces/runtime/transforms/protocol"
 
 type Code = Extract<SandboxReply, { ok: false }>["code"]
 type Values = Extract<SandboxReply, { ok: true }>["values"]
-type Mode = SandboxJob["scope"] | "rules"
+type Mode = SandboxJob["scope"] | "raw"
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 const defaultJob: SandboxJob = {
     source: "function transform(input) { return input }",
@@ -57,9 +56,9 @@ async function partitionChecks() {
         ...defaultJob, source: "function transform(v) { return v ? 'a'.repeat(3400) : '' }",
         inputs: inputs.map(({ label }) => ({ label })),
     })
-    rejected(over.result, ["limit"], "128 KiB single-partition budget")
-    assert(over.requests.length === 2 && over.replies.length > 0, "expected split Worker execution")
-    assert(over.replies.every((size) => size <= 128 * 1024), "oversize partition crossed the Worker boundary")
+    matches(over.result, inputs.map(({ label }) => label ? "a".repeat(3400) : ""), "uneven legal output")
+    assert(over.requests.length === partitions(80) && over.replies.length > 0, "expected split Worker execution")
+    assert(over.replies.every((size) => size <= 256 * 1024), "oversize partition crossed the Worker boundary")
 }
 
 async function memoryProbe() {
@@ -68,8 +67,8 @@ async function memoryProbe() {
         inputs: Array.from({ length: 200 }, () => ({ label: "a".repeat(2500) })),
     })
     matches(sample.result, Array(200).fill("a".repeat(1200)), "large legal projection")
-    assert(sample.requests.length === 2 && sample.replies.length === 2,
-        "expected two transfers in each direction, got " + sample.requests.length + "/" + sample.replies.length)
+    assert(sample.requests.length === partitions(200) && sample.replies.length === partitions(200),
+        "expected one transfer per partition in each direction")
     return { requests: sample.requests, replies: sample.replies }
 }
 
@@ -175,6 +174,34 @@ async function check() {
     ]
     const checkGlobals = globals.map((name) => "typeof " + name + " === 'undefined'").join(" && ")
     matches(await run("function transform(input) { return (" + checkGlobals + ") ? 'ok' : 'host' }"), ["ok"], "guest globals")
+    matches(await run("() => [typeof __intl, typeof Date.now, typeof Date.prototype.constructor.now].join('/')"),
+        ["undefined/undefined/undefined"], "no native callback or clock")
+    rejected(await run("() => new Date().toISOString()"), ["runtime_error"], "clock")
+    matches(await run("v => new Intl.DateTimeFormat('en-GB',{ timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit' }).format(new Date(v))",
+        { inputs: [{ label: "2026-12-28T18:04:20.282Z" }] }), ["02:04"], "cross-day")
+    matches(await run("v => new Intl.DateTimeFormat('en-GB',{ timeZone:'America/New_York',hour:'2-digit',minute:'2-digit' }).formatToParts(Date.parse(v)).map(p=>p.value).join('')",
+        { inputs: [{ label: "2026-03-08T06:59:00Z" }, { label: "2026-03-08T07:00:00Z" }] }), ["01:59","03:00"], "DST")
+    matches(await run("() => new Intl.NumberFormat('de-DE',{useGrouping:false}).format('9007199254740993.12')"),
+        ["9007199254740993,12"], "decimal text")
+    matches(await run("() => [BigInt('9007199254740993')+1n, new Set(['a','a']).size, 'é'.normalize()].join('/')"),
+        ["9007199254740994/1/é"], "exact integer and normalization")
+    rejected(await run("() => Intl.DateTimeFormat('en').format(0)"), ["runtime_error"], "explicit zone")
+    matches(await run('v => ({ text: "<i>" + v + "</i>", tone: "blue", icon: "up", presentation: "badge" })'),
+        [{ text: "<i>test</i>", tone: "blue", icon: "up", presentation: "badge" }], "inert structured label")
+    matches(await run('rows => rows.map((r, index) => ({index,value:{text:index ? null : r.name, presentation:"plain"}}))',
+        { scope: "page", inputs }), [{ text: "a", presentation: "plain" }, { text: null, presentation: "plain" }], "structured page")
+    matches(await run("() => { Object.prototype.toJSON = () => 'wrong'; return {text:'ok'} }"), [{ text: "ok" }], "inert copy")
+    rejected(await run('() => ({text:"no"})', { output: "number" }), ["contract_invalid"], "numeric contract")
+    for (const expression of [
+        '({get text(){ throw Error() }})', '({text:"ok", get icon(){throw Error()}})', '({text:"ok",style:"red"})',
+        '({text:"ok",tone:"custom"})', '({text:"ok",icon:"external"})', '({text:"ok",presentation:"html"})',
+        '({text:"ok",toJSON(){return "wrong"}})', 'Object.create({text:"inherited"})', '({text:{}})', '({text:123})',
+        '({text:"ok",[Symbol()]:1})', 'Object.defineProperty({ text: "ok" }, "hidden", {value: 1})',
+    ]) rejected(await run("() => " + expression), ["contract_invalid"], "malformed structured label")
+    rejected(await run("() => ({text:'\\n'.repeat(140000)})"), ["limit"], "escaped JSON output size")
+    matches(await run("(v, lookup) => [lookup(v)?.label, lookup('other')?.label].join('/')", {
+        lookup: { field: "label", entries: [{ value: "test", label: "mapped" }, { value: "other", label: "private" }] },
+    }), ["mapped/"], "lookup never sees another invocation's dictionary entries")
     const replay = "function transform() { return [typeof Date==='function' ? Date.now() : 0,typeof Math.random==='function' ? Math.random() : 0].join('/') }"
     const first = await run(replay)
     if (first.ok) matches(await run(replay), first.values, "time and random replay")
@@ -189,9 +216,11 @@ async function check() {
     }
     for (const patch of [
         { inputs: Array.from({ length: 201 }, () => ({ label: "a" })) }, { inputs: [{ label: "中".repeat(175_000) }] },
-        { inputs: [{ label: Number.MAX_SAFE_INTEGER + 1 }] }, { source: defaultJob.source + "/*" + "中".repeat(5462) + "*/" },
+        { inputs: [{ label: Number.MAX_SAFE_INTEGER + 1 }] }, { source: defaultJob.source + "/*" + "中".repeat(350000) + "*/" },
     ]) rejected(await runSandbox({ ...defaultJob, ...patch }), ["limit", "contract_invalid"], "input limits")
-    rejected(await run("function transform() { return '中'.repeat(1400) }"), ["limit"], "UTF-8 text output")
+    matches(await run(defaultJob.source + "/*" + "中".repeat(5462) + "*/"), ["test"], "large legal source")
+    matches(await run("function transform() { return '中'.repeat(1400) }"), ["中".repeat(1400)], "UTF-8 text output")
+    rejected(await run("function transform() { return '中'.repeat(90000) }"), ["limit"], "oversize text output")
     rejected(await run("function transform() { return 'a'.repeat(1500) }", {
         inputs: Array.from({ length: 200 }, () => ({ label: "" })),
     }), ["limit"], "total output")
@@ -215,7 +244,7 @@ async function check() {
     matches(await runSandbox(defaultJob), ["test"], "abort recovery")
 }
 
-// Same input and expected output for all four paths. No script is evaluated by the test driver.
+// All paths share an input. Only scripted paths replace matching labels.
 const inputs = Array.from({ length: 200 }, (_, i) => ({ label: (i % 2 ? "a" : "b") + i }))
 const expected = inputs.map(({ label }) => label.startsWith("a") ? "-" : label)
 const jobs = {
@@ -225,12 +254,8 @@ const jobs = {
 }
 
 async function batch(mode: Mode, signal?: AbortSignal, rows = inputs) {
-    if (mode === "rules") {
-        const plan = compileDisplayPlan({ version: 1, rules: [{
-            id: "prefix", when: { op: "text.startsWith", input: { op: "cell" }, expected: "a" }, then: { op: "literal", value: "-" },
-        }] })
-        const results = plan.page(rows.map(({ label }) => label))
-        const values = results.map((result, i) => result.kind === "text" ? result.value : rows[i]!.label)
+    if (mode === "raw") {
+        const values = rows.map(({ label }) => label)
         return { ok: true as const, values }
     }
     return runSandbox({ ...defaultJob, scope: mode, inputs: rows, source: jobs[mode] }, signal)
@@ -248,7 +273,7 @@ function heap() {
 async function benchmark(mode: Mode, count: number, size = inputs.length) {
     await delay(0)
     const rows = inputs.slice(0, size)
-    const outputs = expected.slice(0, size)
+    const outputs = mode === "raw" ? rows.map(({ label }) => label) : expected.slice(0, size)
     const start = performance.now()
     const elapsed: number[] = []
     const prepare: number[] = []
@@ -275,7 +300,7 @@ async function benchmark(mode: Mode, count: number, size = inputs.length) {
             if (result.ok) matches(result, outputs, mode)
             else failures.push({ index: i, code: result.code, ms: elapsed[i]! })
             peak = Math.max(peak, heap() ?? 0)
-            if (mode === "rules") await delay(0)
+            if (mode === "raw") await delay(0)
         }
     } finally {
         Worker.prototype.postMessage = dispatch

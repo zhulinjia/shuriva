@@ -41,7 +41,6 @@ export default function BorrowLayoutSetup({ document, table, query, done }: Prop
     const sources = layoutSources(document, table.id)
     const [selected, select] = useState(sources[0]?.item.id)
     const [choices, setChoices] = useState(new Map<string, string>())
-    const [formats, setFormats] = useState(false)
     const source = sources.find(s => s.item.id === selected)
     if (!source) return null
     const targets = layoutChoices(table, query)
@@ -49,14 +48,14 @@ export default function BorrowLayoutSetup({ document, table, query, done }: Prop
         from, to: choices.get(from) ?? (targets.some(c => c.field === from) ? from : ""),
     }))
     const used = new Set(fields.map(pair => pair.to))
-    const change = { action: "borrowLayout", input: { sourceId: source.item.id, fields, formats } } as const
+    const change = { action: "borrowLayout", input: { sourceId: source.item.id, fields } } as const
     const complete = !used.has("") && used.size === fields.length
     const result = complete ? preview(document, table, change) : undefined
     return <DialogContent className="max-h-[90dvh] grid-cols-1 grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-xl">
         <DialogHeader className="pr-6">
             <DialogTitle>借用记录展示</DialogTitle>
             <DialogDescription className="wrap-anywhere">
-                为「{table.title}」匹配展示字段。保留本表的查询、操作与规则。分组使用通用名称，应用后可独立修改。
+                为「{table.title}」匹配展示字段。保留本表的查询、操作与脚本。分组使用通用名称，应用后可独立修改。
             </DialogDescription>
         </DialogHeader>
         <div className="grid min-h-0 grid-cols-1 gap-3 overflow-y-auto p-1">
@@ -78,10 +77,6 @@ export default function BorrowLayoutSetup({ document, table, query, done }: Prop
                     </option>)}
                 </NativeSelect>
             </label>)}
-            <label className="flex items-center gap-2 text-sm">
-                <input type="checkbox" checked={formats} onChange={e => setFormats(e.target.checked)} />
-                为尚未设置格式的字段借用通用格式
-            </label>
             {!complete && <p role="status" className="text-xs text-muted-foreground">
                 {fields.length > targets.length ? "可见字段不足，请先调整目标查询或列设置。" : "请为每个位置选择不同的可见字段。"}
             </p>}

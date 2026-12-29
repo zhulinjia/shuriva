@@ -1,9 +1,10 @@
+import { actionOperations } from "../../shared/action-operations.js"
 import { grainLabels } from "../../shared/time-grain.js"
 import { rangeKey, rangeLabel } from "../../shared/calendar-days.js"
 import { operationChanges, queryBindingChange } from "../../shared/workspace-binding-changes.js"
 import { subviewOf } from "../../shared/workspace-subviews.js"
 import { describeLayoutChange } from "../../shared/workspace-layout.js"
-import { columnChanges, tableFormatLabels as formats } from "../../shared/table-presentation.js"
+import { columnChanges } from "../../shared/table-presentation.js"
 import { isDeepStrictEqual as same } from "node:util"
 import type { WorkspaceDocument, WorkspaceQuery, WorkspaceTableColumn } from "../../shared/schemas/workspace.js"
 import { chartTypeNames, type ChartAnalysis, type ChartAppearance, type ChartSeries, type ChartTime } from "../../shared/schemas/workspace-blocks/chart.js"
@@ -15,7 +16,6 @@ type Report = (change: string) => void
 
 const components = { table: "表格", metric: "指标", detail: "详情", count: "计数卡", chart: "图表", placeholder: "占位组件" }
 const operators = { eq: "等于", ne: "不等于", gt: "大于", gte: "大于等于", lt: "小于", lte: "小于等于", contains: "包含", range: "区间" }
-const actions = { "file.export": "导出当前页", "refund.request": "申请退款", "support.note.update": "修改客服备注" }
 
 // Only short, plain display names and field names belong in the version list.
 export function versionLabel(value: string): string {
@@ -88,9 +88,6 @@ function tableChanges(before: Table, after: Table, oldFields: string[], newField
         const from = versionLabel(prior?.label ?? field)
         const to = versionLabel(next?.label ?? field)
         if (prior?.label !== next?.label) report(`列标题从「${from}」改为「${to}」`)
-        const oldFormat = formats[prior?.format ?? "plain"]
-        const newFormat = formats[next?.format ?? "plain"]
-        if (oldFormat !== newFormat) report(`「${to}」从${oldFormat}改为${newFormat}`)
         for (const change of columnChanges(prior, next)) report(`「${to}」${change}`)
     }
     if (!same("views" in before && before.views, "views" in after && after.views)) report("修改了表格视图")
@@ -132,7 +129,6 @@ function seriesChanges(before: ChartSeries[] = [], after: ChartSeries[] = [], re
         if (!prior || same(prior, next)) continue
         const label = versionLabel(field)
         if (prior.label !== next.label) report(`调整了系列「${label}」的名称`)
-        if (!same(prior.format, next.format)) report(`调整了系列「${label}」的数值格式`)
         if (prior.axis !== next.axis) report(`系列「${label}」改用${next.axis === "right" ? "右轴" : "左轴"}`)
         if (prior.mark !== next.mark) report(`调整了系列「${label}」的图形`)
     }
@@ -141,7 +137,7 @@ function seriesChanges(before: ChartSeries[] = [], after: ChartSeries[] = [], re
 function appearanceChanges(before: ChartAppearance = {}, after: ChartAppearance = {}, report: Report) {
     const names = {
         legend: "图例", grid: "网格线", labels: "数据标签", smooth: "曲线平滑",
-        height: "图表高度", palette: "配色", unit: "单位文字", xTitle: "横轴标题", yTitle: "纵轴标题",
+        height: "图表高度", palette: "配色", xTitle: "横轴标题", yTitle: "纵轴标题",
     } satisfies Record<keyof ChartAppearance, string>
     const keys = Object.keys(names) as (keyof ChartAppearance)[]
     const changed = keys.filter((key) => before[key] !== after[key])
@@ -154,7 +150,8 @@ function analysisChanges(before: ChartAnalysis = {}, after: ChartAnalysis = {}, 
     }
     const names = {
         cumulative: "累计", movingAverage: "移动平均", summary: "汇总", top: "排名", share: "占比",
-        target: "目标线", warning: "预警线", anomaly: "异常标记",
+        target: "目标线", warning: "预警线", warningOperator: "预警方向",
+        anomaly: "异常标记", anomalyMultiplier: "四分位距倍数",
     } satisfies Record<Exclude<keyof ChartAnalysis, "comparison">, string>
     const keys = Object.keys(names) as (keyof typeof names)[]
     const changed = keys.filter((key) => before[key] !== after[key])
@@ -197,9 +194,6 @@ function componentChanges(before: Component, after: Component, report: Report) {
             before.description !== after.description) report("更新了组件说明")
         return
     }
-    if (("valueFormat" in before || "valueFormat" in after) &&
-        !same("valueFormat" in before && before.valueFormat, "valueFormat" in after && after.valueFormat)) report("调整了数值或日期格式")
-    if (before.type === "chart" && after.type === "chart" && !same(before.xFormat, after.xFormat)) report("调整了横轴格式")
     if ("fieldLabels" in before || "fieldLabels" in after) {
         const previous = "fieldLabels" in before ? before.fieldLabels : undefined
         const current = "fieldLabels" in after ? after.fieldLabels : undefined
@@ -231,13 +225,13 @@ function actionChanges(before: WorkspaceDocument, after: WorkspaceDocument, oldC
     for (const item of oldActions) {
         if (!newActions.some((next) => next.id === item.id && next.operation === item.operation)) {
             const name = oldComponents.get(item.trigger.componentId)?.title ?? "表格"
-            add(`「${versionLabel(name)}」移除操作「${actions[item.operation]}」`)
+            add(`「${versionLabel(name)}」移除操作「${actionOperations[item.operation].label}」`)
         }
     }
     for (const { action } of changedActionBindings(after, before)) {
         const prior = oldActions.some((old) => old.id === action.id && old.operation === action.operation)
         const name = newComponents.get(action.trigger.componentId)?.title ?? "表格"
-        add(`「${versionLabel(name)}」${prior ? "重新绑定" : "新增"}操作「${actions[action.operation]}」`)
+        add(`「${versionLabel(name)}」${prior ? "重新绑定" : "新增"}操作「${actionOperations[action.operation].label}」`)
     }
 }
 

@@ -1,3 +1,5 @@
+import { activateProposal } from "./fixtures/display-proposal.js"
+import { headers as transformHeaders } from "./fixtures/transform-editor.js"
 import assert from "node:assert/strict"
 
 export default async function fieldInspection(page, origin) {
@@ -73,21 +75,15 @@ export default async function fieldInspection(page, origin) {
         { name: "status", permissionOrigin: "auto", allowAiValues: true },
     ])
     const result = await ask("把订单状态显示为中文，不同状态使用不同颜色")
-    const draft = result.blocks.find(b => b.kind === "draft")
-    assert.equal(draft?.mode, "edit")
+    const proposal = result.proposal
+    assert.equal(proposal?.candidate.spec.target, "status")
+    assert.equal(proposal?.candidate.spec.lookup, true)
+    assert.doesNotMatch(proposal.candidate.source, /fulfilled|待处理|已完成/)
+    assert.deepEqual((await (await page.request.get(endpoint)).json()).document, workspace.document)
+    const draft = await activateProposal(page, origin, workspace.id, proposal)
     assert.deepEqual(draft.document.queries, workspace.document.queries)
     assert.deepEqual(draft.document.components[1], workspace.document.components[1])
-    const [reference, status] = draft.document.components[0].columns
-    assert.deepEqual(reference, workspace.document.components[0].columns[0])
-    assert.equal(status.label, "订单状态")
-    assert.deepEqual([...status.dictionary].sort((a, b) => a.value.localeCompare(b.value)), [
-        { value: "fulfilled", label: "已完成", color: "green" }, { value: "pending", label: "待处理", color: "orange" },
-    ])
-    assert.ok(!result.blocks.some(block => "ruleProposal" in block))
-    await button("确认并保存").waitFor()
-    assert.deepEqual((await (await page.request.get(endpoint)).json()).document, workspace.document)
-    await button("确认并保存").click()
-    await page.getByText("已自动保存", { exact: true }).waitFor()
+    assert.deepEqual(draft.document.components[0].columns, workspace.document.components[0].columns)
     await cell("已完成").first().waitFor()
     assert.equal(await cell("待处理").count(), 10)
     assert.equal(await cell("已完成").count(), 3)
@@ -113,11 +109,13 @@ export default async function fieldInspection(page, origin) {
     assert.equal(await button("审阅规则").count(), 0)
     const schema = await (await page.request.get(origin + "/api/datasources/" + source.id + "/schema")).json()
     assert.deepEqual(schema.preferences, analyzed.preferences)
-    assert.deepEqual(schema.dictionaries, [{ table: "orders", field: "status", count: 2, disabled: false, reuse: "distinct_colors" }])
+    assert.deepEqual(schema.dictionaries, analyzed.dictionaries)
     await revokeStatus()
     const retried = await ask("重新核对订单状态")
     assert.ok(retried.blocks.some(b => b.text === "取值权限已关闭。"))
-    assert.deepEqual((await (await page.request.get(endpoint)).json()).document, draft.document)
+    const persisted = await page.request.get(endpoint, { headers: transformHeaders })
+    assert.equal(persisted.status(), 200)
+    assert.deepEqual((await persisted.json()).document, draft.document)
     assert.equal((await (await page.request.get(origin + "/test-info")).json()).unexpectedRequests, 0)
     assert.deepEqual(errors, [])
 }

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import type { WorkspaceTableColumn } from "@shared/schemas/workspace"
 import { copyCellText, type CopyResult } from "./copy-text"
-import type { DisplayPage } from "../cells/display-page"
+import { decisionAt, type DisplayPage } from "../cells/display-page"
 
 export function useClipboard() {
     const writing = useRef(false)
@@ -45,7 +45,6 @@ export function handleCellKey(
     columns: readonly WorkspaceTableColumn[],
     write: ReturnType<typeof useClipboard>["write"],
     decisions?: DisplayPage,
-    snapshotAt?: number,
 ) {
     const cell = event.target
     if (!(cell instanceof HTMLTableCellElement) || !cell.hasAttribute("tabindex") || event.altKey || event.shiftKey) return
@@ -57,7 +56,7 @@ export function handleCellKey(
         event.preventDefault()
         const column = columns[Number(cell.dataset.copyColumn)]
         if (rows[index] && column && !event.repeat) {
-            void write(copyCellText(rows[index], column, decisions?.get(column.field)?.[index], snapshotAt), "已复制单元格")
+            void write(copyCellText(rows[index], column, decisionAt(decisions, column.field, index)), "已复制单元格")
         }
         return
     }

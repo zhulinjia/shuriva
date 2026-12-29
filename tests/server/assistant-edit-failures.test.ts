@@ -54,6 +54,26 @@ test("only a fully valid unchanged edit skips the draft and another model call",
     }
 })
 
+const delivery = { goal: "edit", requirements: [{ requirement: "调整订单展示" }] }
+const repeat = toolCall("propose_workspace", { delivery, mode: "operations", candidate: { operations: [sameTitle] } })
+
+test("a declared edit gets an unchanged fact and can correct or explain without writing", async () => {
+    const { blocks, prompts } = await run(repeat, propose(rename))
+    assert.equal(assertDraft(blocks).title, rename.title)
+    assert.match(prompts[1]!.validation![0]!.reason, /未产生修改/)
+    const reason = "已核对当前标题与指定标题相同，无需改动。"
+    const result = await run(repeat, { kind: "finish", blocks: [{ kind: "explanation", text: reason }] })
+    assert.equal(result.blocks.length, 1)
+    assert.ok(result.blocks[0]?.kind === "text" && result.blocks[0].modelText && result.blocks[0].text === reason)
+})
+
+test("A26 repeated unchanged submissions stop and the isolated model sees the cause", async () => {
+    const reason = "两次提案都没有改变设置，还没有实现本轮要求。"
+    const { blocks, prompts } = await run(repeat, repeat, { kind: "finish", blocks: [{ kind: "explanation", text: reason }] })
+    assert.match(JSON.stringify(prompts[2]), /未产生修改/)
+    assert.ok(blocks[0]?.kind === "text" && blocks[0].modelText && blocks[0].text === reason)
+})
+
 test("an unchanged component does not hide a workspace title change in either operation order", async () => {
     const expected = { ...current, title: rename.title }
     for (const operations of [[sameComponent, rename], [rename, column, sameComponent]]) {

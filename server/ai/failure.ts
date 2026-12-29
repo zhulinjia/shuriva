@@ -23,7 +23,7 @@ const FAILURES = {
     ai_context_too_large: ["invalid_input", "本次任务的资料超出上下文上限，请减少所选范围或分步处理。"],
     ai_response_too_large: ["upstream_failure", "模型返回的内容过大，请缩小需求后重试。"],
     ai_invalid_response: ["upstream_failure", "模型返回的内容不符合请求的结构，请确认模型支持结构化输出或指定工具调用。"],
-    ai_invalid_table_columns: ["upstream_failure", "表格列配置与查询结果不匹配，未应用修改。只能设置当前结果列的表头和显示格式。"],
+    ai_invalid_table_columns: ["upstream_failure", "表格列配置与查询结果不匹配，未应用修改。只能设置当前结果列的表头和布局。"],
     ai_query_fields_unavailable: ["upstream_failure", "模型选用了重复或尚未核实的字段，查询未执行。可以先查看表结构，再指定要显示的列。"],
     ai_invalid_query_plan: ["upstream_failure", "接口投影与已授权的输出字段不一致，未执行查询。"],
     ai_invalid_workspace: ["upstream_failure", "候选工作台未通过校验，无法预览。请重试或更换模型。"],

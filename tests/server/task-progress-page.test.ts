@@ -80,6 +80,25 @@ test("a maximal checklist keeps a bounded ordered index even when 40 short descr
     assert.ok(!conversationTools(short, 4096).some(tool => tool.name === name))
 })
 
+test("B34 a stalled progress lookup cannot be described as reading the database schema", async () => {
+    const { refs, ref } = await seeded(report)
+    let explanations = 0
+    const assistant = new WorkspaceAssistant(sources(), () => ({
+        async request(prompt, options) {
+            if (options.finishMode !== "explanation") return toolCall(name, {})
+            assert.equal(++explanations, 1)
+            assert.partialDeepStrictEqual(prompt, { completedChecks: [name], readSummary: { executed: 1, cached: 2 } })
+            assert.doesNotMatch(JSON.stringify(prompt), /乙|丙|丁|describe_dataset/)
+            return { kind: "finish", blocks: [] }
+        },
+    }), { dialogues: refs })
+    const [result] = await assistant.turn(input(ref), turnOptions)
+    assert.equal(explanations, 1)
+    assert.ok(result?.kind === "question" && !result.modelText && result.blocked === "repeat_read")
+    assert.match(result.text, /任务进度/)
+    assert.doesNotMatch(result.text, /表结构|字段|查询/)
+})
+
 test("71 exchanges and 40 large tasks can be paged in a smaller turn and a deferred page recalled without replaying the tool", async () => {
     const { refs, ref } = await seeded(report, undefined, 70)
     const limits = { ...defaultAssistantLimits, promptKiB: 48 }
@@ -127,24 +146,37 @@ test("71 exchanges and 40 large tasks can be paged in a smaller turn and a defer
     assert.deepEqual(received, report.items.map((task, cursor) => ({ cursor, ...task })))
 })
 
-test("a large batch of distinct task pages can be narrowed and recalled without expanding the whole batch", async () => {
+test("an oversized task batch is rejected before reading, then smaller groups and recall retain all selected pages", async () => {
     const { refs, ref } = await seeded(report)
     const limits = { ...defaultAssistantLimits, promptKiB: 48 }
     let requests = 0
     let reads = 0
     const assistant = new WorkspaceAssistant(sources(), () => ({
         async request(prompt, { tools }) {
-            assert.ok(++requests <= 4 && bytes(prompt) <= limits.promptKiB * 1024)
+            assert.ok(++requests <= 7 && bytes(prompt) <= limits.promptKiB * 1024)
             const { results } = prompt as MockContext
             if (requests === 1) return { kind: "metadata", calls: [0, 8, 16, 24, 32].map(cursor =>
                 toolCall(name, { cursor, ...(!cursor && { delivery: { goal: "answer", requirements: [{ requirement: "查阅待办" }] } }) })) }
-            assert.equal(results.length, 5)
             if (requests === 2) {
+                assert.equal(results.length, 0)
+                assert.equal(reads, 0)
+                assert.match(JSON.stringify(prompt), /分次读取/)
+                return toolCall(name, { cursor: 0 })
+            }
+            if (requests <= 4) {
+                assert.equal(results.length, requests === 3 ? 1 : 3)
+                for (const item of results.slice(-2)) assert.ok("items" in (item.data as object))
+                const start = requests === 3 ? 8 : 24
+                return { kind: "metadata", calls: [start, start + 8].map(cursor => toolCall(name, { cursor })) }
+            }
+            assert.equal(results.length, 5)
+            if (requests === 5) {
+                for (const item of results.slice(-2)) assert.ok("items" in (item.data as object))
                 assert.ok(Object.hasOwn(tools, "recall_results"))
                 assert.deepEqual(results[0]!.data, { deferred: true })
-                return toolCall("recall_results", { refs: results.slice(0, 4).map(item => item.ref) })
+                return toolCall("recall_results", { refs: results.slice(0, 3).map(item => item.ref) })
             }
-            if (requests === 3) {
+            if (requests === 6) {
                 assert.match(JSON.stringify(prompt), /分次取回/)
                 return toolCall("recall_results", { refs: [results[0]!.ref] })
             }
@@ -156,7 +188,7 @@ test("a large batch of distinct task pages can be narrowed and recalled without 
     const [result] = await assistant.turn(input(ref), { ...turnOptions, onToolEvent(event) {
         if (event.tool === name && event.code === "ok") reads++
     } })
-    assert.equal(requests, 4)
+    assert.equal(requests, 7)
     assert.equal(reads, 5)
     assert.ok(result?.kind === "text" && !result.blocked)
 })
@@ -224,7 +256,10 @@ test("pages respect the current scope, preserve redacted positions and drop obso
     const { resume } = await seeded(mixed, draft)
     const page = (view: ReturnType<typeof resume>) => conversationTools(view, 8192, true).find(t => t.name === name)
     assert.equal(page(resume(draft, await scope(["amount"]))), undefined)
-    const changed = resume({ ...draft, title: "已手动修改" })
+    const renamed = resume({ ...draft, title: "已手动修改" })
+    assert.equal(modelHistory(renamed.context, PLAN_BYTES).taskProgressNeedsReview, undefined)
+    assert.match(JSON.stringify(page(renamed)!.execute({}, read)), /evidence/)
+    const changed = resume({ ...draft, queries: [{ ...draft.queries[0]!, sql: "SELECT amount + 1 AS amount FROM orders" }] })
     assert.equal(modelHistory(changed.context, PLAN_BYTES).taskProgressNeedsReview, true)
     assert.doesNotMatch(JSON.stringify(page(changed)!.execute({}, read)), /evidence/)
     const removed = resume({ ...draft, components: [{ ...draft.components[0]!, id: "replacement" }] })
@@ -238,7 +273,7 @@ test("pages respect the current scope, preserve redacted positions and drop obso
 
 for (const changed of [true, false]) test(`a task index cannot authorize completion or replace verified evidence (modified=${changed})`, async () => {
     const { refs, ref } = await seeded(mixed, draft)
-    const document = changed ? { ...draft, title: "已手动修改" } : draft
+    const document = changed ? { ...draft, queries: [{ ...draft.queries[0]!, sql: "SELECT amount + 1 AS amount FROM orders" }] } : draft
     const skipped = mixed.items.slice(1).map(({ id, requirement }) => ({ id, requirement, status: "skipped" }))
     let calls = 0
     const assistant = new WorkspaceAssistant(sources(), () => ({

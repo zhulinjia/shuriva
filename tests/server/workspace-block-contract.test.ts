@@ -5,7 +5,6 @@ import { listWorkspaceCapabilities } from "../../server/ai/tools/list-workspace-
 import { storedWorkspaceDocumentSchema } from "../../shared/schemas/workspace-response.js"
 import { countDisplayDefinitions } from "../../shared/count-displays/registry.js"
 import { workspaceBlockCapabilities } from "../../shared/schemas/workspace-blocks/capabilities.js"
-import { tableColumnFormats } from "../../shared/schemas/workspace-blocks/table.js"
 import { interactiveDocument, workspaceDocumentSchema, workspaceProposalSchema } from "../../shared/schemas/workspace.js"
 
 test("component discovery describes exactly the block types supported by proposals and interactive workspaces", () => {
@@ -17,7 +16,7 @@ test("component discovery describes exactly the block types supported by proposa
         const types = schema.shape.components.element.options.map((block) => block.shape.type.value)
         assert.deepEqual(types.sort(), Object.keys(workspaceBlockCapabilities).sort())
     }
-    for (const format of tableColumnFormats) assert.ok(workspaceBlockCapabilities.table.includes(format))
+    assert.ok(workspaceBlockCapabilities.table.includes("plan_transform"))
     assert.deepEqual(
         workspaceBlockCapabilities.count.displays,
         countDisplayDefinitions.map(({ type, description }) => ({ type, description })),
@@ -43,7 +42,7 @@ test("only the current workspace format can be submitted or read from storage", 
     assert.equal(workspaceDocumentSchema.safeParse({ ...legacy, components }).success, false)
     const current = { ...legacy, version: 2, components }
     assert.deepEqual(workspaceProposalSchema.parse(current), workspaceDocumentSchema.parse(current))
-    const unbound = [{ ...table, columns: [{ field: "absent", format: "plain" }] }]
+    const unbound = [{ ...table, columns: [{ field: "absent", width: 150 }] }]
     assert.equal(workspaceDocumentSchema.safeParse({ ...current, components: unbound }).success, false)
 })
 

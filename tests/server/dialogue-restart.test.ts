@@ -102,7 +102,7 @@ test("large encrypted branches survive reopening, isolate tabs, and expire with 
     const session = randomUUID()
     const other = randomUUID()
     const refs = new DialogueReferences(first)
-    const dialogue: Dialogue = { id: randomUUID(), type: "dialogue", display: { anchor: "private", expires: Date.now() + 10_000 },
+    const dialogue: Dialogue = { id: randomUUID(), type: "dialogue",
         turns: [{ id: randomUUID(), scope: "scope", user: "private-history".repeat(4000) }] }
     const evidence = new EvidenceReferences().issue(session, { type: "choices", digest: "ok", scope: "narrow" })
     let a: string, b: string, c: string
@@ -113,7 +113,7 @@ test("large encrypted branches survive reopening, isolate tabs, and expire with 
         b = refs.issue(session, { ...dialogue, reviewEdit: true })
         c = refs.issue(other, dialogue)
         assert.ok(a.startsWith("d.") && a !== b)
-        assert.ok(refs.read(session, a).dialogue?.display)
+        assert.equal(refs.read(session, a).dialogue?.id, dialogue.id)
         assert.doesNotMatch(JSON.stringify(first.db.prepare("SELECT * FROM assistant_dialogue_snapshots").all()), /private-history/)
     } finally { first.close() }
     const storage = createStorage(dir)
@@ -122,7 +122,7 @@ test("large encrypted branches survive reopening, isolate tabs, and expire with 
         assert.deepEqual(reopened.read(session, a).dialogue?.turns, dialogue.turns)
         assert.equal(reopened.read(session, a).dialogue?.reviewEdit, undefined)
         assert.equal(reopened.read(session, b).dialogue?.reviewEdit, true)
-        assert.equal(reopened.read(session, b).dialogue?.display, undefined)
+        assert.ok(!Object.hasOwn(reopened.read(session, b).dialogue!, "display"))
         assert.equal(reopened.read(other, a).dialogue, undefined)
         assert.equal(reopened.read(session, a + "x").status, "invalid")
         assert.equal(reopened.read(session, "s." + storage.seal({ dialogue })).status, "invalid")

@@ -1,10 +1,10 @@
 import { z } from "zod"
-import { WORKSPACE_DOCUMENT_VERSION, WORKSPACE_QUERY_FILTER_LIMIT, workspaceProposalSchema } from "../../../shared/schemas/workspace.js"
+import { workspaceLimits } from "../../../shared/workspace-limits.js"
+import { WORKSPACE_DOCUMENT_VERSION, workspaceProposalSchema } from "../../../shared/schemas/workspace.js"
 import { periodSchema, timeRangeSchema } from "../../../shared/schemas/time-range.js"
 import { chartTimeSchema } from "../../../shared/schemas/workspace-blocks/chart.js"
 import { recordViewSchema } from "../../../shared/schemas/workspace-blocks/record-view.js"
-import { MAX_REPLAY_OPERATIONS, workspaceOperationsSchema } from "../../workspaces/editing/schemas/operations.js"
-import type { EditPlan } from "../../workspaces/editing/schemas/edit-plan.js"
+import { MAX_EDIT_OPERATIONS, MAX_REPLAY_OPERATIONS, workspaceOperationsSchema } from "../../workspaces/editing/schemas/operations.js"
 import type { ToolStep } from "../tools/types.js"
 import { countEditSchema } from "./model-output.js"
 import { proposalControlSchema } from "./control-intent.js"
@@ -71,7 +71,7 @@ const viewOperations = operationEntries.map(item => operationInput(item, true))
 type Entry = typeof operationContracts[number]
 const batch = (operation: z.ZodType, placement = true, staged = false) => z.strictObject({
     ...(placement && { placement: workspaceOperationsSchema.shape.placement }),
-    operations: z.array(operation).min(1).max(staged ? MAX_REPLAY_OPERATIONS : WORKSPACE_QUERY_FILTER_LIMIT),
+    operations: z.array(operation).min(1).max(staged ? MAX_REPLAY_OPERATIONS : MAX_EDIT_OPERATIONS),
 })
 
 export const modelOperations = batch(byType(operationContracts))
@@ -92,7 +92,7 @@ const scoped = operationContracts.flatMap<Entry>(entry => {
         return [z.strictObject({ ...shape, changes: changesSchema(editable) })]
     }
     return shape.type.value === "query.replace" || shape.type.value === "layout.update" ||
-        shape.type.value === "component.rename" || shape.type.value === "column.format" ||
+        shape.type.value === "component.rename" ||
         shape.type.value === "column.width" || shape.type.value === "table.columns" ? [entry] : []
 })
 
@@ -109,12 +109,12 @@ const reference = z.strictObject({ id: sqlReadInputSchema.shape.id }).describe("
 const apiActions = workspaceProposalSchema.shape.apiActions.describe("仅用已发现的 id、datasourceId、operationId。仅有操作时 queries 和 components 填空数组。")
 const modelComponents = byType(componentContracts)
 const { shared, common: repeated } = embeddedFields(componentContracts)
-const actionOutline = z.array(z.looseObject({})).max(20).optional().describe("已核实的操作引用。详见 actions 参数。")
+const actionOutline = z.array(z.looseObject({})).max(workspaceLimits.actions).optional().describe("已核实的操作引用。详见 actions 参数。")
 
 export function proposalDocument(read: z.ZodType, create: boolean, api: boolean, short?: z.ZodType) {
     return workspaceProposalSchema.omit({ apiActions: true }).extend({
-        queries: z.array(create ? read : z.union([read, reference])).max(20),
-        components: z.array(short ?? (create ? modelComponents : retainedComponents)).max(40),
+        queries: z.array(create ? read : z.union([read, reference])).max(workspaceLimits.queries),
+        components: z.array(short ?? (create ? modelComponents : retainedComponents)).max(workspaceLimits.components),
         ...(short && { actions: actionOutline }),
         ...(api && { apiActions }),
     })
@@ -155,51 +155,6 @@ function editContract(step: ToolStep, staged = false) {
 // insertion restrictions while validating the cumulative server-side batch.
 export function replayContract(step: ToolStep) {
     return operations(editContract(step, true).schema)
-}
-
-// A focused outline describes the plan the model supplied. It grants no
-// authority and cannot replace scope, input, binding or final-diff validation.
-function focusedOperations(step: ToolStep, plan: EditPlan, read: z.ZodType) {
-    const actions = plan.actions
-    if (actions.every(action => action.kind === "update" && action.aspect === "query")) {
-        const entry = operationContracts.find(entry => entry.shape.type.value === "query.replace")!
-        return operations(batch(z.strictObject({ ...entry.shape, query: read }), false))
-    }
-    if (actions.every(action => action.kind === "update")) {
-        const keys = new Set<string>(actions.map(a => a.aspect === "countFilters" ? "filters" : a.aspect))
-        const update = operationContracts.find(entry => "changes" in entry.shape)?.shape
-        if (!update || !("changes" in update)) return
-        const fields = Object.entries(update.changes.shape).filter(([name]) => keys.has(name))
-        if (keys.size !== fields.length) return
-        const patch = z.strictObject({ ...update, changes: changesSchema(Object.fromEntries(fields)) })
-        if (keys.has("columns")) {
-            const columns = operationContracts.find(entry => entry.shape.type.value === "table.columns")!
-            return operations(batch(z.union([patch, columns]), false))
-        }
-        return operations(batch(patch, false))
-    }
-    const types = new Set<string>()
-    let count = 0
-    for (const action of actions) {
-        if (action.kind !== "add" && action.kind !== "addView") return
-        const outputs = action.kind === "add" ? action.outputs : ["chart"]
-        count += outputs.length
-        if (2 * count > WORKSPACE_QUERY_FILTER_LIMIT) return
-        for (const output of outputs) {
-            if (output === "table" || output === "detail") return
-            types.add(output === "metric" || output === "count" ? output : "chart")
-        }
-    }
-    const entries = increment.map(entry => {
-        const { shape } = entry
-        if ("component" in shape) {
-            const choices = shape.component.options.filter(option => types.has(option.shape.type.value))
-            const fields = Object.fromEntries(Object.entries(shared).filter(([key]) => choices.some(c => key in c.shape)))
-            return z.strictObject({ ...shape, component: variants(choices, "type", requestedFields(step, choices, "component", fields)) })
-        }
-        return "query" in shape ? z.strictObject({ ...shape, query: read }) : entry
-    })
-    return operations(batch(z.union(entries)))
 }
 
 // Native tools require an object root. Preserve the discriminant on the wire
@@ -264,11 +219,10 @@ export function workspaceContract(step: ToolStep) {
     const inputSchema = step.componentOnly ? update : step.target === "insert"
         ? z.discriminatedUnion("mode", [update, create])
         : z.discriminatedUnion("mode", [update, create, replacement(proposalDocument(read, false, false))])
-    const focus = step.target === "edit" && step.editPlan && focusedOperations(step, step.editPlan, short)
     const help = step.componentOnly ? "仅调整选中组件。" : step.target === "insert"
         ? "仅允许独立追加。" + (step.partialEdit ? "也可单独修改可见组件标题和列展示。" : "")
         : "replace 整页替换，query.replace 需完整查询。"
-    return { inputSchema, outline: focus ? focus.extend({ taskProgress: progressOutline }) : editOutline(step, entries, short),
-        description: "用 operations 提交增量。" + (focus ? "按已提交的计划填写。更换计划请重新规划。" : help +
-            (step.componentOnly ? "" : "独立结果用 create 并填 independent=true。")) + details }
+    return { inputSchema, outline: editOutline(step, entries, short),
+        description: "用 operations 提交增量。" + help +
+            (step.componentOnly ? "" : "独立结果用 create 并填 independent=true。") + details }
 }

@@ -3,6 +3,7 @@ import { draftRuleSchema, type RejectedBatch } from "../../shared/schemas/assist
 import { aiFailure } from "./failure.js"
 import { diagnosticFields, objectFields } from "./schemas/diagnostic-fields.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
+import type { TransformBlock } from "./schemas/transform-plan.js"
 
 export type Feedback = {
     code: string
@@ -15,6 +16,7 @@ export type Feedback = {
     unknownCount?: number
     allowedProperties?: string[]
     constraint?: {
+        transformBlocked?: TransformBlock
         expected?: string
         minimum?: number
         maximum?: number
@@ -110,9 +112,9 @@ export function parseToolInput<T extends z.ZodType>(schema: T, input: unknown) {
     const validation = schemaFeedback(parsed.error)
     for (const issue of validation) {
         const allowed = issue.code === "unrecognized_keys" && keys.get(JSON.stringify(issue.path))
-        if (allowed) {
+        if (allowed && allowed.every(key => diagnosticFields.names.has(key))) {
             issue.reason = allowed.length ? "此对象只允许以下属性 " + allowed.join("、") + "。" : "此对象不接受额外属性。"
-            if (allowed.length && allowed.every(key => diagnosticFields.names.has(key))) issue.allowedProperties = allowed
+            if (allowed.length) issue.allowedProperties = allowed
         }
     }
     return { success: false as const, validation }
@@ -128,8 +130,8 @@ export function draftSchemaIssues(error: z.ZodError): WorkspaceDraftIssue[] {
 // Construct at the validation site, with a static reason for this specific
 // constraint. A draft's general message may contain private confirmation text.
 export function draftIssue(code: "invalid_document" | "invalid_binding" | "invalid_filter",
-    path: WorkspaceDraftIssue["path"], reason: string): WorkspaceDraftIssue {
-    return { code, path, message: reason, diagnostic: { code, reason, stage: code === "invalid_document" ? "contract" : "binding" } }
+    path: WorkspaceDraftIssue["path"], reason: string, cause?: "unchanged" | "edit_constraint"): WorkspaceDraftIssue {
+    return { code, path, message: reason, diagnostic: { code: cause ?? code, reason, stage: code === "invalid_document" ? "contract" : "binding" } }
 }
 
 const failureReasons = {

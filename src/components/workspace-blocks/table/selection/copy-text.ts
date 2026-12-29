@@ -1,8 +1,6 @@
-import { autoFoldAt, textPreview } from "../cells/text-preview.js"
 import type { WorkspaceTableColumn } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
-import { cellContent, displayPage, type CellDecision, type DisplayPage } from "../cells/display-page.js"
-import { dictionaryEntry, formatCellText, safeCellHref, tagValues } from "../cells/format-value.js"
+import { cellContent, decisionAt, type CellDecision, type DisplayPage } from "../cells/display-page.js"
 
 export type CopyOptions = {
     fields: readonly string[]
@@ -10,7 +8,6 @@ export type CopyOptions = {
 
     rows: readonly WorkspaceQueryRow[]
     decisions?: DisplayPage
-    snapshotAt?: number
 }
 export type CopyResult = { text: string } | { error: string }
 
@@ -25,32 +22,11 @@ function protect(text: string) {
     return /^[\s\p{Cf}]*["=+@＝＋－＠-]/u.test(cleaned) ? "'" + cleaned : cleaned
 }
 
-function inheritedText(row: WorkspaceQueryRow, column: WorkspaceTableColumn, now?: number) {
-    const { field, format } = column
-    const value = row[field]
-    const text = formatCellText(value, column, row, now)
-    if (value == null || dictionaryEntry(value, column)) return text
-    if (format === "image" || format === "avatar" || format === "link") {
-        const href = safeCellHref(value, format)
-        if (href) {
-            if (format === "link") return href
-            return (format === "image" ? "查看图片" : "查看头像") + " · " + new URL(href).hostname
-        }
-    }
-    if (format === "rating") {
-        const numeric = typeof value === "number" || (typeof value === "string" && /^\d+(\.\d+)?$/.test(value)) ? Number(value) : NaN
-        if (numeric >= 0 && numeric <= 5) return text + " / 5"
-    }
-    const expandable = text.length > autoFoldAt || format === "json" || format === "longText" || (format === "tags" && tagValues(value).length > 20)
-    if (expandable) return textPreview(text)
-    return text
-}
-
-export function copyCellText(row: WorkspaceQueryRow, column: WorkspaceTableColumn, decision?: CellDecision, now?: number): CopyResult {
+export function copyCellText(row: WorkspaceQueryRow, column: WorkspaceTableColumn, decision?: CellDecision): CopyResult {
     if (column.hidden || !Object.hasOwn(row, column.field)) return unavailable
     const content = cellContent(row, column, decision)
     if (content.kind === "error") return { error: "选中内容处理失败，无法复制。" }
-    const text = protect(content.kind === "text" ? content.value : inheritedText(row, column, now))
+    const text = protect(content.value)
     return text.length > maxCell ? tooLong : { text }
 }
 
@@ -58,9 +34,8 @@ export function copySelectedText(options: CopyOptions, indexes: readonly number[
     const { fields, rows } = options
     const visible = options.columns.filter((column) => !column.hidden)
     if (!visible.length || visible.some(({ field }) => !fields.includes(field))) return unavailable
-    if (!indexes.length || indexes.length > rows.length || rows.length > 200
+    if (!indexes.length || indexes.length > rows.length
         || new Set(indexes).size !== indexes.length) return unavailable
-    const decisions = options.decisions ?? displayPage(visible, rows, undefined, fields)
     const headers = visible.map(({ field, label }) => protect(label ?? field))
     if (headers.some((header) => header.length > maxCell)) return tooLong
     const lines = [headers.join("\t")]
@@ -71,7 +46,7 @@ export function copySelectedText(options: CopyOptions, indexes: readonly number[
         if (!Number.isInteger(index) || !row) return unavailable
         const cells: string[] = []
         for (const column of visible) {
-            const result = copyCellText(row, column, decisions.get(column.field)?.[index], options.snapshotAt)
+            const result = copyCellText(row, column, decisionAt(options.decisions, column.field, index))
             if ("error" in result) return result
             bytes += 1 + encoder.encode(result.text).length
             if (bytes > maxBytes) return tooLong

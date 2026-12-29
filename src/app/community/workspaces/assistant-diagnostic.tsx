@@ -1,4 +1,4 @@
-import { toolLabel, outcome, stageLabel } from "../ai/diagnostic-labels"
+import { activityKind, activityLabels, activityResult, activitySummary, toolLabel, stageLabel, toolOutcome } from "../ai/diagnostic-labels"
 import { useQuery } from "@tanstack/react-query"
 import { Activity } from "lucide-react"
 import { useEffect, useState } from "react"
@@ -18,8 +18,8 @@ const stateLabel = {
 }
 const reasonLabel: Record<BlockedReason, string> = {
     validation: "生成的方案未通过检查", invalid_step: "助手未能生成有效的操作",
-    invalid_reference: "助手引用的表、字段或组件无法确认", missing_step: "助手没有提交所需操作",
-    missing_edit: "助手没有提交工作台修改", turn_limit: "已达到本轮处理上限",
+    invalid_reference: "助手引用的表、字段或组件无法确认", missing_step: "尚未交付所需操作",
+    missing_edit: "尚未交付工作台修改", turn_limit: "已达到本轮处理上限",
     repeat_read: "多次查看了相同的信息，仍未得到结果", no_progress: "尝试修正后仍未完成",
 }
 function useRun(requestId: string, traceId?: string, enabled = true) {
@@ -32,34 +32,18 @@ function useRun(requestId: string, traceId?: string, enabled = true) {
     })
 }
 
-const activityKind = { tool: "工具调用", model: "模型", reuse: "复用已有结果", system: "系统" }
-const activityLabels = new Map(Object.entries({
-    ...toolLabel, plan: "规划处理步骤", step: "决定下一步", labels: "整理字段名称", script: "生成显示脚本",
-    omitted: "处理记录", repair: "修正方案", split: "重新分项生成", correction: "校验修正", retry: "再次尝试", plan_workspace: "规划工作台", plan_transform: "规划显示脚本", repair_proposal: "修正方案", review_delivery: "复核交付",
-    replan: "重新规划", recall_results: "取回本轮资料", name_fields: "命名字段", write_transform: "编写显示脚本", validation: "校验方案",
-}))
-const activityResults = new Map(Object.entries({
-    ...outcome, repair: "修正中", same_request: "请求相同", same_result: "结果相同",
-    empty_page: "本页为空", validated: "已校验", same_failure: "错误相同", correction: "需要修正", retry: "重试", failed: "未完成", omitted: "部分步骤已省略",
-    call: "请求工具", metadata: "返回结构", question: "请求补充", finish: "已返回回复",
-    invalid: "响应无效", error: "失败", script: "提出脚本方案", reuse: "已复用",
-}))
-
 export function AssistantActivityList({ activity }: { activity?: AssistantActivity[] }) {
     if (!activity?.length) return null
-    const tools = [...new Set(activity.filter(step => step.kind === "tool").map(step => activityLabels.get(step.tool) ?? step.tool))]
-    const omitted = activity.some(step => step.code === "omitted")
-    const summary = tools.length ? tools : [...new Set(activity.filter(step => step.code !== "omitted").map(step => activityKind[step.kind]))]
     return <details className="mb-1 min-w-0 text-caption leading-5 text-muted-foreground wrap-anywhere">
         <summary className="w-fit cursor-pointer hover:text-foreground">
-            处理过程{summary.length > 0 && " · " + summary.join("、")}{omitted && " · 已省略部分步骤"}
+            {activitySummary(activity)}
         </summary>
         <ol aria-label="本轮处理过程" className="my-1 max-h-64 space-y-1 overflow-auto border-l pl-3 tabular-nums">
-            {activity.map(({ kind, tool, code, elapsedMs }, index) => (
+            {activity.map((step, index) => (
                 <li key={index}>
-                    {activityKind[kind]} · {activityLabels.get(tool) ?? tool}
-                    {activityLabels.has(tool) && <> <code>{tool}</code></>} · {activityResults.get(code) ?? code}
-                    {elapsedMs !== undefined && <> · {elapsedMs} ms</>}
+                    {activityKind[step.kind]} · {activityLabels.get(step.tool) ?? toolLabel.unknown_tool}
+                    {activityLabels.has(step.tool) && <> <code>{step.tool}</code></>} · {activityResult(step)}
+                    {step.elapsedMs !== undefined && <> · {step.elapsedMs} ms</>}
                 </li>
             ))}
         </ol>
@@ -81,7 +65,7 @@ export function PendingAssistantRun({ requestId }: { requestId: string }) {
             {data.state === "running" ? current : stateLabel[data.state]} · {data.elapsedMs} ms
             {!!data.toolsOmitted && <span className="block">已省略较早的 {data.toolsOmitted} 次操作</span>}
             {data.tools.map((tool, index) => <span key={index} className="block wrap-anywhere">
-                {toolLabel[tool.tool]} · {outcome[tool.code]} · {tool.elapsedMs} ms <code>{tool.tool}</code>
+                {toolLabel[tool.tool]} · {toolOutcome(tool)} · {tool.elapsedMs} ms <code>{tool.tool}</code>
             </span>)}
         </span>
     )
@@ -103,8 +87,8 @@ function Report({ requestId, traceId }: Run) {
             {data.tools.length > 0 && (
                 <ol className="space-y-1 border-t pt-2">
                     {!!data.toolsOmitted && <li className="text-muted-foreground">已省略较早的 {data.toolsOmitted} 次操作</li>}
-                    {data.tools.map(({ tool, code, elapsedMs }, i) => (
-                        <li className="flex justify-between gap-2" key={i}>{toolLabel[tool]} · {outcome[code]}<span>{elapsedMs} ms</span></li>
+                    {data.tools.map((step, i) => (
+                        <li className="flex justify-between gap-2" key={i}>{toolLabel[step.tool]} · {toolOutcome(step)}<span className="shrink-0">{step.elapsedMs} ms</span></li>
                     ))}
                 </ol>
             )}

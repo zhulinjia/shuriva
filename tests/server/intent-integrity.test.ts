@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { matchesPlan } from "../../server/ai/edit-result.js"
+import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
+import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
 import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
@@ -20,12 +21,16 @@ const action = { kind: "update", aspect: "query", targetId: "t" } as const
 const revised = { ...query, sql: query.sql.replace("COUNT(member)", "COUNT(DISTINCT member)") }
 const next = workspaceDocumentSchema.parse({ ...current, queries: [revised] })
 
-test("the model controls the whole statement only when a query rewrite is planned", () => {
-    assert.equal(matchesPlan(current, next, { actions: [action] }), true)
-    assert.equal(matchesPlan(current, next, { actions: [{ ...action, aspect: "columns" }] }), false)
-    assert.equal(matchesPlan(current, current, { actions: [action] }), false)
-    const other = workspaceDocumentSchema.parse({ ...next, queries: [{ ...revised, datasourceId: randomUUID() }] })
-    assert.equal(matchesPlan(current, other, { actions: [action] }), false)
+const rewrite = { type: "query.replace", query: revised }
+
+test("query.replace uses the submitted SQL and the authorized source regardless of the planning hint", () => {
+    for (const aspect of ["query", "columns"] as const) {
+        const edit = prepareWorkspaceEdit(current, { operations: [rewrite] }, false, { actions: [{ ...action, aspect }] })
+        assert.ok(edit && matchesEdit(current, next, edit.target))
+        assert.equal(matchesEdit(current, current, edit.target), false)
+    }
+    const other = { ...rewrite, query: { ...revised, datasourceId: randomUUID() } }
+    assert.equal(prepareWorkspaceEdit(current, { operations: [other] }), undefined)
 })
 
 test("the planning contract cannot carry SQL, constants or a second executable query model", () => {
@@ -35,12 +40,14 @@ test("the planning contract cannot carry SQL, constants or a second executable q
     }
 })
 
-test("all query consumers and all changed component properties must be explicitly targeted", () => {
+test("replaying a shared query rewrite alone cannot change a consumer's columns", () => {
     const components = [...current.components, { ...current.components[0]!, id: "also" }]
-    assert.equal(matchesPlan({ ...current, components }, { ...next, components }, { actions: [action] }), false)
-    assert.equal(matchesPlan({ ...current, components }, { ...next, components }, { actions: [action, { ...action, targetId: "also" }] }), true)
+    const before = { ...current, components }
+    const edit = prepareWorkspaceEdit(before, { operations: [rewrite] })
+    assert.ok(edit && matchesEdit(before, { ...next, components }, edit.target))
     const columns = [{ field: "n", label: "人数" }]
-    const result = workspaceDocumentSchema.parse({ ...next, components: [{ ...current.components[0], columns }] })
-    assert.equal(matchesPlan(current, result, { actions: [action] }), false)
-    assert.equal(matchesPlan(current, result, { actions: [action, { ...action, aspect: "columns" }] }), true)
+    const result = workspaceDocumentSchema.parse({ ...next, components: [{ ...components[0], columns }, components[1]] })
+    assert.equal(matchesEdit(before, result, edit.target), false)
+    const combined = prepareWorkspaceEdit(before, { operations: [rewrite, { type: "table.columns", componentId: "t", columns }] })
+    assert.ok(combined && matchesEdit(before, result, combined.target))
 })

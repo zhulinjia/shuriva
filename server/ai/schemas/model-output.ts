@@ -1,6 +1,6 @@
 import { kpiSchema } from "../../../shared/schemas/workspace-blocks/statistics.js"
 import { z } from "zod"
-import { taskSubmissionSchema } from "../../../shared/schemas/task-progress.js"
+import { MAX_TASK_ITEMS, taskSubmissionSchema } from "../../../shared/schemas/task-progress.js"
 import { installedCountDisplaySchema } from "../../../shared/schemas/count-display.js"
 import { countSchema } from "../../../shared/schemas/workspace.js"
 
@@ -87,7 +87,7 @@ const structuredReply = blocksOf(z.discriminatedUnion("kind", [
     structuredText, evidenceBlock, questionBlock, structuredExplanation,
 ]))
 const structuredProgress = taskSubmissionSchema.safeExtend({
-    items: z.array(taskSubmissionSchema.shape.items.element.required({ dependsOn: true })).min(1).max(40),
+    items: z.array(taskSubmissionSchema.shape.items.element.required({ dependsOn: true })).min(1).max(MAX_TASK_ITEMS),
 }).optional()
 
 export function decisionEnvelope(structured: boolean, finish: "normal" | "summary" | "explanation" | undefined, canCall: boolean) {

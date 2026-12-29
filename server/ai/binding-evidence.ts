@@ -1,6 +1,7 @@
 import type { ActionReference } from "../../shared/schemas/action-binding.js"
+import { actionOperations } from "../../shared/action-operations.js"
 import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
-import type { ReadAction } from "../actions/read-catalog.js"
+import { actionFieldEvidence, type ReadAction } from "../actions/read-catalog.js"
 import { getWorkspaceComponentBinding, resolveBindingTable, type WorkspaceBindingSource, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
 import type { WorkspaceToolDataset } from "./tools/types.js"
 import { containingSubview } from "../../shared/workspace-subviews.js"
@@ -34,11 +35,10 @@ export class BindingEvidence {
     readonly #actionFields = new Map<string, { fields: readonly string[] }>()
 
     recordAction(action: ReadAction) {
-        if (action.id !== "support.note.update" && action.id !== "file.export" && action.id !== "refund.request") return
-        const key = JSON.stringify([action.sourceId, action.constraints.table, action.id, action.version])
-        const fields = action.id === "file.export" ? action.constraints.columns
-            : action.id === "refund.request" ? [action.constraints.keyField]
-            : [action.constraints.keyField, action.constraints.noteField]
+        const evidence = actionFieldEvidence(action)
+        if (!evidence) return
+        const { table, fields } = evidence
+        const key = JSON.stringify([action.sourceId, table, action.id, action.version])
         if (fields?.every((name): name is string => typeof name === "string")) this.#actionFields.set(key, { fields })
     }
 
@@ -47,7 +47,7 @@ export class BindingEvidence {
         if (!evidence) return false
         const { fields: allowed } = evidence
         const seen = this.#describedColumns.get(JSON.stringify([datasourceId, table]))
-        const required = operation === "file.export" ? fields.filter((field) => allowed.includes(field)) : allowed
+        const required = actionOperations[operation].event === "pageSubmit" ? fields.filter((field) => allowed.includes(field)) : allowed
         return required.length > 0 && required.every((name) => seen?.has(name))
     }
 

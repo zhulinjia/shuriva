@@ -5,6 +5,7 @@ import type { QueryParameter, TableInfo } from "../contracts.js"
 import { queryDialect } from "../dialects/sql.js"
 import type { QueryRelation } from "../query-relations.js"
 import { expression, type Expression } from "./expression.js"
+import { sqlJoins, sqlLimits, sqlUnions } from "./capabilities.js"
 import { identifier, list, node, parseRead, reject, type Node } from "./syntax.js"
 import { columnName, dateBucketField, describeOutput, limitClause, outputReference, sortOutputs, type Output } from "./projection.js"
 
@@ -141,7 +142,7 @@ function bindSources(refs: unknown, context: Context, ctes: Map<string, Dataset>
             return { sql: result.sql, type: result.fields[0]!.type }
         },
     })
-    const from = list(refs, 8).map((input, index) => {
+    const from = list(refs, sqlLimits.sourcesPerSelect).map((input, index) => {
         const ref = node(input, "table as expr join on")
         const alias = identifier(ref.as ?? ref.table)
         if (bindings.some(b => nameKey(b.alias, context.engine) === nameKey(alias, context.engine))) reject("表别名重复。")
@@ -169,7 +170,7 @@ function bindSources(refs: unknown, context: Context, ctes: Map<string, Dataset>
         }
         sql += " AS " + quote(alias)
         if (!index && !ref.join && !ref.on) return sql
-        if (ref.join !== "LEFT JOIN" && ref.join !== "INNER JOIN") reject("请使用有明确关联条件的 INNER JOIN 或 LEFT JOIN。")
+        if (typeof ref.join !== "string" || !sqlJoins.includes(ref.join)) reject("请使用有明确关联条件的 " + sqlJoins.join(" 或 ") + "。")
         return ref.join + " " + sql + " ON " + mappedJoin(ref.on, resolve, expr, alias, context)
     }).join(" ")
     return { base, from, resolve, expr, bind, direct: direct && bindings.length === 1, bindings }
@@ -182,7 +183,7 @@ function distinctFlag(input: unknown) {
 }
 
 function select(input: unknown, context: Context, inherited: Map<string, Dataset>, depth: number) {
-    if (depth > 5 || ++context.cost > 16) reject("查询复杂度过高。")
+    if (depth > sqlLimits.selectDepth || ++context.cost > sqlLimits.totalSelects) reject("查询复杂度过高。")
     const statement = node(input, "type with distinct columns into from where groupby having orderby limit _next set_op")
     if (statement.type !== "select") reject("查询只允许单条只读 SELECT。")
     if (statement.into && Object.values(node(statement.into)).some(v => v != null)) reject()
@@ -194,7 +195,7 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
         const inner = node(value)
         return select(inner.type === "select" ? inner : node(value, "ast tableList columnList parentheses").ast, context, ctes, depth + 1)
     }
-    for (const item of statement.with ? list(statement.with, 5) : []) {
+    for (const item of statement.with ? list(statement.with, sqlLimits.ctesPerSelect) : []) {
         const definition = node(item, "name stmt")
         const name = identifier(node(definition.name).value)
         if (ctes.has(name) || context.tables.some(t => nameKey(t.name, engine) === nameKey(name, engine))) reject("临时结果名称不能与已有表名重复。")
@@ -203,7 +204,7 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
     const { base, from, resolve, expr, bind, direct, bindings } = bindSources(statement.from, context, ctes, nested)
     const fields: Output[] = []
     const bucket = depth === 0 ? context.input?.bucket : undefined
-    const columns = list(statement.columns).map(input => {
+    const columns = list(statement.columns, sqlLimits.columnsPerSelect).map(input => {
         const column = node(input, "type expr as")
         if (column.type && column.type !== "expr") reject()
         const raw = node(column.expr)
@@ -229,7 +230,7 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
     let sql = "SELECT " + (distinct ? "DISTINCT " : "") + columns.join(", ") + " FROM " + from
     if (statement.where) sql += " WHERE " + expr(statement.where).sql
     const grouped = new Set<string>()
-    const groups = statement.groupby ? list(node(statement.groupby).columns, 16) : []
+    const groups = statement.groupby ? list(node(statement.groupby).columns, sqlLimits.groupBy) : []
     if (statement.groupby) {
         const group = node(statement.groupby, "columns modifiers")
         if (group.modifiers && list(group.modifiers).some(Boolean)) reject()
@@ -258,7 +259,7 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
     const limit = limitClause(statement.limit)
     if (limit) sql += " " + page(limit.count, limit.offset)
     if (statement._next) {
-        if (order.length || limit || (statement.set_op !== "union" && statement.set_op !== "union all")) reject()
+        if (order.length || limit || typeof statement.set_op !== "string" || !sqlUnions.includes(statement.set_op)) reject()
         const next: Dataset = select(statement._next, context, ctes, depth + 1)
         if (node(statement._next).orderby || limitClause(node(statement._next).limit) || next.fields.length !== fields.length ||
             fields.some((f, i) => f.type.toLowerCase() !== next.fields[i]!.type.toLowerCase())) reject("UNION 列数和类型需要一致，请对合并结果排序。")
@@ -311,7 +312,7 @@ export function compileDataset(text: string, tables: readonly TableInfo[], engin
         }
         const prior = positions?.get(fragment)
         if (prior) return prior
-        if (parameters.length >= 500 + context.calendarBindings || !/^\d+$/.test(fragment)) reject()
+        if (parameters.length >= sqlLimits.bindings + context.calendarBindings || !/^\d+$/.test(fragment)) reject()
         const value = context.parameters[Number(fragment)]
         if (value === undefined || (typeof value === "number" && (!Number.isFinite(value) ||
             (Number.isInteger(value) && !Number.isSafeInteger(value))))) reject("SQL 参数超出类型范围，大整数请用精确文本传入。")

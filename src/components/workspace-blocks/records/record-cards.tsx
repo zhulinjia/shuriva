@@ -1,7 +1,5 @@
 import type { ReactNode } from "react"
 import { recordLayoutFields, type RecordLayout } from "@shared/schemas/workspace-blocks/record-view"
-import type { TableTone } from "@shared/schemas/workspace-blocks/table-format"
-import { rowHighlightRule } from "../table/cells/conditions"
 import { renderTableValue } from "../table/cells/table-value"
 import type { RecordPage } from "./record-page"
 
@@ -28,21 +26,12 @@ const grids = {
     2: "grid-cols-1 @min-[13rem]/fields:grid-cols-2",
     3: "grid-cols-1 @min-[13rem]/fields:grid-cols-2 @min-[21rem]/fields:grid-cols-3",
 }
-const accents = {
-    gray: "border-l-muted-foreground", blue: "border-l-blue-500", green: "border-l-emerald-500",
-    red: "border-l-red-500", orange: "border-l-orange-500", gold: "border-l-yellow-500", purple: "border-l-purple-500",
-} satisfies Record<TableTone, string>
-
 function RecordItem({ page, view, index, sections, selection, actions }: Props & { index: number; sections: Section[] }) {
-    const { values, text } = page.card(index)
     const { titleField, subtitleField, statusField, emphasis } = view
     const list = view.kind === "list"
-    const highlight = rowHighlightRule(values, page.columns, page.snapshotAt)
     function value(field: string) {
-        if (!Object.hasOwn(values, field)) return text.get(field) ?? <span className="text-muted-foreground">显示不可用</span>
-        const column = page.visible.get(field)!
-        const badge = field === statusField && (!column.format || column.format === "dictionary")
-        return renderTableValue(values[field], badge ? { ...column, format: "badge" } : column, values, page.snapshotAt)
+        const cell = page.cell(index, field)
+        return cell ? renderTableValue(cell.text, cell.appearance) : <span className="text-muted-foreground">显示不可用</span>
     }
     function fieldPair(field: string, prominent: boolean) {
         return <div className="min-w-0" key={field}>
@@ -56,15 +45,15 @@ function RecordItem({ page, view, index, sections, selection, actions }: Props &
     const content = !!emphasis?.length || sections.length > 0
     return <article className={`@container/record min-w-0 bg-card text-sm wrap-anywhere has-[[role=checkbox][aria-checked=true]]:bg-accent/50 [&_time]:whitespace-normal ${
         list ? "px-3 py-3" : "rounded-lg border p-4 shadow-xs"
-    } ${highlight ? "border-l-4 " + accents[highlight.color] : ""} ${highlight?.bold ? "font-semibold" : ""}`}>
+    }`}>
         <div className={`flex h-full min-w-0 flex-col gap-3 ${list ? "@min-[42rem]/record:flex-row @min-[42rem]/record:items-center @min-[42rem]/record:gap-5" : ""}`}>
             <header className={`flex min-w-0 items-start gap-2.5 ${list ? content ? "@min-[42rem]/record:w-1/3" : "grow" : ""}`}>
                 {selection && <div className="mt-0.5 flex shrink-0">{selection(index)}</div>}
                 <div className="grid min-w-0 flex-1 gap-1">
-                    <div className="text-base leading-5 font-semibold">{typeof title === "string" ? <strong className="font-semibold">{title}</strong> : title}</div>
+                    <div className="text-base leading-5 font-semibold">{title}</div>
                     {subtitleField && <div className="text-xs font-normal text-muted-foreground">{value(subtitleField)}</div>}
                 </div>
-                {statusField && <div className="max-w-[42%] min-w-0 text-xs" title={page.visible.get(statusField)?.label ?? statusField}>
+                {statusField && <div className="max-w-[42%] min-w-0 text-xs">
                     {value(statusField)}
                 </div>}
             </header>

@@ -2,12 +2,12 @@ import { isDeepStrictEqual } from "node:util"
 import { createHash } from "node:crypto"
 import { taskBlocker, type AssistantBlock, type AssistantTurn } from "../../shared/schemas/assistant-turn.js"
 import { traceIssueSchema, type BlockedReason, type TraceSummary } from "../../shared/schemas/assistant-trace.js"
-import type { PendingDisplay } from "./display-edit.js"
+import type { PendingTask } from "./turn-privacy.js"
+import type { TransformQueue } from "./transform-plan.js"
 import type { AssistantActivity } from "../../shared/schemas/assistant-activity.js"
 import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { TaskProgress } from "../../shared/schemas/task-progress.js"
 import { taskDialogue, type TaskSnapshot } from "./task-dialogue.js"
-import { displayChanges } from "../../shared/display-plan/document.js"
 import type { GenerationScope } from "./generation-sources.js"
 import type { DialogueReferences } from "./dialogue-references.js"
 import type { TraceWriter } from "./turn-trace.js"
@@ -50,7 +50,9 @@ export type Dialogue = {
     tasks?: TaskSnapshot
     edit?: EditPositions
     tableTarget?: AssistantTurn["tableTarget"]
-    display?: PendingDisplay & { expires: number }
+    pending?: { task: PendingTask; anchor: string; subject: string; rules?: string; expires: number }
+    transformIntents?: { refs: string[]; scope: string; rules?: string; expires: number }
+    transformQueue?: TransformQueue & { scope: string; rules?: string; expires: number }
     reviewEdit?: true
 }
 
@@ -73,7 +75,7 @@ function documentDigest(document: WorkspaceDocument) {
 }
 
 // Prompt selection never deletes a turn from the underlying conversation.
-function windowed<T extends { query?: unknown; draft?: true }>(items: T[], bytes: number) {
+function windowed<T extends { query?: unknown; draft?: true; saved?: boolean }>(items: T[], bytes: number) {
     const keep = new Set<number>()
     function take(i: number) {
         const item = items[i]
@@ -86,6 +88,8 @@ function windowed<T extends { query?: unknown; draft?: true }>(items: T[], bytes
     const anchor = items.findIndex(t => t.draft)
     take(items.length - 1)
     take(items.findLastIndex(t => t.query))
+    take(items.findLastIndex(t => t.draft))
+    take(items.findLastIndex(t => t.saved))
     take(0)
     take(anchor)
     take(anchor - 1)
@@ -118,18 +122,6 @@ function singleSubject(scope: GenerationScope, ids: string[], document?: Workspa
         return
     }
     return scope.dialogueSubject({ sourceId: first.datasourceId, tableName: first.table })
-}
-
-function privateDraft(before: WorkspaceDocument | undefined, after: WorkspaceDocument) {
-    if (before && displayChanges(before, after)) return true
-    // First-time table formatting can be generated automatically. Keep the
-    // user's public instruction after the new document's literals are removed.
-    // A change to an existing style is still a private editing turn.
-    if (!before) return after.components.some(c => c.type === "table" && c.columns?.some(col => col.displayPlan))
-    const styles = (doc?: WorkspaceDocument) => doc?.components.flatMap(c => c.type === "table" ?
-        c.columns?.flatMap(col => col.dictionary || col.rules || col.displayPlan
-            ? [[c.id, col.field, col.dictionary, col.rules, col.displayPlan]] : []) ?? [] : []) ?? []
-    return !isDeepStrictEqual(styles(before), styles(after))
 }
 
 export function readDialogue(refs: DialogueReferences, session: string, input: AssistantTurn, record?: TraceWriter) {
@@ -203,7 +195,8 @@ function dialogueView(input: AssistantTurn, turns: Exchange[], allowed: Exchange
         if (!t) return turn.consultation ? [{ id: turn.id, question: "", answer: "这轮只进行了对话，没有操作工作台。", activity: turn.activity }] : []
         const status = t.saved ? "已核实保存的工作台版本。" : t.draft ? "已生成工作台草稿。" :
             t.query ? "已生成查询方案。" : t.error || t.blocked ? "本轮未完成。" : undefined
-        const note = t.modelText && t.assistant ? "以下为 AI 的说明，执行和保存状态以系统记录为准。" : undefined
+        const note = t.modelText && t.assistant ? "模型说明 · 执行和保存状态以系统记录为准。" :
+            t.blocked && t.assistant ? "系统诊断" : undefined
         const answer = [status, note, t.assistant].filter(Boolean).join("\n") || "已保留操作记录。"
         return [{ id: t.id, question: t.user ?? "", activity: t.activity, answer }]
     }) : undefined
@@ -240,7 +233,7 @@ export function openDialogue(refs: DialogueReferences, session: string, input: A
         [...new Set(input.datasourceIds)].sort(), scope.fingerprint(), input.editor?.targetComponentId, standaloneOnly,
     ])).digest("base64url")
     const subject = input.editor?.targetComponentId ? undefined : singleSubject(scope, input.datasourceIds, document)
-    const display = displayScope(undefined, undefined, input.editor?.document)
+    const display = displayScope(input.editor?.document)
     const { project, history } = display
     const turns: Exchange[] = (prior?.turns ?? []).map(t => {
         if (t.consultation && t.returnScope === fingerprint && t.selectionKey === selectionKey) return { ...t, scope: fingerprint }
@@ -268,8 +261,30 @@ export function openDialogue(refs: DialogueReferences, session: string, input: A
         if (!sourceId || scope.target || !t.table || !t.subject || !scope.getDataset(sourceId, t.table)) return false
         return scope.dialogueSubject({ sourceId, tableName: t.table }) === t.subject
     })
-    const pendingDisplay = prior?.display && prior.display.anchor === displayAnchor && prior.display.expires > Date.now()
-        && !standaloneOnly ? prior.display : undefined
+    // Check both the editor revision and the current source permissions. A
+    // reminder describes an unresolved step, never authorizes the next one.
+    function pendingSubject({ target, kind }: PendingTask) {
+        if (!visible || !displayAnchor || standaloneOnly || input.consultation || input.surface !== "edit" ||
+            kind === "mapping_information" && !scope.canInspect) return
+        const component = visible.components.find(c => c.id === target.componentId)
+        if (!component || component.type === "placeholder") return
+        const query = visible.queries.find(q => q.id === component.queryId)
+        if (!query || !(component.type === "count" && kind === "transform" && target.field === "count" || query.fields.includes(target.field)) ||
+            !scope.getDataset(query.datasourceId, query.table)) return
+        return scope.dialogueSubject({ sourceId: query.datasourceId, tableName: query.table })
+    }
+    const pending = prior?.pending
+    const reminder = pending && pending.anchor === displayAnchor && pending.expires > Date.now() &&
+        pending.rules === rules && pending.subject === pendingSubject(pending.task) ? pending.task : undefined
+    const recorded = prior?.transformIntents
+    const transformIntents = recorded && recorded.scope === fingerprint && recorded.rules === rules &&
+        recorded.expires > Date.now() && !standaloneOnly && !input.consultation &&
+        !input.events?.some(event => event !== "declined" && event !== "cancelled" && event !== "discarded") &&
+        input.surface === "edit" && persisted && isDeepStrictEqual(persisted, document) ? recorded : undefined
+    const queue = prior?.transformQueue
+    const transformQueue = queue && queue.scope === fingerprint && queue.rules === rules && queue.expires > Date.now() &&
+        !input.consultation && !standaloneOnly && !input.events?.length &&
+        (!queue.after || persisted && isDeepStrictEqual(persisted, document)) ? queue : undefined
     const tasks = taskDialogue(prior?.tasks, scope, fingerprint, !standaloneOnly && !input.consultation &&
         !input.editor?.targetComponentId && !scope.target && scope.sourceIds().length === input.datasourceIds.length, project, rules)
     const view = dialogueView(input, turns, allowed, fingerprint, scope, display, projectFocus)
@@ -279,23 +294,25 @@ export function openDialogue(refs: DialogueReferences, session: string, input: A
         proposed.scope === fingerprint && proposed.rules === rules && allowed.includes(proposed) &&
         prior?.workspaceId === workspaceId && prior?.edit?.revision === savedEditor.revision ? prior.edit : undefined
     const taskContext = !standaloneOnly && !input.consultation && prior?.tasks
-        ? tasks.context(visible, document && documentDigest(document)) : undefined
+        ? tasks.context(visible, document && documentDigest(document), document) : undefined
     return {
-        ...view, context: { ...view.context, ...taskContext },
-        pendingDisplay, attention, verifiedEdit, reviewEdit: prior?.reviewEdit,
+        ...view, context: { ...view.context, ...taskContext, ...(reminder && { pendingTask: reminder }) },
+        attention, verifiedEdit, transformQueue, transformIntents, reviewEdit: prior?.reviewEdit,
         finish(blocks: AssistantBlock[], failure?: WorkspaceDraftDiagnostic[], info: {
             taskProgress?: TaskProgress
             taskLink?: TaskSnapshot["link"]
             publicTaskProgress?: TaskProgress
-            privateContext?: boolean; activity?: AssistantActivity[]; error?: TraceSummary["failure"]; display?: PendingDisplay; issue?: string
+            pending?: PendingTask
+            transformQueue?: TransformQueue
+            intentRefs?: string[]
+            privateContext?: boolean; activity?: AssistantActivity[]; error?: TraceSummary["failure"]; issue?: string
         } = {}) {
             if (!input.conversationId) return
             const draft = blocks.find(b => b.kind === "draft")
             const reads = blocks.filter(b => b.kind === "sql")
             const privateContent = info.privateContext || info.taskProgress?.privateContext || reads.some(b => b.operation !== "select") ||
                 blocks.some(b => (b.kind === "question" || b.kind === "text") && b.privateContext)
-            const privateStyle = draft && privateDraft(document, draft.document)
-            const privateTurn = privateContent || privateStyle
+            const privateTurn = privateContent
             const user = privateTurn ? undefined : draft || reads.length ? history(input.instruction) : project(input.instruction)
             const blocked = taskBlocker(blocks)
             const question = blocks.find(b => b.kind === "question")
@@ -324,22 +341,26 @@ export function openDialogue(refs: DialogueReferences, session: string, input: A
             }
             const tableTarget = input.consultation ? prior?.tableTarget : input.tableTarget ?? (target &&
                 prior?.tableTarget?.sourceId === target.sourceId && prior.tableTarget.tableName === target.tableName ? prior.tableTarget : undefined)
-            const nextDisplay = info.display?.partial ? { ...info.display, expires: Date.now() + 15 * 60_000 }
-                : !draft && !info.privateContext ? prior?.display : undefined
-            if (!turns.length && !tableTarget && !nextDisplay) return
-            const after = draft && displayScope(undefined, undefined, draft.document)
+            const expires = Date.now() + 15 * 60_000
+            const stamp = !draft && !reads.length && info.pending && pendingSubject(info.pending)
+            const next = stamp && displayAnchor && info.pending
+                ? { task: info.pending, subject: stamp, anchor: displayAnchor, rules, expires } : undefined
+            if (!turns.length && !tableTarget && !next && !info.transformQueue?.targets.length && !info.intentRefs?.length) return
+            const after = draft && displayScope(draft.document)
             // SQL and consultation are independent of pending workspace requirements.
             // A public plan that changed styling is still useful after projection
             // against BOTH documents. Private tools may only retain a pre-tool plan.
             const report = standaloneOnly || input.consultation || reads.length ? undefined :
-                privateContent || (!user && !privateStyle) ? info.publicTaskProgress : info.taskProgress
+                privateContent || !user ? info.publicTaskProgress : info.taskProgress
             const base = draft?.document ?? document
             return refs.issue(session, {
                 type: "dialogue", id: input.conversationId, workspaceId: workspaceId ?? prior?.workspaceId,
                 edit: !privateTurn && draft?.mode === "edit" && savedEditor
                     ? editPositions(savedEditor.document, draft.document, savedEditor.workspaceId, savedEditor.revision + 1) : undefined,
-                tableTarget, display: nextDisplay, turns: retainDialogue(turns, display, after),
-                tasks: tasks.retain(report, report && base ? documentDigest(base) : undefined, after?.project, info.taskLink),
+                tableTarget, pending: next, turns: retainDialogue(turns, display, after),
+                transformIntents: info.intentRefs?.length ? { refs: info.intentRefs, scope: fingerprint, rules, expires } : transformIntents,
+                transformQueue: info.transformQueue?.targets.length ? { ...info.transformQueue, scope: fingerprint, rules, expires } : undefined,
+                tasks: tasks.retain(report, report && base ? documentDigest(base) : undefined, after?.project, info.taskLink, base),
                 reviewEdit: !draft && (blocked || info.error || prior?.reviewEdit) ? true : undefined,
             })
         },

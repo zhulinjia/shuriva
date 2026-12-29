@@ -26,18 +26,19 @@ import { chatToolReply } from "./fixtures/chat-tool-reply.js"
 import { seedStoreOrders, storeOrderWorkspace } from "./fixtures/store-orders.js"
 import { browserApiResponse, browserApiStep } from "./fixtures/api-browser.js"
 import { listenForBrowser } from "./fixtures/browser-port.js"
+import { proposals } from "./fixtures/transform-proposals.js"
 
 if (!process.send || !process.env.SHURIVA_BROWSER_FIXTURE_DIR) throw new Error("Run browser fixtures with pnpm test:browser")
-// Explicitly isolate the opt-in, including when the developer's shell already enables it.
-const transformAI = process.env.SHURIVA_BROWSER_SCENARIO === "transform-ai.browser.js"
-if (transformAI || ["transform-components.browser.js", "chart-types.browser.js", "workspace-mode.browser.js"].includes(process.env.SHURIVA_BROWSER_SCENARIO ?? "")) {
-    process.env.SHURIVA_BROWSER_TRANSFORMS = "1"
-} else delete process.env.SHURIVA_BROWSER_TRANSFORMS
-if (transformAI) process.env.SHURIVA_BROWSER_TRANSFORMS_AI = "1"
-else delete process.env.SHURIVA_BROWSER_TRANSFORMS_AI
+// Isolate local browser feature flags from the invoking shell.
+const scenario = process.env.SHURIVA_BROWSER_SCENARIO
+const transformAI = scenario === "transform-ai.browser.js" || scenario === "transform-batch.browser.js"
+const transformTables = ["transform-components", "transform-bindings", "transform-fields", "transform-views"]
+    .some(name => scenario === name + ".browser.js")
+const transformReplies = transformTables || scenario === "chart-types.browser.js"
+process.env.SHURIVA_BROWSER_TRANSFORMS = "1"
+process.env.SHURIVA_BROWSER_TRANSFORMS_AI = "1"
 const dir = resolve(process.env.SHURIVA_BROWSER_FIXTURE_DIR)
 // Time rules are resolved on the server. Keep these isolated charts on the same test calendar as their pages.
-const scenario = process.env.SHURIVA_BROWSER_SCENARIO
 const reply = browserReply(scenario)
 const periodModel = scenario === "order-periods.browser.js" ? orderPeriodModel() : undefined
 if (periodModel || scenario === "chart-workflow.browser.js" || scenario === "chart-settings.browser.js" || scenario === "chart-analysis.browser.js") {
@@ -49,7 +50,7 @@ if (!existsSync(path)) {
     db.exec(
         "CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT, status TEXT); INSERT INTO records(name,status) VALUES ('Alpha','new'),('Beta','done'),('Gamma','new')",
     )
-    if (process.env.SHURIVA_BROWSER_SCENARIO === "transform-components.browser.js") {
+    if (transformTables) {
         db.exec(`CREATE TABLE named_rows (
             id INTEGER PRIMARY KEY, name TEXT, "状态 标签" TEXT, "index" INTEGER,
             a INTEGER, b INTEGER, c INTEGER, d INTEGER, e INTEGER, f INTEGER
@@ -170,8 +171,20 @@ const storage = createStorage(join(dir, "app"))
 if (!storage.db.prepare("SELECT id FROM admin WHERE id = 1").get())
     storage.db.prepare("INSERT INTO admin VALUES (1, ?, ?)").run("admin", await hash("shuriva"))
 let generationRequests = 0
-let transformCase: "syntax" | "trend" | "entry" | "runtime" | "valid" | "repeat" | "failedRepair" | undefined
+const displayCases = new Map([
+    ["累计充值金额这张指标卡按原值显示成数字，保留两位小数，不做单位换算",
+        { title: "累计充值金额", field: "total", source: "v => Number(v).toFixed(2)" }],
+    ["在记录表中用绿色徽标展示状态", { title: "记录表", field: "status", source: "v => ({text: '<b>' + v + '</b>', presentation: 'badge', tone: 'green', icon: 'check'})" }],
+    ["记录表状态只保留文字", { title: "记录表", field: "status", source: "v => '状态-' + v" }],
+    ["会员续费里联系方式按要求匿名", { title: "会员续费", field: "contact", source: "v => '已替换'" }],
+    ["会员续费中为状态显示徽标", { title: "会员续费", field: "state", source: "v => v === 'renew' ? {text:'即将到期',tone:'orange',presentation:'badge'} : v" }],
+    ["处理记录的阶段显示中文", { title: "处理记录", field: "phase", source: "v => v === 'new' ? '待处理' : '已完成'" }],
+    ["复核记录的阶段显示中文", { title: "复核记录", field: "stage", source: "v => v === 'new' ? '待复核' : '已完成'" }],
+])
+let displayCase: { title: string; field: string; source: string } | undefined
+let transformCase: "syntax" | "trend" | "entry" | "runtime" | "valid" | "repeat" | "failedRepair" | "batch" | undefined
 const transformSteps: string[] = []
+let tableProposal: typeof proposals[keyof typeof proposals] | undefined
 let providerOffline = false
 const apiAssistant = process.env.SHURIVA_BROWSER_SCENARIO === "api-assistant.browser.js"
 const apiActions = process.env.SHURIVA_BROWSER_SCENARIO === "api-actions.browser.js"
@@ -224,6 +237,7 @@ const provider = createServer((request, response) => {
         const context = JSON.parse(input.messages[1]!.content) as ReviewContext & {
             purpose?: string
             failedCheck?: { path?: (string | number)[] }
+            validation?: { code: string; path: (string | number)[] }[]
             surface: "create" | "edit"
             toolCatalog?: { name: string; parameters?: { required?: string[] } }[]
             targets?: { index: number; table: string; field?: string; preserveDescription?: boolean }[]
@@ -333,20 +347,34 @@ const provider = createServer((request, response) => {
             }
             return step({ kind: "call", tool, args })
         }
+        const display = context.purpose === "edit_plan" && displayCases.get(context.instruction)
+        if (display) {
+            const field = context.transformTargets?.find(t => t.title === display.title)?.fields.find(f => f.name === display.field)
+            if (!field) return call("plan_workspace", { actions: [{ kind: "other" }] })
+            displayCase = display
+            return call("plan_transform", { targetRef: field.ref, requirement: context.instruction, scope: "value", output: "text" })
+        }
+        if (context.purpose === "write_transform" && displayCase && context.inputs?.[0]?.name === displayCase.field) {
+            const { source } = displayCase
+            displayCase = undefined
+            return call("write_transform", { source })
+        }
         if (context.purpose === "explain_failure") {
             if (context.toolCatalog?.length || context.results || context.queries || context.editable ||
                 body.includes("fixture-rejected-candidate-never-replay")) throw new Error("Failure explanation received extra context")
-            const text = context.failedCheck?.path?.includes("title")
+            const text = context.instruction === "重复核对组件能力"
+                ? "我重复查看了相同的组件说明，尚未提交工作台方案。可以继续使用已查到的说明调整方案。"
+                : context.failedCheck?.path?.includes("title")
                 ? "我已查看记录结构，但生成的标题未通过检查，尚未生成预览。可以指定标题后再试。"
                 : "我没有生成通过检查的方案。可以缩小范围后重试。"
             return step({ kind: "finish", blocks: [{ kind: "explanation", text }] })
         }
-        if (context.purpose === "review_delivery") return call("review_delivery", fixtureReview(context))
         if (scenario === "assistant-followup.browser.js") {
             // Preserve the exact declaration choice on both metadata and edit calls.
             return response.writeHead(200, { "content-type": "application/json" })
                 .end(JSON.stringify(chatToolReply(followupStep(context), "assistant_step")))
         }
+        if (context.purpose === "review_delivery") return call("review_delivery", fixtureReview(context))
         if (reply) {
             if ("step" in reply) return step(reply.step(context))
             const next = reply.call(context)
@@ -403,14 +431,41 @@ const provider = createServer((request, response) => {
             const action = browserApiStep(context)
             return "tool" in action ? call(action.tool, action.args) : step(action)
         }
-        if (transformAI) {
+        if (transformAI || transformReplies) {
             // Keep only operation names. Never copy actual model inputs into test logs.
-            if (/Alpha|Beta|Gamma|guest-only-|private-diagnostic|bindingFingerprint/.test(input.messages[1]!.content)) {
+            if (/Alpha|Beta|Gamma|guest-only-|private-diagnostic|private-error|=safe-|bindingFingerprint/.test(input.messages[1]!.content)) {
                 transformSteps.push("unexpected_private_input")
                 response.writeHead(400).end()
                 return
             }
+            if (transformReplies) {
+                if (context.purpose === "edit_plan") {
+                    const selected = Object.values(proposals).find(p => p.instruction === context.instruction)
+                    const field = context.transformTargets?.find(t => t.title === selected?.title)?.fields.find(f => f.name === selected?.field)
+                    if (selected && field) {
+                        tableProposal = selected
+                        transformSteps.push("plan")
+                        return call("plan_transform", { targetRef: field.ref, scope: selected.scope, output: selected.output,
+                            requirement: selected.instruction })
+                    }
+                }
+                if (context.purpose === "write_transform" && tableProposal && context.inputs?.[0]?.name === tableProposal.field) {
+                    transformSteps.push(context.diagnostic ?? "write")
+                    return call("write_transform", { source: tableProposal.source })
+                }
+                transformSteps.push("unexpected_request")
+                response.writeHead(400).end()
+                return
+            }
             if (context.purpose === "edit_plan" && context.instruction.includes("显示脚本")) {
+                if (context.instruction.includes("两列")) {
+                    const fields = context.transformTargets?.find(t => ["调整后列表", "验收列表"].includes(t.title))?.fields
+                    const plan = (name: string) => ({ targetRef: fields?.find(f => f.name === name)?.ref,
+                        requirement: context.instruction, fields: [name], scope: "value", output: "text" })
+                    transformSteps.push("plan")
+                    transformCase = "batch"
+                    return call("plan_transform", { ...plan("id"), additional: [plan("status")] })
+                }
                 if (context.instruction.includes("订单趋势")) {
                     const count = context.transformTargets?.find((t) => t.title === "订单趋势")?.fields.find((field) => field.name === "total")
                     if (!count) return call("plan_workspace", { actions: [{ kind: "other" }] })
@@ -426,9 +481,14 @@ const provider = createServer((request, response) => {
                     : context.instruction.includes("多个函数") ? "entry"
                     : context.instruction.includes("星号") ? "syntax" : context.instruction.includes("首字") ? "runtime"
                     : context.instruction.includes("末尾") ? "repeat" : "valid"
-                return call("plan_transform", { requirement: context.instruction, targetRef: target.ref, scope: transformCase === "valid" ? "row" : "value", output: "text" })
+                return call("plan_transform", { requirement: context.instruction, targetRef: target.ref,
+                    ...(transformCase === "valid" ? { scope: "row", fields: ["name", "id", "status"] } : { scope: "value" }), output: "text" })
             }
             if (context.purpose === "write_transform") {
+                if (transformCase === "batch" && context.inputs?.length === 1) {
+                    transformSteps.push("write")
+                    return call("write_transform", { source: "v => 'guest-only-batch-' + v" })
+                }
                 const expected = transformCase === "trend" ? ["total"] : transformCase === "valid" ? ["name", "id", "status"] : ["name"]
                 if (context.inputs?.length !== expected.length || context.inputs.some((input, i) => "slot" in input || input.name !== expected[i])) {
                     transformSteps.push("unexpected_projection")
@@ -514,12 +574,12 @@ const provider = createServer((request, response) => {
                     return plan({ kind: "rename", targetId: "trend", title: "每日变化" })
                 case "刚才那张图太宽了，给它半行就可以了":
                     return plan({ kind: "resize", targetId: context.recentEdits?.[0]?.[0]?.id, width: "half" })
-                case "累计充值金额这张指标卡按原值显示成数字，保留两位小数，不做单位换算":
-                    return plan({ kind: "formatField", targetId: "amount", role: "value", display: { format: "number", precision: 2 } })
                 case "把每日变化放在最上面，再把它改为整行宽":
                     return plan({ kind: "place", targetId: "trend", position: "start" },
                         { kind: "resize", targetId: "trend", width: "full" })
                 case "每日变化保持在最前面，还是整行宽":
+                    if (context.validation?.some(issue => issue.code === "unchanged"))
+                        return step({ kind: "finish", blocks: [{ kind: "explanation", text: "已核对位置和宽度，这次没有再改动。" }] })
                     return plan({ kind: "place", targetId: "trend", position: "start" },
                         { kind: "resize", targetId: "trend", width: "full" })
                 case "把每日变化换成饼图":
@@ -587,8 +647,8 @@ const provider = createServer((request, response) => {
             if (!latest || !context.reuse) return call("describe_workspace", {})
             const columns = context.instruction === "单号改名" ? [{ field: "reference", label: "订单编号" }] : [
                 { field: "reference", label: "单号" },
-                { field: "status", label: "订单状态", format: "badge" },
-                { field: "placed_day", label: "下单日期", format: "date" },
+                { field: "status", label: "订单状态" },
+                { field: "placed_day", label: "下单日期" },
             ]
             return call("propose_workspace", {
                 mode: "operations", presentation: "live",
@@ -611,6 +671,9 @@ const provider = createServer((request, response) => {
         }
         if (context.instruction === "重复读取记录结构") {
             return call("describe_dataset", { sourceId: context.sources[0]?.id, tableName: "records" })
+        }
+        if (context.instruction === "重复核对组件能力") {
+            return call("list_workspace_capabilities", { contract: "component.count" })
         }
         if (context.instruction === "用半页展示记录明细") {
             if (!latest) return call("describe_dataset", { tableName: "records" })
@@ -945,7 +1008,7 @@ for (const operation of ["revoke", "restore"]) {
 app.get("/test-info", async () => ({ path, metadataPath, catalogPath, paymentPath, relatedPath, unexpectedRequests,
     ...(periodModel && { requestBytes: periodModel.requestBytes }),
     ...(localApi && { dispatched }),
-    provider: `http://127.0.0.1:${address.port}/v1`, generationRequests, ...(transformAI && { transformSteps }) }))
+    provider: `http://127.0.0.1:${address.port}/v1`, generationRequests, ...((transformAI || transformReplies) && { transformSteps }) }))
 const url = await listenForBrowser(options => app.listen(options))
 process.send({ origin: url })
 const close = async () => {

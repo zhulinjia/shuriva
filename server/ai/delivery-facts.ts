@@ -1,9 +1,10 @@
+import { statisticEffect, type StatisticEffect } from "./delivery-effects.js"
+import { attemptKey } from "./turn-progress.js"
 import { isDeepStrictEqual } from "node:util"
 import type { TaskProgress } from "../../shared/schemas/task-progress.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { recordEntryVisibility } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { recordVisibleFields, type RecordLayout } from "../../shared/schemas/workspace-blocks/record-view.js"
-import { currencyDisplay, type TableFormatCondition, type TableFormatOptions } from "../../shared/schemas/workspace-blocks/table-format.js"
 import type { CandidateBlock } from "./candidate-validation.js"
 import { matchTarget } from "./delivery-match.js"
 import type { DeliveryTarget } from "./schemas/delivery-target.js"
@@ -11,7 +12,6 @@ import { projectTarget } from "./targeted-edit.js"
 import type { Turn } from "./turn-state.js"
 
 type Proof = NonNullable<TaskProgress["items"][number]["evidence"]>[number]
-type ColumnDisplay = Pick<TableFormatOptions, "format" | "timeZone" | "currency" | "scale" | "precision">
 type Layout = Pick<RecordLayout, "titleField" | "subtitleField" | "statusField" | "emphasis"> & {
     sections: "inherited" | { columns: number; fields: string[] }[]
 }
@@ -21,16 +21,14 @@ export type DeliveryFact = Proof & {
     chartType?: DeliveryTarget["chartType"]
     sourceId?: string
     entries?: number
-    colored?: number
-    distinct?: number
     layout?: Layout
-    display?: ColumnDisplay
-    displayChanged?: boolean
+    effect?: StatisticEffect
+    effectChanged?: boolean
     change?: Exclude<DeliveryTarget["intent"], "present">
 }
 type Reviewer = Pick<Turn, "targetId"> & { candidates: Pick<Turn["candidates"], "reportTargets" | "recordForm" | "reviewBaseline"> }
 type Descriptor = Omit<DeliveryFact, "ref" | "change" | "removed">
-type Snapshot = { fact: Descriptor; local: unknown }
+type Snapshot = { statistic?: unknown; fact: Descriptor; local: unknown }
 
 function layoutRole(view: RecordLayout, field: string): Proof["role"] {
     if (field === view.titleField) return "title"
@@ -39,33 +37,15 @@ function layoutRole(view: RecordLayout, field: string): Proof["role"] {
     return view.emphasis?.includes(field) ? "emphasis" : "section"
 }
 
-// Only expose options used by the active formatter. A column can retain
-// settings from an earlier format. Keep defaults aligned with the renderer.
-function columnDisplay(column: TableFormatOptions = {}, status = false): ColumnDisplay {
-    const { format = status ? "badge" : "plain", scale = "unit", precision, timeZone = "UTC" } = column
-    switch (format) {
-        case "date": case "datetime": case "datetimeMinute":
-            return { format, timeZone }
-        case "currency": {
-            const active = currencyDisplay(column)
-            return { format, currency: active.currency, scale, precision: active.precision }
-        }
-        case "number": case "percent": case "progress":
-            return { format, scale, ...(precision !== undefined && { precision }) }
-        default:
-            return { format }
-    }
-}
-
 // "local" exists only to compare pre/post settings on this server. Never
 // spread it into a model fact, log entry or persisted task proof.
 function snapshot(turn: Reviewer, document: WorkspaceDocument, visible: ReadonlySet<string>, baseline: boolean) {
     const items = new Map<string, Snapshot>()
-    function add(fact: Descriptor, local?: unknown) {
+    function add(fact: Descriptor, local?: unknown, statistic?: unknown) {
         const { componentId, kind, scope, controlId, field, role } = fact
         const slot = kind === "chart" ? [role, role === "series" && field] : kind === "metric" ? undefined : controlId ?? field
         const key = JSON.stringify([componentId, kind, scope, slot])
-        items.set(key, { fact, local })
+        items.set(key, { fact, local, statistic })
     }
     for (const component of document.components) {
         const componentId = component.id
@@ -78,15 +58,21 @@ function snapshot(turn: Reviewer, document: WorkspaceDocument, visible: Readonly
                 add({ kind: "control", componentId, field: c.field, controlId: c.id, operator: c.operator, scope: "page" }, c)
             }
         }
-        if (component.type === "chart") {
-            const { chartType, xField, yField, series, splitBy } = component
-            add({ kind: "chart", componentId, field: xField, role: "x", chartType }, component.xFormat)
-            add({ kind: "chart", componentId, field: yField, role: "y", chartType }, component.valueFormat)
-            for (const item of series ?? []) add({ kind: "chart", componentId, field: item.field, role: "series", chartType }, item)
-            if (splitBy) add({ kind: "chart", componentId, field: splitBy, role: "splitBy", chartType })
+        if (component.type === "chart" || component.type === "metric" || component.type === "count") {
+            const stat = component
+            function measure(field?: string, role?: DeliveryTarget["role"], series?: object) {
+                const { effect, local } = statisticEffect(stat, query, field, role)
+                add({ kind: stat.type, componentId, effect, ...(field && { field }), ...(role && { role }),
+                    ...(stat.type === "chart" && { chartType: stat.chartType }) }, series, local)
+            }
+            if (stat.type === "chart") {
+                measure(stat.xField, "x")
+                measure(stat.yField, "y")
+                for (const { field, axis, mark } of stat.series ?? []) measure(field, "series", { axis, mark })
+                if (stat.splitBy) measure(stat.splitBy, "splitBy")
+            } else if (stat.type === "metric") measure(stat.field)
+            else measure("count")
         }
-        if (component.type === "metric") add({ kind: "metric", componentId, field: component.field }, component)
-        if (component.type === "count") add({ kind: "count", componentId }, component)
         if (component.type !== "table") continue
         const { form, targeted } = turn.candidates.recordForm(component, baseline)
         if (form) {
@@ -117,35 +103,8 @@ function snapshot(turn: Reviewer, document: WorkspaceDocument, visible: Readonly
             add({ kind: view.kind, componentId, layout: { titleField, subtitleField, statusField, emphasis, sections } }, view)
             if (view.sections?.length) add({ kind: "recordSections", componentId, entries: view.sections.length }, view.sections)
         }
-        // Card rules receive only displayed, unreplaced values. A table can
-        // also use non-displayed query outputs, but never a script target.
-        const values = new Set(layout ? fields : query?.fields)
-        for (const { target } of component.transforms ?? []) values.delete(target)
-        if (layout) for (const column of columns.values()) {
-            if (column.format === "maskedPhone" || column.displayPlan) values.delete(column.field)
-        }
-        const available = ({ field, compareField }: TableFormatCondition) =>
-            (!field || values.has(field)) && (!compareField || values.has(compareField))
         for (const field of fields) {
-            const column = columns.get(field)
-            const binding = { componentId, field, ...(layout && { role: layoutRole(view, field) }) }
-            const replaced = !values.has(field) || column?.format === "maskedPhone" || column?.displayPlan
-            // Mappings can replace individual cells. Without row data, a
-            // fallback formatter cannot demonstrate the requested display.
-            const ordinary = (!view || layout) && !replaced && !column?.dictionary?.length && column?.format !== "dictionary"
-            add({ kind: "column", ...binding, ...(ordinary && { display: columnDisplay(column, binding.role === "status") }) }, column)
-            if (replaced) continue
-            const dictionary = column?.dictionary ?? []
-            const colors = dictionary.flatMap(entry => entry.color ? [entry.color] : [])
-            if (dictionary.length) add({ kind: "dictionary", ...binding, entries: dictionary.length,
-                colored: colors.length, distinct: new Set(colors).size }, dictionary)
-            const rules = column?.rules?.filter(({ when, join }) =>
-                join === "or" ? when.some(available) : when.every(available)) ?? []
-            if (colors.length || rules.length) {
-                const distinct = new Set([...colors, ...rules.map(r => r.color)]).size
-                add({ kind: "color", ...binding, colored: colors.length + rules.length, distinct },
-                    { colors: dictionary.map(({ value, color }) => ({ value, color })), rules })
-            }
+            add({ kind: "column", componentId, field, ...(layout && { role: layoutRole(view, field) }) }, columns.get(field))
         }
     }
     return items
@@ -175,11 +134,6 @@ function removedFrom(turn: Reviewer, document: WorkspaceDocument, fact: Descript
     const component = document.components.find(c => c.id === fact.componentId)
     if (!component || component.type === "placeholder" || component.layout?.hidden) return false
     if (component.type !== "table") return true
-    if (fact.kind === "dictionary" || fact.kind === "color") {
-        const column = component.columns?.find(c => c.field === fact.field)
-        return fact.kind === "dictionary" ? !column?.dictionary?.length :
-            !column?.dictionary?.some(entry => entry.color) && !column?.rules?.length
-    }
     if (fact.kind === "rowEdit" || fact.kind === "toolbarEdit" || fact.kind === "toolbarDelete") {
         const { form } = turn.candidates.recordForm(component)
         if (fact.kind === "toolbarDelete") return !form?.operations.includes("delete")
@@ -195,7 +149,7 @@ function removedFrom(turn: Reviewer, document: WorkspaceDocument, fact: Descript
 
 // Only show an explicitly requested removal. A hidden sibling, an omitted
 // layout field, or a masked value must not reappear via the original document.
-export function deliveryFacts(turn: Reviewer, draft: CandidateBlock, targets?: readonly DeliveryTarget[]) {
+export function deliveryFacts(turn: Reviewer, draft: CandidateBlock, targets?: readonly DeliveryTarget[], localChecks?: Map<string, string>) {
     const visible = turn.candidates.reportTargets(draft)
     // A restored, selected edit may carry page filters or form bindings
     // that were never present in the model's edit projection.
@@ -209,14 +163,15 @@ export function deliveryFacts(turn: Reviewer, draft: CandidateBlock, targets?: r
     function add(fact: Omit<DeliveryFact, "ref">) {
         const ref = "f" + (facts.size + 1)
         facts.set(ref, { ref, ...fact })
+        return ref
     }
     for (const [key, item] of current) {
         const previous = before?.get(key)
         const change = previous ? isDeepStrictEqual(previous, item) ? "preserved" : "changed"
             : before || draft.mode === "create" ? "added" : undefined
-        const displayChanged = change === "changed" && item.fact.display && previous?.fact.display
-            ? !isDeepStrictEqual(previous.fact.display, item.fact.display) : undefined
-        add({ ...item.fact, change, ...(displayChanged !== undefined && { displayChanged }) })
+        const effectChanged = item.statistic && previous ? !isDeepStrictEqual(item.statistic, previous.statistic) : undefined
+        const ref = add({ ...item.fact, change, ...(effectChanged !== undefined && { effectChanged }) })
+        if (item.statistic) localChecks?.set(ref, attemptKey(item.statistic))
     }
     const reuse = original && draft.reuse && priorScope?.has(draft.reuse.sourceId) && reuseFact(draft, original, visible)
     if (reuse) add(reuse)

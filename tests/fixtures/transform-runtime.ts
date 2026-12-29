@@ -1,5 +1,7 @@
+import { checkExample, ScriptCheckError } from "@/app/community/workspaces/runtime/transforms/trial"
 import { projectTransform } from "@/app/community/workspaces/runtime/transforms/project"
 import { displayTransform } from "@/app/community/workspaces/runtime/transforms/display"
+import { cellContent, decisionAt, tableDecisions } from "@/components/workspace-blocks/table/cells/display-page"
 import type { TransformDisplay } from "@/components/workspace-blocks/shared/types"
 import type { SandboxJob, SandboxReply } from "@/app/community/workspaces/runtime/transforms/protocol"
 import {
@@ -10,6 +12,7 @@ import { queryOperation } from "@shared/schemas/workspace-query"
 import type { TransformBinding, TransformSpec } from "@shared/schemas/browser-transform"
 import type { WorkspaceQuery } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
+import type { TrialData } from "./transform-host.mjs"
 import { hundredthDisplay } from "./transform-example"
 
 const scheduler = transformScheduler()
@@ -68,8 +71,22 @@ async function projection() {
     assert(result.ok, "projected page execution failed")
     const restored = prepared.restore(result.values)
     equal(restored, rows.map(({ label }, index) => index + "/" + label), "duplicate row IDs changed order")
+    const trial = { component: table, query, rows, fields,
+        candidate: { source: "r => r.label", componentId: table.id, spec: { ...spec, scope: "row" as const } },
+        expected: rows.map(row => [String(row.label)]) }
+    equal(await tryProposal(trial), "matched", "known good synthetic trial")
+    equal(await tryProposal({ ...trial, expected: rows.map(() => ["different"]) }), "mismatch", "semantic mismatch")
     const sibling = { ...table, id: "other" }
     const value: TransformSpec = { ...spec, scope: "value" }
+    const signal = new AbortController().signal
+    const candidate = { componentId: table.id, spec: value, source: "v => ({text: v.toUpperCase()})" }
+    await checkExample(candidate, { inputs: [{ label: "x" }], expected: ["X"] }, signal)
+    for (const invalid of [{ inputs: [{ label: "x" }], expected: ["wrong"] }, { inputs: [{ other: false }] }]) {
+        let failed = false
+        try { await checkExample(candidate, invalid, signal) }
+        catch (error) { failed = error instanceof ScriptCheckError && error.code === "contract_invalid" }
+        assert(failed, "incorrect synthetic contract passed")
+    }
     const all = projectTransform(sibling, query, value, ["label"], rows)
     equal(all?.inputs, rows.map(({ label }) => ({ label })), "unrelated lookup filtered a sibling component")
     const scaled = await run(key("value-proposal"), {
@@ -85,8 +102,16 @@ async function projection() {
         "unselected input")
     assert(!projectTransform(table, query, spec, fields, [{ alias: null }]), "missing target")
     assert(!projectTransform(table, query, spec, fields, [{ label: "" }]), "missing alias")
+    assert(!projectTransform(table, query, { ...spec, fields: ["label"] }, fields, rows), "expanded server-side projection")
+    assert(!projectTransform(table, query, { ...spec, fields }, ["label"], rows), "missing server-side dependency")
     assert(!projectTransform(table, query, value, ["label"], [{ label: "ok" }, {}]), "partial missing field")
-    assert(!projectTransform(table, query, value, ["label"], Array(201).fill({ label: "a" })), "unbounded row projection")
+    const many = projectTransform(table, query, value, ["label"], Array(201).fill({ label: "a" }))
+    assert(many?.inputs.length === 201, "legal row projection dropped at a worker boundary")
+    const split = await run(key("split"), { ...single, inputs: many.inputs })
+    assert(split.ok && split.values.length === 201 && split.values.every(value => value === "a"), "row batches")
+    const page = await run(key("whole"), { ...single, scope: "page", inputs: many.inputs,
+        source: "rows => rows.map((_, index) => ({ index, value: String(rows.length) }))" })
+    assert(page.ok && page.values.length === 201 && page.values.every(value => value === "201"), "page partitioned")
     let invalidLength = false
     try { prepared.restore(["a"]) } catch { invalidLength = true }
     assert(invalidLength, "invalid result length")
@@ -97,12 +122,86 @@ async function projection() {
     const detail = { ...table, type: "detail" } as const
     for (const component of [metric, detail]) {
         equal(projectTransform(component, query, value, ["label"], rows)?.inputs, [{ label: "r0" }], "single-record component")
-        assert(!projectTransform(component, query, spec, fields, rows), "single-record component accepted page input")
+        equal(projectTransform(component, query, spec, fields, rows)?.inputs, [{ label: "r0", alias: null }], "page sees only the displayed record")
     }
+    const count = { ...table, type: "count" } as const
+    const counter = { ...value, target: "count" }
+    equal(projectTransform(count, query, counter, ["count"], [{ count: 0, id: 123 }])?.inputs, [{ count: 0 }], "count zero")
+    assert(!projectTransform(count, query, { ...counter, scope: "row" }, ["count", "id"], [{ count: 0, id: 1 }]),
+        "count leaked an underlying field")
     const chart = { ...table, type: "chart", chartType: "bar", xField: "label", yField: "id" } as const
     equal(projectTransform(chart, query, spec, fields, rows)?.inputs, prepared.inputs, "chart ignored a selected non-axis field")
+    const projection = projectTransform({ ...chart, analysis: { summary: true, cumulative: true } }, query,
+        { ...value, target: "id" }, ["id"], rows)
+    assert(projection, "analysis binding was rejected")
+    equal(projection.inputs, [5, 5, 5, 5, 5, 5, 10, 15, 20, 25].map(id => ({ id })), "raw values and derived measures")
+    const labels = await run(key("derived"), {
+        ...single, inputs: projection.inputs, source: "input => 'shown-' + input",
+    })
+    assert(labels.ok, "derived value script")
+    equal(projection.restore(labels.values), rows.map(() => "shown-5"), "derived values changed source cardinality")
+    equal(projection.labels(labels.values)?.get("25"), "shown-25", "derived cumulative label")
     const y: TransformSpec = { ...spec, target: "id", output: "number" }
     equal(projectTransform(chart, query, y, ["id", "label"], rows)?.inputs, rows.map(({ label }) => ({ id: 5, label })), "numeric axis")
+}
+
+// Only HTTP grants are simulated. Measure the real dispatch, projection and table
+// cell decisions separately from layout of a plain, fully materialized grid.
+async function scale(targets: number, read: string) {
+    const fields = Array.from({ length: targets }, (_, i) => "c" + i)
+    const transforms = fields.map((target, i): TransformBinding => ({
+        version: 1, kind: "browser-js", target, scope: (["value", "row", "page"] as const)[i % 3]!, output: "text",
+        id: crypto.randomUUID(), digest: target.padEnd(43, "_"), bindingFingerprint: target.padStart(43, "_"),
+    }))
+    const rows = Array.from({ length: 200 }, (_, r) => Object.fromEntries(fields.map((field, i) => [field, r * 100 + i])))
+    const query: WorkspaceQuery = {
+        id: "q", table: "t", datasourceId: crypto.randomUUID(), fields,
+        operation: queryOperation, sql: "SELECT " + fields.join(", ") + " FROM t",
+        limit: rows.length, offset: 0, filters: [],
+    }
+    const component = { type: "table" as const, id: "scale", title: "scale", queryId: query.id, transforms }
+    const lifetime = new AbortController()
+    const displays = new Map<string, TransformDisplay>()
+    const table = document.createElement("table")
+    let first = 0
+    try {
+        const start = performance.now()
+        await Promise.all(transforms.map(binding => displayTransform({
+            workspace: "test-workspace", component, query, binding, read, rows, confirmed: false, history: false,
+        }, lifetime.signal, result => {
+            if (!displays.size) first = performance.now() - start
+            displays.set(binding.target, result)
+        })))
+        const ready = performance.now()
+        for (const target of fields) {
+            const state = displays.get(target)?.state
+            assert(state === "ready", `target ${target} at scale ${targets}: ${state ?? "missing"}`)
+        }
+        const decisions = tableDecisions(component, { rows, transforms: displays })
+        const projected = performance.now()
+        for (const [index, row] of rows.entries()) {
+            const line = table.insertRow()
+            for (const field of fields) {
+                const cell = cellContent(row, { field }, decisionAt(decisions, field, index))
+                assert(cell.kind === "text", "missing or expired cell")
+                line.insertCell().textContent = cell.value
+            }
+        }
+        document.body.append(table)
+        assert(table.offsetHeight > 0, "empty grid")
+        const end = performance.now()
+        for (const [r, row] of rows.entries()) {
+            for (const [i, field] of fields.entries()) {
+                const expected = field + "/" + (row[field]! + i) * (i + 2)
+                assert(table.rows[r]!.cells[i]?.textContent === expected, `wrong column or row at ${field}/${r}`)
+            }
+        }
+        return { targets, cells: rows.length * targets, firstMs: first, readyMs: ready - start,
+            decisionsMs: projected - ready, gridMs: end - projected, totalMs: end - start }
+    } finally {
+        table.remove()
+        lifetime.abort()
+    }
 }
 
 async function scheduling() {
@@ -143,8 +242,7 @@ async function scheduling() {
 }
 
 async function budgets() {
-    const active = Array.from({ length: 16 }, (_, i) => run(key("queue" + i), spinning))
-    failure(await run(key("queue-overflow")), "limit", "pending target count")
+    const active = Array.from({ length: 100 }, (_, i) => run(key("queue" + i), spinning))
     scheduler.stop()
     for (const result of await Promise.all(active)) failure(result, "cancelled", "stop pending work")
 
@@ -154,14 +252,17 @@ async function budgets() {
     job.source = spinning.source
     success(await snapshot, "initial")
 
-    // Each invocation is below the per-target cap. Eight inputs fit in 4 MiB.
+    const results = await Promise.all(Array.from({ length: 100 }, (_, i) => run(key("target" + i))))
+    for (const result of results) success(result)
+    // In-flight payloads stay bounded. Completed tasks free their capacity.
     const large = { ...single, source: "function transform() { return 'ok' }", inputs: [{ label: "a".repeat(500_000) }] }
     const batch = crypto.randomUUID()
     for (let i = 0; i < 8; i++) success(await run(key("large" + i), large, { batch }), "ok")
-    failure(await run(key("overflow"), large, { batch }), "limit", "aggregate byte allowance")
+    success(await run(key("overflow"), large, { batch }), "ok")
+    failure(await run(key("oversize"), { ...large, inputs: [{ label: "a".repeat(524288) }] }), "limit", "oversized cell")
     scheduler.stop()
     await wait(1100)
-    failure(await run(key("retry"), large, { batch }), "limit", "retry reset the same read's allowance")
+    success(await run(key("retry"), large, { batch }), "ok")
     success(await run(key("new-read"), large), "ok")
 }
 
@@ -321,10 +422,33 @@ async function lifecycle() {
     success(await run(interrupted))
 }
 
+async function tryProposal({ candidate, component, query, fields, rows, expected, dictionary, translationKeys }: TrialData) {
+    const { source, spec } = candidate
+    const projected = projectTransform(component, query, spec, fields, rows)
+    if (!projected || !expected.length || expected.length !== rows.length) return "projection"
+    const result = await run(key("synthetic-trial"), { source, scope: spec.scope, output: spec.output,
+        ...(dictionary && { lookup: { field: spec.target, entries: dictionary } }),
+        inputs: projected.inputs, checkOnly: false }, { explicit: true })
+    if (!result.ok) return "execution"
+    const translations = new Map<string, string>()
+    const matched = projected.restore(result.values).every((value, i) => {
+        const text = value !== null && typeof value === "object" ? value.text : value
+        if (translationKeys) {
+            const raw = translationKeys[i]
+            if (!raw || typeof text !== "string" || !/\p{Script=Han}/u.test(text)) return false
+            if (translations.has(raw)) return translations.get(raw) === text
+            translations.set(raw, text)
+            return true
+        }
+        return text !== undefined && typeof text !== "number" && expected[i]!.includes(text)
+    })
+    return matched && new Set(translations.values()).size === translations.size ? "matched" : "mismatch"
+}
+
 Object.assign(window, {
     transformRuntime: {
-        projection, scheduling, failureModes, afterReload, begin, recovered, noStorage, budgets,
-        foreground, startWatching, checkOffline, lifecycle, display, pausedFromAnotherTab,
+        tryProposal, projection, scheduling, failureModes, afterReload, begin, recovered, noStorage, budgets,
+        foreground, startWatching, checkOffline, lifecycle, display, pausedFromAnotherTab, scale,
         interruptedPaused: () => scheduler.paused(interrupted),
         pauseInterrupted: () => scheduler.pause(interrupted),
     },

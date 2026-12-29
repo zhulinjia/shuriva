@@ -9,7 +9,6 @@ import type { CalendarWindow, ChartViewTime } from "./calendar"
 export type ChartProps = QueryBlockProps<"chart"> & {
     commitChart?: (chart: Chart) => void
     readOnly?: boolean
-    pendingScript?: boolean
     comparison?: ComparisonResult & { unavailable: boolean; retry?: () => void }
     document?: WorkspaceDocument
     onPoint?: (params: NonNullable<WorkspaceRuntimeParams["link"]>, label: string) => void

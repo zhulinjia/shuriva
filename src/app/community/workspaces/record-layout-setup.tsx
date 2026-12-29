@@ -125,7 +125,7 @@ export default function RecordLayoutSetup({ table, query, done }: Props) {
         <DialogContent className="max-h-[90dvh] grid-cols-1 grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-xl">
             <DialogHeader className="pr-6">
                 <DialogTitle>调整记录展示</DialogTitle>
-                <DialogDescription className="wrap-anywhere">「{table.title}」沿用原查询、列格式和记录操作。每个字段只能选一次。</DialogDescription>
+                <DialogDescription className="wrap-anywhere">「{table.title}」沿用原查询、列设置和记录操作。每个字段只能选一次。</DialogDescription>
             </DialogHeader>
             <div className="grid min-h-0 grid-cols-1 gap-3 overflow-y-auto overscroll-contain p-1">
                 <label className="flex items-center gap-3 font-medium">展示方式

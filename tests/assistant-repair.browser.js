@@ -42,14 +42,16 @@ export default async function assistantRepair(page, origin) {
         return data
     }
 
-    const repeated = await submit("重复读取记录结构", 3)
-    assert.deepEqual(repeated.blocks.map(({ kind }) => kind), ["evidence", "question"])
+    // The last request is a single isolated explanation, never a fourth read.
+    const repeated = await submit("重复读取记录结构", 4)
+    assert.deepEqual(repeated.blocks.map(({ kind }) => kind), ["evidence", "text"])
+    assert.equal(repeated.blocks.at(-1).modelText, true)
+    assert.equal(repeated.activity.filter(step => step.kind === "tool" && step.tool === "describe_dataset").length, 1)
     assert.equal(repeated.blocks[0].ref, "r1")
     assert.equal(repeated.blocks.at(-1).blocked, "repeat_read")
     await page.getByText(repeated.blocks.at(-1).text, { exact: true }).first().waitFor()
     assert.equal(await button("继续原任务").count(), 0)
     assert.equal(await button("补充原任务").count(), 0)
-    assert.ok(repeated.activity.some(step => step.kind === "tool" && step.tool === "describe_dataset"))
     assert.equal(await button("重试本次请求").count(), 0)
     assert.equal(await button("保存工作台").count(), 0)
     // Discovery, invalid candidate, scoped correction, replan, rejection and one explanation.

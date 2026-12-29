@@ -20,14 +20,11 @@ export default async function recordReuse(page, origin) {
             { ...base, id: "b", identity: "id", fields: ["id", "name", "status"], sql: "SELECT id, name, status FROM records ORDER BY id DESC" },
         ],
         components: [
-            { id: "contacts", queryId: "a", type: "table", title: "客户跟进", columns: [{ field: "status", format: "badge" }],
+            { id: "contacts", queryId: "a", type: "table", title: "客户跟进", columns: [{ field: "status", label: "状态" }],
                 recordView: { kind: "cards", titleField: "customer", emphasis: ["id"],
                     sections: [{ title: "内部备注组", columns: 2, fields: ["status"] }] } },
             { id: "tickets", queryId: "b", type: "table", title: "工单", form, columns: [
-                { field: "name", displayPlan: { version: 1, rules: [{
-                    id: crypto.randomUUID(), when: { op: "text.eq", input: { op: "cell" }, expected: "private-condition" },
-                    then: { op: "literal", value: "private-result" },
-                }] } },
+                { field: "name", hint: "private-condition" },
             ] },
         ],
     })
@@ -91,8 +88,7 @@ export default async function recordReuse(page, origin) {
         await setup.waitFor()
         assert.ok(await button("应用到布局").isDisabled())
         await setup.getByLabel("对应字段 customer").selectOption("name")
-        await setup.getByRole("checkbox", { name: /通用格式/ }).check()
-        await setup.getByText(/彩色标签/).waitFor()
+        assert.equal(await setup.getByRole("checkbox", { name: /通用格式/ }).count(), 0)
         assert.ok(await button("应用到布局").isEnabled())
     }
     await open()
@@ -107,7 +103,7 @@ export default async function recordReuse(page, origin) {
     await returned.promise
     await page.setViewportSize({ width: 1366, height: 830 })
     assert.deepEqual(manual, { ...saved.document, components: [saved.document.components[0],
-        { ...saved.document.components[1], recordView: expected, columns: [...saved.document.components[1].columns, { field: "status", format: "badge" }] }] })
+        { ...saved.document.components[1], recordView: expected }] })
     await page.getByText("分组 1", { exact: true }).first().waitFor()
     assert.ok(await button("编辑此条记录").first().isEnabled())
     assert.equal(await review.count(), 0)
@@ -129,8 +125,7 @@ export default async function recordReuse(page, origin) {
     } })
     assert.match(await send("复制工单"), /独立保存查询/)
     const duplicated = await commit("确认并保存")
-    await page.getByText("副本及其显示规则已保存，原组件保持不变。", { exact: true }).waitFor()
-    assert.notEqual(duplicated.components[2].columns[0].displayPlan.rules[0].id, moved.components[1].columns[0].displayPlan.rules[0].id)
+    assert.deepEqual(duplicated.components[2].columns, moved.components[1].columns)
     assert.deepEqual(duplicated.components.slice(0, 2), moved.components)
     assert.deepEqual(duplicated.queries.slice(0, 2), saved.document.queries)
     assert.notEqual(duplicated.components[2].queryId, "b")

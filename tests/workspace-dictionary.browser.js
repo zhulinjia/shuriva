@@ -32,10 +32,6 @@ export default async function workspaceDictionary(page, origin) {
     })
     const button = name => page.getByRole("button", { name, exact: true }).first()
     const field = name => page.getByLabel(name, { exact: true })
-    const entries = [
-        { value: "open", label: "待支付", color: "orange" },
-        { value: "paid", label: "已支付", color: "green" },
-    ]
     const request = "创建一个订单管理工作台，可以搜索订单号，按订单状态筛选，订单状态翻译成中文并用不同颜色区分。"
     async function create(text) {
         await page.goto(origin + "/community?workspace=new")
@@ -59,33 +55,30 @@ export default async function workspaceDictionary(page, origin) {
         }
         assert.equal(draft?.mode, "create")
         const list = draft.document.components.find(c => c.id === "list")
-        const mapping = list.columns?.find(c => c.field === "status")?.dictionary
-        assert.deepEqual(mapping?.sort((a, b) => a.value.localeCompare(b.value)), entries)
+        assert.equal(list.transforms, undefined)
+        assert.ok(!list.columns?.some(column => column.dictionary || column.format))
         const cell = name => page.getByRole("cell", { name, exact: true }).first()
-        await cell("已支付").waitFor()
-        await cell("待支付").waitFor()
-        const tone = label => cell(label).getByText(label, { exact: true }).evaluate(node => getComputedStyle(node).backgroundColor)
-        assert.notEqual(await tone("已支付"), await tone("待支付"))
+        await cell("paid").waitFor()
+        await cell("open").waitFor()
+        assert.equal(await page.locator("tbody [data-slot=badge]").count(), 0)
         await field("搜索订单号").fill("SO-11")
-        const filter = page.getByRole("combobox", { name: "订单状态", exact: true })
-        await filter.selectOption({ label: "已支付" })
-        assert.equal(await filter.inputValue(), "paid")
+        await field("订单状态").fill("paid")
         await button("应用筛选").click()
-        await cell("待支付").waitFor({ state: "hidden" })
+        await cell("open").waitFor({ state: "hidden" })
         await cell("SO-11").waitFor()
         assert.equal(await page.getByRole("cell", { name: /^SO-/ }).count(), 1)
         return { document: draft.document, traceId }
     }
     await create(request)
     const first = await read()
-    assert.equal(first.revision, 1)
-    assert.deepEqual([...first.entries].sort((a, b) => a.value.localeCompare(b.value)), entries)
+    assert.equal(first.revision, 0)
+    assert.deepEqual(first.entries, [])
     const baseline = await create(request)
-    const reused = await (await page.request.get(origin + "/api/assistant/traces/" + baseline.traceId)).json()
-    const timeline = reused.events.map(item => item.event)
+    const repeated = await (await page.request.get(origin + "/api/assistant/traces/" + baseline.traceId)).json()
+    const timeline = repeated.events.map(item => item.event)
     assert.ok(timeline.some(e => e.kind === "timing" && e.phase === "sources" && e.ok))
     assert.ok(timeline.some(e => e.kind === "timing" && e.phase === "preflight" && e.ok))
-    assert.ok(!timeline.some(e => e.tool === "inspect_field" || e.tool === "apply_field_dictionary"))
+    assert.ok(timeline.some(e => e.tool === "inspect_field"))
     await create("查看订单列表，可以搜索订单号和按订单状态筛选。")
     const repaired = await create(request)
     assert.deepEqual(repaired.document, baseline.document)

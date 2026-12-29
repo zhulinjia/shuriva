@@ -66,9 +66,16 @@ export default async function partialWorkspace(page, origin) {
         if (route.request().method() === "POST") await receipt.promise
         await route.continue()
     })
-    const [{ draft: edited }] = await Promise.all([
-        send(input),
+    const { draft: edited, reply: proposed } = await send(input)
+    assert.equal(proposed.feedback.reviewEdit, true)
+    const review = page.getByRole("dialog", { name: "确认工作台变更" })
+    await review.getByText("方案包含 2 项").waitFor()
+    await review.getByText(/已跳过 1 项/).waitFor()
+    assert.deepEqual(writes, [])
+    assert.equal(await progress.getByText("已完成 2 项").count(), 0)
+    await Promise.all([
         page.waitForRequest(r => r.url() === workspace && r.method() === "POST"),
+        review.getByRole("button", { name: "确认并保存" }).click(),
     ])
     assert.equal(edited.mode, "edit")
     assert.deepEqual(edited.document.queries, draft.document.queries)
@@ -96,7 +103,6 @@ export default async function partialWorkspace(page, origin) {
     await input.fill("还想按订单号筛选和定时提醒。")
     const pendingEdit = await send(input)
     assert.ok(pendingEdit.reply.feedback.reviewEdit)
-    const review = page.getByRole("dialog", { name: "确认工作台变更" })
     await review.getByText("方案包含 1 项").waitFor()
     await review.getByText("没有定时提醒功能。").waitFor()
     await review.getByRole("button", { name: "保留当前草稿" }).click()

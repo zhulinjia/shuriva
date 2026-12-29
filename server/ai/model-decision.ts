@@ -7,35 +7,53 @@ import type { Call } from "./turn-state.js"
 import { publicParameters } from "./tools/declarations.js"
 import { decisionEnvelope, failureStepSchema, modelStepSchema, replyStepSchema, requiredCallSchema, structuredStepSchema } from "./schemas/model-output.js"
 import { explainFailure, finishTurn, summarizeTurn } from "./tools/finish-turn.js"
-import { attemptKey } from "./turn-progress.js"
-import { canBatchRead, checkBatch, isReadTool } from "./turn-reads.js"
+import { attemptKey, batchAttempt } from "./turn-progress.js"
+import { canBatchRead, canDeferDelivery, checkBatch, isDeliveryTool } from "./turn-reads.js"
 import { rejectedInput, rejectionFeedback, parseToolInput, type Feedback } from "./validation-feedback.js"
 import type { WorkspaceModelOptions } from "./workspace-model.js"
 
 type WireCall = { toolName: string; input: unknown; invalid?: boolean }
 type DecisionOptions = Pick<WorkspaceModelOptions, "tools" | "allowFinish" | "finishMode" | "allowBatch" | "onRejectedSubmission" |
-    "declareDelivery" | "deferReadDelivery" | "excludedByGoal">
+    "declareDelivery" | "reviseDelivery" | "excludedByGoal">
 
-async function declarationTools(tools: ToolSet, deferReads?: boolean) {
-    // Each native tool needs a standalone schema. Keep every constraint, but
-    // send the identical guidance just once across the first decision.
+async function declarationTools(tools: ToolSet, first: boolean) {
+    // Optional declarations on reads or revisions share one full definition
+    // in the current catalog. Never point to a tool unavailable at this step.
+    const names = Object.keys(tools)
+    const primary = names.find(name => isDeliveryTool(name) && !canDeferDelivery(name)) ?? names[0]
     const full = publicParameters(deliverySchema, true)
-    const brief = JSON.parse(JSON.stringify(full, (key, value) =>
+    const brief = first && JSON.parse(JSON.stringify(full, (key, value) =>
         key === "description" && typeof value === "string" ? undefined : value))
     const result: ToolSet = {}
-    let delivery = full
     for (const [name, tool] of Object.entries(tools)) {
-        if (deferReads && isReadTool(name)) {
+        if (!first && !isDeliveryTool(name)) {
             result[name] = tool
             continue
         }
         const schema = await asSchema(tool.inputSchema).jsonSchema
+        const delivery = name === primary ? full : first && !canDeferDelivery(name) ? brief :
+            { type: "object", description: "可省略。格式同本步 " + primary + ".delivery。" }
         result[name] = { ...tool, inputSchema: jsonSchema({ ...schema,
-            properties: { delivery, ...schema.properties }, required: ["delivery", ...schema.required ?? []],
+            properties: { delivery, ...schema.properties },
+            ...(first && !canDeferDelivery(name) && { required: ["delivery", ...schema.required ?? []] }),
         }) }
-        delivery = brief
     }
     return result
+}
+
+// A batch has at most one distinct declaration. Preserve the actual position
+// of a malformed or conflicting declaration, including after undeclared reads.
+export function checkBatchDeclarations(calls: readonly Call[]) {
+    let first: ReturnType<typeof parseDeclaration> | undefined
+    for (const [index, call] of calls.entries()) {
+        if (!("delivery" in call.args)) continue
+        const declaration = parseDeclaration(call, index)
+        first ??= declaration
+        if (!isDeepStrictEqual(first, declaration)) {
+            throw invalid("destination", ["delivery"], "并行读取可省略 delivery，填写时同批声明须一致。",
+                index, modelToolSchema.safeParse(call.tool).data)
+        }
+    }
 }
 
 // The turn has not yet seen a decision if the transport rejected the envelope.
@@ -110,8 +128,8 @@ function decodeStructured(raw: unknown, options: DecisionOptions) {
 export async function modelDecision(context: unknown, options: DecisionOptions, protocol: "native" | "catalog" | "structured") {
     const { allowFinish, allowBatch } = options
     const mode = allowFinish ? options.finishMode ?? "normal" : undefined
-    const tools = mode === "explanation" ? {} : options.declareDelivery ?
-        await declarationTools(options.tools, options.deferReadDelivery) : options.tools
+    const tools = mode === "explanation" ? {} : options.declareDelivery || options.reviseDelivery ?
+        await declarationTools(options.tools, !!options.declareDelivery) : options.tools
     const finish = mode === "explanation" ? explainFailure : mode === "summary" ? summarizeTurn : mode ? finishTurn : undefined
     const native = protocol === "native"
     const toolCatalog = native ? [] : await wireContract(tools)
@@ -121,23 +139,10 @@ export async function modelDecision(context: unknown, options: DecisionOptions, 
     const inputSchema = envelope && jsonSchema(await asSchema<unknown>(envelope).jsonSchema)
 
     function declared<T extends Call | { kind: "finish" } | { kind: "metadata"; calls: Call[] }>(step: T) {
-        if (!options.declareDelivery || step.kind === "finish") return step
-        const calls: Call[] = step.kind === "call" ? [step] : step.calls
-        if (options.deferReadDelivery && calls.every(call => isReadTool(call.tool))) {
-            const i = calls.findIndex(call => "delivery" in call.args)
-            if (i >= 0) throw invalid("invalid_input", ["delivery"], "这一步只查资料，省略 delivery。提交操作时再声明目标。",
-                step.kind === "call" ? undefined : i, calls[i]!.tool)
-            return step
-        }
-        if (step.kind === "call") {
+        if (!options.declareDelivery && !options.reviseDelivery) return step
+        if (step.kind === "metadata") checkBatchDeclarations(step.calls)
+        if (step.kind === "call" && ("delivery" in step.args || options.declareDelivery && !canDeferDelivery(step.tool))) {
             parseDeclaration(step)
-            return step
-        }
-        const declarations = step.calls.map(parseDeclaration)
-        const mismatch = declarations.findIndex(d => !isDeepStrictEqual(d, declarations[0]))
-        if (mismatch >= 0) {
-            throw invalid("destination", ["delivery"], "并行读取须使用完全相同的 delivery 声明，无法保持一致时请只提交一个调用。",
-                mismatch, modelToolSchema.safeParse(step.calls[mismatch]?.tool).data)
         }
         return step
     }
@@ -167,17 +172,17 @@ export async function modelDecision(context: unknown, options: DecisionOptions, 
         return step
     }
 
-    function rejected<T>(inspect: () => void, parse: () => T) {
+    function rejected<T>(inspect: (error: unknown) => void, parse: () => T) {
         try {
             return parse()
         } catch (error) {
-            inspect()
+            inspect(error)
             throw error
         }
     }
 
     function readCalls(calls: readonly WireCall[]) {
-        if (native && options.finishMode === "normal" && calls.length > 1) {
+        if (native && calls.length > 1 && (options.finishMode === "normal" || options.declareDelivery || options.reviseDelivery)) {
             checkBatch(calls.map(call => call.toolName), !allowBatch)
         }
         if (native && mode !== "explanation" && allowBatch && calls.length > 1) return { kind: "metadata" as const, calls: calls.map(read) }
@@ -220,7 +225,10 @@ export async function modelDecision(context: unknown, options: DecisionOptions, 
                 () => decoded(raw, () => declared(parse(decodeStructured(raw, options)))))
         },
         calls(calls: readonly WireCall[]) {
-            return rejected(() => {
+            return rejected(error => {
+                if (error instanceof Error && rejectionFeedback(error)?.[0]?.batch) {
+                    rejectedAttempts.set(error, batchAttempt(calls.map(call => call.toolName)))
+                }
                 for (const { toolName, input } of calls) {
                     options.onRejectedSubmission?.(native ? { tool: toolName, args: input } : input)
                 }

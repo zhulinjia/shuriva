@@ -6,7 +6,7 @@ import { getWorkspaceComponentBinding } from "../../server/workspaces/component-
 import { tableFilterOptions } from "../../server/workspaces/filter-options.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { workspaceQueryPageSchema } from "../../shared/schemas/workspace-results.js"
-import { outputFilterOptions, pageControlDictionaries, tableControlDictionaries } from "../../src/components/workspace-blocks/shared/control-values.js"
+import { outputFilterOptions, pageControlLabels, tableControlLabels } from "../../src/components/workspace-blocks/shared/control-values.js"
 import { nativeQuery, testAccess } from "../fixtures/native-query.js"
 
 const values = ["new", "done"]
@@ -24,7 +24,6 @@ function bind(columns: string, fields: string[], local = true) {
             id: "list", type: "table", queryId: query.id, title: "列表",
             ...(local && { controls: [{ ...control, id: "local" }] }),
             pageFilters: [{ ...control, id: "page" }],
-            columns: fields.map(field => ({ field, format: "dictionary", dictionary: [{ value: "new", label: field + "译名" }] })),
         }],
     })
     const binding = getWorkspaceComponentBinding(document, "list")
@@ -33,8 +32,11 @@ function bind(columns: string, fields: string[], local = true) {
     const projection = resolveQueryTable(query, tables, "mysql", [], "", access)
     const options = tableFilterOptions(binding, projection, access, "mysql")
     const { filterOptions } = workspaceQueryPageSchema.parse({ rows: [], filterOptions: options, hasMore: false })
-    const labels = tableControlDictionaries(table, query, filterOptions)
-    const shared = pageControlDictionaries(document, undefined, new Map([[table.id, options]]))
+    const rows = [Object.fromEntries(fields.map(field => [field, "new"]))]
+    const page = new Map(fields.map(field => [field, [{ kind: "text" as const, value: field + "译名" }]]))
+    const labels = tableControlLabels(table.controls, query, filterOptions, rows, page)
+    const controls = tableControlLabels(table.pageFilters, query, filterOptions, rows, page)
+    const shared = pageControlLabels(document, undefined, new Map([[table.id, controls]]))
     const advanced = outputFilterOptions(query, filterOptions)
     return { query, table, document, binding, projection, options, labels, shared, advanced }
 }
@@ -44,8 +46,8 @@ test("pre-projection controls use a verified direct output, including same-name 
     assert.equal(labels.get("local")?.get("new"), "status译名")
     assert.equal(shared.get("page")?.get("new"), "status译名")
     assert.deepEqual(advanced.get("status")?.values, values)
-    assert.equal(tableControlDictionaries(table, query).size, 0)
-    assert.equal(pageControlDictionaries(document).size, 0)
+    assert.equal(tableControlLabels(table.controls, query, undefined, [], new Map()).size, 0)
+    assert.equal(pageControlLabels(document, undefined, new Map()).size, 0)
 })
 
 test("verified aliases and enum choices do not spill onto a shadowing output", () => {

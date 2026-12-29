@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util"
 import { deliveryFacts, hasProof, matchesFact, proofOf } from "./delivery-facts.js"
 import { expectedItems, pendingItem } from "./delivery-checklist.js"
-import { tasksOf } from "./delivery-goal.js"
+import { unfinishedStageItem } from "./workspace-stage.js"
 import type { AssistantBlock } from "../../shared/schemas/assistant-turn.js"
 import { isActiveTask, taskSubmissionSchema, type TaskProgress } from "../../shared/schemas/task-progress.js"
 import type { CandidateBlock } from "./candidate-validation.js"
@@ -50,18 +50,17 @@ export const updateTaskProgress = {
 // A model submission cannot contain server-issued evidence. Compare all other
 // fields exactly, then restore only evidence still visible in this dialogue.
 function priorCompletion(turn: Turn, item: TaskProgress["items"][number]) {
-    if (item.status !== "completed" || turn.context.taskProgressNeedsReview) return
-    return turn.priorTaskProgress?.items.find(({ evidence: _evidence, ...prior }) => isDeepStrictEqual(prior, item))
+    if (item.status !== "completed") return
+    return turn.priorTaskProgress?.items.find(({ evidence, ...prior }) =>
+        (!turn.context.taskProgressNeedsReview || !!evidence?.length) && isDeepStrictEqual(prior, item))
 }
 
-const recordProofs = new Set(["rowEdit", "toolbarEdit", "toolbarInsert", "toolbarDelete", "insertButton", "insertForm",
-    "cards", "list", "recordSections"])
-const fieldProofs = new Set(["column", "dictionary", "color"])
+const fieldProofs = new Set(["column"])
 
 // A component ID cannot distinguish visible layout fields from columns that
 // only exist in the bound query. Require an actual field reference at delivery.
 export function needsLayoutFieldReview(turn: Turn, draft: CandidateBlock) {
-    if (!turn.delivery?.requirements.some(item => item.proof && fieldProofs.has(item.proof))) return false
+    if (!turn.targets?.some(t => fieldProofs.has(t.kind))) return false
     const visible = turn.candidates.reportTargets(draft)
     return draft.document.components.some(c => visible.has(c.id) && c.type === "table" &&
         (c.recordView?.kind === "cards" || c.recordView?.kind === "list"))
@@ -72,19 +71,16 @@ export function needsLayoutFieldReview(turn: Turn, draft: CandidateBlock) {
 export function reportIssues(turn: Turn, report?: TaskProgress, draft?: CandidateBlock, standalone = false): Feedback[] {
     if (!report) return []
     const ids = draft && turn.candidates.reportTargets(draft)
-    const records = turn.delivery?.requirements.some(item => item.proof && recordProofs.has(item.proof)) &&
-        new Map(tasksOf(turn, turn.delivery).map(item => [item.id, item.proof]))
-    const facts = draft && (records || report.items.some(i => i.evidence?.length)) ? deliveryFacts(turn, draft, turn.targets) : new Map()
+    const facts = draft && (turn.targets?.length || report.items.some(i => i.evidence?.length)) ? deliveryFacts(turn, draft, turn.targets) : new Map()
+    const expected = draft && turn.delivery && turn.targets?.length ? expectedItems(turn, turn.delivery, facts) : undefined
     return report.items.flatMap((item, index) => {
-        // Single-step proposals, checkpoints and final replies can skip the model
-        // review. Component existence alone never proves an entry or view.
-        if (records && item.status === "completed") {
-            const kind = records.get(item.id)
-            const available = draft ? Array.from(facts.values()) : priorCompletion(turn, item)?.evidence
-            if (!records.has(item.id) || report.items.length !== records.size ||
-                kind && recordProofs.has(kind) && item.componentIds?.some(id => !available?.some(fact => fact.kind === kind && fact.componentId === id))) {
+        if (expected && item.status === "completed") {
+            const match = expected.find(t => t.taskId === item.id)
+            const components = new Set(match?.possibleRefs.map(r => facts.get(r)?.componentId))
+            if (!match || match.issue || !components.size || item.componentIds?.some(id => !components.has(id)) ||
+                [...components].some(id => !id || !item.componentIds?.includes(id))) {
                 return [{ code: "invalid_reference", path: [...(standalone ? [] : ["taskProgress"]), "items", index, "componentIds"],
-                    reason: "请按本轮需求 ID 完整报告。完成项必须引用确实具有相应入口、视图或分组的组件，缺少时请说明限制。" }]
+                    reason: "按本轮事项 ID 和实际目标报告。完成项必须引用所有对应成果所在的组件，缺少时请说明限制。" }]
             }
         }
         if (draft && item.evidence?.some(proof => !hasProof(facts, proof))) {
@@ -107,6 +103,17 @@ export function stageCandidate(turn: Turn, ref: string, args: Call["args"], stag
     // Save the model's own submitted input for further work. Never send a
     // hydrated workspace (including protected bindings) back to the model.
     const { taskProgress: _report, checkpoint: _checkpoint, followUp: _followUp, ...proposal } = args
+    const coverage = new Map(turn.targetCoverage)
+    if (turn.targets?.length && turn.delivery) {
+        const facts = deliveryFacts(turn, draft, turn.targets)
+        for (const item of expectedItems(turn, turn.delivery, facts)) {
+            if (item.issue) continue
+            const kinds = item.possibleRefs.map(r => facts.get(r)?.kind)
+            coverage.set(item.taskId, { controls: kinds.filter(k => k === "control").length,
+                specific: kinds.some(k => k !== "component" && k !== "control") })
+        }
+    }
+    turn.targetCoverage = coverage
     turn.checkpoint = { ref, draft, proposal, report: turn.taskProgress, targets: turn.targets, stage }
     turn.candidates.accepted = undefined
 }
@@ -120,7 +127,8 @@ export function stagedContext(turn: Turn) {
         return {
             ...(turn.taskProgress && { taskProgress: turn.taskProgress }),
             checkpoint: { ref: staged.ref, mode, remainingGroups: groups.slice(index + 1), queryIds,
-                next: "按下一组提交增量，保留 mode，stage.from 引用此 ref，targets 仅列本组。完整重提须省略 stage 并提供全部目标。" },
+                ...(staged.stage.continuing && { continuing: staged.stage.continuing }),
+                next: "续交增量保留 mode，stage.from 引用此 ref。可附 stage.groups 重排未提交组。无预定组时按本次 targets 分组。本组还要继续可填 stage.more=true。完整重提省略 stage 并列全目标。" },
         }
     }
     return {
@@ -134,19 +142,28 @@ export function stagedContext(turn: Turn) {
 // the final, visible draft may back a completion, even on a shortcut or retry.
 function finalReport(turn: Turn, draft: CandidateBlock, report: TaskProgress): TaskProgress {
     const delivery = turn.delivery!
-    const facts = deliveryFacts(turn, draft, turn.targets)
+    const stage = draft === turn.checkpoint?.draft ? turn.checkpoint.stage : undefined
+    const checks = new Map<string, string>()
+    const facts = deliveryFacts(turn, draft, turn.targets, checks)
     const expected = expectedItems(turn, delivery, facts)
-    const reviewed = turn.reviewedColumns
+    const reviewed = turn.reviewedEffects
     let interrupted = report.interrupted
     const items = expected.map((target, index) => {
         const item = report.items.find(i => i.id === target.taskId)
         const pending = pendingItem(turn, target, expected)
         if (item && item.status !== "completed") return { ...pending, ...item }
+        // A checkpoint may already contain valid evidence for part of an item.
+        // Its unfinished segments must not become completed on interruption.
+        if (stage && unfinishedStageItem(stage, target.taskId)) {
+            interrupted = true
+            return pending
+        }
         const verified = target.possibleRefs.map(ref => facts.get(ref)!)
         if (item && !target.issue && verified.length && item.componentIds?.every(id => verified.some(f => f.componentId === id)) &&
             verified.every(f => item.componentIds?.includes(f.componentId)) &&
-            (!reviewed || verified.every(f => f.kind !== "column" ||
-                reviewed.some(prior => matchesFact(prior, f) && isDeepStrictEqual(prior.display, f.display)))) &&
+            (!reviewed || verified.every(f => !f.effect && f.kind !== "column" ||
+                reviewed.some(({ fact, local }) => matchesFact(fact, f) &&
+                    isDeepStrictEqual(fact.effect, f.effect) && local === checks.get(f.ref)))) &&
             (!item.evidence ? !turn.reviewRevision : item.evidence.length === verified.length &&
                 verified.every(f => item.evidence!.some(p => matchesFact(p, f))))) {
             return { ...item, requirement: target.requirement, evidence: verified.map(proofOf) }
@@ -160,10 +177,11 @@ function finalReport(turn: Turn, draft: CandidateBlock, report: TaskProgress): T
 }
 
 export function deliveredProgress(turn: Turn, blocks: AssistantBlock[]): TaskProgress | undefined {
-    const report = turn.taskProgress
-    if (!report) return
     const draft = blocks.find(block => block.kind === "draft")
-    if (draft && turn.delivery && (turn.reviewRevision || turn.targets?.length || turn.delivery.requirements.some(i => i.proof))) {
+    const staged = draft && draft === turn.checkpoint?.draft && turn.checkpoint.stage
+    const report = turn.taskProgress ?? (staged ? { items: [], interrupted: true as const } : undefined)
+    if (!report) return
+    if (draft && turn.delivery && (turn.reviewRevision || turn.targets?.length)) {
         const verified = finalReport(turn, draft, report)
         const completed = verified.items.filter(item => item.status === "completed").length
         turn.options.record?.({ kind: "decision", tool: "review_delivery", reason: "review",

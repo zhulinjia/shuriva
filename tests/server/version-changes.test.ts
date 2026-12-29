@@ -58,13 +58,13 @@ test("version changes track the same component across moves, preserving the dire
     const after = structuredClone(before)
     assert.deepEqual(describeVersionChanges(before, after), [])
     after.components.reverse()
-    tableOf(after).columns = [{ field: "day", label: "日期", format: "date" }]
+    tableOf(after).columns = [{ field: "day", label: "日期", align: "center" }]
     query(after).sql = "SELECT id, day FROM records ORDER BY day DESC"
     query(after).limit = 25
     const changes = describeVersionChanges(before, after).join("\n")
     assert.match(changes, /调整了组件顺序/)
     assert.match(changes, /明细.*day.*日期/)
-    assert.match(changes, /原值.*日期/)
+    assert.match(changes, /调整对齐/)
     assert.match(changes, /修改了 SQL 查询/)
     assert.match(changes, /50.*25/)
     assert.doesNotMatch(changes, /新增|移除/)
@@ -98,7 +98,7 @@ test("version summaries exclude identifiers, credentials, free text, filter valu
 
 test("added and removed formatted fields do not also appear as label or format resets", () => {
     const before = document()
-    tableOf(before).columns = [{ field: "day", label: "日期", format: "date" }]
+    tableOf(before).columns = [{ field: "day", label: "日期", align: "center" }]
     const after = structuredClone(before)
     query(after).fields = ["id"]
     delete tableOf(after).columns

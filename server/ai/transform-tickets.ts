@@ -1,3 +1,5 @@
+import { transformExampleSchema, type TransformExample } from "../../shared/schemas/transform-preview.js"
+import type { DictionaryMapping } from "../../shared/schemas/source-dictionary.js"
 import { randomBytes } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import type { AssistantTurn } from "../../shared/schemas/assistant-turn.js"
@@ -9,22 +11,25 @@ import { transformKey, type TransformActor, type TransformReadScope } from "../w
 import { browserTransformsEnabled } from "../workspaces/transform-policy.js"
 
 const lifetime = 120_000
-const capacity = 32
 type Issue = {
+    onCommitted?: () => void
+    example?: TransformExample
+    dictionary?: DictionaryMapping[]
     session: string
     editor: NonNullable<AssistantTurn["editor"]>
     candidate: TransformCandidate
     assertCurrent(): void
-    repair(code: TransformRepairRequest["code"], signal: AbortSignal, assertCurrent: () => void): Promise<TransformCandidate>
+    repair(code: TransformRepairRequest["code"], signal: AbortSignal, assertCurrent: () => void): Promise<TransformCandidate & { example?: TransformExample }>
 }
 type Ticket = {
+    onCommitted?: Issue["onCommitted"]
+    dictionary?: DictionaryMapping[]
     session: string
     baseline: TransformReadScope["baseline"]
     documentKey: string
     componentId: string
     spec: TransformCandidate["spec"]
     sourceKey: string
-    previousKey?: string
     expires: number
     assertCurrent: Issue["assertCurrent"]
     repair?: Issue["repair"]
@@ -67,20 +72,21 @@ export class TransformTickets {
         for (const ref of this.#tickets.keys()) this.close(ref)
     }
 
-    private register(ticket: Ticket, candidate: TransformCandidate): TransformProposal {
+    private register(ticket: Ticket, candidate: TransformCandidate, example?: TransformExample): TransformProposal {
         const remaining = ticket.expires - performance.now()
         if (remaining <= 0) expired()
-        while (this.#tickets.size >= capacity) this.close(this.#tickets.keys().next().value!)
         const ref = randomBytes(32).toString("base64url")
         ticket.timer = setTimeout(() => this.close(ref), Math.ceil(remaining)).unref()
         this.#tickets.set(ref, ticket)
-        return { ref, candidate }
+        return { ref, candidate, ...(example && { example }) }
     }
 
-    issue({ session, editor, candidate, assertCurrent, repair }: Issue): TransformProposal {
+    issue({ session, editor, candidate, assertCurrent, repair, dictionary, example, onCommitted }: Issue): TransformProposal {
         if (!session || !this.available) expired()
         const checked = transformCandidateSchema.parse(candidate)
+        if (example) example = transformExampleSchema.parse(example)
         const { componentId, spec } = checked
+        if (!!spec.lookup !== Boolean(dictionary?.length)) expired()
         const baseline = editor.kind === "saved" ? { id: editor.workspaceId, revision: editor.revision } : undefined
         const documentKey = transformKey(editor.document)
         const target = editor.document.components.find((item) => item.id === componentId)
@@ -89,11 +95,11 @@ export class TransformTickets {
         check()
         // A newer request for this target supersedes its older pending repair.
         for (const [ref, other] of this.#tickets) {
-            if (other.session === session && other.baseline?.id === baseline?.id && other.componentId === componentId &&
+            if (other.session === session && other.baseline?.id === baseline?.id && (baseline || other.documentKey === documentKey) && other.componentId === componentId &&
                 other.spec.target === spec.target) this.close(ref)
         }
-        return this.register({ session, baseline, componentId, documentKey, spec: transformSpec(spec),
-            sourceKey: transformKey(checked.source), assertCurrent: check, repair, expires: performance.now() + lifetime }, checked)
+        return this.register({ session, baseline, dictionary, onCommitted, componentId, documentKey, spec: transformSpec(spec),
+            sourceKey: transformKey(checked.source), assertCurrent: check, repair, expires: performance.now() + lifetime }, checked, example)
     }
 
     private require(ref: string, actor: TransformActor) {
@@ -131,14 +137,15 @@ export class TransformTickets {
         }
         try {
             check()
-            const next = transformCandidateSchema.safeParse(await repair(code, deadline, check))
+            const { example, ...repaired } = await repair(code, deadline, check)
+            const next = transformCandidateSchema.safeParse(repaired)
             check()
             if (!next.success || next.data.componentId !== ticket.componentId ||
                 !isDeepStrictEqual(transformSpec(next.data.spec), ticket.spec)) expired()
             const candidate = next.data
             delete ticket.pending
             this.close(ref)
-            return this.register({ ...ticket, sourceKey: transformKey(candidate.source), previousKey: ticket.sourceKey }, candidate)
+            return this.register({ ...ticket, sourceKey: transformKey(candidate.source) }, candidate, example && transformExampleSchema.parse(example))
         } catch (error) {
             this.close(ref)
             if (error instanceof ServiceError) throw error
@@ -146,34 +153,36 @@ export class TransformTickets {
         }
     }
 
-    startTrial(input: TransformTrialRequest, actor: TransformActor,
-        read: { scope: TransformReadScope; documentKey: string }): (() => void) | undefined {
-        if (!this.#tickets.size && !input.proposalRef) return
-        actor.assertCurrent()
-        const { proposalRef, componentId, spec } = input
-        const original = proposalRef ? this.require(proposalRef, actor) : undefined
-        const baseline = read.scope.baseline
-        const sourceKey = transformKey(input.source)
-        if (original && (original.pending || original.componentId !== componentId || original.spec.target !== spec.target ||
-            original.baseline?.id !== baseline?.id || original.baseline?.revision !== baseline?.revision ||
-            original.documentKey !== read.documentKey || (original.previousKey === sourceKey && original.sourceKey !== sourceKey))) expired()
-
-        // Dropping the ref or changing the scope cannot bypass the race. Treat only
-        // genuinely edited text as a manual trial, closing the original first.
-        const retire: string[] = []
-        for (const [ref, ticket] of this.#tickets) {
-            if (ticket.session !== actor.session) continue
-            if (ticket.expires <= performance.now()) { this.close(ref); continue }
-            if (ticket.sourceKey === sourceKey || ticket.previousKey === sourceKey) {
-                if (ticket === original && !isDeepStrictEqual(transformSpec(spec), ticket.spec)) expired()
-                if (ticket !== original && (!original || ticket.pending)) expired()
-                retire.push(ref)
-            } else if (ticket.baseline?.id === baseline?.id && ticket.componentId === componentId && ticket.spec.target === spec.target) {
-                if (ticket.pending) expired()
-                retire.push(ref)
-            }
+    lookupTargets(session: string, documentKey: string, componentId: string) {
+        const fields = []
+        for (const ticket of this.#tickets.values()) {
+            if (ticket.session !== session || ticket.documentKey !== documentKey || ticket.componentId !== componentId ||
+                !ticket.dictionary?.length || ticket.pending || ticket.expires <= performance.now()) continue
+            try { ticket.assertCurrent() } catch { continue }
+            fields.push(ticket.spec.target)
         }
-        for (const ref of retire) this.close(ref)
-        return original?.sourceKey === sourceKey ? original.assertCurrent : undefined
+        return fields
+    }
+
+    startTrial(input: TransformTrialRequest, actor: TransformActor,
+        read: { scope: TransformReadScope; documentKey: string }) {
+        const { proposalRef, componentId, spec } = input
+        if (!proposalRef) expired()
+        const ticket = this.require(proposalRef, actor)
+        const baseline = read.scope.baseline
+        if (ticket.pending || ticket.componentId !== componentId || !isDeepStrictEqual(transformSpec(spec), ticket.spec) ||
+            ticket.baseline?.id !== baseline?.id || ticket.baseline?.revision !== baseline?.revision ||
+            ticket.documentKey !== read.documentKey || ticket.sourceKey !== transformKey(input.source)) expired()
+        // An unchanged proposal can be previewed again with a fresh authorized read.
+        // After seeing real inputs its no-data repair channel must stay closed.
+        delete ticket.repair
+        const check = () => {
+            if (this.#tickets.get(proposalRef) !== ticket || ticket.expires <= performance.now()) expired()
+            ticket.assertCurrent()
+        }
+        return Object.assign(check, { dictionary: ticket.dictionary, onCommitted: () => {
+            this.close(proposalRef)
+            ticket.onCommitted?.()
+        } })
     }
 }

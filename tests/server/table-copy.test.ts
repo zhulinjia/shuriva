@@ -6,10 +6,10 @@ import { copyCellText, copySelectedText, type CopyOptions } from "../../src/comp
 const options: CopyOptions = {
     fields: ["name", "secret", "tier", "total"],
     columns: [
-        { field: "tier", label: "级别", dictionary: [{ value: "internal", label: "会员" }] },
+        { field: "tier", label: "级别" },
         { field: "secret", hidden: true },
         { field: "name" },
-        { field: "total", label: "折扣", format: "percent", precision: 0 },
+        { field: "total", label: "折扣" },
     ],
     rows: [
         { name: "Alpha", secret: "private", tier: "internal", total: 0.5 },
@@ -18,8 +18,8 @@ const options: CopyOptions = {
     ],
 }
 
-test("clipboard preserves display order and formatted query values without unselected rows or hidden columns", () => {
-    assert.deepEqual(copySelectedText(options, [2, 0]), { text: "级别\tname\t折扣\n会员\tAlpha\t50%\n—\tGamma\t0%" })
+test("clipboard preserves display order and raw query values without unselected rows or hidden columns", () => {
+    assert.deepEqual(copySelectedText(options, [2, 0]), { text: "级别\tname\t折扣\ninternal\tAlpha\t0.5\n—\tGamma\t0" })
     assert.ok("error" in copySelectedText({ ...options, fields: ["name", "secret", "tier"] }, [0]))
     assert.ok("error" in copyCellText({ secret: "private" }, { field: "secret", hidden: true }, undefined))
     assert.ok("error" in copyCellText({}, { field: "constructor" }, undefined))
@@ -27,12 +27,12 @@ test("clipboard preserves display order and formatted query values without unsel
 })
 
 test("relative time stays consistent between the rendered page and both clipboard paths", () => {
-    const column = { field: "due", format: "relativeTime" } as const
+    const column = { field: "due" }
     const row = { due: "2024-01-31" }
-    const snapshotAt = Date.UTC(2024, 0, 29)
-    assert.deepEqual(copyCellText(row, column, undefined, snapshotAt), { text: "剩余 2 天" })
+    const decision = { kind: "text" as const, value: "剩余 2 天" }
+    assert.deepEqual(copyCellText(row, column, decision), { text: "剩余 2 天" })
     assert.deepEqual(copySelectedText({
-        fields: ["due"], columns: [column], rows: [row], snapshotAt,
+        fields: ["due"], columns: [column], rows: [row], decisions: new Map([["due", [decision]]]),
     }, [0]), { text: "due\n剩余 2 天" })
 })
 
@@ -53,17 +53,15 @@ test("SQL nulls are not overridden by similarly named columns", () => {
     }, [0, 1]), { text: "name\n—\n—" })
 })
 
-test("single cell copies visible media labels, ratings and folded previews without hidden URLs or extra content", () => {
-    assert.deepEqual(copyCellText({ x: "https://img.example/a?token=secret" }, { field: "x", format: "image" }, undefined),
-        { text: "查看图片 · img.example" })
-    assert.deepEqual(copyCellText({ x: 3 }, { field: "x", format: "rating" }, undefined), { text: "3 / 5" })
-    assert.deepEqual(copyCellText({ x: "a".repeat(100) + "secret" }, { field: "x", format: "longText" }, undefined),
-        { text: "a".repeat(64) + "…" })
+test("unbound links and long text copy their complete inert values", () => {
+    for (const x of ["https://img.example/a", "a".repeat(1000), "2024-01-31T15:41:25Z"]) {
+        assert.deepEqual(copyCellText({ x }, { field: "x" }), { text: x })
+    }
 })
 
 test("large plain text folds automatically and reading consecutive chunks preserves Unicode", () => {
     const value = "字".repeat(chunkSize - 1) + "🎯" + "x".repeat(180000)
-    assert.deepEqual(copyCellText({ x: value }, { field: "x" }, undefined), { text: "字".repeat(64) + "…" })
+    assert.ok("error" in copyCellText({ x: value }, { field: "x" }))
     const parts = Array.from({ length: Math.ceil(value.length / chunkSize) }, (_, i) => textChunk(value, i))
     assert.ok(parts.every((part) => !part.includes("\uFFFD") && part.length <= chunkSize + 1))
     assert.equal(parts.join(""), value)

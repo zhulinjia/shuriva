@@ -1,11 +1,8 @@
-import { createAnthropic } from "@ai-sdk/anthropic"
-import { createDeepSeek } from "@ai-sdk/deepseek"
-import { createOpenAI } from "@ai-sdk/openai"
-import { createOpenAICompatible } from "@ai-sdk/openai-compatible"
 import type { LanguageModelUsage } from "ai"
 import type { RequestSizes, TokenUsage } from "../../shared/schemas/assistant-trace.js"
 import { aiFailure } from "./failure.js"
 import type { ModelPolicy } from "./model-policy.js"
+import { providerAdapters } from "./provider-options.js"
 import type { AiConfig } from "./schemas/configuration.js"
 
 export type UsageObserver = (tokens: TokenUsage) => void
@@ -15,9 +12,9 @@ function count(value?: number) {
 }
 
 // The SDK exposes the provider's raw usage object, which may contain arbitrary
-// metadata. Keep only validated counters. DeepSeek fills absent counters with 0.
-function reportedTokens(provider: AiConfig["provider"], usage: LanguageModelUsage): TokenUsage {
-    const raw = provider === "deepseek" ? usage.raw : undefined
+// metadata. Keep only validated counters, distinguishing absent counters from zero.
+function reportedTokens(usage: LanguageModelUsage, fillsMissingUsageWithZero = false): TokenUsage {
+    const raw = fillsMissingUsageWithZero ? usage.raw : undefined
     const details = raw?.prompt_tokens_details
     const cacheKnown = !raw || raw.prompt_cache_hit_tokens != null ||
         (details && typeof details === "object" && "cached_tokens" in details && details.cached_tokens != null)
@@ -49,20 +46,6 @@ function requestSizes(body: string, catalogBytes: number): RequestSizes | undefi
 const MAX_RESPONSE_BYTES = 2_000_000
 const WORKSPACE_OUTPUT_RESERVE = 8_192
 
-function languageModel(config: AiConfig, fetch: typeof globalThis.fetch) {
-    const settings = { baseURL: config.baseUrl.replace(/\/+$/, ""), apiKey: config.apiKey, fetch }
-    switch (config.provider) {
-        case "deepseek":
-            return createDeepSeek(settings).chat(config.model)
-        case "openai":
-            return createOpenAI(settings).chat(config.model)
-        case "anthropic":
-            return createAnthropic(settings).chat(config.model)
-        case "custom":
-            return createOpenAICompatible({ ...settings, name: "shuriva" }).chatModel(config.model)
-    }
-}
-
 type RequestOptions = {
     policy?: ModelPolicy
     maxOutputTokens?: number
@@ -78,7 +61,8 @@ export function createModelRequest(config: AiConfig, { policy, maxOutputTokens, 
     let sent = false
     let settle: ReturnType<ModelPolicy["reserve"]> | undefined
     let reported: (TokenUsage & { totalTokens?: number }) | undefined
-    const model = languageModel(config, (input, init) => {
+    const adapter = providerAdapters[config.provider]
+    const send: typeof globalThis.fetch = (input, init) => {
         if (sent || typeof init?.body !== "string") throw aiFailure("ai_invalid_response")
         sent = true
         init.signal?.throwIfAborted()
@@ -87,15 +71,15 @@ export function createModelRequest(config: AiConfig, { policy, maxOutputTokens, 
         settle = policy?.reserve(input instanceof Request ? input.url : String(input), bytes, limit ?? WORKSPACE_OUTPUT_RESERVE)
         onDispatch?.(bytes, requestSizes(init.body, catalogBytes))
         return boundedFetch(input, init)
-    })
+    }
     return {
-        model,
+        model: adapter.chat({ baseURL: config.baseUrl.replace(/\/+$/, ""), apiKey: config.apiKey, fetch: send }, config.model),
         maxOutputTokens: limit,
         // The provider has already generated its response before a required
         // tool choice can be rejected. A rejected choice has no step-end event.
         onLanguageModelCallEnd({ usage }: { usage: LanguageModelUsage }) {
             if (reported) return
-            const counters = reportedTokens(config.provider, usage)
+            const counters = reportedTokens(usage, adapter.fillsMissingUsageWithZero)
             reported = { ...counters, totalTokens: count(usage.totalTokens) }
             onUsage?.(counters)
         },

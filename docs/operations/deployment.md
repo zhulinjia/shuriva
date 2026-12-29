@@ -28,6 +28,10 @@ SHURIVA_SECURE_COOKIE=true
 
 Compose 只向应用传递列出的设置。未设置 `SHURIVA_AI_ALLOWED_ORIGINS` 时沿用实例的模型配置，显式写入 `SHURIVA_AI_ALLOWED_ORIGINS=` 会禁止模型外发。设置多个地址时用逗号分隔规范的 HTTPS 来源。每日请求数和令牌数分别由 `SHURIVA_AI_DAILY_REQUESTS` 和 `SHURIVA_AI_DAILY_TOKENS` 控制。未设置时不限，设为 0 暂停，显式留空会阻止启动。修改后运行 `docker compose up -d --wait` 重新应用设置。脚本开关和 API 来源清单见[环境示例](../../.env.example)。
 
+分类探针默认最多核对 20 个不同值。可选的 `SHURIVA_AI_EXTENDED_FIELDS` 是 JSON 数组，按来源 UUID、物理表名和物理列名精确匹配，格式见[环境示例](../../.env.example)。省略或留空维持默认值。仅已允许 AI 取值并经核实适合分类的普通字段可选择扩展至 50 个值。超限不发送样本。该配置不授予权限，不影响已有字典复用，也不提高每轮五个字段、累计发送 100 个值的限制。修改后重启服务。
+
+展示脚本可按需使用独立的取样探针。`SHURIVA_AI_SAMPLE_FIELDS` 默认为空，格式与上面的字段清单一致。仅将允许发送有限真实样本给当前模型的普通字段加入取样清单。服务仍会检查来源、读取权限、AI 取值权限及敏感性。分类扩展无法开启取样。修改 Compose 环境变量后重新创建服务容器使配置生效。
+
 数据库地址要能从容器网络访问。容器中的 localhost 指向容器自身。外部 SQLite 文件需要另行挂载并保持登记路径一致，文件的备份单独安排。
 
 ## 助手每轮限制
@@ -41,6 +45,8 @@ Compose 只向应用传递列出的设置。未设置 `SHURIVA_AI_ALLOWED_ORIGIN
 | `SHURIVA_AI_TOOL_CALLS` | 自动 | 每轮工具调用次数上限 |
 | `SHURIVA_AI_MODEL_REQUESTS` | 自动 | 每轮模型请求次数上限 |
 | `SHURIVA_AI_TIMEOUT_SECONDS` | 90 | 单轮超时秒数 |
+| `SHURIVA_AI_EXPLANATION_SECONDS` | 8 | 失败后最后一次简短说明的最长等待秒数，受单轮剩余时间和交付预留时间约束 |
+| `SHURIVA_AI_EXPLANATION_TOKENS` | 512 | 最后一次失败说明的输出 Token 上限，仍受单轮剩余额度限制 |
 | `SHURIVA_AI_REPAIRS` | 不单独限制 | 省略或留空使用默认值。正整数限制每轮模型纠错次数，0 关闭模型纠错。程序仍执行绑定与校验 |
 | `SHURIVA_AI_INPUT_TOKENS` | 不单独限制 | 每轮模型累计输入 Token 上限 |
 | `SHURIVA_AI_OUTPUT_TOKENS` | 不单独限制 | 每轮模型累计输出 Token 上限，单次请求最多使用剩余额度 |

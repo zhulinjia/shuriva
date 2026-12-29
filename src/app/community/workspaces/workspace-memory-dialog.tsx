@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState } from "react"
+import { useLayoutEffect, useState, type Dispatch, type SetStateAction } from "react"
 import { workspaceSourceIds } from "@shared/workspace-sources"
 import { onSourceScopeReset } from "../queries"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
@@ -19,11 +19,11 @@ import { TaskSummary } from "./task-progress"
 type Props = {
     saved: StoredWorkspace
     disabled: boolean
-    proposal?: RuleProposal
-    onDismiss: () => void
+    proposals?: RuleProposal[]
+    setProposals: Dispatch<SetStateAction<RuleProposal[] | undefined>>
     onContinue?: (ref: NonNullable<AssistantTurn["resumeTask"]>) => void
 }
-type Edit = { rule: RuleContent; prior?: SavedRule; suggested?: boolean }
+type Edit = { rule: RuleContent; prior?: SavedRule; suggested?: RuleProposal }
 
 function RuleForm({
     saved,
@@ -276,7 +276,33 @@ function RuleList({
     )
 }
 
-function MemoryPanel({ saved, proposal, onDismiss, onContinue, close }: Props & { close: () => void }) {
+function PendingRules({ data, proposals, setProposals, setEdit }: Pick<Props, "proposals" | "setProposals"> & {
+    data: WorkspaceMemory; setEdit: (edit: Edit) => void
+}) {
+    return proposals?.map(proposal => {
+        const prior = data.rules.find(r => r.id === proposal.replaces)
+        const expired = proposal.memoryRevision !== data.memoryRevision || proposal.workspaceRevision !== data.workspaceRevision ||
+            (!!proposal.replaces && !prior)
+        const recheck = expired && !proposal.replaces && !proposal.rule.overrides && !data.restrictedRules &&
+            proposal.workspaceRevision + 1 === data.workspaceRevision
+        return (
+            <div key={JSON.stringify([proposal.rule.componentId, proposal.rule.queryId, proposal.rule.title])}
+                className="flex min-w-0 flex-wrap items-center gap-2 rounded-md bg-muted p-2">
+                <span className="mr-auto break-all">{expired ? "规则提案已过期，请重新核对。" : "AI 建议 · " + proposal.rule.title}</span>
+                {(!expired || recheck) && (
+                    <Button variant="outline" size="xs" onClick={() => setEdit({ rule: proposal.rule, prior, suggested: proposal })}>
+                        {expired ? "重新核对" : "查看提案"}
+                    </Button>
+                )}
+                <Button variant="ghost" size="xs" onClick={() => setProposals(items => items?.filter(p => p !== proposal))}>
+                    忽略
+                </Button>
+            </div>
+        )
+    })
+}
+
+function MemoryPanel({ saved, proposals, setProposals, onContinue, close }: Props & { close: () => void }) {
     const client = useQueryClient()
     const key = ["assistant-memory", saved.id, saved.revision]
     const [edit, setEdit] = useState<Edit>()
@@ -291,10 +317,18 @@ function MemoryPanel({ saved, proposal, onDismiss, onContinue, close }: Props & 
     const mutation = useMutation({
         mutationFn: (change: MemoryChange) => workspaceMemory(saved.id, change),
         onMutate: () => client.getQueryCache().find({ queryKey: key, exact: true }),
-        onSuccess(data, _change, original) {
+        onSuccess(data, change, original) {
             if (!original || client.getQueryCache().find({ queryKey: key, exact: true }) !== original) return
             client.setQueryData<WorkspaceMemory>(key, data)
-            if (edit?.suggested) onDismiss()
+            const confirmed = edit?.suggested
+            if (confirmed && change.action === "saveRule") {
+                // Only this successful, version-checked confirmation advances
+                // its independent siblings. A concurrent writer never does.
+                setProposals(items => !items?.includes(confirmed) ? items : items.filter(p => p !== confirmed).map(p =>
+                    p.workspaceRevision === data.workspaceRevision && p.memoryRevision === change.memoryRevision &&
+                    data.memoryRevision === change.memoryRevision + 1
+                        ? { ...p, memoryRevision: data.memoryRevision } : p))
+            }
             setEdit(undefined)
             setRemove(undefined)
         },
@@ -306,10 +340,6 @@ function MemoryPanel({ saved, proposal, onDismiss, onContinue, close }: Props & 
         return <p role="alert">{query.error?.message ?? "工作台已更新，请读取当前版本后重试。"}</p>
     const { memoryRevision, workspaceRevision } = data
     const base = { memoryRevision, workspaceRevision }
-    const prior = proposal && data.rules.find((r) => r.id === proposal.replaces)
-    const expired =
-        proposal &&
-        (proposal.memoryRevision !== memoryRevision || proposal.workspaceRevision !== workspaceRevision || (!!proposal.replaces && !prior))
     return (
         <fieldset disabled={mutation.isPending} className="grid min-w-0 gap-4 text-label">
             {mutation.error && (
@@ -366,32 +396,7 @@ function MemoryPanel({ saved, proposal, onDismiss, onContinue, close }: Props & 
                 />
             ) : (
                 <>
-                    {proposal && (
-                        <div className="flex items-center gap-2 rounded-md bg-muted p-2">
-                            <span className="mr-auto">{expired ? "规则提案已过期，请重新核对。" : "AI 建议 · " + proposal.rule.title}</span>
-                            {!expired && (
-                                <Button
-                                    variant="outline"
-                                    size="xs"
-                                    onClick={() => setEdit({ rule: proposal.rule, prior, suggested: true })}
-                                >
-                                    查看提案
-                                </Button>
-                            )}
-                            {expired &&
-                                !proposal.replaces &&
-                                !proposal.rule.overrides &&
-                                !data.restrictedRules &&
-                                proposal.workspaceRevision + 1 === workspaceRevision && (
-                                    <Button variant="outline" size="xs" onClick={() => setEdit({ rule: proposal.rule, suggested: true })}>
-                                        重新核对
-                                    </Button>
-                                )}
-                            <Button variant="ghost" size="xs" onClick={onDismiss}>
-                                忽略
-                            </Button>
-                        </div>
-                    )}
+                    <PendingRules data={data} proposals={proposals} setProposals={setProposals} setEdit={setEdit} />
                     <TaskList
                         data={data}
                         apply={mutation.mutate}
@@ -415,7 +420,7 @@ export function WorkspaceMemoryDialog(props: Props) {
             onSourceScopeReset((owner, id) => {
                 if (owner !== client || !workspaceSourceIds(props.saved.document).includes(id)) return
                 setOpen(false)
-                props.onDismiss()
+                props.setProposals(undefined)
                 client.removeQueries({ queryKey: ["assistant-memory", props.saved.id] })
             }),
         [props, client],
@@ -427,7 +432,7 @@ export function WorkspaceMemoryDialog(props: Props) {
                     <ListChecks />
                     制作进度与规则
                 </Button>
-                {props.proposal && <span className="text-caption text-muted-foreground">有规则待确认</span>}
+                {!!props.proposals?.length && <span className="text-caption text-muted-foreground">有规则待确认</span>}
             </div>
             <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-xl">
                 <DialogHeader>

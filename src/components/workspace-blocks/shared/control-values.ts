@@ -1,8 +1,10 @@
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery, WorkspaceRuntimeParams } from "@shared/schemas/workspace"
-import type { FilterOption } from "@shared/schemas/workspace-results"
+import type { FilterOption, WorkspaceQueryRow } from "@shared/schemas/workspace-results"
+import { cellContent, decisionAt, type DisplayPage } from "../table/cells/display-page.js"
 
 type Table = Extract<WorkspaceDocument["components"][number], { type: "table" }>
-type Dictionaries = Map<string, Map<string, string>>
+export type Labels = ReadonlyMap<string, string>
+export type ControlLabels = ReadonlyMap<string, Labels>
 
 // Advanced filters target output aliases. Enum choices belong to the input control
 // and may only follow it to an output when the server has verified that projection.
@@ -20,45 +22,54 @@ export function outputFilterOptions(query: WorkspaceQuery, options?: readonly Fi
     return hints
 }
 
-// Receivers of a page control share its id, but can bind it to different output fields.
-// Keep the raw code when two receivers give that code different labels.
-function collectDictionaries(result: Dictionaries, table: Table, query: WorkspaceQuery, controls?: WorkspaceControl[],
-    options?: readonly FilterOption[], ambiguous?: Set<string>) {
-    for (const { id, field, operator } of controls ?? []) {
-        if (operator !== "eq") continue
-        const output = query.inputs?.includes(field) ? options?.find(o => o.field === field)?.outputField : field
-        if (!output || !query.fields.includes(output)) {
-            ambiguous?.add(id)
-            continue
-        }
-        const dictionary = table.columns?.find(column => column.field === output)?.dictionary
-        if (!dictionary?.length) continue
-        const labels = result.get(id) ?? new Map<string, string>()
-        for (const { value, label } of dictionary) {
-            const code = String(value)
-            if (!code) continue
-            labels.set(code, labels.has(code) && labels.get(code) !== label ? code : label)
-        }
-        result.set(id, labels)
+// A value may have several row-dependent outputs. Never substitute one of them at random
+// or put a protected raw value back into a label when a display is unavailable.
+export function fieldLabels(field: string, rows: readonly WorkspaceQueryRow[], decisions: DisplayPage): Labels | undefined {
+    if (!decisions.has(field)) return
+    const labels = new Map<string, string>()
+    for (const [index, row] of rows.entries()) {
+        const raw = row[field]
+        if (raw == null || typeof raw === "object" || raw === "") continue
+        const code = String(raw)
+        const decision = cellContent(row, { field }, decisionAt(decisions, field, index))
+        const label = decision.kind === "text" ? decision.value : decision.message ?? "显示不可用"
+        labels.set(code, labels.has(code) && labels.get(code) !== label ? "显示不一致" : label)
     }
+    return labels
 }
 
-export function tableControlDictionaries(table: Table, query: WorkspaceQuery, options?: readonly FilterOption[]) {
-    const result: Dictionaries = new Map()
-    collectDictionaries(result, table, query, table.controls, options)
+export function filterLabel(labels: Labels | undefined, value: unknown) {
+    const code = String(value ?? "")
+    return labels && code ? labels.get(code) ?? "当前页无对应显示" : code
+}
+
+export function tableControlLabels(controls: Table["controls"], query: WorkspaceQuery, options: readonly FilterOption[] | undefined,
+    rows: readonly WorkspaceQueryRow[], decisions: DisplayPage) {
+    const result = new Map<string, Labels>()
+    for (const { id, field, operator } of controls ?? []) {
+        if (operator !== "eq") continue
+        // Only server-verified output aliases can associate an input with a displayed column.
+        const output = query.inputs?.includes(field) ? options?.find(o => o.field === field)?.outputField : field
+        if (!output || !query.fields.includes(output)) continue
+        const labels = fieldLabels(output, rows, decisions)
+        if (labels) result.set(id, labels)
+    }
     return result
 }
 
-export function pageControlDictionaries(document: WorkspaceDocument, hidden?: ReadonlySet<string>,
-    options?: ReadonlyMap<string, readonly FilterOption[]>) {
-    const result: Dictionaries = new Map()
-    const ambiguous = new Set<string>()
+export function pageControlLabels(document: WorkspaceDocument, hidden: ReadonlySet<string> | undefined,
+    outputs: ReadonlyMap<string, ControlLabels>) {
+    const result = new Map<string, Map<string, string>>()
     for (const component of document.components) {
-        if (component.type !== "table" || !component.pageFilters || hidden?.has(component.id)) continue
-        const query = document.queries.find(q => q.id === component.queryId)
-        if (query) collectDictionaries(result, component, query, component.pageFilters, options?.get(component.id), ambiguous)
+        if (component.type !== "table" || hidden?.has(component.id)) continue
+        for (const [id, values] of outputs.get(component.id) ?? []) {
+            const labels = result.get(id) ?? new Map<string, string>()
+            for (const [key, label] of values) {
+                labels.set(key, labels.has(key) && labels.get(key) !== label ? "显示不一致" : label)
+            }
+            result.set(id, labels)
+        }
     }
-    for (const id of ambiguous) result.delete(id)
     return result
 }
 

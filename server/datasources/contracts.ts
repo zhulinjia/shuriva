@@ -18,6 +18,10 @@ export type CompiledQuery = {
 // Only the saved-table export service can request a full read. A JSON request cannot supply this key.
 export const allExportFields = Symbol("allExportFields")
 export type ExportRead = { [allExportFields]?: readonly string[] }
+// A server-only projection narrows a saved read. It keeps the normal page,
+// predicates, row budget and stable order; it never requests an export.
+export const probeOutput = Symbol("probeOutput")
+export type ProbeRead = { [probeOutput]?: string }
 export type QueryResultMode = "rows" | "count" | "tableTotal"
 export type RowIdentity = { field: string; value: string | number }
 /** Built by the workspace runtime, never part of an incoming query document. */

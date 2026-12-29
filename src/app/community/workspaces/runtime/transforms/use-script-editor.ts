@@ -1,7 +1,7 @@
 import { useContext, useEffect, useRef, useState } from "react"
 import { browserSession } from "@/services/api/session-lifecycle"
 import { editTransform, pauseTransform } from "@/services/api/transforms"
-import { transformOutput, transformSpec, type TransformSpec } from "@shared/schemas/browser-transform"
+import { transformSpec, type TransformSpec } from "@shared/schemas/browser-transform"
 import type { TransformSourceRequest } from "@shared/schemas/transform-access"
 import type { TransformCandidate } from "@shared/schemas/transform-edit"
 import { useRuntimeGeneration } from "./use-display"
@@ -21,12 +21,12 @@ export type FieldEditorProps = FieldProps & {
 
 // Keep the source local to the open field. A new field, session or revision
 // cannot reuse a previous response, even if the first request finishes late.
-function useEditorSource(request: TransformSourceRequest | undefined, candidate?: TransformCandidate) {
+function useEditorSource(request: TransformSourceRequest | undefined) {
     const { workspaceId, revision, componentId, target, digest } = request ?? {}
     const epoch = useRuntimeGeneration(!!request)
     const [session] = useState(() => browserSession.generation)
     const [attempt, retry] = useState(0)
-    const [source, setSource] = useState<string | undefined>(candidate?.source ?? (request ? undefined : ""))
+    const [source, setSource] = useState<string>()
     const [failed, setFailed] = useState<{ epoch: string; message: string }>()
     useEffect(() => {
         if (!workspaceId || !revision || !componentId || !target || !digest) return
@@ -53,19 +53,16 @@ function useScriptField(props: FieldEditorProps) {
     const bound = component.transforms?.find((b) => b.target === field)
     const scope = context.scope
     const saved = scope.kind === "saved" ? scope.version : scope.kind === "draft" ? scope.baseline : undefined
-    const [spec, setSpec] = useState<TransformSpec>(() => candidate?.spec ?? (bound ? transformSpec(bound) : {
-        version: 1, kind: "browser-js", target: field, scope: "value",
-        output: transformOutput(component, field) === "number" ? "number" : "text",
-    }))
+    const spec = candidate?.spec ?? (bound && transformSpec(bound))
     const readSaved = !!(host.enabled && !candidate && bound && saved)
     const { source, setSource, loadError, reload } = useEditorSource(readSaved ? {
         workspaceId: saved.id, revision: saved.revision, componentId: component.id, target: field, digest: bound.digest,
-    } : undefined, candidate)
-    return { host, saved, bound, spec, setSpec, source, setSource, loadError, reload, readSaved }
+    } : undefined)
+    return { host, saved, bound, spec, source: candidate?.source ?? source, setSource, loadError, reload }
 }
 
 function useEditorSession(
-    props: FieldEditorProps, readSaved: boolean, setSource: ReturnType<typeof useEditorSource>["setSource"], initialNotice: string,
+    props: FieldEditorProps, setSource: ReturnType<typeof useEditorSource>["setSource"], initialNotice: string,
 ) {
     const [accepted, setTrial] = useState<(Trial & { updatedAt: number })>()
     const trial = accepted?.updatedAt === props.updatedAt && props.ready ? accepted : undefined
@@ -78,7 +75,7 @@ function useEditorSession(
     useEffect(() => {
         const leave = watchRuntime(() => {
             setTrial(undefined)
-            setSource(readSaved ? undefined : "")
+            setSource(undefined)
             setNotice("")
             // A sent write cannot be cancelled. Keep the dialog locked until the server replies.
             if (operation.current?.publishing) return
@@ -87,7 +84,7 @@ function useEditorSession(
             setError("页面状态已变化，请重新检查并试运行。")
         })
         return () => { leave(); operation.current?.controller.abort() }
-    }, [readSaved, setSource])
+    }, [setSource])
     useEffect(() => {
         if (!trial) return
         const timer = window.setTimeout(() => {
@@ -123,15 +120,17 @@ function useEditorSession(
         if (!controller.signal.aborted) setBusy(undefined)
     }
 
-    return { trial, setTrial, busy, begin, finish, error, setError, notice, setNotice, remove, setRemove, reset }
+    return { trial, setTrial, busy, begin, finish, error, setError, notice, setNotice, remove, setRemove }
 }
 
 export function useScriptEditor(props: FieldEditorProps) {
     const { component, field, candidate, close, refresh } = props
-    const { host, saved, bound, spec, setSpec, source, setSource, loadError, reload, readSaved } = useScriptField(props)
-    const { trial, setTrial, busy, begin, finish, error, setError, notice, setNotice, remove, setRemove, reset } =
-        useEditorSession(props, readSaved, setSource, candidate ? host.note ?? "" : "")
-    const proposal = useRef(candidate ? host.proposalRef : undefined)
+    const { host, saved, bound, spec, source, setSource, loadError, reload } = useScriptField(props)
+    const { trial, setTrial, busy, begin, finish, error, setError, notice, setNotice, remove, setRemove } =
+        useEditorSession(props, setSource, candidate ? host.note ?? "" : "")
+    const proposalRef = candidate ? host.proposalRef : undefined
+    const input = host.enabled && spec && source && (candidate ? proposalRef : bound && saved)
+        ? { componentId: component.id, spec, source } : undefined
 
     async function applyTrial(current: Trial, input: { componentId: string; spec: TransformSpec; source: string }, signal: AbortSignal) {
         if (!foreground() || performance.now() >= current.deadline || !props.ready) throw new Error("请重新试运行。")
@@ -145,19 +144,19 @@ export function useScriptEditor(props: FieldEditorProps) {
     }
 
     async function act(action: Action) {
-        if (source === undefined && action !== "pause" && action !== "remove") return
+        const managing = action === "pause" || action === "remove"
+        if (managing ? !bound || !saved || candidate : !input) return
         const controller = begin(action)
         if (!controller) return
         const { signal } = controller
         const componentId = component.id
-        const input = { componentId, spec, source: source ?? "" }
         try {
-            if (action === "apply" && trial) {
+            if (action === "apply" && trial && input) {
                 await applyTrial(trial, input, signal)
-            } else if (action === "trial") {
-                const result = await tryTransform(props, input, signal, proposal.current, () => { proposal.current = undefined })
+            } else if (action === "trial" && input) {
+                const result = await tryTransform(props, input, signal, proposalRef)
                 if (!signal.aborted) setTrial({ ...result, updatedAt: props.updatedAt })
-            } else if (action === "check") {
+            } else if (action === "check" && input) {
                 await checkSyntax(input, signal)
                 if (!signal.aborted) setNotice("语法检查通过，尚未读取数据。")
             } else if (bound && saved) {
@@ -182,11 +181,9 @@ export function useScriptEditor(props: FieldEditorProps) {
             finish(controller)
         }
     }
-    const canRun = host.enabled && !!source?.trim() && !busy && !host.locked
+    const canRun = !!input && !busy && !host.locked
     return {
         host, bound, spec, source, loadError, reload, busy, trial, error, notice, remove, canRun, act,
-        changeSpec(next: TransformSpec) { reset(); setSpec(next) },
-        changeSource(next: string) { reset(); setSource(next) },
         confirmRemoval() { if (remove) void act("remove"); else setRemove(true) },
     }
 }

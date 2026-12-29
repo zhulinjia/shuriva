@@ -45,7 +45,7 @@ test("heatmap keyboard navigation moves between series without collapsing missin
     assert.equal(navigatePoint("Home", 1, 4, 2), 0)
 })
 
-test("switching a saved chart to scatter rechecks X against the database, and does not grant an X display script", async (t) => {
+test("scatter validates the raw X type independently of the X label script", async (t) => {
     const { app, login, createSource, createSqliteFile } = await createFixture(t)
     const cookie = await login()
     const datasourceId = await createSource(cookie, "Records", createSqliteFile("active", ["1", "2"]))
@@ -88,5 +88,5 @@ test("switching a saved chart to scatter rechecks X against the database, and do
         version: 1, kind: "browser-js", scope: "value", target: "name", output: "text",
     }
     assert.equal(transformAllowed(original.components[0]!, original.queries[0]!, transform), true)
-    assert.equal(transformAllowed(scatter.components[0]!, scatter.queries[0]!, transform), false)
+    assert.equal(transformAllowed(scatter.components[0]!, scatter.queries[0]!, transform), true)
 })

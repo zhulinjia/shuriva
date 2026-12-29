@@ -1,1 +1,1 @@
-export const DEFAULT_REQUEST_BODY_BYTES = 1_048_576
+export { DEFAULT_REQUEST_BODY_BYTES } from "../shared/request-limits.js"

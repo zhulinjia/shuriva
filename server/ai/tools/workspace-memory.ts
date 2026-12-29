@@ -1,11 +1,12 @@
 import type { AssistantTurn } from "../../../shared/schemas/assistant-turn.js"
-import type { RuleProposal, SavedRule } from "../../../shared/schemas/workspace-memory.js"
+import { maxWorkspaceRules, type RuleProposal, type SavedRule } from "../../../shared/schemas/workspace-memory.js"
 import type { GenerationScope } from "../generation-sources.js"
 import { taskProgressPageSchema } from "../schemas/task-progress-page.js"
 import { suggestRuleSchema } from "../schemas/workspace-memory.js"
 import { confirmable, type WorkspaceMemoryService } from "../workspace-memory.js"
 import type { RegisteredTool } from "../workspace-tools.js"
 import { page } from "./conversation.js"
+import { bindingIssue } from "./diagnostic.js"
 
 type Memory = ReturnType<WorkspaceMemoryService["open"]>
 
@@ -78,30 +79,35 @@ export function memoryTools(input: AssistantTurn, scope: GenerationScope, memory
                 })
             },
         })
-    let proposal: RuleProposal | undefined
+    const proposals: RuleProposal[] = []
     if (memory.full)
         tools.push({
             name: "suggest_workspace_rule",
             description:
-                "仅就用户明确提出长期沿用的业务口径提出一条待确认建议。requirement 必须逐字引用本轮用户原话，不得写入私有值或代码。componentId 或 queryId 限定局部，overrides 指明覆盖的全局规则，replaces 指明更新的规则。用户确认前不生效。",
+                "仅就用户明确要求长期沿用的口径提出建议。一次一条，多条独立规则可逐次调用，由用户分别确认后生效。requirement 必须逐字引用本轮用户原话，不得写入私有值或代码。componentId 或 queryId 限定局部，overrides 指明覆盖的全局规则，replaces 指明更新的规则。",
             inputSchema: suggestRuleSchema,
             execute(args) {
                 const { rule, replaces } = suggestRuleSchema.parse(args)
-                if (
-                    proposal ||
-                    !input.instruction.includes(rule.requirement) ||
-                    !confirmable(rule, editor.document, scope) ||
-                    (replaces && !rules.some((r) => r.id === replaces)) ||
-                    (rule.overrides && !rules.some((r) => r.id === rule.overrides && !r.componentId && !r.queryId))
-                )
-                    return {
-                        ok: false,
-                        code: "invalid_input",
-                        message: "仅可建议一条来自用户原话且适用范围明确的公开规则，请核对引用和范围。",
-                    }
-                proposal = { rule, replaces, memoryRevision: view.memoryRevision, workspaceRevision: view.workspaceRevision }
-                return { ok: true, data: { pendingConfirmation: true } }
+                if (proposals.length >= maxWorkspaceRules || !replaces &&
+                    view.rules.length + view.restrictedRules + proposals.filter(p => !p.replaces).length >= maxWorkspaceRules)
+                    return bindingIssue(["rule"], `工作台最多保存 ${maxWorkspaceRules} 条规则。请先处理已有规则或明确要更新的规则。`, "invalid_rule")
+                if (!input.instruction.includes(rule.requirement))
+                    return bindingIssue(["rule", "requirement"], "规则须逐字引用用户本轮明确提出的长期要求。", "invalid_rule")
+                if (!confirmable(rule, editor.document, scope))
+                    return bindingIssue(["rule"], "仅可建议适用范围明确的公开规则，请核对范围并省略私有内容。", "invalid_rule")
+                if (replaces && !rules.some((r) => r.id === replaces))
+                    return bindingIssue(["replaces"], "请引用本轮可见且已确认的规则。", "invalid_rule")
+                if (rule.overrides && !rules.some((r) => r.id === rule.overrides && !r.componentId && !r.queryId))
+                    return bindingIssue(["rule", "overrides"], "请引用本轮可见、已确认的全局规则。", "invalid_rule")
+                if (proposals.some(p => (replaces && (p.replaces === replaces || p.rule.overrides === replaces)) ||
+                    (rule.overrides && p.replaces === rule.overrides) ||
+                    (p.rule.componentId === rule.componentId && p.rule.queryId === rule.queryId &&
+                        (p.rule.title === rule.title || p.rule.requirement === rule.requirement ||
+                            (rule.overrides && p.rule.overrides === rule.overrides)))))
+                    return bindingIssue(["rule"], "本轮已有重复或相互依赖的待确认提案。请只建议独立规则。", "invalid_rule")
+                proposals.push({ rule, replaces, memoryRevision: view.memoryRevision, workspaceRevision: view.workspaceRevision })
+                return { ok: true, data: { pendingConfirmation: true, proposalCount: proposals.length } }
             },
         })
-    return { tools, context, proposal: () => proposal }
+    return { tools, context, proposals: () => proposals.length ? proposals : undefined }
 }

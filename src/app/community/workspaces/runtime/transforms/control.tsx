@@ -1,5 +1,6 @@
+import type { ApiPageResult } from "@shared/schemas/api-workspace"
 import { containingSubview } from "@shared/workspace-subviews"
-import { useContext, useRef, useState } from "react"
+import { useContext, useLayoutEffect, useRef, useState } from "react"
 import { CodeXml } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import type { WorkspaceRuntimeParams } from "@shared/schemas/workspace"
@@ -9,7 +10,8 @@ import { targetFields } from "./trial"
 import { TransformHost } from "./host"
 import type { useTransformDisplay } from "./use-display"
 
-export function TransformControl({ context, componentId, params, ready, display, refresh, updatedAt }: {
+export function TransformControl({ context, componentId, params, ready, display, refresh, updatedAt, apiPage }: {
+    apiPage?: ApiPageResult
     context: QueryContext
     componentId: string
     params: WorkspaceRuntimeParams
@@ -23,7 +25,12 @@ export function TransformControl({ context, componentId, params, ready, display,
     const trigger = useRef<HTMLButtonElement>(null)
     const { document, scope } = context
     const component = document.components.find((item) => item.id === componentId)
-    if (!component || component.type === "placeholder" || component.type === "count" || containingSubview(document, component)) return
+    const register = host?.register
+    useLayoutEffect(() => {
+        if (ready && component && component.type !== "placeholder" && scope.kind !== "version")
+            return register?.({ context, params, component, updatedAt, apiPage })
+    }, [register, context, params, component, updatedAt, ready, scope.kind, apiPage])
+    if (!component || component.type === "placeholder" || containingSubview(document, component)) return
     if (scope.kind === "version") {
         if (!display || display.verified) return
         return <Button type="button" size="sm" variant="outline" disabled={!ready || display.pending}
@@ -38,19 +45,18 @@ export function TransformControl({ context, componentId, params, ready, display,
     const proposal = host.candidate?.componentId === componentId
     const name = "显示脚本 · " + component.title
     const blocked = display && !display.pending && !display.verified
-    const failures = component.transforms?.filter((binding) => binding.scope !== "value"
-        && display?.fields.get(binding.target)?.state === "failed").map((binding) => binding.target)
+    const failures = component.transforms?.filter((binding) => display?.fields.get(binding.target)?.state === "failed").map((binding) => binding.target)
     return <>
         <Button ref={trigger} type="button" size="icon-sm" variant="ghost" aria-label={name} aria-haspopup="dialog"
             className={blocked ? "text-destructive" : display ? "text-primary" : "text-muted-foreground"}
-            title={failures?.length ? failures.join("、") + " 处理失败，请检查脚本引用的字段是否仍可读取及返回类型。"
-                : blocked ? "脚本未运行，点此检查或重新启用" : name}
+            title={failures?.length ? failures.join("、") + " 处理失败，请检查脚本或通过 AI 工作台助手调整。"
+                : blocked ? "脚本未运行，点此检查或重新启用" : display ? name : "通过 AI 工作台助手生成显示脚本"}
             disabled={!display && host.locked} onClick={() => setOpen(true)}>
             <CodeXml aria-hidden="true" />
         </Button>
         {(open || proposal) && <TransformEditor
             finalFocus={open ? trigger : undefined}
-            updatedAt={updatedAt} context={context} params={params} component={component} ready={ready}
+            apiPage={apiPage} updatedAt={updatedAt} context={context} params={params} component={component} ready={ready}
             refresh={() => { void refresh() }} close={(applied) => { setOpen(false); if (proposal) host.dismiss?.(applied) }} />}
     </>
 }

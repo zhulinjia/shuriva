@@ -17,7 +17,7 @@ import { CloseOnEdit } from "@/components/workspace-blocks/shared/edit-target"
 import { type WorkspaceDocument, type WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import { blockRegistry } from "@/components/workspace-blocks/registry"
 import { WorkspaceFilterControls } from "@/components/workspace-blocks/shared/filter-controls"
-import { pageControlDictionaries, type Controls } from "@/components/workspace-blocks/shared/control-values"
+import { pageControlLabels, type Controls } from "@/components/workspace-blocks/shared/control-values"
 import { workspaceCells } from "../workspace-grid"
 import { currentTableState, transition, type RowSelection, type TableState as State, type WorkspaceState } from "./workspace-events"
 import { BoundTable } from "./bound-table"
@@ -137,7 +137,7 @@ export function LiveWorkspaceComponents({
             {bindings.controls.length > 0 && <section aria-label="页面筛选"
                 className="col-span-full min-w-0 rounded-lg border bg-card">
                 <WorkspaceFilterControls controls={bindings.controls} applied={applied} page controlKeys={bindings.filterKeys}
-                    dictionaries={pageControlDictionaries(document, bindings.hidden, pageOutputs)} onApply={applyFilters} />
+                    controlLabels={pageControlLabels(document, bindings.hidden, pageOutputs)} onApply={applyFilters} />
             </section>}
             <WorkspaceSections cells={workspaceCells(document)}>{({ component, span }) => {
                 const related = bindings.linkedTables.get(component.id)?.children

@@ -66,7 +66,7 @@ function edit(instruction: string, output: unknown, targetComponentId?: string) 
 }
 
 test("table appearance edits reuse an authorized workspace, merge by output field and never change read semantics", async () => {
-    const columns = [{ field: "status", label: "订单状态", format: "badge" }, { field: "id", label: "编号" }]
+    const columns = [{ field: "status", label: "订单状态", pin: "left" }, { field: "id", label: "编号" }]
     const operation = { type: "table.columns", componentId: "list", columns }
     const inspect = toolCall("describe_workspace", {})
     const submit = toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: { operations: [operation] } })
@@ -110,7 +110,7 @@ test("a live SQL rewrite adds only the verified output and its submitted display
         ...original,
         queries: [read],
         components: [{ ...original.components[0], columns: [
-            { field: "id", label: "编号" }, { field: "status", label: "状态", format: "badge" },
+            { field: "id", label: "编号" }, { field: "status", label: "状态", pin: "left" },
         ] }, original.components[1]],
     }
     const task = { ...input, current, instruction: "只看编号 12 的订单并标出状态，表头用中文" }
@@ -277,7 +277,7 @@ test("a complete native tool edit is terminal before a second proposal can overr
     const calls = [rename, { operations: [replaceQuery] }]
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
         const body = JSON.parse(String(init.body))
-        if (body.tools[0].function.name === "plan_workspace") {
+        if (JSON.parse(body.messages[1].content).purpose === "edit_plan") {
             return Response.json(chatToolReply({ delivery: { goal: "edit", requirements: [{ requirement: "修改工作台标题" }] },
                 actions: [{ kind: "workspace", aspect: "title" }] }, "plan_workspace"))
         }

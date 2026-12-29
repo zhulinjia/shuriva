@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { matchesPlan } from "../../server/ai/edit-result.js"
+import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
@@ -21,10 +21,9 @@ const source = {
 }
 const appearance = {
     legend: true, grid: true, labels: true, smooth: true, height: 300, palette: "ocean",
-    xTitle: "private-x", yTitle: "private-y", unit: "private-unit",
+    xTitle: "private-x", yTitle: "private-y",
 }
-const chart = { id: "trend", title: "分析", type: "chart", chartType: "line", queryId: "q", xField: "step", yField: "users",
-    valueFormat: { format: "number", precision: 1 } }
+const chart = { id: "trend", title: "分析", type: "chart", chartType: "line", queryId: "q", xField: "step", yField: "users" }
 const original = workspaceDocumentSchema.parse({
     version: 2, title: "图表", queries: [{
         id: "q",
@@ -42,7 +41,7 @@ const patch = (appearance: unknown, componentId = "trend") => ({
     operations: [{ type: "component.update", componentId, changes: { appearance } }],
 })
 
-test("partial appearance patches keep other styling, numeric formats, queries and hidden captions", async () => {
+test("partial appearance patches keep other styling, queries and hidden captions", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit(input) {
             assert.doesNotMatch(JSON.stringify(input), /private-/)
@@ -108,10 +107,10 @@ test("appearance changes reject invalid styles and cannot modify bindings, numbe
     const reset = prepareWorkspaceEdit(original, patch(null))
     assert.ok(reset)
     assert.deepEqual(reset.document.components[0], chart)
-    assert.ok(matchesPlan(original, reset.document, { actions: [action] }))
+    assert.ok(matchesEdit(original, reset.document, reset.target))
     assert.doesNotMatch(JSON.stringify(describeVersionChanges(original, reset.document)), /private-/)
-    for (const extra of [{ title: "新标题" }, { valueFormat: { format: "plain" } }, { chartType: "area" }]) {
+    for (const extra of [{ title: "新标题" }, { chartType: "area" }]) {
         const next = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, ...extra }, original.components[1]] })
-        assert.ok(!matchesPlan(original, next, { actions: [action] }))
+        assert.ok(!matchesEdit(original, next, reset.target))
     }
 })

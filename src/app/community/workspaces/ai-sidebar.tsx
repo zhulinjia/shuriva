@@ -139,7 +139,7 @@ export function LiveAiSidebar({
                             {"reply" in message && <AssistantNotices feedback={message.reply.feedback} />}
                             {"reply" in message ? (
                                 <AssistantResults
-                                    delivered={message.reply.delivered}
+                                    delivered={message.reply.delivered} activity={message.reply.activity}
                                     blocks={context.reply?.requestId === message.reply.requestId && message.reply.blocks.length ? context.reply.blocks : message.reply.blocks}
                                     controls={context.reply?.requestId === message.reply.requestId ? {
                                         context, disabled: disabled || pending || formProps.consultation,
@@ -220,7 +220,7 @@ function InstructionHelp({ targetTitle }: { targetTitle?: string }) {
                         : "按需发送需求、获准的结构和工作台配置。"}
                     模型可看到查询语句及其参数。请勿粘贴密钥或记录。脚本源码请在组件内编辑，试运行结果不会发送给模型。
                 </PopoverDescription>
-                <p>修改会自动保存，可在标题栏撤销或重做最近 20 步。独立查询不会覆盖当前工作台。</p>
+                <p>普通修改会自动保存，待确认的草稿需确认后保存。可在标题栏撤销或重做最近 20 步。独立查询不会覆盖当前工作台。</p>
                 <p className="text-caption text-muted-foreground">Enter 发送，Shift + Enter 换行，Esc 收起对话。</p>
             </PopoverContent>
         </Popover>

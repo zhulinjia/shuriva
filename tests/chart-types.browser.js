@@ -1,8 +1,10 @@
 import { grantFixture } from "./fixtures/browser-access.js"
+import { editor, button } from "./fixtures/transform-editor.js"
+import { proposals } from "./fixtures/transform-proposals.ts"
 import assert from "node:assert/strict"
 
 export default async function chartTypes(page, origin) {
-    const headers = { origin, "x-shuriva-request": "1", "x-shuriva-transforms": "5" }
+    const headers = { origin, "x-shuriva-request": "1", "x-shuriva-transforms": "6" }
     const post = async (path, data) => {
         const response = await page.request.post(origin + path, { headers, data })
         assert.ok(response.ok(), await response.text())
@@ -34,16 +36,15 @@ export default async function chartTypes(page, origin) {
     const days = { queryId: "daily", xField: "period", yField: "attempts" }
     const split = { ...days, queryId: "byState", splitBy: "state" }
     const stack = { ...split, time: { fill: "zero" } }
-    const format = { format: "currency", scale: "cents", currency: "CNY" }
     const plots = {
         horizontalBar: { ...group, title: "条形图" },
         area: { ...days, title: "面积图" },
         stackedBar: { ...stack, title: "堆叠柱状图" },
         stackedArea: { ...stack, title: "堆叠面积图" },
-        combo: { ...days, title: "组合图", series: [{ field: "total", axis: "right", label: "申请金额", format }] },
+        combo: { ...days, title: "组合图", series: [{ field: "total", axis: "right", label: "申请金额" }] },
         pie: { ...group, title: "饼图" },
         donut: { ...group, title: "环形图" },
-        scatter: { queryId: "payments", title: "散点图", xField: "payment_id", yField: "amount", valueFormat: format },
+        scatter: { queryId: "payments", title: "散点图", xField: "payment_id", yField: "amount" },
         funnel: { ...group, title: "漏斗图" },
         heatmap: { ...split, title: "热力图" },
     }
@@ -108,11 +109,12 @@ export default async function chartTypes(page, origin) {
     await surface("stackedArea").focus()
     await tooltip("stackedArea").getByText(/PAID · 2/).waitFor()
     await surface("stackedArea").press("ArrowRight")
-    await tooltip("stackedArea").getByText(/FAILED · 0（补零）/).waitFor()
+    await tooltip("stackedArea").getByText("FAILED · 0", { exact: true }).waitFor()
+    await tooltip("stackedArea").getByText("FAILED · 按设置补零", { exact: true }).waitFor()
     await bars("combo").nth(1).waitFor()
     await plot("combo").locator("path.recharts-line-curve").waitFor()
     await surface("combo").focus()
-    await tooltip("combo").getByText(/申请金额 · ¥101\.00/).waitFor()
+    await tooltip("combo").getByText(/申请金额 · 10100/).waitFor()
     assert.match(await tooltip("combo").innerText(), /attempts · 3/)
 
     const special = (id) => plot(id).locator('[data-special-plot="' + id + '"]')
@@ -135,20 +137,20 @@ export default async function chartTypes(page, origin) {
         await special(id).focus()
         await special(id).press("Home")
         assert.match(await info(id).innerText(), /PAID[\s\S]*4/)
-        if (id !== "funnel") assert.match(await info(id).innerText(), /80(?:\.0+)?%/)
+        if (id !== "funnel") assert.match(await info(id).innerText(), /0\.8/)
         await special(id).press("ArrowRight")
         assert.match(await info(id).innerText(), /FAILED[\s\S]*1/)
-        if (id !== "funnel") assert.match(await info(id).innerText(), /20(?:\.0+)?%/)
+        if (id !== "funnel") assert.match(await info(id).innerText(), /0\.2/)
     }
     await region("范围不完整").getByText(/数据范围不完整，无法计算占比/).waitFor()
     assert.equal(await region("范围不完整").locator("[data-special-plot]").count(), 0)
     assert.equal(await special("scatter").locator("[data-plot-point]").count(), 5)
     await point("scatter", 2).hover()
-    assert.match(await info("scatter").innerText(), /3[\s\S]*¥90\.00/)
+    assert.match(await info("scatter").innerText(), /3[\s\S]*9000/)
     await special("scatter").press("End")
-    assert.match(await info("scatter").innerText(), /5[\s\S]*¥10\.00/)
+    assert.match(await info("scatter").innerText(), /5[\s\S]*1000/)
     await page.mouse.move(0, 0)
-    assert.equal(await point("heatmap", 1).innerText(), "—")
+    assert.equal(await point("heatmap", 1).innerText(), "无记录")
     await special("heatmap").focus()
     await special("heatmap").press("Home")
     await special("heatmap").press("ArrowRight")
@@ -156,28 +158,16 @@ export default async function chartTypes(page, origin) {
     await special("heatmap").press("ArrowDown")
     assert.match(await info("heatmap").innerText(), /PAID[\s\S]*2/)
 
-    const editor = page.getByRole("dialog", { name: "显示脚本" })
-    async function checkRow(source, expected) {
-        await editor.getByLabel("处理范围").selectOption("row")
-        assert.equal(await editor.getByRole("checkbox").count(), 0)
-        await editor.getByLabel("脚本源码").fill(source)
-        const [request] = await Promise.all([
-            page.waitForRequest((item) => item.url().endsWith("/api/workspaces/transforms/trial")),
-            editor.getByRole("button", { name: "试运行" }).click(),
-        ])
-        assert.equal(Object.hasOwn(request.postDataJSON().spec, "inputs"), false)
-        await editor.getByRole("status").filter({ hasText: "试运行成功" }).waitFor()
-        assert.deepEqual(await editor.locator("ol li").allTextContents(), expected)
-        await editor.getByRole("button", { name: "取消" }).click()
-        await editor.waitFor({ state: "hidden" })
+    const edit = editor(page, workspace, saved)
+    async function checkRow(reply, fields, expected) {
+        await edit.preview(reply)
+        assert.deepEqual(await edit.dialog.getByLabel("目标字段").locator("option").allTextContents(), fields)
+        assert.deepEqual(await edit.dialog.locator("ol li").allTextContents(), expected)
+        await edit.cancel()
     }
-    await region("散点图").getByRole("button", { name: "显示脚本 · 散点图" }).click()
-    assert.deepEqual(await editor.getByLabel("目标字段").locator("option").allTextContents(), ["amount"])
-    await checkRow('row => "user_id" in row ? -1 : row.payment_id + row.amount', ["601", "902", "9003", "504", "1005"])
-
-    await plot("horizontalBar").getByRole("button", { name: "显示脚本 · 条形图" }).click()
-    assert.deepEqual(await editor.getByLabel("目标字段").locator("option").allTextContents(), ["attempts", "state"])
-    await checkRow('row => row.state === "PAID" ? row.total / row.attempts : -row.total', ["750", "-9000"])
+    await checkRow(proposals.scatter, ["payment_id", "amount"], ["601", "902", "9003", "504", "1005"])
+    await checkRow(proposals.horizontal, ["state", "attempts"], ["750", "-9000"])
+    await button(page, "收起 AI").click()
 
     await page.setViewportSize({ width: 375, height: 740 })
     await page.waitForFunction(() => document.documentElement.scrollWidth <= window.innerWidth)
@@ -191,5 +181,5 @@ export default async function chartTypes(page, origin) {
     const after = await (await page.request.get(workspace)).json()
     assert.equal(after.revision, saved.revision)
     assert.deepEqual(after.document, saved.document)
-    assert.equal((await (await page.request.get(origin + "/test-info")).json()).generationRequests, 0)
+    assert.equal((await (await page.request.get(origin + "/test-info")).json()).generationRequests, 4)
 }

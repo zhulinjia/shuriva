@@ -1,15 +1,12 @@
 import { createContext, useContext, Fragment, useState, type ReactNode } from "react"
 import { displayField } from "../shared/query-description"
-import { formattedValue } from "../shared/scalar"
-import { colorAt, type Chart, type Metric, type Slot } from "./series"
+import { axisLabel, colorAt, type Chart, type Metric, type Slot } from "./series"
 import type { PlotProps } from "./series-plot"
 import { extent, navigatePoint, portions, sector } from "./special-geometry"
 
 const PointAction = createContext<PlotProps["selectPoint"]>(undefined)
 
 type Single = { component: Chart; slots: Slot[]; metric: Metric }
-const percentage = new Intl.NumberFormat("zh-CN", { style: "percent", maximumFractionDigits: 2 })
-const compact = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumSignificantDigits: 4 })
 
 function Inspection({ component, count, columns = 1, describe, children }: {
     component: Chart; count: number; columns?: number; describe: (index: number) => string; children: (index: number) => ReactNode
@@ -56,7 +53,7 @@ function Circular({ component, slots, metric, partial }: Single & { partial: boo
     const share = (index: number) => {
         const fraction = slices[index]!.fraction
         if (fraction == null) return "—"
-        return fraction > 0 && fraction < 0.0001 ? "<0.01%" : percentage.format(fraction)
+        return String(fraction)
     }
     return <>
         <Inspection component={component} count={slots.length}
@@ -124,7 +121,6 @@ function Scatter({ component, slots, metric }: Single) {
     const horizontal = extent(points.map((item) => item.x))
     const vertical = extent(points.map((item) => item.y))
     const axis = displayField(component.xField, component.fieldLabels)
-    const tick = (value: number, format: Metric["format"]) => format ? formattedValue(value, format) : compact.format(value)
     return <>
         <Inspection component={component} count={points.length} describe={(i) => {
             const { slot } = points[i]!
@@ -134,11 +130,11 @@ function Scatter({ component, slots, metric }: Single) {
                 <div className="relative h-48 border-b border-l">
                     {horizontal.ticks.map((value, i) => <div key={i} className="absolute inset-y-0 border-l border-dashed"
                         style={{ left: horizontal.position(value) * 100 + "%" }}>
-                        <span className="absolute top-full mt-1 w-16 -translate-x-1/2 truncate text-center">{tick(value, component.xFormat)}</span>
+                        <span className="absolute top-full mt-1 w-16 -translate-x-1/2 truncate text-center">{axisLabel(component, slots, undefined, value)}</span>
                     </div>)}
                     {vertical.ticks.map((value, i) => <div key={i} className="absolute inset-x-0 border-t border-dashed"
                         style={{ bottom: vertical.position(value) * 100 + "%" }}>
-                        <span className="absolute right-full mr-2 w-16 -translate-y-1/2 truncate text-right">{tick(value, metric.format)}</span>
+                        <span className="absolute right-full mr-2 w-16 -translate-y-1/2 truncate text-right">{axisLabel(component, slots, metric, value)}</span>
                     </div>)}
                     <svg className="absolute inset-0 size-full overflow-visible" fill="var(--chart-1)">
                         {points.map(({ x, y }, i) => <circle key={i} data-plot-point={i}
@@ -160,7 +156,6 @@ function Heatmap({ component, slots, metrics }: PlotProps) {
         const value = slot.values[m.index]
         return value == null ? [] : [value]
     })))
-    const format = metrics[0]!.format
     const columns = slots.length
     return <Inspection component={component} count={columns * metrics.length} columns={columns} describe={(i) => {
         const slot = slots[i % columns]!
@@ -185,17 +180,17 @@ function Heatmap({ component, slots, metrics }: PlotProps) {
                                     (active === index ? "outline-2 -outline-offset-2 outline-chart-2 " : "") +
                                     (value == null ? "bg-muted text-muted-foreground" : intensity > 0.62 ? "text-white" : "")}>
                                 <span className="absolute inset-0 -z-10 bg-chart-1" style={{ opacity: intensity }} />
-                                {value == null ? "—" : slot.originals[metric.index]}
+                                {slot.originals[metric.index]}
                             </span>
                         })}
                     </Fragment>)}
                 </div>
             </div>
             <div className="flex flex-wrap items-center gap-1 text-caption text-muted-foreground wrap-anywhere">
-                {formattedValue(scale.min, format)}
+                {axisLabel(component, slots, metrics[0], scale.min)}
                 {[0.12, 0.34, 0.56, 0.78, 1].map((opacity) =>
                     <span key={opacity} className="h-2 w-4 rounded-xs bg-chart-1" style={{ opacity }} />)}
-                {formattedValue(scale.max, format)}
+                {axisLabel(component, slots, metrics[0], scale.max)}
             </div>
         </>}
     </Inspection>

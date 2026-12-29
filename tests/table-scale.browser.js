@@ -25,7 +25,7 @@ export default async function tableScale(page, origin) {
             components: [
                 { id: "list", type: "table", title: "宽表", queryId: "wide",
                     columns: [
-                        { field: "id", pin: "left", width: 96 }, { field: "stamp", format: "datetime", width: 240 },
+                        { field: "id", pin: "left", width: 96 }, { field: "stamp", width: 240 },
                         { field: "field_0", group: "初始读数", width: 120 }, { field: "field_1", group: "初始读数", width: 180 },
                         { field: "field_97", pin: "right", width: 136 },
                     ] },

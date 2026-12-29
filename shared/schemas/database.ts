@@ -1,4 +1,4 @@
-import { sqlParameterSchema, outputAnnotationsSchema, workspaceRowKeySchema } from "./workspace-query.js"
+import { SQL_TEXT_LIMIT, sqlParameterSchema, outputAnnotationsSchema, workspaceRowKeySchema } from "./workspace-query.js"
 import { z } from "zod"
 import { uuidSchema } from "./identifiers.js"
 import { identifier } from "./table-query.js"
@@ -8,7 +8,7 @@ const scalar = z.union([z.string().max(4000), z.number().finite(), z.boolean(), 
 export const databaseOperation = z.enum(["insert", "update", "delete"])
 export const sqlInputSchema = z.strictObject({
     datasourceId: uuidSchema,
-    sql: z.string().trim().min(1).max(8192),
+    sql: z.string().trim().min(1).max(SQL_TEXT_LIMIT),
     workspace: z.strictObject({ id: uuidSchema, revision: z.number().int().positive() }).optional(),
 })
 export const inspectSqlSchema = sqlInputSchema.extend({ parameters: sqlParameterSchema.optional() })

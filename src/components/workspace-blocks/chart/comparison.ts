@@ -4,7 +4,7 @@ import type { CalendarBounds } from "../../../../shared/schemas/time-range.js"
 import type { ChartQueryParams } from "../../../../shared/schemas/workspace-query.js"
 import { bucket, displayedRequest, coveredPeriod, preciseWindow, type CalendarWindow, type ChartViewTime } from "./calendar.js"
 import { colorAt, type Chart, type Plot, type Slot } from "./series.js"
-import { exact, type AnalysisPlot } from "./analysis.js"
+import { amount, exact, type AnalysisPlot } from "./analysis.js"
 
 type Mode = "previous" | "year"
 const label = { previous: "上期", year: "上年同期" }
@@ -42,13 +42,11 @@ export function growth(current: Slot, previous: Slot) {
     const old = b.units * 10n ** BigInt(scale - b.scale)
     const difference = a.units * 10n ** BigInt(scale - a.scale) - old
     const denominator = old < 0n ? -old : old
-    const hundredths = ((difference < 0n ? -difference : difference) * 10000n + denominator / 2n) / denominator
-    const prefix = !hundredths ? "" : difference > 0n ? "+" : "-"
-    return prefix + hundredths / 100n + "." + String(hundredths % 100n).padStart(2, "0") + "%"
+    return amount(difference, 0, denominator, denominator.toString().length + 20)
 }
 
 export function comparePeriod(base: AnalysisPlot, chart: Chart, result: ComparisonResult | undefined, partial: boolean): AnalysisPlot {
-    if (!chart.analysis?.comparison || chart.transforms?.length) return base
+    if (!chart.analysis?.comparison) return base
     const { plan, matches, plot, message } = result ?? {}
     const note = (text: string) => ({ ...base, note: [base.note, text].filter(Boolean).join(" ") })
     if (partial || plot?.warning || base.warning || plot?.message || base.message) return note("时间序列不完整，已暂停对比。")
@@ -59,7 +57,7 @@ export function comparePeriod(base: AnalysisPlot, chart: Chart, result: Comparis
     const name = label[chart.analysis.comparison]
     const periods = matches && new Map(matches.map(match => [match.key, match.period]))
     const index = base.metrics.length
-    const metric = { field: chart.yField, index, name, color: colorAt(index), mark: "line" as const, format: chart.valueFormat }
+    const metric = { field: chart.yField, index, name, color: colorAt(index), mark: "line" as const }
     const byKey = new Map(plot.slots.map((slot) => [slot.key, slot]))
     const slots = base.slots.map((slot) => {
         const leap = plan?.mode === "year" && (plan.other.unit === "day" || isClockUnit(plan.other.unit)) &&
@@ -67,15 +65,18 @@ export function comparePeriod(base: AnalysisPlot, chart: Chart, result: Comparis
         // Precise baselines are returned under current keys. A missing match cannot inherit an unrelated point.
         const key = !slot.key || leap ? undefined : plan ? bucket(plan.shift(slot.key), plan.other.unit)
             : periods?.has(slot.key) ? slot.key : undefined
-        const period = key ? plan ? coveredPeriod(key, plan.other) : periods?.get(key) ?? "" : ""
+        const calendarSpan = key ? plan ? coveredPeriod(key, plan.other) : periods?.get(key) ?? "" : ""
         const prior = key ? byKey.get(key) : undefined
+        const period = chart.transforms?.some(binding => binding.target === chart.xField) ? prior?.label ?? "" : calendarSpan
         const measured = slot.indices[0] !== undefined && prior?.indices[0] !== undefined
         const change = leap ? "闰日没有对应日期" : !key ? "无对应时段" : measured && prior ? growth(slot, prior) : "数据不完整"
         const baseline = { period, label: name,
             value: prior?.originals[0] ?? "无记录", change }
         const notes = [...(slot.notes ?? []), "较" + name + " " + change]
+        if (prior && period) notes.push(name + "时段 · " + period)
+        if (prior?.indices[0] === undefined && prior?.values[0] === 0) notes.push(name + " · 按设置补零")
         return { ...slot, notes, baseline, indices: [...slot.indices, undefined], values: [...slot.values, prior?.values[0] ?? null],
-            originals: [...slot.originals, prior ? prior.originals[0]! + "（" + baseline.period + "）" : "无记录"] }
+            originals: [...slot.originals, baseline.value] }
     })
     return { ...base, slots, metrics: [...base.metrics, metric] }
 }

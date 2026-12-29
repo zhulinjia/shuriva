@@ -63,7 +63,7 @@ function restoreCaptions(node: unknown, previous: unknown, dates: Set<string>) {
 }
 
 // A projected marker alone is never executable. Resolve it only for a
-// planned copy or view. The resulting query and chart must pass matchesPlan.
+// planned copy or view. The restored bounds remain tied to the source binding.
 export function restoreViewRanges(current: WorkspaceDocument, candidate: Proposal["candidate"], plan: EditPlan) {
     const views = plan.actions.filter(a => a.kind === "copy" || a.kind === "addView")
     if (!views.length || !Array.isArray(candidate.operations)) return candidate

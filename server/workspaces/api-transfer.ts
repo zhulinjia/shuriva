@@ -63,9 +63,10 @@ export class ApiTransfers {
     private transferFields(item: RecordComponent, query: WorkspaceQuery, table: TableInfo,
         engine: DatasourceEngine, access: SourceAccess | undefined) {
         const visible = query.fields.filter(field => {
+            if (item.transforms?.some(script => script.target === field)) return false
             if (Object.hasOwn(Object.prototype, field) || field === "prototype") return false
             if (item.type === "detail") return !item.sections || item.sections.some(s => s.fields.some(f => f.field === field))
-            return !item.columns?.some(column => column.field === field && (column.hidden || column.displayPlan))
+            return !item.columns?.some(column => column.field === field && column.hidden)
         })
         const types = new Map<string, FieldType>()
         let identity: string | undefined
@@ -119,7 +120,7 @@ export class ApiTransfers {
         const access = effectiveAccess(schema.preferences.access, schema.tables)
         validateWorkspaceComponentBinding(component, new Map([[id, {
             engine: source.engine, tables: schema.tables, primaryKeyTables: schema.tables, access,
-        }]]), "stored")
+        }]]))
         const { identity, types } = this.transferFields(item, query, table, source.engine, access)
         const metadata = schema.preferences.revision
         const destination = target.preferences.revision

@@ -3,13 +3,12 @@ import { describeLayoutChange } from "@shared/workspace-layout"
 import { reviewColumns, losesTableSettings } from "./table-edit-review"
 import { recordFormChanges } from "./record-form-review"
 import { recordLayoutChanges } from "./record-layout-review"
-import { displayEdit } from "./display-feedback"
 import type { ActionBinding } from "@shared/schemas/action-binding"
+import { exportOperation, noteOperation, refundOperation, refundConfirmationLabel } from "@shared/action-operations"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspace"
 import type { TaskProgress } from "@shared/schemas/task-progress"
 import { countDraftChanges } from "./count-draft-changes"
 import { describePeriod, rangeLabel } from "@shared/calendar-days"
-import { statisticDraftChanges } from "./statistic-draft-changes"
 import { describeChart, describeFilters, describeGrouping, describeRowsFrom } from "@/components/workspace-blocks/shared/query-description"
 
 export type EditReview = { changes: string[]; apply: () => void; description?: string; progress?: TaskProgress }
@@ -26,9 +25,9 @@ export function leavesSubview(before: WorkspaceDocument, after: WorkspaceDocumen
 }
 
 const operationDetails = {
-    "support.note.update": { label: "写入操作「修改客服备注」", summary: "每次仅可确认修改一条记录。" },
-    "file.export": { label: "导出操作「导出当前页」", summary: "每次导出都需要确认，CSV 文件仅含当前页获准的字段。" },
-    "refund.request": { label: "业务操作「申请退款（沙箱）」", summary: "每次提交都需要确认。沙箱只受理单条申请，不会发生真实退款。" },
+    [noteOperation.id]: { label: `写入操作「${noteOperation.label}」`, summary: "每次仅可确认修改一条记录。" },
+    [exportOperation.id]: { label: `导出操作「${exportOperation.label}」`, summary: "每次导出都需要确认，CSV 文件仅含当前页获准的字段。" },
+    [refundOperation.id]: { label: `业务操作「${refundConfirmationLabel}」`, summary: "每次提交都需要确认。沙箱只受理单条申请，不会发生真实退款。" },
 } satisfies Record<ActionBinding["operation"], { label: string; summary: string }>
 
 function actionBindings(document: WorkspaceDocument) {
@@ -50,7 +49,7 @@ function reviewActionBindings(before: WorkspaceDocument, after: WorkspaceDocumen
     function describe({ action, query, controls, period }: (typeof current)[number], document: WorkspaceDocument) {
         const table = document.components.find((component) => component.id === action.trigger.componentId)
         const title = table?.type === "table" ? table.title : action.trigger.componentId
-        const scope = action.operation === "file.export" ? "按当前页导出" : `按 ${action.keyField} 定位`
+        const scope = "keyField" in action ? `按 ${action.keyField} 定位` : "按当前页导出"
         const filters = controls?.length ? `，筛选控件「${controls.map(describeControl).join("、")}」` : ""
         const time = period ? `，统计时段「${describePeriod(period)}」` : ""
         return `表格「${title}」，${scope}，${describeBinding(query, names)}${filters}${time}`
@@ -79,7 +78,7 @@ function reviewActionBindings(before: WorkspaceDocument, after: WorkspaceDocumen
 export function requiresBindingReview(before: WorkspaceDocument, after: WorkspaceDocument) {
     if (changedRecordForms(before, after).length) return true
     if (recordLayoutChanges(before, after).length) return true
-    if (losesTableSettings(before, after) && displayEdit(before, after)?.action !== "remove") return true
+    if (losesTableSettings(before, after)) return true
     if (JSON.stringify(actionBindings(before)) !== JSON.stringify(actionBindings(after))) return true
     return before.components.some((item) => {
         if (!("rowsFrom" in item) || !item.rowsFrom) return false
@@ -192,7 +191,6 @@ function reviewStatistics(original: ReviewedComponent, next: ReviewedComponent) 
         changes.push(`「${original.title}」的指标字段从 ${original.field} 改为 ${next.field}`)
     }
     if ((original.type === "metric" || original.type === "chart") && original.type === next.type) {
-        changes.push(...statisticDraftChanges(original, next))
         if (original.type === "chart" && next.type === "chart" && describeChart(original) !== describeChart(next)) {
             changes.push(`「${original.title}」从「${describeChart(original)}」改为「${describeChart(next)}」`)
         } else if (JSON.stringify(original.fieldLabels) !== JSON.stringify(next.fieldLabels)) {

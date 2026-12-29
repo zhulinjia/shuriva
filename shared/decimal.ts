@@ -10,3 +10,14 @@ export function decimal(value: unknown) {
     if (Math.abs(scale) > 324) return
     return { units: BigInt(sign + whole + fraction), scale }
 }
+
+const power = (exponent: number) => 10n ** BigInt(exponent)
+
+export function compareNumbers(a: unknown, b: unknown) {
+    const left = decimal(a)
+    const right = decimal(b)
+    if (!left || !right) return
+    const scale = Math.max(left.scale, right.scale)
+    const diff = left.units * power(scale - left.scale) - right.units * power(scale - right.scale)
+    return diff > 0n ? 1 : diff < 0n ? -1 : 0
+}

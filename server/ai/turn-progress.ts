@@ -1,14 +1,17 @@
+import type { Turn, Progress, Call } from "./turn-state.js"
 import { createHash } from "node:crypto"
 import type { WorkspaceToolResult } from "./tools/types.js"
+import { modelToolSchema } from "../../shared/schemas/assistant-trace.js"
 
 type Rejection = Extract<WorkspaceToolResult<unknown>, { ok: false }>
 
 // Object key order is immaterial. Preserve array order, literals, SQL and bindings.
 // Never persist these keys or export them to the model, logs or browser.
-export function attemptKey(input: unknown) {
+function fingerprint(input: unknown, exact = false) {
     const hash = createHash("sha256")
+    let complete = true
     const visit = (value: unknown, depth = 0): void => {
-        if (depth > 64) { hash.update("depth_limit"); return }
+        if (depth > 64) { complete = false; hash.update("depth_limit"); return }
         if (!value || typeof value !== "object") {
             hash.update(JSON.stringify(value) ?? "undefined")
         } else if (Array.isArray(value)) {
@@ -26,7 +29,38 @@ export function attemptKey(input: unknown) {
         }
     }
     visit(input)
-    return hash.digest("hex")
+    return complete || !exact ? hash.digest("hex") : undefined
+}
+
+export function attemptKey(input: unknown) {
+    return fingerprint(input)!
+}
+
+// The public batch diagnostic truncates long catalogs. Compare the full
+// combination locally, ignoring order, arguments and provider call IDs.
+export function batchAttempt(names: readonly string[]) {
+    return attemptKey(names.map(name => modelToolSchema.safeParse(name).data ?? "unknown_tool").sort())
+}
+
+// The same submission is only equivalent under the same validation inputs.
+// Exact reuse includes the call. Trend detection uses only the rejected fields.
+export function failureContext(turn: Turn, progress: Progress, step: Call) {
+    const bindings = progress.reads.dependencies(step)
+    if (step.tool !== "propose_workspace") return [progress.editPlan, bindings]
+    return [progress.editPlan, bindings, turn.delivery, turn.targets, step.stage,
+        turn.checkpoint?.ref, turn.checkpoint?.stage, turn.targetId, turn.candidates.remainingPlan]
+}
+
+// A failed preflight, an interrupted probe or an unclassified upstream failure
+// is not evidence that another attempt will fail. Only reuse local diagnostics.
+function reusable(failure: Rejection) {
+    if (failure.code !== "invalid_input" && failure.code !== "invalid_draft") return false
+    if (failure.issues?.length) return failure.issues.every(issue =>
+        !issue.targetBlocked && issue.code !== "unconfirmed_query_value" && issue.diagnostic?.stage !== "prepare" &&
+        issue.diagnostic?.code !== "unavailable_dependency")
+    return failure.validation?.length && failure.validation.every(issue =>
+        (issue.stage === "contract" || issue.stage === "analysis" || issue.stage === "binding") &&
+        issue.code !== "unavailable_dependency")
 }
 
 // An unrelated lookup can advance exploration without repairing a known
@@ -35,7 +69,6 @@ export class TurnProgress {
     readonly #attempts = new Map<string, number>()
     readonly #rejections = new Map<string, Rejection>()
     #repeats = 0
-    #proposal?: { key: string; repeats: number }
     readonly #limit: number
 
     constructor(limit: number) { this.#limit = limit }
@@ -44,19 +77,18 @@ export class TurnProgress {
 
     get lastChanceToAdvance() { return this.#stalled(this.#repeats + 1) }
 
-    // A proposal has a separate identity. Looking up other metadata doesn't
-    // repair its binding. Only a different proposal key restarts this count.
-    proposalStalled(key: string) {
-        const repeats = this.#proposal?.key === key ? this.#proposal.repeats + 1 : 0
-        this.#proposal = { key, repeats }
-        return this.#stalled(repeats)
-    }
-
     attempt(input: unknown, outcome: unknown, evidence?: unknown) {
         const key = attemptKey([input, outcome, evidence])
         const previous = this.#attempts.get(key) ?? 0
         this.#attempts.set(key, previous + 1)
         if (previous) return this.duplicate() && !this.#stalled(previous)
+        this.advanced()
+        return true
+    }
+
+    // Both explicit recall and an implicit cache hit advance once per restored page.
+    read(advanced: boolean) {
+        if (!advanced) return this.duplicate()
         this.advanced()
         return true
     }
@@ -71,6 +103,15 @@ export class TurnProgress {
         this.#rejections.clear()
     }
 
-    remember(input: unknown, failure: Rejection) { this.#rejections.set(attemptKey(input), failure) }
-    previous(input: unknown) { return this.#rejections.get(attemptKey(input)) }
+    remember(input: unknown, failure: Rejection) {
+        if (!reusable(failure)) return
+        const key = fingerprint(input, true)
+        if (key) this.#rejections.set(key, failure)
+    }
+
+    previous(input: unknown) {
+        if (!this.#rejections.size) return
+        const key = fingerprint(input, true)
+        return key ? this.#rejections.get(key) : undefined
+    }
 }

@@ -1,37 +1,36 @@
 import { transformLimits as limits, transformSourceSchema } from "@shared/schemas/browser-transform"
 import { TRANSFORM_TTL_MS } from "@shared/schemas/transform-access"
-import { failure, inputSize, measure, validJob, validReply, type SandboxJob, type SandboxReply } from "./protocol.js"
+import type { TransformValue } from "@shared/transform-result"
+import {
+    failure, inputSize, outputSize, validJob, validReply, workerBatches, workerRunMs, workerStartMs,
+    type SandboxJob, type SandboxReply,
+} from "./protocol.js"
 import { TransformSafeMode } from "./safe-mode.js"
 
 type Runner = (job: SandboxJob, signal: AbortSignal) => Promise<SandboxReply>
 type Options = { key: string; batch: string; signal: AbortSignal; explicit?: boolean }
-type Task = Options & {
-    job: SandboxJob
-    size: number
-    controller: AbortController
-    finish: (result: SandboxReply) => void
-}
-type Round = { remaining: number; bytes: number; last: number }
-const viewBytes = 4 * 1024 * 1024
+type Execute = (job: SandboxJob, options: Options) => Promise<SandboxReply>
+type Task = { key: string; controller: AbortController; start: () => Promise<void> }
 
-// Different reads for a view can settle together. Retries use their original allowance
-// even after the queue drains, including when a previous attempt was cancelled.
-class RoundBudget {
-    #reads = new Map<string, { round: Round; expires: number }>()
-    #recent?: Round
+// A cancelled invocation still consumed CPU. Charge only retries of that
+// target on that read, never unrelated bindings or time spent waiting.
+const attemptMs = workerStartMs + workerRunMs
+class InterruptedRuns {
+    #spent = new Map<string, { expires: number; elapsed: number }>()
 
-    claim(batch: string, now: number) {
-        for (const [id, entry] of this.#reads) {
-            if (now >= entry.expires) this.#reads.delete(id)
+    claim(key: string, batch: string, now: number) {
+        for (const [id, entry] of this.#spent) {
+            if (now >= entry.expires) this.#spent.delete(id)
         }
-        const existing = this.#reads.get(batch)
-        if (existing) return existing.round
-        if (this.#reads.size >= 256) return
-        if (!this.#recent || now - this.#recent.last > 1_000) {
-            this.#recent = { remaining: 2_000, bytes: viewBytes, last: now }
+        const id = JSON.stringify([key, batch])
+        const entry = this.#spent.get(id) ?? { expires: now + TRANSFORM_TTL_MS, elapsed: 0 }
+        return {
+            remaining: attemptMs - entry.elapsed,
+            interrupt: (elapsed: number) => {
+                entry.elapsed += elapsed
+                this.#spent.set(id, entry)
+            },
         }
-        this.#reads.set(batch, { round: this.#recent, expires: now + TRANSFORM_TTL_MS })
-        return this.#recent
     }
 }
 
@@ -39,8 +38,8 @@ export class TransformScheduler {
     readonly #runner: Runner
     readonly #safety: TransformSafeMode
     readonly #now: () => number
-    readonly #budget = new RoundBudget()
-    readonly #queue: Task[] = []
+    readonly #interruptions = new InterruptedRuns()
+    readonly #queue = new Map<string, Task>()
     #active?: Task
 
     constructor(runner: Runner, safety = new TransformSafeMode(), now = () => performance.now()) {
@@ -57,102 +56,135 @@ export class TransformScheduler {
         this.#cancel(key)
     }
 
-    stop() { this.#cancel() }
-
-    #cancel(key?: string) {
-        if (this.#active && (key === undefined || this.#active.key === key)) this.#active.controller.abort()
-        for (const task of [...this.#queue]) {
-            if (key === undefined || task.key === key) task.controller.abort()
-        }
+    stop() {
+        this.#active?.controller.abort()
+        for (const task of this.#queue.values()) task.controller.abort()
     }
 
-    async run(job: SandboxJob, options: Options): Promise<SandboxReply> {
-        const { signal, key, batch, explicit } = options
-        if (signal.aborted) return failure("cancelled")
-        if (!key || !batch) return failure("contract_invalid")
+    #cancel(key: string) {
+        if (this.#active?.key === key) this.#active.controller.abort()
+        this.#queue.get(key)?.controller.abort()
+    }
+
+    // The page and trial flows enqueue a reference to a read. They do not
+    // request a lease or materialize the projection until they own the slot.
+    schedule<T>(key: string, signal: AbortSignal,
+        action: (signal: AbortSignal, execute: Execute) => Promise<T>): Promise<T | undefined> {
+        if (signal.aborted) return Promise.resolve(undefined)
         this.#cancel(key)
-        if (!explicit && this.paused(key)) return failure("unavailable")
-        const pending = this.#active && !this.#active.controller.signal.aborted ? [this.#active, ...this.#queue] : this.#queue
-        if (pending.length >= limits.sources) return failure("limit")
-        if (!validJob(job)) return failure("contract_invalid")
-        const size = inputSize(job.inputs)
-        if (!transformSourceSchema.safeParse(job.source).success || size > limits.inputBytes ||
-            pending.reduce((sum, task) => sum + task.size, size) > viewBytes) return failure("limit")
-        let copy: SandboxJob
-        try {
-            copy = structuredClone(job)
-        } catch {
-            return failure("contract_invalid")
-        }
         const controller = new AbortController()
-        return new Promise((resolve) => {
-            const finish = (reply: SandboxReply) => {
-                signal.removeEventListener("abort", abort)
-                controller.signal.removeEventListener("abort", cancel)
-                resolve(controller.signal.aborted ? failure("cancelled") : reply)
-            }
-            const task = { key, batch, signal, explicit, job: copy, size, controller, finish }
+        return new Promise((resolve, reject) => {
             const abort = () => controller.abort()
-            const cancel = () => {
-                const index = this.#queue.indexOf(task)
-                if (index !== -1) {
-                    this.#queue.splice(index, 1)
-                    finish(failure("cancelled"))
+            const cancelled = () => {
+                if (!this.#queue.delete(key)) return
+                signal.removeEventListener("abort", abort)
+                resolve(undefined)
+            }
+            const start = async () => {
+                controller.signal.removeEventListener("abort", cancelled)
+                try {
+                    const result = await action(controller.signal, (job, options) => {
+                        task.key = options.key
+                        return this.#execute(job, options, controller)
+                    })
+                    resolve(controller.signal.aborted ? undefined : result)
+                } catch (error) {
+                    if (controller.signal.aborted) resolve(undefined)
+                    else reject(error)
+                } finally {
+                    signal.removeEventListener("abort", abort)
                 }
             }
+            const task = { key, controller, start }
             signal.addEventListener("abort", abort, { once: true })
-            controller.signal.addEventListener("abort", cancel, { once: true })
-            this.#queue.push(task)
+            controller.signal.addEventListener("abort", cancelled, { once: true })
+            this.#queue.set(key, task)
             void this.#drain()
         })
     }
 
-    // One target at a time. runSandbox owns up to two workers for the active target.
     async #drain() {
         if (this.#active) return
-        while ((this.#active = this.#queue.shift())) {
-            const task = this.#active
-            const { key, batch, controller, explicit, job } = task
-            const round = this.#budget.claim(batch, this.#now())
-            const maximum = Math.min(limits.outputBytes, job.inputs.length * (4 + (job.output === "text" ? limits.textBytes : 24)))
-            if (!round || round.remaining <= 0 || task.size + maximum > round.bytes) {
-                task.finish(failure("limit"))
-                continue
-            }
-            const result = await this.#safety.run(key, controller, !!explicit, () => this.#execute(task, round))
-                .catch(() => failure("unavailable"))
-            task.finish(result)
+        for (const [key, next] of this.#queue) {
+            this.#active = next
+            this.#queue.delete(key)
+            await next.start()
+            this.#active = undefined
         }
     }
 
-    async #execute(task: Task, round: Round): Promise<SandboxReply> {
-        const { job, controller } = task
+    // Direct callers own a mutable job. Snapshot it before yielding.
+    async run(job: SandboxJob, options: Options): Promise<SandboxReply> {
+        if (options.signal.aborted) return failure("cancelled")
+        if (!options.key || !options.batch || !validJob(job, true)) return failure("contract_invalid")
+        if (!transformSourceSchema.safeParse(job.source).success) return failure("limit")
+        let copy: SandboxJob
+        try { copy = structuredClone(job) } catch { return failure("contract_invalid") }
+        const reply = await this.schedule(options.key, options.signal, (_, execute) => execute(copy, options))
+        return reply ?? failure("cancelled")
+    }
+
+    async #execute(job: SandboxJob, options: Options, controller: AbortController): Promise<SandboxReply> {
+        const { key, batch, explicit, signal } = options
+        if (signal.aborted || controller.signal.aborted) return failure("cancelled")
+        if (!key || !batch || !validJob(job, true)) return failure("contract_invalid")
+        if (!transformSourceSchema.safeParse(job.source).success) return failure("limit")
+        // Expiring one read may stop this invocation. It must not permanently
+        // pause a healthy script, or be confused with a superseding render.
+        if (this.#interruptions.claim(key, batch, this.#now()).remaining <= 0) return failure("limit")
+        const runController = new AbortController()
+        const abort = () => runController.abort()
+        const lifetime = AbortSignal.any([signal, controller.signal])
+        lifetime.addEventListener("abort", abort, { once: true })
+        try {
+            const run = () => this.#batches(job, key, batch, runController.signal)
+            if (job.checkOnly) return await run()
+            return await this.#safety.run(key, runController, !!explicit, run)
+        } finally {
+            lifetime.removeEventListener("abort", abort)
+        }
+    }
+
+    async #batches(job: SandboxJob, key: string, batch: string, signal: AbortSignal): Promise<SandboxReply> {
+        const values: TransformValue[] = []
+        let remaining = limits.outputBytes - 1
+        for (const part of workerBatches(job)) {
+            if (signal.aborted) return failure("cancelled")
+            if (inputSize(part.inputs) > limits.inputBytes) return failure("limit")
+            const reply = await this.#invoke(part, key, batch, signal)
+            if (!reply.ok) return reply
+            for (const value of reply.values) {
+                remaining -= outputSize(value)
+                if (remaining < 0) return failure("limit")
+                values.push(value)
+            }
+        }
+        return { ok: true, values }
+    }
+
+    async #invoke(job: SandboxJob, key: string, batch: string, cancelled: AbortSignal): Promise<SandboxReply> {
         const start = this.#now()
-        round.bytes -= task.size
+        const budget = this.#interruptions.claim(key, batch, start)
+        if (budget.remaining <= 0) return failure("limit")
         const timer = new AbortController()
-        const signal = AbortSignal.any([controller.signal, timer.signal])
-        const timeout = setTimeout(() => timer.abort(), round.remaining)
-        let interrupt: () => void
+        const signal = AbortSignal.any([cancelled, timer.signal])
+        const timeout = setTimeout(() => timer.abort(), budget.remaining)
+        let interrupt!: () => void
         const interrupted = new Promise<SandboxReply>((resolve) => {
-            interrupt = () => resolve(failure(controller.signal.aborted ? "cancelled" : "limit"))
+            interrupt = () => resolve(failure(cancelled.aborted ? "cancelled" : "limit"))
             signal.addEventListener("abort", interrupt, { once: true })
         })
         try {
             const result = await Promise.race([this.#runner(job, signal), interrupted])
-            if (controller.signal.aborted) return failure("cancelled")
-            if (timer.signal.aborted || this.#now() - start >= round.remaining) return failure("limit")
-            const reply = validReply(result, job)
-            if (reply.ok) {
-                for (const value of reply.values) round.bytes -= 4 + measure(value, limits.textBytes)
-            }
-            return reply
+            if (cancelled.aborted) return failure("cancelled")
+            if (timer.signal.aborted || this.#now() - start >= budget.remaining) return failure("limit")
+            return validReply(result, job)
         } catch {
             return failure("unavailable")
         } finally {
             clearTimeout(timeout)
-            signal.removeEventListener("abort", interrupt!)
-            round.last = this.#now()
-            round.remaining -= round.last - start
+            signal.removeEventListener("abort", interrupt)
+            if (cancelled.aborted) budget.interrupt(this.#now() - start)
         }
     }
 }

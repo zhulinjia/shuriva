@@ -9,8 +9,7 @@ import { useTableViewport } from "./use-table-viewport"
 import { largePageCells, useInitialRows } from "./use-initial-rows"
 import { recordKey } from "./record-key"
 import { renderTableValue } from "./cells/table-value"
-import { cellContent, type DisplayPage } from "./cells/display-page"
-import { rowHighlightClass } from "./cells/format-value"
+import { cellContent, decisionAt, type DisplayPage } from "./cells/display-page"
 import { groupHeaders, selectionWidth, tableGeometry, type ColumnPosition } from "./columns/geometry"
 import { cellStyles, position } from "./columns/cell-styles"
 import { ResizeHandle } from "./columns/resize-handle"
@@ -38,7 +37,6 @@ type TableProps = {
     transforms?: BlockConfig<"table">["transforms"]
     history?: boolean
     copyReady?: boolean
-    snapshotAt?: number
     pageKey?: string
     busy?: boolean
     retained?: boolean
@@ -136,33 +134,34 @@ const densityClasses = {
     relaxed: { padding: "py-3", placeholder: "h-[45px]" },
 }
 
-type RowOptions = Pick<TableProps, "columns" | "rows" | "rowKeyField" | "selectedKey" | "rowAction" |
-    "leadingCell" | "checked" | "snapshotAt" | "decisions" | "history" | "retained" | "transforms">
+type RowOptions = Pick<TableProps, "rows" | "rowKeyField" | "selectedKey" | "rowAction" |
+    "leadingCell" | "checked" | "decisions" | "history" | "retained" | "transforms">
 
 
 // The selection and action controls update independently of the data cells.
-const RowCells = memo(function RowCells({ row, styleRow, index, visible, decisions, history, styles, copy, snapshotAt }: {
+const RowCells = memo(function RowCells({ row, transforms, index, visible, decisions, history, styles, copy }: {
     row: WorkspaceQueryRow
-    styleRow: WorkspaceQueryRow
+    transforms: TableProps["transforms"]
     index: number
     visible: readonly Column[]
     decisions?: DisplayPage
     history?: boolean
-    snapshotAt?: number
     styles: ReturnType<typeof cellStyles>
     copy: boolean
 }) {
     const values = useMemo(() => visible.map(column => {
         const { field } = column
-        const content = cellContent(row, column, decisions?.get(field)?.[index])
+        const decision = decisionAt(decisions, field, index)
+        const content = !decision && transforms?.some(item => item.target === field)
+            ? { kind: "error" as const, message: undefined } : cellContent(row, column, decision)
         const value = content.kind === "error" ? (
             <span className="text-muted-foreground">{content.message ?? (history ? "不可预览" : "处理失败")}</span>
-        ) : content.kind === "text" ? content.value : renderTableValue(styleRow[field], column, styleRow, snapshotAt)
-        return { kind: content.kind, value }
-    }), [row, styleRow, index, visible, decisions, history, snapshotAt])
+        ) : renderTableValue(content.value, content.appearance)
+        return { kind: content.kind, value, title: content.kind === "text" ? content.value : undefined }
+    }), [row, transforms, index, visible, decisions, history])
 
     return visible.map(({ field }, colIndex) => {
-        const { kind, value } = values[colIndex]!
+        const { kind, value, title } = values[colIndex]!
         const copyable = copy && kind !== "error"
         return (
             <td
@@ -170,7 +169,7 @@ const RowCells = memo(function RowCells({ row, styleRow, index, visible, decisio
                 data-copy-column={copyable ? colIndex : undefined}
                 tabIndex={copy ? (index === 0 && colIndex === 0 ? 0 : -1) : undefined}
                 aria-keyshortcuts={copyable ? "Control+C Meta+C" : undefined}
-                title={copyable && kind === "inherit" ? "方向键移动，Ctrl / ⌘ + C 复制单元格" : undefined}
+                title={title}
                 className={styles[colIndex]!.className}
                 style={styles[colIndex]!.style}
             >
@@ -180,40 +179,29 @@ const RowCells = memo(function RowCells({ row, styleRow, index, visible, decisio
     })
 })
 
-function styleRecord(row: WorkspaceQueryRow, transforms: TableProps["transforms"]) {
-    if (!transforms?.length) return row
-    const record = { ...row }
-    for (const { target } of transforms) delete record[target]
-    return record
-}
-
 const selectionColumn = { width: selectionWidth }
 
 const WorkspaceRow = memo(function WorkspaceRow({
-    row, index, checked, highlighted, leadingCell, rowAction, actions, transforms, styles,
-    visible, cells, decisions, history, copy, snapshotAt,
-}: Pick<RowOptions, "snapshotAt" | "leadingCell" | "rowAction" | "transforms" | "decisions" | "history"> & {
+    row, index, checked, highlighted, leadingCell, rowAction, actions, transforms,
+    visible, cells, decisions, history, copy,
+}: Pick<RowOptions, "leadingCell" | "rowAction" | "transforms" | "decisions" | "history"> & {
     row: WorkspaceQueryRow
     index: number
     checked: boolean
     highlighted: boolean
-    styles?: readonly Column[]
     visible: readonly Column[]
     cells: ReturnType<typeof cellStyles>
     actions?: CSSProperties
     copy: boolean
 }) {
-    // Keep the original record for navigation and actions only. Conditions on
-    // other columns must see neither scripted text nor its original input.
-    const styleRow = styleRecord(row, transforms)
     return (
         <TableRow
-            className={`bg-card hover:bg-muted ${rowHighlightClass(styleRow, styles, snapshotAt)}`}
+            className="bg-card hover:bg-muted"
             data-state={highlighted ? "selected" : undefined}
         >
             {leadingCell && <TableCell style={selectionColumn} className="sticky left-0 z-1 bg-inherit p-0 text-center">{leadingCell(index, checked)}</TableCell>}
-            <RowCells row={row} styleRow={styleRow} index={index} visible={visible} styles={cells}
-                decisions={decisions} history={history} copy={copy} snapshotAt={snapshotAt} />
+            <RowCells row={row} transforms={transforms} index={index} visible={visible} styles={cells}
+                decisions={decisions} history={history} copy={copy} />
             {rowAction && (
                 <TableCell style={actions} className="border-l bg-inherit px-2 py-1.5 whitespace-normal wrap-anywhere [&>div]:flex-wrap">
                     {rowAction(row)}
@@ -224,7 +212,7 @@ const WorkspaceRow = memo(function WorkspaceRow({
 })
 
 const WorkspaceRows = memo(function WorkspaceRows({
-    columns, rows, rowKeyField, selectedKey, rowAction, leadingCell, checked, decisions, history, retained, transforms, snapshotAt,
+    rows, rowKeyField, selectedKey, rowAction, leadingCell, checked, decisions, history, retained, transforms,
     visible, slots, rowLayout, actions, density, copyColumns, write,
 }: RowOptions & {
     density: TableLayout["density"]
@@ -238,19 +226,18 @@ const WorkspaceRows = memo(function WorkspaceRows({
     const { padding, placeholder } = densityClasses[density]
     const { body, mounted } = useInitialRows(rows.length, visible.length, rowLayout)
     const cells = useMemo(() => cellStyles(visible, slots, padding, rowLayout), [visible, slots, padding, rowLayout])
-    const styles = transforms ? columns?.filter((column) => !transforms.some(({ target }) => column.field === target)) : columns
     return (
         <TableBody ref={body} aria-busy={mounted ? true : undefined} inert={retained}
             className={rows.length ? undefined : "after:table-row after:h-(--last-body-height)"} onKeyDown={copyColumns ? (event) =>
-            handleCellKey(event, rows, copyColumns, write, decisions, snapshotAt) : undefined}>
+            handleCellKey(event, rows, copyColumns, write, decisions) : undefined}>
             {rows.map((row, index) => {
                 const id = recordKey(row, rowKeyField)
                 const key = id !== undefined ? `record:${typeof id}:${id}` : `index:${index}`
                 if (mounted && !mounted.has(index)) return <tr key={key} aria-hidden data-pending-row className={placeholder} />
                 return <WorkspaceRow key={key} row={row} index={index} highlighted={selectedKey !== undefined && id === selectedKey}
                     checked={!!checked?.has(index)} leadingCell={leadingCell} rowAction={rowAction} actions={actions}
-                    transforms={transforms} styles={styles} visible={visible} cells={cells}
-                    decisions={decisions} history={history} copy={!!copyColumns} snapshotAt={snapshotAt} />
+                    transforms={transforms} visible={visible} cells={cells}
+                    decisions={decisions} history={history} copy={!!copyColumns} />
             })}
         </TableBody>
     )
@@ -288,8 +275,8 @@ export function WorkspaceTable(props: TableProps) {
                         {rowAction && <TableHead scope="col" style={actions} className="border-l bg-muted px-3">操作</TableHead>}
                     </TableRow>
                 </TableHeader>
-                <WorkspaceRows columns={columns} rows={props.rows} rowKeyField={props.rowKeyField} selectedKey={props.selectedKey}
-                    rowAction={rowAction} leadingCell={leadingCell} checked={props.checked} decisions={props.decisions} snapshotAt={props.snapshotAt}
+                <WorkspaceRows rows={props.rows} rowKeyField={props.rowKeyField} selectedKey={props.selectedKey}
+                    rowAction={rowAction} leadingCell={leadingCell} checked={props.checked} decisions={props.decisions}
                     history={history} retained={retained}
                     transforms={props.transforms} visible={visible} slots={slots} rowLayout={rowLayout} actions={actions}
                     density={layout?.density ?? "normal"} copyColumns={canCopy ? visible : undefined} write={write} />

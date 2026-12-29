@@ -11,13 +11,12 @@ export default async function chartSeries(page, origin) {
     }
     const count = { fn: "count", field: "payment_id", as: "attempts" }
     const sum = { fn: "sum", field: "amount", as: "total" }
-    const format = { format: "currency", scale: "cents", currency: "CNY" }
     const measures = {
         id: "measures", type: "chart", title: "支付申请", queryId: "daily", chartType: "bar",
         xField: "period", yField: "attempts", fieldLabels: [{ field: "attempts", label: "申请笔数" }],
         series: [
-            { field: "total", label: "申请总额", axis: "right", mark: "line", format },
-            { field: "largest", label: "最大单笔", axis: "right", mark: "area", format },
+            { field: "total", label: "申请总额", axis: "right", mark: "line" },
+            { field: "largest", label: "最大单笔", axis: "right", mark: "area" },
         ],
     }
     const states = {
@@ -90,17 +89,18 @@ export default async function chartSeries(page, origin) {
     const mark = await bars.first().boundingBox()
     assert.ok(boxes[0].x < mark.x && boxes[1].x > mark.x + mark.width)
     assert.doesNotMatch(boxes[0].text, /¥/)
-    assert.match(boxes[1].text, /¥/)
+    assert.doesNotMatch(boxes[1].text, /¥/)
+    assert.match(boxes[1].text, /[1-9]/)
     for (const legend of [attempts, total, largest, paid, failed]) await pressed(legend, true)
     await surface(mixed).focus()
     await tip(mixed).getByText(/2026-05-01/).waitFor()
     const first = await tip(mixed).innerText()
     assert.match(first, /申请笔数 · 3/)
-    assert.match(first, /申请总额 · ¥101\.00/)
-    assert.match(first, /最大单笔 · ¥90\.00/)
+    assert.match(first, /申请总额 · 10100/)
+    assert.match(first, /最大单笔 · 9000/)
     await surface(mixed).press("ArrowRight")
     await tip(mixed).getByText(/2026-05-02/).waitFor()
-    assert.match(await tip(mixed).innerText(), /申请总额 · ¥19\.00/)
+    assert.match(await tip(mixed).innerText(), /申请总额 · 1900/)
 
     await total.press("Enter")
     await pressed(total, false)

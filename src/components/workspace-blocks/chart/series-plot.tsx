@@ -1,14 +1,11 @@
 import { useEffect, useRef } from "react"
 import { Area, Bar, CartesianGrid, ComposedChart, Line, type DotItemDotProps, type LabelProps, ReferenceLine, usePlotArea, useXAxisTicks, useYAxisTicks, useYAxisScale, XAxis, YAxis } from "recharts"
 import { ChartContainer, ChartTooltip } from "@/components/ui/chart"
-import { formattedValue } from "../shared/scalar"
 import { displayField } from "../shared/query-description"
 import { denseBarPath } from "./chart-projection"
 import type { AnalysisLine } from "./analysis"
-import type { Chart, Metric, Slot } from "./series"
+import { axisLabel, type Chart, type Metric, type Slot } from "./series"
 
-const axisNumber = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumSignificantDigits: 4 })
-const shortLabel = (label: string) => label.length > 12 ? `${label.slice(0, 11)}…` : label
 
 // Keep dense bars in a single path during sidebar and grid resizing.
 function DenseBars({ slots, metric }: { slots: Slot[]; metric: Metric }) {
@@ -68,13 +65,15 @@ function ValueTag({ viewBox, index = 0, slots, metric, horizontal, widthHint }: 
     if (!area || !viewBox || !("x" in viewBox) || !slot || slot.values[metric.index] == null) return null
     const { x, y, height = 0, width = 0 } = viewBox
     if (x == null || y == null) return null
-    const stride = Math.ceil(slots.length * (horizontal ? 20 / area.height : widthHint / area.width))
+    // Clamping an end label inside the plot moves it up to half its width
+    // toward its neighbour. Reserve that space when choosing which tags fit.
+    const stride = Math.ceil(slots.length * (horizontal ? 20 / area.height : 1.5 * widthHint / area.width))
     if (index % Math.max(1, stride) !== 0 || widthHint > area.width) return null
     const left = horizontal ? x + width + 6 : x + width / 2
     const pos = Math.max(area.x + widthHint / 2, Math.min(left, area.x + area.width - widthHint / 2))
     const top = horizontal ? y + height / 2 + 4 : y - 6
     return <text x={horizontal ? x + width + 6 : pos} y={top} className="recharts-label fill-foreground text-caption tabular-nums"
-        textAnchor={horizontal ? "start" : "middle"}>{formattedValue(slot.values[metric.index], metric.format)}</text>
+        textAnchor={horizontal ? "start" : "middle"}>{slot.originals[metric.index]}</text>
 }
 
 // Dense curves only need persistent markers for observations with no adjacent segment.
@@ -93,9 +92,9 @@ function PointInfo({ component, slot, metrics }: { component: Chart; slot: Slot;
         {metrics.map(({ index, name, color }) =>
             <p key={index} className="font-medium tabular-nums">
                 {metrics.length > 1 && <span className="mr-1.5 inline-block size-2 rounded-full" style={{background: color}} />}
-                {name} · {slot.originals[index]}{index === 0 && slot.values[index] != null && component.appearance?.unit}
+                {name} · {slot.originals[index]}
             </p>)}
-        {slot.notes?.map((text) => <p key={text} className="tabular-nums">{text}</p>)}
+        {slot.notes?.map((text, index) => <p key={"note-" + index} className="tabular-nums">{text}</p>)}
     </div>
 }
 
@@ -111,25 +110,25 @@ export function SeriesPlot({ component, slots, metrics, lines, selectPoint }: Pl
     const first = metrics[0]!
     const denseBars = dense && metrics.length === 1 && (first.mark ?? component.chartType) === "bar" && first.axis !== "right"
     const widthHint = style?.labels && !dense
-        ? Math.max(...slots.map((s) => formattedValue(s.values[first.index], first.format).length)) * 8 + 10 : 0
+        ? Math.max(...slots.map(slot => {
+            const text = slot.originals[first.index]!
+            return text.length * (/[\u0100-\u{10FFFF}]/u.test(text) ? 12 : 8)
+        })) + 10 : 0
     const axes = [...new Set(metrics.map((m) => m.axis ?? "left"))]
-    const start = slots[0]?.key
-    const sameDay = start?.slice(0, 10) === slots.at(-1)?.key?.slice(0, 10)
-    const categoryLabel = start && start.length > 10 ? (label: string) => label.slice(sameDay ? 11 : 5) : shortLabel
     return (
         <ChartContainer config={{}} className="aspect-auto h-[var(--plot-height,15rem)] w-full min-w-0 focus-within:ring-2 focus-within:ring-ring max-[880px]:h-[var(--plot-height,12rem)] [&_.recharts-active-dot]:pointer-events-none">
             <ComposedChart className={selectPoint ? "cursor-pointer" : undefined} layout={horizontal ? "vertical" : "horizontal"} stackOffset={stacked ? "sign" : "none"} data={slots} accessibilityLayer title={component.title} margin={{ top: style?.labels ? 20 : 8, right: horizontal && style?.labels ? Math.min(widthHint, 100) : 12, left: 0, bottom: 0 }}>
                 {style?.grid !== false && <CartesianGrid horizontal={!horizontal} vertical={horizontal} />}
-                {horizontal ? <YAxis type="category" dataKey="label" tickFormatter={categoryLabel} width={90} axisLine={false} tickLine={false} /> :
-                    <XAxis dataKey="label" scale={denseBars ? "band" : "auto"} interval="preserveStartEnd" tickFormatter={categoryLabel}
+                {horizontal ? <YAxis type="category" dataKey="label" width={90} axisLine={false} tickLine={false} /> :
+                    <XAxis dataKey="label" scale={denseBars ? "band" : "auto"} interval="preserveStartEnd"
                         minTickGap={16} tickMargin={8} axisLine={false} tickLine={false} />}
                 {axes.map((axis) => {
-                    const format = metrics.find((m) => (m.axis ?? "left") === axis)?.format
-                    const tickFormatter = format ? (tick: number) => formattedValue(tick, format) : axisNumber.format
+                    const metric = metrics.find(m => (m.axis ?? "left") === axis)!
+                    const tickFormatter = (tick: number) => axisLabel(component, slots, metric, tick)
                     return horizontal ? <XAxis key={axis} type="number" xAxisId={axis === "right" ? 1 : 0}
                         orientation={axis === "right" ? "top" : "bottom"} tickFormatter={tickFormatter} axisLine={false} tickLine={false} /> :
                         <YAxis key={axis} yAxisId={axis === "right" ? 1 : 0} orientation={axis} includeHidden={denseBars}
-                            tickFormatter={tickFormatter} width={format && axes.length === 1 ? 100 : 60} axisLine={false} tickLine={false} />
+                            tickFormatter={tickFormatter} width={axes.length === 1 ? 100 : 60} axisLine={false} tickLine={false} />
                 })}
                 {axes.includes("left") && lines?.map(({ value, kind, name }) =>
                     <ReferenceLine key={kind} ifOverflow="extendDomain" x={horizontal ? value : undefined}

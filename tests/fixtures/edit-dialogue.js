@@ -9,13 +9,13 @@ export async function checkEditDialogue(initial, send) {
     if (!line || !sum || !initial.document.components.some((c) => c.chartType === "bar")) throw Error("dialogue seed")
     let current = initial
     let step = 0
-    const turn = async (message, mutate) => {
+    const turn = async (message, mutate, kind = mutate ? "draft" : "text") => {
         step++
         const expected = structuredClone(current.document)
         const chart = expected.components.find((item) => item.id === line.id)
         const metric = expected.components.find((item) => item.id === sum.id)
-        const { block, saved } = await send(message, !!mutate)
-        if (block !== (mutate ? "draft" : "text")) throw Error("unexpected response " + step)
+        const { block, saved } = await send(message, kind)
+        if (block !== kind) throw Error("unexpected response " + step)
         if (saved.revision !== current.revision + Number(!!mutate)) throw Error("unexpected revision " + step)
         mutate?.(chart, metric, expected.components, saved.document)
         if (!same(saved.document, expected)) throw Error("unexpected change " + step)
@@ -24,9 +24,13 @@ export async function checkEditDialogue(initial, send) {
     await turn("只把折线图的标题换成「每日变化」，保留柱状图", (chart) => { chart.title = "每日变化" })
     await turn("刚才那张图太宽了，给它半行就可以了", (chart) => { chart.layout = { width: "half" } })
     await turn(sum.title + "这张指标卡按原值显示成数字，保留两位小数，不做单位换算", (_, metric, _components, saved) => {
-        const display = saved.components.find((item) => item.id === metric.id)?.valueFormat
-        metric.valueFormat = { format: "number", precision: 2, ...(display?.scale === "unit" && { scale: "unit" }) }
-    })
+        const bindings = saved.components.find((item) => item.id === metric.id)?.transforms
+        if (bindings?.length !== 1) throw Error("expected a single metric script")
+        const { id, digest, bindingFingerprint } = bindings[0]
+        if (!id || !digest || !bindingFingerprint) throw Error("missing metric script binding")
+        metric.transforms = [{ id, digest, bindingFingerprint, version: 1, kind: "browser-js",
+            target: metric.field, scope: "value", output: "text" }]
+    }, "proposal")
     await turn("把每日变化放在最上面，再把它改为整行宽", (chart, _, components) => {
         chart.layout = { width: "full" }
         components.splice(components.indexOf(chart), 1)

@@ -29,7 +29,7 @@ export function makeWorkspaceBlockSchema<T extends typeof interactiveTable | typ
         metricSchema.extend({ ...layoutShape, kpi: kpiSchema.optional() }).extend(extra).describe(metricSchema.description!),
         interactiveDetail.extend({ ...layoutShape, sections: sectionsSchema.optional() }).extend(extra).describe(interactiveDetail.description!),
         placeholderSchema.extend({ layout: layoutShape.layout }).describe(placeholderSchema.description!),
-        makeCountBlockSchema(display).extend({ ...layoutShape, kpi: kpiSchema.optional() }),
+        makeCountBlockSchema(display).extend({ ...layoutShape, kpi: kpiSchema.optional() }).extend(extra),
         chartSchema.extend(layoutShape).extend(extra).describe(chartSchema.description!),
     ])
 }

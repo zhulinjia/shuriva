@@ -1,8 +1,8 @@
-import { isDeepStrictEqual as equal } from "node:util"
-import { WORKSPACE_QUERY_FILTER_LIMIT, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { unchanged } from "../workspaces/editing/unchanged.js"
+import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { statisticFields } from "../../shared/schemas/workspace-blocks/statistic-labels.js"
 import { containingSubview } from "../../shared/workspace-subviews.js"
-import type { EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
+import { MAX_LABEL_COMPONENTS, type EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
 import { MAX_LABEL_REFS, nameFieldsSchema } from "./schemas/statistic-labels.js"
 import { checkedSlotValues } from "./private-generation.js"
 import { rejectedInput, parseToolInput } from "./validation-feedback.js"
@@ -35,13 +35,9 @@ function clarify(text: string) {
     return { kind: "question" as const, text, options: [] }
 }
 
-function unchanged() {
-    return { kind: "text" as const, text: "所选统计字段已使用这些显示名，未重复保存。", refs: [] }
-}
-
 // Each component owns its field references, even when other components use the same query.
 // No filters, sample values, connection identifiers or executable changes go to the naming model.
-export function prepareStatisticLabels(document: WorkspaceDocument, action: Action, original = document) {
+export function prepareStatisticLabels(document: WorkspaceDocument, action: Action, original = document, offset = 0) {
     const selected = targets(document, action)
     if (!selected.length) return clarify("请指定要修改字段显示名的图表或指标卡。")
     const instruction = taskRequirement(original, action.requirement)
@@ -54,7 +50,7 @@ export function prepareStatisticLabels(document: WorkspaceDocument, action: Acti
         const query = document.queries.find(query => query.id === item.queryId)
         if (!query) return []
         const fields = new Map<string, string>()
-        for (const field of statisticFields(item, query)) fields.set(field, "f" + (++refs))
+        for (const field of statisticFields(item, query)) fields.set(field, "f" + (offset + ++refs))
         if (!fields.size) return []
         slots.set(item.id, fields)
         return [{
@@ -69,8 +65,8 @@ export function prepareStatisticLabels(document: WorkspaceDocument, action: Acti
         }]
     })
     if (!refs) return unchanged()
-    if (slots.size > WORKSPACE_QUERY_FILTER_LIMIT || refs > MAX_LABEL_REFS) {
-        return clarify("需要命名的统计字段较多，请指定先修改哪些图表或指标卡。")
+    if (slots.size > MAX_LABEL_COMPONENTS || refs > MAX_LABEL_REFS) {
+        return clarify(`本组有 ${slots.size} 个组件、${refs} 个字段。请用 groups 自主分组，每组最多 ${MAX_LABEL_COMPONENTS} 个组件和 ${MAX_LABEL_REFS} 个字段，完整覆盖目标。`)
     }
     const prompt = publicTimeCaptions(original, {
         purpose: "statistic_labels", language: action.language, groups, ...(instruction && { instruction }),
@@ -80,14 +76,49 @@ export function prepareStatisticLabels(document: WorkspaceDocument, action: Acti
 
 export type LabelTask = Extract<ReturnType<typeof prepareStatisticLabels>, { kind: "labels" }>
 
-export function checkedNames(refs: Iterable<string>, language: "zh" | "custom", raw: unknown) {
+// Validate the whole partition before asking for a single name. Slots remain
+// distinct even across groups so a late response cannot bind an earlier field.
+export function prepareLabelGroups(document: WorkspaceDocument, action: Action, original = document) {
+    if (!action.groups) return prepareStatisticLabels(document, action, original)
+    const selected = targets(document, action)
+    const ids = action.groups.flat()
+    const distinct = new Set(ids)
+    if (!selected.length || selected.length !== ids.length || distinct.size !== ids.length || selected.some(c => !distinct.has(c.id))) {
+        return clarify("groups 必须恰好覆盖所选的全部统计组件，不能重复、遗漏或增加其他组件。")
+    }
+    const tasks: LabelTask[] = []
+    for (const [index, targetIds] of action.groups.entries()) {
+        const task = prepareStatisticLabels(document, { ...action, scope: "selected", targetIds }, original, index * MAX_LABEL_REFS)
+        if (task.kind === "question") return task
+        if (task.kind === "labels") tasks.push(task)
+    }
+    return tasks.length ? { kind: "labelGroups" as const, tasks } : unchanged()
+}
+
+type CompiledLabels = ReturnType<typeof compileStatisticLabels>
+const groupedLabels = new WeakSet<object>()
+export function isLabelReplay(step: object) { return groupedLabels.has(step) }
+
+// Only this exact server-built call can use the replay bound. Nothing sent
+// back by a model, including a copy of the same arguments, inherits it.
+export function combineLabels(parts: CompiledLabels[]) {
+    const operations = parts.flatMap(part => part.kind === "call" ? part.args.candidate.operations : [])
+    if (!operations.length) return unchanged()
+    const step = { kind: "call" as const, tool: "propose_workspace", args: {
+        mode: "operations", presentation: "live", candidate: { operations },
+    } }
+    groupedLabels.add(step)
+    return step
+}
+
+export function checkedNames(refs: Iterable<string>, raw: unknown, complete: boolean) {
     const parsed = parseToolInput(nameFieldsSchema, raw)
     if (!parsed.success) throw rejectedInput(parsed.validation)
-    return checkedSlotValues(refs, parsed.data.labels.map(({ ref, label }) => [ref, label]), "labels", "ref", language === "zh")
+    return checkedSlotValues(refs, parsed.data.labels.map(({ ref, label }) => [ref, label]), "labels", "ref", complete)
 }
 
 export function compileStatisticLabels({ prompt, selected, slots }: LabelTask, raw: unknown) {
-    const names = checkedNames(prompt.groups.flatMap(group => group.fields.map(({ ref }) => ref)), prompt.language, raw)
+    const names = checkedNames(prompt.groups.flatMap(group => group.fields.map(({ ref }) => ref)), raw, prompt.language === "zh")
     const operations = selected.flatMap((item) => {
         const fieldLabels = []
         const previous = statisticNames(item)
@@ -101,29 +132,4 @@ export function compileStatisticLabels({ prompt, selected, slots }: LabelTask, r
     if (!operations.length) return unchanged()
     const args = { mode: "operations", presentation: "live", candidate: { operations } }
     return { kind: "call" as const, tool: "propose_workspace", args }
-}
-
-/** Compare the entire restored document. Only display labels on the selected statistics may differ. */
-export function matchesStatisticLabels(before: WorkspaceDocument, result: WorkspaceDocument, action: Action) {
-    const ids = new Set(targets(before, action).map((item) => item.id))
-    if (!ids.size || equal(before, result)) return false
-    const strip = (document: WorkspaceDocument) => ({
-        ...document,
-        components: document.components.map((item) => {
-            if (!ids.has(item.id) || (item.type !== "metric" && item.type !== "chart")) return item
-            const { fieldLabels: _labels, ...rest } = item
-            if (rest.type === "chart" && rest.series) {
-                rest.series = rest.series.map(({ label: _name, ...series }) => series)
-            }
-            return rest
-        }),
-    })
-    if (!equal(strip(before), strip(result))) return false
-    if (action.language === "custom") return true
-    for (const item of targets(result, action)) {
-        const query = result.queries.find((query) => query.id === item.queryId)
-        const names = statisticNames(item)
-        if (!query || [...statisticFields(item, query)].some((field) => !names.has(field))) return false
-    }
-    return true
 }

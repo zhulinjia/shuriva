@@ -144,8 +144,10 @@ test("native and catalog adapters give the same tool diagnostics and spend the s
             transport.mock.restore()
             assert.equal(prompts.length, 3) // Exhaustion still permits a final explanation.
             assert.deepEqual(events, toolCalls === 2 ? ["ok", "invalid_input"] : ["ok", "invalid_input", "ok"])
-            if (toolCalls === 2) assert.ok(block?.kind === "question" && block.blocked)
-            else {
+            if (toolCalls === 2) {
+                assert.partialDeepStrictEqual(prompts[2], { purpose: "explain_failure", stopped: "tools" })
+                assert.ok(block?.kind === "question" && block.blocked)
+            } else {
                 assert.ok(block?.kind === "sql" && block.sql === select)
                 assert.partialDeepStrictEqual(prompts[2]!.validation, [{ code: "too_big", path: ["title"], constraint: { maximum: 120 }, tool: "propose_sql" }])
                 assert.doesNotMatch(JSON.stringify(prompts), /x{125}/)

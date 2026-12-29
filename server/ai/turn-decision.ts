@@ -1,7 +1,8 @@
 import { recordProgress, reportIssues, stagedContext } from "./task-delivery.js"
-import { deliveryContext } from "./delivery-goal.js"
+import { checkDestination, deliveryContext } from "./delivery-goal.js"
 import { reviewPolicy } from "./delivery-checklist.js"
 import { initialDirectory } from "./turn-context.js"
+import { privateDecision } from "./turn-privacy.js"
 import { checkDatasetBatch } from "./step-context.js"
 import { modelAttempt } from "./model-decision.js"
 import { replanSchema } from "./schemas/workspace-tool-input.js"
@@ -10,54 +11,56 @@ import { aiFailure } from "./failure.js"
 import { rejectedInput, rejectionFeedback, parseToolInput } from "./validation-feedback.js"
 import type { ModelStep } from "./schemas/model-output.js"
 import { nextStep } from "./turn-planning.js"
-import { isReadTool, metadataRead } from "./turn-reads.js"
-import { checkDelivery, invalidDecision, optionalSummaryFailed, recoverCheckpoint } from "./turn-recovery.js"
+import { metadataRead } from "./turn-reads.js"
+import { checkDelivery, invalidDecision, missingMapping, optionalSummaryFailed, recoverCheckpoint } from "./turn-recovery.js"
 import { rejectDecision } from "./turn-repair.js"
-import { isSqlTool } from "./tools/propose-sql.js"
-import { recoveryReportIssues, recoveryStep } from "./workspace-recovery.js"
+import { resolveStepTools } from "./step-tools.js"
+import { recoveryContext, recoveryReportIssues } from "./workspace-recovery.js"
 import { stageProgressIssues } from "./workspace-stage.js"
-import { attemptKey } from "./turn-progress.js"
-import { correctionTools } from "./proposal-store.js"
 import type { Call, Progress, Turn } from "./turn-state.js"
 
-async function recall(turn: Turn, progress: Progress, call: Call, prompt: object) {
+async function recall(turn: Turn, progress: Progress, call: Call) {
     await checkDelivery(turn)
-    const room = Math.min(turn.budget.planBytes, turn.budget.remainingInputBytes) -
-        Buffer.byteLength(JSON.stringify({ ...prompt, results: [] }))
-    if (!progress.results.recall(call.args, room) && !turn.budget.progress.duplicate()) throw aiFailure("ai_no_progress")
+    const allowed = turn.budget.progress.read(progress.results.recall(call.args, turn.tools.readRoom))
+    const decisions = turn.usage.readDecisions ??= []
+    decisions.push({ tool: "recall_results", action: allowed ? "reuse" : "stalled", detail: "same_request", cached: true })
+    turn.options.record?.({ kind: "decision", reason: allowed ? "reuse" : "no_progress",
+        tool: "recall_results", cached: true, detail: "same_request" })
+    if (!allowed) throw aiFailure("ai_no_progress")
     turn.failures.resolveLookup(call.tool, progress)
-    turn.options.record?.({ kind: "decision", reason: "reuse", tool: "recall_results", cached: true })
+}
+
+function queueReads(turn: Turn, progress: Progress, step: { calls: Call[] }) {
+    if (step.calls.some(({ tool }) => !Object.hasOwn(turn.tools.tools, tool))) throw aiFailure("ai_invalid_tool_call")
+    const pending = progress.reads.pending(step.calls, progress.onlySource)
+    const available = turn.tools.remainingCalls
+    if (pending.length > available && pending.filter(({ tool, args }) =>
+        !progress.reads.find(metadataRead(tool, args, progress.onlySource))).length > available) throw rejectedInput([{
+        code: "too_big", path: ["calls"], reason: "本批新增读取超过剩余工具次数，整批未执行。请复用已核实资料或减少本批读取。",
+    }])
+    checkDatasetBatch(turn, pending, progress)
+    progress.batchIndex = new Map(step.calls.map((call, i) => [call, i]))
+    progress.pending = pending
 }
 
 async function selectStep(turn: Turn, progress: Progress) {
     const { context, tools, budget, candidates } = turn
-    const { editPlan, results, reads, onlySource, proposals } = progress
+    const { editPlan, results, reads, proposals } = progress
     const repair = proposals.active
     progress.decision = undefined
     const queued = progress.pending.shift()
     if (queued) return queued
     progress.batchIndex = undefined
-    if (turn.recovery && !candidates.accepted) {
-        await checkDelivery(turn)
-        const { prompt, tools, allowRecall } = recoveryStep(turn, progress, turn.recovery)
-        const step = await nextStep(turn, prompt, undefined, { tools, results, allowRecall, observe: raw => { progress.decision = raw } })
-        if (step.kind === "metadata") throw aiFailure("ai_invalid_tool_call")
-        if (step.kind === "call" && step.tool === "recall_results") {
-            await recall(turn, progress, step, prompt)
-            return
-        }
-        if (step.kind === "call" && step.tool === "propose_workspace") {
-            if (attemptKey(step.args.candidate) === turn.recovery.rejected) throw aiFailure("ai_no_progress")
-            if (step.args.checkpoint || step.args.followUp) throw rejectedInput([{ code: "invalid_input", path: [],
-                reason: "分项处理后直接交付，省略 checkpoint 和 followUp。" }])
-        }
-        return step
-    }
+    // Never send values to a request that cannot perform the private mapping.
+    if (!tools.remainingCalls && turn.inspections?.active) budget.stop("tools")
+    // A rejected proposal cannot be completed with a final text response.
+    // Spend the remaining decision on its isolated explanation only.
+    if (!tools.remainingCalls && repair && turn.delivery && turn.delivery.goal !== "answer" &&
+        !candidates.accepted && !turn.checkpoint) budget.stop("tools")
     const task = candidates.accepted ? undefined :
         candidates.task.guide(editPlan, (id, table) => !!reads.find(metadataRead("describe_dataset", { sourceId: id, tableName: table })),
             Math.min(budget.planBytes / 4, budget.limits.toolOutputBytes))
     const plan = editPlan
-    const planning = !editPlan && !repair && !candidates.accepted && !turn.checkpoint && turn.planning
     // The explanation already lists the permitted keys. Object membership and
     // counters are for the repair store and diagnostics, not another wire copy.
     const validation = [...(turn.failures.validation ?? []), ...(repair?.validation ?? [])]
@@ -65,73 +68,57 @@ async function selectStep(turn: Turn, progress: Progress) {
     const mapping = turn.inspections?.active
     const suggestedRepair = repair && !mapping && !turn.failures.validation?.length && budget.remainingRequests >= 2 &&
         tools.remainingCalls >= 2 ? proposals.reviewObjects() : undefined
+    const { planning, offered, targets } = resolveStepTools(turn, progress)
     const prompt = {
         ...proposals.context(tools.remainingCalls > 0),
-        ...(suggestedRepair && { suggestedRepair,
-            correction: "本步仅判断能否保留原提案。当前报错均为未声明的多余属性。objects 的 retained 会保留你提交的原值，其余位置不变。若这些设置可以表达原需求，调用 repair_proposal，参数使用 suggestedRepair。系统会重新校验整份草稿。若会丢失必要设置或还需查证，调用 replan 重新规划。" }),
-        ...context, ...planning, ...(progress.invalidPlan && { invalidPlan: progress.invalidPlan }), ...(validation.length && { validation }), ...(task && { task }), ...(plan && { editPlan: plan }),
+        ...(suggestedRepair && offered.repair_proposal && { suggestedRepair,
+            correction: "若保留已声明属性足以表达需求，可用 repair_proposal 提交 suggestedRepair。也可补查资料、完整重提或换方案。所有提案都会重新校验。" }),
+        ...(turn.checkpoint && turn.transformPlan && {
+            scriptContinuation: "脚本试运行绑定编辑版本。需要脚本时在累计提案 targets 标明 check=transform 和目标字段，保留已完成操作，待新版本确认后再生成脚本。",
+        }),
+        ...context, ...planning, ...targets, ...(progress.invalidPlan && { invalidPlan: progress.invalidPlan }), ...(validation.length && { validation }), ...(task && { task }), ...(plan && { editPlan: plan }),
         ...(candidates.remainingPlan && { remainingOperationsOnly: true }),
         ...stagedContext(turn), results: results.observations(),
         ...deliveryContext(turn),
+        ...(!mapping && !candidates.accepted && recoveryContext(turn, validation)),
         ...(turn.review && { revisionRequested: turn.review.instruction }),
-        ...(turn.inspected?.size && { inspected: Array.from(turn.inspected, ([targetRef, mapped]) => ({ targetRef, mapped })),
-            nextAfterMapping: suggestedRepair ? undefined : "这些字段已有本轮探测结果，禁止重复探测。mapped=true 的列新建时直接投影，编辑用 propose_workspace 提交 operations，table.columns 的列只填 field 与 format=dictionary。其他配置一起提交。受限项请说明限制。" }),
+        ...turn.inspections?.progress,
     }
 
-    if (mapping) await checkDelivery(turn)
-    const staged = turn.checkpoint && !candidates.accepted ? Object.fromEntries(Object.entries(tools.forStep(editPlan))
-        .filter(([name]) => isReadTool(name) || ["propose_workspace", "update_task_progress", "replan", "validate_query"].includes(name) ||
-            name === "inspect_field" && (turn.inspections?.creation || (turn.delivery?.requirements.length ?? 0) > 1))) : undefined
-    const offered = repair && Object.fromEntries(Object.entries(staged ?? tools.forStep(editPlan))
-        .filter(([name]) => name === "replan" || !suggestedRepair && (isReadTool(name) || name === repair.original.tool ||
-            (isSqlTool(repair.original.tool) && isSqlTool(name)))))
-    let available = mapping ? { apply_field_dictionary: tools.tools.apply_field_dictionary! } :
-        offered ? { ...offered, ...((repair?.editable.length || repair?.objects.length) && correctionTools) } : staged
-    if (reads.observed && reads.repeatedHelp && budget.progress.lastChanceToAdvance && !mapping && !repair && !candidates.accepted) {
-        // All earlier help pages remain in results. Prevent another identical help
-        // loop while keeping discovery of missing evidence and proposals available.
-        available = { ...(available ?? tools.forStep(editPlan)) }
-        delete available.list_workspace_capabilities
-    }
+    if (mapping || turn.recovery) await checkDelivery(turn)
     const contextForStep = {
         ...prompt,
-        ...reads.prompt(budget, tools.remainingCalls, !!candidates.accepted, suggestedRepair ? "objects" : validation.length > 0,
+        ...reads.prompt(budget, tools.remainingCalls, !!candidates.accepted, validation.length > 0,
             reviewPolicy(turn).reserve),
     }
     const directory = !reads.observed && !contextForStep.results.length && tools.remainingCalls && initialDirectory(turn, contextForStep)
     const decision = await nextStep(turn, directory ? { ...contextForStep, directory } : contextForStep, planning && !mapping ? "plan" : undefined, {
-        tools: !tools.remainingCalls ? {} : available,
-        results: !mapping && !turn.privateTask && !turn.privateContext ? results : undefined,
+        tools: offered,
+        results: !privateDecision(turn) ? results : undefined,
+        queueReads: calls => queueReads(turn, progress, { calls }),
         observe: raw => { progress.decision = raw },
     })
-    if (mapping && decision.kind !== "call") throw rejectedInput([{ code: "missing_edit", path: ["mappings"],
-        reason: "已取得值引用，请用 apply_field_dictionary 按 ref 提交映射。不要输出原值。" }])
+    if (mapping && decision.kind !== "call") throw rejectedInput([missingMapping()])
     if (candidates.accepted && decision.kind !== "finish") throw aiFailure("ai_invalid_tool_call")
-    const pageRoom = () => Math.min(budget.planBytes, budget.remainingInputBytes) -
-        Buffer.byteLength(JSON.stringify({ ...contextForStep, results: [] }))
     if (decision.kind === "call") {
         if (decision.tool === "recall_results") {
-            await recall(turn, progress, decision, contextForStep)
+            await recall(turn, progress, decision)
             return
         }
-        if (decision.tool === "repair_proposal") return tools.resolve(proposals.apply(decision.args))
-        if (planning && (decision.tool === "plan_workspace" || (turn.transformPlan && decision.tool === "plan_transform"))) return decision
+        if (decision.tool === "repair_proposal") {
+            const corrected = tools.resolve(proposals.apply(decision.args))
+            checkDestination(turn, corrected)
+            return corrected
+        }
+        if (decision.tool === "plan_workspace" || decision.tool === "plan_transform") return decision
         if (decision.tool === "replan") {
             const parsed = parseToolInput(replanSchema, decision.args)
             if (!parsed.success) throw rejectedInput(parsed.validation)
             return decision
         }
         if (!Object.hasOwn(tools.tools, decision.tool)) throw aiFailure("ai_invalid_tool_call")
-        // Raw envelopes must pass the same read checks as a batch before execution.
-        if (isReadTool(decision.tool)) metadataRead(decision.tool, decision.args, onlySource)
     }
-    if (decision.kind !== "metadata") return decision
-    if (decision.calls.some(({ tool }) => !Object.hasOwn(tools.tools, tool))) throw aiFailure("ai_invalid_tool_call")
-    const pending = reads.pending(decision.calls, onlySource)
-    checkDatasetBatch(turn, pending, pageRoom())
-    progress.batchIndex = new Map(decision.calls.map((call, i) => [call, i]))
-    progress.pending = pending
-    return pending.shift()!
+    return decision.kind === "metadata" ? progress.pending.shift() : decision
 }
 
 // A correction may reuse the rejected model proposal, never a driver error or a runtime record.
@@ -142,12 +129,14 @@ export async function decide(turn: Turn, progress: Progress): Promise<Call | Ass
         if (step.kind !== "finish") return step
         return await finishTurn(turn, progress, step)
     } catch (error) {
-        if (turn.candidates.accepted && optionalSummaryFailed(error)) return deliverDraft(turn)
+        if (turn.candidates.accepted && optionalSummaryFailed(error, turn)) return deliverDraft(turn)
         if (!invalidDecision(error)) throw error
         await checkDelivery(turn)
         if (!turn.tools.remainingCalls) turn.budget.stop("tools")
         const failure = error instanceof Error && "reason" in error ? error.reason : undefined
-        const validation = rejectionFeedback(error) ?? [failure === "ai_invalid_reference" ?
+        const rejection = rejectionFeedback(error)
+        const validation = turn.inspections?.active && rejection?.[0]?.code === "unavailable_finish"
+            ? [missingMapping()] : rejection ?? [failure === "ai_invalid_reference" ?
             { code: "invalid_reference", path: ["blocks"], reason: "只引用 results 中可用的 ref，核对类型、行号与重复引用。" }
             : { code: "invalid_step", path: [], reason: "上一步没有执行。只调用本次提供的工具并遵守参数契约。" }]
         rejectDecision(turn, progress, validation, progress.decision ?? modelAttempt(error) ?? "invalid_envelope")
@@ -173,15 +162,20 @@ async function finishTurn(turn: Turn, progress: Progress,
     const explanation = step.blocks.some(block => block.kind === "explanation")
     const planned = editPlan && editPlan.actions[0]?.kind !== "other"
     const draft = candidates.accepted ?? turn.checkpoint?.draft
-    if (turn.recovery && turn.checkpoint && !step.taskProgress) return recoverCheckpoint(turn)
+    if (!candidates.accepted && turn.recovery && turn.checkpoint && !step.taskProgress) return recoverCheckpoint(turn)
     if (step.taskProgress) {
         if (!turn.tools.tools.update_task_progress) throw aiFailure("ai_invalid_tool_call")
         const issues = reportIssues(turn, step.taskProgress, draft)
         if (!candidates.accepted && turn.checkpoint?.stage) {
             issues.push(...stageProgressIssues(turn, turn.checkpoint.stage, step.taskProgress))
         }
-        if (turn.recovery) issues.push(...recoveryReportIssues(turn, step.taskProgress, !!draft))
-        if (issues.length) throw rejectedInput(issues)
+        if (turn.recovery) issues.push(...recoveryReportIssues(turn, step.taskProgress))
+        if (issues.length) {
+            // A bad optional summary cannot reopen a finished recovery or
+            // discard the last verified draft and its unresolved items.
+            if (!candidates.accepted && turn.recovery && turn.checkpoint) return recoverCheckpoint(turn)
+            throw rejectedInput(issues)
+        }
     }
     const pending = !draft && (planned || proposals.active || progress.invalidPlan ||
         proposals.hasPrevious || reads.validated || turn.privateTask || turn.deliveryRequired)

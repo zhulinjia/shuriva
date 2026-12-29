@@ -3,9 +3,6 @@ import type { z } from "zod"
 import type { interactiveDocument } from "../workspace.js"
 import type { WorkspaceQuery } from "../workspace-query.js"
 import { reservedConditions, validateViewReferences } from "./table-views.js"
-import { compatibleScale, validateFormatReferences } from "./table-format.js"
-import { supportsColumnFormat } from "./value-format.js"
-import { displayLimits, planSize } from "./display-plan.js"
 import { supportsWorkspaceControl } from "../../workspace-controls.js"
 
 type Table = Extract<z.infer<typeof interactiveDocument>["components"][number], { type: "table" }>
@@ -37,9 +34,8 @@ export function validateTableControls(component: Table, path: (string | number)[
     }
 }
 
-// Display rules consume a budget shared by all tables in the document.
 export function validateTableDisplay(component: Table, query: WorkspaceQuery, path: (string | number)[],
-    context: z.RefinementCtx, linkConditions: number, displayBytes: number) {
+    context: z.RefinementCtx, linkConditions: number) {
     if (component.columns?.some(({ field }) => !query.fields.includes(field))) {
         context.addIssue({ code: "custom", path: [...path, "columns"], ...publicRule("列展示只能绑定该表格已有的查询输出字段。") })
     }
@@ -47,25 +43,9 @@ export function validateTableDisplay(component: Table, query: WorkspaceQuery, pa
         context.addIssue({ code: "custom", path: [...path, "views"], message: "请检查视图中的列和筛选范围。" })
     }
     if (component.columns) {
-        for (const column of component.columns) {
-            if (!column.displayPlan) continue
-            displayBytes += planSize(column.displayPlan)
-            if (displayBytes > displayLimits.documentBytes) {
-                context.addIssue({ code: "custom", path, ...publicRule("工作台显示规则过多，请减少规则或缩短文字。") })
-                return undefined
-            }
-        }
-        if (component.columns.some((column) => !supportsColumnFormat(query, column))) {
-            context.addIssue({ code: "custom", path: [...path, "columns"], ...publicRule("列显示格式与统计口径不匹配。") })
-        }
-        if (!component.columns.every(compatibleScale)) context.addIssue({ code: "custom", path, ...publicRule("列格式不支持所选单位。") })
-        if (!validateFormatReferences(component.columns, query.fields)) {
-            context.addIssue({ code: "custom", path: [...path, "columns"], ...publicRule("条件格式只能使用本表已输出的字段。") })
-        }
         const hidden = new Set(component.columns.filter((column) => column.hidden).map((column) => column.field))
         if (query.fields.every((field) => hidden.has(field))) {
             context.addIssue({ code: "custom", path: [...path, "columns"], ...publicRule("请至少保留一个可见的查询列。") })
         }
     }
-    return displayBytes
 }

@@ -8,7 +8,6 @@ import { compileQuery, resolveQueryTable } from "../../server/datasources/query.
 import { nativeQuery, testAccess } from "../fixtures/native-query.js"
 import { querySchema, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { statisticFields } from "../../shared/schemas/workspace-blocks/statistic-labels.js"
-import { fieldMeaning } from "../../shared/schemas/workspace-blocks/value-format.js"
 import { describeGrouping } from "../../src/components/workspace-blocks/shared/query-description.js"
 
 const id = randomUUID()
@@ -79,7 +78,7 @@ test("a time chart can accumulate row counts without exposing a fictitious sourc
     } as const
     const doc = { version: 2, title: "趋势", queries: [timed], components: [chart] }
     assert.ok(workspaceDocumentSchema.safeParse(doc).success)
-    assert.deepEqual(fieldMeaning(timed, "total"), { field: "total", operation: "countRows" })
+    assert.equal(timed.annotations?.measures?.find(m => m.as === "total")?.fn, "countRows")
     assert.equal(statisticFields(chart, timed).has("*"), false)
     assert.match(describeGrouping(timed), /统计行数 → total/)
     assert.doesNotMatch(describeGrouping(timed), /\*/)

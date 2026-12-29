@@ -148,14 +148,16 @@ test("equivalent reads reuse a verified page, clarify on a stall and never repla
     assert.ok(question?.kind === "question" && question.blocked === "repeat_read")
     assert.match(question.text, /结构|字段/)
     assert.match(question.text, /没有生成可运行的查询/)
-    assert.equal(sent.length, 3)
+    assert.equal(sent.length, 4)
+    assert.partialDeepStrictEqual(JSON.parse(sent[3]!), { purpose: "explain_failure",
+        readSummary: { executed: 1, cached: 2, stalled: [{ tool: "describe_dataset", detail: "same_request" }] } })
     assert.deepEqual(JSON.parse(sent[2]!).reuse, { tool: "describe_dataset", ref: "r1" })
     assert.equal(log.length, 2)
     assert.deepEqual(log.at(-1), {
-        requests: 3, bytes: sent.reduce((sum, item) => sum + Buffer.byteLength(item), 0), repair: "none",
+        requests: 4, bytes: sent.reduce((sum, item) => sum + Buffer.byteLength(item), 0), repair: "none",
         readDecisions: [
-            { tool: "describe_dataset", ref: "r1", action: "reuse" },
-            { tool: "describe_dataset", ref: "r1", action: "stalled" },
+            { tool: "describe_dataset", ref: "r1", action: "reuse", cached: true, detail: "same_request" },
+            { tool: "describe_dataset", ref: "r1", action: "stalled", cached: true, detail: "same_request" },
         ],
     })
     for (const secret of [id, table, field]) assert.ok(!JSON.stringify(log).includes(secret))
@@ -207,7 +209,8 @@ test("equivalent catalog searches and alternating duplicates do not consume the 
     const [evidence, question] = await run()
     assert.ok(evidence?.kind === "evidence" && evidence.ref === "r1" && evidence.rows[0]?.objectRef)
     assert.equal(question?.kind, "question")
-    assert.equal(sent.length, 5)
+    assert.equal(sent.length, 6)
+    assert.equal(JSON.parse(sent.at(-1)!).purpose, "explain_failure")
     assert.equal(log.length, 3)
     const miss = toolCall("list_datasets", { search: "nonexistent" })
     const cached = fixture([toolCall("list_datasets", {}), miss, miss, describe, propose(complete), finishDraft("r5")])
@@ -220,15 +223,17 @@ test("equivalent catalog searches and alternating duplicates do not consume the 
 })
 
 test("reusing a read never carries observations or reminder state into another turn", async () => {
-    const steps = [describe, describe, describe]
+    const steps = [describe, describe, describe, { kind: "finish", blocks: [] }]
     const { run, sent, log } = fixture([...steps, ...steps])
     const [first] = await run()
     const [second] = await run({ session: "other-session" })
     assert.ok(first?.kind === "evidence" && second?.kind === "evidence")
     assert.notEqual(first.objectRef, second.objectRef)
-    assert.deepEqual(JSON.parse(sent[3]!).results, [])
-    assert.equal(JSON.parse(sent[3]!).progress, undefined)
-    assert.equal(JSON.parse(sent[5]!).reuse.ref, "r1")
+    assert.deepEqual(JSON.parse(sent[4]!).results, [])
+    assert.equal(JSON.parse(sent[4]!).progress, undefined)
+    assert.equal(JSON.parse(sent[6]!).reuse.ref, "r1")
+    for (const index of [3, 7]) assert.partialDeepStrictEqual(JSON.parse(sent[index]!), { purpose: "explain_failure",
+        readSummary: { executed: 1, cached: 2 } })
     assert.equal(log.length, 4)
 })
 
@@ -244,7 +249,8 @@ test("reuse never broadens scope, bypasses invalid input, merges distinct pages,
     assert.equal(JSON.parse(pages.sent[3]!).reuse.ref, "r1")
     const repeated = fixture([describe, next(0, 1), next(0, 2), propose(complete)])
     assert.equal((await repeated.run()).at(-1)?.kind, "question")
-    assert.equal(repeated.sent.length, 3)
+    assert.equal(repeated.sent.length, 4)
+    assert.equal(JSON.parse(repeated.sent.at(-1)!).purpose, "explain_failure")
     const stop = new AbortController()
     const cancelled = fixture([describe, describe, propose(complete)])
     await assert.rejects(cancelled.run({
@@ -302,7 +308,9 @@ test("changing the cursor does not turn empty pages into progress", async () => 
         const notice = assertClarification(await empty.run())
         assert.equal(notice.blocked, "no_progress")
         assert.match(notice.text, /翻页/)
-        assert.equal(empty.sent.length, stallLimit)
+        assert.equal(empty.sent.length, stallLimit + 1)
+        assert.partialDeepStrictEqual(JSON.parse(empty.sent.at(-1)!), { purpose: "explain_failure",
+            readSummary: { executed: stallLimit, cached: 0 } })
     }
 })
 

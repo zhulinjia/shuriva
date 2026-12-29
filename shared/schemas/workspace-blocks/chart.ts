@@ -1,10 +1,10 @@
-import { valueFormatSchema } from "./value-format.js"
-import { defaultCurrency } from "./table-format.js"
 import { fieldLabel, statisticLabels } from "./statistic-labels.js"
 import { comparisonModeSchema, periodSchema, timeRangeSchema } from "../time-range.js"
 import { chartTimeUnits } from "../workspace-query.js"
 import { z } from "zod"
 import { componentTitle, identifier } from "./common.js"
+import { publicRule } from "../protocol-fields.js"
+import { defaultWarningOperator, warningOperatorSchema } from "./warning.js"
 
 export const chartTimeSchema = z.strictObject({
     range: timeRangeSchema.optional(),
@@ -16,7 +16,6 @@ export type ChartTime = z.infer<typeof chartTimeSchema>
 export const chartSeriesSchema = z.strictObject({
     field: identifier,
     label: fieldLabel.optional(),
-    format: valueFormatSchema.optional(),
     axis: z.enum(["left", "right"]).optional(),
     mark: z.enum(["line", "bar", "area"]).optional(),
 })
@@ -30,12 +29,12 @@ export const chartAppearanceSchema = z.strictObject({
     labels: z.boolean().optional(), smooth: z.boolean().optional(),
     height: z.number().int().min(180).max(600).optional(),
     palette: z.enum(["default", "ocean", "warm"]).optional(),
-    unit: z.string().trim().min(1).max(16).optional(),
     xTitle: z.string().trim().min(1).max(40).optional(),
     yTitle: z.string().trim().min(1).max(40).optional(),
 })
 export type ChartAppearance = z.infer<typeof chartAppearanceSchema>
 
+export const defaultAnomalyMultiplier = 1.5
 export const chartAnalysisSchema = z.strictObject({
     comparison: comparisonModeSchema.optional().describe("指定时间范围后支持上期或上年同期，支持秒至年。滚动秒、分钟和小时的上期与当前等长。"),
     cumulative: z.boolean().optional(),
@@ -45,8 +44,11 @@ export const chartAnalysisSchema = z.strictObject({
     share: z.boolean().optional(),
     target: z.number().finite().optional(),
     warning: z.number().finite().optional(),
+    warningOperator: warningOperatorSchema.optional().describe(`按原始数值严格比较，lt 低于、gt 高于，默认 ${defaultWarningOperator}。须指定 warning。`),
     anomaly: z.boolean().optional(),
-})
+    anomalyMultiplier: z.number().positive().optional().describe(`启用 anomaly 时，低于 Q1 或高于 Q3 超过该倍数的四分位距标为异常，默认 ${defaultAnomalyMultiplier}。`),
+}).refine(item => item.warningOperator === undefined || item.warning !== undefined, publicRule("预警方向需要指定预警值。"))
+    .refine(item => item.anomalyMultiplier === undefined || item.anomaly, publicRule("四分位距倍数需要启用异常值标记。"))
 export type ChartAnalysis = z.infer<typeof chartAnalysisSchema>
 
 export const chartSchema = z.strictObject({
@@ -56,17 +58,10 @@ export const chartSchema = z.strictObject({
     splitBy: identifier.optional(),
     period: periodSchema.optional(),
     time: chartTimeSchema.optional(),
-    xFormat: valueFormatSchema.optional(),
-    valueFormat: valueFormatSchema.optional(),
     fieldLabels: statisticLabels.optional(),
     id: identifier, type: z.literal("chart"), title: componentTitle, queryId: identifier,
     chartType: z.enum(Object.keys(chartTypeNames) as ChartType[]), xField: identifier, yField: identifier,
 }).describe("展示查询返回的有序数据点，xField 为横轴，yField 为数值列。")
-
-function comparable(format?: ChartSeries["format"]) {
-    const unit = format?.format === "currency" ? format.currency ?? defaultCurrency : format?.format === "percent" ? "percent" : "number"
-    return [unit, format?.scale ?? "unit"].join("/")
-}
 
 export function chartTypeIssue(chart: z.infer<typeof chartSchema>) {
     const { chartType: type, series = [], splitBy } = chart
@@ -83,9 +78,5 @@ export function chartTypeIssue(chart: z.infer<typeof chartSchema>) {
     if (type === "stackedArea" || type === "stackedBar") {
         if (!splitBy && !series.length) return "堆叠图需要多指标或拆分维度。"
         if (series.some((m) => m.axis === "right")) return "堆叠图仅支持同一纵轴。"
-    }
-    const right = series.find((m) => m.axis === "right")
-    if (series.some((m) => comparable(m.format) !== comparable(m.axis === "right" ? right?.format : chart.valueFormat))) {
-        return "同一数值轴需要相同单位，请将不同单位的指标放到右轴。"
     }
 }

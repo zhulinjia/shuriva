@@ -6,7 +6,6 @@ import type { ReadActionCatalog } from "../actions/read-catalog.js"
 import type { DatasourceService } from "../datasources/service.js"
 import { ServiceError } from "../errors.js"
 import { DEFAULT_REQUEST_BODY_BYTES } from "../request-limits.js"
-import { assertDisplayChanges } from "./display-write.js"
 import { inspectFields, mapFields } from "./field-repair.js"
 import { validateWorkspaceForSave } from "./runtime.js"
 import { assertWorkspaceRevision } from "./saved-queries.js"
@@ -92,14 +91,13 @@ export class SourceRepairs {
         }
         if (!confirm) {
             assertOrdinaryTransformWrite(saved.document, document, true)
-            assertDisplayChanges(saved.document, document)
             const verified = await validateWorkspaceForSave(this.sources, document, this.catalog, saved.document)
             verify(verified.catalogVersion)
             this.sources.assertBindings(verified.datasourceIds, verified.revisions)
             return preview
         }
-        // The normal commit revalidates script/display bindings, revisions, grants and history in its write transaction.
-        const result = await this.workspaces.update(workspaceId, revision, document, verify, undefined, true)
+        // The normal commit revalidates script bindings, revisions, grants and history in its write transaction.
+        const result = await this.workspaces.update(workspaceId, revision, document, verify, true)
         return sourceRepairResultSchema.parse({ changes, revision: result.revision })
     }
 }

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { validateRetainedValues } from "../../server/ai/chart-config.js"
+import { publicAnalysis, validateRetainedValues } from "../../server/ai/chart-config.js"
 import { preflightEdit } from "../../server/workspaces/editing/edit-preflight.js"
-import { matchesPlan } from "../../server/ai/edit-result.js"
+import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
@@ -48,11 +48,11 @@ const patch = (analysis: unknown, time?: object) => ({
     operations: [{ type: "component.update", componentId: "trend", changes: { analysis, ...(time && { time }) } }],
 })
 
-test("multiple local chart edits require exactly the planned aspects on the same component", async () => {
+test("one planned aspect can lead to two verified local chart edits", async () => {
     const changes = { time: { unit: "week" }, appearance: { legend: false } }
     const time = { ...action, aspect: "time" } as const
     const style = { ...action, aspect: "appearance" } as const
-    const actions = [time, style]
+    const actions = [style]
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit() { return toolCall("plan_workspace", { actions }) },
         async request() {
@@ -65,30 +65,30 @@ test("multiple local chart edits require exactly the planned aspects on the same
     assert.ok(block?.kind === "draft")
     const updated = { ...chart, time: { ...chart.time, ...changes.time }, appearance: changes.appearance, analysis }
     assert.deepEqual(block.document, { ...original, components: [updated] })
-    assert.ok(matchesPlan(original, block.document, { actions: [style, time] }))
-    assert.ok(!matchesPlan(original, block.document, { actions: [...actions, action] }))
-    assert.ok(!matchesPlan(original, block.document, { actions: [style] }))
+    const edit = prepareWorkspaceEdit(original, { operations: [{ type: "component.update", componentId: "trend", changes }] })
+    assert.ok(edit && matchesEdit(original, block.document, edit.target))
     assert.ok(preflightEdit(original, { actions: [style, style] }))
-    for (const extra of [{ title: "其他标题" }, { valueFormat: { format: "number" } }, { chartType: "area" },
+    for (const extra of [{ title: "其他标题" }, { chartType: "area" },
         { analysis: { ...analysis, movingAverage: 7 } }, { appearance: undefined }]) {
         const next = workspaceDocumentSchema.parse({ ...original, components: [{ ...updated, ...extra }] })
-        assert.ok(!matchesPlan(original, next, { actions }))
+        assert.ok(!matchesEdit(original, next, edit.target))
     }
     const retimed = workspaceDocumentSchema.parse({ ...original, components: [updated], queries: [{ ...query, limit: 20 }] })
-    assert.ok(!matchesPlan(original, retimed, { actions }))
+    assert.ok(!matchesEdit(original, retimed, edit.target))
     const full = workspaceDocumentSchema.parse({ ...original, components: [{
         ...updated, chartType: "bar", analysis: { ...analysis, movingAverage: 7 },
     }, { ...chart, id: "peer" }] })
     const paired = workspaceDocumentSchema.parse({ ...original, components: [...original.components, { ...chart, id: "peer" }] })
-    const combined = [...actions, action,
+    const combined = [...actions, time, action,
         { kind: "changeView", targetId: "trend", chartType: "bar" } as const]
     assert.equal(preflightEdit(paired, { actions: combined }), undefined)
-    assert.ok(matchesPlan(paired, full, { actions: combined }))
+    const expanded = prepareWorkspaceEdit(paired, { operations: [{ type: "component.update", componentId: "trend",
+        changes: { ...changes, chartType: "bar", analysis: { movingAverage: 7 } } }] })
+    assert.ok(expanded && matchesEdit(paired, full, expanded.target))
 })
 
 test("analysis uses the submitted raw values without a second currency or language conversion", async () => {
-    const current = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, analysis,
-        valueFormat: { format: "currency", currency: "CNY", scale: "cents" } }] })
+    const current = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, analysis }] })
     for (const instruction of ["目标定在一百元", "set the line to one hundred", "Cent yuans", "按上次说的金额"]) {
         const draft = await scriptedDraft(source, { ...task, current, instruction }, "operations", () => patch({ target: 10000 }))
         assert.deepEqual(draft.components[0], { ...current.components[0], analysis: { ...analysis, target: 10000 } })
@@ -120,8 +120,6 @@ test("comparison and date edits compose without disclosing saved thresholds or c
     assert.match(report, /累计、移动平均、异常标记/)
     assert.doesNotMatch(report, privateValues)
     assert.deepEqual(original.components[0], { ...chart, analysis })
-    assert.ok(!matchesPlan(original, block.document, { actions: [action] }))
-    assert.ok(!matchesPlan(original, block.document, { actions: [{ ...action, aspect: "time" }] }))
 })
 
 test("replacements and copied views retain private values, partial and full clears work independently", async () => {
@@ -153,7 +151,7 @@ test("replacements and copied views retain private values, partial and full clea
     assert.ok(reset)
     assert.deepEqual(reset.document.components[0], chart)
     assert.deepEqual(describeVersionChanges(original, reset.document), ["「销售」调整了汇总、目标线、预警线"])
-    assert.ok(matchesPlan(original, reset.document, { actions: [action] }))
+    assert.ok(matchesEdit(original, reset.document, reset.target))
 })
 
 test("new and edited thresholds follow the candidate while saved values stay bound to the original measure", async () => {
@@ -170,6 +168,26 @@ test("new and edited thresholds follow the candidate while saved values stay bou
     const issue = validateRetainedValues(newMetric, original)
     assert.deepEqual(issue?.path, ["components", 0, "analysis", "target"])
     assert.doesNotMatch(JSON.stringify(issue), privateValues)
+})
+
+test("chart warning directions and anomaly sensitivity are editable without exposing or redirecting saved thresholds", async () => {
+    const patchValues = { warning: 80, warningOperator: "gt", anomaly: true, anomalyMultiplier: 2.5 }
+    const updated = await scriptedDraft(source, { ...task, instruction: "高于80预警，按2.5倍四分位距识别异常" }, "operations", () => patch(patchValues))
+    const component = updated.components[0]!
+    assert.ok(component.type === "chart")
+    assert.deepEqual(component.analysis, { ...analysis, ...patchValues })
+    assert.deepEqual(publicAnalysis(component.analysis), { summary: true, anomaly: true, anomalyMultiplier: 2.5 })
+    const summary = describeVersionChanges(original, updated).join(" ")
+    assert.match(summary, /预警方向.*四分位距倍数/)
+    assert.doesNotMatch(summary, privateValues)
+    const rerouted = prepareWorkspaceEdit(original, patch({ warningOperator: "gt" }))!
+    assert.deepEqual(validateRetainedValues(rerouted.document, original)?.path, ["components", 0, "analysis", "warningOperator"])
+    const cleared = prepareWorkspaceEdit(updated, patch({ warning: null, anomaly: null }))!
+    assert.deepEqual(cleared.document.components[0], { ...chart, analysis: { target: analysis.target, summary: true } })
+    for (const invalid of [
+        { warningOperator: "gt" }, { warning: 1, warningOperator: "gte" }, { anomalyMultiplier: 2 },
+        { anomaly: false, anomalyMultiplier: 2 }, { anomaly: true, anomalyMultiplier: 0 },
+    ]) assert.equal(workspaceDocumentSchema.safeParse({ ...original, components: [{ ...chart, analysis: invalid }] }).success, false)
 })
 
 test("analysis patches reject invalid limits, incompatible marks and non-additive metrics", () => {

@@ -1,6 +1,6 @@
 import { useDraftLog } from "./draft-log"
 import { privateKey, transformScheduler } from "./runtime/transforms/runtime"
-import { saveTransform, type ScriptWrite } from "@/services/api/transform-write"
+import { saveTransform, type ScriptSubmission } from "@/services/api/transform-write"
 import { useRef, useState } from "react"
 import { replaceEqualDeep, useMutation, useQueryClient } from "@tanstack/react-query"
 import type { HistoryAction, HistoryDirection } from "@shared/schemas/workspace-requests"
@@ -23,9 +23,13 @@ function bindingRefused(error: Error | null) {
     return error instanceof ApiError && (error.code === "workspace_source_changed" || error.code === "workspace_field_unavailable")
 }
 
+function rejectedProgress(error: Error | null) {
+    return error instanceof ApiError && (error.code === "workspace_progress_expired" || error.code === "workspace_progress_full")
+}
+
 function rejectedDraft(error: Error | null) {
     if (!(error instanceof ApiError)) return false
-    if (error.code === "workspace_progress_expired") return true
+    if (rejectedProgress(error)) return true
     if (bindingRefused(error)) return error.status === 400 || error.status === 409
     return (error.status === 400 || error.status === 422) && (error.code === "invalid_input" || error.code?.startsWith("workspace_invalid_"))
 }
@@ -109,7 +113,11 @@ function useDraftState(
     const direction = save.variables && "history" in save.variables ? save.variables.history : undefined
     const createUncertain = !saved && !!writeError
     const correctableDraft = !saved && !writeError && !unresolvedCreate && rejectedDraft(save.error)
-    const { conflict, review, saveError } = saveFailure(writeError ?? save.error, !!saved, direction)
+    const failure = saveFailure(writeError ?? save.error, !!saved, direction)
+    const { conflict, review } = failure
+    const pendingEdit = !writeError && save.variables && "document" in save.variables &&
+        save.variables.document === draft && save.variables.onEditSaved
+    const saveError = pendingEdit && failure.saveError ? "助手已生成修改草稿。" + failure.saveError : failure.saveError
     const uncertain = !saved && unresolvedCreate && !writeError && save.isError
 
     function replaceDraft(document: WorkspaceDocument) {
@@ -160,7 +168,7 @@ function persist(state: DraftState, input: SaveInput, onRestored?: OnWorkspaceRe
     })
 }
 
-async function commitScript(state: DraftState, write: ScriptWrite) {
+async function commitScript(state: DraftState, write: ScriptSubmission) {
     const {
         createUncertain, draft, saved, scriptLock, save, refresh, conflict, requiresOverwrite, review, setWriting,
         setWriteError, creation, initialDocument, setCreated, replaceDraft, onSaved, client,
@@ -173,7 +181,8 @@ async function commitScript(state: DraftState, write: ScriptWrite) {
     setWriteError(null)
     try {
         // Keep source and trial tokens out of mutation caches and operation identities.
-        const key = creation.key({ document: draft, digest: write.digest, componentId: write.change.componentId })
+        const keys = (Array.isArray(write) ? write : [write]).map(({ digest, change }) => [change.componentId, digest])
+        const key = creation.key({ document: draft, scripts: keys })
         const result = await saveTransform(saved, draft, initialDocument, write, key, state.draftId)
         creation.complete()
         if (!saved) setCreated(result)
@@ -267,7 +276,7 @@ export function useWorkspaceDraft(
         saveError: createUncertain ? "未能核对首次保存的回执。请返回工作台列表确认保存结果，避免重复创建。"
             : correctableDraft ? saveError + " 首次保存未完成，可继续调整草稿。" : saveError,
         saving: save.isPending || writing,
-        commitScript: (write: ScriptWrite) => commitScript(state, write),
+        commitScript: (write: ScriptSubmission) => commitScript(state, write),
         ...historyCommands(state),
         rename(title: string) {
             if (!draft || title === draft.title || save.isPending || refresh.isPending) return
@@ -288,8 +297,7 @@ export function useWorkspaceDraft(
             // same immutable draft. A manual change or another proposal supersedes it.
             const pending = save.isError && save.variables && "document" in save.variables ? save.variables : undefined
             const onEditSaved = pending?.document === draft ? pending.onEditSaved : undefined
-            const expired = save.error instanceof ApiError && save.error.code === "workspace_progress_expired"
-            const taskReceipt = expired ? undefined : pending?.document === draft ? pending.taskReceipt
+            const taskReceipt = rejectedProgress(save.error) ? undefined : pending?.document === draft ? pending.taskReceipt
                 : !saved && draft === initialDocument ? initialReceipt : undefined
             persist(state, { document: draft, automatic: false, onEditSaved, taskReceipt })
         },

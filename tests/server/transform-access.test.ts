@@ -1,3 +1,4 @@
+import { scriptProposals } from "../fixtures/script-proposals.js"
 import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
@@ -19,6 +20,7 @@ const candidate = { componentId: "table", source, spec, confirmed: true }
 const ask = { [TRANSFORM_READ_HEADER]: "1", [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL }
 
 async function fixture(t: TestContext) {
+    const propose = scriptProposals(t)
     const prior = process.env.SHURIVA_BROWSER_TRANSFORMS
     process.env.SHURIVA_BROWSER_TRANSFORMS = "1"
     t.after(() => {
@@ -35,7 +37,7 @@ async function fixture(t: TestContext) {
     const url = root + "/" + id
     const post = (path: string, payload: object, headers: Record<string, string> = ask, auth = cookie) =>
         app.inject({ method: "POST", url: path, headers: { ...WRITE_HEADERS, cookie: auth, ...headers }, payload })
-    const access = (path: string, payload: object, auth = cookie) => post(root + "/transforms/" + path, payload, ask, auth)
+    const access = (path: string, payload: object, auth = cookie) => post(root + "/transforms/" + path, path === "trial" ? propose.withProposal(payload) : payload, ask, auth)
     const request = { revision: 1, componentId: "table" }
     async function read(revision = 1, auth = cookie) {
         const result = await post(url + "/query", { ...request, revision }, ask, auth)
@@ -100,10 +102,13 @@ test("only opted-in non-empty component row responses can attest a checked batch
         const input = { ...candidate, read: page.json().transformRead, spec: { ...spec, scope } }
         const fields = scope === "value" ? ["name"] : ["name", "id", "status"]
         const inputs = fields.map((field, i) => ({ field, slot: "v" + (i + 1) }))
-        for (const patch of [{ inputs }, { inputs: inputs.slice(0, 2) }, { inputs: inputs.toReversed() }, { fields }]) {
+        for (const patch of [{ inputs }, { inputs: inputs.slice(0, 2) }, { inputs: inputs.toReversed() }, { fields: ["id", "name"] }]) {
             const res = await access("trial", { ...input, spec: { ...input.spec, ...patch } })
             assert.equal(res.statusCode, 400)
         }
+        const explicit = await access("trial", { ...input, spec: { ...input.spec, fields } })
+        assert.equal(explicit.statusCode, 200, explicit.body)
+        assert.deepEqual(explicit.json().fields, fields)
         const trial = await access("trial", input)
         assert.equal(trial.statusCode, 200, trial.body)
         assert.deepEqual(transformTrialResponseSchema.parse(trial.json()).fields, fields)

@@ -1,19 +1,18 @@
 import type { ReactNode } from "react"
-import type { DisplayDecision } from "@shared/display-plan/evaluate"
-import { DisplayStatus } from "./display-status"
+import type { DisplayPage } from "./cells/display-page"
 import { Button } from "@/components/ui/button"
 import { WorkspaceComponentTitle, WorkspaceQueryActions, WorkspaceQueryDescription } from "../shared/query-content"
-import { outputFilterOptions } from "../shared/control-values"
+import { fieldLabels, outputFilterOptions } from "../shared/control-values"
 import { ColumnSettings, type TableLayout } from "./columns"
 import { TableSearch } from "./filters"
 import { TableViews } from "./views"
 import type { TableBlockProps, TablePageActions } from "./table-block"
 
 type HeaderProps = Pick<TableBlockProps, "component" | "query" | "source" | "state" | "commitTable" | "result" | "parent" |
-    "parentTitle" | "parentKeyTransformed" | "relatedRows" | "toolbar" | "exportControl" | "formula"> & {
+    "parentTitle" | "parentKeyTransformed" | "relatedRows" | "toolbar" | "exportControl"> & {
     layout: TableLayout
     visible: TableLayout["visible"]
-    decisions: ReadonlyMap<string, DisplayDecision[]>
+    decisions: DisplayPage
     page: TablePageActions
     formTools?: ReactNode
     fullscreen: ReactNode
@@ -21,19 +20,19 @@ type HeaderProps = Pick<TableBlockProps, "component" | "query" | "source" | "sta
 
 export function TableHeaderTools({
     component, query, source, result, state, relatedRows, parent, parentTitle, toolbar, exportControl, commitTable,
-    layout, visible, page, formTools, fullscreen, decisions, formula, parentKeyTransformed,
+    layout, visible, page, formTools, fullscreen, decisions, parentKeyTransformed,
 }: HeaderProps) {
     const view = state.activeView
     const { fixedCount } = state
     const searchable = visible.map(c => c.field).filter(field => !result.disabledFields?.filter.includes(field))
     const hints = outputFilterOptions(query, result.filterOptions)
-    const filterColumns = layout.columns.map(c => ({ ...c, filter: hints.get(c.field) }))
+    const filterColumns = layout.columns.map(c => ({ ...c, filter: hints.get(c.field),
+        labels: fieldLabels(c.field, result.rows, decisions) }))
     return (
         <div className="@container/table-header flex flex-wrap items-center gap-1.5 border-b px-3 py-2 max-[540px]:px-2">
             <div className="min-w-0 flex-1">
                 <WorkspaceComponentTitle title={component.title} source={source} />
                 <WorkspaceQueryDescription query={query} />
-                <DisplayStatus columns={visible} result={result} decisions={decisions} />
                 {component.rowsFrom && parent && !result.failure && (
                     <p role="status" className="mt-1 text-xs wrap-anywhere">
                         已选择「{parentTitle}」中的 {component.rowsFrom.keyField}
@@ -57,7 +56,7 @@ export function TableHeaderTools({
                     <Button size="xs" variant="ghost" onClick={() => state.apply({ ...state.options, sorts: undefined })}>恢复默认排序</Button>
                 )}
                 {state.warning && <p role="alert" className="text-xs text-warning">{state.warning}</p>}
-                <ColumnSettings layout={layout} formula={formula} transforms={component.transforms} result={result} query={query} onFormat={commitTable && ((patch) => {
+                <ColumnSettings layout={layout} onHeader={commitTable && ((patch) => {
                     const columns = new Map(component.columns?.map((item) => [item.field, item]))
                     const next = { ...columns.get(patch.field), ...patch }
                     if (Object.entries(next).some(([key, value]) => key !== "field" && value !== undefined)) {

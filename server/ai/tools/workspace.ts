@@ -5,11 +5,14 @@ import { bindingIssue } from "./diagnostic.js"
 
 export const describeWorkspace = {
     name: "describe_workspace",
-    description: "读取可见组件和绑定，指定 queryId 可单独获取授权查询定义、SQL 与参数。不含业务记录。",
+    description: "查可见组件和绑定。传 queryId 读授权 SQL 和参数，或传 catalog 按组件、字段和 nextCursor 查本轮目标引用。",
     inputSchema: workspaceDescriptionSchema,
-    execute({ queryId }, { describeWorkspace }) {
+    execute(input, { describeWorkspace, workspaceTargets, remainingBytes }) {
         if (!describeWorkspace) return { ok: false, code: "scope_restricted", message: "没有可查看的工作台。" }
-        const data = describeWorkspace(queryId)
+        if (input.catalog) return workspaceTargets?.page(input, remainingBytes) ??
+            bindingIssue(["catalog"], "当前范围没有此目标目录。请核对可用能力。", "binding", true)
+        const { queryId } = input
+        const data = describeWorkspace(queryId, remainingBytes)
         if (queryId && (!data || typeof data === "object" && "queries" in data && Array.isArray(data.queries) && !data.queries.length)) {
             return bindingIssue(["queryId"], data && typeof data === "object" && "message" in data
                 ? "该查询定义超出单次工具输出预算。请保留原查询或缩小操作范围。"

@@ -41,6 +41,7 @@ export default async function assistantDiagnostics(page, origin) {
     assert.ok(requests.includes(turns + "/" + interrupted.requestId + "/diagnostics"))
     const process = page.locator("details").filter({ has: page.locator('ol[aria-label="本轮处理过程"]') }).first()
     await process.locator("summary").filter({ hasText: "读取表结构" }).click()
+    assert.match(await process.locator("summary").innerText(), /读取表结构（执行 1 次，复用 2 次）/)
     assert.match(await process.innerText(), /工具调用 · 读取表结构 describe_dataset · 成功/)
     assert.doesNotMatch(await process.innerText(), /records|Alpha|验收测试库/)
     await button("本轮处理详情").click()
@@ -56,6 +57,21 @@ export default async function assistantDiagnostics(page, origin) {
     await page.keyboard.press("Escape")
     await details.waitFor({ state: "hidden" })
 
+    // B32–33. Reusing the same capability receipt does not execute another tool.
+    const stalled = page.waitForResponse(response => response.url() === turns)
+    await prompt.fill("重复核对组件能力")
+    await button("发送").click()
+    const repeated = await (await stalled).json()
+    assert.equal(repeated.blocks.at(-1).blocked, "repeat_read")
+    assert.equal(repeated.blocks.at(-1).modelText, true)
+    const summaryText = "查看组件能力（执行 1 次，复用 2 次）"
+    const receipt = page.locator("details").filter({ has: page.locator("summary").filter({ hasText: summaryText }) }).last()
+    await receipt.locator("summary").click()
+    assert.equal(await receipt.locator("li").filter({ hasText: "复用已有结果 · 查看组件能力" }).count(), 2)
+    assert.doesNotMatch(await receipt.innerText(), /读取表结构|记录结构|component\.count|已保存|验收测试库/)
+    await page.getByText("本轮未完成 · 模型说明 · 未交付草稿或查询方案", { exact: true }).last().waitFor()
+    await page.getByText(/我重复查看了相同的组件说明/).last().waitFor()
+
     const reason = "当前工具不支持这个参数，请选择其他模型。"
     await page.route(turns, route => route.fulfill({ status: 400, json: {
         requestId: route.request().postDataJSON().requestId, traceId: crypto.randomUUID(),
@@ -66,7 +82,7 @@ export default async function assistantDiagnostics(page, origin) {
     await button("发送").click()
     await page.getByText(reason, { exact: false }).first().waitFor()
     assert.equal(await prompt.inputValue(), "保留精确的校验原因")
-    const refused = page.locator("details").filter({ hasText: "处理过程 · 系统、复用已有结果" }).last()
+    const refused = page.locator("details").filter({ hasText: "处理过程 · 读取表结构（复用 1 次）" }).last()
     await refused.locator("summary").click()
     await refused.getByText(/复用已有结果 · 读取表结构/).waitFor()
     if (await process.getAttribute("open") === null) await process.locator("summary").click()
@@ -108,5 +124,46 @@ export default async function assistantDiagnostics(page, origin) {
     assert.equal(request.events, undefined, "A sealed failure acknowledges previously submitted events")
     assert.equal(request.taskAction, undefined)
     await page.getByText("本轮未完成 · 模型说明", { exact: true }).last().waitFor()
+    await page.route(turns, route => route.fulfill({ json: {
+        requestId: route.request().postDataJSON().requestId, traceId: crypto.randomUUID(),
+        activity: [
+            { kind: "tool", tool: "inspect_field", code: "invalid_input", issue: "inspection_classification" },
+            { kind: "tool", tool: "inspect_field", code: "ok", inspection: "too_many_values", valueLimit: 20, reusedDictionary: true },
+            { kind: "tool", tool: "inspect_field", code: "ok", inspection: "success" },
+        ],
+        blocks: [{ kind: "question", modelText: true, text: "没有取得完整取值。是否有可用字典？", options: [] }],
+    } }), { times: 1 })
+    await prompt.fill("翻译已授权字段的取值")
+    await prompt.press("Enter")
+    await page.getByText("模型说明 · 已尝试核对字段取值，未保存修改", { exact: true }).last().waitFor()
+    const inspection = page.locator("details").filter({ hasText: "不同取值超过 20 项，未返回取值" }).last()
+    const summary = inspection.locator("summary")
+    assert.match(await summary.innerText(), /不同取值超过 20 项.*仅复用已有字典，覆盖范围未核实.*字段核对完成/)
+    await summary.click()
+    await inspection.locator("li").filter({ hasText: "缺少字段敏感性和分类判断" }).waitFor()
+    assert.doesNotMatch(await inspection.innerText(), /inspect_field · 成功/)
+    await page.route(turns, route => route.fulfill({ json: {
+        requestId: route.request().postDataJSON().requestId, traceId: crypto.randomUUID(),
+        blocks: [{ kind: "question", blocked: "no_progress", text: "核对字段时未取得结果。", options: [] }],
+    } }), { times: 1 })
+    await prompt.fill("再次核对")
+    await prompt.press("Enter")
+    await page.getByText("本轮未完成 · 系统诊断", { exact: true }).last().waitFor()
+    await page.route(turns, route => route.fulfill({ json: {
+        requestId: route.request().postDataJSON().requestId, traceId: crypto.randomUUID(),
+        activity: [
+            ...Array.from({ length: 4 }, () => ({ kind: "tool", tool: "propose_workspace", code: "invalid_draft" })),
+            ...Array.from({ length: 2 }, () => ({ kind: "reuse", tool: "propose_workspace", code: "same_failure" })),
+            { kind: "tool", tool: "describe_workspace", code: "ok" },
+        ],
+        blocks: [{ kind: "text", blocked: "validation", modelText: true, text: "我提交了方案，但校验没有通过。", refs: [] }],
+    } }), { times: 1 })
+    await prompt.fill("重新生成")
+    await prompt.press("Enter")
+    const checks = page.locator("details").filter({ hasText: "执行 4 次，复用失败结果 2 次，草稿未通过校验 4 次" }).last()
+    await checks.locator("summary").click()
+    assert.equal(await checks.locator("li").filter({ hasText: "复用上次失败结果，未重新执行" }).count(), 2)
+    await page.getByText("本轮未完成 · 模型说明 · 已尝试生成草稿，未交付或保存", { exact: true }).last().waitFor()
+    assert.doesNotMatch(await checks.innerText(), /已保存|SELECT|脚本源码|private-/)
     return { pending: true, completed: true, failure: true }
 }

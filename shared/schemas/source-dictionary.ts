@@ -1,8 +1,9 @@
 import { z } from "zod"
+import { dictionaryLimits } from "../dictionary-limits.js"
 import { tableTones } from "./workspace-blocks/table-format.js"
 
 const identifier = z.string().min(1).max(255)
-const scalar = z.union([z.string().min(1).max(64).regex(/^[^\p{Cc}\p{Zl}\p{Zp}]+$/u), z.int(), z.boolean()])
+const scalar = z.union([z.string().min(1).max(dictionaryLimits.valueLength).regex(/^[^\p{Cc}\p{Zl}\p{Zp}]+$/u), z.int(), z.boolean()])
 const label = z.string().trim().min(1).max(100).regex(/^[^\p{Cc}\p{Zl}\p{Zp}]+$/u)
 const color = z.enum(tableTones)
 const revision = z.int().nonnegative()
@@ -11,16 +12,16 @@ const target = { table: identifier, field: identifier }
 
 export const dictionaryMappingSchema = z.strictObject({ value: scalar, label, color: color.optional() })
 export const dictionarySummarySchema = z.strictObject({
-    ...target, count: z.int().min(0).max(100), disabled: z.boolean(),
+    ...target, count: z.int().min(0).max(dictionaryLimits.capacity), disabled: z.boolean(),
     reuse: z.enum(["labels", "distinct_colors", "incomplete"]).optional(),
 })
 export const sourceDictionarySchema = z.strictObject({
     revision, binding, disabled: z.boolean(),
     entries: z.array(dictionaryMappingSchema.extend({
         manualLabel: z.literal(true).optional(), manualColor: z.literal(true).optional(),
-    })).max(100),
-    removed: z.array(scalar).max(100),
-})
+    })).max(dictionaryLimits.capacity),
+    removed: z.array(scalar).max(dictionaryLimits.capacity),
+}).refine(row => row.entries.length + row.removed.length <= dictionaryLimits.capacity, "字典容量不足，已移除项仍占用容量。")
 
 const change = z.strictObject({
     revision, binding, action: z.enum(["edit", "remove", "disable", "enable", "reset"]),

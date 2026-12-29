@@ -2,7 +2,6 @@ import { subviewOf } from "../../shared/workspace-subviews.js"
 import { isDeepStrictEqual } from "node:util"
 import { controlBinding } from "../../shared/control-binding.js"
 import { recordLayoutFields } from "../../shared/schemas/workspace-blocks/record-view.js"
-import { displayChanges } from "../../shared/display-plan/document.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
 import { ServiceError } from "../errors.js"
@@ -26,10 +25,9 @@ function bindingOf(component: DataComponent) {
         return data
     }
     if (binding.type === "chart" || binding.type === "metric") {
-        if ("valueFormat" in binding) delete binding.valueFormat
         if ("fieldLabels" in binding) delete binding.fieldLabels
         if (binding.type === "chart") {
-            const { chartType, xFormat: _horizontal, appearance: _appearance, series, ...data } = binding
+            const { chartType, appearance: _appearance, series, ...data } = binding
             return { ...data, numericX: chartType === "scatter", series: series?.map(({ field }) => field) }
         }
     }
@@ -72,12 +70,6 @@ export function changedBindingQueries(document: WorkspaceDocument, previous?: Wo
         if (component.type !== "table" && component.type !== "detail") continue
         const parent = component.type === "table" ? component.rowsFrom : component.rowFrom
         if (parent && changedTables.has(parent.componentId)) changed.add(component.queryId)
-    }
-    // Recheck only the edited rule's binding. Other column settings and
-    // dependent components do not gain new data access from presentation.
-    for (const { componentId } of displayChanges(previous, document)?.columns ?? []) {
-        const target = document.components.find((item) => item.id === componentId)
-        if (target?.type === "table") changed.add(target.queryId)
     }
     // A private detail reads both bindings. Recheck the other endpoint even if its
     // saved query alone would still be available outside the current editing scope.

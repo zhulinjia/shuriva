@@ -49,10 +49,9 @@ test("new reads replace active and queued reads, never publish late replies, and
     pending[0]!({ ok: true, values: ["obsolete"] })
     pending[1]!(success)
     assert.deepEqual(await c, success)
-    const tasks = Array.from({ length: 16 }, (_, i) => scheduler.run(job, options("target-" + i)))
+    const tasks = Array.from({ length: 100 }, (_, i) => scheduler.run(job, options("target-" + i)))
     await nextTick()
     assert.equal(signals.length, 3)
-    assert.deepEqual(await scheduler.run(job, options("overflow")), failure("limit"))
     scheduler.stop()
     for (const reply of await Promise.all(tasks)) assert.deepEqual(reply, failure("cancelled"))
     assert.equal(local.markers.size, 0)
@@ -152,32 +151,98 @@ test("ordinary errors pause after three consecutive failures, crashes and resour
     assert.deepEqual([...local.markers.values()], ["paused", "paused", "paused"])
 })
 
-test("distinct reads share elapsed budget, retries and stop do not reset a spent read", async () => {
+for (const count of [16, 17, 50, 100]) test(count + " bindings wait independently before authorizing a read", async () => {
     let now = 0
     let calls = 0
     const scheduler = new TransformScheduler(async () => {
         calls++
+        await nextTick()
         now += 700
         return success
     }, new TransformSafeMode(device()), () => now)
-    assert.deepEqual(await scheduler.run(job, options("one")), success)
-    assert.deepEqual(await scheduler.run(job, options("two")), success)
-    assert.deepEqual(await scheduler.run(job, options("three")), failure("limit"))
+    const prepared: number[] = []
+    const results = Array.from({ length: count }, (_, i) => {
+        const config = options("target-" + i, "same-read")
+        return scheduler.schedule(config.key, config.signal, (_, execute) => {
+            prepared.push(i)
+            assert.equal(calls, i)
+            return execute(job, config)
+        })
+    })
+    assert.deepEqual(prepared, [0])
+    assert.deepEqual(await Promise.all(results), Array(count).fill(success))
+    assert.equal(calls, count)
+    assert.deepEqual(prepared, Array.from({ length: count }, (_, i) => i))
+})
+
+test("cancellation cannot buy unbounded execution on one read, unrelated targets have separate budgets", async () => {
+    let now = 0
+    let cancelled = true
+    const scheduler = new TransformScheduler(async () => {
+        if (cancelled) {
+            now += 4000
+            scheduler.stop()
+        }
+        return success
+    }, new TransformSafeMode(device()), () => now)
+    assert.deepEqual(await scheduler.run(job, options("one")), failure("cancelled"))
+    cancelled = false
     scheduler.stop()
-    now += 2_000
+    assert.deepEqual(await scheduler.run(job, options("two", "one")), success)
     assert.deepEqual(await scheduler.run(job, options("one")), failure("limit"))
-    assert.equal(calls, 3)
+    assert.equal(scheduler.paused("one"), false)
     assert.deepEqual(await scheduler.run(job, options("one", "fresh")), success)
 })
 
-test("view budget debits actual input and output before another task can cross the Worker boundary", async () => {
+test("finished jobs release input and output capacity, a single oversized input still cannot cross the boundary", async () => {
     const large = { ...job, inputs: Array.from({ length: 200 }, () => ({ v1: "a".repeat(2_500) })) }
     const reply: SandboxReply = { ok: true, values: large.inputs.map(() => "b".repeat(1_250)) }
     let runs = 0
     const scheduler = new TransformScheduler(async () => { runs++; return reply }, new TransformSafeMode(device()), () => 0)
-    for (let i = 0; i < 5; i++) assert.deepEqual(await scheduler.run(large, options("target" + i)), reply)
-    assert.deepEqual(await scheduler.run(large, options("last")), failure("limit"))
+    for (let i = 0; i < 12; i++) assert.deepEqual(await scheduler.run(large, options("target" + i, "batch")), reply)
     assert.deepEqual(await scheduler.run({ ...job, inputs: [{ v1: "x".repeat(524_288) }] }, options("too-large")), failure("limit"))
-    assert.equal(runs, 5)
-    assert(!scheduler.paused("last"))
+    assert.equal(runs, 12)
+    assert(!scheduler.paused("target11"))
+})
+
+test("row and scalar invocations partition by bytes and rows, page jobs remain atomic", async () => {
+    const calls: number[] = []
+    const scheduler = new TransformScheduler(async task => {
+        calls.push(task.inputs.length)
+        return { ok: true, values: task.inputs.map(row => String(row.v1).slice(0, 4)) }
+    }, new TransformSafeMode(device()))
+    const inputs = Array.from({ length: 401 }, (_, i) => ({ v1: String(i) }))
+    const result = { ok: true, values: inputs.map(row => row.v1) }
+    for (const scope of ["value", "row", "page"] as const) {
+        assert.deepEqual(await scheduler.run({ ...job, scope, inputs }, options(scope)), result)
+    }
+    assert.deepEqual(calls, [200, 200, 1, 200, 200, 1, 401])
+    const large = { ...job, inputs: [{ v1: "a".repeat(300_000) }, { v1: "b".repeat(300_000) }] }
+    assert.deepEqual(await scheduler.run(large, options("big")), { ok: true, values: ["aaaa", "bbbb"] })
+    assert.deepEqual(await scheduler.run({ ...large, scope: "page" }, options("big-page")), failure("limit"))
+    assert.deepEqual(calls.slice(7), [1, 1])
+})
+
+test("large UTF-8 cells fit the actual output allowance, accumulated overflows fail without partial values", async () => {
+    const text = "文".repeat(2000)
+    const scheduler = new TransformScheduler(async task => ({
+        ok: true, values: task.inputs.map(row => row.v1 === "pad" ? "x".repeat(1300) : text),
+    }), new TransformSafeMode(device()))
+    assert.deepEqual(await scheduler.run(job, options("single")), { ok: true, values: [text] })
+    const inputs = Array.from({ length: 401 }, () => ({ v1: "pad" }))
+    assert.deepEqual(await scheduler.run({ ...job, inputs }, options("too-large")), failure("limit"))
+})
+
+test("a lease expiring in flight cancels the invocation without leaving the view pending or pausing later reads", async () => {
+    const lease = new AbortController()
+    let calls = 0
+    const scheduler = new TransformScheduler(async () => {
+        if (!calls++) lease.abort()
+        return success
+    }, new TransformSafeMode(device()))
+    const result = await scheduler.schedule("binding", new AbortController().signal, (_, execute) =>
+        execute(job, { ...options("binding"), signal: lease.signal }))
+    assert.deepEqual(result, failure("cancelled"))
+    assert(!scheduler.paused("binding"))
+    assert.deepEqual(await scheduler.run(job, options("binding", "next")), success)
 })

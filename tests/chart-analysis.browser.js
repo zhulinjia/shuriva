@@ -23,7 +23,6 @@ export default async function chartAnalysis(page, origin) {
     const day = { unit: "day", range: { type: "fixed", from: "2026-05-02", to: "2026-05-02" } }
     const amounts = {
         type: "chart", chartType: "line", queryId: "daily", xField: "period", yField: "total",
-        valueFormat: { format: "currency", scale: "cents", currency: "CNY" },
     }
     const comparison = { ...amounts, id: "comparison", title: "上期比较", time: day, analysis: { comparison: "previous" } }
     const trend = {
@@ -36,7 +35,7 @@ export default async function chartAnalysis(page, origin) {
     }
     const raw = {
         id: "raw", type: "chart", title: "申请异常", chartType: "bar", queryId: "raw",
-        xField: "payment_id", yField: "amount", analysis: { anomaly: true },
+        xField: "payment_id", yField: "amount", analysis: { anomaly: true, anomalyMultiplier: 1.25, warning: 8000, warningOperator: "gt" },
     }
     const components = [
         comparison, trend, ranked, raw,
@@ -98,9 +97,9 @@ export default async function chartAnalysis(page, origin) {
     assert.deepEqual((await year.json()).rows, [])
     const headline = chart => chart.locator("[data-chart-trend] summary")
     await headline(compare).waitFor()
-    assert.match(await headline(compare).innerText(), /2026-05-02 较上期 2026-05-01 · \+72.73%/)
+    assert.match(await headline(compare).innerText(), /2026-05-02 较上期 2026-05-01 · 0\.7272/)
     await headline(compare).click()
-    assert.match(await compare.locator("[data-chart-trend] p").innerText(), /¥19.00.*¥11.00.*绝对值/)
+    assert.match(await compare.locator("[data-chart-trend] p").innerText(), /1900.*1100.*绝对值/)
     await headline(compare).click()
     const details = page.getByRole("dialog", { name: "查询详情" })
     for (const [control, response] of [
@@ -118,9 +117,9 @@ export default async function chartAnalysis(page, origin) {
     await page.keyboard.press("Escape")
     await details.waitFor({ state: "hidden" })
     await surface(compare).focus()
-    await tip(compare).getByText(/较上期 \+72\.73%/).waitFor()
-    assert.match(await tip(compare).innerText(), /上期 · ¥11\.00/)
-    assert.match(await tip(compare).innerText(), /total · ¥19\.00/)
+    await tip(compare).getByText(/较上期 0\.7272/).waitFor()
+    assert.match(await tip(compare).innerText(), /上期 · 1100/)
+    assert.match(await tip(compare).innerText(), /total · 1900/)
     await setAutoRefresh(page, compare, 30)
     const refreshes = []
     const interruptPrevious = async (route) => {
@@ -166,7 +165,7 @@ export default async function chartAnalysis(page, origin) {
         await page.unroute(endpoint, delayedCurrent)
     }
     await headline(compare).waitFor()
-    assert.match(await headline(compare).innerText(), /较上期.*\+140\.00%/)
+    assert.match(await headline(compare).innerText(), /较上期.*1\.4/)
 
     const grain = compare.getByLabel("时间粒度", { exact: true })
     const [hourly, baseline] = await Promise.all([
@@ -176,7 +175,7 @@ export default async function chartAnalysis(page, origin) {
     assert.equal(baseline.request().postDataJSON().params.chart.unit, "hour")
     await compare.getByRole("button", { name: "上期", exact: true }).waitFor()
     await surface(compare).focus()
-    await tip(compare).getByText(/较上期 \+72\.73%/).waitFor()
+    await tip(compare).getByText(/较上期 0\.7272/).waitFor()
     await grain.selectOption("day")
     await compare.getByRole("button", { name: "上期", exact: true }).waitFor()
     await range.selectOption("all")
@@ -186,7 +185,7 @@ export default async function chartAnalysis(page, origin) {
     await checkPrecisePeriods(page, compare, endpoint, range)
     await Promise.all([read("comparison", "yesterday"), read("comparison", "2026-05-01"), range.selectOption({ label: "昨天" })])
     await surface(compare).focus()
-    await tip(compare).getByText(/较上期 \+72\.73%/).waitFor()
+    await tip(compare).getByText(/较上期 0\.7272/).waitFor()
     const lastYear = region("去年比较")
     await surface(lastYear).focus()
     await tip(lastYear).getByText(/上年同期 · 无记录/).waitFor()
@@ -194,14 +193,14 @@ export default async function chartAnalysis(page, origin) {
 
     assert.match(await headline(lastYear).innerText(), /2025-05-02.*数据不完整/)
     await summary(total).waitFor()
-    assert.match(await headline(total).innerText(), /首尾变化 \+72.73%/)
-    assert.match(await summary(total).innerText(), /最高.*¥19\.00.*最低.*¥11\.00.*平均.*¥15\.00/s)
+    assert.match(await headline(total).innerText(), /首尾变化 0\.7272/)
+    assert.match(await summary(total).innerText(), /最高.*1900.*最低.*1100.*平均.*1500/s)
     assert.equal(await total.locator(".recharts-reference-line-line").count(), 3)
     await surface(total).focus()
     await tip(total).getByText(/低于预警线/).waitFor()
     await surface(total).press("ArrowRight")
-    await tip(total).getByText(/累计 · ¥30\.00/).waitFor()
-    assert.match(await tip(total).innerText(), /2 期移动平均 · ¥15\.00/)
+    await tip(total).getByText(/累计 · 3000/).waitFor()
+    assert.match(await tip(total).innerText(), /2 期移动平均 · 1500/)
     const gap = region("缺口之后")
     await gap.getByText(/缺少 1 个时段/).waitFor()
     assert.match(await headline(gap).innerText(), /缺少实测值/)
@@ -210,11 +209,11 @@ export default async function chartAnalysis(page, origin) {
     await surface(gap).press("ArrowRight")
     await tip(gap).getByText(/2026-05-02/).waitFor()
     assert.match(await tip(gap).innerText(), /累计 · —/)
-    assert.match(await tip(gap).innerText(), /2 期移动平均 · ¥15\.00/)
+    assert.match(await tip(gap).innerText(), /2 期移动平均 · 1500/)
 
     // The least frequent state is first in SQL. Ranking must keep the larger state and its original denominator.
     await surface(ranking).focus()
-    assert.match(await tip(ranking).innerText(), /PAID[\s\S]*80(?:\.0+)?%/)
+    assert.match(await tip(ranking).innerText(), /PAID[\s\S]*0\.8/)
     assert.equal(await ranking.locator(".recharts-bar-rectangle path").count(), 1)
     assert.match(await summary(ranking).innerText(), /最高.*4.*最低.*1.*平均.*2\.5/s)
     const partial = region("截断结果")
@@ -223,9 +222,26 @@ export default async function chartAnalysis(page, origin) {
     await surface(partial).focus()
     assert.doesNotMatch(await tip(partial).innerText(), /%|占比/)
     const anomaly = region(raw.title)
+    await anomaly.getByText(/1\.25 倍四分位距/).waitFor()
     await anomaly.locator(".recharts-bar-rectangle path").nth(2).hover()
     await tip(anomaly).getByText(/异常值/).waitFor()
+    await tip(anomaly).getByText(/高于预警线/).waitFor()
     assert.match(await tip(anomaly).innerText(), /9000/)
+    await anomaly.getByRole("button", { name: "更多图表操作" }).click()
+    await page.getByRole("button", { name: "图表设置", exact: true }).click()
+    const settings = page.getByRole("dialog", { name: "图表设置", exact: true })
+    const direction = settings.getByLabel("预警方向", { exact: true })
+    const multiplier = settings.getByLabel("四分位距倍数", { exact: true })
+    assert.equal(await direction.inputValue(), "gt")
+    assert.equal(await multiplier.inputValue(), "1.25")
+    await direction.selectOption("lt")
+    await multiplier.fill("2.5")
+    await settings.getByLabel("预警值", { exact: true }).fill("")
+    await settings.getByRole("checkbox", { name: "标出异常值" }).click()
+    await direction.waitFor({ state: "detached" })
+    await multiplier.waitFor({ state: "detached" })
+    await settings.getByRole("button", { name: "取消", exact: true }).click()
+    await settings.waitFor({ state: "hidden" })
     await page.setViewportSize({ width: 375, height: 740 })
     await page.waitForFunction(() => document.documentElement.scrollWidth <= window.innerWidth)
     assert.deepEqual(errors, [])
@@ -294,7 +310,13 @@ async function checkAdaptive(page, origin, post, datasourceId) {
     assert.deepEqual(current.previous.map(row => row.events), [1, 1])
     const ticks = chart.locator(".recharts-cartesian-axis-tick-value")
     await ticks.first().waitFor()
-    assert.ok((await ticks.allTextContents()).some(label => /^11:\d\d$/.test(label)), JSON.stringify(await ticks.allTextContents()))
+    // Without an explicit script, even intraday ticks retain the complete query key.
+    const checkKeys = async expected => {
+        const labels = await ticks.allTextContents()
+        assert.ok(labels.some(label => expected.includes(label)), JSON.stringify(labels))
+        assert.ok(!labels.some(label => /^\d\d:/.test(label)))
+    }
+    await checkKeys(keys)
     await button("更多图表操作").click()
     await page.getByLabel("选择数据点", { exact: true }).selectOption("0")
     await page.keyboard.press("Escape")
@@ -303,7 +325,7 @@ async function checkAdaptive(page, origin, post, datasourceId) {
     assert.deepEqual(drill.rows.map(row => row.period), ["2026-05-03 11:30:01", "2026-05-03 11:30:49"])
     assert.deepEqual(drill.previous.map(row => row.period), ["2026-05-03 11:30:01"])
     await ticks.first().waitFor()
-    assert.ok((await ticks.allTextContents()).some(label => /^11:30:\d\d$/.test(label)), JSON.stringify(await ticks.allTextContents()))
+    await checkKeys(drill.calendar.keys)
     await checked(() => button("返回上一级").click(), { anchor })
     assert.equal(await grain.inputValue(), "auto")
     const manual = await checked(() => grain.selectOption("5m"), { unit: "5m" })

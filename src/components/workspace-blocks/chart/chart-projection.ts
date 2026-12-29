@@ -1,6 +1,7 @@
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import type { BlockConfig, BlockResult } from "../shared/types.js"
-import { formattedValue } from "../shared/scalar.js"
+import { displayText } from "../../../../shared/transform-result.js"
+import { displayValue } from "../shared/display-value.js"
 import { transformColumn, transformText } from "../shared/transform-display.js"
 
 // Drivers may return decimals as strings. Keep the original precision for the tooltip.
@@ -14,20 +15,26 @@ export function numericValue(value: unknown) {
 }
 
 export function chartProjection(component: BlockConfig<"chart">, rows: WorkspaceQueryRow[], transforms?: BlockResult["transforms"]) {
-    const { xField, yField, xFormat, valueFormat } = component
+    const { xField, yField } = component
     const x = transformColumn(component, xField, transforms, rows.length)
     const y = transformColumn(component, yField, transforms, rows.length)
     const unavailable = [x, y].find((item) => item && item.state !== "ready")
     if (unavailable) return { series: [], message: transformText(unavailable, 0) }
     const series = rows.map((row, index) => {
-        const label = x ? transformText(x, index) : formattedValue(row[xField], xFormat)
-        const gap = x?.state === "ready" && x.values[index] === undefined
-        const original = gap ? "未匹配" : y ? transformText(y, index, valueFormat) : formattedValue(row[yField], valueFormat)
-        const number = y?.state === "ready" ? y.values[index] : undefined
-        const value = gap ? null : !y ? numericValue(row[yField]) : typeof number === "number" ? number : null
+        const label = x ? transformText(x, index) : displayValue(row[xField])
+        const original = y ? transformText(y, index) : displayValue(row[yField])
+        const value = numericValue(row[yField])
         return { label, value, original }
     })
     return { series }
+}
+
+export function derivedLabel(chart: BlockConfig<"chart">, transforms: BlockResult["transforms"], field: string, raw: string) {
+    const binding = chart.transforms?.find(item => item.target === field)
+    if (!binding) return raw
+    if (binding.scope !== "value") return "衍生值不可用"
+    const display = transforms?.get(field)
+    return displayText(display?.state === "ready" ? display.derived?.get(raw) : undefined)
 }
 
 // Keep the same horizontal slot for every category, including gaps and repeated labels.

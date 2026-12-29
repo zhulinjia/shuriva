@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { matchesPlan } from "../../server/ai/edit-result.js"
+import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { mergeInsertion } from "../../server/workspaces/editing/insertion.js"
@@ -113,7 +113,7 @@ test("removing components never rewrites surviving bindings", async () => {
         assert.deepEqual(document.queries, targets.includes("list") ? [original.queries[0]] : original.queries)
         if (targets.length === 1 && targets[0] === "peer") {
             const lost = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, title: "改名" }, table] })
-            assert.ok(!matchesPlan(original, lost, { actions }))
+            assert.ok(!matchesEdit(original, lost, { type: "structure", operations: [{ type: "component.remove", componentId: "peer" }] }))
         }
     }
     assert.deepEqual(original.components[0], chart)

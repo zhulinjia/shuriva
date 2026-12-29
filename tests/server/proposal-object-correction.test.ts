@@ -28,7 +28,9 @@ test("two control objects are fixed in one explicit decision, without a second p
     assert.partialDeepStrictEqual(doc.components[0], { ...table, controls: [numbered, control] })
     assert.equal(trial.prepared.length, 1)
     assert.equal(trial.requests.length, 3)
-    assert.deepEqual(trial.contracts[2]?.toSorted(), ["repair_proposal", "replan"])
+    for (const name of ["repair_proposal", "replan", "describe_dataset", "propose_workspace"]) {
+        assert.ok(trial.contracts[2]?.includes(name), name)
+    }
     assert.partialDeepStrictEqual(trial.requests[2], {
         editable: [], revision: 1,
         suggestedRepair: { revision: 1, edits: [keep("controls", 0), keep("controls", 1)] },
@@ -55,13 +57,14 @@ test("mixed errors allow metadata lookup and a combined repair of a leaf, column
     assert.doesNotMatch(JSON.stringify(trial.requests), /privateExtra|unseen-token|anotherSecret|not-public/)
 })
 
-test("a successful SQL preflight cannot instruct the focused reviewer to use an unavailable tool", async () => {
+test("a successful SQL preflight still allows choosing between a new proposal and a suggested correction", async () => {
     const broken = readProposal(id, sql, [{ ...table, controls: [{ ...control, ...hidden }] }])
     const trial = scriptedReads(id, [inspect, toolCall("validate_query", { sourceId: id, sql }), broken, patch(keep("controls", 0))])
     assertDraft(await trial.run())
     assert.match(JSON.stringify(trial.requests[2]), /用 propose_workspace 提交工作台/)
-    assert.doesNotMatch(JSON.stringify(trial.requests[3]), /用 propose_workspace 提交工作台/)
-    assert.deepEqual(trial.contracts[3]?.toSorted(), ["repair_proposal", "replan"])
+    assert.match(JSON.stringify(trial.requests[3]), /用 propose_workspace 提交工作台/)
+    assert.ok(trial.contracts[3]?.includes("propose_workspace"))
+    assert.ok(trial.contracts[3]?.includes("repair_proposal"))
 })
 
 test("the model can decline an object projection and replan when retained properties would lose intent", async () => {

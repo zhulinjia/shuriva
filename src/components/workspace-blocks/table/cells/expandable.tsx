@@ -2,9 +2,9 @@ import { useState } from "react"
 import { Button } from "@/components/ui/button"
 import { chunkSize, textChunk, textPreview } from "./text-preview"
 
-export function Expandable({ text, json }: { text: string; json: boolean }) {
+export function Expandable({ text }: { text: string }) {
     const [current, setCurrent] = useState(0)
-    if (!json && text.length <= 80) return text
+    if (text.length <= 80) return text
     const pages = Math.ceil(text.length / chunkSize)
     const page = Math.min(current, pages - 1)
     return (

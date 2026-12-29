@@ -37,13 +37,12 @@ export function preflightEdit(document: WorkspaceDocument, { actions }: EditPlan
         const issue = (text: string, code = "edit_constraint", field?: string) => ({
             ...clarify(text), validation: [{ path: ["actions", index, ...(field ? [field] : [])], reason: text, code }],
         })
-        if (action.kind === "recordEdit" && actions.length !== 1) return issue("局部展示修改请单独提交。")
+        if (action.kind === "recordEdit" && action.edit.kind === "borrow" && actions.length !== 1) {
+            return issue("借用展示需要单独核对字段映射，请独立提交。")
+        }
         if (action.kind === "clarify") return clarify(action.question)
         if (action.kind === "unsupported") {
             return { kind: "text" as const, refs: [], text: "本次未修改工作台。" + action.reason }
-        }
-        if (action.kind === "add" && action.count && action.count !== action.outputs.length) {
-            return issue("count 与 outputs 的长度必须一致。", "output_count", "count")
         }
         if (!("targetId" in action) || !action.targetId) continue
         const item = document.components.find((item) => item.id === action.targetId)
@@ -52,11 +51,10 @@ export function preflightEdit(document: WorkspaceDocument, { actions }: EditPlan
             const reason = editRestriction(item, action.aspect, document)
             if (reason === "api") return issue("当前组件展示接口返回的数据。请在接口提供的参数或返回字段中选择，或调整接口配置。")
             if (reason === "timeAxis") return issue("这张图没有按时间分组的横轴。请指定要用于统计的日期字段。")
-            if (reason === "script") return issue("图表已绑定显示脚本，无法同时添加统计分析。")
             if (reason) return issue("所选组件没有这项设置，请确认需要调整的目标。")
         }
         if ((action.kind === "addView" || action.kind === "addRowDetail" || action.kind === "changeView" || action.kind === "remove" ||
-            action.kind === "resize" || action.kind === "formatField") && !supportsEdit(item, action.kind, document)) {
+            action.kind === "resize") && !supportsEdit(item, action.kind, document)) {
             if (action.kind === "addRowDetail" && item.type === "table" && !item.rowsFrom && !item.form?.standalone &&
                 document.queries.some(q => q.id === item.queryId && !q.api && !q.identity)) {
                 return issue("行详情需要表格查询返回已授权的单列主键。当前查询没有可用主键。", "missing_row_identity")
@@ -65,14 +63,14 @@ export function preflightEdit(document: WorkspaceDocument, { actions }: EditPlan
         }
         const conflict = viewConflict(item, action, actions)
         if (conflict) return issue(conflict.text, "view_conflict")
-        if (action.kind === "addView" || action.kind === "copy") continue
+        // Record and column patches may touch independent fields on the same
+        // component. Resolve their actual references during ordered replay.
+        if (action.kind === "addView" || action.kind === "copy" || action.kind === "recordEdit" || action.kind === "tableColumns") continue
         if (action.kind === "update" && action.aspect !== "query" && action.aspect !== "binding" && !updateProperties(item, action.aspect).length &&
             actions.some(a => a !== action && a.kind === "update" && a.targetId === item.id)) {
             return issue("需要更改查询或绑定，请先确认新的字段和数据范围。")
         }
-        const slot = action.kind === "formatField"
-            ? [action.kind, action.role, action.role === "column" || action.role === "series" ? action.field : null]
-            : action.kind === "columnWidth" ? [action.kind, action.field]
+        const slot = action.kind === "columnWidth" ? [action.kind, action.field]
                 : action.kind === "update"
                     ? [action.kind, action.aspect] : [action.kind]
         const key = JSON.stringify([item.id, ...slot])

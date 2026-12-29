@@ -13,14 +13,20 @@ type Context = Parameters<typeof partialWorkspaceStep>[0] & {
 // value or the user's test instruction cannot supply the expected answer.
 export function savedMemoryStep(context: Context) {
     assert.doesNotMatch(JSON.stringify(context), /SO-\d{2}/)
-    if (context.instruction === "以后请按付款日统计销售额。") {
+    if (context.instruction === "以后请按付款日统计销售额，列表按日期排序，金额显示两位小数。") {
         assert.ok(!context.workspaceRules?.items.length)
         if (!context.results.length) return { kind: "call", tool: "suggest_workspace_rule", args: {
             delivery: { goal: "answer", requirements: [{ requirement: "提出统计日期口径" }] },
             rule: { title: "统计日期", requirement: "按付款日统计销售额" },
         } }
         assert.equal(context.results.at(-1)?.tool, "suggest_workspace_rule")
-        return { kind: "finish", blocks: [{ kind: "text", text: "统计日期口径待确认。", refs: [] }] }
+        if (context.results.length === 1) return { kind: "call", tool: "suggest_workspace_rule", args: {
+            rule: { title: "列表排序", requirement: "列表按日期排序", componentId: "list" },
+        } }
+        if (context.results.length === 2) return { kind: "call", tool: "suggest_workspace_rule", args: {
+            rule: { title: "金额展示", requirement: "金额显示两位小数" },
+        } }
+        return { kind: "finish", blocks: [{ kind: "text", text: "三条业务规则待分别确认。", refs: [] }] }
     }
     if (context.instruction === "核对当前工作台规则") {
         assert.ok(!context.dialogue?.length)

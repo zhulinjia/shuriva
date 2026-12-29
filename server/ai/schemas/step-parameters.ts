@@ -1,7 +1,7 @@
 import { z } from "zod"
 import { isReadStatement } from "../../datasources/sql/syntax.js"
 import type { ToolStep } from "../tools/types.js"
-import { canCreateSqlList, sqlDestinationHelp } from "../tool-policy.js"
+import { sqlDestinationHelp } from "../tool-policy.js"
 import { datasetParameters, proposeSqlSchema, queryDatasetInputSchema, validateSqlSchema } from "./workspace-tool-input.js"
 
 export function apiContract({ defaults, target, append }: ToolStep) {
@@ -17,7 +17,7 @@ export function apiContract({ defaults, target, append }: ToolStep) {
 export function sqlContract(step: ToolStep, propose: boolean) {
     const { sqlSources, target, defaults, standaloneOnly } = step
     const mutation = !standaloneOnly && sqlSources.some(source => source.engine !== "file")
-    const creation = !standaloneOnly && target === "new" && canCreateSqlList()
+    const creation = !standaloneOnly && target === "new"
     const modes = proposeSqlSchema.shape.destination.options.filter(dest =>
         dest === "query" || (dest === "create" ? creation : mutation))
     const sql = mutation ? validateSqlSchema.shape.sql : validateSqlSchema.shape.sql.describe("只读 SELECT 或 WITH。输出列名唯一，参数用 :name。")

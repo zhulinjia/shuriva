@@ -6,7 +6,14 @@ export default async function tableUx(page, origin) {
     page.setDefaultTimeout(12_000)
     await page.clock.install()
     await page.setViewportSize({ width: 1366, height: 660 })
-    const { id, button, checkbox, cell, errors, writes } = await openTable(page, origin, { columns: [{ field: "status", format: "json" }] })
+    // A genuinely long raw value still supports expand/collapse without a format switch.
+    await page.route("**/api/workspaces/*/query", async route => {
+        const response = await route.fetch()
+        const json = await response.json()
+        if (json.rows?.length) json.rows[0].status = "x".repeat(800)
+        await route.fulfill({ response, json })
+    })
+    const { id, button, checkbox, cell, errors, writes } = await openTable(page, origin)
     const region = page.getByRole("region", { name: "记录表", exact: true })
     const endpoint = origin + "/api/workspaces/" + id + "/query"
     const reads = []

@@ -1,15 +1,18 @@
+import type { DeliveryFact } from "./delivery-facts.js"
 import { isDeepStrictEqual } from "node:util"
-import { modelToolSchema } from "../../shared/schemas/assistant-trace.js"
+import { MAX_TASK_ITEMS } from "../../shared/schemas/task-progress.js"
+import { modelToolSchema, type TraceEvent } from "../../shared/schemas/assistant-trace.js"
 import { deliverySchema, deliveryTargetsSchema, type Delivery } from "./schemas/delivery.js"
 import { deliveryTargetSchema } from "./schemas/delivery-target.js"
 import { proposalSchema } from "./schemas/workspace-tool-input.js"
 import type { Call, Turn } from "./turn-state.js"
+import { isDeliveryTool } from "./turn-reads.js"
 import type { CandidateBlock } from "./candidate-validation.js"
 import { goalConflict, isWorkspaceGoal } from "./tool-policy.js"
 import { isSqlTool } from "./tools/propose-sql.js"
 import { parseToolInput, rejectedInput } from "./validation-feedback.js"
 
-export function tasksOf(turn: Turn, delivery: Delivery) {
+export function tasksOf(turn: Pick<Turn, "priorTaskProgress">, delivery: Delivery) {
     const prior = turn.priorTaskProgress?.items ?? []
     const used = new Set(delivery.requirements.map(item => item.id))
     let next = 0
@@ -28,15 +31,31 @@ export function deliveryContext(turn: Turn) {
     return delivery ? { delivery: { ...delivery, requirements: tasksOf(turn, delivery) }, ...(turn.targets && { targets: turn.targets }) } : {}
 }
 
+// For one user outcome a proposal can produce several independently bound
+// statistics. Expose all changed roles and leave the semantic decision to review.
+export function locateStatisticEffects(turn: Turn, delivery: Delivery, facts: ReadonlyMap<string, DeliveryFact>) {
+    if (delivery.requirements.length !== 1 || turn.targets?.some(t => t.check === "transform")) return false
+    const changed = [...facts.values()].filter(f => f.effect && (f.effectChanged || f.change === "added"))
+    if (!changed.some(f => f.effectChanged || Object.keys(f.effect!).some(k => k !== "aggregate")) &&
+        new Set(changed.map(f => f.componentId)).size < 2) return false
+    const taskId = tasksOf(turn, delivery)[0]!.id
+    const targets = [...turn.targets ?? []]
+    for (const { componentId, kind, field, role } of changed) {
+        if (!targets.some(t => t.componentId === componentId && t.kind === kind && t.field === field && t.role === role))
+            targets.push({ componentId, kind, field, role, taskId })
+    }
+    const parsed = deliveryTargetsSchema.safeParse(targets)
+    if (!parsed.success) return "capacity" as const
+    turn.targets = parsed.data
+    return true
+}
+
 // Targets are turn metadata. They must never enter a component, a stored
 // proposal, a SQL parameter or a provider's own execution callback.
 export function acceptTargets(turn: Turn, call: Call, callIndex?: number): Call {
     if (call.tool !== "propose_workspace" && call.tool !== "plan_workspace") return call
     const { targets, ...args } = call.args
     if (targets === undefined) {
-        // Retain proof obligations across cumulative revisions. A new proposal
-        // may rebind an alias, so it must restate any display instructions.
-        if (call.tool === "propose_workspace") turn.dictionaryTargets = undefined
         return call
     }
     const parsed = parseToolInput(deliveryTargetsSchema, targets)
@@ -49,8 +68,19 @@ export function acceptTargets(turn: Turn, call: Call, callIndex?: number): Call 
     const bad = parsed.data.findIndex(t => !ids.includes(t.taskId))
     if (bad !== -1) throw rejectedInput([{ code: "invalid_reference", stage: "contract", path: ["targets", bad, "taskId"], tool: call.tool, callIndex,
         reason: "目标只能引用本轮已声明的工作台事项 ID。" }])
+    // Only a validated checkpoint can establish a proof obligation. Earlier
+    // rejected candidates may contain completely wrong controls or fields.
+    for (const taskId of new Set(parsed.data.map(t => t.taskId))) {
+        const next = parsed.data.filter(t => t.taskId === taskId)
+        const controls = next.filter(t => t.kind === "control").length
+        const specific = next.some(t => t.kind !== "component" && t.kind !== "control")
+        const prior = turn.targetCoverage?.get(taskId)
+        if (prior && (prior.controls > controls || prior.specific && !specific)) {
+            throw rejectedInput([{ code: "invalid_reference", stage: "contract", path: ["targets"], tool: call.tool, callIndex,
+                reason: "保留独立的筛选要求。更换实现时请列出可核实的新目标，不能只引用组件。" }])
+        }
+    }
     turn.targets = parsed.data
-    if (call.tool === "propose_workspace") turn.dictionaryTargets = parsed.data.filter(t => t.kind === "dictionary" || t.kind === "color")
     return { ...call, args }
 }
 
@@ -62,44 +92,74 @@ export function parseDeclaration(call: Pick<Call, "tool" | "args">, callIndex?: 
     const tool = modelToolSchema.safeParse(call.tool).data
     throw rejectedInput(parsed.validation.map(issue => {
         const key = issue.path.at(-1)
-        const hint = key === "proof" ? "多项工作台需求逐项填 proof，使用成果类型，勿填操作名。"
-            : key === "id" ? "每个事项的 id 必须唯一。"
-            : "首次调用须声明 delivery.goal 和 requirements。每项填写 requirement，多项工作台需求逐项填 proof。"
+        const hint = key === "id" ? "每个事项的 id 必须唯一。"
+            : "交付时声明 delivery.goal 和 requirements。事项仅填 id 和 requirement，实际方案在提案 targets 声明。"
         return { ...issue, tool, callIndex, path: ["delivery", ...issue.path], reason: issue.reason + hint }
     }))
 }
 
-// The first tool can declare a goal without consuming a separate model call.
-// It is deliberately stripped before tool validation, caching and SQL binding.
-export function acceptDeclaration(turn: Turn, call: Call, callIndex?: number): Call {
+// Keep the declaration and its trace atomic with parsing the whole decision.
+// Attempts, budgets and private-input protection remain on the original turn.
+export function withDeliveryDecision<T>(turn: Turn, parse: (working: Turn) => T): T {
+    const events: TraceEvent[] = []
+    const working: Turn = { ...turn, options: { ...turn.options, record: event => events.push(event) } }
+    const result = parse(working)
+    turn.delivery = working.delivery
+    turn.deliveryRequired = working.deliveryRequired
+    turn.targets = working.targets
+    for (const event of events) turn.options.record?.(event)
+    return result
+}
+
+export function canReviseDelivery(turn: Turn) {
+    const goal = turn.delivery?.goal
+    return (goal === "answer" || goal === "query" || isWorkspaceGoal(goal)) &&
+        !turn.checkpoint && !turn.privateContext && !turn.privateTask && !turn.review &&
+        !turn.candidates?.accepted && !turn.taskProgress
+}
+
+// Changing an exploration into a workspace proposal requires a new explicit
+// declaration. No transition can grant a write or a source dictionary edit.
+function canChangeGoal(turn: Turn, current: Delivery, next: Delivery) {
+    if (current.allOrNothing && !next.allOrNothing) return false
+    if (current.goal === next.goal) {
+        if (!current.allOrNothing || !isWorkspaceGoal(current.goal)) return true
+        const tasks = tasksOf(turn, next)
+        return tasksOf(turn, current).every(item => tasks.some(t => t.id === item.id && t.requirement === item.requirement))
+    }
+    if (current.goal === "answer" && next.goal === "query") return true
+    return (current.goal === "answer" || current.goal === "query") && isWorkspaceGoal(next.goal)
+}
+
+export function acceptDeclaration(turn: Turn, call: Call, callIndex?: number, revisable = canReviseDelivery(turn)): Call {
     const { delivery, ...args } = call.args
     if (delivery === undefined) return call
     const declaration = parseDeclaration(call, callIndex)
-    if (turn.resumed?.allOrNothing) declaration.allOrNothing = true
+    if (turn.resumed?.allOrNothing || turn.delivery?.allOrNothing && declaration.allOrNothing === undefined)
+        declaration.allOrNothing = true
     if (turn.resumed && declaration.goal === "edit") {
         const prior = turn.resumed.progress.items
         const tasks = tasksOf(turn, declaration)
         const invalid = tasks.findIndex(item => prior.some(p => p.id === item.id &&
             (p.requirement !== item.requirement || p.status === "paused" || p.status === "cancelled")))
-        if (invalid >= 0 || new Set([...prior, ...tasks].map(item => item.id)).size > 40)
+        if (invalid >= 0 || new Set([...prior, ...tasks].map(item => item.id)).size > MAX_TASK_ITEMS)
             throw rejectedInput([{ code: "invalid_input", path: ["delivery", "requirements", Math.max(invalid, 0)], callIndex,
-                reason: "保留原事项的 ID 和需求原文，不得继续暂停或取消的事项。合并后每组最多 40 项，请说明需要另行分组的部分。" }])
+                reason: `保留原事项的 ID 和需求原文，不得继续暂停或取消的事项。合并后每组最多 ${MAX_TASK_ITEMS} 项，请说明需要另行分组的部分。` }])
     }
     const current = turn.delivery
-    if (current && !isDeepStrictEqual(current, declaration)) {
+    if (current && isDeepStrictEqual({ ...current, requirements: tasksOf(turn, current) },
+        { ...declaration, requirements: tasksOf(turn, declaration) })) return { ...call, args }
+    if (current && (!revisable || !isDeliveryTool(call.tool) || !canChangeGoal(turn, current, declaration))) {
         const path = current.goal === declaration.goal ? ["delivery"] : ["delivery", "goal"]
         throw rejectedInput([{ code: "destination", stage: "contract", path, tool: modelToolSchema.safeParse(call.tool).data, callIndex,
             ...(current.goal !== declaration.goal && { constraint: { choices: [current.goal] } }),
-            reason: "本轮已声明目标和需求，后续无需重复声明 delivery。" +
-                (workspaceGoal(turn) ? "工作台任务的 replan 只能调整实现步骤，不能更换目标或需求。" : "") +
-                "目标不明确时请询问用户。" }])
+            reason: "请保留已核实的事项和整体验收条件。replan 不能更换目标范围、增加写入权限或改变独立的来源纠正。" }])
     }
-    if (!current) {
-        turn.delivery = declaration
-        if (workspaceGoal(turn) || declaration.goal === "dictionary") turn.deliveryRequired = true
-        turn.options.record?.({ kind: "decision", reason: "destination", goal: declaration.goal,
-            requirements: declaration.requirements.length })
-    }
+    turn.delivery = declaration
+    turn.targets = undefined
+    if (declaration.goal !== "answer") turn.deliveryRequired = true
+    turn.options.record?.({ kind: "decision", reason: "destination", goal: declaration.goal,
+        requirements: declaration.requirements.length })
     return { ...call, args }
 }
 
@@ -115,16 +175,13 @@ export function noteSubmission(turn: Turn, tool: string) {
 }
 
 export function restoreCheckpointTargets(turn: Turn, draft: CandidateBlock) {
-    if (draft === turn.checkpoint?.draft) turn.targets = turn.checkpoint.targets
+    if (draft === turn.checkpoint?.draft) {
+        turn.targets = turn.checkpoint.targets
+    }
 }
 
 export function replanDelivery(turn: Turn) {
-    turn.dictionaryTargets = undefined
-    if (!turn.checkpoint && !turn.privateContext && !workspaceGoal(turn)) {
-        turn.delivery = undefined
-        turn.deliveryRequired = undefined
-        turn.targets = undefined
-    }
+    turn.targets = turn.checkpoint?.targets
 }
 
 // Only advertise modes common to the accepted goal and the current tool

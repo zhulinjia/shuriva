@@ -1,9 +1,12 @@
-import { decimal, formattedValue } from "../shared/scalar.js"
-import { colorAt, type Chart, type Metric, type Plot, type Slot } from "./series.js"
+import { decimal } from "../../../../shared/decimal.js"
+import { defaultAnomalyMultiplier } from "../../../../shared/schemas/workspace-blocks/chart.js"
+import { defaultWarningOperator, warningDirections } from "../../../../shared/schemas/workspace-blocks/warning.js"
+import { colorAt, type Chart, type Plot, type Slot } from "./series.js"
 
 export type AnalysisLine = { value: number; name: string; kind: "target" | "warning" | "average" }
 export type AnalysisPlot = Plot & { summary?: string; lines?: AnalysisLine[]; note?: string }
 type Decimal = NonNullable<ReturnType<typeof decimal>>
+type DisplayDerived = (raw: string) => string
 type Reading = { units: bigint; index: number }
 
 // Keep every source decimal at the same scale until the final division or rendering step.
@@ -14,7 +17,7 @@ export function exact(value: Slot) {
     return decimal(typeof raw === "string" ? raw.trim().replace(/^([+-]?)\./, "$10.").replace(/\.(?=e|$)/i, "") : raw)
 }
 
-function amount(units: bigint, scale: number, divisor = 1n, extra = 20) {
+export function amount(units: bigint, scale: number, divisor = 1n, extra = 20) {
     const magnitude = units < 0n ? -units : units
     const places = divisor === 1n ? 0 : extra
     const rounded = (magnitude * 10n ** BigInt(places) + divisor / 2n) / divisor
@@ -25,19 +28,14 @@ function amount(units: bigint, scale: number, divisor = 1n, extra = 20) {
     return (units < 0n && rounded ? "-" : "") + digits.slice(0, split) + (fraction ? "." + fraction : "")
 }
 
-function mean(total: bigint, scale: number, count: number, format: Metric["format"]) {
-    const divisor = BigInt(count)
-    const value = Number(amount(total, scale, divisor))
-    while (scale > 0 && total % 10n === 0n) {
-        total /= 10n
-        scale--
-    }
-    const display = format?.precision != null || format?.format === "currency" ? 20 : 6
-    return { value, original: formattedValue(amount(total, scale, divisor, display), format) }
+function mean(total: bigint, scale: number, count: number, display: DisplayDerived) {
+    const raw = amount(total, scale, BigInt(count))
+    return { value: Number(raw), original: display(raw) }
 }
 
-// Interpolate Q1 and Q3 at (n − 1) × p. Express the 1.5 IQR fences in eighths to keep comparisons exact.
-function outliers(sorted: Reading[]) {
+// Interpolate Q1 and Q3 at (n − 1) × p. Quartiles are in fourths. Clear the
+// multiplier denominator before comparing, even for readings larger than 2^53.
+function outliers(sorted: Reading[], multiplier: number) {
     const quartile = (multiple: number) => {
         const position = (sorted.length - 1) * multiple
         const low = Math.floor(position / 4)
@@ -46,8 +44,15 @@ function outliers(sorted: Reading[]) {
     }
     const first = quartile(1)
     const third = quartile(3)
-    const spread = 3n * (third - first)
-    return sorted.filter(({ units }) => units * 8n < 2n * first - spread || units * 8n > 2n * third + spread)
+    const factor = decimal(multiplier)!
+    const denominator = 10n ** BigInt(Math.max(0, factor.scale))
+    const spread = factor.units * 10n ** BigInt(Math.max(0, -factor.scale)) * (third - first)
+    const lower = first * denominator - spread
+    const upper = third * denominator + spread
+    return sorted.filter(({ units }) => {
+        const point = units * 4n * denominator
+        return point < lower || point > upper
+    })
 }
 
 function annotate(slot: Slot, message: string) {
@@ -56,7 +61,7 @@ function annotate(slot: Slot, message: string) {
 
 type Point = { value: number; original: string }
 
-function rollingMean(values: (bigint | null)[], period: number, scale: number, format: Metric["format"]) {
+function rollingMean(values: (bigint | null)[], period: number, scale: number, display: DisplayDerived) {
     let sum = 0n
     let consecutive = 0
     return values.map((units, index) => {
@@ -67,15 +72,15 @@ function rollingMean(values: (bigint | null)[], period: number, scale: number, f
         }
         sum += units
         if (++consecutive > period) sum -= values[index - period]!
-        return consecutive < period ? null : mean(sum, scale, period, format)
+        return consecutive < period ? null : mean(sum, scale, period, display)
     })
 }
 
 type AnalysisSettings = NonNullable<Chart["analysis"]>
 type Annotations = { lines: AnalysisLine[]; details: string[]; notes: string[] }
 
-function summarize({ slots, metrics }: Plot, known: Reading[], scale: number, settings: AnalysisSettings,
-    { lines, details, notes }: Annotations) {
+function summarize({ slots }: Plot, known: Reading[], scale: number, settings: AnalysisSettings,
+    { lines, details, notes }: Annotations, display: DisplayDerived) {
     const { summary, top, anomaly } = settings
     const total = known.reduce((sum, item) => sum + item.units, 0n)
     const ordered = known.toSorted((a, b) => a.units === b.units ? 0 : a.units > b.units ? -1 : 1)
@@ -83,16 +88,17 @@ function summarize({ slots, metrics }: Plot, known: Reading[], scale: number, se
     if (summary) {
         const high = slots[ordered[0]!.index]!
         const low = slots[ordered.at(-1)!.index]!
-        const average = mean(total, scale, known.length, metrics[0]!.format)
+        const average = mean(total, scale, known.length, display)
         details.unshift(`最高 ${high.originals[0]}（${high.label}）`, `最低 ${low.originals[0]}（${low.label}）`, "平均 " + average.original)
         lines.push({ value: average.value, kind: "average", name: "平均线" })
     }
     if (anomaly) {
         if (known.length < 4) notes.push("识别异常值至少需要 4 个有效数据点。")
         else {
-            const unusual = outliers(ordered.toReversed())
+            const multiplier = settings.anomalyMultiplier ?? defaultAnomalyMultiplier
+            const unusual = outliers(ordered.toReversed(), multiplier)
             for (const { index } of unusual) annotate(slots[index]!, "异常值")
-            details.push(`异常值 ${unusual.length} 项（1.5 倍四分位距）`)
+            details.push(`异常值 ${unusual.length} 项（${multiplier} 倍四分位距）`)
         }
     }
     if (gaps && (summary || top || anomaly)) notes.push("统计与排名仅包含有值的数据点。")
@@ -109,9 +115,8 @@ type SeriesInput = {
     minimum: bigint
 }
 
-function addDerivedSeries({ slots, metrics }: Plot, notes: string[], input: SeriesInput) {
+function addDerivedSeries({ slots, metrics }: Plot, notes: string[], input: SeriesInput, display: DisplayDerived) {
     const { chart, settings, values, total, scale, gaps, minimum } = input
-    const main = metrics[0]!
     const { cumulative, movingAverage, share } = settings
 
     function append(name: string, points: (Point | null)[], percentage = false) {
@@ -122,7 +127,7 @@ function addDerivedSeries({ slots, metrics }: Plot, notes: string[], input: Seri
         const index = metrics.length
         metrics.push({
             field: chart.yField, index, name, color: colorAt(index), mark: "line",
-            axis: percentage ? "right" : "left", format: percentage ? { format: "percent", precision: 2 } : main.format,
+            axis: percentage ? "right" : "left",
         })
         slots.forEach((slot, i) => {
             const point = points[i]
@@ -140,12 +145,12 @@ function addDerivedSeries({ slots, metrics }: Plot, notes: string[], input: Seri
             if (!complete || units == null) return null
             sum += units
             const text = amount(sum, scale)
-            return { value: Number(text), original: formattedValue(text, main.format) }
+            return { value: Number(text), original: display(text) }
         }))
         if (gaps) notes.push("首个缺失时段起，累计值留空。")
     }
     if (movingAverage) {
-        const points = rollingMean(values, movingAverage, scale, main.format)
+        const points = rollingMean(values, movingAverage, scale, display)
         if (points.some(Boolean)) append(`${movingAverage} 期移动平均`, points)
         if (gaps || !points.some(Boolean)) notes.push(`移动平均需要连续 ${movingAverage} 期有效数据。`)
     }
@@ -156,8 +161,7 @@ function addDerivedSeries({ slots, metrics }: Plot, notes: string[], input: Seri
             const digits = total.toString().length
             const points = values.map((units) => {
                 const text = amount(units!, 0, total, digits - units!.toString().length + 20)
-                const original = formattedValue(amount(units!, 0, total, 4), { format: "percent", precision: 2 })
-                return { value: Number(text), original }
+                return { value: Number(text), original: text }
             })
             if (chart.chartType === "horizontalBar") {
                 slots.forEach((slot, i) => annotate(slot, "占比 " + points[i]!.original))
@@ -166,10 +170,10 @@ function addDerivedSeries({ slots, metrics }: Plot, notes: string[], input: Seri
     }
 }
 
-export function analyze(plot: Plot, chart: Chart, partial: boolean): AnalysisPlot {
+export function analyze(plot: Plot, chart: Chart, partial: boolean, display: DisplayDerived = String): AnalysisPlot {
     const settings = chart.analysis
     const main = plot.metrics[0]
-    if (!settings || !main || plot.metrics.length !== 1 || !plot.slots.length || plot.message || chart.transforms?.length) return plot
+    if (!settings || !main || plot.metrics.length !== 1 || !plot.slots.length || plot.message) return plot
     const { target, warning, top, movingAverage, cumulative, share, summary, anomaly } = settings
     if (!(summary || top || movingAverage || cumulative || share || anomaly || target != null || warning != null)) return plot
     const lines: AnalysisLine[] = []
@@ -192,9 +196,11 @@ export function analyze(plot: Plot, chart: Chart, partial: boolean): AnalysisPlo
     const details: string[] = []
     if (threshold) {
         const limit = align(threshold)
-        const alerts = known.filter((item) => item.units < limit)
-        for (const { index } of alerts) annotate(slots[index]!, "低于预警线")
-        if (alerts.length) details.push(`${alerts.length} 项低于预警线`)
+        const direction = warningDirections[settings.warningOperator ?? defaultWarningOperator]
+        const alerts = known.filter(({ units }) => direction.order === 1 ? units > limit : units < limit)
+        const note = direction.label + "预警线"
+        for (const { index } of alerts) annotate(slots[index]!, note)
+        if (alerts.length) details.push(`${alerts.length} 项${note}`)
     }
     if (partial || plot.warning) {
         if (summary || anomaly || cumulative || movingAverage || top || share) output.note = "数据范围不完整，已暂停整组分析。"
@@ -202,8 +208,8 @@ export function analyze(plot: Plot, chart: Chart, partial: boolean): AnalysisPlo
         return output
     }
 
-    const { total, ordered, gaps } = summarize(output, known, scale, settings, { lines, details, notes })
-    addDerivedSeries(output, notes, { chart, settings, values, total, scale, gaps, minimum: ordered.at(-1)!.units })
+    const { total, ordered, gaps } = summarize(output, known, scale, settings, { lines, details, notes }, display)
+    addDerivedSeries(output, notes, { chart, settings, values, total, scale, gaps, minimum: ordered.at(-1)!.units }, display)
     if (top) {
         output.slots = ordered.slice(0, top).map(({ index }) => slots[index]!)
         notes.push(`按指标从高到低显示前 ${top} 项，统计基于排名前的全部结果。`)

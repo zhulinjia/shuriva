@@ -1,10 +1,10 @@
 import { assistantActivitySchema } from "./assistant-activity.js"
 export type { AssistantActivity } from "./assistant-activity.js"
-import { sqlParameterSchema } from "./workspace-query.js"
+import { SQL_TEXT_LIMIT, sqlParameterSchema } from "./workspace-query.js"
 import { identifier } from "./table-query.js"
 import { z } from "zod"
 import { taskProgressSchema } from "./task-progress.js"
-import { resumeTaskSchema, ruleProposalSchema, taskReceiptSchema } from "./workspace-memory.js"
+import { resumeTaskSchema, ruleProposalsSchema, taskReceiptSchema } from "./workspace-memory.js"
 import { dictionaryProposalSchema } from "./source-dictionary.js"
 import { aiModelSelectionSchema } from "./ai-settings.js"
 import { uuidSchema } from "./identifiers.js"
@@ -118,7 +118,7 @@ export const evidencePageSchema = z.strictObject({ requestId: uuidSchema, pageRe
 export const evidenceResponseSchema = z.strictObject({ ...trace, block: evidence })
 export const sqlProposalBlockSchema = z.strictObject({
     kind: z.literal("sql"), text: instruction, sourceId: uuidSchema, table: identifier,
-    sql: z.string().min(1).max(8192), parameters: sqlParameterSchema.optional(), operation: z.enum(["select", "insert", "update", "delete"]),
+    sql: z.string().min(1).max(SQL_TEXT_LIMIT), parameters: sqlParameterSchema.optional(), operation: z.enum(["select", "insert", "update", "delete"]),
     workspace: z.strictObject({ id: uuidSchema, revision }).optional(),
 })
 const resultBlock = z.discriminatedUnion("kind", [
@@ -148,7 +148,7 @@ export const assistantResponseSchema = z.strictObject({
     })).max(96).optional(),
     proposal: transformProposalSchema.optional(),
     feedback: z.strictObject({
-        taskReceipt: taskReceiptSchema.optional(), ruleProposal: ruleProposalSchema.optional(),
+        taskReceipt: taskReceiptSchema.optional(), ruleProposals: ruleProposalsSchema.optional(),
         dictionaryProposal: dictionaryProposalSchema.optional(),
         action: assistantErrorSchema.shape.action, reviewEdit: z.literal(true).optional(), partial: z.literal(true).optional(),
         notices: z.array(z.string().min(1)), taskProgress: taskProgressSchema.optional(),

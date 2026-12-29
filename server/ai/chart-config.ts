@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util"
+import { defaultWarningOperator } from "../../shared/schemas/workspace-blocks/warning.js"
 import { restoreProjectedTime, sameBucket } from "./time-projection.js"
 import { querySchema, type WorkspaceDocument, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { chartReferenceSchema, type Proposal } from "./schemas/workspace-tool-input.js"
@@ -8,16 +9,16 @@ import { draftIssue } from "./validation-feedback.js"
 type Component = WorkspaceDocument["components"][number]
 type Chart = Extract<Component, { type: "chart" }>
 
-// User-entered captions and unit text are not needed for a style change.
+// User-entered captions are not needed for a style change.
 export function publicAppearance(appearance: Chart["appearance"]) {
     if (!appearance) return
-    const { unit: _unit, xTitle: _x, yTitle: _y, ...style } = appearance
+    const { xTitle: _x, yTitle: _y, ...style } = appearance
     if (Object.keys(style).length) return style
 }
 
 export function publicAnalysis(analysis: Chart["analysis"]) {
     if (!analysis) return
-    const { target: _target, warning: _warning, ...visible } = analysis
+    const { target: _target, warning: _warning, warningOperator: _operator, ...visible } = analysis
     if (Object.keys(visible).length) return visible
 }
 
@@ -65,7 +66,9 @@ export function retainChartConfig(current: WorkspaceDocument, candidate: Proposa
             Object.assign(config, { appearance: { ...prior.appearance, ...item.appearance } })
         }
         if (prior.analysis && prior.yField === item.yField && sameMeasure(before, query, item.yField)) {
-            Object.assign(config, { analysis: { ...prior.analysis, ...item.analysis } })
+            const analysis = { ...prior.analysis, ...item.analysis }
+            if (item.analysis?.anomaly === false) delete analysis.anomalyMultiplier
+            Object.assign(config, { analysis })
         }
         if (prior.yField === item.yField && !item.splitBy) {
             if (prior.series) {
@@ -109,6 +112,10 @@ export function validateRetainedValues(document: WorkspaceDocument, current: Wor
                 (!same || item.kpi.warning.operator !== source.kpi.warning.operator)) return conflict(index, "kpi", "warning")
         }
         if (item.type === "chart" && source.type === "chart" && item.analysis && source.analysis) {
+            if (item.analysis.warning !== undefined && item.analysis.warning === source.analysis.warning &&
+                (source.analysis.warningOperator ?? defaultWarningOperator) !== (item.analysis.warningOperator ?? defaultWarningOperator)) {
+                return conflict(index, "analysis", "warningOperator")
+            }
             if (source.queryId === item.queryId && source.xField === item.xField && source.yField === item.yField &&
                 query && sameBucket(before, query) && sameMeasure(before, query, item.yField)) continue
             for (const key of ["target", "warning"] as const) {

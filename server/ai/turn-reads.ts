@@ -33,6 +33,43 @@ export function isReadTool(tool: string): tool is ReadTool {
     return Object.hasOwn(readTools, tool) || isDirectoryRead(tool)
 }
 
+// Preview every metadata page in a batch. The next decision must see all of
+// them, including history and workspace pages which grant no binding on read.
+export { isReadTool as requiresPresentation }
+
+// Summarize only public response fields. Never project lookup arguments,
+// arbitrary capability keys, SQL, history search text or tool payloads.
+export function deferredRead(item: { ref: string; tool: string; data: unknown }, bytes = Buffer.byteLength(JSON.stringify(item))) {
+    const { ref, tool, data } = item
+    if (!isReadTool(tool) || bytes <= 256) return item
+    const marker = { ref, tool, data: { deferred: true } }
+    if (!data || typeof data !== "object") return marker
+    if (tool === "describe_dataset" && "sourceId" in data && typeof data.sourceId === "string" &&
+        "name" in data && typeof data.name === "string") {
+        return { ref, tool, data: { deferred: true, sourceId: data.sourceId, name: data.name } }
+    }
+    if (tool !== "list_workspace_capabilities") return marker
+    const { contract, category } = listCapabilitiesInputSchema.shape
+    const name = "contract" in data && contract.safeParse(data.contract).data
+    const capabilities = "capabilities" in data && data.capabilities
+    const groups = capabilities && typeof capabilities === "object"
+        ? category.unwrap().options.filter(key => Object.hasOwn(capabilities, key)) : []
+    return { ref, tool, data: { deferred: true, ...(name && { contract: name }), ...(groups.length && { categories: groups }) } }
+}
+
+// Recall only moves an existing reference into view. It is never a new
+// observation, a binding, or a member of a parallel metadata batch.
+export function canDeferDelivery(tool: string) {
+    return tool === "recall_results" || isReadTool(tool)
+}
+
+// Share the revision boundary between the provider schema and turn parser.
+// Ordinary reads can carry the first declaration but cannot change it.
+const deliveryTools = new Set(["plan_workspace", "propose_workspace", "plan_transform", "inspect_field", "query_dataset", "propose_sql"])
+export function isDeliveryTool(tool: string) {
+    return deliveryTools.has(tool)
+}
+
 export function canBatchRead(tool: string) {
     if (!isReadTool(tool)) return false
     return (isDirectoryRead(tool) ? directoryTools[tool].mode : readTools[tool]) === "parallel"
@@ -52,13 +89,19 @@ export function checkBatch(names: readonly string[], single: boolean) {
         batch: { mode: single ? "single" : "reads", tools: names.slice(0, 12).map(safe), count: names.length, firstInvalid, executed: false },
     }])
 }
-type Read = { tool: ReadTool; key: string; scope?: unknown[]; first?: boolean }
+type Read = { tool: ReadTool; key: string; scope?: unknown[]; first?: boolean; zeroRelationKey?: string }
 type Reference = { tool: ReadTool | "validate_query"; ref?: string }
 type VerifiedRead = Reference & { evidence?: EvidenceBlock; miss?: boolean; emptyPage?: boolean }
 type ReadDetail = "same_request" | "same_result" | "empty_page" | "validated"
 type Reuse = VerifiedRead & { detail: ReadDetail; cached: boolean; callIndex?: number }
 
-export type ReadDecision = Reference & { action: "reuse" | "stalled" }
+export type ReadDecision = {
+    tool: Reference["tool"] | "recall_results"
+    ref?: string
+    action: "reuse" | "stalled"
+    detail: ReadDetail
+    cached: boolean
+}
 
 // Only canonicalize validated metadata reads. Never trim a physical identifier, merge
 // pages or treat a read for one source as evidence for another.
@@ -86,13 +129,17 @@ export function metadataRead(tool: string, args: Record<string, unknown>, onlySo
         case "describe_workspace": {
             const input = parseToolInput(workspaceDescriptionSchema, args)
             if (!input.success) throw rejectedInput(input.validation.map(issue => ({ ...issue, tool })))
-            return { tool, key: JSON.stringify([tool, input.data.queryId]) }
+            const { queryId, catalog, componentId, field, cursor = 0 } = input.data
+            return { tool, key: JSON.stringify([tool, queryId, catalog, componentId, field, cursor]),
+                ...(catalog && { scope: [catalog], first: cursor === 0 }) }
         }
         case "describe_dataset": {
             const input = parseToolInput(describeDatasetInputSchema, args)
             if (!input.success) throw rejectedInput(input.validation.map(issue => ({ ...issue, tool })))
-            const { sourceId, tableName, cursor = 0, relationCursor = 0 } = input.data
-            return { tool, key: JSON.stringify([tool, sourceId, tableName, cursor, relationCursor]), scope: [sourceId, tableName] }
+            const { sourceId, tableName, cursor = 0, relationCursor, field, search, compact = false } = input.data
+            const key = (offset?: number) => JSON.stringify([tool, sourceId, tableName, cursor, offset, field, search?.toLowerCase(), compact])
+            return { tool, key: key(relationCursor), zeroRelationKey: relationCursor === undefined ? key(0) : undefined,
+                scope: [sourceId, tableName], first: cursor === 0 && !relationCursor }
         }
         case "list_api_actions": {
             const input = parseToolInput(listApiActionsInputSchema, args)
@@ -116,6 +163,7 @@ function emptyPage(tool: string, data: unknown) {
     if (tool === "read_task_progress" || tool === "read_workspace_rules" || Object.hasOwn(historyTools, tool))
         return "items" in data && Array.isArray(data.items) && !data.items.length
     if (isDirectoryRead(tool)) return directoryTools[tool].empty(data)
+    if (tool === "describe_workspace") return "catalog" in data && "returned" in data && data.returned === 0
     if (tool === "list_api_actions") return "actions" in data && Array.isArray(data.actions) && !data.actions.length
     return tool === "describe_dataset" && "columns" in data && Array.isArray(data.columns) && !data.columns.length &&
         "relations" in data && Array.isArray(data.relations) && !data.relations.length
@@ -139,7 +187,6 @@ export class TurnReads {
 
     get observed() { return this.#tables.size }
     get reused() { return this.#last.length > 0 }
-    get repeatedHelp() { return this.#last.some(item => item.tool === "list_workspace_capabilities") }
     get validated() { return this.#validated }
 
     // A help page or search result cannot change what the server may bind.
@@ -148,7 +195,7 @@ export class TurnReads {
         if (tool === "validate_query" || tool === "propose_sql" || tool === "query_dataset") {
             return [this.#workspaceFacts, typeof args.sourceId === "string" ? this.#sourceFacts.get(args.sourceId) : undefined]
         }
-        if (tool === "propose_workspace") return [this.#workspaceFacts, this.#actionFacts, [...this.#sourceFacts]]
+        if (tool === "propose_workspace" || tool === "plan_workspace") return [this.#workspaceFacts, this.#actionFacts, [...this.#sourceFacts]]
     }
 
     equivalent(read: Read, data: unknown) {
@@ -163,6 +210,8 @@ export class TurnReads {
         const verified: VerifiedRead = { tool: read.tool, ref, evidence,
             miss: isDirectoryRead(read.tool) && read.first && empty, emptyPage: empty && !read.first }
         this.#verified.set(read.key, verified)
+        if (read.zeroRelationKey && data && typeof data === "object" && "nextRelationCursor" in data &&
+            data.nextRelationCursor === null) this.#verified.set(read.zeroRelationKey, verified)
         if (empty && !read.first) {
             this.#batch.reused.push({ ...verified, detail: "empty_page", cached: false })
             return
@@ -170,7 +219,7 @@ export class TurnReads {
         this.#batch.advanced = true
         if (read.scope) this.#catalog.set(JSON.stringify([read.tool, read.scope, data]), verified)
         if (!data || typeof data !== "object") return
-        if (read.tool === "describe_workspace" || historyItems(read.tool, data)?.some(item =>
+        if (read.tool === "describe_workspace" && !("catalog" in data) || historyItems(read.tool, data)?.some(item =>
             !!item && typeof item === "object" && "query" in item && !!item.query)) this.#workspaceFacts++
         if (read.tool === "list_api_actions" && !empty ||
             read.tool === "list_workspace_capabilities" && "capabilities" in data && data.capabilities &&
@@ -233,23 +282,23 @@ export class TurnReads {
         this.#validated = undefined
     }
 
-    prompt(budget: TurnBudget, remainingTools: number, accepted: boolean, correcting: boolean | "objects", reviewNeeded = false) {
+    prompt(budget: TurnBudget, remainingTools: number, accepted: boolean, correcting: boolean, reviewNeeded = false) {
         const remainingRequests = budget.remainingRequests
         const finalRequest = remainingRequests === 1
         const finalCorrection = correcting && !budget.canCorrect
         const lastChance = !accepted && budget.shouldDeliver(reviewNeeded)
-        if (!this.#verified.size && !this.reused && !this.#validated && !correcting && !lastChance && remainingTools > 1) return
+        if (!this.#verified.size && !this.reused && !this.#validated && !correcting && !lastChance && !budget.progress.lastChanceToAdvance && remainingTools > 1) return
         const reusedReads = this.#last.map(({ tool, ref, detail, callIndex }) => ({ tool, ref, detail, callIndex }))
         const first = reusedReads[0]
         const repeatWouldStop = budget.progress.lastChanceToAdvance
-        const canSubmit = !accepted && remainingTools > 0 && correcting !== "objects"
+        const canSubmit = !accepted && remainingTools > 0
         const instruction = [
             reusedReads.some(item => item.detail === "same_result") && "不同检索返回了相同目录或字段，请参考已有结果。",
             reusedReads.some(item => item.detail === "empty_page") && "请求的页为空，停止翻页。",
             canSubmit && this.#validated === "select" && "已通过预检的只读查询尚未提交。根据交付目标，用 propose_workspace 提交工作台，仅独立查询用 propose_sql。不要重复预检。",
             canSubmit && this.#validated === "mutation" && "写入提案只核对了结构，尚未执行。仅在用户明确要求时用 propose_sql 提交待确认提案。",
             first && "可引用已有结果，避免重复读取。只查仍缺少的资料。",
-            !accepted && repeatWouldStop && "再次重复读取或重复相同错误会停止本轮。请停止重复查询，立即使用已有结果。",
+            !accepted && repeatWouldStop && "原样重复会停止本轮。请复用已有结果，可直接提交、改换方案或补查缺少的依据。",
             !accepted && !remainingTools && "工具次数已用完，只可依据现有结果答复。",
             !accepted && finalRequest && "这是本轮最后一次请求，调用工具后没有机会再作答。",
             lastChance && !finalRequest && (reviewNeeded

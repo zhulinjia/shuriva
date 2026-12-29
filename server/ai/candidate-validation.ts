@@ -100,9 +100,10 @@ function prepareCandidate(context: Context, proposal: Proposal) {
         if (!edit) return invalidTarget()
         if (edit.unchanged) {
             if (plan && !coversPlan(plan, current, edit.target.operations)) {
-                return [draftIssue("invalid_document", ["editPlan"], "修改的目标或属性与本次要求不符，请核对每一项设置。")]
+                return [draftIssue("invalid_document", ["editPlan"],
+                    "操作重复了当前设置，未改变计划所指的目标或属性。请核对现状，可改用其他合法操作。", "edit_constraint")]
             }
-            return [draftIssue("invalid_document", ["editPlan", "unchanged"], "当前配置没有变化。")]
+            return [draftIssue("invalid_document", ["editPlan", "unchanged"], "当前配置没有变化。", "unchanged")]
         }
         const bound = bindTableView(editor, plan, edit.target, edit.document, protectedDraft)
         if (Array.isArray(bound)) return bound
@@ -161,13 +162,15 @@ export function validateCandidate(context: Context, proposal: Proposal, input: P
     if (Array.isArray(prepared)) return prepared
     const { target, insertion, references, previous, protectedDraft } = prepared
     const { current } = protectedDraft
-    const { editor, plan, scope, request } = context
+    const { editor, scope, request } = context
     const { count, remainder } = editor
     const { mode, presentation } = proposal
     const failure = (issues: WorkspaceDraftIssue[]) => candidateIssues(input, prepared.document, operations, issues)
     const create = mode === "create"
-    const plannedCounts = plan?.actions.flatMap(action =>
-        action.kind === "update" && action.aspect === "countFilters" ? [action.targetId] : [])
+    // A scoped filter approval follows the actual replayed owner, even when
+    // the model revised its approach after declaring a different plan.
+    const counts = new Set(target?.operations.flatMap(op =>
+        op.type === "component.update" && Object.hasOwn(op.changes, "filters") ? [op.componentId] : []))
     const validation = checkDraft(
         prepared.document,
         create ? redactFilters(undefined) : protectedDraft,
@@ -175,7 +178,7 @@ export function validateCandidate(context: Context, proposal: Proposal, input: P
         request,
         count?.component.id,
         target,
-        !create && !insertion && !remainder && plannedCounts?.length === 1 ? plannedCounts[0] : undefined,
+        !insertion && !remainder && counts.size === 1 ? counts.values().next().value : undefined,
     )
     // A protected change remains blocked. Verify all proposed bindings and
     // literals first so normal repair happens before the user is asked.

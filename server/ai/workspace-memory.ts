@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
-import { comparableDisplayDocument } from "../../shared/display-plan/document.js"
+import { stableDocumentJson } from "../../shared/document-json.js"
 import type { AssistantTurn } from "../../shared/schemas/assistant-turn.js"
-import { hasRemainingTasks, taskProgressSchema, type TaskProgress } from "../../shared/schemas/task-progress.js"
+import { MAX_TASK_ITEMS, hasRemainingTasks, taskProgressSchema, type TaskProgress } from "../../shared/schemas/task-progress.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import type { MemoryChange, RuleContent, SavedTask, WorkspaceMemory } from "../../shared/schemas/workspace-memory.js"
+import { maxWorkspaceRules, maxWorkspaceTasks, type MemoryChange, type RuleContent, type SavedTask, type WorkspaceMemory } from "../../shared/schemas/workspace-memory.js"
 import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
 import { workspaceSourceIds } from "../../shared/workspace-sources.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
@@ -104,7 +104,7 @@ function changeRule(
         )
     )
         invalid("同一范围已有对应规则，请修改原规则。")
-    if (!prior && state.rules.length >= 128) invalid("规则已达到 128 条，请先清理不再使用的规则。")
+    if (!prior && state.rules.length >= maxWorkspaceRules) invalid(`规则已达到 ${maxWorkspaceRules} 条，请先清理不再使用的规则。`)
     if (prior) {
         state.rules = state.rules.filter((r) => r.id !== prior.id)
         for (const dependent of state.rules)
@@ -127,7 +127,7 @@ export function mergeProgress(prior: SavedTask, report: TaskProgress, before?: W
     })
     for (const item of report.items) if (!items.some((previous) => previous.id === item.id)) items.push(item)
     const result = taskProgressSchema.safeParse({ ...report, items })
-    if (!result.success) invalid("合并后的任务有重复、循环依赖或超过 40 项，请拆分为独立任务组。")
+    if (!result.success) invalid(`合并后的任务有重复、循环依赖或超过 ${MAX_TASK_ITEMS} 项，请拆分为独立任务组。`)
     const needsReview = updated.needsReview.filter((id) => !items.some((i) => i.id === id && i.status === "completed"))
     return propagateReview({
         ...updated,
@@ -310,7 +310,7 @@ export class WorkspaceMemoryService {
                 view?.memoryRevision !== request.memoryRevision ||
                 !saved ||
                 !editor ||
-                (!unchanged && comparableDisplayDocument(saved) !== comparableDisplayDocument(editor.document)))
+                (!unchanged && stableDocumentJson(saved) !== stableDocumentJson(editor.document)))
         )
             conflict()
         const check = () => {
@@ -364,7 +364,7 @@ export class WorkspaceMemoryService {
                     expires: now + 30 * 60_000,
                     base: mode === "edit" ? version : undefined,
                     validate: scope.deferredValidation(),
-                    fingerprint: this.storage.fingerprint(comparableDisplayDocument(document)),
+                    fingerprint: this.storage.fingerprint(stableDocumentJson(document)),
                     task: {
                         id: taskLink.id,
                         revision: taskLink.revision,
@@ -393,7 +393,7 @@ export class WorkspaceMemoryService {
             receipt.session !== session ||
             base?.id !== receipt.base?.id ||
             base?.revision !== receipt.base?.revision ||
-            this.storage.fingerprint(comparableDisplayDocument(document)) !== receipt.fingerprint
+            this.storage.fingerprint(stableDocumentJson(document)) !== receipt.fingerprint
         )
             conflict()
         await receipt.validate.assertStructureCurrent(AbortSignal.timeout(15000))
@@ -407,8 +407,8 @@ export class WorkspaceMemoryService {
             const task = receipt.task
             const previous = state.tasks.find((t) => t.id === task.id)
             if (task.revision !== (previous?.revision ?? 0) + 1) conflict()
-            if (!previous && state.tasks.length >= 32)
-                throw new ServiceError("invalid_input", "制作任务已达 32 组。再次保存将仅保存工作台文档。", "workspace_progress_expired")
+            if (!previous && state.tasks.length >= maxWorkspaceTasks)
+                throw new ServiceError("invalid_input", `制作任务已达 ${maxWorkspaceTasks} 组。再次保存将仅保存工作台文档。可在“制作进度与规则”中移除不再需要的任务，再发起新任务。`, "workspace_progress_full")
             state.tasks = state.tasks.filter((t) => t !== previous)
             state.tasks.unshift({ ...task, workspaceRevision: saved.revision, checks: taskChecks(saved.document, task.progress) })
             this.write(state)

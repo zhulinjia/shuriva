@@ -8,9 +8,9 @@ import type { AssistantResponse } from "../../shared/schemas/assistant-turn.js"
 import { assistantInput, assertDraft, fixturePrepareRead, fixtureSchema, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const sourceId = randomUUID()
-const delivery = { goal: "create", requirements: [
-    { id: "a", requirement: "明细", proof: "component" },
-    { id: "b", requirement: "分类", proof: "column" },
+const delivery = { goal: "create", review: true, requirements: [
+    { id: "a", requirement: "明细" },
+    { id: "b", requirement: "分类" },
 ] }
 const list = { type: "table", id: "list", queryId: "q", title: "明细" }
 const candidate = { version: 2, title: "核对", components: [list],
@@ -68,15 +68,15 @@ async function recover(pageCount: number, modelRequests: number, recall = false,
                 return { kind: "finish", blocks: [{ kind: "explanation", text: "无法交付。" }] }
             }
             prompts.push(prompt)
-            if (recall && tools.recall_results && prompt.recovery.phase === "deliver" && !phases.includes("recall")) {
+            if (recall && tools.recall_results && phases.includes("plan") && prompt.recovery.phase === "deliver" && !phases.includes("recall")) {
                 const page = prompt.results?.find(item => item.tool === "describe_dataset")
                 assert.ok(page?.data.deferred)
                 phases.push("recall")
                 return toolCall("recall_results", { refs: [page.ref] })
             }
             phases.push(prompt.recovery.phase)
-            if (invalidBatch === "unavailable" && prompts.length === 2) return toolCall("describe_workspace", {})
-            if (invalidBatch) return { kind: "metadata", calls: [plan, draft] }
+            if (invalidBatch === "unavailable" && prompts.length === 2) return toolCall("unavailable", {})
+            if (invalidBatch === "repeated" || invalidBatch && prompts.length === 1) return { kind: "metadata", calls: [plan, draft] }
             return prompt.recovery.phase === "plan" ? plan : draft
         },
     }), { limits: { ...defaultAssistantLimits, modelRequests } })
@@ -87,18 +87,25 @@ async function recover(pageCount: number, modelRequests: number, recall = false,
     return { blocks, phases, prompts, explanations, toolsRun, report: feedback?.taskProgress, pageBytes: Buffer.byteLength(JSON.stringify([...pages.values()])) }
 }
 
-test("a rejected batch in split recovery consumes its only correction", async () => {
+test("a repeated invalid batch in recovery shares the turn stall threshold and never executes", async () => {
     const result = await recover(1, 12, false, "repeated")
-    assert.deepEqual(result.phases, ["plan", "plan"])
+    assert.deepEqual(result.phases, Array(defaultAssistantLimits.stallLimit + 1).fill("plan"))
     assert.ok(!result.blocks.some(block => block.kind === "draft"))
-    assert.partialDeepStrictEqual(result.prompts[1], { validation: [{ code: "metadata_only", batch: { executed: false } }] })
+    assert.ok(!result.toolsRun.includes("update_task_progress"))
+    for (const prompt of result.prompts.slice(1)) {
+        assert.partialDeepStrictEqual(prompt, { validation: [{ code: "metadata_only", batch: { executed: false } }] })
+    }
+    assert.equal(result.explanations.length, 1)
+    assert.partialDeepStrictEqual(result.explanations[0], { stopped: "no_progress",
+        failedCheck: { code: "metadata_only", batch: { attempts: result.phases.length, executed: false } } })
 })
 
-test("a single unavailable call after a bad recovery batch supersedes the old failure", async () => {
+test("C24 a new unavailable call after a bad recovery batch can still be corrected", async () => {
     const result = await recover(1, 12, false, "unavailable")
-    assert.deepEqual(result.phases, ["plan", "plan"])
-    assert.partialDeepStrictEqual(result.explanations, [{ failedCheck: { code: "unavailable_tool" } }])
-    assert.doesNotMatch(JSON.stringify(result.explanations), /metadata_only/)
+    assert.deepEqual(result.phases, ["plan", "plan", "plan", "deliver", "review"])
+    assert.partialDeepStrictEqual(result.prompts[2], { validation: [{ code: "unavailable_tool" }] })
+    assert.deepEqual(result.explanations, [])
+    assert.equal(assertDraft(result.blocks).title, candidate.title)
 })
 
 test("recovery keeps earlier field pages deferred when their combined size exceeds the prompt limit", async () => {

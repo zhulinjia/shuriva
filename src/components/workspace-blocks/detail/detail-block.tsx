@@ -1,6 +1,6 @@
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
-import { formattedValue } from "../shared/scalar"
-import type { ValueFormat } from "@shared/schemas/workspace-blocks/value-format"
+import { DisplayLabel } from "../shared/display-label"
+import { displayValue } from "../shared/display-value"
 import { QueryBlock } from "../shared/query-content"
 import { transformColumn, transformText } from "../shared/transform-display"
 import type { BlockConfig, BlockResult, QueryBlockProps } from "../shared/types"
@@ -18,19 +18,21 @@ type DetailProps = { fields: readonly string[]; row: WorkspaceQueryRow } & (
 )
 
 export function WorkspaceDetailValues({ fields, row, component, result }: DetailProps) {
-    function value(field: string, format?: ValueFormat) {
+    function value(field: string) {
         const transformed = component && transformColumn(component, field, result.transforms, 1)
-        if (transformed) return transformText(transformed, 0, format)
-        return formattedValue(row[field], format)
+        if (!transformed) return displayValue(row[field])
+        const output = transformed.state === "ready" && transformed.values[0]
+        const appearance = output && typeof output === "object" ? output : undefined
+        return <DisplayLabel text={transformText(transformed, 0)} appearance={appearance} />
     }
     const groups = component?.sections ?? []
-    const seen = new Set(groups.flatMap(group => group.fields.map(item => item.field)))
-    const other = fields.filter(field => !seen.has(field)).map(field => ({ field }))
-    function list(items: { field: string; label?: string; format?: ValueFormat }[]) {
+    const grouped = new Set(groups.flatMap(group => group.fields.map(item => item.field)))
+    const other = fields.filter(field => !grouped.has(field)).map(field => ({ field }))
+    function list(items: { field: string; label?: string }[]) {
         return <dl className="grid gap-3 @min-[460px]/detail:grid-cols-2">
-            {items.map(({ field, label, format }) => <div key={field} className="min-w-0 wrap-anywhere">
+            {items.map(({ field, label }) => <div key={field} className="min-w-0 wrap-anywhere">
                 <dt className="text-xs text-muted-foreground">{label ?? field}</dt>
-                <dd className="mt-1 text-sm">{value(field, format)}</dd>
+                <dd className="mt-1 text-sm">{value(field)}</dd>
             </div>)}
         </dl>
     }

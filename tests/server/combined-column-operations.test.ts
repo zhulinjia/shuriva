@@ -3,7 +3,6 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { checkDraft } from "../../server/ai/draft-validation.js"
-import { matchesPlan } from "../../server/ai/edit-result.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { redactFilters } from "../../server/ai/workspace-filter-values.js"
 import { applyOperations, matchesEdit } from "../../server/workspaces/editing/operations.js"
@@ -25,7 +24,7 @@ const displayPlan = { version: 1, rules: [{
 }] }
 const list = {
     id: "list", title: "订单", type: "table", queryId: query.id, columns: [
-        { field: "id", hidden: true }, { field: "state", label: "状态", hint: "private-hint", displayPlan },
+        { field: "id", hidden: true }, { field: "state", label: "状态", hint: "private-hint" },
         { field: "name", width: 180 },
     ],
 }
@@ -55,12 +54,6 @@ test("column edits compose with structural updates and replay exactly, preservin
         assert.ok(edit?.target.type === "structure")
         assert.deepEqual(edit.document, expected)
         assert.ok(matchesEdit(before, expected, edit.target))
-        assert.ok(matchesPlan(before, expected, { actions: [
-            { kind: "update", targetId: "list", aspect: "columns" },
-            { kind: "update", targetId: "list", aspect: "controls" },
-            { kind: "update", targetId: "list", aspect: "recordView" },
-        ] }))
-        assert.ok(!matchesPlan(before, expected, { actions: [{ kind: "update", targetId: "list", aspect: "columns" }] }))
         const forged = structuredClone(expected)
         forged.queries[0]!.fields.push("extra")
         assert.equal(matchesEdit(before, forged, edit.target), false)
@@ -82,7 +75,7 @@ test("single column target survives, private display plans cannot be introduced 
     const forged = workspaceDocumentSchema.parse(single.document)
     const table = forged.components[0]!
     assert.equal(table.type, "table")
-    table.columns![1]!.displayPlan!.rules[0]!.id = "other"
+    table.columns![1]!.hint = "other"
     assert.equal(matchesEdit(before, forged, single.target), false)
     for (const extra of [{ displayPlan }, { style: "color:red" }, { transforms: [] }]) {
         const injected = [{ field: "name", width: 220, ...extra }]

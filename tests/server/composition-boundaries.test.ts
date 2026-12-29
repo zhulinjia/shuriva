@@ -12,7 +12,7 @@ import { testAccess } from "../fixtures/native-query.js"
 import { exportRequestSchema, refundRequestSchema } from "../../shared/schemas/workflow.js"
 import { chartLinkBudget, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { workflowPageParams } from "../../src/app/community/workspaces/runtime/workflow-page.js"
-import { pivotAxes, recordPage } from "../../src/components/workspace-blocks/records/record-page.js"
+import { recordPage } from "../../src/components/workspace-blocks/records/record-page.js"
 import { tableDecisions } from "../../src/components/workspace-blocks/table/cells/display-page.js"
 import { assistantInput, finishDraft, fixturePrepareRead, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
@@ -55,29 +55,21 @@ test("pivot axes accept consistent script labels but never expose original keys 
     const binding = { id: randomUUID(), version: 1, kind: "browser-js", target, scope: "row", output: "text",
         digest: "a".repeat(43), bindingFingerprint: "b".repeat(43) } as const
     const page = (values: string[], deadline = performance.now() + 30_000) => recordPage(
-        data, query, query.fields.map(field => ({ field })), tableDecisions(new Map(), { transforms: [binding] }, {
+        data, query, query.fields.map(field => ({ field })), tableDecisions({ transforms: [binding] }, {
             rows: data, transforms: new Map([[target, { state: "ready", values, deadline }]]),
         }),
     )
     const valid = page(["网店", "网店", "门店"])
-    const axis = pivotAxes(valid)
-    assert.equal(axis(0, "zone"), "网店")
-    assert.deepEqual(valid.indices.map(i => axis(i, target)), ["网店", "网店", "门店"])
-    for (const i of valid.indices) {
-        const cell = valid.cell(i, target)
-        assert.ok(cell)
-        assert.equal(cell.value, undefined)
-        assert.doesNotMatch(JSON.stringify(cell), /opaque-/)
-    }
-    const merged = pivotAxes(page(["渠道", "渠道", "渠道"]))
-    assert.equal(merged(0, target), "渠道")
-    assert.equal(merged(2, target), undefined)
-    const split = pivotAxes(page(["网店", "代销", "门店"]))
-    assert.equal(split(0, target), "网店")
-    assert.equal(split(1, target), undefined)
+    assert.equal(valid.cell(0, "zone")?.text, "网店")
+    assert.deepEqual(valid.indices.map(i => valid.cell(i, target)?.text), ["网店", "网店", "门店"])
+    for (const i of valid.indices) assert.doesNotMatch(JSON.stringify(valid.cell(i, target)), /opaque-/)
+    const merged = page(["渠道", "渠道", "渠道"])
+    assert.notEqual(merged.group(0, target), merged.group(2, target))
+    const split = page(["网店", "代销", "门店"])
+    assert.equal(split.group(0, target), split.group(1, target))
     const expired = page(["网店", "网店", "门店"], performance.now() - 1)
     assert.equal(expired.cell(0, target), undefined)
-    assert.equal(pivotAxes(expired)(0, target), undefined)
+    assert.notEqual(expired.group(0, target), expired.group(2, target))
 })
 
 test("a pivot and a script use the same authorized SQL dependencies", () => {

@@ -40,7 +40,7 @@ const task = { current, datasourceIds: [id], instruction: "将基准值改为 25
 test("history redaction independently protects metric and count settings even outside the selected table", () => {
     for (const component of [metric, count]) {
         const full = workspaceDocumentSchema.parse({ ...current, components: [component, table] })
-        const { project } = displayScope(undefined, undefined, full)
+        const { project } = displayScope(full)
         for (const text of ["目标线 913,471", "基准 831257", "预警 ７２１，３６７"]) {
             assert.equal(project(text), undefined)
         }

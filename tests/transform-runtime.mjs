@@ -1,86 +1,6 @@
 import assert from "node:assert/strict"
-import { once } from "node:events"
-import { createServer } from "node:http"
-import { extname, join } from "node:path"
 import test from "node:test"
-import { fileURLToPath } from "node:url"
-import { chromium } from "playwright-core"
-import { build } from "vite"
-
-const root = fileURLToPath(new URL("../", import.meta.url))
-const workerPolicy = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'none'; connect-src 'none'"
-const pagePolicy = "default-src 'none'; script-src 'self'; worker-src 'self'; connect-src 'self'"
-const types = { ".js": "text/javascript", ".wasm": "application/wasm", ".css": "text/css" }
-
-// Bundle the actual browser runtime in memory. This host has no access to the development proxy.
-async function buildAssets() {
-    const input = join(root, "tests/fixtures/transform-runtime.ts")
-    const output = await build({
-        root, configFile: join(root, "vite.config.ts"), mode: "production", publicDir: false, logLevel: "warn",
-        build: { write: false, rolldownOptions: { input } },
-    })
-    const assets = new Map()
-    for (const bundle of [output].flat()) {
-        for (const item of bundle.output) {
-            const path = "/" + item.fileName
-            assets.set(path, Buffer.from(item.type === "chunk" ? item.code : item.source))
-            if (item.type === "chunk" && item.isEntry) {
-                assets.set("/", Buffer.from('<!doctype html><title>Runtime tests</title><script type="module" src="' + path + '"></script>'))
-            }
-        }
-    }
-    assert.ok(assets.has("/"))
-    return assets
-}
-
-async function host(t) {
-    const assets = await buildAssets()
-    let engines = 0
-    const server = createServer((request, response) => {
-        const path = request.url.split("?")[0]
-        if (!assets.has(path) || !["GET", "HEAD"].includes(request.method)) return response.writeHead(404).end()
-        const worker = path.includes("sandbox-worker") && path.endsWith(".js")
-        if (worker || path.endsWith(".wasm")) engines++
-        response.setHeader("Content-Type", types[extname(path)] ?? "text/html; charset=utf-8")
-        response.setHeader("Cache-Control", "no-store")
-        response.setHeader("Content-Security-Policy", worker ? workerPolicy : pagePolicy)
-        response.setHeader("Cross-Origin-Opener-Policy", "same-origin")
-        response.setHeader("Cross-Origin-Embedder-Policy", "require-corp")
-        response.end(request.method === "HEAD" ? undefined : assets.get(path))
-    })
-    server.listen(0, "127.0.0.1")
-    await once(server, "listening")
-    t.after(() => { server.close(); server.closeAllConnections() })
-    const origin = "http://127.0.0.1:" + server.address().port
-    const browser = await chromium.launch({
-        channel: process.env.SHURIVA_BROWSER_CHANNEL || "chrome",
-        executablePath: process.env.SHURIVA_BROWSER_EXECUTABLE,
-    })
-    const stop = () => browser.close()
-    t.signal.addEventListener("abort", stop, { once: true })
-    t.after(stop)
-    const context = await browser.newContext({ serviceWorkers: "block" })
-    const unexpected = []
-    await context.route("**/*", (route) => {
-        const url = new URL(route.request().url())
-        if (url.origin === origin && assets.has(url.pathname)) return route.continue()
-        unexpected.push(route.request().resourceType())
-        return route.abort()
-    })
-    async function open(storage = true) {
-        const page = await context.newPage()
-        page.on("pageerror", (error) => unexpected.push(error.name))
-        if (!storage) await page.addInitScript(() => {
-            Object.defineProperty(window, "localStorage", {
-                get() { throw new DOMException("storage disabled", "SecurityError") },
-            })
-        })
-        await page.goto(origin)
-        assert.ok(await page.evaluate(() => Boolean(window.transformRuntime)))
-        return page
-    }
-    return { open, context, unexpected, engines: () => engines }
-}
+import { host } from "./fixtures/transform-host.mjs"
 
 // Only this isolated browser context sees these simulated HTTP responses.
 async function verifyDisplay(page, engines) {
@@ -162,11 +82,50 @@ test("production browser transform runtime", { timeout: 90_000 }, async (t) => {
 
     await second.reload()
     await second.evaluate(() => window.transformRuntime.budgets())
-    console.log("Bounded queue, immutable job, read budget, retry and new read passed")
+    console.log("100 queued targets, immutable job, live input limits and new reads passed")
 
     const noStorage = await open(false)
     const blocked = engines()
     await noStorage.evaluate(() => window.transformRuntime.noStorage())
     assert.equal(engines(), blocked, "automatic execution without safety storage")
+    assert.deepEqual(unexpected, [], "unexpected network request or uncaught exception")
+})
+
+test("independent scripts on a 200-row table", { timeout: 120_000 }, async (t) => {
+    const { open, unexpected, engines } = await host(t)
+    const page = await open()
+    const path = page.url() + "api/workspaces/transforms/"
+    const grant = () => ({ ttlMs: 30_000, expiresAt: Date.now() + 30_000, instanceId: "a".repeat(64) })
+    const calls = []
+    const sources = new Set()
+    await page.route(path + "renew", route => route.fulfill({ json: grant() }))
+    await page.route(path + "run", route => {
+        const request = route.request().postDataJSON()
+        calls.push(request)
+        const { target } = request
+        const i = Number(target.slice(1))
+        const input = i % 3 === 0 ? "v" : "v." + target
+        const expression = `"${target}/" + ((${input} + ${i}) * ${i + 2})`
+        const source = i % 3 === 2
+            ? `rows => rows.map((v, index) => ({ index, value: ${expression} }))`
+            : `v => ${expression}`
+        sources.add(source)
+        return route.fulfill({ json: { ...grant(), lease: target.padStart(43, "l"), fields: [target], source } })
+    })
+    assert.equal(engines(), 0)
+    for (const [round, count] of [1, 1, 10, 16, 17, 30, 50, 100].entries()) {
+        const read = String(round).padStart(43, "r")
+        calls.length = 0
+        sources.clear()
+        const result = await page.evaluate(([n, token]) => window.transformRuntime.scale(n, token), [count, read])
+        assert.equal(result.cells, 200 * count)
+        assert.equal(sources.size, count, "missing independent source")
+        const byTarget = (a, b) => Number(a.target.slice(1)) - Number(b.target.slice(1))
+        assert.deepEqual(calls.toSorted(byTarget), Array.from({ length: count }, (_, i) => ({
+            componentId: "scale", read, target: "c" + i, digest: ("c" + i).padEnd(43, "_"),
+        })), "missing, repeated, or out-of-scope request")
+        assert.ok(engines() > 0, "no real sandbox worker")
+        console.log(round ? "warm" : "cold", JSON.stringify(result, (_, v) => typeof v === "number" ? +v.toFixed(2) : v))
+    }
     assert.deepEqual(unexpected, [], "unexpected network request or uncaught exception")
 })

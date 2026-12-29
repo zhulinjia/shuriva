@@ -107,7 +107,7 @@ async function sampleMemory(page) {
     const warm = await page.evaluate(() => window.transformHarness.benchmark("value", 1))
     assert.deepEqual(warm.failures, [])
     const workers = page.workers()
-    assert.equal(workers.length, 2)
+    assert.equal(workers.length, await page.evaluate(() => Math.min(4, navigator.hardwareConcurrency || 1)))
     await Promise.all(workers.map((worker) => worker.evaluate(() => {
         const prototype = WebAssembly.Memory.prototype
         const descriptor = Object.getOwnPropertyDescriptor(prototype, "buffer")
@@ -129,7 +129,7 @@ async function sampleMemory(page) {
     const sizes = await page.evaluate(() => window.transformHarness.memoryProbe())
     const linear = await Promise.all(workers.map((worker) => worker.evaluate(() => self.readLinearPeak())))
     assert.ok(linear.every((bytes) => bytes > 0))
-    console.log("Two partitions, bytes per Worker (Wasm memory and UTF-8 JSON payload estimates)", { linear, ...sizes })
+    console.log("Bytes per Worker (Wasm memory and UTF-8 JSON payload estimates)", { linear, ...sizes })
     for (const worker of workers) {
         if (page.workers().includes(worker)) await worker.waitForEvent("close", { timeout: 5000 })
     }
@@ -164,6 +164,13 @@ test("isolated browser transforms in a production Vite build", { timeout: 360_00
     page.on("pageerror", (error) => unexpected.push(error.name))
     await page.goto(origin + "/" + entry)
     assert.ok(await page.evaluate(() => Boolean(window.transformHarness)), "Browser harness failed to initialize")
+    if (process.argv.includes("--contracts")) {
+        console.log("Guest contract checks only. Performance and deployment fault tests skipped.")
+        await page.evaluate(() => window.transformHarness.check())
+        assert.ok(stats.workerHead > 0 && stats.workerGet > 0 && stats.wasm > 0, "Missing real Worker or Wasm")
+        assert.deepEqual(unexpected, [])
+        return
+    }
     if (process.argv.includes("--memory")) {
         console.log("Memory sample only. Full acceptance checks skipped.")
         await sampleMemory(page)
@@ -182,8 +189,8 @@ test("isolated browser transforms in a production Vite build", { timeout: 360_00
         assert.deepEqual(unexpected, [])
         return
     }
-    const timings = { rules: await measure(page, "rules") }
-    assert.deepEqual(stats, { workerGet: 0, workerHead: 0, wasm: 0 }, "Ordinary rules must not load the script engine")
+    const timings = { raw: await measure(page, "raw") }
+    assert.deepEqual(stats, { workerGet: 0, workerHead: 0, wasm: 0 }, "Raw output must not load the script engine")
 
     for (const fault of ["missing-policy", "missing-get-policy", "missing-engine", "wrong-mime", "wrong-hash", "no-ready"]) {
         fail(fault)

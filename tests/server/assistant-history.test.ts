@@ -49,13 +49,13 @@ test("the history tools paginate inside a single long turn without dropping text
     assert.equal(JSON.parse(contents).assistant, Array(4).fill(answer).join("\n"))
 })
 
-test("a private default added during partial access redacts the prompt, all four tools and the restored transcript permanently", async () => {
+test("a private hint added during partial access redacts the prompt, all four tools and the restored transcript permanently", async () => {
     const scope = await prepareSources(sources, new Set([id]), new AbortController().signal)
     const refs = new DialogueReferences()
     const marker = "hidden-value"
     const draft = workspaceDocumentSchema.parse({ version: 2, title: "订单",
         queries: [{ operation: queryOperation, id: "q", datasourceId: id, table: "orders", fields: ["code"], sql: "SELECT code FROM orders" }],
-        components: [{ id: "t", type: "table", queryId: "q", title: "单据", columns: [{ field: "code", dictionary: [{ value: marker, label: "隐藏" }] }] }],
+        components: [{ id: "t", type: "table", queryId: "q", title: "单据", columns: [{ field: "code", hint: marker }] }],
     })
     const open = (ref?: string, redact = false) => openDialogue(refs, "session", {
         ...input(marker, ref), restoreHistory: true, surface: "edit", events: ["undo"],
@@ -94,7 +94,7 @@ test("disabled tools allow a discussion of the failure, and the original scope r
     await assistant.turn(input("订单口径"), options)
     await assistant.turn({ ...input("按付款日", dialogueRef), events: ["sources_restricted"], consultation: true }, options)
     await assistant.turn({ ...input("可以了", dialogueRef), restoreHistory: true }, options)
-    assert.match(transcript?.[0]?.answer ?? "", /AI 的说明/)
+    assert.match(transcript?.[0]?.answer ?? "", /模型说明 · 执行和保存状态以系统记录为准/)
     assert.doesNotMatch(transcript?.[0]?.answer ?? "", /已核实保存/)
     assert.equal(transcript?.[1]?.question, "按付款日")
 })

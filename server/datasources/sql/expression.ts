@@ -1,4 +1,5 @@
 import { identifier, list, literal, node, reject, type Node } from "./syntax.js"
+import { sqlFunctions, sqlLimits } from "./capabilities.js"
 import { datasourceFieldType, isDateTime } from "../field-capabilities.js"
 import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
 import type { QueryParameter } from "../contracts.js"
@@ -15,14 +16,6 @@ type Scope = {
 
 const comparisons = ["AND", "OR", "=", "!=", "<>", ">", ">=", "<", "<=", "LIKE", "NOT LIKE", "IS", "IS NOT"]
 const arithmetic = ["+", "-", "*", "/", "%"]
-const aggregates = ["SUM", "AVG", "COUNT", "MIN", "MAX"]
-const functions = ["LOWER", "UPPER", "LENGTH", "TRIM", "COALESCE", "NULLIF", "ABS", "ROUND", "DATE", "REPLACE",
-    "CONCAT", "SUBSTR", "CURRENT_DATE", "CURRENT_TIMESTAMP", "CURRENT_TIME"]
-const postgres = ["DATE_TRUNC", "DATE_PART", "TO_CHAR", "NOW", "CHAR_LENGTH"]
-const mysql = ["DATE_FORMAT", "CURDATE", "DATE_SUB", "DATE_ADD", "DATEDIFF", "YEAR", "MONTH", "DAY",
-    "NOW", "IFNULL", "CHAR_LENGTH", "TIMESTAMP", "IF"]
-const sqlite = ["STRFTIME", "DATETIME", "JULIANDAY", "UNIXEPOCH", "IFNULL"]
-const windows = ["ROW_NUMBER", "RANK", "DENSE_RANK", "LAG", "LEAD"]
 const units = ["YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND", "DOW", "DOY", "EPOCH"]
 
 export function direction(value: unknown) {
@@ -45,7 +38,7 @@ function binaryExpression(value: Node, scope: Scope, visit: Visit, root: boolean
         const items = node(value.right, "type value")
         if (items.type !== "expr_list") reject()
         const range = operator.endsWith("BETWEEN")
-        const args = list(items.value, range ? 2 : 100, range ? 2 : 1).map(item =>
+        const args = list(items.value, range ? 2 : sqlLimits.inList, range ? 2 : 1).map(item =>
             node(item).ast && !range && list(items.value).length === 1 ? scope.subquery(item, operand).sql : visit(item).sql)
         right = range ? args.join(" AND ") : "(" + args.join(", ") + ")"
     } else if (operator === "IS" || operator === "IS NOT") {
@@ -71,7 +64,7 @@ function binaryExpression(value: Node, scope: Scope, visit: Visit, root: boolean
 function caseExpression(value: Node, engine: DatasourceEngine, visit: Visit): Expression {
     node(value, "type expr args parentheses")
     let type = ""
-    const branches = list(value.args, 16).map(input => {
+    const branches = list(value.args, sqlLimits.caseBranches).map(input => {
         const part = node(input, "type cond result")
         if (part.type !== "when" && part.type !== "else") reject()
         const condition = part.type === "when" ? "WHEN " + visit(part.cond).sql : "ELSE"
@@ -93,8 +86,8 @@ function windowClause(overInput: unknown, window: boolean, visit: Visit): string
         ? node(node(node(over, "type as_window_specification").as_window_specification,
             "window_specification parentheses").window_specification, "partitionby orderby")
         : node(over, "partitionby orderby")
-    const partition = spec.partitionby ? "PARTITION BY " + list(spec.partitionby, 8).map(p => visit(node(p, "type expr").expr).sql).join(", ") : ""
-    const order = spec.orderby ? "ORDER BY " + list(spec.orderby, 8).map(p => {
+    const partition = spec.partitionby ? "PARTITION BY " + list(spec.partitionby, sqlLimits.windowPartition).map(p => visit(node(p, "type expr").expr).sql).join(", ") : ""
+    const order = spec.orderby ? "ORDER BY " + list(spec.orderby, sqlLimits.windowOrder).map(p => {
         const part = node(p, "expr type")
         return visit(part.expr).sql + " " + direction(part.type)
     }).join(", ") : ""
@@ -102,34 +95,26 @@ function windowClause(overInput: unknown, window: boolean, visit: Visit): string
     return " OVER (" + [partition, order].filter(Boolean).join(" ") + ")"
 }
 
-function resultType(name: string, parts: Expression[]) {
-    if (["ROW_NUMBER", "RANK", "DENSE_RANK", "COUNT", "LENGTH", "CHAR_LENGTH", "YEAR", "MONTH", "DAY", "DATEDIFF", "UNIXEPOCH"].includes(name)) return "integer"
-    if (["SUM", "AVG", "ROUND", "ABS", "DATE_PART", "JULIANDAY"].includes(name)) return "numeric"
-    if (["DATE", "CURDATE", "CURRENT_DATE"].includes(name)) return "date"
-    if (["NOW", "CURRENT_TIMESTAMP", "DATE_TRUNC", "DATETIME", "DATE_ADD", "DATE_SUB", "TIMESTAMP"].includes(name)) return "timestamp"
-    if (["MIN", "MAX", "NULLIF", "COALESCE", "IFNULL", "LAG", "LEAD"].includes(name)) return parts.find(part => part.type)?.type || "text"
-    if (name === "IF") return parts[1]?.type || "text"
-    return "text"
-}
-
 function functionExpression(value: Node, scope: Scope, visit: Visit): Expression {
     node(value, "type name args over parentheses filter")
     const aggregate = value.type === "aggr_func"
     const name = identifier(aggregate || value.type === "window_func"
         ? value.name : node(list(node(value.name, "name").name, 1)[0], "type value").value).toUpperCase()
-    const window = windows.includes(name)
-    const dialect = scope.engine === "postgresql" ? postgres : scope.engine === "mysql" ? mysql : sqlite
-    if (aggregate ? !aggregates.includes(name) : !functions.includes(name) && !window && !dialect.includes(name)) {
-        const supported = aggregate ? aggregates : [...functions, ...dialect, ...aggregates, ...windows]
+    const { scalar, aggregates, windows, aggregateFilter } = sqlFunctions(scope.engine)
+    const window = Object.hasOwn(windows, name)
+    const signatures = aggregate ? aggregates : window ? windows : scalar
+    if (!Object.hasOwn(signatures, name)) {
+        const supported = aggregate ? Object.keys(aggregates) : [...Object.keys(scalar), ...Object.keys(aggregates), ...Object.keys(windows)]
         reject("当前方言未开放此函数。可用" + (aggregate ? "聚合" : "") + "函数：" + supported.join("、") + "。")
     }
+    const output = signatures[name]!
     if (name === "CURRENT_DATE" || name === "CURRENT_TIMESTAMP" || name === "CURRENT_TIME") {
         if (value.over || value.filter || (value.args && list(node(value.args, "type value").value, 0, 0).length)) reject()
-        return { sql: name, type: resultType(name, []) }
+        return { sql: name, type: output }
     }
     const args = value.args ? node(value.args, aggregate ? "expr distinct" : "type value") : { value: [], distinct: undefined, expr: undefined }
     if (args.distinct != null && args.distinct !== "DISTINCT") reject()
-    const inputs = aggregate ? [args.expr] : list(args.value, 16, 0)
+    const inputs = aggregate ? [args.expr] : list(args.value, sqlLimits.functionArgs, 0)
     const parts: Expression[] = inputs.map(item => name === "COUNT" && node(item).type === "star" ?
         { sql: "*", type: "integer" } : visit(item))
     if (name === "SUM" || name === "AVG") {
@@ -138,14 +123,16 @@ function functionExpression(value: Node, scope: Scope, visit: Visit): Expression
     }
     let sql = name + "(" + (args.distinct ? "DISTINCT " : "") + parts.map(p => p.sql).join(", ") + ")"
     if (value.filter) {
-        if (!aggregate || scope.engine === "mysql") reject()
+        if (!aggregate || !aggregateFilter) reject()
         sql += " FILTER (WHERE " + visit(node(value.filter, "keyword parentheses where").where).sql + ")"
     }
     if (value.over) {
         if (!aggregate && !window) reject()
         sql += windowClause(value.over, window, visit)
     } else if (window) reject("窗口函数需要 OVER 子句。")
-    return { sql, type: resultType(name, parts) }
+    const type = output === "firstTypedInput" ? parts.find(part => part.type)?.type :
+        output === "secondInput" ? parts[1]?.type : output
+    return { sql, type: type || "text" }
 }
 
 function castExpression(value: Node, visit: Visit): Expression {
@@ -185,7 +172,7 @@ function timeExpression(value: Node, scope: Scope, visit: Visit): Expression {
 }
 
 export function expression(input: unknown, scope: Scope, depth = 0): Expression {
-    if (depth > 24) reject("表达式嵌套过深。")
+    if (depth > sqlLimits.expressionDepth) reject("表达式嵌套过深。")
     const visit = (value: unknown) => expression(value, scope, depth + 1)
     const value = node(input)
     if (value.type === "column_ref" || (value.type === "double_quote_string" && (scope.engine === "sqlite" || scope.engine === "file"))) {

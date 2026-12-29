@@ -2,25 +2,16 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import type { CandidateBlock } from "../../server/ai/candidate-validation.js"
-import { deliveryFacts, hasProof, proofOf, type DeliveryFact } from "../../server/ai/delivery-facts.js"
+import { deliveryFacts, hasProof, proofOf } from "../../server/ai/delivery-facts.js"
 import { matchTarget } from "../../server/ai/delivery-match.js"
-import { reviewDraft } from "../../server/ai/delivery-review.js"
-import { TurnBudget } from "../../server/ai/model-budget.js"
 import { deliveryTargetSchema, type DeliveryTarget } from "../../server/ai/schemas/delivery-target.js"
-import { deliveredProgress } from "../../server/ai/task-delivery.js"
-import { TurnFailures } from "../../server/ai/turn-failures.js"
-import type { Call, Turn } from "../../server/ai/turn-state.js"
 import { queryOperation, workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { tableCurrencies } from "../../shared/schemas/workspace-blocks/table-format.js"
-import { formatCellText } from "../../src/components/workspace-blocks/table/cells/format-value.js"
 
 const fields = ["code", "state", "name", "amount", "units"]
 const query = { id: "dataset", table: "inventory", datasourceId: randomUUID(), operation: queryOperation, fields,
     sql: "SELECT code, state, name, amount, units FROM inventory" }
 const table = { id: "catalog", type: "table", queryId: query.id, title: "private-title" }
 const control = { id: "local", label: "private-label", field: "code", operator: "contains", valueType: "text" }
-const dictionary = [{ value: "private-1", label: "private-first", color: "gold" },
-    { value: "private-2", label: "private-second", color: "blue" }]
 const base = { taskId: "t1", componentId: table.id }
 const state = { ...base, field: "state" }
 const makeTable = (settings: object = {}) => workspaceDocumentSchema.parse({
@@ -63,191 +54,29 @@ test("control targets require the correct input field, scope and operator, and n
     assert.ok(!deliveryTargetSchema.safeParse({ ...target, defaultValue: "private-filter" }).success)
 })
 
-test("only actual displayed layout slots and effective mappings can prove field targets", () => {
+test("only actual displayed layout slots can prove field targets", () => {
     const recordView = { kind: "cards", titleField: "name", statusField: "state", emphasis: ["amount"],
         sections: [{ columns: 2, title: "private-section", fields: ["units"] }] }
-    const map = facts(makeTable({ recordView, columns: [{ field: "state", dictionary }, { field: "code", dictionary }] }))
+    const map = facts(makeTable({ recordView }))
     const title = { ...base, kind: "column", field: "name", role: "title" } as const
     assert.equal(matchTarget(title, map).refs.length, 1)
     assert.equal(matchTarget({ ...title, role: "status" }, map).issue, "review_role_mismatch")
     assert.equal(matchTarget({ ...title, role: "section", field: "units" }, map).refs.length, 1)
     assert.equal(matchTarget({ ...title, field: "code" }, map).issue, "review_field_mismatch")
     assert.equal(matchTarget({ ...base, kind: "recordSections", minEntries: 2 }, map).issue, "review_incomplete")
-    assert.equal(matchTarget({ ...state, kind: "dictionary", role: "status", minEntries: 2 }, map).refs.length, 1)
-    assert.equal(matchTarget({ ...state, kind: "color", colors: "distinct" }, map).refs.length, 1)
-    const composite = matchTarget({ ...state, kind: "dictionary", colors: "distinct" }, map)
-    assert.deepEqual(composite.refs.map(ref => map.get(ref)?.kind), ["dictionary", "color"])
-    const masked = facts(makeTable({ recordView, columns: [{ field: "state", dictionary, format: "maskedPhone" }] }))
-    assert.equal(matchTarget({ ...state, kind: "dictionary" }, masked).refs.length, 0)
-    assert.equal(matchTarget({ ...state, kind: "color" }, masked).refs.length, 0)
+    assert.equal(matchTarget({ ...state, kind: "column", role: "status", check: "transform" }, map).issue, "review_incomplete")
+    assert.equal(deliveryTargetSchema.safeParse({ ...state, kind: "column", check: "display" }).success, false)
+    for (const kind of ["dictionary", "color"]) assert.equal(deliveryTargetSchema.safeParse({ ...state, kind }).success, false)
 })
 
-test("column review uses only active format options and distinguishes layout changes from display changes", () => {
-    const before = makeTable({ columns: [
-        { field: "code", format: "datetimeMinute", timeZone: "local" },
-        { field: "amount", format: "currency", scale: "cents" },
-    ] })
-    const after = makeTable({ columns: [
-        { field: "code", format: "datetimeMinute", timeZone: "Asia/Shanghai", currency: "USD", precision: 4, hint: "private-hint" },
-        { field: "state", format: "date" },
-        { field: "name", format: "currency", currency: "JPY" },
-        { field: "amount", format: "currency", currency: "CNY", scale: "cents", precision: 2, width: 205, label: "private-header" },
-        { field: "units", format: "number", scale: "wan", precision: 0, timeZone: "UTC", group: "private-group" },
-    ] })
-    const columns = [...facts(after, { before }).values()].filter(f => f.kind === "column")
-    const column = (field: string) => columns.find(f => f.field === field)!
-    assert.deepEqual(column("code").display, { format: "datetimeMinute", timeZone: "Asia/Shanghai" })
-    assert.equal(column("code").displayChanged, true)
-    assert.deepEqual(column("state").display, { format: "date", timeZone: "UTC" })
-    assert.deepEqual(column("name").display, { format: "currency", currency: "JPY", scale: "unit", precision: 0 })
-    assert.deepEqual(column("amount").display, { format: "currency", currency: "CNY", scale: "cents", precision: 2 })
-    assert.equal(column("amount").change, "changed")
-    assert.equal(column("amount").displayChanged, false)
-    assert.deepEqual(column("units").display, { format: "number", scale: "wan", precision: 0 })
-    assert.doesNotMatch(JSON.stringify(columns), /local|USD|width/)
-    assert.deepEqual(proofOf(column("code")), { kind: "column", componentId: table.id, field: "code" })
-})
-
-test("currency evidence agrees with rendered precision without exposing renderer metadata", () => {
-    for (const currency of tableCurrencies) {
-        for (const precision of [undefined, 0, 3]) {
-            const display = { format: "currency", currency, precision } as const
-            const after = makeTable({ columns: [{ field: "amount", ...display }] })
-            const column = [...facts(after).values()].find(f => f.kind === "column" && f.field === "amount")
-            const digits = /\.(\d+)$/.exec(formatCellText("1", display))?.[1]?.length ?? 0
-            if (precision !== undefined) assert.equal(digits, precision)
-            assert.deepEqual(column?.display, { format: "currency", currency, scale: "unit", precision: digits })
-        }
-    }
-})
-
-test("a display check only accepts visible columns with verifiable format evidence for the declared intent", () => {
-    const target = { ...state, kind: "column", check: "display" } as const
-    assert.ok(deliveryTargetSchema.safeParse(target).success)
-    for (const patch of [{ kind: "query" }, { intent: "removed" }, { check: "width" }]) {
-        const parsed = deliveryTargetSchema.safeParse({ ...target, ...patch })
-        assert.deepEqual(parsed.error?.issues[0]?.path, ["check"])
-    }
-    const before = makeTable({ columns: [{ field: "state", dictionary }] })
-    assert.equal(matchTarget(target, facts(before)).issue, "review_incomplete")
-    const after = makeTable({ columns: [{ field: "state", format: "date" }] })
-    assert.equal(matchTarget({ ...target, intent: "added" }, facts(after)).refs.length, 1)
-    assert.equal(matchTarget({ ...target, intent: "preserved" }, facts(after, { before: after })).refs.length, 1)
-    // The previous value was mapped. Only the current format is verifiable.
+test("added, preserved and changed are checked per capability with no implied display conversion", () => {
+    const before = makeTable({ columns: [{ field: "state", width: 150 }] })
+    const after = makeTable({ columns: [{ field: "state", width: 160 }], controls: [control] })
     const map = facts(after, { before })
-    assert.equal(matchTarget(target, map).refs.length, 1)
-    assert.equal(matchTarget({ ...target, intent: "changed" }, map).issue, "review_incomplete")
-})
-
-test("a single display edit checks the effective change even when a reviewer claims the width alone is sufficient", async () => {
-    const width = { field: "state", width: 205, label: "private-header" }
-    const target = { ...state, kind: "column", intent: "changed", check: "display" } as const
-    const draft: CandidateBlock = { kind: "draft", mode: "edit", document: makeTable({ columns: [width] }) }
-    const map = facts(draft.document, { before: makeTable() })
-    const { check: _check, ...layoutTarget } = target
-    const [ref] = matchTarget(layoutTarget, map).refs
-    assert.ok(ref)
-    assert.equal(matchTarget(target, map).issue, "review_incomplete")
-    let reviews = 0
-    const turn = {
-        delivery: { goal: "edit", requirements: [{ id: "t1", requirement: "调整展示", proof: "column" }] },
-        targets: [target], context: { surface: "edit", instruction: "调整展示" },
-        candidates: { reportTargets: () => new Set([table.id]), recordForm: () => ({}), reviewBaseline: () => makeTable() },
-        tools: { withinInput: () => true, resolve: (call: Call) => call },
-        check() {}, scope: { assertStructureCurrent() {} }, options: {},
-        signal: new AbortController().signal, budget: new TurnBudget(), failures: new TurnFailures(),
-        model: { async request() {
-            reviews++
-            return { kind: "call", tool: "review_delivery", args: { decision: "deliver",
-                items: [{ taskId: "t1", status: "completed", refs: [ref] }] } }
-        } },
-    } as unknown as Turn
-    await reviewDraft(turn, { ...draft, document: makeTable({ columns: [{ ...width, format: "datetimeMinute" }] }) })
-    assert.equal(reviews, 0)
-    await reviewDraft(turn, draft)
-    assert.equal(reviews, 2)
-    assert.equal(deliveredProgress(turn, [draft])?.items[0]?.status, "in_progress")
-})
-
-test("replaced, masked, mapped and hidden columns cannot disclose or prove their fallback display", () => {
-    const before = makeTable({ columns: fields.map(field => ({ field, format: "datetime", timeZone: "local" })) })
-    const after = makeTable({
-        transforms: [{ id: randomUUID(), version: 1, kind: "browser-js", target: "code", scope: "value", output: "text",
-            digest: "x".repeat(43), bindingFingerprint: "y".repeat(43) }],
-        columns: [
-            { field: "code", format: "datetime", timeZone: "Asia/Shanghai" },
-            { field: "state", format: "datetime", dictionary },
-            { field: "name", format: "maskedPhone" },
-            { field: "amount", format: "currency", hidden: true },
-            { field: "units", format: "number", displayPlan: { version: 1, rules: [{ id: "check",
-                when: { op: "text.eq", input: { op: "cell" }, expected: "private-match" },
-                then: { op: "literal", value: "private-label" } }] } },
-        ],
-    })
-    const target = { ...base, kind: "column", field: "amount", intent: "removed" } as const
-    const map = facts(after, { before, targets: [target], selected: table.id })
-    assert.equal(matchTarget(target, map).refs.length, 1)
-    assert.doesNotMatch(JSON.stringify([...map.values()]), /display|timeZone|format|bindingFingerprint|digest|browser-js/)
-})
-
-test("restoration rechecks only the reviewed field settings without widening progress or diagnostics", async () => {
-    const targets = [{ ...state, kind: "column" }, { ...base, taskId: "t2", kind: "column", field: "amount" }]
-    const columns = [{ field: "state", format: "datetime", timeZone: "Asia/Shanghai" },
-        { field: "amount", format: "currency", currency: "HKD", scale: "cents", precision: 1 }]
-    const draft: CandidateBlock = { kind: "draft", mode: "edit", document: makeTable({ columns }) }
-    const events: unknown[] = []
-    const turn = {
-        delivery: { goal: "edit", requirements: [{ id: "t1", requirement: "时间", proof: "column" },
-            { id: "t2", requirement: "金额", proof: "column" }] },
-        targets, context: { surface: "edit", instruction: "修改时间和金额格式" },
-        candidates: { reportTargets: () => new Set([table.id]), recordForm: () => ({}), reviewBaseline: () => makeTable() },
-        tools: { withinInput: () => true, resolve: (call: Call) => call },
-        check() {}, scope: { assertStructureCurrent() {} }, options: { record: (event: unknown) => events.push(event) },
-        signal: new AbortController().signal, budget: new TurnBudget(), failures: new TurnFailures(),
-        model: { async request(context: unknown) {
-            const { facts } = context as { facts: DeliveryFact[] }
-            const items = targets.map(({ taskId, field }, index) => {
-                const fact = facts.find(f => f.kind === "column" && f.field === field)!
-                const { field: _field, ...settings } = columns[index]!
-                assert.deepEqual(fact.display, settings)
-                return { taskId, status: "completed", refs: [fact.ref] }
-            })
-            return { kind: "call", tool: "review_delivery", args: { decision: "deliver", items } }
-        } },
-    } as unknown as Turn
-    await reviewDraft(turn, draft)
-    const initial = deliveredProgress(turn, [draft])
-    assert.deepEqual(initial?.items.map(i => i.status), ["completed", "completed"])
-    draft.document = makeTable({ columns: [
-        { ...columns[0], timeZone: "UTC" }, { ...columns[1], width: 250 }, { field: "code", hidden: true },
-    ] })
-    const restored = deliveredProgress(turn, [draft])
-    assert.deepEqual(restored?.items.map(i => i.status), ["in_progress", "completed"])
-    assert.equal(restored?.interrupted, true)
-    assert.match(JSON.stringify(events), /review_stale/)
-    assert.doesNotMatch(JSON.stringify({ events, initial, restored }), /display|timeZone|Asia|HKD|precision|cents/)
-})
-
-test("duplicate or missing dictionary colours cannot be made distinct by unrelated rules", () => {
-    for (const color of ["gold", undefined]) {
-        const map = facts(makeTable({ columns: [{ field: "state", dictionary: [dictionary[0], { ...dictionary[1], color }],
-            rules: [{ when: [{ operator: "eq", value: "private-match" }], color: "red" }] }] }))
-        assert.equal(matchTarget({ ...state, kind: "color", colors: "distinct" }, map).issue, "review_incomplete")
-        assert.equal(matchTarget({ ...state, kind: "dictionary", minDistinct: 2 }, map).issue, "review_incomplete")
-    }
-    const plain = facts(makeTable({ columns: [{ field: "state", dictionary: dictionary.map(({ value, label }) => ({ value, label })) }] }))
-    assert.equal(matchTarget({ ...state, kind: "dictionary", colors: "none" }, plain).refs.length, 1)
-})
-
-test("added, preserved and changed are checked per capability, including equally sized changed dictionaries", () => {
-    const before = makeTable({ columns: [{ field: "state", dictionary }] })
-    const after = makeTable({ columns: [{ field: "state", dictionary: dictionary.map(item => ({ ...item, label: item.label + "!" })) }],
-        controls: [control] })
-    const map = facts(after, { before })
-    assert.equal(matchTarget({ ...state, kind: "dictionary", intent: "changed" }, map).refs.length, 1)
-    assert.equal(matchTarget({ ...state, kind: "dictionary", intent: "preserved" }, map).issue, "review_intent_mismatch")
-    assert.equal(matchTarget({ ...state, kind: "color", intent: "preserved" }, map).refs.length, 1)
-    assert.equal(matchTarget({ ...state, kind: "color", intent: "added" }, map).issue, "review_intent_mismatch")
+    assert.equal(matchTarget({ ...state, kind: "column", intent: "changed" }, map).refs.length, 1)
+    assert.equal(matchTarget({ ...state, kind: "column", intent: "preserved" }, map).issue, "review_intent_mismatch")
+    assert.equal(matchTarget({ ...state, kind: "column", check: "transform" }, map).refs.length, 0)
+    assert.doesNotMatch(JSON.stringify([...map.values()]), /display|format|dictionary/)
     assert.equal(matchTarget({ ...base, kind: "control", field: "code", intent: "added" }, map).refs.length, 1)
     assert.equal(matchTarget({ ...base, kind: "query", intent: "preserved" }, map).refs.length, 1)
 })
@@ -279,17 +108,11 @@ test("removal requires a matching previous capability, an explicit target, and a
     assert.equal(matchTarget(bound, facts(changed, { before, targets: [bound] })).refs.length, 0)
 })
 
-test("restored page filters and masked dictionaries cannot prove a selected edit or a removal", () => {
-    const before = makeTable({ columns: [{ field: "state", dictionary }] })
-    const after = makeTable({ pageFilters: [{ ...control, id: "private-page-control" }],
-        columns: [{ field: "state", dictionary, format: "maskedPhone" }] })
-    const removal = { ...state, kind: "dictionary", intent: "removed" } as const
-    const selected = facts(after, { before, selected: table.id, targets: [removal] })
-    assert.equal(matchTarget(removal, selected).refs.length, 0)
+test("restored page filters cannot prove a selected edit", () => {
+    const before = makeTable()
+    const after = makeTable({ pageFilters: [{ ...control, id: "private-page-control" }] })
+    const selected = facts(after, { before, selected: table.id })
     assert.equal(matchTarget({ ...base, kind: "control", scope: "page", field: "code" }, selected).refs.length, 0)
-    const stripped = makeTable()
-    const target = { ...removal, queryId: query.id }
-    assert.equal(matchTarget(target, facts(stripped, { before, targets: [target] })).refs.length, 1)
 })
 
 test("borrowing a layout only proves the receiving component when the verified change took effect", () => {

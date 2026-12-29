@@ -7,7 +7,7 @@ import { checkDelivery, recoverCheckpoint, recoverTurn } from "./turn-recovery.j
 import { TurnResults } from "./turn-results.js"
 import type { Progress, Turn } from "./turn-state.js"
 import { decide, deliverDraft } from "./turn-decision.js"
-import { retryPlan } from "./turn-repair.js"
+import { retryEffect } from "./turn-repair.js"
 import { ProposalStore } from "./proposal-store.js"
 import { runTool } from "./turn-execution.js"
 import { reviewDraft } from "./delivery-review.js"
@@ -50,7 +50,7 @@ async function executeTurn(turn: Turn, results: TurnResults): Promise<AssistantB
         // A grouped draft or a revision still needs independent review.
         // A lookup or failed correction can use the penultimate decision.
         if (turn.checkpoint && (turn.checkpoint.stage || turn.review) && !turn.candidates.accepted && !progress.pending.length &&
-            (budget.remainingRequests <= 1 || !turn.tools.remainingCalls)) return recoverCheckpoint(turn)
+            (budget.remainingRequests <= Number(!!(turn.review || turn.delivery?.review || turn.delivery?.allOrNothing)) || !turn.tools.remainingCalls)) return recoverCheckpoint(turn)
         onStage?.("model")
         const step = await decide(turn, progress)
         if (!step) continue
@@ -58,42 +58,52 @@ async function executeTurn(turn: Turn, results: TurnResults): Promise<AssistantB
         turn.failures.acceptDecision(step.tool, progress)
         if (step.tool === "plan_workspace" || step.tool === "plan_transform") {
             const result = await applyPlan(turn, progress, step)
-            if ("blocks" in result) return result.blocks
+            if ("blocks" in result) {
+                const draft = result.blocks.find(block => block.kind === "draft")
+                if (draft && draft === turn.candidates.accepted) {
+                    const reviewed = await reviewDraft(turn, draft, { step, ref: "r" + index })
+                    if (reviewed && reviewed !== "revise") {
+                        retryEffect(turn, progress, step, reviewed.mismatch)
+                        continue
+                    }
+                }
+                return result.blocks
+            }
             if ("invalidPlan" in result) {
-                if (result.invalidPlan === "display_slots") protectContext(turn)
                 progress.invalidPlan = result.invalidPlan
                 continue
             }
+            // A plan with no concrete operation must not keep renewing the decision loop.
+            if (!result.pending.length && !budget.attempt("plan_workspace", result.editPlan,
+                [progress.reads.dependencies(step), turn.checkpoint?.ref])) {
+                turn.failures.rejectPlan([{ tool: "plan_workspace", code: "missing_edit", path: ["actions"],
+                    reason: "相同计划未产生实际操作，请提交可执行提案或说明未解决的原因。" }])
+                throw aiFailure("ai_no_progress")
+            }
             progress.invalidPlan = undefined
             turn.failures.resolveProposal()
+            progress.proposals.clear()
             progress.editPlan = result.editPlan
             turn.preflight = undefined
             progress.pending = result.pending
             continue
         }
-        const mismatch = progress.editPlan?.actions[0]?.kind === "other" && step.tool === "propose_workspace" &&
-            (step.args.mode === "operations" || step.args.mode === "replace")
-        if (mismatch || step.tool === "replan") {
+        if (step.tool === "replan") {
             await checkDelivery(turn)
             const active = progress.proposals.active
-            if (mismatch) retryPlan(turn, step, [{ code: "destination", path: ["actions", 0, "kind"], tool: "plan_workspace",
-                reason: "other 声明不改工作台，但后续操作要修改工作台。请重新规划相符的动作，或保持独立查询。" }], progress.editPlan)
-            else if (!budget.attempt("replan", "restart", [active?.original, progress.editPlan])) throw aiFailure("ai_no_progress")
+            if (!budget.attempt("replan", "restart", [active?.original, progress.editPlan])) throw aiFailure("ai_no_progress")
             turn.options.record?.({ kind: "decision", reason: "retry" })
-            if (turn.privateTask || turn.candidates.displayQuestion) protectContext(turn)
+            if (turn.privateTask) protectContext(turn)
             turn.privateTask = undefined
             turn.preflight = undefined
-            if (step.tool === "replan") {
-                turn.transformPlan?.restart()
-                replanDelivery(turn)
-            }
+            replanDelivery(turn)
             turn.candidates.restart()
             progress.reads.resumePlanning()
             progress.sql.replan()
             progress.editPlan = undefined
             progress.invalidPlan = undefined
             progress.pending = []
-            if (!mismatch) turn.failures.replan(progress)
+            turn.failures.replan(progress)
             progress.proposals.replan()
             continue
         }

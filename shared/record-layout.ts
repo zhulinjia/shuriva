@@ -1,6 +1,6 @@
 import type { BorrowLayout } from "./schemas/record-layout.js"
 import { recordLayoutFields, type RecordLayout } from "./schemas/workspace-blocks/record-view.js"
-import type { WorkspaceDocument, WorkspaceQuery, WorkspaceTableColumn } from "./schemas/workspace.js"
+import type { WorkspaceDocument, WorkspaceQuery } from "./schemas/workspace.js"
 
 type Block = WorkspaceDocument["components"][number]
 type Table = Extract<Block, { type: "table" }>
@@ -38,28 +38,6 @@ function mappedLayout(view: RecordLayout, names: Map<string, string>): RecordLay
     }
 }
 
-const portable = new Set(["date", "datetime", "datetimeMinute", "number", "currency", "percent", "duration",
-    "relativeTime", "progress", "rating", "boolean", "badge", "tags"])
-
-function borrowFormats(source: Table, target: Table, names: Map<string, string>) {
-    const columns = new Map(target.columns?.map(c => [c.field, c]))
-    for (const [from, field] of names) {
-        const original = source.columns?.find(c => c.field === from)
-        const next = columns.get(field)
-        if (!original?.format || !portable.has(original.format) || original.displayPlan || original.dictionary ||
-            original.scale && original.scale !== "unit" ||
-            next?.format || next?.scale || next?.precision !== undefined || next?.timeZone || next?.currency ||
-            next?.displayPlan || next?.dictionary || source.transforms?.some(t => t.target === from) ||
-            target.transforms?.some(t => t.target === field)) continue
-        const column: WorkspaceTableColumn = { ...next, field, format: original.format }
-        for (const key of ["precision", "currency", "timeZone"] as const) {
-            if (original[key] !== undefined) Object.assign(column, { [key]: original[key] })
-        }
-        columns.set(field, column)
-    }
-    if (columns.size) target.columns = [...columns.values()]
-}
-
 // Apply to a disposable draft only. Never install a reference to the source.
 export function borrowLayout(document: WorkspaceDocument, target: Table, input: BorrowLayout) {
     const query = document.queries.find(q => q.id === target.queryId)
@@ -73,5 +51,4 @@ export function borrowLayout(document: WorkspaceDocument, target: Table, input: 
         return "请为每个展示字段选择一个不重复的目标可见字段。缺少对应字段时，请先调整目标查询或列设置。"
     }
     target.recordView = mappedLayout(source.view, names)
-    if (input.formats) borrowFormats(source.item, target, names)
 }

@@ -28,23 +28,31 @@ type Prompt = {
 async function simulate(steps: object[], stallLimit = 2) {
     const events: TraceEvent[] = []
     const prompts: Prompt[] = []
+    const summaries: unknown[] = []
     const assistant = new WorkspaceAssistant({
         getPublic: () => ({ id, name: "测试", engine: "sqlite" }),
         describe: async () => fixtureSchema({ tables, warnings: [] }),
         isScopeCurrent: () => true,
         prepareRead: fixturePrepareRead,
     }, () => ({
-        async request(raw) {
+        async request(raw, options) {
+            if (options.finishMode === "explanation") {
+                assert.deepEqual(options.tools, {})
+                assert.equal(summaries.length, 0)
+                summaries.push(raw)
+                return { kind: "finish", blocks: [] }
+            }
             prompts.push(raw as Prompt)
             assert.ok(steps.length, "unexpected model request")
             return steps.shift()
         },
     }), { limits: { ...defaultAssistantLimits, stallLimit } })
+    let report: unknown
     const blocks = await assistant.turn(assistantInput({ instruction: "按天查看订单", datasourceIds: [id] }),
-        { ...turnOptions, record: event => events.push(event) })
+        { ...turnOptions, onFeedback(value) { report = value.taskProgress }, record: event => events.push(event) })
     const decisions = events.filter(e => e.kind === "decision")
     const tools = events.filter(e => e.kind === "tool").map(e => e.tool)
-    return { blocks, prompts, decisions, tools }
+    return { blocks, prompts, summaries, decisions, tools, report }
 }
 
 test("one duplicate batch consumes one stall and a mixed batch keeps each reused reference", async () => {
@@ -56,9 +64,31 @@ test("one duplicate batch consumes one stall and a mixed batch keeps each reused
     assert.equal(tools.length, 3)
     const stop = await simulate([both, both, both])
     assert.equal(stop.prompts.length, 3)
+    assert.partialDeepStrictEqual(stop.summaries, [{ readSummary: { executed: 2, cached: 4, recalled: 0 } }])
     const notice = stop.blocks.at(-1)
     assert.ok(notice?.kind === "question" && notice.blocked === "repeat_read")
     assert.equal(stop.decisions.filter(e => e.reason === "repeat_read" && e.batchSize === 2).length, 2)
+})
+
+test("C26 a repeat warning still permits a direct submission without another data read", async () => {
+    const trial = await simulate([inspect, inspect, query()])
+    assert.deepEqual(trial.tools, ["describe_dataset", "propose_sql"])
+    assert.equal(trial.blocks[0]?.kind, "sql")
+    assert.partialDeepStrictEqual(trial.prompts.at(-1), { progress: { repeatWouldStop: true } })
+    assert.equal(trial.summaries.length, 0)
+})
+
+test("C28 a tool accepting an unproven candidate cannot keep resetting the correction limit", async () => {
+    const delivery = { goal: "create", requirements: [{ id: "x", requirement: "筛选" }] }
+    const submit = toolCall("propose_workspace", { mode: "create",
+        targets: [{ taskId: "x", kind: "control", field: "id", componentId: "list", operator: "eq", scope: "component" }],
+        candidate: { version: 2, title: "汇总", queries: [{ id: "q", datasourceId: id, sql: "SELECT id FROM orders" }],
+            components: [{ id: "list", queryId: "q", type: "table", title: "汇总" }] } })
+    const trial = await simulate([toolCall("describe_dataset", { tableName: "orders", delivery }), submit, submit, submit])
+    assert.ok(trial.prompts.length <= 4)
+    assert.equal(trial.prompts[2]?.validation?.[0]?.code, "review_incomplete")
+    assert.ok(trial.blocks.some(block => block.kind === "draft"))
+    assert.partialDeepStrictEqual(trial.report, { interrupted: true, items: [{ status: "in_progress" }] })
 })
 
 test("alternate terms with identical results report equivalence without leaking the search", async () => {
@@ -66,8 +96,10 @@ test("alternate terms with identical results report equivalence without leaking 
     const task = await simulate([search("missing_first"), search("missing_second"), search("missing_third")])
     assert.equal(task.prompts[2]?.results.length, 1)
     assert.equal(task.prompts[2]?.reusedReads?.[0]?.detail, "same_result")
+    assert.partialDeepStrictEqual(task.summaries, [{ readSummary: { executed: 3, cached: 0,
+        stalled: [{ tool: "list_datasets", detail: "same_result", cached: false }] } }])
     assert.ok(task.blocks.some(b => b.kind === "question" && b.blocked === "repeat_read"))
-    assert.doesNotMatch(JSON.stringify([task.decisions, task.blocks]), /missing_/)
+    assert.doesNotMatch(JSON.stringify([task.decisions, task.blocks, task.summaries]), /missing_/)
 })
 
 test("an unchanged SQL analysis failure cannot be reset by changing the title or reading help", async () => {
@@ -122,6 +154,7 @@ test("empty pages remain empty when reused and never count as a new result", asy
     const task = await simulate([inspect, empty, empty])
     assert.equal(task.prompts[2]?.reusedReads?.[0]?.detail, "empty_page")
     assert.equal(task.tools.length, 2)
+    assert.partialDeepStrictEqual(task.summaries, [{ readSummary: { executed: 2, cached: 1 } }])
     assert.deepEqual(task.decisions.filter(e => e.detail === "empty_page").map(e => e.cached), [false, true])
     const notice = task.blocks.at(-1)
     assert.ok(notice?.kind === "question" && notice.blocked === "no_progress")

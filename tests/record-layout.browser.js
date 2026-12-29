@@ -16,7 +16,7 @@ export default async function recordLayout(page, origin) {
         }],
         components: [{
             type: "table", id: "t", title: "客户", queryId: "q",
-            columns: [{ field: "name", label: "姓名" }, { field: "status", format: "badge", group: "状态" }],
+            columns: [{ field: "name", label: "姓名" }, { field: "status", group: "状态" }],
             form: { operations: ["update"], keyField: "id", updateEntry: "row", fields: [{ field: "status" }] },
         }],
     })

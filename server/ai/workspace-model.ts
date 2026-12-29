@@ -8,8 +8,8 @@ export type WorkspaceModelOptions = {
     allowBatch?: boolean
     allowFinish?: boolean
     declareDelivery?: boolean
-    /** A verified follow-up may inspect metadata before choosing a delivery goal. */
-    deferReadDelivery?: boolean
+    /** An existing declaration may be revised with the next authorized submission. */
+    reviseDelivery?: boolean
     /** Only tools removed from the current step by its committed delivery goal. */
     excludedByGoal?: ReadonlySet<string>
     systemPrompt?: string

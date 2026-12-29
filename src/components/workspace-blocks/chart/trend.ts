@@ -3,19 +3,20 @@ import { growth } from "./comparison.js"
 import type { Chart, Plot } from "./series.js"
 import { exact } from "./analysis.js"
 
-const formula = "变化率按（本期值 − 基期值）÷ 基期绝对值计算，保留两位小数。"
+const formula = "变化率按（本期值 − 基期值）÷ 基期绝对值计算。"
 
 export function explainTrend(chart: Chart, plot: Plot, window: CalendarWindow | undefined, partial: boolean) {
     const analysis = chart.analysis
     if (!analysis || !window || partial || plot.message || plot.warning || analysis.top ||
-        chart.series?.length || chart.splitBy || chart.transforms?.length) return
+        chart.series?.length || chart.splitBy) return
     const last = plot.slots.at(-1)
     if (!last?.key || plot.slots.some(slot => exact(slot) === undefined)) return
-    const end = coveredPeriod(last.key, window)
+    const scripted = chart.transforms?.some(binding => binding.target === chart.xField)
+    const end = scripted ? last.label : coveredPeriod(last.key, window)
     if (analysis.comparison) {
         const reference = last.baseline
         if (!reference) return
-        const coverage = plot.slots.filter(s => s.baseline?.change.endsWith("%")).length
+        const coverage = plot.slots.filter(s => Number.isFinite(Number(s.baseline?.change))).length
         const target = reference.label + (reference.period ? " " + reference.period : "")
         return {
             headline: end + " 较" + target + " · " + reference.change,
@@ -25,7 +26,7 @@ export function explainTrend(chart: Chart, plot: Plot, window: CalendarWindow | 
     }
     const first = plot.slots[0]
     if (!analysis.summary || !first?.key || plot.slots.length < 2) return
-    const start = coveredPeriod(first.key, window)
+    const start = scripted ? first.label : coveredPeriod(first.key, window)
     const missing = plot.slots.filter(slot => slot.indices[0] === undefined || !exact(slot)).length
     if (missing) return {
         headline: "有 " + missing + " 个时段缺少实测值，未计算首尾变化。",

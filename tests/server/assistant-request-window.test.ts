@@ -34,6 +34,64 @@ const draft = {
         components: [{ type: "table", id: "list", title: "明细", queryId: "q" }] },
 }
 
+test("B17 two pairs of parameter contracts remain together on the next ordinary decision", async t => {
+    const names = ["plan.add", "plan.update", "component.count", "operation.component.add"]
+    let requested = 0
+    const assistant = new WorkspaceAssistant(sources, () => ({
+        async request(context) {
+            const { results } = context as { results: Observation[] }
+            assert.equal(results.length, requested)
+            for (const [i, item] of results.entries()) {
+                assert.partialDeepStrictEqual(item, { tool: "list_workspace_capabilities", data: { contract: names[i] } })
+                assert.ok(!Object.hasOwn(item.data as object, "deferred"))
+            }
+            if (results.length === names.length) {
+                const bytes = Buffer.byteLength(JSON.stringify(results))
+                t.diagnostic(JSON.stringify({ contractBytes: bytes }))
+                assert.ok(bytes <= defaultAssistantLimits.promptKiB * 1024)
+                return { kind: "finish", blocks: [{ kind: "text", text: "已查阅参数。", refs: [] }] }
+            }
+            const calls = names.slice(results.length, results.length + 2).map(contract => toolCall("list_workspace_capabilities", {
+                contract, ...(!results.length && { delivery: { ...delivery, goal: "answer" } }),
+            }))
+            requested += calls.length
+            return { kind: "metadata", calls }
+        },
+    }))
+    const [answer] = await assistant.turn(assistantInput({ instruction, datasourceIds: [id] }), turnOptions)
+    assert.ok(answer?.kind === "text" && !answer.blocked)
+    assert.equal(requested, 4)
+})
+
+test("B21–22 a tight window pins already visible hits, newly read pages and recalled references", () => {
+    const pages = new TurnResults()
+    const raw = "private-search-or-key"
+    const tool = "list_workspace_capabilities"
+    const first = { ref: "r1", tool, data: { contract: "plan.add", capabilities: { edit: {}, [raw]: {} }, search: raw.repeat(40) } }
+    pages.add({ observation: first }, true)
+    pages.add({ observation: { ref: "r2", tool, data: { contract: raw, input: raw.repeat(40) } } }, true)
+    assert.deepEqual(pages.window(1, true), pages.observations())
+    pages.consumeWindow()
+    assert.equal(pages.restore("r1"), false)
+    const fresh = ["describe_workspace", "read_conversation", "read_task_progress", "read_workspace_rules"]
+    for (const [i, name] of fresh.entries()) pages.add({
+        observation: { ref: "r" + (i + 3), tool: name, data: { items: ["x".repeat(700)] } },
+    }, true)
+    const current = pages.window(1, true)
+    assert.deepEqual(current[0], first)
+    assert.deepEqual(current[1]?.data, { deferred: true })
+    assert.deepEqual(current.slice(2), pages.observations().slice(2))
+    pages.consumeWindow()
+    const folded = pages.window(1, true)
+    assert.deepEqual(folded[0]?.data, { deferred: true, contract: "plan.add", categories: ["edit"] })
+    assert.ok(!JSON.stringify(folded).includes(raw))
+    assert.ok(pages.recall({ refs: ["r1", "r2"] }))
+    assert.deepEqual(pages.window(1, true).slice(0, 2), pages.observations().slice(0, 2))
+    pages.consumeWindow()
+    pages.window(1, true)
+    assert.equal(pages.recall({ refs: ["r1", "r2"] }), false)
+})
+
 test("eight tables, fourteen native decisions fit the turn and can recall earlier pages without re-reading", async t => {
     const events: TraceEvent[] = []
     const pages = new Map<string, Observation>()
@@ -86,7 +144,6 @@ test("forty long requirements and progress fit without dropping different instru
     const requirements = Array.from({length:40}, (_, index) => ({
         id: "项".repeat(62) + String(index).padStart(2,"0"),
         requirement: "核".repeat(198) + String(index).padStart(2,"0"),
-        proof: "component",
     }))
     const delivery = deliverySchema.parse({goal:"create", requirements, allOrNothing:true})
     const progress = taskProgressSchema.parse({items:requirements.map(({id, requirement}, index) => ({
@@ -134,8 +191,10 @@ test("an oversized recall can be narrowed before it pins any page", () => {
     })
     const before = results.window(1)
     assert.throws(() => results.recall({ refs: ["r1", "r2"] }, 2000))
+    const extra = Buffer.byteLength(JSON.stringify(results.observations()[1])) - Buffer.byteLength(JSON.stringify(before[1]))
+    assert.throws(() => results.recall({ refs: ["r2"] }, extra - 1))
     assert.deepEqual(results.window(1), before)
-    assert.ok(results.recall({ refs: ["r2"] }, 2000))
+    assert.ok(results.recall({ refs: ["r2"] }, extra))
     assert.deepEqual(results.window(1)[1], results.observations()[1])
 })
 
@@ -170,7 +229,7 @@ test("an oversized wire body is repacked once before dispatch within the same re
 
 test("review can shrink its wire envelope without losing a proof or charging another request", async () => {
     const limits = { ...defaultAssistantLimits, modelRequests: 3, requestKiB: 64 }
-    const requirements = [{ id: "a", requirement: "明细", proof: "component" }, { id: "b", requirement: "字段", proof: "column" }]
+    const requirements = [{ id: "a", requirement: "明细" }, { id: "b", requirement: "字段" }]
     const targets = [{ taskId: "a", kind: "component", componentId: "list" },
         { taskId: "b", kind: "column", componentId: "list", field: "column_0" }]
     let serialized = 0

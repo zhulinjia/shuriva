@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto"
+import { dictionaryLimits } from "../../shared/dictionary-limits.js"
 import type { DatasourcePreferences, DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import type { DictionaryMapping } from "../../shared/schemas/source-dictionary.js"
 import type { DescriptionBatchResult } from "../../shared/schemas/source-descriptions.js"
@@ -14,9 +15,11 @@ import { parseToolInput, rejectedInput } from "./validation-feedback.js"
 
 type Services = Pick<DatasourceService, "describe" | "isScopeCurrent" | "execute" | "readDictionary" | "dictionaryCurrent" | "mergeDictionary">
 type Candidate = Pick<DictionaryInput, "table" | "field" | "businessRole"> & { position: number; known: boolean }
-type Plan = { cursor: string; scope: string; rotation: string; budget: TurnBudget; candidates: Candidate[]; deferred: number }
+type Plan = { cursor: string; scope: string; rotation: string; budget: TurnBudget; candidates: Candidate[]; deferred: number; valuesRemaining: number }
 type Target = InspectionTarget & { structure: string }
-const maxFields = 5
+// Automatic analysis has no model-selected extended probe. Keep every field
+// within the ordinary ceiling and all continuations within one turn.
+const maxFields = Math.min(dictionaryLimits.fields, Math.floor(dictionaryLimits.turnValues / dictionaryLimits.distinct))
 const cursor = (position: number) => position + ":" + randomBytes(32).toString("hex")
 
 export function dictionaryCandidates(schema: DatasourceSchema, preferences: DatasourcePreferences, table?: string, field?: string) {
@@ -42,14 +45,23 @@ export function dictionaryCandidates(schema: DatasourceSchema, preferences: Data
 }
 
 async function generateMappings(generate: DictionaryGenerator, input: DictionaryInput,
-    signal: AbortSignal, current: () => void, budget: TurnBudget) {
+    signal: AbortSignal, current: () => void, plan: Plan) {
+    const { budget } = plan
+    const charge = () => {
+        if (input.values.length > plan.valuesRemaining) throw aiFailure("ai_tool_budget_exhausted")
+        plan.valuesRemaining -= input.values.length
+    }
     return generatePrivate("fill_dictionary", {
         request(validation) {
             current()
+            charge()
+            let sent = false
             budget.begin({ input, validation })
             return generate(input, signal, bytes => {
                 current()
                 if (bytes > budget.limits.promptKiB * 1024) budget.stop("context")
+                if (sent) charge()
+                sent = true
                 budget.reserve(bytes)
             }, validation, { onTokens: usage => budget.tokens(usage), maxOutputTokens: budget.remainingOutputTokens })
         },
@@ -69,9 +81,10 @@ async function generateMappings(generate: DictionaryGenerator, input: Dictionary
 }
 
 async function fillField(sources: Services, target: Target, businessRole: string, generate: DictionaryGenerator,
-    signal: AbortSignal, check: () => void, budget: TurnBudget) {
+    signal: AbortSignal, check: () => void, plan: Plan) {
+    if (!plan.valuesRemaining) return false
     const prior = await sources.readDictionary(target, signal)
-    if (prior.disabled || prior.entries.length + prior.removed.length >= 100) return false
+    if (prior.disabled || prior.entries.length + prior.removed.length >= dictionaryLimits.capacity) return false
     const current = () => {
         check()
         if (!sources.dictionaryCurrent(target, prior)) throw aiFailure("ai_source_scope_changed")
@@ -86,12 +99,12 @@ async function fillField(sources: Services, target: Target, businessRole: string
     const known = new Map([...prior.entries.map(e => e.value), ...prior.removed].map(v => [String(v), v]))
     if (read.values.some(v => known.has(String(v)) && known.get(String(v)) !== v)) return false
     const missing = read.values.filter(value => !known.has(String(value)))
-    if (!missing.length || missing.length + known.size > 100) return false
+    if (!missing.length || missing.length + known.size > dictionaryLimits.capacity) return false
     const additions = await generateMappings(generate, {
         table: target.table, field: target.field, businessRole,
         usedColors: [...new Set(prior.entries.flatMap(e => e.color ?? []))],
         values: missing.map((value, i) => ({ index: i + 1, value })),
-    }, signal, current, budget)
+    }, signal, current, plan)
     if (!additions.length) return false
     const saved = await sources.mergeDictionary(target, prior, additions, signal, current)
     return saved.revision !== prior.revision
@@ -115,7 +128,8 @@ export class DictionaryBatches {
             : candidates.slice(offset).concat(candidates.slice(0, offset))
         const queued = queue.slice(0, Math.min(limits.toolCalls ?? Infinity, maxFields))
         const dictionaryCursor = cursor(0)
-        this.#plans.set(id, { cursor: dictionaryCursor, scope, rotation, budget, candidates: queued, deferred: candidates.length - queued.length })
+        this.#plans.set(id, { cursor: dictionaryCursor, scope, rotation, budget, candidates: queued,
+            deferred: candidates.length - queued.length, valuesRemaining: dictionaryLimits.turnValues })
         return { dictionaryCursor }
     }
 
@@ -136,7 +150,7 @@ export class DictionaryBatches {
         let generated = 0
         try {
             current()
-            if (await fillField(sources, { ...target, table, field }, businessRole, generate, active, current, budget)) generated++
+            if (await fillField(sources, { ...target, table, field }, businessRole, generate, active, current, plan)) generated++
         } catch (error) {
             current()
             if (!(error instanceof ServiceError) || error.reason === "ai_source_scope_changed" ||

@@ -1,4 +1,6 @@
 import { publicRule } from "./protocol-fields.js"
+import { actionOperations } from "../action-operations.js"
+import { workspaceLimits } from "../workspace-limits.js"
 import { subviewIssue, subviewOf } from "../workspace-subviews.js"
 import { apiActionReferenceSchema, apiActionBindingSchema } from "./api-action.js"
 import { validateRecordFields } from "./workspace-blocks/validate-record.js"
@@ -52,18 +54,18 @@ function buildDocument<T extends typeof interactiveTable | typeof proposalTable,
     display: z.ZodType<CountDisplayConfig>, table: T, extra: S,
 ) {
     const component = makeWorkspaceBlockSchema(display, table, extra)
-    return z.strictObject({ ...documentShape, version: z.literal(WORKSPACE_DOCUMENT_VERSION), queries: z.array(querySchema).max(20),
-        components: z.array(component).max(40) })
+    return z.strictObject({ ...documentShape, version: z.literal(WORKSPACE_DOCUMENT_VERSION), queries: z.array(querySchema).max(workspaceLimits.queries),
+        components: z.array(component).max(workspaceLimits.components) })
 }
 
 export const workspaceProposalSchema = buildDocument(installedCountDisplaySchema, proposalTable, {}).extend({
     apiActions: z.array(apiActionReferenceSchema).min(1).max(12).optional(),
-    actions: z.array(actionReferenceSchema).max(20).optional(),
+    actions: z.array(actionReferenceSchema).max(workspaceLimits.actions).optional(),
 })
 
 export function makeInteractiveDocument(display: z.ZodType<CountDisplayConfig>) {
     return buildDocument(display, interactiveTable.extend(transformShape), transformShape).extend({
-        actions: z.array(actionBindingSchema).max(20).optional(),
+        actions: z.array(actionBindingSchema).max(workspaceLimits.actions).optional(),
         sqlActions: z.array(savedStatementSchema).min(1).max(12).optional(),
         apiActions: z.array(apiActionBindingSchema).min(1).max(12).optional(),
     })
@@ -97,10 +99,11 @@ function validateActionReferences({ document, queries, components }: ReferenceIn
         const table = components.get(action.trigger.componentId)
         const query = table?.type === "table" && !table.rowsFrom ? queries.get(table.queryId) : undefined
         const target = JSON.stringify([action.trigger.componentId, action.operation])
+        const operation = actionOperations[action.operation]
         if (actionIds.has(action.id) || triggers.has(target) || !query || !query.sql ||
-            (action.operation !== "file.export" && !hasRowIdentity(query)) ||
+            (operation.event === "rowSubmit" && !hasRowIdentity(query)) ||
             ("keyField" in action && !query.fields.includes(action.keyField)) ||
-            (action.operation === "support.note.update" && table?.type === "table" && table.period)) {
+            (!operation.supportsPeriod && table?.type === "table" && table.period)) {
             context.addIssue({ code: "custom", path: ["actions", index], ...publicRule("操作须绑定独立的普通表格，行操作需要明确主键。每张表只能绑定一次同类操作。") })
         }
         actionIds.add(action.id)
@@ -162,7 +165,6 @@ export function validateReferences(document: z.infer<typeof interactiveDocument>
     validateActionReferences(references, context)
 
     const transformIds = new Set<string>()
-    let displayBytes = 0
     const pageFilters = new Map<string, string>()
     const panels = new Map<string, string>()
     for (const [index, component] of document.components.entries()) {
@@ -199,9 +201,7 @@ export function validateReferences(document: z.infer<typeof interactiveDocument>
         validatePageFilters(component, path, context, pageFilters)
         validateTransforms(component, query, path, context, transformIds)
         if (component.type === "table") {
-            const size = validateTableDisplay(component, query, path, context, chartLinkBudget(document, component.id), displayBytes)
-            if (size === undefined) return
-            displayBytes = size
+            validateTableDisplay(component, query, path, context, chartLinkBudget(document, component.id))
         }
         validateRowBindings(component, query, path, context, references)
     }

@@ -15,7 +15,7 @@ export function validateTableQuery(input: TableQueryParams, query: WorkspaceQuer
     const { search, where, sorts } = parsed.data
     const rules = where?.groups.flatMap((group) => group.rules) ?? []
     if (query.filters.length + rules.length + Number(Boolean(search)) > WORKSPACE_QUERY_FILTER_LIMIT) {
-        invalidParams("固定条件、表格筛选与搜索最多合计 20 项，请减少条件。")
+        invalidParams(`固定条件、表格筛选与搜索最多合计 ${WORKSPACE_QUERY_FILTER_LIMIT} 项，请减少条件。`)
     }
     const fields = new Set(query.fields)
     if (search?.fields.some((field) => !fields.has(field)) || sorts?.some(({ field }) => !fields.has(field)) ||

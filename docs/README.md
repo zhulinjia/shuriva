@@ -17,8 +17,12 @@
 | 数据源结构、权限和分析 | [使用与实现](architecture/workspace-generation-architecture.md#数据源权限与结构) · [当前授权与验收](acceptance/2026-12-26-native-sql.md) |
 | 数据库查询与写入授权 | [操作入口及安全边界](architecture/workspace-generation-architecture.md#数据库查询与逐次写入授权) · [分阶段验收与独立复审](acceptance/2026-12-16-database-engine.md) |
 | REST API 与 GraphQL 数据源 | [配置、AI 生成与工作台读取](architecture/api-datasource-plan.md) · [逐次授权与恢复](architecture/api-datasource-plan.md#操作表单与授权) · [八阶段验收与复审](acceptance/2026-12-17-api-sources.md) |
-| 数据处理层 | [条件显示、高级公式与五阶段验收](acceptance/2026-12-15-display-rules.md) · [技术选型与初始设计](architecture/data-processing-plan.md) · [表达式候选库对照实验](references/expression-engine-comparison.md) |
-| 组件私有脚本 | [浏览器执行与引擎选型](architecture/browser-script-transforms.md) · [分阶段实施与验收记录](acceptance/2026-12-15-browser-transforms.md) |
+| 数据处理历史方案 | [已退役的条件显示与高级公式](acceptance/2026-12-15-display-rules.md) · [技术选型与初始设计](architecture/data-processing-plan.md) · [表达式候选库对照实验](references/expression-engine-comparison.md) |
+| 组件私有脚本 | [AI 展示脚本、授权探针与浏览器隔离](architecture/browser-script-transforms.md) · [本地性能对照](architecture/browser-script-transforms.md#4-验证) · [早期实施记录](acceptance/2026-12-15-browser-transforms.md) |
+| 工作台助手重规划与交付 | [五阶段独立验收与性能对照](acceptance/2026-12-29-assistant-decisions.md) |
+| 助手自主决策 | [五阶段重构与对照验收](acceptance/2026-12-29-assistant-autonomy.md) |
+| 工作台助手显示效果与自主纠错 | [五阶段验收、28 项对照和性能记录](acceptance/2026-12-29-display-evidence.md) |
+| 工作台助手失败说明与任务恢复 | [五阶段本地对照、能力边界和压力验收](acceptance/2026-12-29-assistant-recovery.md) |
 | 现有工作台追加统计与调整布局 | [工具调度、增量编辑、动态布局验收及独立复审](acceptance/2026-12-15-workspace-evolution.md) |
 | 业务表格 | [交互规则、数据边界与分阶段验收](acceptance/2026-12-14-table.md) |
 | 统一操作引擎 | [Knex 与 Directus 选型、操作协议和六阶段计划](architecture/action-engine-plan.md) · [独立方案评审](reviews/2026-12-14-action-engine-plan.md) · [阶段 2、3 验收与复审](acceptance/2026-12-14-action-engine.md) · [阶段 4 单条备注试点](acceptance/2026-12-14-note-pilot.md) · [阶段 5、6 文件、沙箱与组合验收](acceptance/2026-12-14-workflows.md) |

@@ -1,7 +1,6 @@
 import { transformWorkerPolicy } from "@shared/transform-csp"
-import { transformLimits } from "@shared/schemas/browser-transform"
 import { loadEngine } from "./engine"
-import { failure, validJob, validReply, type SandboxJob } from "./protocol"
+import { failure, validJob, validReply, workerCapacity, type SandboxJob } from "./protocol"
 
 const port = self as unknown as {
     onmessage: ((event: MessageEvent<ArrayBuffer | WebAssembly.Module | { job: SandboxJob; count: number; deadline: number }>) => void) | null
@@ -32,13 +31,13 @@ port.onmessage = async ({ data }) => {
             try {
                 if (message instanceof ArrayBuffer || message instanceof WebAssembly.Module) throw new Error()
                 const { job, count, deadline } = message
-                if (!validJob(job) || (count !== 1 && count !== 2) || !Number.isFinite(deadline)) {
+                if (!validJob(job) || !Number.isInteger(count) || count < 1 || count > workerCapacity || !Number.isFinite(deadline)) {
                     port.postMessage(failure("contract_invalid"))
                     return
                 }
                 const execute = await loadEngine(module)
-                const result = execute(job, deadline - performance.timeOrigin)
-                port.postMessage(validReply(result, job, transformLimits.outputBytes / count))
+                const result = execute(job, deadline - performance.timeOrigin, count)
+                port.postMessage(validReply(result, job))
             } catch {
                 port.postMessage(failure("runtime_error"))
             }

@@ -1,8 +1,10 @@
 import { mergeProgress, type WorkspaceMemoryService } from "./workspace-memory.js"
 import { memoryTools } from "./tools/workspace-memory.js"
-import { hasRemainingTasks } from "../../shared/schemas/task-progress.js"
+import { hasRemainingTasks, requiresDraftReview } from "../../shared/schemas/task-progress.js"
 import { deliveredProgress, withholdProgress } from "./task-delivery.js"
 import { FieldInspections } from "./field-inspections.js"
+import { WorkspaceTargets } from "./workspace-targets.js"
+import { pendingTask } from "./turn-privacy.js"
 import { turnActivity } from "./activity.js"
 import { conversationTools } from "./tools/conversation.js"
 import { prepareScope, type PreparedScope } from "./turn-scope.js"
@@ -10,7 +12,7 @@ import { isApiEngine } from "../../shared/schemas/datasource.js"
 import { modelContext, modelHistory } from "./turn-context.js"
 import { assertNoTransformCreate } from "../workspaces/transform-policy.js"
 import { localDay } from "../../shared/calendar-days.js"
-import { createTransformPlan } from "./transform-plan.js"
+import { createTransformPlan, draftTransforms } from "./transform-plan.js"
 import { describeStatement } from "./tools/propose-sql.js"
 import type { TransformTickets } from "./transform-tickets.js"
 import { TurnBudget } from "./model-budget.js"
@@ -31,6 +33,7 @@ import { aiFailure, cancellationFailure } from "./failure.js"
 import type { GenerationSources } from "./generation-sources.js"
 import { timedRead, toolRecorder, toolVersion, traceFailure } from "./trace-events.js"
 import { runTurn } from "./turn-loop.js"
+import { explainFailure } from "./turn-explanation.js"
 import { TurnFailures } from "./turn-failures.js"
 import type { Turn, TurnOptions } from "./turn-state.js"
 import type { WorkspaceModel } from "./workspace-model.js"
@@ -63,24 +66,30 @@ function taskKey(input: AssistantTurn, session: string, evidence: AssistantEvide
     })).digest("hex")
 }
 
-function checkedProgress(turn: Turn, result: AssistantBlock[], saved?: WorkspaceDocument) {
+async function checkedProgress(turn: Turn, result: AssistantBlock[], scriptsAvailable: boolean, saved?: WorkspaceDocument) {
     const resumed = turn.resumed
     let taskProgress = deliveredProgress(turn, result)
     const allOrNothing = !!(resumed?.allOrNothing || turn.delivery?.allOrNothing)
     const draft = result.find(block => block.kind === "draft")
+    const scripts = draft && !allOrNothing ? draftTransforms(turn, draft.document, scriptsAvailable, taskProgress) : undefined
+    if (scripts) taskProgress = scripts.progress
     const merged = resumed && taskProgress && draft?.mode === "edit"
         ? mergeProgress(resumed, taskProgress, saved, draft.document) : undefined
     if (merged) taskProgress = merged.progress
     if (allOrNothing && result.some(block => block.kind === "draft") &&
         (!taskProgress || taskProgress.interrupted || taskProgress.items.some(i => i.status !== "completed"))) {
-        result = [{ kind: "question", text: "尚未核实全部必要条件，已按要求暂缓交付。请补充缺少的条件或调整范围。", options: [] }]
+        const unverified = taskProgress?.items.filter(item => item.status !== "completed").length
+        result = await explainFailure(turn, { withheld: { allOrNothing: true, unverified, interrupted: taskProgress?.interrupted } }, [
+            { kind: "question", blocked: "validation", text: "已生成草稿，尚未核实全部必要条件，已按要求暂缓交付。", options: [],
+                ...(turn.privateContext || turn.privateTask ? { privateContext: true } : {}) },
+        ])
         taskProgress = withholdProgress(turn, taskProgress)
     }
     const ready = result.find(block => block.kind === "draft")
 
     const retain = !!(ready && taskProgress && (resumed || taskProgress.items.length > 1 ||
         hasRemainingTasks(taskProgress) || taskProgress.items.some(item => item.status === "paused")))
-    return { result, ready, merged, taskProgress, allOrNothing, retain }
+    return { result, ready, merged, taskProgress, allOrNothing, retain, transformQueue: ready && scripts?.queue }
 }
 
 export class WorkspaceAssistant {
@@ -178,7 +187,6 @@ export class WorkspaceAssistant {
         const rules = ruleVersions?.length ? createHash("sha256").update(JSON.stringify(ruleVersions)).digest("hex") : undefined
         const dialogue = openDialogue(this.#dialogues, session, input, scope, prior,
             saved, editor.protectedDraft.current, prepared.standaloneOnly, prepared.displayAnchor(), rules)
-        const { pendingDisplay } = dialogue
         const candidates = new Candidates(editor, scope, {
             filterApproval: prepared.filterApproval,
         }, activity.describe)
@@ -194,8 +202,8 @@ export class WorkspaceAssistant {
         const longTerm = memoryTools(input, scope, memory, limit)
         historyTools.push(...longTerm.tools)
         Object.assign(history, longTerm.context)
-        const { tools, continuingEdit, inspections } = this.createTools(input, options, signal, candidates, prepared, budget, historyTools)
-        const { context, planning, displayRefs } = modelContext(input, prepared, continuingEdit(), today,
+        const { tools, continuingEdit, inspections, workspaceTargets } = this.createTools(input, options, signal, candidates, prepared, budget, historyTools)
+        const { context, planning } = modelContext(input, prepared, continuingEdit(), today,
             { ...dialogue, context: history }, budget.planBytes, activity.describe)
         options.record?.({
             kind: "context", sources: context.sources.length,
@@ -208,34 +216,43 @@ export class WorkspaceAssistant {
             selected: !!context.selection, toolsVersion: toolVersion(tools.tools),
         })
         const tickets = this.#dependencies.transformTickets
-        const candidatePlan = planning && tickets && !rebind.length ? createTransformPlan({
-            tickets, scope, model, signal, check, budget, input, options, deadline,
+        const transformPlan = planning && tickets && !rebind.length ? createTransformPlan({
+            tickets, scope, model, signal, check, budget, input, options, deadline, inspections,
+            queue: dialogue.transformQueue,
+            intents: input.conversationId ? this.#dialogues.transformIntents : undefined,
+            intentRefs: dialogue.transformIntents?.refs,
             selectModel: this.#selectModel, assertRevision: this.#dependencies.assertTransformRevision,
         }) : undefined
-        const expanded = candidatePlan && { ...planning, transformTargets: candidatePlan.targets }
-        const transformPlan = expanded && Buffer.byteLength(JSON.stringify(expanded)) <= budget.planBytes ? candidatePlan : undefined
+        const preview = workspaceTargets.prepare(inspections?.directory, transformPlan?.targets, budget.planBytes)
         let rejected: WorkspaceDraftDiagnostic[] | undefined
         const turn: Turn = {
+            receipts: activity.receipts,
             failures: new TurnFailures(),
             priorTaskProgress: dialogue.context.taskProgress, resumed,
-            planning: transformPlan ? expanded : candidatePlan ? { ...planning, transformTargetsUnavailable: "目标目录超过本轮容量，请缩小组件范围后重试。" } : planning,
+            planning: planning && { ...planning, ...preview.planning,
+                ...(transformPlan?.reminders?.length && { transformQueue: transformPlan.reminders }) },
             targetId: editor.projection?.component.id,
-            transformPlan, displayRefs, pendingDisplay, inspections,
-            model, tools, context: inspections?.directory.length ? { ...context, inspectionTargets: inspections.directory } : context, scope, candidates, evidence: this.#evidence, signal, deadline, usage, budget, check,
+            transformPlan, inspections,
+            model, tools, context: { ...context, ...preview.context }, scope, candidates, evidence: this.#evidence, signal, deadline, usage, budget, check,
             options: { ...options, onDraftRejected(issues, rule, detail) {
                 rejected = [...issues]
                 options.onDraftRejected?.(issues, rule, detail)
             } },
         }
-        let blocks: AssistantBlock[]
+        let delivery: Awaited<ReturnType<typeof checkedProgress>>
         try {
+            let blocks: AssistantBlock[]
             if (prepared.declinedFilter) {
                 check()
                 blocks = [{ kind: "text", refs: [], text: "已保留原筛选条件，本次没有应用修改。" }]
             } else blocks = await runTurn(turn)
+            const delivered = this.deliver(blocks, input, session, prepared, turn, continuingEdit)
+            delivery = await checkedProgress(turn, delivered,
+                !!(tickets?.available && options.transformProtocol && options.onProposal && model.planEdit && !rebind.length), saved)
         } catch (error) {
             if (!signal.aborted || signal.reason?.name === "TimeoutError") {
                 options.onDialogue?.(dialogue.finish([], rejected, {
+                    pending: pendingTask(turn),
                     error: traceFailure(error), issue: turn.failures.primary?.code, activity: activity.items, privateContext: !!turn.privateContext || !!turn.privateTask,
                 }))
             }
@@ -243,29 +260,23 @@ export class WorkspaceAssistant {
         } finally {
             options.onActivity?.(activity.items)
         }
-        if (turn.privateContext || turn.privateTask) {
-            for (const block of blocks) {
-                if (block.kind === "question" || block.kind === "text") block.privateContext = true
-            }
-        }
-        const delivered = this.deliver(blocks, input, session, prepared, candidates, continuingEdit)
-        const { result, ready, merged, taskProgress, allOrNothing, retain } = checkedProgress(turn, delivered, saved)
-        if (ready && inspections?.dictionaries.pending) {
-            await scope.assertStructureCurrent(signal)
-            await inspections.commit(ready.document, signal, check)
-            check()
-        }
+        const { result, ready, merged, taskProgress, allOrNothing, retain } = delivery
+        const proposed = transformPlan?.followUp?.()
         memory?.check()
         const allowed = !turn.privateContext && !turn.privateTask && !inspections?.active && !inspections?.dictionaries.proposal
         const taskReceipt = allowed && ready && taskProgress && retain
             ? memory?.issue(session, ready.mode, ready.document, taskProgress, allOrNothing, merged) : undefined
-        const ruleProposal = allowed ? longTerm.proposal?.() : undefined
+        const ruleProposals = allowed ? longTerm.proposals?.() : undefined
         const blocker = taskBlocker(result)
         const reference = dialogue.finish(result, blocker ? rejected : undefined, {
-            activity: activity.items, privateContext: !!turn.privateContext || !!turn.privateTask, taskProgress, taskLink: memory?.taskLink,
+            pending: pendingTask(turn),
+            activity: activity.items, privateContext: !!turn.privateContext || !!turn.privateTask, taskLink: memory?.taskLink,
+            // Completed single edits keep their receipt and lastSavedEdit, without starting a continuation task.
+            taskProgress: ready && !retain && turn.singleEffectReview === ready ? undefined : taskProgress,
             publicTaskProgress: turn.privateContext ? turn.publicTaskProgress : undefined,
+            transformQueue: proposed?.queue ?? delivery.transformQueue,
+            intentRefs: transformPlan?.intentRefs,
             issue: blocker ? turn.failures.primary?.code : undefined,
-            display: candidates.displayQuestion && { anchor: prepared.displayAnchor(), ...candidates.displayQuestion },
         })
         options.onDialogue?.(reference)
         options.onTranscript?.(dialogue.transcript)
@@ -274,11 +285,15 @@ export class WorkspaceAssistant {
             notices.push("当前任务含受限内容或来源范围尚未核实，本轮进度无法随工作台保存。")
         if (prepared.standaloneOnly) notices.push("当前范围无法核实工作台的全部查询。本轮仅支持独立查询，不能修改工作台。请核对所选数据源、读取权限和接口授权。")
         const partial = !!notices.length
-        const review = resumed?.needsReview.length || dialogue.reviewEdit || turn.recovery || (taskProgress && hasRemainingTasks(taskProgress)) || turn.checkpoint
+        // A provider interruption is independent of source availability.
+        // The editor shows notices before review and withholds draft prose.
+        if (ready && turn.modelInterruption) notices.push("系统诊断 · " + turn.modelInterruption)
+        const review = resumed?.needsReview.length || dialogue.reviewEdit || turn.recovery || (taskProgress && requiresDraftReview(taskProgress)) || turn.checkpoint || turn.modelInterruption
         options.onFeedback?.({
-            ...(taskReceipt && { taskReceipt }), ...(ruleProposal && { ruleProposal }),
+            ...(taskReceipt && { taskReceipt }), ...(ruleProposals?.length && { ruleProposals }),
             ...(inspections?.dictionaries.proposal && { dictionaryProposal: inspections.dictionaries.proposal }),
             action: blocker === "turn_limit" ? "narrow" : "none", ...(partial && { partial: true }), notices, ...(taskProgress && { taskProgress }),
+            ...(proposed && { taskProgress: proposed.progress }),
             ...(review && result.some(block => block.kind === "draft" && block.mode === "edit") && { reviewEdit: true }),
         })
         return result
@@ -294,10 +309,11 @@ export class WorkspaceAssistant {
             !protectedDraft.current.queries.length && input.surface === "edit"
         let continuingEdit = input.surface === "edit" && optionsForModel?.editing === true
         const creating = input.surface === "create" && !input.editor && !scope.target?.componentQuery
-        const inspections = !scope.canInspect || (!editor.original && !creating) || standaloneOnly || input.consultation || count || canInsert || prepared.rebind.length ? undefined :
-            new FieldInspections(scope, editor.original, input.editor?.document, Math.floor(budget.planBytes / 4))
+        const inspections = (!editor.original && (!creating || !scope.canInspect)) || standaloneOnly || input.consultation || count || canInsert || prepared.rebind.length ? undefined :
+            new FieldInspections(scope, editor.original, input.editor?.document)
+        const workspaceTargets = new WorkspaceTargets()
         const tools: WorkspaceTools = new WorkspaceTools({
-            budget, standaloneOnly, componentOnly: !!editor.projection, partialEdit: canInsert && !!protectedDraft.current,
+            budget, workspaceTargets, standaloneOnly, componentOnly: !!editor.projection, partialEdit: canInsert && !!protectedDraft.current,
             appendTo: () => candidates.task.appendTarget(candidates.editPlan),
             consultation: input.consultation, history,
             selectedSourceId: scope.target?.sourceId ?? (input.datasourceIds.length === 1 ? input.datasourceIds[0] : undefined),
@@ -308,27 +324,28 @@ export class WorkspaceAssistant {
             apiActions,
             recordApiAction: (id, op, revision) => candidates.evidence.recordApiAction(id, op, revision),
             getDataset: (id, table) => scope.getDataset(id, table),
-            inspectionTarget: inspections?.creation ? (id, table, field) => inspections.sourceRef(id, table, field) : undefined,
+            inspectionTarget: inspections?.creation ? (id, table, field, preview) => inspections.sourceRef(id, table, field, preview) : undefined,
             recordAction: (action) => candidates.evidence.recordAction(action),
             recordPage: (...page) => candidates.evidence.recordPage(...page),
             observedColumns: count || !scope.bindings.size ? undefined : (id, table) => candidates.evidence.observedColumns(id, table),
-            describeWorkspace: protectedDraft.current ? (queryId?: string) =>
-                workspaceDescription(protectedDraft.current, !!count, budget.limits.toolOutputBytes, queryId)
+            describeWorkspace: protectedDraft.current ? (queryId?: string, remainingBytes = budget.limits.toolOutputBytes) =>
+                workspaceDescription(protectedDraft.current, !!count, remainingBytes, queryId)
                 : canInsert ? () => ({ version: WORKSPACE_DOCUMENT_VERSION, queries: [], components: [], insertionOnly: true }) : undefined,
             propose: !standaloneOnly && (scope.bindings.size || apiActions.length || actionOnly) ? (proposal, staged) => {
                 continuingEdit = proposal.mode !== "create"
-                return candidates.propose(proposal, inspections, staged)
+                return candidates.propose(proposal, staged)
             } : undefined,
             signal,
             onEvent: options.onToolEvent,
             trace: options.record && toolRecorder(options.record, () => tools.tools.propose_workspace,
                 id => protectedDraft.current?.components.find(c => c.id === id)?.type),
         }, [...inspections?.tools() ?? [], ...this.#dependencies.extensions ?? []])
-        return { tools, inspections, continuingEdit: () => continuingEdit }
+        return { tools, inspections, workspaceTargets, continuingEdit: () => continuingEdit }
     }
 
     private deliver(blocks: AssistantBlock[], input: AssistantTurn, session: string, prepared: PreparedScope,
-        candidates: Candidates, continuingEdit: () => boolean): AssistantBlock[] {
+        turn: Turn, continuingEdit: () => boolean): AssistantBlock[] {
+        const { candidates } = turn
         const { scope, templates, editor } = prepared
         if (editor.projection) {
             const draft = blocks.find(block => block.kind === "draft")
@@ -353,8 +370,9 @@ export class WorkspaceAssistant {
             if (block.kind === "sql" && !prepared.standaloneOnly && input.editor?.kind === "saved") {
                 block.workspace = { id: input.editor.workspaceId, revision: input.editor.revision }
             }
+            if ((block.kind === "question" || block.kind === "text") &&
+                (turn.privateContext || turn.privateTask)) block.privateContext = true
             if (block.kind === "question") {
-                if (candidates.displayQuestion) block.privateContext = true
                 const question = block.privateContext ? undefined : block.text
                 const filter = candidates.filterQuestion && !block.privateContext
                     ? { anchor: prepared.filterAnchor(), digest: candidates.filterQuestion, previous: prepared.filterApproval } : undefined
@@ -365,7 +383,6 @@ export class WorkspaceAssistant {
                 if (block.options.length) block.choicesRef = this.#evidence.bindChoices(session, block.options, scope, question, continuingEdit(), filter,
                     input.editor?.targetComponentId, input.conversationId, input.editor?.kind === "saved" ? input.editor.workspaceId : undefined)
             }
-            if (block.kind === "text" && candidates.displayQuestion) block.privateContext = true
         }
         return blocks
     }

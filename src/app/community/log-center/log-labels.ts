@@ -1,5 +1,6 @@
 import type { AssistantTrace, ReviewIssue, TokenUsage, TraceEvent, TraceProposalIssue, TraceSummary } from "@shared/schemas/assistant-trace"
-import { outcome, stageLabel, toolLabel } from "../ai/diagnostic-labels"
+import { stageLabel, toolLabel, toolOutcome } from "../ai/diagnostic-labels"
+import { toolIssueLabels } from "@shared/schemas/assistant-activity"
 
 const timestamp = new Intl.DateTimeFormat("sv-SE", {
     year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
@@ -52,7 +53,7 @@ const evidenceKind = {
 }
 const actions = {
     call: "选择工具", metadata: "批量读取结构", question: "请求澄清", finish: "提交结果",
-    invalid: "无效响应", error: "调用未完成", script: "生成脚本",
+    invalid: "无效响应", error: "调用未完成", script: "返回脚本处理结果",
 }
 const purposes = { step: "模型", plan: "编辑决策", labels: "字段命名", script: "脚本提案" }
 const selectedTool = { ...toolLabel, plan_workspace: "规划修改", plan_transform: "规划脚本", name_fields: "命名字段", write_transform: "编写脚本", repair_proposal: "修正提案", replan: "重新规划", review_delivery: "复核交付", recall_results: "取回本轮资料", finish_turn: "结束本轮" }
@@ -122,7 +123,8 @@ export function describeEvent(e: TraceEvent): [string, string?] {
             e.targetIndex !== undefined && `目标 ${e.targetIndex + 1}`, e.targetProperty,
             e.batch && `第 ${e.batch.firstInvalid + 1} 项违反${e.batch.mode === "single" ? "单步调用" : "并行读取"}限制，整批 ${e.batch.count} 项均未执行`,
             e.batch && e.batch.tools.map(tool => selectedTool[tool]).join("、") + (e.batch.count > e.batch.tools.length ? "…" : ""),
-            e.issue && !e.batch && (reviewIssues[e.issue] ?? e.issue),
+            e.issue && !e.batch && (reviewIssues[e.issue] ?? (Object.hasOwn(toolIssueLabels, e.issue)
+                ? toolIssueLabels[e.issue as keyof typeof toolIssueLabels] : e.issue)),
             e.expectedKind && "预期为" + evidenceKind[e.expectedKind], e.actualKind && "实际为" + evidenceKind[e.actualKind],
             e.completed !== undefined && `已完成 ${e.completed} 项`, e.pending !== undefined && `待办 ${e.pending} 项`,
         ].filter(Boolean).join(" · ")]
@@ -145,11 +147,9 @@ export function describeEvent(e: TraceEvent): [string, string?] {
                 tokenDetails(e), `请求 ${e.bytes} B`, e.toolBytes !== undefined && `工具定义 ${e.toolBytes} B`,
                 e.systemBytes !== undefined && `系统提示 ${e.systemBytes} B`, e.contextBytes !== undefined && `上下文 ${e.contextBytes} B`,
             ].filter(Boolean).join(" · ")]
-        case "tool": return [`${toolLabel[e.tool]} · ${outcome[e.code]}`, [
+        case "tool": return [`${toolLabel[e.tool]} · ${toolOutcome(e)}`, [
             e.elapsedMs + " ms", e.dataset && "数据集 #" + e.dataset, e.search && "关键词检索",
             e.matches !== undefined && `本页 ${e.matches} 项`, e.suggestions && `${e.suggestions} 个候选`,
-            e.inspection && ({ success: "取值完成", empty: "没有非空值", too_many_values: "不同值过多", access_denied: "字段未授权",
-                unsupported: "不支持该字段", timeout: "取值超时", scope_changed: "范围已变化", unavailable: "取值失败" })[e.inspection],
             e.valueCount !== undefined && e.valueCount + " 个取值",
             e.columns !== undefined && e.columns + " 个字段", e.relations !== undefined && e.relations + " 条关系",
             e.more && "还有下一页", e.parameterIssues?.map(parameterIssue).join(" · "),

@@ -18,10 +18,12 @@ export class TurnFailures {
     #primary?: Feedback
     #validation?: Feedback[]
     #rejectedBatches = 0
+    #single = false
 
     get primary() { return this.#primary }
     get validation(): readonly Feedback[] | undefined { return this.#validation }
     get rejectedBatches() { return this.#rejectedBatches }
+    get requiresSingle() { return this.#single }
 
     // Only secondary lookups and malformed steps can leave an earlier
     // proposal blocking delivery. A new submission gets its own diagnosis.
@@ -35,10 +37,13 @@ export class TurnFailures {
         return declaration ?? unresolved ?? issue
     }
 
-    rejectDecision(validation: Feedback[], progress: Pending, recovering: boolean) {
-        if (validation[0]?.batch) this.#rejectedBatches++
-        this.#primary = recovering ? validation[0] : this.#blockingIssue(validation, progress, "decision")
-        if (!recovering) this.#remember(validation)
+    rejectDecision(validation: Feedback[], progress: Pending) {
+        if (validation[0]?.batch) {
+            this.#rejectedBatches++
+            this.#single = true
+        }
+        this.#primary = this.#blockingIssue(validation, progress, "decision")
+        this.#remember(validation)
     }
 
     rejectTool(tool: string, validation: Feedback[], progress: Pending) {
@@ -66,6 +71,7 @@ export class TurnFailures {
     }
 
     resolveLookup(tool: string, progress: Pending) {
+        this.#single = false
         this.#validation = this.#validation?.filter(issue => issue.tool !== tool)
         if (this.#primary?.tool !== tool) return
         const target = tool === "recall_results" ? undefined : this.#validation?.find(issue => issue.path[0] === "targets")
@@ -79,9 +85,8 @@ export class TurnFailures {
     // A new step can consume a correction without resolving the underlying problem.
     consumeCorrection() { this.#validation = undefined }
 
-    correctRecovery(validation: Feedback[]) { this.#validation = validation }
-
     resolveProposal() {
+        this.#single = false
         this.#validation = undefined
         this.#primary = undefined
     }

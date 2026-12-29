@@ -14,7 +14,6 @@ import { isDateTime } from "../datasources/query-binding.js"
 import { resolveRowsRelation } from "../datasources/related-rows.js"
 import { ServiceError } from "../errors.js"
 import { comparisonValue, invalidParams, validateFixedFilters } from "../datasources/filter-values.js"
-import { validateDisplayBinding, type DisplayBindingMode } from "./display-binding.js"
 import { validateTransformBindings } from "./transform-policy.js"
 import { allowField, canUseOutput, guardJoin, policyTable, restricted } from "../datasources/access-policy.js"
 import type { SourceAccess } from "../../shared/schemas/source-access.js"
@@ -157,9 +156,8 @@ function validateChart(component: Extract<DataComponent, { type: "chart" }>, { s
     if (!columns.has(component.xField) || measures.some((field) => field === component.xField || !numeric(field))) {
         throw new ServiceError("invalid_input", "图表横轴和各项指标须绑定不同的输出字段，指标须为数值。", "workspace_invalid_chart_binding")
     }
-    if (component.chartType === "scatter" && (!numeric(component.xField) ||
-        component.transforms?.some((script) => script.target === component.xField))) {
-        throw new ServiceError("invalid_input", "散点图横轴须绑定未使用显示脚本的数值字段。", "workspace_invalid_chart_binding")
+    if (component.chartType === "scatter" && !numeric(component.xField)) {
+        throw new ServiceError("invalid_input", "散点图横轴须绑定数值字段。", "workspace_invalid_chart_binding")
     }
     const comparable = (field: string) => {
         const type = columns.get(field)
@@ -212,11 +210,20 @@ function validateSelectionKey({ query, parent, row, period }: ComponentBinding, 
 export function validateWorkspaceComponentBinding(
     binding: ComponentBinding,
     sources: WorkspaceBindingSources,
-    displayMode: DisplayBindingMode = "draft",
     capture?: (projection: ReturnType<typeof resolveQueryTable>) => void,
 ): "text" | "integer" | undefined {
+    return validateComponent(binding, sources, capture)
+}
+
+function validateComponent(binding: ComponentBinding, sources: WorkspaceBindingSources,
+    capture?: (projection: Projection) => void, projections?: Map<WorkspaceQuery, Projection>) {
     const { component, controls, query } = binding
-    const projection = validateQueryBinding(query, sources, component.type === "count" ? component.filters : undefined)
+    const filters = component.type === "count" ? component.filters : undefined
+    // A count with additional filters requires its own operand checks. No
+    // projection, including a successful result, survives this synchronous pass.
+    const prior = !filters?.length && projections?.get(query)
+    const projection = prior || validateQueryBinding(query, sources, filters)
+    if (!prior && !filters?.length) projections?.set(query, projection)
     const { source, inputTable } = projection
     if (binding.scopeOwner && !validateQueryBinding(binding.scopeOwner, sources).dataset?.inspection) {
         invalidParams("无法按原 SQL 还原明细范围，请使用单表直接投影或单行聚合。")
@@ -233,9 +240,6 @@ export function validateWorkspaceComponentBinding(
     if ("transforms" in component && component.transforms?.length) {
         validateTransformBindings(component, query, source.engine, projection)
     }
-    if (component.type === "table" && "columns" in component) {
-        validateDisplayBinding(component, query, source.engine, projection, displayMode)
-    }
     if (component.type === "chart") validateChart(component, projection, binding.opensPointDetail)
     if (controls) validateControls(controls, inputTable, source.engine)
     const key = validateSelectionKey(binding, projection, sources)
@@ -248,14 +252,14 @@ export function validateWorkspaceBindings(
     document: WorkspaceDocument,
     sources: WorkspaceBindingSources,
     selectedQueries?: ReadonlySet<string>,
-    displayMode: DisplayBindingMode = "draft",
     onFailure?: (componentIndex: number) => void,
 ): void {
+    const projections = new Map<WorkspaceQuery, Projection>()
     for (const [index, component] of document.components.entries()) {
         if (component.type === "placeholder" || (selectedQueries && !selectedQueries.has(component.queryId))) continue
         try {
             const binding = getWorkspaceComponentBinding(document, component.id)
-            validateWorkspaceComponentBinding(binding, sources, displayMode)
+            validateComponent(binding, sources, undefined, projections)
         } catch (error) {
             onFailure?.(index)
             throw error

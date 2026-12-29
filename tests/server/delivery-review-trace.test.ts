@@ -29,9 +29,9 @@ test("review usage distinguishes the initial checklist from local retries withou
     const field = "private_field"
     const steps = [
         toolCall("describe_dataset", { sourceId, tableName: "private_table", delivery: {
-            goal: "create", requirements: [
-                { id: "private-t1", requirement: "private-list", proof: "component" },
-                { id: "private-t2", requirement: "private-column", proof: "column" },
+            goal: "create", review: true, requirements: [
+                { id: "private-t1", requirement: "private-list" },
+                { id: "private-t2", requirement: "private-column" },
             ],
         } }),
         toolCall("propose_workspace", { mode: "create", targets: [

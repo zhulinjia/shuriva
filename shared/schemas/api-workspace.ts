@@ -1,3 +1,4 @@
+import { transformReadSchema } from "./transform-access.js"
 import { z } from "zod"
 import { apiKeySchema, apiReadParamsSchema } from "./api-source.js"
 import { uuidSchema } from "./identifiers.js"
@@ -16,6 +17,7 @@ export const apiComponentRequestSchema = z.strictObject({
 export type ApiComponentRequest = z.input<typeof apiComponentRequestSchema>
 export type ParsedApiComponentRequest = z.output<typeof apiComponentRequestSchema>
 export const apiPageResultSchema = z.strictObject({
+    transformRead: transformReadSchema.optional(),
     rows: z.array(z.record(apiKeySchema, z.union([z.string().max(65536), z.number().finite(), z.boolean(), z.null()]))).max(200),
     total: z.int().nonnegative().optional(), more: z.boolean().optional(), cursor: z.string().max(100).optional(),
     partial: z.boolean(), truncated: z.boolean(),

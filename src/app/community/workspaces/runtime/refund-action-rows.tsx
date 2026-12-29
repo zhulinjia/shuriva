@@ -1,5 +1,6 @@
 import { useRef, type ReactNode } from "react"
 import type { WorkflowBinding } from "@shared/schemas/action-binding"
+import type { refundOperation } from "@shared/action-operations"
 import type { RefundRequest } from "@shared/schemas/workflow"
 import type { WorkspaceQuery } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
@@ -12,7 +13,7 @@ import type { QueryContext } from "./use-workspace-component"
 type RenderRows = (button?: (row: WorkspaceQueryRow) => ReactNode) => ReactNode
 
 export function RefundActionRows({ binding, context, query, params, keyTransformed, enabledActionIds, ready, children }: {
-    binding?: Extract<WorkflowBinding, { operation: "refund.request" }>
+    binding?: Extract<WorkflowBinding, { operation: typeof refundOperation.id }>
     context: QueryContext
     query: WorkspaceQuery
     keyTransformed: boolean

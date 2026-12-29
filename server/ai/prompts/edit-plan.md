@@ -1,8 +1,7 @@
-可选。直接提案或查询不需要此步骤。适合改名、布局、子视图、显示规则、复制等动作及复杂组合。targetId 用现有组件 ID，field 用输出键。add 追加组件，update 按 aspect 声明变更，多属性分别列出。仅当用户明确补充先前的显示条件时，displayRule 才填 usePending=true 并提交缺失部分。其他请求独立处理。目录有省略提示时先核对目标。新建 subview 必须列明 fields，确需所有可见字段用 all。自定义命名和脚本的 requirement 只概述本次必要需求，不复制历史、脚本或私有值。可按需读取 plan.<kind> 参数。若动作需要补充提案，只提交剩余变更。移除字典颜色需要 table.columns 操作的 clearDictionaryColors，tableColumns 计划不具备此参数，请直接提交工作台提案。
-仅 componentScope.rowEdit 为布尔值时可单独提交 rowEdit，enabled 指定额外行编辑按钮是否显示，保留原有工具栏编辑和字段。
-调整组件顺序优先用 place，一步完成。例如把组件 B 放到 A 前面用 {"kind":"place","targetId":"B","position":"before","anchorId":"A"}。相对位置 before、after 使用 anchorId，放在最前或最后用 start、end 并省略 anchorId。move 只接受 targetId，后续还需提交移动操作。
-延续已有清单时先在一次工具调用中声明完整的最新需求，再按需并行读取。不要给同一轮的多个调用分别制定不同清单。
-计划直接交付多个成果或延续 taskProgress 的单项列调整时，在 actions 旁附 targets。普通表格列目标填 taskId、kind=column、componentId、field，省略 role。复制独立组件的 proof 用 copy，副本 ID 由系统生成，不猜测。借用展示用 borrow，填写 sourceId 和接收方 componentId。入口单独核对，复制不会新增写入入口。尚未实现的事项如实说明限制。
-局部调整卡片或列表只提交一个 recordEdit，使用当前 targetId 和 edit。例如 {"kind":"recordEdit","targetId":"members","edit":{"kind":"place","field":"days","area":"emphasis","before":"amount"}}。area 可为 title、subtitle、status、emphasis、section，组内放置要用本轮 titleRef。只改分组用 section，删除分组用 removeSection，移除指定展示位置用 remove。
-选择内置格式时可用 formatField。普通表格的动作指定 targetId、role=column、field 和完整的 display，格式与表格列共用。字典映射按核实后的列设置提交，display 不含字典或规则。图表和指标卡按 plan.formatField 中相应角色的格式范围填写。
-整台编辑时，单独用 copy 复制独立记录组件及其查询，不新增写入入口。只借用另一组件展示时，目标需有 borrowLayout 能力，仍用 recordEdit，edit 如 {"kind":"borrow","sourceId":"customers","fields":[{"from":"name","to":"supplier"}]}。所有显式展示字段逐个映射，含分组字段。不确定先询问。仅明确要求借用通用格式时加 formats=true。
+规划可选。类型、数量和步骤可调整，换方案无需重置计划。可执行计划会修改草稿。targetId 用现有组件 ID，field 用输出键。按需查 plan.<kind> 参数。可调整依赖与分组，保留已确认条件。需要后续提案时只交剩余变更。自定义命名和脚本的 requirement 保留必要的完整规则与用户明确指定的输出样式，禁止复制历史、脚本或私有值。
+
+- 改顺序优先用 place，before、after 写 anchorId，start、end 省略。add 追加，update 分别列出变更的 aspect。只在 componentScope.rowEdit 为布尔值时可独立切换行编辑入口。
+- 仅在这里调整组件结构和字段名称。用户需要转换展示值时用 plan_transform 生成脚本，所需字段按需探测。
+- 整表和明细表头可用 language=zh，用户指定其他语言或命名规则时用 custom 并填写 requirement。局部表头可直接用 columns[].label。labelFields 同样支持 zh/custom。
+- labelFields 独立提交，可用 groups 按组件 ID 分组完整覆盖所选统计组件。只在 selected 时列 targetIds。各组统一校验交付。
+- subview 必须列明 fields，确需所有可见字段用 all。复制独立记录组件用 copy，不复制写入入口。局部调整用 recordEdit，借用布局用 borrow 并显式映射所有展示字段。

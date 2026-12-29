@@ -18,7 +18,7 @@ export const contracts = new Map<string, z.ZodType>([
 export const listCapabilitiesInputSchema = z
     .object({
         sourceId: uuidSchema.optional(),
-        category: z.enum(["query", "component", "interaction", "action", "edit"]).optional(),
+        category: z.enum(["query", "component", "interaction", "action", "edit", "sql", "display"]).optional(),
         contract: z.enum([...contracts.keys()]).optional().describe("选择一个参数定义，省略 category 时只返回该定义。"),
     })
     .strict()

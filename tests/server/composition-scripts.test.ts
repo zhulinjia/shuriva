@@ -1,3 +1,4 @@
+import { scriptProposals } from "../fixtures/script-proposals.js"
 import { readableField } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
@@ -22,6 +23,7 @@ const spec = (target: string, scope: TransformSpec["scope"] = "row", output: Tra
     ({ version: 1, kind: "browser-js", target, scope, output })
 
 async function setup(t: TestContext) {
+    const propose = scriptProposals(t)
     const previous = process.env.SHURIVA_BROWSER_TRANSFORMS
     process.env.SHURIVA_BROWSER_TRANSFORMS = "1"
     t.after(() => {
@@ -130,7 +132,7 @@ async function setup(t: TestContext) {
     }
     const access = (operation: string, payload: object) => post(root + "/transforms/" + operation, payload)
     const trial = (componentId: string, read: string, spec: TransformSpec) =>
-        access("trial", { componentId, read, spec, source, confirmed: true })
+        access("trial", propose.withProposal({ componentId, read, spec, source, confirmed: true }))
     const put = (payload: object) => app.inject({ method: "PUT", url: workspace, headers, payload })
     return { document, read, token, trial, access, put, restrict, configure, revision, workspaceId: id,
         query: (payload: object) => post(workspace + "/query",payload),
@@ -179,12 +181,12 @@ test("revoking an input refuses a previously authorized script", async t => {
     }
 })
 
-test("script tickets bind to eligible, non-empty results outside private views and their source charts", async t => {
+test("script tickets bind to eligible, non-empty results on source charts but not private views", async t => {
     const { read, token, trial, revision } = await setup(t)
     for (const preview of [true, false]) {
-        await token("trend", {}, revision, preview)
+        for (const id of ["trend", "zones", "calendar"]) await token(id, {}, revision, preview)
         for (const [id, params] of [
-            ["zones", {}], ["calendar", {}], ["zoneList", { link }],
+            ["zoneList", { link }],
             ["dateList", { link: { componentId: "calendar", value: "2026-05-01", chart: { unit: "day" } } }],
         ] as const) {
             const result = await read(id, params, revision, preview)
@@ -222,6 +224,7 @@ test("independent display scripts may format keys and page filter fields while p
         ["editor", {}, ["id", "zone"], spec("amount", "value"), ["amount"]],
         ["independent", {}, [], spec("id", "value"), ["id"]],
         ["amount", east, [], spec("bucket", "value", "number"), ["bucket"]],
+        ["zones", {}, [], spec("total", "value", "number"), ["total"]],
     ] as const) {
         const grant = await token(id, params)
         for (const field of displayFields) {
@@ -233,7 +236,7 @@ test("independent display scripts may format keys and page filter fields while p
         assert.deepEqual(transformTrialResponseSchema.parse(accepted.json()).fields, expected)
     }
     for (const [id, input] of [
-        ["list", spec("hidden")], ["zoneList", spec("label")], ["zones", spec("total", "value", "number")],
+        ["list", spec("hidden")], ["zoneList", spec("label")], ["zones", spec("other", "value", "number")],
     ] as const) {
         const binding = { ...input, id: randomUUID(), digest: "a".repeat(43), bindingFingerprint: "b".repeat(43) }
         const components = document.components.map(c => c.id === id ? { ...c, transforms: [binding] } : c)

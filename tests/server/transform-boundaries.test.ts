@@ -46,9 +46,10 @@ const numeric = { target: "id", output: "number" }
 const row = { scope: "row" }
 
 test("source is opaque text bounded in UTF-8 and rejects lossy Unicode input", () => {
-    const exact = "🍎".repeat(4096)
+    const exact = "🍎".repeat(262144)
     assert.equal(transformSourceSchema.parse(exact), exact)
-    for (const text of ["", "  ", "a\0b", "\ud800", "\udfff", exact + "a", "x".repeat(16_385), { value: "x" }]) {
+    assert.ok(transformSourceSchema.safeParse("x".repeat(16_385)).success)
+    for (const text of ["", "  ", "a\0b", "\ud800", "\udfff", exact + "a", { value: "x" }]) {
         assert.equal(transformSourceSchema.safeParse(text).success, false)
     }
 })
@@ -72,7 +73,7 @@ test("transform specifications and server-bound descriptors have separate strict
     for (const patch of [
         { version: 2 }, { kind: "native" }, { scope: "workspace" }, { output: "html" },
         { target: "" }, { target: "t".repeat(256) }, { inputs: [] }, { inputs: inputs("status") },
-        { fields: ["name"] }, { inputs: inputs("name") }, { ...row, inputs: inputs("name", "status") },
+        { fields: ["status"] }, { fields: ["name", "status"] }, { inputs: inputs("name") }, { ...row, inputs: inputs("name", "status") },
         { ...row, inputs: [...all, { slot: "v101", field: "g" }] },
         { ...row, inputs: inputs("name", "name") }, { ...row, inputs: inputs("status", "name") },
         { ...row, inputs: [{ slot: "v1", field: "name" }, { slot: "v1", field: "status" }] },
@@ -144,12 +145,16 @@ test("bindings support independent siblings but reject hidden targets, conflicti
     }] }
     const withPlan = (field: string) => ({ ...table, columns: [{ field, displayPlan }] })
     for (const item of [
-        { ...withPlan("status"), transforms: [name] },
+        { ...detail, transforms: [binding({ scope: "page" })] },
+        { ...metric, transforms: [binding({ ...numeric, scope: "page" })] },
+        { ...chart, transforms: [binding({ output: "number" })] },
+        { ...chart, transforms: [binding({ ...numeric, output: "text" })] },
         { ...table, transforms: [binding(row), status] },
         { ...table, transforms: [binding(row)], columns: [{ field: "status", hidden: true }] },
-        { ...withPlan("status"), transforms: [binding(row)] },
     ]) assert.ok(workspaceDocumentSchema.safeParse(doc(item)).success)
     for (const item of [
+        { ...withPlan("status"), transforms: [name] },
+        { ...withPlan("status"), transforms: [binding(row)] },
         { ...table, transforms: [name, binding()] },
         { ...table, transforms: [binding({ target: "other" })] },
         { ...table, transforms: [binding({ ...row, inputs: inputs("name", "other") })] },
@@ -157,18 +162,17 @@ test("bindings support independent siblings but reject hidden targets, conflicti
         { ...withPlan("name"), transforms: [name] },
         { ...table, transforms: [binding(numeric)] },
         { ...detail, transforms: [binding(numeric)] },
-        { ...detail, transforms: [binding({ scope: "page" })] },
         { ...metric, transforms: [name] },
-        { ...metric, transforms: [binding({ ...numeric, scope: "page" })] },
         { ...chart, transforms: [status] },
-        { ...chart, transforms: [binding({ output: "number" })] },
-        { ...chart, transforms: [binding({ ...numeric, output: "text" })] },
     ]) assert.equal(workspaceDocumentSchema.safeParse(doc(item)).success, false, JSON.stringify(item))
     const configured = { ...table, transforms: [name] }
     assert.equal(workspaceDocumentSchema.safeParse(doc(configured, { ...detail, transforms: [name] })).success, false)
     const many = Array.from({ length: 17 }, (_, i) => ({ ...table, id: "t" + i, transforms: [binding()] }))
     assert.ok(workspaceDocumentSchema.safeParse(doc(...many.slice(0, 16))).success)
-    assert.equal(workspaceDocumentSchema.safeParse(doc(...many)).success, false)
+    assert.ok(workspaceDocumentSchema.safeParse(doc(...many)).success)
+    assert.ok(workspaceDocumentSchema.safeParse(doc({ ...table, transforms: [binding({ ...row, fields: ["name", "status"] })] })).success)
+    for (const fields of [["name", "name"], ["name", "other"], ["status", "name"]])
+        assert.equal(workspaceDocumentSchema.safeParse(doc({ ...table, transforms: [binding({ ...row, fields })] })).success, false)
 })
 
 const catalog = [{ name: query.table, columns: query.fields.map((name) => ({ name, type: name === "id" ? "INTEGER" : "TEXT", primaryKeyPosition: name === "id" ? 1 : undefined })) }]

@@ -1,4 +1,4 @@
-import { draftTracePath, type DraftPath } from "../../shared/schemas/assistant-trace.js"
+import { draftTracePath, workspaceBindingIssueSchema, type DraftPath } from "../../shared/schemas/assistant-trace.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
 import { matchesEdit, type EditTarget } from "../workspaces/editing/operations.js"
@@ -7,7 +7,7 @@ import type { WorkspaceDraftIssue } from "./tools/types.js"
 import { draftIssue, draftSchemaIssues } from "./validation-feedback.js"
 import { replayPageDefaults, restoreFilters, type ProtectedChange, type redactFilters } from "./workspace-filter-values.js"
 
-const BINDING_PROBLEM_PATHS: Record<string, readonly [string, ...string[]]> = {
+const BINDING_PROBLEM_PATHS: Record<typeof workspaceBindingIssueSchema.options[number], readonly [string, ...string[]]> = {
     workspace_invalid_params: ["components"],
     workspace_invalid_chart_binding: ["components"],
     workspace_invalid_query: ["components", "queryId"],
@@ -26,13 +26,14 @@ function bindingIssue(error: unknown, document: WorkspaceDocument, index: number
     const component = document.components[index]
     const queryIndex = component && component.type !== "placeholder"
         ? document.queries.findIndex(q => q.id === component.queryId) : -1
-    if (!(error instanceof ServiceError) || error.code !== "invalid_input" || !error.reason || !Object.hasOwn(BINDING_PROBLEM_PATHS, error.reason)) {
+    const reason = error instanceof ServiceError && error.code === "invalid_input" && workspaceBindingIssueSchema.safeParse(error.reason).data
+    if (!reason) {
         return draftIssue("invalid_binding", index >= 0 ? ["components", index] : [], "请核对当前授权范围内的组件、查询和字段绑定。")
     }
     // Only these validation reasons have controlled, value-free public text.
     // Driver, authorization and internal errors take the opaque branch above.
-    const { message, reason } = error
-    const [root, ...tail] = BINDING_PROBLEM_PATHS[reason]!
+    const { message } = error
+    const [root, ...tail] = BINDING_PROBLEM_PATHS[reason]
     const position = root === "queries" ? queryIndex : index
     const path = position >= 0 ? [root, position, ...tail] : [root]
     return { code: "invalid_binding", path, message, diagnostic: { code: reason, reason: message, stage: "binding" } }
@@ -58,7 +59,7 @@ export function checkDraft(
     { filterApproval }: DraftRequest,
     targetComponentId?: string,
     target?: EditTarget,
-    plannedCountId?: string,
+    filterOwnerId?: string,
 ): CheckedDraft {
     const parsed = workspaceDocumentSchema.safeParse(candidate)
     if (!parsed.success) return { issues: draftSchemaIssues(parsed.error) }
@@ -87,10 +88,10 @@ export function checkDraft(
         const values = removing ? new Map([...bound].filter(([, { kind, owner }]) =>
             (kind === "query" ? parsed.data.queries : parsed.data.components).some(({ id }) => id === owner),
         )) : bound
-        // A uniquely planned count may replace its own filters. This never narrows
+        // A single count edit may replace its own filters. This never narrows
         // validation to a single component or skips the rest of the document.
         document = workspaceDocumentSchema.parse(restoreFilters(parsed.data, values, {
-            targetComponentId: targetComponentId ?? plannedCountId,
+            targetComponentId: targetComponentId ?? filterOwnerId,
             review: pending => { change = pending },
         }))
     } catch {
@@ -99,7 +100,7 @@ export function checkDraft(
     let failed = targetComponentId ? document.components.findIndex(item => item.id === targetComponentId) : -1
     try {
         if (targetComponentId) validateWorkspaceComponentBinding(getWorkspaceComponentBinding(document, targetComponentId), sources)
-        else validateWorkspaceBindings(document, sources, undefined, "draft", index => { failed = index })
+        else validateWorkspaceBindings(document, sources, undefined, index => { failed = index })
     } catch (error) {
         return { issues: [bindingIssue(error, document, failed)] }
     }

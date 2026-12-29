@@ -4,7 +4,10 @@ import { seedModelService } from "../fixtures/model-service.js"
 import { assistantResponseSchema } from "../../shared/schemas/assistant-turn.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { apiFixture, operation } from "../fixtures/api-origin.js"
-import { assistantInput, toolCall, finishDraft } from "../fixtures/assistant-input.js"
+import { TransformTickets } from "../../server/ai/transform-tickets.js"
+import { WorkspaceAssistant } from "../../server/ai/service.js"
+import { enableTransformProposals } from "../fixtures/transform-ai.js"
+import { assistantInput, toolCall, finishDraft, turnOptions } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { planningCapabilities } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { createDatasourceModule } from "../../server/datasources/module.js"
@@ -79,6 +82,29 @@ for (const engine of ["rest", "graphql"] as const) {
         const { sources } = createDatasourceModule(storage, new WorkspaceStore(storage))
         t.after(() => sources.close())
         const scope = await prepareSources(sources, new Set([id]), new AbortController().signal)
+        enableTransformProposals(t)
+        const tickets = new TransformTickets()
+        t.after(() => tickets.dispose())
+        const instruction = "把名称转大写"
+        const planner = new WorkspaceAssistant(sources, () => ({
+            async request() { return assert.fail("unexpected API operation") },
+            async planEdit(raw) {
+                assert.doesNotMatch(JSON.stringify(raw), /private-|hidden-path|forbiddenColumn/)
+                const context = raw as { purpose: string; transformTargets?: { fields: { ref: string; name: string }[] }[] }
+                if (context.purpose === "write_transform")
+                    return toolCall("write_transform", { source: "function transform(input) { return String(input).toUpperCase() }" })
+                const fields = context.transformTargets?.[0]?.fields
+                assert.deepEqual(fields?.map(field => field.name), ["name"])
+                return toolCall("plan_transform", { targetRef: fields![0]!.ref, scope: "value", output: "text", requirement: instruction })
+            },
+        }), { transformTickets: tickets })
+        const beforeProposal = calls.length
+        const fields: string[] = []
+        await planner.turn(assistantInput({ ...task, instruction, current: list.document }), {
+            ...turnOptions, transformProtocol: true, onProposal(p) { fields.push(p.candidate.spec.target) },
+        })
+        assert.deepEqual(fields, ["name"])
+        assert.equal(calls.length, beforeProposal)
         const insert = (value: unknown) => bindReadInputs({ mode: "operations",
             candidate: { operations: [{ type: "query.add", query: value }] } }, scope.bindings)
         assert.deepEqual(insert(dataset).proposal.candidate.operations, [{ type: "query.add", query: { ...dataset, operation: queryOperation, limit: 50, api: binding } }])
@@ -101,6 +127,13 @@ for (const engine of ["rest", "graphql"] as const) {
         assert.equal(page.statusCode, 200, page.body)
         assert.match(page.body, /private-record/)
         assert.equal(calls.length, 1)
+        const followup = "查看刚刚读过的接口字段结构"
+        const before = sent.length
+        steps.splice(0, steps.length, describe("answer", followup), { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] })
+        const rechecked = await ask(followup, edited.document)
+        assert.ok(rechecked?.kind === "evidence" && rechecked.isApi, JSON.stringify(rechecked))
+        assert.match(sent.slice(before).join(""), /接口仅授权结构发现/)
+        assert.equal(calls.length, 1, "assistant must not re-run the user's API read")
         const transmitted = sent.join("")
         assert.match(transmitted, /公开业务标签/)
         assert.match(transmitted, /公开字段标签/)

@@ -1,4 +1,4 @@
-import { isReadTool } from "./turn-reads.js"
+import { isReadTool, requiresPresentation } from "./turn-reads.js"
 import { parseToolInput } from "./validation-feedback.js"
 import type { ToolSet } from "ai"
 import type { ModelStep } from "./schemas/model-output.js"
@@ -11,6 +11,7 @@ import { type proposalSchema, replanSchema } from "./schemas/workspace-tool-inpu
 import { workspaceModesOf } from "./schemas/workspace-modes.js"
 import { replayContract } from "./schemas/proposal-parameters.js"
 import { TurnBudget } from "./model-budget.js"
+import { toolResultDetail } from "./activity.js"
 
 function jsonSize(value: unknown): number {
     return Buffer.byteLength(JSON.stringify(value) ?? "")
@@ -43,6 +44,7 @@ export class WorkspaceTools {
     readonly budget: TurnBudget
     #calls = 0
     #resultBytes = 0
+    #requiredBytes = 0
 
     constructor(options: WorkspaceToolOptions, extensions: readonly RegisteredTool[] = []) {
         if (extensions.some(tool => Object.hasOwn(replanTools, tool.name))) throw new Error("Reserved planning tool")
@@ -60,6 +62,21 @@ export class WorkspaceTools {
 
     get remainingCalls() {
         return Math.max(0, (this.budget.limits.toolCalls ?? Infinity) - this.#calls)
+    }
+
+    // Reserve space for the instruction and progress. Both the final tool
+    // result and the next serialized request remain subject to hard limits.
+    reserveContext(bytes: number) { this.#requiredBytes = bytes }
+
+    get readRoom() {
+        return Math.max(0, Math.min(this.budget.remainingInputBytes, this.budget.planBytes) - this.#requiredBytes)
+    }
+
+    get remainingOutput() { return this.budget.limits.totalToolOutputBytes - this.#resultBytes }
+
+    get pageBytes() {
+        return Math.min(this.budget.limits.toolOutputBytes, this.remainingOutput, this.readRoom,
+            Math.min(this.budget.remainingInputBytes, this.budget.planBytes) * 3 / 4)
     }
 
     withinInput(value: unknown) {
@@ -85,7 +102,7 @@ export class WorkspaceTools {
         const tools = declarations(resolved)
         const schemas = new Map(resolved.map(({ name, inputSchema }) => [name, inputSchema]))
         const proposal = resolved.find(def => def.name === "propose_workspace")
-        const workspaceModes = workspaceModesOf(proposal?.outline ?? proposal?.inputSchema)
+        const workspaceModes = workspaceModesOf(proposal?.inputSchema)
         this.#active = { editPlan, append: step.append, evidenceSize: this.#evidence.size, tools, schemas, workspaceModes }
         return this.#active
     }
@@ -104,6 +121,22 @@ export class WorkspaceTools {
         // A value mapping is available only to the dedicated, reference-bound step.
         delete tools.apply_field_dictionary
         return tools
+    }
+
+    // Use the same authorized projection without registering fields, actions,
+    // references or other evidence for a batch that might be rejected.
+    previewRead(name: string, input: unknown, remaining = this.remainingOutput) {
+        if (!requiresPresentation(name)) return
+        const definition = this.#definitions.get(name)
+        if (!definition) return
+        const parsed = parseToolInput(definition.inputSchema, input)
+        if (!parsed.success) return
+        const { inspectionTarget } = this.#options
+        return definition.execute(parsed.data, {
+            ...this.#options, remainingBytes: Math.min(remaining, this.pageBytes),
+            recordPage: undefined, recordApiAction: undefined, recordAction: undefined,
+            inspectionTarget: (id, table, field) => inspectionTarget?.(id, table, field, true),
+        })
     }
 
     accountPrivateResult(result: WorkspaceToolResult<unknown>) {
@@ -146,8 +179,9 @@ export class WorkspaceTools {
 
     private report(definition: RegisteredTool | undefined, input: unknown, started: number, result?: WorkspaceToolResult<unknown>, system = false) {
         try {
+            const tool = definition?.name ?? "unknown_tool"
             const event: WorkspaceToolEvent = {
-                tool: definition?.name ?? "unknown_tool",
+                tool, ...toolResultDetail(tool, result),
                 code: result?.ok ? "ok" : result?.code ?? "unavailable",
                 elapsedMs: Math.round(performance.now() - started),
             }
@@ -175,7 +209,8 @@ export class WorkspaceTools {
         const parsed = parseToolInput(schema, input)
         if (!parsed.success) return { ok: false, code: "invalid_input", message: "请核对本次工具参数。", validation: parsed.validation }
         const propose = this.#options.propose
-        const context = replay && propose ? { ...this.#options, propose: (input: z.output<typeof proposalSchema>) => propose(input, true) } : this.#options
+        const context = { ...this.#options, remainingBytes: this.pageBytes,
+            ...(replay && propose && { propose: (input: z.output<typeof proposalSchema>) => propose(input, true) }) }
         const result = this.account(definition.execute(parsed.data, context))
         const provided = result.ok && definition.provides?.(result.data)
         if (provided) this.#evidence.add(provided)

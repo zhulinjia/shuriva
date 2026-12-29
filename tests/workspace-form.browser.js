@@ -282,24 +282,21 @@ export default async function workspaceForm(page, origin) {
         assert.equal(await button("编辑记录").count(), 0)
     }
 
-    // A display replacement is local to its table. It must not allow raw values to be
+    // A field omission is local to its table. It must not allow raw values to be
     // prefilled in a row editor, nor disable normal editing on an independent table.
     const protectedViews = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
             version: 2, title: "记录操作范围", queries: saved.document.queries,
             components: [
-                { ...saved.document.components[0], recordView: { kind: "cards", titleField: "name" },
-                    columns: [{ field: "name", label: "姓名", displayPlan: { version: 1, rules: [{
-                        id: crypto.randomUUID(), when: { op: "text.eq", input: { op: "cell" }, expected: "Approved" },
-                        then: { op: "literal", value: "姓名已替换" },
-                    }] } }] },
+                { ...saved.document.components[0], recordView: { kind: "cards", titleField: "status", sections: [] } },
                 { ...saved.document.components[0], id: "independent", title: "工具栏编辑", form: { ...form, updateEntry: "toolbar" } },
             ],
         },
     })
     assert.equal(protectedViews.status(), 201, await protectedViews.text())
     await page.goto(origin + "/community?workspace=" + (await protectedViews.json()).id)
-    await cell("姓名已替换").waitFor()
+    await table.locator("article").first().waitFor()
+    assert.doesNotMatch(await table.innerText(), /Approved/)
     assert.ok(await editRow.first().isDisabled())
     await table.getByText(/编辑前请显示表单原始字段/).waitFor()
     const independent = page.getByRole("region", { name: "工具栏编辑" })

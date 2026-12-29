@@ -53,9 +53,11 @@ test("selected row-edit shortcut reviews the verified entry and a missing second
     let calls = 0
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit() {
-            return toolCall("plan_workspace", { delivery: { goal: "edit", requirements: [
-                { requirement: "增加逐行编辑", proof: "rowEdit" }, { requirement: "增加独立入口", proof: "insertButton" },
-            ] }, actions: [{ kind: "rowEdit", targetId: "table", enabled: true }] })
+            return toolCall("plan_workspace", { delivery: { goal: "edit", review: true, requirements: [
+                { requirement: "增加逐行编辑" }, { requirement: "增加独立入口" },
+            ] },
+                targets: [{ taskId: "t1", kind: "rowEdit", componentId: "table" }],
+                actions: [{ kind: "rowEdit", targetId: "table", enabled: true }] })
         },
         async request(context) {
             calls++
@@ -173,7 +175,7 @@ test("workspace edits can add or remove a single-row form and cannot omit the up
 
 test("declared single-entry completions require the actual button on each cited component, even without model review", async () => {
     const requirement = "Add edit button"
-    const delivery = { goal: "edit", requirements: [{ requirement, proof: "rowEdit" }] }
+    const delivery = { goal: "edit", requirements: [{ requirement }] }
     async function run(add: boolean, componentIds: string[], atFinish = false) {
         const taskProgress = { items: [{ id: "t1", requirement, status: "completed", componentIds }] }
         const operation = add
@@ -208,8 +210,8 @@ test("declared single-entry completions require the actual button on each cited 
 
 test("a combined edit adds an independent button first and proves the two actual entries without exposing form data", async () => {
     const current = page()
-    const delivery = { goal: "edit", requirements: [
-        { requirement: "增加行编辑", proof: "rowEdit" }, { requirement: "顶部新增按钮", proof: "insertButton" },
+    const delivery = { goal: "edit", review: true, requirements: [
+        { requirement: "增加行编辑" }, { requirement: "顶部新增按钮" },
     ] }
     const operations = [
         { type: "component.update", componentId: "table", changes: { form: { ...form, operations: ["update"], updateEntry: "row" } } },

@@ -60,7 +60,7 @@ export async function createWorkspace(
                 saveTask,
             )
         },
-        workspaces.createReplayLoader(document, actor),
+        workspaces.createReplayLoader(actor),
     )
     assertCurrent()
     logTarget(request, result.id)

@@ -45,7 +45,7 @@ function RuleEditor({ fields, columns, rule, change, remove }: Pick<SearchProps,
                         <option disabled value={selectOperator(rule)}>{operations[selectOperator(rule)]}</option>}
                     {choices.map(([op, label]) => <option key={op} value={op}>{label}</option>)}
                 </NativeSelect>
-                <RuleValues
+                <RuleValues key={JSON.stringify([rule.field, rule.operator])}
                     rule={rule}
                     column={column}
                     onChange={(values) => change({ ...rule, values })}
@@ -158,7 +158,7 @@ export function FilterDialog(props: SearchProps) {
                     ))}
                 </div>
                 {problem && <p role="alert" className="text-xs text-destructive">{problem}</p>}
-                {full && <p role="status" className="text-xs text-muted-foreground">固定条件、搜索和筛选合计最多 20 项。</p>}
+                {full && <p role="status" className="text-xs text-muted-foreground">固定条件、搜索和筛选合计最多 {WORKSPACE_QUERY_FILTER_LIMIT} 项。</p>}
                 <div className="flex shrink-0 flex-wrap items-center gap-2">
                     <Button
                         type="button" size="sm" variant="outline" disabled={full}

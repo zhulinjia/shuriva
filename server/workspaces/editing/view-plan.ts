@@ -1,3 +1,4 @@
+import { unchanged } from "./unchanged.js"
 import { randomUUID } from "node:crypto"
 import type { WorkspaceDocument } from "../../../shared/schemas/workspace.js"
 import { chartTypeNames } from "../../../shared/schemas/workspace-blocks/chart.js"
@@ -51,6 +52,6 @@ export function compileViewPlan(current: WorkspaceDocument, { actions }: EditPla
             : position === "before" ? source.id : cells[cells.indexOf(source) + 1]?.id
         operations.push({ type: "component.add", component, ...(beforeId && { beforeId }) })
     }
-    if (!operations.length) return { kind: "text" as const, refs: [], text: "当前图表设置已符合本轮计划，工作台未改动。" }
+    if (!operations.length) return unchanged()
     return { kind: "call" as const, tool: "propose_workspace", args: { mode: "operations", presentation: "live", candidate: { operations } } }
 }

@@ -64,13 +64,17 @@ export function targetCapabilities(projection: EditProjection, available: Record
     return { [targetComponentId]: allowed }
 }
 
-export function outsideTarget(plan: EditPlan, id: string) {
+export function outsideTarget(plan: EditPlan) {
     return plan.actions.some(action =>
-        "targetId" in action && action.targetId !== id ||
-        "targetIds" in action && action.targetIds?.some(target => target !== id) ||
         outside.has(action.kind) || action.kind === "update" && outside.has(action.aspect) ||
         action.kind === "recordEdit" && action.edit.kind === "borrow" ||
         action.kind === "tableColumns" && action.part === "subview")
+}
+
+export function wrongTarget(plan: EditPlan, id: string) {
+    return plan.actions.findIndex(action =>
+        "targetId" in action && action.targetId !== id ||
+        "targetIds" in action && action.targetIds?.some(target => target !== id))
 }
 
 function preservesBinding(before: Component, after: Component) {

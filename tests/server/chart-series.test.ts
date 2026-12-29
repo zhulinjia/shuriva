@@ -4,13 +4,13 @@ import { chartTypeIssue, chartTypeNames, type ChartType } from "../../shared/sch
 import { projectSeries, type Chart } from "../../src/components/workspace-blocks/chart/series.js"
 
 const chart: Chart = { type: "chart", chartType: "line", id: "chart", title: "统计", queryId: "q", xField: "day", yField: "n" }
-test("chart geometry requires appropriate dimensions and a consistent unit per numeric axis", () => {
+test("chart geometry requires appropriate dimensions and a consistent side for stacked series", () => {
     const check = (chartType: ChartType, config: Partial<Chart> = {}) => chartTypeIssue({ ...chart, chartType, ...config })
     for (const type of Object.keys(chartTypeNames) as ChartType[]) {
         assert.equal(!!check(type), ["combo", "stackedArea", "stackedBar", "heatmap"].includes(type))
     }
-    const money = { field: "amount", format: { format: "currency", scale: "cents" } } as const
-    assert.ok(check("bar", { series: [money] }))
+    const money = { field: "amount" } as const
+    assert.equal(check("bar", { series: [money] }), undefined)
     assert.equal(check("combo", { series: [{ ...money, axis: "right" }] }), undefined)
     assert.ok(check("stackedBar", { series: [{ ...money, axis: "right" }] }))
     assert.ok(check("pie", { splitBy: "status" }))

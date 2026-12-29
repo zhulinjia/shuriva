@@ -1,3 +1,4 @@
+import { transformLookupSchema, type TransformLookup } from "../../shared/schemas/transform-lookup.js"
 import { createHash } from "node:crypto"
 import { TRANSFORM_TTL_MS, type TransformPauseRequest, type TransformRenewRequest,
     type TransformRunRequest, type TransformTrialRequest, type TransformSourceRequest } from "../../shared/schemas/transform-access.js"
@@ -10,7 +11,7 @@ import type { WorkspaceDocument, WorkspaceRuntimeParams } from "../../shared/sch
 import type { DatasourceService } from "../datasources/service.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
 import { ServiceError } from "../errors.js"
-import { TransformSessionTickets, expired } from "./transform-session-tickets.js"
+import { TransformApprovals, TransformSessionTickets, TransformTicketMemory, expired, type Approval } from "./transform-session-tickets.js"
 import { assertReadEnabled } from "./bindings.js"
 import { automaticTransformInputs, browserTransformsEnabled, projectedFingerprint, type transformProjection } from "./transform-policy.js"
 import { transformDigest, type TransformStore } from "./transform-store.js"
@@ -36,23 +37,35 @@ type Read = Omit<TransformProjection, "document" | "params"> & {
     documentKey: string
     paramsKey: string
     missing: Set<string>
+    members: Map<string, Set<string>>
     epochs: Map<string, string | undefined>
 }
+type ProposalCheck = (() => void) & { dictionary?: TransformLookup; onCommitted?: () => void }
 type ProposalAccess = {
-    startTrial(input: TransformTrialRequest, actor: TransformActor, read: Pick<Read, "scope" | "documentKey">): (() => void) | undefined
+    lookupTargets?(session: string, documentKey: string, componentId: string): string[]
+    startTrial(input: TransformTrialRequest, actor: TransformActor, read: Pick<Read, "scope" | "documentKey">): ProposalCheck | undefined
 }
-type Trial = { read: Read; target: string; digest: string; fingerprint: string; assertProposal?: () => void }
+type Trial = { read: Read; target: string; digest: string; fingerprint: string; assertProposal?: ProposalCheck; dictionary?: TransformLookup }
 type Lease = { read: Read; binding: TransformBinding }
 
 export function transformKey(value: unknown) {
     return createHash("sha256").update(JSON.stringify(value)).digest("base64url")
 }
 
-function readFields(read: Read, { target, scope }: TransformBinding | TransformTrialRequest["spec"]) {
-    const fields = automaticTransformInputs(read.projection, target, scope)
+function readFields(read: Read, { target, scope, fields: declared }: TransformBinding | TransformTrialRequest["spec"]) {
+    const fields = automaticTransformInputs(read.projection, target, scope, declared)
     // A malformed row must not silently remove a valid column from every other row.
     if (fields.some((field) => read.missing.has(field))) expired()
     return fields
+}
+
+// Restrict private mappings to the actual target values of this authorized
+// read. Keep only membership digests until the short-lived read expires.
+function visibleLookup(read: Read, field: string, dictionary?: TransformLookup) {
+    if (!dictionary) return
+    const members = read.members.get(field)
+    if (!members) expired()
+    return dictionary.filter(({ value }) => members.has(transformKey(value)))
 }
 
 function enabled() {
@@ -62,10 +75,11 @@ function enabled() {
 }
 
 export class TransformAccess {
-    readonly #reads = new TransformSessionTickets<Read>()
-    readonly #trials = new TransformSessionTickets<Trial>()
-    readonly #leases = new TransformSessionTickets<Lease>()
-    readonly #approvals = new Set<string>()
+    readonly #memory = new TransformTicketMemory()
+    readonly #reads = new TransformSessionTickets<Read>(this.#memory)
+    readonly #trials = new TransformSessionTickets<Trial>(this.#memory)
+    readonly #leases = new TransformSessionTickets<Lease>(this.#memory)
+    readonly #approvals = new TransformApprovals()
 
     constructor(private readonly store: WorkspaceStore, private readonly scripts: TransformStore,
         private readonly sources: WorkspaceSources & Pick<DatasourceService, "isScopeCurrent">, private readonly catalog: ReadActionCatalog,
@@ -108,7 +122,15 @@ export class TransformAccess {
                 if (scope.baseline) for (const binding of target.transforms ?? []) {
                     epochs.set(binding.id, this.scripts.state(scope.baseline.id, binding.id)?.epoch)
                 }
-                const read = { ...context, scope, documentKey: transformKey(document), paramsKey: transformKey(params), epochs, missing }
+                const documentKey = transformKey(document)
+                const members = new Map<string, Set<string>>()
+                const targets = new Set(this.proposals?.lookupTargets?.(actor.session, documentKey, target.id))
+                for (const binding of target.transforms ?? []) if (binding.lookup) targets.add(binding.target)
+                for (const field of targets) {
+                    if (fields.has(field) && !missing.has(field))
+                        members.set(field, new Set(rows.map(row => transformKey(row[field]))))
+                }
+                const read = { ...context, scope, documentKey, paramsKey: transformKey(params), epochs, missing, members }
                 this.current(read, actor)
                 return { transformRead: this.#reads.issue(actor.session, read) }
             },
@@ -120,24 +142,51 @@ export class TransformAccess {
         const read = this.#reads.require(actor.session, input.read).value
         this.current(read, actor, read.projection.target.transforms?.find((item) => item.target === input.spec.target))
         if (read.scope.kind === "version" || read.projection.target.id !== input.componentId) expired()
-        const fingerprint = projectedFingerprint(read.projection, input.spec, true)
+        const fingerprint = projectedFingerprint(read.projection, input.spec)
         const fields = readFields(read, input.spec)
-        const digest = transformDigest(input.spec, input.source)
-        if (input.proposalRef && !this.proposals) expired()
-        const assertProposal = this.proposals?.startTrial(input, actor, read)
-        const trial = this.#trials.issue(actor.session, { read, target: input.spec.target, digest, fingerprint, assertProposal })
-        return { trial, digest, fields, bindingFingerprint: fingerprint, ...this.validity() }
+        const evidence: Trial = { read, target: input.spec.target, digest: "", fingerprint }
+        // A successful preview has its own short-lived, single-write authority.
+        const trial = this.#trials.issue(actor.session, evidence, read)
+        try {
+            if (input.proposalRef) {
+                const check = this.proposals?.startTrial(input, actor, read)
+                if (!check) expired()
+                evidence.assertProposal = check
+                evidence.dictionary = check.dictionary && transformLookupSchema.parse(check.dictionary)
+            } else {
+                // An existing saved script can be reviewed and reactivated without a new
+                // model call. Never authorize changed source, input scope or lookup data.
+                const prior = read.projection.target.transforms?.find(item => item.target === input.spec.target)
+                const base = read.scope.baseline
+                if (!prior || !base || prior.bindingFingerprint !== fingerprint) expired()
+                const stored = this.scripts.payload(base.id, prior)
+                if (stored.source !== input.source || !!input.spec.lookup !== !!stored.dictionary ||
+                    transformDigest(input.spec, input.source, stored.dictionary) !== prior.digest) expired()
+                evidence.dictionary = stored.dictionary
+            }
+            if (!!input.spec.lookup !== !!evidence.dictionary) expired()
+            evidence.digest = transformDigest(input.spec, input.source, evidence.dictionary)
+            const dictionary = visibleLookup(read, input.spec.target, evidence.dictionary)
+            return { trial, digest: evidence.digest, fields, dictionary, bindingFingerprint: fingerprint, ...this.validity() }
+        } catch (error) {
+            this.#trials.consume(trial)
+            throw error
+        }
     }
 
     private approval(actor: TransformActor, read: Read, binding: TransformBinding,
         id = read.scope.baseline?.id, epoch = read.epochs.get(binding.id)) {
-        return transformKey([actor.session, id, binding.id, binding.digest, binding.bindingFingerprint,
+        const proof = transformKey([actor.session, id, binding.id, binding.digest, binding.bindingFingerprint,
             epoch, read.metadata, read.snapshot])
+        return { session: actor.session, key: id + "/" + binding.id, proof }
     }
 
-    private grant(approval: string) {
-        if (this.#approvals.size >= 1024) this.#approvals.delete(this.#approvals.values().next().value!)
-        this.#approvals.add(approval)
+    pruneSessions(active: (session: string) => boolean) {
+        this.#approvals.pruneSessions(active)
+    }
+
+    forgetWorkspace(id: string) {
+        this.#approvals.forget(id)
     }
 
     run(input: TransformRunRequest, actor: TransformActor) {
@@ -157,13 +206,15 @@ export class TransformAccess {
             }
             const fields = readFields(read, binding)
             const approval = this.approval(actor, read, binding)
-            if (!input.confirmed && (history || !this.#approvals.has(approval))) {
+            if (!input.confirmed && (history || !this.#approvals.approved(approval))) {
                 throw new ServiceError("forbidden", "请先确认在本设备上运行此组件脚本。", "workspace_transform_confirmation")
             }
-            const source = this.scripts.source(base.id, binding)
+            const { source, dictionary } = this.scripts.payload(base.id, binding)
+            const entries = visibleLookup(read, binding.target, dictionary)
             actor.assertCurrent()
-            if (!history && input.confirmed) this.grant(approval)
-            return { source, fields, lease: this.#leases.issue(actor.session, { read, binding }), ...this.validity() }
+            const lease = this.#leases.issue(actor.session, { read, binding }, read)
+            if (!history && input.confirmed) this.#approvals.grant(approval)
+            return { source, fields, dictionary: entries, lease, ...this.validity() }
         })
     }
 
@@ -173,7 +224,7 @@ export class TransformAccess {
             const entries = input.leases.map((lease) => this.#leases.require(actor.session, lease))
             for (const { value: { read, binding } } of entries) {
                 this.current(read, actor, binding)
-                if (read.scope.kind !== "version" && !this.#approvals.has(this.approval(actor, read, binding))) expired()
+                if (read.scope.kind !== "version" && !this.#approvals.approved(this.approval(actor, read, binding))) expired()
             }
             const until = performance.now() + TRANSFORM_TTL_MS
             for (const entry of entries) entry.expires = until
@@ -216,7 +267,7 @@ export class TransformAccess {
         trial.assertProposal?.()
         if (read.scope.kind === "version" || base?.id !== saved?.id || base?.revision !== saved?.revision ||
             read.documentKey !== documentKey || read.projection.target.id !== input.componentId ||
-            target !== input.spec.target || digest !== transformDigest(input.spec, input.source)) expired()
+            target !== input.spec.target || digest !== transformDigest(input.spec, input.source, trial.dictionary)) expired()
         return trial
     }
 
@@ -224,7 +275,8 @@ export class TransformAccess {
     copyPaused(sourceId: string, targetId: string, document: WorkspaceDocument) {
         const bindings = transformBindings(document)
         for (const binding of bindings) {
-            this.scripts.put(targetId, binding, this.scripts.source(sourceId, binding))
+            const data = this.scripts.payload(sourceId, binding)
+            this.scripts.put(targetId, binding, data.source, data.dictionary)
             this.scripts.rotate(targetId, binding, true)
         }
         verifySources(this.scripts, targetId, bindings)
@@ -234,31 +286,32 @@ export class TransformAccess {
         actor.assertCurrent()
         assertTransformBaseline(document, saved?.document)
         const documentKey = transformKey(document)
-        let approval: { input: ApplyTransform; prior?: TransformBinding; read: Read } | undefined
-        const edit = editTransforms(document, changes, (input, prior) => {
-            const trial = this.authorizeTrial(actor, input, documentKey, saved, prior)
-            approval = { input, prior, read: trial.read }
-            return trial
-        })
+        const edit = editTransforms(document, changes, (input, prior) => this.authorizeTrial(actor, input, documentKey, saved, prior))
         return {
             document: edit.document, recheck: edit.recheck,
             validate: () => {
                 actor.assertCurrent()
-                if (approval) this.authorizeTrial(actor, approval.input, documentKey, saved, approval.prior)
+                for (const { input, prior } of edit.applied) this.authorizeTrial(actor, input, documentKey, saved, prior)
             },
             commit: (id) => {
                 for (const binding of edit.removed) this.scripts.revoke(id, binding.id)
-                if (!approval || !edit.applied) return
-                const { input, read } = approval
-                this.scripts.put(id, edit.applied, input.source)
-                verifySources(this.scripts, id, transformBindings(edit.document))
-                const state = this.scripts.state(id, edit.applied.id)
-                const epoch = state && !state.paused && state.digest === edit.applied.digest
-                    ? state.epoch : this.scripts.rotate(id, edit.applied, false)
-                const grant = this.approval(actor, read, edit.applied, id, epoch)
+                const grants = edit.applied.map(({ input, binding, evidence }) => {
+                    this.scripts.put(id, binding, input.source, evidence.dictionary)
+                    const state = this.scripts.state(id, binding.id)
+                    const epoch = state && !state.paused && state.digest === binding.digest
+                        ? state.epoch : this.scripts.rotate(id, binding, false)
+                    return { grant: this.approval(actor, evidence.read, binding, id, epoch), trial: input.trial,
+                        onCommitted: evidence.assertProposal?.onCommitted }
+                })
+                if (edit.applied.length) verifySources(this.scripts, id, transformBindings(edit.document))
+                // The caller publishes only after the enclosing SQLite transaction commits.
                 return () => {
-                    this.grant(grant)
-                    this.#trials.consume(input.trial)
+                    for (const binding of edit.removed) this.#approvals.forget(id, binding.id)
+                    for (const { grant, trial, onCommitted } of grants) {
+                        this.#approvals.grant(grant)
+                        this.#trials.consume(trial)
+                        onCommitted?.()
+                    }
                 }
             },
         }
@@ -266,7 +319,8 @@ export class TransformAccess {
 
     restore(saved: StoredWorkspace, step: HistoryStep, input: WorkspaceHistoryRequest, actor: TransformActor): TransformWrite {
         const bindings = transformBindings(step.document)
-        const removed = transformBindings(saved.document).filter((item) => !bindings.some((binding) => binding.id === item.id))
+        const byId = new Map(bindings.map(binding => [binding.id, binding]))
+        const removed = transformBindings(saved.document).filter((item) => !byId.has(item.id))
         const leases = input.transformLeases ?? []
         const activate = input.transformMode === "enable"
         const evidence = new Map<string, Read>()
@@ -278,9 +332,10 @@ export class TransformAccess {
             for (const key of leases) {
                 const { read, binding } = this.#leases.require(actor.session, key).value
                 const { scope } = read
+                const original = byId.get(binding.id)
                 if (scope.kind !== "version" || scope.baseline.id !== saved.id || scope.baseline.revision !== saved.revision ||
-                    scope.targetRevision !== step.revision || !bindings.some((item) => item.id === binding.id
-                        && item.digest === binding.digest && item.bindingFingerprint === binding.bindingFingerprint)) expired()
+                    scope.targetRevision !== step.revision || original?.digest !== binding.digest ||
+                    original.bindingFingerprint !== binding.bindingFingerprint) expired()
                 this.current(read, actor, binding)
                 evidence.set(binding.id, read)
             }
@@ -289,14 +344,17 @@ export class TransformAccess {
         validate()
         return { document: step.document, validate, commit: (id) => {
             verifySources(this.scripts, id, bindings)
-            const grants: string[] = []
+            const grants: Approval[] = []
             for (const binding of removed) this.scripts.revoke(id, binding.id)
             for (const binding of bindings) {
                 const epoch = this.scripts.rotate(id, binding, !activate)
                 const read = evidence.get(binding.id)
                 if (read) grants.push(this.approval(actor, read, binding, id, epoch))
             }
-            return () => grants.forEach((grant) => this.grant(grant))
+            return () => {
+                this.forgetWorkspace(id)
+                grants.forEach((grant) => this.#approvals.grant(grant))
+            }
         } }
     }
 
@@ -307,11 +365,13 @@ export class TransformAccess {
 
     // Pausing must remain available when disabled or the underlying database is offline.
     pause(input: TransformPauseRequest, actor: TransformActor) {
-        return this.store.write(() => {
+        const paused = this.store.write(() => {
             actor.assertCurrent()
             const { binding } = this.savedBinding(input)
             this.scripts.rotate(input.workspaceId, binding, true)
-            return { paused: true as const }
+            return binding
         })
+        this.#approvals.forget(input.workspaceId, paused.id)
+        return { paused: true as const }
     }
 }

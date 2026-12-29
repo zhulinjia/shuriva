@@ -7,8 +7,8 @@ import type { Unit, ChartViewTime } from "./calendar"
 import { GrainSelect, RangeFields, RangeSelect } from "./range-options"
 import { selectRange, type EditableRange } from "../shared/time-shortcuts"
 
-export function TimeControls({ time, change, fixed, resolved }: {
-    time: ChartViewTime; change: (time: ChartViewTime) => void; fixed: boolean; resolved?: Unit
+export function TimeControls({ time, change, resolved }: {
+    time: ChartViewTime; change: (time: ChartViewTime) => void; resolved?: Unit
 }) {
     const [draft, setDraft] = useState<EditableRange>()
     const rangeSelect = useRef<HTMLSelectElement>(null)
@@ -43,7 +43,7 @@ export function TimeControls({ time, change, fixed, resolved }: {
                     </form>}
                 </PopoverContent>
             </Popover>
-            <GrainSelect compact unit={time.unit} resolved={resolved} fixed={fixed}
+            <GrainSelect compact unit={time.unit} resolved={resolved}
                 change={unit => change({ ...time, unit, anchor: time.clip ? time.anchor : undefined })} />
         </div>
     )

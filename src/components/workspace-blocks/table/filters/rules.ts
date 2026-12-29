@@ -1,10 +1,11 @@
+import { filterLabel, type Labels } from "../../shared/control-values.js"
 import { tableQueryParamsSchema, WORKSPACE_QUERY_FILTER_LIMIT } from "@shared/schemas/table-query"
 import type { TableFilterGroup, TableFilterRule, TableQueryParams } from "@shared/schemas/table-query"
 import type { WorkspaceTableColumn } from "@shared/schemas/workspace"
 
 export type SearchProps = {
     fields: readonly string[]
-    columns?: readonly (WorkspaceTableColumn & { filter?: import("@shared/schemas/workspace-results").FilterOption })[]
+    columns?: readonly (WorkspaceTableColumn & { labels?: Labels; filter?: import("@shared/schemas/workspace-results").FilterOption })[]
     value?: TableQueryParams
     fixedCount?: number
     onChange: (value?: TableQueryParams) => void
@@ -35,12 +36,9 @@ export function makeRule(field: string, operator: Operator = "eq"): TableFilterR
     return { field, operator }
 }
 
-export function ruleLabel(rule: TableFilterRule, column?: WorkspaceTableColumn) {
+export function ruleLabel(rule: TableFilterRule, column?: NonNullable<SearchProps["columns"]>[number]) {
     const op = selectOperator(rule)
-    const values = rule.values?.map((item) => {
-        const mapping = column?.dictionary?.find(({ value }) => String(item) === String(value))
-        return mapping?.label ?? String(item)
-    })
+    const values = rule.values?.map(item => filterLabel(column?.labels, item))
     const suffix = op === "emptyString" || op === "notEmptyString" ? "" : values?.join(op === "between" ? " 至 " : "、")
     return [column?.label ?? rule.field, rule.exact && op === "eq" ? "精确等于" : operations[op], suffix].filter(Boolean).join(" ")
 }
@@ -55,7 +53,7 @@ export function removeRule(where: Where, groupIndex: number, ruleIndex: number):
 export function queryError(params: TableQueryParams, fixed: number) {
     const rules = params.where?.groups.flatMap((group) => group.rules) ?? []
     if (fixed + rules.length + Number(Boolean(params.search)) > WORKSPACE_QUERY_FILTER_LIMIT) {
-        return "含固定条件和搜索在内最多 20 项，请减少条件。"
+        return `含固定条件和搜索在内最多 ${WORKSPACE_QUERY_FILTER_LIMIT} 项，请减少条件。`
     }
     if (params.search && params.search.value.length > 4000) return "搜索内容最多 4000 个字符，请缩短后重试。"
     if (rules.some((rule) => (rule.values?.length ?? 0) > 50)) return "单个多选条件最多包含 50 个值。"

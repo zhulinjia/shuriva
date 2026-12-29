@@ -8,7 +8,7 @@ const repeated = "请用显示脚本，把验收列表的 name 只保留末尾�
 const runtime = "请用显示脚本，把验收列表的 name 改成首字"
 const valid = "请用显示脚本，把验收列表的 name 改成长度、同一行的 id 和 status"
 
-async function setup(page, api, headers) {
+export async function setup(page, api, headers) {
     const login = await page.request.post(api + "/auth/login", { headers, data: { username: "admin", password: "shuriva" } })
     assert.ok(login.ok())
     const [source] = await (await page.request.get(api + "/datasources")).json()
@@ -49,7 +49,7 @@ export default async function transformAI(page, origin) {
     page.setDefaultTimeout(12_000)
     await page.setViewportSize({ width: 1366, height: 720 })
     const api = origin + "/api"
-    const headers = { origin, "x-shuriva-request": "1", "x-shuriva-transforms": "5" }
+    const headers = { origin, "x-shuriva-request": "1", "x-shuriva-transforms": "6" }
     const initial = await setup(page, api, headers)
     const endpoint = api + "/workspaces/" + initial.id
     const turns = api + "/assistant/turns"
@@ -61,6 +61,7 @@ export default async function transformAI(page, origin) {
     const errors = []
     const corrections = []
     const trials = []
+    const reads = []
     const writes = []
     let sourceReads = 0
     const steps = []
@@ -69,6 +70,7 @@ export default async function transformAI(page, origin) {
         if (request.url() === api + "/workspaces/transforms/source") sourceReads++
         if (request.url() === repair) corrections.push(request.postDataJSON())
         if (request.url() === trial) trials.push(request.postDataJSON().proposalRef)
+        if (request.headers()["x-shuriva-transform-read"] === "1") reads.push(request.url())
         if (request.url() === endpoint && request.method() === "PUT") writes.push(request.postDataJSON())
     })
     async function checkSteps() {
@@ -131,6 +133,9 @@ export default async function transformAI(page, origin) {
         assert.equal(await dialog.getByLabel("目标字段", { exact: true }).inputValue(), "name")
         const code = dialog.getByLabel("脚本源码", { exact: true })
         assert.ok(await code.isVisible())
+        assert.equal(await code.isEditable(), false)
+        assert.ok(await dialog.getByLabel("处理范围", { exact: true }).isDisabled())
+        assert.ok(await dialog.getByLabel("返回类型", { exact: true }).isDisabled())
         assert.ok((await code.inputValue()).length > 0)
         assert.equal(await button(dialog, "查看源码").count(), 0)
         assert.equal(sourceReads, 0, "proposals must display their own source without fetching saved scripts")
@@ -203,19 +208,21 @@ export default async function transformAI(page, origin) {
     await unchanged()
 
     const grain = page.getByLabel("时间粒度", { exact: true })
-    await grain.selectOption("month")
-    const trend = await submit("用显示脚本把订单趋势的数量加一")
-    steps.push("plan", "write")
-    assert.equal(trend.candidate.componentId, "trend")
-    await button(page, "切回按日查看脚本").click()
-    await dialog.waitFor()
-    assert.equal(await grain.inputValue(), "day")
-    assert.equal(trials.length, 1, "switching to the supported grain must not try the script")
-    await preview(trend.ref)
-    await dialog.getByText("试运行成功", { exact: false }).waitFor()
-    // Only order 10 belongs to the second day. The other twelve belong to the first.
-    assert.deepEqual((await dialog.locator("ol li").allTextContents()).map(Number).sort((a, b) => a - b), [2, 13])
-    await dismiss(trend.ref)
+    // The same proposal follows the selected grain. All orders are in one month.
+    for (const [unit, expected] of [["month", [14]], ["day", [2, 13]]]) {
+        await grain.selectOption(unit)
+        const before = trials.length
+        const trend = await submit("用显示脚本把订单趋势的数量加一")
+        steps.push("plan", "write")
+        assert.equal(trend.candidate.componentId, "trend")
+        await dialog.waitFor()
+        assert.equal(await grain.inputValue(), unit)
+        assert.equal(trials.length, before, "changing the grain must not try the script")
+        await preview(trend.ref)
+        await dialog.getByText("试运行成功", { exact: false }).waitFor()
+        assert.deepEqual((await dialog.locator("ol li").allTextContents()).map(Number).sort((a, b) => a - b), expected)
+        await dismiss(trend.ref)
+    }
 
     const broken = await propose(runtime)
     await preview(broken.ref)
@@ -241,6 +248,11 @@ export default async function transformAI(page, origin) {
     await dialog.getByText("试运行成功", { exact: false }).waitFor()
     await dialog.getByText("guest-only-4-2-done", { exact: true }).waitFor()
     await unchanged()
+    const [retry] = await Promise.all([page.waitForResponse(trial), button(dialog, "重新试运行").click()])
+    assert.equal(retry.status(), 200)
+    assert.equal(retry.request().postDataJSON().proposalRef, accepted.ref)
+    await dialog.getByText("试运行成功", { exact: false }).waitFor()
+    await unchanged()
     const saved = await save(() => button(dialog, "启用并应用").click())
     await dialog.waitFor({ state: "hidden" })
     assert.equal(saved.revision, initial.revision + 1)
@@ -261,6 +273,26 @@ export default async function transformAI(page, origin) {
     assert.deepEqual(renamed.document.components[0].transforms, bindings)
     await page.reload()
     await role(role(page, "region", "调整后列表"), "cell", "guest-only-4-2-done").waitFor()
+    if (!await prompt.isVisible()) await button(page, "展开 AI").click()
+    const batch = await submit("请用显示脚本把调整后列表的 id 和 status 两列加前缀")
+    assert.equal(batch?.additional?.length, 1)
+    steps.push("plan", "write", "write")
+    const group = role(page, "dialog", "核对 2 项显示脚本")
+    const readCount = reads.length
+    await button(group, "试运行 2 项").click()
+    await group.getByText("guest-only-batch-2", { exact: true }).first().waitFor()
+    await group.getByText("guest-only-batch-done", { exact: true }).first().waitFor()
+    assert.equal(reads.length, readCount + 1, "the two scripts must share one current snapshot")
+    assert.deepEqual(trials.slice(-2), [batch.ref, batch.additional[0].ref])
+    assert.equal(writes.length, 2)
+    const completed = await save(() => button(group, "确认启用 2 项").click())
+    assert.equal(completed.revision, renamed.revision + 1)
+    assert.equal(writes[2].transformChanges.length, 2)
+    await group.waitFor({ state: "hidden" })
+    await page.reload()
+    await role(page, "cell", "guest-only-batch-2").waitFor()
+    await role(page, "cell", "guest-only-batch-done").first().waitFor()
+    await role(page, "cell", "guest-only-4-2-done").waitFor()
     assert.doesNotMatch(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage])), /function transform|guest-only-|private-diagnostic/)
     await checkSteps()
     assert.deepEqual(errors, [])

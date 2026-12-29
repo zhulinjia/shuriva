@@ -14,7 +14,7 @@ const chart = {
     id: "trend", queryId: "q", type: "chart", chartType: "bar", title: "订单趋势", xField: "period", yField: "total",
 }
 const series = [
-    { field: "buyers", label: "人数", axis: "right", mark: "line", format: { format: "number" } },
+    { field: "buyers", label: "人数", axis: "right", mark: "line" },
     { field: "average", label: "均价", mark: "area" },
 ]
 const custom = { unit: "month", range: { type: "fixed", from: "2026-01-08", to: "2026-01-21" }, fill: "zero" }
@@ -84,7 +84,7 @@ test("series resolve numeric outputs, while split charts retain one row per cale
     const text = { ...query, fields: [...query.fields, "last"], sql: query.sql.replace(" FROM ", ", MAX(region) AS last FROM "),
         annotations: { ...query.annotations, measures: [...query.annotations.measures, { field: "region", fn: "max", as: "last" }] } }
     for (const invalid of [
-        documentFor(text, { series: [...series, { field: "last", format: { format: "number" } }] }),
+        documentFor(text, { series: [...series, { field: "last" }] }),
         documentFor(text, { yField: "last", series }), split("attachment"),
     ]) {
         assert.ok(workspaceDocumentSchema.safeParse(invalid).success)
@@ -161,7 +161,7 @@ test("presentation-only series edits retain bindings and any change of measure o
     const query = daily(randomUUID())
     const doc = (changes: object) => workspaceDocumentSchema.parse(documentFor(query, changes))
     const original = doc({ series: [series[0]] })
-    const styled = doc({ series: [{ field: "buyers", label: "购买人数", format: { format: "number", precision: 0 }, mark: "bar" }] })
+    const styled = doc({ series: [{ field: "buyers", label: "购买人数", mark: "bar" }] })
     assert.deepEqual(changedBindingQueries(styled, original), new Set())
     assert.deepEqual(changedBindingQueries(doc({ series: [series[1]] }), original), new Set([query.id]))
     const grouped = { ...query, fields: [...query.fields, "region"],

@@ -3,12 +3,12 @@ import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
 import { Checkbox } from "@/components/ui/checkbox"
 import { selectOperator, type SearchProps } from "./rules"
-import { useContext } from "react"
+import { useContext, useState } from "react"
 import { WorkspaceDayContext } from "../../container/panel-context"
 import { resolveTimeRange, shiftDay } from "@shared/calendar-days"
 import type { TimeRange } from "@shared/schemas/time-range"
 import { recentDays, shortcuts } from "../../shared/time-shortcuts"
-import { dictionaryEntry } from "../cells/format-value"
+import { filterLabel } from "../../shared/control-values"
 
 const presets = new Map<string, TimeRange | number>([
     ["今天", shortcuts.today], ["昨天", shortcuts.yesterday],
@@ -36,14 +36,18 @@ type RuleValuesProps = {
 
 export function RuleValues({ rule, column, onChange }: RuleValuesProps) {
     const today = useContext(WorkspaceDayContext)
+    const [manual, setManual] = useState("")
     const operator = selectOperator(rule)
     if (operator === "isNull" || operator === "notNull" || operator === "emptyString" || operator === "notEmptyString") return null
     const values = rule.values ?? []
-    if (rule.exact) return <Input aria-label="精确筛选值" value={dictionaryEntry(values[0], column)?.label ?? String(values[0] ?? "")}
+    if (rule.exact) return <Input aria-label="精确筛选值" value={filterLabel(column?.labels, values[0])}
         readOnly title="按原值精确匹配，可移除此条件后重新筛选" />
-    const dictionary = column?.filter?.values?.map(value => ({
-        value, label: dictionaryEntry(value, column)?.label ?? value,
-    })) ?? column?.dictionary ?? []
+    const options = column?.filter?.values
+    const labels = column?.labels
+    const codes = options ?? (labels ? [...labels.keys()] : [])
+    const choices = codes.map(value => ({ value, label: filterLabel(labels, value) }))
+    const entered = manual.split(/[,，]/)
+    const selected = values.filter(item => !entered.includes(String(item)))
     const isDate = column?.filter?.date
     const multiple = operator === "in" || operator === "notIn"
     if (operator === "between") {
@@ -70,10 +74,10 @@ export function RuleValues({ rule, column, onChange }: RuleValuesProps) {
             </div>
         )
     }
-    if (multiple && dictionary.length) {
+    if (multiple && (choices.length || labels)) {
         return (
             <div className="flex max-h-32 flex-wrap gap-x-4 gap-y-2 overflow-y-auto px-2 py-1 sm:col-span-2">
-                {dictionary.map(({ label, value }) => {
+                {choices.map(({ label, value }) => {
                     const matches = (item: string | number | boolean) => String(item) === String(value)
                     return (
                         <label key={String(value)} className="flex min-w-0 items-center gap-2">
@@ -81,12 +85,16 @@ export function RuleValues({ rule, column, onChange }: RuleValuesProps) {
                                 checked={values.some(matches)}
                                 onCheckedChange={(checked) => onChange(checked ? [...values, value] : values.filter((item) => !matches(item)))}
                             />
-                            <span className="truncate" title={String(value)}>{label}</span>
+                            <span className="truncate" title={label}>{label}</span>
                         </label>
                     )
                 })}
-                {!column?.filter?.values && <Input aria-label="筛选原值" placeholder="也可输入多个原值，用逗号分隔" value={values.join(",")}
-                    onChange={event => onChange(event.target.value ? event.target.value.split(/[,，]/) : undefined)} />}
+                {!options && <Input aria-label="筛选原值" placeholder="输入其他原值，用逗号分隔" value={manual}
+                    onChange={event => {
+                        const raw = event.target.value
+                        setManual(raw)
+                        onChange(raw ? [...selected, ...raw.split(/[,，]/)] : selected)
+                    }} />}
             </div>
         )
     }
@@ -100,20 +108,25 @@ export function RuleValues({ rule, column, onChange }: RuleValuesProps) {
             />
         )
     }
-    if ((operator === "eq" || operator === "ne") && dictionary.length) {
-        const selected = dictionary.findIndex(({ value }) => String(value) === String(values[0]))
+    if ((operator === "eq" || operator === "ne") && (choices.length || labels)) {
+        const choiceIndex = choices.findIndex(({ value }) => String(value) === String(values[0]))
         return (
             <div className="flex min-w-0 flex-wrap gap-2">
                 <NativeSelect
-                    aria-label="筛选选项" className="w-full" value={selected}
-                    onChange={(event) => onChange([dictionary[Number(event.target.value)].value])}
+                    aria-label="筛选选项" className="w-full" value={choiceIndex}
+                    onChange={(event) => {
+                        setManual("")
+                        onChange([choices[Number(event.target.value)].value])
+                    }}
                 >
                     <option value={-1} disabled>选择筛选值</option>
-                    {dictionary.map(({ value, label }, i) => <option key={String(value)} value={i}>{label}</option>)}
+                    {choices.map(({ value, label }, i) => <option key={String(value)} value={i}>{label}</option>)}
                 </NativeSelect>
-                {!column?.filter?.values && <Input aria-label="筛选原值" placeholder="或输入其他原值"
-                    value={String(values[0] ?? "")}
-                    onChange={event => onChange(event.target.value ? [event.target.value] : undefined)} />}
+                {!options && <Input aria-label="筛选原值" placeholder="输入其他原值" value={manual}
+                    onChange={event => {
+                        setManual(event.target.value)
+                        onChange(event.target.value ? [event.target.value] : undefined)
+                    }} />}
             </div>
         )
     }

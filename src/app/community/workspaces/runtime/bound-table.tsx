@@ -1,11 +1,11 @@
 import { browserSession } from "@/services/api/session-lifecycle"
+import { exportOperation, noteOperation, refundOperation } from "@shared/action-operations"
 import { QueryInspector } from "@/components/workspace-blocks/shared/query-inspector"
 import { EditTargetButton } from "@/components/workspace-blocks/shared/edit-target"
 import { RecordActions } from "../database/record-actions"
 import { reservedConditions } from "@shared/schemas/workspace-blocks/table-views"
 import { chartLinkBudget, type WorkspaceQuery, type WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import { blockRegistry } from "@/components/workspace-blocks/registry"
-import { checkDisplayFormula } from "@/services/api/display-formula"
 import { hasDisplayOverride } from "@/components/workspace-blocks/table/record-key"
 import { useTableState, type TableBlockProps, type TableQueryState } from "@/components/workspace-blocks/table"
 import { WorkspaceDetailValues } from "@/components/workspace-blocks/detail/detail-block"
@@ -47,9 +47,9 @@ function bindTableActions(
     const actions = context.scope.kind !== "version"
         ? context.document.actions?.filter((action) => action.trigger.componentId === component.id)
         : undefined
-    const note = actions?.find((action) => action.operation === "support.note.update")
-    const pageExport = actions?.find((action) => action.operation === "file.export")
-    const refund = actions?.find((action) => action.operation === "refund.request")
+    const note = actions?.find((action) => action.operation === noteOperation.id)
+    const pageExport = actions?.find((action) => action.operation === exportOperation.id)
+    const refund = actions?.find((action) => action.operation === refundOperation.id)
     const keyField = note?.keyField ?? refund?.keyField
     const version = !pageExport && tableExportsEnabled && context.scope.kind === "saved" ? context.scope.version : undefined
     const form = component.form
@@ -116,7 +116,7 @@ export function BoundTable(props: TableBinding) {
     const page = useTablePage(context, component.id, request,
         onPage, !component.rowsFrom || Boolean(parent))
     const { result, pagination, displayed } = page
-    usePageFilterOutputs(component, result.failure ? undefined : result.filterOptions)
+    usePageFilterOutputs(component, query, result, context.filters)
     const { hasActions, formActions, toolbar, rowActions, exportControl } = bindTableActions(props, request, page)
     const owner = component.rowsFrom
         ? context.document.components.find((c) => c.id === component.rowsFrom?.componentId) : undefined
@@ -128,13 +128,6 @@ export function BoundTable(props: TableBinding) {
         <blockRegistry.table
             {...view}
             parentKeyTransformed={context.scope.kind === "version" || hideParentKey}
-            formula={context.scope.kind !== "version" && view.commitTable ? {
-                compile: checkDisplayFormula,
-                templates: component.columns?.flatMap(({ field, label, displayPlan, hidden }) =>
-                    !hidden && displayPlan ? displayPlan.rules.map((rule, i) => ({
-                        label: `${label ?? field} · 规则 ${i + 1}`, rule,
-                    })) : []) ?? [],
-            } : undefined}
             storageKey={context.scope.kind === "saved"
                 ? JSON.stringify([context.scope.version.id, component.id, query.datasourceId, query.table]) : undefined}
             savedRevision={context.scope.kind === "saved" ? context.scope.version.revision : undefined}

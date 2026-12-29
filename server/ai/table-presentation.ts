@@ -2,10 +2,9 @@ import { isDeepStrictEqual } from "node:util"
 import { reservedConditions, validateViewReferences } from "../../shared/schemas/workspace-blocks/table-views.js"
 import type { RecordView } from "../../shared/schemas/workspace-blocks/record-view.js"
 import type { WorkspaceDocument, WorkspaceTableColumn } from "../../shared/schemas/workspace.js"
-import { validateFormatReferences } from "../../shared/schemas/workspace-blocks/table-format.js"
 import { editedLayoutSchema, type Proposal } from "./schemas/workspace-tool-input.js"
 
-const publicProperties = new Set(["field", "label", "format", "precision", "currency", "scale", "timeZone",
+const publicProperties = new Set(["field", "label",
     "width", "order", "pin", "hidden", "wrap", "align"])
 
 export function publicColumns(columns?: WorkspaceTableColumn[]) {
@@ -82,14 +81,11 @@ export function retainPrivateColumns(before: WorkspaceDocument, next: WorkspaceD
         if (views?.length) component.views = views
         if (!table.columns) continue
         const merged = new Map(component.columns?.map((column) => [column.field, column]))
-        for (const { field, rules, hint, group, dictionary, displayPlan } of table.columns) {
-            if (!query.fields.includes(field) || (!rules && !hint && !group && !dictionary && !displayPlan)) continue
+        for (const { field, hint, group } of table.columns) {
+            if (!query.fields.includes(field) || (!hint && !group)) continue
             const column: WorkspaceTableColumn = { field, ...merged.get(field) }
-            if (displayPlan) column.displayPlan = displayPlan
             if (hint && column.hint === undefined) column.hint = hint
             if (group && column.group === undefined) column.group = group
-            if (dictionary && !column.dictionary) column.dictionary = dictionary
-            if (rules && !column.rules && validateFormatReferences([{ rules }], query.fields)) column.rules = rules
             if (Object.keys(column).length > 1) merged.set(field, column)
         }
         if (merged.size) component.columns = [...merged.values()]

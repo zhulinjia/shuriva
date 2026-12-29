@@ -5,13 +5,10 @@ import { resolveApiComponent } from "./runtime.js"
 import { workspaceSourceIds } from "../../shared/workspace-sources.js"
 import { versionLayout, versionParams, versionResult } from "./version-preview.js"
 import { assertReadEnabled } from "./bindings.js"
-import { assertDisplayChanges, prepareDisplayWrite } from "./display-write.js"
 import { assertNoTransformCreate, assertOrdinaryTransformWrite, assertTransformProtocol } from "./transform-policy.js"
 import type { TransformChange } from "../../shared/schemas/transform-edit.js"
 import type { TransformAccess, TransformActor } from "./transform-access.js"
 import type { TransformWrite } from "./transform-write.js"
-import { displayColumns } from "../../shared/display-plan/document.js"
-import type { DisplayChanges } from "../../shared/schemas/workspace-requests.js"
 import { describeVersions } from "./versions.js"
 import { componentPageLimit, readComponentResult } from "./query-result.js"
 import { changedActionBindings, withAvailableActions } from "../actions/bindings.js"
@@ -58,15 +55,6 @@ export class WorkspaceService {
 
     summaries(trash = false) { return this.#store.summaries(trash) }
 
-    // Loading the optional authoring adapter cannot affect saved rules or ordinary reads.
-    async checkDisplayFormula(source: string) {
-        if (process.env.SHURIVA_DISABLE_DISPLAY_FORMULA === "1") {
-            throw new ServiceError("unavailable", "高级公式检查已停用，可继续使用普通条件。")
-        }
-        const { compileDisplayFormula } = await import("./display-formula.js")
-        return compileDisplayFormula(source)
-    }
-
     requireWorkspace(id: string, transforms?: boolean) {
         const saved = this.#store.requireWorkspace(id)
         if (transforms !== undefined) assertTransformProtocol(saved.document, transforms)
@@ -109,7 +97,7 @@ export class WorkspaceService {
             kind: "preview", snapshot: true, baseline, catalog: this.#catalog,
         })
         this.assertRevision(id, input.revision)
-        return options.tableTotal ? result : versionResult(document, input, readId, result)
+        return options.tableTotal ? result : versionResult(input, readId, result)
     }
 
     assertRevision(id: string, revision: number) { assertWorkspaceRevision(this.#store.revision(id), revision) }
@@ -128,6 +116,7 @@ export class WorkspaceService {
             this.ledger?.assertMutable(id)
             this.#store.remove(id, revision)
         })
+        this.transforms?.forgetWorkspace(id)
     }
 
     private checkGrants(document: WorkspaceDocument, previous?: WorkspaceDocument) {
@@ -140,9 +129,9 @@ export class WorkspaceService {
         assertNoTransformCreate(document, initialDocument)
     }
 
-    // Receipts omit documents. A draft cannot reproduce server-assigned rule IDs or script bindings.
-    createReplayLoader(document: WorkspaceDocument, actor?: TransformActor) {
-        if (!actor && !displayColumns(document).size) return
+    // Receipts omit documents. A draft cannot reproduce server-assigned script bindings.
+    createReplayLoader(actor?: TransformActor) {
+        if (!actor) return
         return (id: string, revision: number) => {
             actor?.assertCurrent()
             const saved = this.requireWorkspace(id, !!actor)
@@ -179,10 +168,8 @@ export class WorkspaceService {
 
     private async persist(document: WorkspaceDocument, operation?: CreateOperation, assertCurrent?: () => void,
         initialDocument?: WorkspaceDocument, edit?: TransformWrite, saveTask?: (saved: StoredWorkspace) => () => void) {
-        const assigned = new Map<string, string>()
-        if (initialDocument) initialDocument = prepareDisplayWrite(initialDocument, undefined, assigned)
         const initial = initialDocument && await validateWorkspaceForSave(this.#sources, initialDocument, this.#catalog)
-        document = prepareDisplayWrite(edit?.document ?? document, initialDocument, assigned)
+        document = edit?.document ?? document
         const { datasourceIds, revisions } = await validateWorkspaceForSave(this.#sources, document, this.#catalog)
         const { saved, publish } = this.#store.write(() => {
             // The session may have been revoked while reading schema. Check under the same write lock as the receipt.
@@ -207,7 +194,7 @@ export class WorkspaceService {
 
     async update(id: string, revision: number, change: WorkspaceDocument | WorkspaceHistoryRequest,
         assertCurrent?: (catalogVersion: (id: string) => string | undefined) => void,
-        displayChanges?: DisplayChanges, transforms = false, changes?: TransformChange[], actor?: TransformActor, saveTask?: (saved: StoredWorkspace) => () => void) {
+        transforms = false, changes?: TransformChange[], actor?: TransformActor, saveTask?: (saved: StoredWorkspace) => () => void) {
         const baseline = this.#store.requireWorkspace(id)
         if (baseline.revision !== revision) {
             throw new ServiceError("conflict", "工作台已更新，请读取当前版本。", "workspace_revision_conflict")
@@ -222,9 +209,8 @@ export class WorkspaceService {
             document = step.document
         } else {
             assertOrdinaryTransformWrite(baseline.document, change, transforms)
-            assertDisplayChanges(baseline.document, change, displayChanges)
             if (changes) edit = this.prepareTransform(change, changes, actor, baseline)
-            document = prepareDisplayWrite(edit?.document ?? change, baseline.document)
+            document = edit?.document ?? change
         }
         const { datasourceIds, revisions, catalogVersion } = await validateWorkspaceForSave(this.#sources, document, this.#catalog,
             baseline.document, !!step, edit?.recheck)
@@ -239,7 +225,7 @@ export class WorkspaceService {
             }
             this.#sources.assertBindings(datasourceIds, revisions)
             edit?.validate()
-            const unchanged = !step && (displayChanges || edit) && isDeepStrictEqual(baseline.document, document)
+            const unchanged = !step && edit && isDeepStrictEqual(baseline.document, document)
             const saved = unchanged ? this.#store.history.withStatus(baseline) : this.#store.update(id, revision, document, step)
             const publish = saveTask?.(saved) ?? edit?.commit(id)
             if (!unchanged) this.transforms?.collect(saved)
@@ -255,12 +241,11 @@ export class WorkspaceService {
         if (baseline) assertWorkspaceRevision(saved?.revision, baseline.revision)
         if (saved) assertOrdinaryTransformWrite(saved.document, document, transforms)
         else assertNoTransformCreate(document)
-        const preview = saved ? prepareDisplayWrite(document, saved.document) : document
-        return { preview, saved }
+        return { preview: document, saved }
     }
 
     async apiRead({ scope, componentId, params, automatic }: ParsedApiComponentRequest, session: string | undefined,
-        signal: AbortSignal, transforms: boolean) {
+        signal: AbortSignal, transforms: boolean, actor?: TransformActor) {
         if (!session || !this.#sources.api || automatic && scope.kind !== "saved") {
             throw new ServiceError("forbidden", "当前上下文不允许此接口请求。")
         }
@@ -272,12 +257,16 @@ export class WorkspaceService {
             scope.kind === "version" ? this.previewSnapshot(scope.id, scope).document :
             this.draftBinding({ ...scope, componentId }, transforms).preview
         assertTransformProtocol(document, transforms)
-        const query = await resolveApiComponent(this.#sources, document, componentId, scope.kind === "draft", signal)
+        const reader = actor && transforms && actor.session === session ? this.transforms?.reader(scope.kind === "draft"
+            ? { kind: "draft", baseline: scope.baseline }
+            : scope.kind === "saved" ? { kind: "saved", baseline: scope }
+                : { kind: "version", baseline: scope, targetRevision: scope.targetRevision }, actor) : undefined
+        const query = await resolveApiComponent(this.#sources, document, componentId, scope.kind === "draft", signal, reader?.capture)
         check()
         const key = JSON.stringify([session, scope.kind, version, componentId])
         const result = await this.#sources.api.read(query, params, automatic, key, signal)
         check()
-        return result
+        return { ...result, ...reader?.issue(result.rows) }
     }
 
     async queryDetails(input: QueryDetailsRequest, signal: AbortSignal, transforms: boolean) {

@@ -8,7 +8,7 @@ import { deleteWorkspaceSchema } from "@shared/schemas/workspace-requests"
 import type { WorkspaceDocument, WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import {
     matchesVersionRead, VERSION_READ_HEADER, versionPreviewSchema,
-    versionQueryPageSchema, versionQueryResultSchema, workspaceVersionsSchema, type VersionDisplayColumn,
+    versionQueryPageSchema, versionQueryResultSchema, workspaceVersionsSchema,
 } from "@shared/schemas/workspace-versions"
 import { createClientId } from "@/lib/client-id"
 import { workspaceSummaryListSchema, workspaceManagedSchema, workspaceManageSchema, type WorkspaceManage } from "@shared/schemas/workspace-summary"
@@ -17,7 +17,7 @@ import { queryDetailsSchema, workspaceQueryPageSchema, workspaceQueryResultSchem
 import { memoryChangeSchema, workspaceMemorySchema, type MemoryChange } from "@shared/schemas/workspace-memory"
 import { workspaceResponseSchema, type StoredWorkspace } from "@shared/schemas/workspace-response"
 import { api, ApiError } from "./http"
-import { comparableDisplayDocument, displayChanges } from "@shared/display-plan/document"
+import { stableDocumentJson } from "@shared/document-json"
 
 const workspaceResponse = { schema: workspaceResponseSchema, message: "服务端返回了无法读取的工作台文档。" }
 const summaryListResponse = { schema: workspaceSummaryListSchema, message: "无法读取工作台目录。" }
@@ -62,17 +62,16 @@ export const restoreWorkspace = (id: string, body: WorkspaceHistoryRequest) =>
 
 export async function updateWorkspace(saved: Pick<StoredWorkspace, "id" | "revision" | "document">, document: WorkspaceDocument, taskReceipt?: string) {
     const { id, revision } = saved
-    const changes = displayChanges(saved.document, document)
-    const expected = comparableDisplayDocument(document)
+    const expected = stableDocumentJson(document)
     const confirms = (result: StoredWorkspace) => result.id === id &&
         (result.revision === revision + 1 ||
-            (result.revision === revision && comparableDisplayDocument(saved.document) === expected)) &&
-        comparableDisplayDocument(result.document) === expected
+            (result.revision === revision && stableDocumentJson(saved.document) === expected)) &&
+        stableDocumentJson(result.document) === expected
     const unknown = () => new ApiError(0, "暂时无法确认是否保存成功。草稿已保留，请恢复连接后核对工作台版本。", "workspace_save_unknown")
     try {
         const result = await api(`/workspaces/${encodeURIComponent(id)}`, {
             method: "PUT",
-            body: { revision, document, displayChanges: changes, taskReceipt } satisfies UpdateWorkspaceRequest,
+            body: { revision, document, taskReceipt } satisfies UpdateWorkspaceRequest,
             response: workspaceResponse,
         })
         if (!confirms(result)) throw unknown()
@@ -91,7 +90,7 @@ type SavedVersion = Pick<StoredWorkspace, "id" | "revision">
 type ComponentTarget = {
     document: WorkspaceDocument
     scope: { kind: "saved"; version: SavedVersion } | { kind: "draft"; baseline?: SavedVersion; draftId?: string }
-        | { kind: "version"; version: VersionPreviewTarget; displayColumns: readonly VersionDisplayColumn[] }
+        | { kind: "version"; version: VersionPreviewTarget }
 }
 
 function componentRequest({ document, scope }: ComponentTarget, componentId: string, params: WorkspaceRuntimeParams) {
@@ -130,19 +129,19 @@ export async function readWorkspaceRows(
     if (target.scope.kind === "draft" && !target.scope.baseline) Object.assign(headers, draftLogHeaders(target.scope.draftId))
     if (transformRead) headers[TRANSFORM_READ_HEADER] = "1"
     if (target.scope.kind === "version") {
-        const { version, displayColumns } = target.scope
+        const { version } = target.scope
         const readId = createClientId()
         const result = await api(path, {
             method: "POST", body, signal, headers: { ...headers, [VERSION_READ_HEADER]: readId },
         })
         const parsed = (pageInfo ? versionQueryPageSchema : versionQueryResultSchema).safeParse(result)
         if (!parsed.success || !matchesVersionRead(parsed.data.versionDisplay,
-            { ...version, componentId, readId }, displayColumns)) {
-            throw new ApiError(502, "历史显示标记不完整或已过期，此模块不可预览。", "invalid_query_result")
+            { ...version, componentId, readId })) {
+            throw new ApiError(502, "历史读取凭据不完整或已过期，此模块不可预览。", "invalid_query_result")
         }
-        const { rows, versionDisplay } = parsed.data
+        const { rows } = parsed.data
         return { rows, grain: parsed.data.grain, defaultHidden: parsed.data.defaultHidden, disabledFields: parsed.data.disabledFields,
-            transformRead: parsed.data.transformRead, hasMore: "hasMore" in parsed.data && parsed.data.hasMore === true, versionDisplay: versionDisplay.columns }
+            transformRead: parsed.data.transformRead, hasMore: "hasMore" in parsed.data && parsed.data.hasMore === true }
     }
     const result = await api(path, { method: "POST", body, signal, headers })
     const schema = pageInfo ? workspaceQueryPageSchema : workspaceQueryResultSchema
@@ -151,7 +150,7 @@ export async function readWorkspaceRows(
         const invalidPage = parsed.error.issues[0]?.path[0] === "hasMore"
         throw new ApiError(502, invalidPage ? "服务端返回了无效的分页结果。" : "服务端返回了无法显示的查询结果。", "invalid_query_result")
     }
-    return { ...parsed.data, versionDisplay: undefined }
+    return parsed.data
 }
 
 export async function readWorkspaceTotal(

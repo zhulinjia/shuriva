@@ -11,8 +11,16 @@ type Input = MockContext & {
     taskProgress?: TaskProgress
 }
 
-// Keep repeating an unbindable field until the server offers a separate
-// planning step. The replacement and its scope come from this provider.
+export function assertRecoveryTools(tools: string[], action: "update_task_progress" | "propose_workspace", replan = false) {
+    assert.ok(tools.includes(action) && tools.includes("propose_workspace"))
+    assert.ok(tools.includes("update_task_progress") && tools.includes("validate_query"))
+    if (replan) assert.ok(tools.includes("replan"))
+    assert.ok(!tools.includes("apply_field_dictionary"))
+    assert.ok(tools.includes("describe_dataset"))
+}
+
+// Keep repeating an unbindable field until the server warns about stalled
+// progress. The replacement and its scope come from this provider.
 export function repeatedRepairStep(context: Input) {
     assert.doesNotMatch(JSON.stringify(context), /SO-\d{2}/)
     const create = context.instruction === "创建一个订单管理工作台，可以搜索订单号，按订单状态筛选。"
@@ -31,7 +39,7 @@ export function repeatedRepairStep(context: Input) {
     }
     if (context.recovery?.phase === "plan") {
         assert.ok(create)
-        assert.deepEqual(context.toolCatalog?.map(item => item.name), ["update_task_progress"])
+        assertRecoveryTools(context.toolCatalog?.map(item => item.name) ?? [], "update_task_progress", true)
         return toolCall("update_task_progress", { items: [
             { ...list, status: "in_progress" }, missing, { ...status, status: "in_progress" },
         ] })
@@ -42,7 +50,7 @@ export function repeatedRepairStep(context: Input) {
     }
     if (create) {
         const recover = context.recovery?.phase === "deliver"
-        if (recover) assert.deepEqual(context.toolCatalog?.map(item => item.name), ["propose_workspace"])
+        if (recover) assertRecoveryTools(context.toolCatalog?.map(item => item.name) ?? [], "propose_workspace", true)
         return toolCall("propose_workspace", {
             targets,
             mode: "create", candidate: {

@@ -33,7 +33,7 @@ export function useExploration(props: ChartProps, full: AnalysisPlot) {
     const bounds = zoom && zoom.end < slots.length ? zoom : { start: 0, end: slots.length - 1 }
     const plot = bounds === zoom ? { ...full, slots: slots.slice(bounds.start, bounds.end+1) } : full
     const current = time && pinTime(time, window)
-    const canDrill = window && changeTime && finer[window.unit] && !component.transforms?.length
+    const canDrill = window && changeTime && finer[window.unit]
     const active = picked?.stamp === result.updatedAt ? picked : undefined
     const drill = canDrill && active?.key ? drillWindow(window, active.key, current) : undefined
     function clear() {

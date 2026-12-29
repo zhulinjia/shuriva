@@ -8,7 +8,7 @@ import type { Period } from "../../shared/schemas/time-range.js"
 import { chartWindow } from "./chart-window.js"
 import { bindPeriod, type TimeBindings } from "./query-period.js"
 import type { TableQueryParams } from "../../shared/schemas/table-query.js"
-import { allExportFields, type ExportRead } from "./contracts.js"
+import { allExportFields, probeOutput, type ExportRead, type ProbeRead } from "./contracts.js"
 import type { ChartLinkConstraint, Datasource, ParentConstraint, QueryResultMode, RowIdentity, TableInfo } from "./contracts.js"
 import { resolveChartLink } from "./chart-link.js"
 import { sqlDialect } from "./dialects/sql.js"
@@ -18,7 +18,7 @@ import type { QueryRelation } from "./query-relations.js"
 import { resolveParentConstraint } from "./related-rows.js"
 import { validateTableQuery } from "./table-query.js"
 
-export type QueryOptions = ExportRead & {
+export type QueryOptions = ExportRead & ProbeRead & {
     pageInfo?: boolean; rowIdentity?: RowIdentity; parent?: ParentConstraint; table?: TableQueryParams;
     chart?: ChartQueryParams; link?: ChartLinkConstraint; access?: SourceAccess
     scopeOwner?: WorkspaceQuery
@@ -149,6 +149,12 @@ export function resolveQueryContext(
     }
     if (!dataset) invalidParams("请提供只读 SQL。")
     const exportFields = params[allExportFields]
+    const sampled = params[probeOutput]
+    if (sampled !== undefined) {
+        const origin = dataset.origins.get(sampled)
+        if (!access || resultMode !== "rows" || exportFields || !dataset.inspection || !origin || origin.table !== query.table ||
+            !allowField(policyTable(access, origin.table), origin.field).allowAiValues) restricted()
+    }
     if (exportFields) {
         if (resultMode !== "rows" || rowIdentity || chart || inspect || !exportFields.length ||
             exportFields.some(field => !query.fields.includes(field) || !canUseOutput(access, query, field, projection))) restricted()

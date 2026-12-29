@@ -2,6 +2,7 @@ import type { TaskProgress } from "../../shared/schemas/task-progress.js"
 import type { AssistantTurn } from "../../shared/schemas/assistant-turn.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { rootBindings } from "./binding-evidence.js"
+import { affectedTasks, taskChecks } from "./memory-projection.js"
 import type { GenerationScope } from "./generation-sources.js"
 
 type ReminderItem = Partial<TaskProgress["items"][number]> & { redacted?: true }
@@ -15,6 +16,7 @@ export type TaskSnapshot = {
     revision: number
     scope: string
     document?: string
+    checks?: (string | null)[]
     stamps?: string[]
     report: Reminder
 }
@@ -68,16 +70,24 @@ export function taskDialogue(snapshot: TaskSnapshot | undefined, scope: Generati
     const projected = snapshot && projectReport(snapshot.report, project)
     const previous = snapshot && projected ? { ...snapshot, report: projected } : undefined
     return {
-        context(visible?: WorkspaceDocument | null, document?: string) {
-            if (!previous || (previous.rules && previous.rules !== rules)) return
+        context(visible?: WorkspaceDocument | null, document?: string, current?: WorkspaceDocument) {
+            if (!previous || previous.rules !== rules) return
             const changed = previous.scope !== fingerprint
             if (changed && !(canExpand && previous.stamps && expanded(previous.stamps, scope))) return
             const ids = new Set(visible && rootBindings(visible).components.filter(c => c.type !== "placeholder").map(c => c.id))
-            const review = changed || previous.document !== document
-            const items = previous.report.items.map((item): ReminderItem => {
-                if (item.componentIds?.some(id => !ids.has(id))) return { redacted: true }
-                // Never treat references to an earlier version as proof for a changed draft.
-                if (!review || !item.evidence) return item
+            const edited = previous.document !== document
+            const latest = !changed && edited && current && previous.checks
+                ? taskChecks(current, previous.report, "field") : undefined
+            const stale = new Set<string>()
+            const projected = previous.report.items.map((item, i): ReminderItem => {
+                const hidden = item.componentIds?.some(id => !ids.has(id))
+                const invalid = edited && item.status === "completed" && (!latest?.[i] || latest[i] !== previous.checks?.[i])
+                if (item.id && (hidden || invalid || changed || item.redacted)) stale.add(item.id)
+                return hidden ? { redacted: true } : item
+            })
+            affectedTasks(previous.report.items, stale)
+            const items = visibleDependencies(projected).map((item): ReminderItem => {
+                if (!item.evidence || (!item.redacted && item.id && !stale.has(item.id))) return item
                 const clean = { ...item }
                 delete clean.evidence
                 return clean
@@ -85,14 +95,16 @@ export function taskDialogue(snapshot: TaskSnapshot | undefined, scope: Generati
             if (!items.some(item => item.requirement)) return
             return {
                 taskRevision: previous.revision,
-                taskProgress: { ...previous.report, items: visibleDependencies(items) },
-                ...(review || items.some(item => item.redacted)
+                taskProgress: { ...previous.report, items },
+                ...(changed || stale.size || items.some(item => item.redacted)
                     ? { taskProgressNeedsReview: true } : {}),
             }
         },
-        retain(report: TaskProgress | undefined, document?: string, after?: Project, link?: TaskSnapshot["link"]): TaskSnapshot | undefined {
+        retain(report: TaskProgress | undefined, document?: string, after?: Project, link?: TaskSnapshot["link"],
+            base?: WorkspaceDocument): TaskSnapshot | undefined {
             const fresh = report && !report.privateContext ? projectReport(report, project) : undefined
             const current = fresh ? { revision: (snapshot?.revision ?? 0) + 1,
+                checks: base ? taskChecks(base, fresh, "field") : undefined,
                 scope: fingerprint, rules, link, document, report: fresh, stamps: canExpand ? scope.taskScope() : undefined } : previous
             if (!current || !after) return current
             const clean = projectReport(current.report, after)

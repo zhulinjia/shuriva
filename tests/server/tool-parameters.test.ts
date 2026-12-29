@@ -169,53 +169,19 @@ test("a native plan with a missing property is rejected inside the turn and only
     assert.deepEqual(draft, { ...current, components: [{ ...current.components[0], title: "姓名" }] })
 })
 
-test("component edits send just the planned properties, including their constraints and repair path", async () => {
+test("advisory plans never hide authorized modes or operation alternatives", async () => {
     const registry = new WorkspaceTools(options)
     registry.run("describe_workspace", {})
-    const shape = async (actions: EditPlan["actions"]) => {
-        const tool = registry.forStep({ actions }).propose_workspace!
-        return expand(await asSchema(tool.inputSchema).jsonSchema)
-    }
-    const controls: EditPlan["actions"][number] = { kind: "update", targetId: "list", aspect: "controls" }
-    const singleQuery = await shape([{ ...controls, aspect: "query" }])
-    const replacement = singleQuery.properties.candidate.properties.operations.items
-    assert.equal(replacement.properties.type.const, "query.replace")
-    assert.match(replacement.properties.query.description, /sql/)
-    assert.ok(Buffer.byteLength(JSON.stringify(singleQuery)) < 2000)
-    const list = await shape([controls])
-    assert.equal(list.properties.mode.const, "operations")
-    const op = list.properties.candidate.properties.operations.items
-    assert.equal(op.properties.type.const, "component.update")
-    assert.deepEqual(Object.keys(op.properties.changes.properties), ["controls"])
-    assert.match(JSON.stringify(op), /"operator"/)
-    assert.doesNotMatch(JSON.stringify(op), /"intent"/)
-    assert.doesNotMatch(JSON.stringify(op), /"query\.add"/)
-    const multi = await shape([{ ...controls, aspect: "countFilters" }, { ...controls, aspect: "period" }])
-    const changes = multi.properties.candidate.properties.operations.items.properties.changes
-    assert.deepEqual(Object.keys(changes.properties).sort(), ["filters", "period"])
-    assert.equal(changes.additionalProperties, false)
-    assert.match(JSON.stringify(await shape([controls, { ...controls, aspect: "binding" }])), /"query\.add"/)
-})
-
-test("focused add contracts cover every planned component and never narrow another step", async () => {
-    const registry = new WorkspaceTools(options)
-    const plan: EditPlan = { actions: [{ kind: "add", outputs: ["metric", "count", "line"] }] }
-    const shape = async (editPlan?: EditPlan) =>
-        JSON.stringify(await asSchema(registry.forStep(editPlan).propose_workspace!.inputSchema).jsonSchema)
-    const direct = await shape(plan)
-    registry.run("describe_workspace", {})
+    const shape = async (actions?: EditPlan["actions"]) =>
+        JSON.stringify(await asSchema(registry.forStep(actions && { actions }).propose_workspace!.inputSchema).jsonSchema)
     const all = await shape()
-    const focused = await shape(plan)
-    assert.equal(focused, direct)
-    assert.match(focused, /type=metric/)
-    assert.match(focused, /type=count/)
-    assert.match(focused, /type=chart/)
-    assert.doesNotMatch(focused, /table\.columns|component\.remove/)
-    assert.equal(await shape({ actions: [{ kind: "add", outputs: ["table"] }] }), all)
-    assert.equal(await shape({ actions: [{ kind: "add", outputs: Array.from({ length: 21 }, () => "metric" as const) }] }), all)
-    assert.equal(await shape({ actions: [...plan.actions, { kind: "update", aspect: "columns", targetId: "t" }] }), all)
-    assert.ok(registry.forStep({ actions: [{ kind: "other" }] }).propose_sql)
-    assert.equal(await shape(), all)
+    assert.match(all, /"query\.add"/)
+    assert.match(all, /"component\.update"/)
+    assert.deepEqual(registry.workspaceModes, ["operations", "create", "replace"])
+    assert.equal(await shape([{ kind: "update", targetId: "list", aspect: "query" }]), all)
+    assert.equal(await shape([{ kind: "add", outputs: ["metric", "count", "line"] }]), all)
+    assert.equal(await shape([{ kind: "other" }]), all)
+    assert.equal(editPlanSchema.safeParse({ actions: [{ kind: "add", count: 2, outputs: ["metric"] }] }).success, false)
 })
 
 test("native and catalog providers receive complete tool-local definitions", async t => {

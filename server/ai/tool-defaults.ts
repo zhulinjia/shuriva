@@ -1,4 +1,5 @@
 import { rangeLabel } from "../../shared/calendar-days.js"
+import { workspaceLimits } from "../../shared/workspace-limits.js"
 import { WORKSPACE_DOCUMENT_VERSION } from "../../shared/schemas/workspace.js"
 import { timeRangeSchema } from "../../shared/schemas/time-range.js"
 import type { ModelStep } from "./schemas/model-output.js"
@@ -40,8 +41,8 @@ const titles = new Map([["table", "记录列表"], ["count", "记录总数"], ["
 function creationDefaults(doc: Args) {
     const { queries, components } = doc
     if (doc.version !== WORKSPACE_DOCUMENT_VERSION || "actions" in doc || "apiActions" in doc ||
-        !Array.isArray(queries) || !queries.length || queries.length > 20 || !queries.every(object) ||
-        !Array.isArray(components) || !components.length || components.length > 40 || !components.every(object) ||
+        !Array.isArray(queries) || !queries.length || queries.length > workspaceLimits.queries || !queries.every(object) ||
+        !Array.isArray(components) || !components.length || components.length > workspaceLimits.components || !components.every(object) ||
         components.some(c => "form" in c || "rowsFrom" in c || "rowFrom" in c || "subview" in c)) return
     const only = queries.length === 1 ? queries[0] : undefined
     if (only && !("id" in only) && !components.some(c => "queryId" in c)) only.id = "data"

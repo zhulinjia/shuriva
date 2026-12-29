@@ -1,5 +1,6 @@
 import { hasRemainingTasks } from "../../shared/schemas/task-progress.js"
-import { assistantToolEventSchema, type AssistantDiagnostics } from "../../shared/schemas/assistant-diagnostics.js"
+import type { AssistantDiagnostics } from "../../shared/schemas/assistant-diagnostics.js"
+import { publicToolEvent } from "./activity.js"
 import { assistantErrorSchema } from "../../shared/schemas/assistant-error.js"
 import { taskBlocker, type AssistantTurn, type AssistantResponse } from "../../shared/schemas/assistant-turn.js"
 import { TurnTrace, type TraceSink, type TraceWriter } from "./turn-trace.js"
@@ -96,9 +97,9 @@ export class TurnDiagnostics {
                 if (entry.report.stages.length >= 64) entry.report.stages.shift()
                 entry.report.stages.push({ stage, elapsedMs: 0 })
             },
-            tool: ({ tool, code, elapsedMs }: WorkspaceToolEvent) => {
+            tool: (event: WorkspaceToolEvent) => {
                 if (entry.report.state !== "running") return
-                const parsed = assistantToolEventSchema.safeParse({ tool, code, elapsedMs })
+                const parsed = publicToolEvent.safeParse(event)
                 if (!parsed.success) return
                 if (entry.report.tools.length === 16) {
                     entry.report.tools.shift()

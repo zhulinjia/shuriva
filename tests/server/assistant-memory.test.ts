@@ -137,11 +137,11 @@ test("a private period or control masks the request without deleting its authori
     assert.deepEqual(clean.context.dialogue?.[0]?.query, expected)
 })
 
-test("a saved dictionary code within another request masks only that token in completed history", async () => {
+test("a saved grouping value within another request masks only that token in completed history", async () => {
     const scope = await prepareSources(sources, new Set([id]), new AbortController().signal)
     const refs = new DialogueReferences()
     const document = workspaceDocumentSchema.parse({ ...draft, components: [{ ...draft.components[0], columns: [{
-        field: "email", dictionary: [{ value: 1, label: "private-label" }, { value: "A", label: "A private-display" }],
+        field: "email", group: "1", hint: "A private-display",
     }] }] })
     const editor = { kind: "newDraft" as const, localRevision: 1, document }
     const open = (task: AssistantTurn) => openDialogue(refs, "session", task, scope)
@@ -151,23 +151,22 @@ test("a saved dictionary code within another request masks only that token in co
     const context = open({ ...input("看另一张表", changed), surface: "edit", editor }).context
     assert.deepEqual(context.dialogue?.map(t => t.user), ["创建列表", "统计支付订单数 需要今天、昨天、最近…年的"])
     assert.ok(!JSON.stringify(context).includes("private-label"))
-    const next = open({ ...input("A private-display 其他 Ａ 类 １ 项 A11 22", changed), surface: "edit", editor })
+    const next = open({ ...input("A private-display 其他 １ 类 １ 项 A11 22", changed), surface: "edit", editor })
         .finish([{ kind: "draft", mode: "edit", document }])
     const last = open({ ...input("继续", next), surface: "edit", editor })
     assert.equal(last.context.dialogue?.at(-1)?.user, "… 其他 … 类 … 项 A11 22")
     assert.ok(!("pendingTask" in last.context))
 })
 
-test("generated column formatting keeps a safe creation instruction but never its private values", async () => {
+test("generated column annotations keeps a safe creation instruction but never its private values", async () => {
     const scope = await prepareSources(sources, new Set([id]), new AbortController().signal)
     const refs = new DialogueReferences()
     const base = draft.components[0]!
     const document = workspaceDocumentSchema.parse({ ...draft, components: [{ ...base, columns: [{
-        field: "email", dictionary: [{ value: "private-value", label: "private-label" }],
-        rules: [{ color: "blue", when: [{ operator: "in", values: ["private-condition"] }] }],
+        field: "email", group: "private-value", hint: "private-label",
     }] }] })
     const open = (task: AssistantTurn) => openDialogue(refs, "session", task, scope)
-    for (const message of ["创建联系人列表", "private-value", "private-label", "private-condition"]) {
+    for (const message of ["创建联系人列表", "private-value", "private-label"]) {
         const ref = open(input(message)).finish([{ kind: "draft", mode: "create", document }])
         const context = open({ ...input("统计总数", ref), surface: "edit", editor: { kind: "newDraft", localRevision: 1, document } }).context
         if (message === "创建联系人列表") assert.equal(context.dialogue?.[0]?.user, message)
@@ -290,26 +289,31 @@ test("reloading an explicit table selection cannot broaden the model's available
     assert.equal(seen.length, 2)
 })
 
-test("a long thread preserves its first task and latest correction within the request budget", async () => {
+test("D12–14: 10, 50, 100 and 200 exchanges retain goals, recent delivery and scoped recall within a bounded window", async () => {
     const scope = await prepareSources(sources, new Set([id]), new AbortController().signal)
     const refs = new DialogueReferences()
     const open = (task: AssistantTurn) => openDialogue(refs, "session", task, scope)
     let ref = open(input(question)).finish([text(answer)])
-    for (let i = 0; i < 70; i++) {
-        ref = open(input("时段" + i + "，" + "补充".repeat(210), ref)).finish([text("继续统计")])
+    for (let i = 1; i < 200; i++) {
+        const turn = open(input("时段" + i + "，" + "补充".repeat(210), ref))
+        ref = turn.finish(i === 2 || i === 35 ? [{ kind: "draft", mode: "create", document: draft }] : [text("继续统计")])
         assert.ok(ref && ref.length <= 65_536)
+        if (![10, 50, 100, 200].includes(i + 1)) continue
+        const view = open({ ...input("继续", ref), restoreHistory: true })
+        const { dialogue, historySize } = view.context
+        assert.equal(historySize, i + 1)
+        assert.equal(view.transcript?.length, Math.min(96, i + 1))
+        assert.equal(dialogue?.[0]?.user, question)
+        assert.equal(dialogue?.findLast(t => t.draft)?.cursor, i >= 35 ? 35 : 2)
+        assert.ok(dialogue?.at(-1)?.user?.startsWith("时段" + i + "，"))
+        assert.ok(Buffer.byteLength(JSON.stringify(dialogue)) <= 10_241)
+        if (i < 27) continue
+        assert.doesNotMatch(JSON.stringify(dialogue), /时段27，/)
+        const search = conversationTools(view, 8_192).find(tool => tool.name === "search_conversation")!
+        const result = search.execute({ search: "时段27，" }, { sources: [], getDataset() { return } })
+        assert.partialDeepStrictEqual(result, { ok: true, data: { items: [{ cursor: 27, user: "时段27，" + "补充".repeat(210) }] } })
+        assert.doesNotMatch(JSON.stringify(result), /proposalDigest|scope|requestId|dialogueRef/)
     }
-    const view = open(input("继续", ref))
-    const { dialogue } = view.context
-    const tools = conversationTools(view, 8_192)
-    const search = tools.find(tool => tool.name === "search_conversation")!
-    const result = search.execute({ search: "时段27，" }, { sources: [], getDataset() { return } })
-    assert.partialDeepStrictEqual(result, { ok: true, data: { items: [{ cursor: 28, user: "时段27，" + "补充".repeat(210) }] } })
-    assert.doesNotMatch(JSON.stringify(dialogue), /时段27，/)
-    assert.doesNotMatch(JSON.stringify(result), /proposalDigest|scope|requestId|dialogueRef/)
     assert.equal(openDialogue(refs, "different", input("继续", ref), scope).messages.length, 0)
     assert.equal(open(input("继续", ref + "x")).messages.length, 0)
-    assert.equal(dialogue?.[0]?.user, question)
-    assert.ok(dialogue?.at(-1)?.user?.startsWith("时段69"))
-    assert.ok(Buffer.byteLength(JSON.stringify(dialogue)) <= 10_241)
 })

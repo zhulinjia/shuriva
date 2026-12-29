@@ -68,7 +68,6 @@ const endpoints: [string, HTTPMethods[]][] = [
     ["/workspaces/:id/actions/:actionId/refund/prepare", ["POST"]],
     ["/workspaces/:id/actions/:actionId/refund/execute", ["POST"]],
     ["/refund-executions/:executionId", ["GET"]],
-    ["/workspaces/display-formula", ["POST"]],
     ["/workspaces/transforms/trial", ["POST"]],
     ["/workspaces/transforms/run", ["POST"]],
     ["/workspaces/transforms/renew", ["POST"]],

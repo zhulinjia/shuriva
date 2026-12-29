@@ -12,19 +12,15 @@ type Input = MockContext & {
 type Column = { name: string; targetRef?: string; sourceDictionary?: number; dictionaryHint?: string; dictionaryReuse?: string }
 type Probe = { targetRef: string; values: { ref: string; value: string }[] }
 
-// A browser scenario has its own provider process. Refuse any second request
-// for raw values, including when the user repeats the original instruction.
-let mapped = false
+// A proposal binds its mapping privately. A fresh workspace must not inherit it.
 let proposals = 0
 
 export function workspaceDictionaryStep(context: Input) {
     const { sources, results, instruction, validation, revision, objects, toolCatalog } = context
     const first = results[0]
     if (first?.tool === "inspect_field") {
-        assert.equal(mapped, false)
         const { targetRef, values } = first.data as Probe
         assert.deepEqual(values.map(item => item.value).sort(), ["open", "paid"])
-        mapped = true
         return toolCall("apply_field_dictionary", { targetRef, reusable: true,
             mappings: values.map(({ ref, value }) => value === "open"
                 ? { ref, label: "待支付", color: "orange" } : { ref, label: "已支付", color: "green" }),
@@ -50,12 +46,12 @@ export function workspaceDictionaryStep(context: Input) {
     assert.deepEqual(columns.filter(c => c.targetRef).map(c => c.name), ["status"])
     const state = columns.find(c => c.name === "status")!
     if (!results.some(r => r.tool === "inspect_field")) {
-        assert.equal(state.sourceDictionary, mapped ? 2 : undefined)
-        assert.equal(state.dictionaryHint, mapped ? "recommended" : "classify")
-        assert.equal(state.dictionaryReuse, mapped ? "distinct_colors" : undefined)
+        assert.equal(state.sourceDictionary, undefined)
+        assert.equal(state.dictionaryHint, "classify")
+        assert.equal(state.dictionaryReuse, undefined)
         if (!state.dictionaryReuse && instruction.includes("翻译")) return toolCall("inspect_field", {
             targetRef: state.targetRef, mode: "distinct", display: "distinct_colors",
-            ...(!mapped && { classification: { sensitivity: "normal", dictionary: true } }),
+            classification: { sensitivity: "normal", dictionary: true },
         })
     }
     // Keep the original three creation paths intact. Only the fourth proposal

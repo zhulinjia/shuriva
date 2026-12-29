@@ -1,6 +1,7 @@
 import { checkValuePolicy } from "./value-policy.js"
 import type { DictionaryAssessment } from "./dictionary-policy.js"
-import { allExportFields } from "./contracts.js"
+import { allExportFields, probeOutput } from "./contracts.js"
+import { readSampleFields } from "./schemas/inspection-policy.js"
 import { describeCompiledQuery } from "./query-details.js"
 import { isApiEngine } from "../../shared/schemas/datasource.js"
 import type { ApiService } from "./api/service.js"
@@ -66,6 +67,10 @@ export class DatasourceService {
     }
 
     list() { return this.#catalog.list() }
+    readonly canSampleInspection = readSampleFields()
+    canExtendInspection(target: Pick<InspectionTarget, "id" | "table" | "field">) {
+        return this.dictionaries?.canExtendInspection(target) === true
+    }
     get api() {
         if (!this.remote) throw new ServiceError("unavailable", "API 服务不可用。")
         return this.remote
@@ -279,7 +284,8 @@ export class DatasourceService {
 
     async execute(query: WorkspaceQuery, resultMode: QueryResultMode = "rows", options: ReadOptions = {}): Promise<QueryRow[]> {
         return this.withQuery(query, resultMode, options, async (source, compiled, checkCurrent) => {
-            const fields = resultMode === "rows" ? options[allExportFields] ?? query.fields : ["count"]
+            const sampled = options[probeOutput]
+            const fields = resultMode !== "rows" ? ["count"] : sampled === undefined ? options[allExportFields] ?? query.fields : [sampled]
             await this.checkOutput(source, compiled, fields, options.signal)
             checkCurrent()
             options.signal?.throwIfAborted()

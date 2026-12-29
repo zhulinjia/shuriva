@@ -9,6 +9,8 @@ import { describeForModel, prepareEditor } from "../../server/ai/candidate-edito
 import { prepareSources } from "../../server/ai/generation-sources.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { actionOperations } from "../../shared/action-operations.js"
+import { actionReferenceSchema } from "../../shared/schemas/action-binding.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { fixturePrepareRead, assertClarification, assertDraft, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
 
@@ -84,6 +86,25 @@ function fixture(warnings: { code: string; message: string }[] = []) {
     }
     return { sources, catalog, download, request, preferences, propose }
 }
+
+test("registered operation versions and triggers agree with authorized discovery and reject mismatched references", async () => {
+    const { catalog, sources } = fixture()
+    const scope = await prepareSources(sources, new Set([sourceId]), signal, undefined, catalog)
+    const offered = scope.toolSources()[0]?.actions?.filter(a => Object.hasOwn(actionOperations, a.id))
+    assert.deepEqual(offered?.map(({ id, version, resultKind }) => ({ id, version, resultKind })),
+        Object.values(actionOperations).map(({ id, version, resultKind }) => ({ id, version, resultKind })))
+    assert.equal(offered?.length, candidate.actions.length)
+    for (const { id, version, event } of Object.values(actionOperations)) {
+        const action = candidate.actions.find(item => item.operation === id)
+        assert.ok(action)
+        assert.equal(action.trigger.event, event)
+        assert.equal(actionReferenceSchema.safeParse(action).success, true)
+        for (const change of [{ version: version + 1 }, { operation: "not.registered" }, { bindingFingerprint: "a".repeat(64) },
+            { trigger: { ...action.trigger, event: event === "rowSubmit" ? "pageSubmit" : "rowSubmit" } }]) {
+            assert.equal(actionReferenceSchema.safeParse({ ...action, ...change }).success, false)
+        }
+    }
+})
 
 test("one ordinary table can carry three distinct references without handing execution parameters to the model", async () => {
     const { propose, sources, catalog } = fixture()

@@ -9,7 +9,6 @@ import { schemaFeedback } from "../../server/ai/validation-feedback.js"
 import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
 import { workspaceDescription } from "../../server/ai/candidate-editor.js"
 import { planningContext } from "../../server/ai/planning-context.js"
-import { displayScope } from "../../server/ai/display-scope.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import { assistantInput, assertDraft, fixturePrepareRead, fixtureSchema, toolCall, turnOptions } from "../fixtures/assistant-input.js"
@@ -60,26 +59,6 @@ test("large field directories say what was omitted and how to retrieve the query
     assert.match(plan.fieldsUnavailable, /queryId.*describe_workspace/)
     assert.ok(!Object.hasOwn(plan, "fields"))
     assert.ok(!Object.hasOwn(planningContext(original), "fieldsUnavailable"))
-})
-
-test("the display rule directory counts omissions while retaining a recent rule within the same limit", () => {
-    const components = Array.from({ length: 13 }, (_, index) => {
-        const rules = Array.from({ length: 8 }, (_, i) => ({
-            id: "rule_" + index + "_" + i,
-            when: { op: "text.eq", input: { op: "cell" }, expected: "private-value-" + i },
-            then: { op: "literal", value: "private-label" },
-        }))
-        return { ...component, id: "table" + index, columns: [{ field: "name", displayPlan: { version: 1, rules } }] }
-    })
-    const document = workspaceDocumentSchema.parse({ ...original, components })
-    const recentRule = { componentId: "table12", field: "name", ruleId: "rule_12_7" }
-    const { displayRules, displayRulesOmitted, refs } = displayScope(document, { recentRule })
-    assert.equal(displayRulesOmitted, 8)
-    assert.equal(displayRules?.length, 96)
-    assert.equal(refs.size, 96)
-    assert.equal(refs.get(displayRules!.find(rule => rule.recent)!.ruleRef)?.ruleId, recentRule.ruleId)
-    assert.doesNotMatch(JSON.stringify(displayRules), /rule_12_|private-/)
-    assert.equal(displayScope(original).displayRulesOmitted, undefined)
 })
 
 test("published SQL destinations and actual execution use identical source and surface constraints", async () => {

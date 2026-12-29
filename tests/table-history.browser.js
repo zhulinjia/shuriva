@@ -20,13 +20,14 @@ export default async function tableHistory(page, origin) {
     await button("版本历史").click()
     const history = page.getByRole("dialog", { name: "版本历史" })
     await history.getByRole("cell", { name: "Alpha" }).waitFor()
-    assert.deepEqual((await (await layout).json()).displayColumns, [])
+    assert.ok(!Object.hasOwn(await (await layout).json(), "displayColumns"))
     const response = await query
     const readId = response.request().headers()["x-shuriva-version-read"]
     assert.ok(readId)
     const { versionDisplay } = await response.json()
     assert.equal(versionDisplay.readId, readId)
-    assert.deepEqual(versionDisplay.columns, [])
+    assert.ok(!Object.hasOwn(versionDisplay, "columns"))
+    assert.equal(versionDisplay.componentId, "list")
     assert.equal(await history.getByRole("button", { name: "自动刷新" }).count(), 0)
     assert.equal(await history.getByRole("button", { name: "立即刷新" }).count(), 0)
     const reads = []

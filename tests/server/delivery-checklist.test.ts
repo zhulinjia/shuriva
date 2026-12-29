@@ -7,22 +7,17 @@ import { deliveryTargetsSchema, reviewFor } from "../../server/ai/schemas/delive
 import type { Turn } from "../../server/ai/turn-state.js"
 import type { TaskProgress } from "../../shared/schemas/task-progress.js"
 
-test("review reservations distinguish single display checks, mappings and mandatory obligations", () => {
+test("review reservations distinguish script targets and mandatory obligations", () => {
     const delivery = { goal: "edit" as const, requirements: [{ requirement: "调整展示" }] }
     const column = { taskId: "t1", componentId: "list", field: "value", kind: "column" as const }
-    assert.deepEqual(reviewPolicy({ delivery, targets: [{ ...column, check: "display" }] }), {
-        mandatory: false, reserve: true, reserveRecovery: false, checkEvidence: true,
+    assert.deepEqual(reviewPolicy({ delivery, targets: [{ ...column, check: "transform" }] }), {
+        mandatory: false, reserve: false, checkEvidence: false,
     })
-    for (const kind of ["dictionary", "color"] as const) {
-        const mapping = [{ ...column, kind }]
-        assert.equal(reviewPolicy({ delivery, targets: mapping }).checkEvidence, false)
-        assert.deepEqual(reviewPolicy({ delivery: { ...delivery, goal: "create" }, targets: mapping }), {
-            mandatory: false, reserve: false, reserveRecovery: false, checkEvidence: true,
-        })
-    }
-    const mandatory = { mandatory: true, reserve: true, reserveRecovery: true, checkEvidence: false }
+    const mandatory = { mandatory: true, reserve: true, checkEvidence: false }
     assert.deepEqual(reviewPolicy({ delivery: { ...delivery, allOrNothing: true } }), mandatory)
-    assert.deepEqual(reviewPolicy({ delivery, targets: [column, { ...column, field: "other" }] }), mandatory)
+    assert.deepEqual(reviewPolicy({ delivery: { ...delivery, review: true } }), mandatory)
+    assert.deepEqual(reviewPolicy({ delivery, targets: [column, { ...column, field: "other" }] }),
+        { mandatory: false, reserve: false, checkEvidence: true })
 })
 
 const member = { componentId: "member" }
@@ -36,13 +31,13 @@ const actual: DeliveryFact[] = [
     { ref: "f4", ...level, controlId: "level" },
     { ref: "f5", kind: "cards", componentId: "stock" },
     { ref: "f6", kind: "column", ...member, field: "level", role: "subtitle" },
-    { ref: "f7", kind: "color", ...member, field: "level", colored: 3, distinct: 2 },
+    { ref: "f7", kind: "recordSections", ...member, entries: 2 },
 ]
 
 function trial(targets: DeliveryTarget[], items: unknown[], records = actual) {
     const facts = new Map(records.map(f => [f.ref, f]))
     const delivery = { goal: "create" as const, requirements: [
-        { requirement: "甲", proof: targets[0]!.kind }, { requirement: "乙", proof: targets.at(-1)!.kind },
+        { requirement: "甲" }, { requirement: "乙" },
     ] }
     const plan = expectedItems({ context: {}, targets } as Turn, delivery, facts)
     const accepted = new Map<string, TaskProgress["items"][number]>()
@@ -53,13 +48,13 @@ function trial(targets: DeliveryTarget[], items: unknown[], records = actual) {
 const targets = [{ ...code, taskId: "t1" }, { ...level, taskId: "t2" }]
 const done = (taskId: string, ...refs: string[]) => ({ taskId, status: "completed", refs })
 
-test("composite targets consume two of the forty available proof references within their own task", () => {
-    const targets = Array.from({ length: 21 }, (_, index) => ({
-        taskId: "t1", componentId: "table", kind: "dictionary", colors: "distinct", field: "f" + index,
+test("proof references are limited to forty per task", () => {
+    const targets = Array.from({ length: 41 }, (_, index) => ({
+        taskId: "t1", componentId: "table", kind: "column", field: "f" + index,
     }))
-    assert.equal(deliveryTargetsSchema.safeParse(targets.slice(0, 20)).success, true)
+    assert.equal(deliveryTargetsSchema.safeParse(targets.slice(0, 40)).success, true)
     assert.equal(deliveryTargetsSchema.safeParse(targets).success, false)
-    targets[20]!.taskId = "t2"
+    targets[40]!.taskId = "t2"
     assert.equal(deliveryTargetsSchema.safeParse(targets).success, true)
 })
 
@@ -72,12 +67,12 @@ test("controls cannot exchange refs or share a different binding", () => {
     assert.equal(reused.rejected.get("t2")?.issue, "review_field_mismatch")
 })
 
-test("a card from another component, the wrong role and insufficient distinct colors cannot prove the task", () => {
+test("a card from another component, the wrong role and insufficient section entries cannot prove the task", () => {
     const mismatch = trial([{ taskId: "t1", kind: "cards", ...member },
         { taskId: "t2", kind: "column", field: "level", role: "title", ...member }], [done("t1", "f5"), done("t2", "f6")])
     assert.equal(mismatch.accepted.size, 0)
     assert.equal(mismatch.rejected.get("t2")?.issue, "review_role_mismatch")
-    const incomplete = trial([...targets, { taskId: "t2", kind: "color", field: "level", ...member, colors: "distinct" }],
+    const incomplete = trial([...targets, { taskId: "t2", kind: "recordSections", ...member, minEntries: 3 }],
         [done("t1", "f3"), done("t2", "f4", "f7")])
     assert.equal(incomplete.accepted.size, 1)
     assert.equal(incomplete.rejected.get("t2")?.issue, "review_incomplete")

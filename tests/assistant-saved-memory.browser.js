@@ -210,17 +210,32 @@ export default async function savedMemory(page, origin) {
         assert.equal(await button(dialog, "继续完善").count(), 0)
         await verifyRules("没有已启用的规则。")
 
-        await editor.fill("以后请按付款日统计销售额。")
+        await editor.fill("以后请按付款日统计销售额，列表按日期排序，金额显示两位小数。")
         const proposal = await submit(view, turns, () => editor.press("Enter"))
-        assert.deepEqual(proposal.body.feedback.ruleProposal.rule, { title: "统计日期", requirement: "按付款日统计销售额" })
+        assert.deepEqual(proposal.body.feedback.ruleProposals.map(p => p.rule), [
+            { title: "统计日期", requirement: "按付款日统计销售额" },
+            { title: "列表排序", requirement: "列表按日期排序", componentId: "list" },
+            { title: "金额展示", requirement: "金额显示两位小数" },
+        ])
         await view.getByText("有规则待确认", { exact: true }).waitFor()
         await open()
-        await button(dialog, "查看提案").click()
+        await button(dialog, "查看提案").first().click()
         assert.equal(await textbox(dialog, "规则标题").inputValue(), "统计日期")
         assert.equal(await textbox(dialog, "业务规则").inputValue(), "按付款日统计销售额")
         assert.deepEqual((await readMemory()).rules, [])
         await change("确认保存规则")
+        await dialog.getByText("AI 建议 · 金额展示", { exact: true }).waitFor()
+        assert.deepEqual((await readMemory()).rules.map(rule => rule.title), ["统计日期"])
+        await button(dialog, "忽略").last().click()
+        await button(dialog, "查看提案").click()
+        assert.equal(await textbox(dialog, "规则标题").inputValue(), "列表排序")
+        assert.equal(await dialog.getByRole("combobox", { name: /适用范围/ }).inputValue(), "clist")
+        await change("确认保存规则")
         await view.getByText("有规则待确认", { exact: true }).waitFor({ state: "hidden" })
+        assert.deepEqual((await readMemory()).rules.map(rule => rule.title), ["统计日期", "列表排序"])
+        await button(dialog, "删除").last().click()
+        await change("确认删除")
+        await dialog.getByText("列表排序", { exact: true }).waitFor({ state: "hidden" })
         await verifyRules("统计日期，按付款日统计销售额")
 
         await open()

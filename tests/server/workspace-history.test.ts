@@ -96,7 +96,7 @@ test("version preview renders only the selected layout and executes its original
             sql: "SELECT status, COUNT(id) AS amount FROM records GROUP BY status HAVING COUNT(id) > 0",
         }],
         components: [{
-            ...document.components[0], columns: [{ field: "status", label: "状态", format: "badge" }],
+            ...document.components[0], columns: [{ field: "status", label: "状态", width: 172 }],
             pageFilters: [{ id: "state", label: "状态", field: "status", operator: "eq", valueType: "text", defaultValue: initial }],
         }, {
             id: "total", title: "Count", type: "count", queryId: "records",
@@ -128,7 +128,7 @@ test("version preview renders only the selected layout and executes its original
         assert.equal(layout.title, targetRevision === 0 ? original.title : saved.document.title)
         assert.equal(layout.components.length, targetRevision === 0 ? 3 : 1)
         assert.deepEqual(layout.queries[0]!.filters, [])
-        if (targetRevision === 0) assert.match(result.body, /"format":"badge"/)
+        if (targetRevision === 0) assert.match(result.body, /"width":172/)
         for (const value of [fixed, card, initial, description, fingerprint]) assert.ok(!result.body.includes(value))
         assert.doesNotMatch(result.body, /"(actions|defaultValue|bindingFingerprint|having)":/)
     }
@@ -138,7 +138,7 @@ test("version preview renders only the selected layout and executes its original
     assert.equal(rows.headers["cache-control"], "no-store")
     const page = versionQueryPageSchema.parse(rows.json())
     assert.deepEqual(page, { rows: [], hasMore: false, versionDisplay: {
-        ...target, componentId: "table", readId: page.versionDisplay.readId, columns: [],
+        ...target, componentId: "table", readId: page.versionDisplay.readId,
     } })
     const total = await preview(id, "query", { ...target, componentId: "total" })
     assert.equal(total.statusCode, 200, total.body)

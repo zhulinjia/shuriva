@@ -112,7 +112,7 @@ export class AssistantEvidence {
     }
 
     /** Rebuild from the same authorized snapshot, never from a model-provided table or tool response. */
-    block(session: string, scope: GenerationScope, tool: string, args: unknown, ref: string): EvidenceBlock | undefined {
+    block(session: string, scope: GenerationScope, tool: string, args: unknown, ref: string, issued?: unknown): EvidenceBlock | undefined {
         if (tool !== listDatasets.name && tool !== describeDataset.name) return undefined
         scope.assertScopeCurrent()
         const warning = scope.warnings.join(" ") || undefined
@@ -154,15 +154,23 @@ export class AssistantEvidence {
         if (!input.success) throw aiFailure("ai_invalid_tool_call")
         const result = describeDataset.execute(input.data, { getDataset })
         if (!result.ok) throw aiFailure("ai_source_scope_changed")
-        const { sourceId, name, columns, primaryKey, relations, nextCursor, nextRelationCursor } = result.data
+        const { sourceId, name, primaryKey } = result.data
+        // A reduced tool budget can shorten either stream. Rebuild all content
+        // from this scope and use only the issued counts to bound the evidence.
+        const columns = result.data.columns.slice(0, issued && typeof issued === "object" &&
+            "columns" in issued && Array.isArray(issued.columns) ? issued.columns.length : undefined)
+        const relations = result.data.relations.slice(0, issued && typeof issued === "object" &&
+            "relations" in issued && Array.isArray(issued.relations) ? issued.relations.length : undefined)
+        const more = result.data.nextCursor !== null || result.data.nextRelationCursor !== null ||
+            columns.length < result.data.columns.length || relations.length < result.data.relations.length
         const api = !!getDataset(sourceId, name)?.api
         // The two cursors advance independently. Pin an exhausted stream at its end so it cannot restart.
-        const nextPage = nextCursor === null && nextRelationCursor === null ? undefined : pageRef({
+        const nextPage = !more ? undefined : pageRef({
             tool,
             args: {
                 ...input.data,
-                cursor: nextCursor ?? (input.data.cursor ?? 0) + columns.length,
-                relationCursor: nextRelationCursor ?? (input.data.relationCursor ?? 0) + relations.length,
+                cursor: (input.data.cursor ?? 0) + columns.length,
+                relationCursor: (input.data.relationCursor ?? 0) + relations.length,
             },
         })
         const rows = columns.map((column) => {

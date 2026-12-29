@@ -3,7 +3,7 @@ import type { z } from "zod"
 import type { interactiveDocument } from "../workspace.js"
 import type { WorkspaceQuery } from "../workspace-query.js"
 import { supportsWorkspaceControl } from "../../workspace-controls.js"
-import { transformAllowed, transformLimits } from "../browser-transform.js"
+import { transformAllowed } from "../browser-transform.js"
 
 type Block = Exclude<z.infer<typeof interactiveDocument>["components"][number], { type: "placeholder" }>
 
@@ -33,9 +33,9 @@ export function validateTransforms(component: Block, query: WorkspaceQuery, path
     if (!("transforms" in component) || !component.transforms) return
     const targets = new Set<string>()
     for (const binding of component.transforms) {
-        if (transformIds.has(binding.id) || transformIds.size >= transformLimits.sources || targets.has(binding.target)
+        if (transformIds.has(binding.id) || targets.has(binding.target)
             || !transformAllowed(component, query, binding)) {
-            context.addIssue({ code: "custom", path: [...path, "transforms"], message: "脚本与当前组件字段或显示规则不匹配。" })
+            context.addIssue({ code: "custom", path: [...path, "transforms"], message: "脚本与当前组件字段或绑定不匹配。" })
             break
         }
         targets.add(binding.target)

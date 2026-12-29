@@ -16,8 +16,8 @@ function base() {
     const document = workspaceDocumentSchema.parse({
         version: 2, title: "客户资料", queries: [query], components: [{
             type: "table", id: "customers", title: "客户", queryId: "q",
-            columns: [{ field: "id", hidden: true }, { field: "status", format: "badge", group: "跟进" },
-                { field: "owner", order: 0, label: "负责人", group: "跟进" }, { field: "total", format: "currency" }],
+            columns: [{ field: "id", hidden: true }, { field: "status", group: "跟进" },
+                { field: "owner", order: 0, label: "负责人", group: "跟进" }, { field: "total", align: "right" }],
             form: { keyField: "id", operations: ["update"], updateEntry: "row", fields: [{ field: "owner" }] },
         }],
     })
@@ -42,7 +42,8 @@ test("record layout editor distinguishes inherited groups from intentional omiss
     const grouped = configuredView({ ...card, custom: true, sections: [{ title: " 联系 ", columns: 2, fields: ["owner"] }] })
     assert.equal(grouped?.sections?.[0]?.title, "联系")
     assert.deepEqual(inspectLayout(table, grouped, visible).blocked, [])
-    const masked = { ...table, columns: [{ field: "owner", format: "maskedPhone" as const }] }
+    const masked = { ...table, transforms: [{ id: "own", target: "owner", output: "text", version: 1, kind: "browser-js",
+        scope: "value", digest: "a".repeat(43), bindingFingerprint: "b".repeat(43) } as const] }
     assert.deepEqual(inspectLayout(masked, grouped, visible).blocked, ["owner"])
 })
 
@@ -55,7 +56,7 @@ test("the confirmation explains when the new layout prevents editing an individu
     assert.doesNotMatch(recordLayoutChanges(document, visible).join(), /预填/)
 })
 
-test("switching between cards, list and table preserves the original query, formats, groups and record actions", () => {
+test("switching between cards, list and table preserves the original query, groups and record actions", () => {
     const { document, query, table } = base()
     const view: RecordLayout = {
         kind: "cards", titleField: "name", subtitleField: "owner", emphasis: ["total", "status"], sections: [],

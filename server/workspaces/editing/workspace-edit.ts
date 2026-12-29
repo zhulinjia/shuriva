@@ -16,19 +16,14 @@ function normalizePlacement(operations: WorkspaceOperation[], visible?: Workspac
     }
 }
 
-// Placement controls order only. A batch using an already-authorized query
-// replays against the visible document. Existing components remain read-only.
-function placeSharedViews(current: WorkspaceDocument, operations: WorkspaceOperation[], placement: "start" | "end") {
-    const first = current.components.find(occupiesCell)?.id
-    const added = new Set<string>()
-    for (const op of operations) {
-        if (op.type === "query.add") continue
-        if (op.type === "layout.update" && added.has(op.componentId)) continue
-        if (op.type !== "component.add" || (op.beforeId && !added.has(op.beforeId))) return false
-        if (!op.beforeId && first && placement === "start") op.beforeId = first
-        added.add(op.component.id)
-    }
-    return true
+// Only self-contained additions need an isolated ID namespace. Placement does
+// not narrow the set of edits authorized on a fully visible document.
+function independentInsertion(operations: WorkspaceOperation[]) {
+    const queries = new Set(operations.flatMap(op => op.type === "query.add" ? [op.query.id] : []))
+    const added = new Set(operations.flatMap(op => op.type === "component.add" ? [op.component.id] : []))
+    return operations.every(op => op.type === "query.add" ||
+        (op.type === "component.add" && queries.has(op.component.queryId)) ||
+        (op.type === "layout.update" && added.has(op.componentId)))
 }
 
 // Matching page filters are references to the visible table. An isolated
@@ -48,7 +43,7 @@ function blocked(reason: string) {
 }
 
 function replay(base: WorkspaceDocument, target: EditTarget, placement?: "start" | "end") {
-    const result = replayOperations(base, target.operations)
+    const result = replayOperations(base, target.operations, target.placement)
     if ("issue" in result) return result
     return { ...result, target, insertion: placement && { base, placement } }
 }
@@ -69,24 +64,16 @@ export function reviewWorkspaceEdit(current: WorkspaceDocument | null, output: u
         (op.type === "component.update" && Object.keys(op.changes).every(key => key === "title" || key === "columns")))) {
         return replay(current, target)
     }
-    if (restricted || placement) {
-        if (!operations.every((op) => op.type === "query.add" || op.type === "component.add" || op.type === "layout.update")) {
-            return blocked(restricted ? "本次只能调整已选组件的标题和列设置，或单独添加新内容。" : "指定新增位置时不能同时修改已有组件。")
-        }
-        if (!restricted && current && placement) {
-            const local = new Set(operations.flatMap((op) => op.type === "query.add" ? [op.query.id] : []))
-            if (operations.some((op) => op.type === "component.add" && !local.has(op.component.queryId)) ||
-                sharesTableFilters(current, operations, plan)) {
-                if (!placeSharedViews(current, operations, placement)) return blocked("指定新增位置时只能调整本次新增组件的布局。")
-                return replay(current, target)
-            }
-        }
+    if (restricted && !independentInsertion(operations)) {
+        return blocked("本次只能调整已选组件的标题和列设置，或单独添加新内容。")
+    }
+    if (restricted || (placement && current && independentInsertion(operations) && !sharesTableFilters(current, operations, plan))) {
         // Resolve every reference inside the batch, never against a hidden component.
         const base: WorkspaceDocument = { version: WORKSPACE_DOCUMENT_VERSION, title: "新增内容", description: "", queries: [], components: [] }
         return replay(base, target, placement ?? "end")
     }
     if (!current) return blocked("当前没有可编辑的工作台，请先打开要修改的工作台。")
-    return replay(current, target)
+    return replay(current, { ...target, placement })
 }
 
 export function prepareWorkspaceEdit(current: WorkspaceDocument | null, output: unknown, restricted = false, plan?: EditPlan) {

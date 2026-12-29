@@ -5,6 +5,7 @@ import { chartSchema } from "../../../shared/schemas/workspace-blocks/chart.js"
 import { recordLayoutSchema, recordViewSchema } from "../../../shared/schemas/workspace-blocks/record-view.js"
 import { proposalColumnsSchema } from "../../../shared/schemas/workspace-blocks/table.js"
 import { querySchema } from "../../../shared/schemas/workspace.js"
+import { identifier } from "../../../shared/schemas/workspace-query.js"
 
 export const listDatasetsInputSchema = z
     .object({
@@ -18,6 +19,9 @@ export const describeDatasetInputSchema = z
     .object({
         sourceId: uuidSchema,
         tableName: z.string().min(1).max(255),
+        field: identifier.optional().describe("精确字段名"),
+        search: z.string().trim().min(1).max(120).optional().describe("字段名或授权说明"),
+        compact: z.boolean().optional().describe("只看字段名和类型"),
         relationCursor: z.number().int().min(0).optional().describe("nextRelationCursor"),
         cursor: z.number().int().min(0).max(10_000).optional().describe("nextCursor"),
     })
@@ -35,7 +39,17 @@ export function datasetParameters(schema: z.ZodObject, defaults: { sourceId?: st
 }
 
 export const replanSchema = z.strictObject({})
-export const workspaceDescriptionSchema = z.strictObject({ queryId: querySchema.shape.id.optional() })
+export const workspaceDescriptionSchema = z.strictObject({
+    queryId: querySchema.shape.id.optional(),
+    catalog: z.enum(["inspection", "transform"]).optional(),
+    componentId: identifier.optional(),
+    field: identifier.optional(),
+    cursor: z.int().min(0).optional(),
+}).refine(input => input.catalog ? input.queryId === undefined :
+    input.componentId === undefined && input.field === undefined && input.cursor === undefined, {
+    path: ["catalog"], message: "按组件、字段或游标查目标须指定 catalog，不能与 queryId 同用。",
+})
+export type WorkspaceDescription = z.infer<typeof workspaceDescriptionSchema>
 export const listApiActionsInputSchema = z.strictObject({
     sourceId: uuidSchema.optional(),
     search: z.string().trim().min(1).max(120).optional(),
@@ -55,7 +69,7 @@ const parameterHelp = "只读查询的 :name 对应值。键名遵循 " + shape.
 export const sqlReadInputSchema = z.strictObject({
     id: shape.id, datasourceId: shape.datasourceId, parameters: shape.parameters.describe(parameterHelp), timeAxis: shape.timeAxis,
     limit: shape.limit, inputs: shape.inputs.describe("可选。只填需要在查询前筛选的主表原始列名。筛选 SQL 输出时省略，不能填输出别名。"),
-    sql: z.string().trim().min(1).max(8192).describe("目标数据库原生只读 SQL。输出列名唯一，值参数用 :name。"),
+    sql: shape.sql.unwrap().describe("目标数据库原生只读 SQL。输出列名唯一，值参数用 :name。"),
 })
 
 export const apiReadInputSchema = z.strictObject({ id: shape.id, datasourceId: shape.datasourceId, table: shape.table, fields: shape.fields, limit: shape.limit })

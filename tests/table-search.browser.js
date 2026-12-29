@@ -9,9 +9,7 @@ export default async function tableSearch(page, origin) {
     const columns = [
         { field: "id", label: "编号", hidden: true },
         { field: "name", label: "姓名" },
-        { field: "status", label: "状态", format: "dictionary", dictionary: [
-            { value: "new", label: "新增" }, { value: "done", label: "完成" },
-        ] },
+        { field: "status", label: "状态" },
     ]
     const saved = await page.request.post(origin + "/api/workspaces", {
         headers,
@@ -110,7 +108,7 @@ export default async function tableSearch(page, origin) {
     await dialog.getByRole("alert").waitFor()
     await dialog.getByLabel("筛选字段").selectOption("status")
     await dialog.getByLabel("筛选方式").selectOption("in")
-    await dialog.getByRole("checkbox", { name: "完成" }).click()
+    await dialog.getByLabel("多个筛选值").fill("done")
     await button("添加条件组").click()
     await dialog.getByLabel("条件组之间").selectOption("or")
     await dialog.getByLabel("筛选字段").last().selectOption("name")
@@ -133,7 +131,7 @@ export default async function tableSearch(page, origin) {
     await cell("Beta").waitFor()
     assert.deepEqual(reads.at(-1).table.where, filters)
     assert.equal(reads.at(-1).table.search, undefined)
-    await button("移除 状态 属于 完成").click()
+    await button("移除 状态 属于 done").click()
     await cell("Gamma").waitFor()
     await button("移除 姓名 包含 Gamma").click()
     await cell("Alpha").waitFor()

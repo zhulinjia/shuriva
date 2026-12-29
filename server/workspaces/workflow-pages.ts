@@ -1,3 +1,4 @@
+import { exportOperation, refundOperation } from "../../shared/action-operations.js"
 import { createHash } from "node:crypto"
 import { exportColumns } from "../datasources/access-policy.js"
 import { workflowPageParamsSchema, type ExportRequest } from "../../shared/schemas/workflow.js"
@@ -42,7 +43,7 @@ export class WorkflowPages {
         const access = metadata.preferences.access
         const { grant, source, stamp } = this.policy.authorize(query, binding, access)
         const allowed = "columns" in grant ? exportColumns(access, query, grant.columns) : []
-        if (operation === "file.export") {
+        if (operation === exportOperation.id) {
             if (!allowed.length) unavailable()
             assertExportProjection(query, source, metadata.tables, access)
         }
@@ -65,7 +66,7 @@ export class WorkflowPages {
     }
 
     readonly refundRow: RefundReader = async (location, input, caller, purpose) => {
-        const { grant, source, query, rows, signature, assertCurrent } = await this.read("refund.request", location, input, caller, { key: input.key, purpose })
+        const { grant, source, query, rows, signature, assertCurrent } = await this.read(refundOperation.id, location, input, caller, { key: input.key, purpose })
         if (!("keyField" in grant)) unavailable()
         const matched = rows.filter((row) => cell(row, grant.keyField) === input.key)
         if (matched.length !== 1) unavailable()
@@ -77,7 +78,7 @@ export class WorkflowPages {
     }
 
     readonly exportPage: PageReader = async (location, input, caller) => {
-        const { source, query, rows, signature, allowed: columns } = await this.read("file.export", location, input, caller)
+        const { source, query, rows, signature, allowed: columns } = await this.read(exportOperation.id, location, input, caller)
         return {
             sourceId: source.id, sourceName: source.name, table: query.table, columns, stamp: signature,
             snapshot: input.selection && createHash("sha256").update(exportPageBytes(query.fields, rows)).digest("hex"),

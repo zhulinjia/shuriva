@@ -1,3 +1,5 @@
+import { scriptProposals } from "../fixtures/script-proposals.js"
+import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL } from "../../shared/schemas/browser-transform.js"
 import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
@@ -31,6 +33,13 @@ test("an unavailable HTTP source does not interrupt sibling database components 
 })
 
 test("REST components preserve binding provenance on draft, saved and historic reads; never enter SQL", async t => {
+    const propose = scriptProposals(t)
+    const prior = process.env.SHURIVA_BROWSER_TRANSFORMS
+    process.env.SHURIVA_BROWSER_TRANSFORMS = "1"
+    t.after(() => {
+        if (prior === undefined) delete process.env.SHURIVA_BROWSER_TRANSFORMS
+        else process.env.SHURIVA_BROWSER_TRANSFORMS = prior
+    })
     const { source, save, headers, app, calls } = await apiFixture(t, () => ({
         items: [{ profile: { name: "checked" }, quantity: 2, extra: "not projected" }],
     }))
@@ -44,7 +53,8 @@ test("REST components preserve binding provenance on draft, saved and historic r
         { type: "detail", title: "详情", queryId: "q", id: "detail" },
         { type: "chart", chartType: "bar", title: "数量图", xField: "name", yField: "quantity", queryId: "q", id: "chart" },
     ] }
-    const post = (url: string, payload: object) => app.inject({ url: "/api/workspaces" + url, method: "POST", headers, payload })
+    const post = (url: string, payload: object) => app.inject({ url: "/api/workspaces" + url, method: "POST",
+        headers: { ...headers, [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL }, payload })
     const read = (scope: object, componentId = "list", automatic = false, inputs = {}) =>
         post("/api/read", { scope, componentId, automatic, params: { inputs } })
     const draft = { kind: "draft", document: doc }
@@ -69,6 +79,16 @@ test("REST components preserve binding provenance on draft, saved and historic r
             assert.equal(response.statusCode, 200, response.body)
             assert.deepEqual(response.json().rows, [{ name: "checked", quantity: 2 }])
             assert.doesNotMatch(response.body, /not projected/)
+            if (scope === existing && id === "list") {
+                const candidate = { componentId: id, spec: { version: 1, kind: "browser-js", target: "name", output: "text", scope: "value" },
+                    source: "v => v.toUpperCase()" } as const
+                const proposalRef = propose(candidate, saved.json().document, w)
+                const before: number = calls.length
+                const trial = await post("/transforms/trial", { ...candidate, proposalRef, confirmed: true, read: response.json().transformRead })
+                assert.equal(trial.statusCode, 200, trial.body)
+                assert.deepEqual(trial.json().fields, ["name"])
+                assert.equal(calls.length, before)
+            }
         }
     }
     const updated = await app.inject({ method: "PUT", url: "/api/workspaces/" + w.id, headers,

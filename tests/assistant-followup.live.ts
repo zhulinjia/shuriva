@@ -12,6 +12,8 @@ import { readConfiguration } from "../server/ai/config-store.js"
 import { selectConfig } from "../server/ai/settings-policy.js"
 import { ConfiguredWorkspaceModel } from "../server/ai/provider.js"
 import { WorkspaceAssistant } from "../server/ai/service.js"
+import { TransformTickets } from "../server/ai/transform-tickets.js"
+import type { TransformProposal } from "../shared/schemas/transform-access.js"
 import { DialogueReferences } from "../server/ai/dialogue-references.js"
 import { defaultAssistantLimits } from "../server/ai/assistant-limits.js"
 import type { WorkspaceModel } from "../server/ai/workspace-model.js"
@@ -90,19 +92,21 @@ async function main() {
             ],
         }),
     )
+    const tickets = new TransformTickets()
+    resources.defer(() => tickets.dispose())
     const request: WorkspaceModel["request"] = async (context, options) => {
         if (scenario === "followup" && stage === "format") {
-            // Rebuild the saved editor and sealed dialogue without paying for the setup turn.
-            return toolCall("plan_workspace", {
-                delivery: { goal: "edit", requirements: [{ id: "t1", requirement: "格式化创建时间", proof: "column" }] },
-                actions: [
-                    { kind: "formatField", targetId: "list", role: "column", field: "created_at", display: { format: "datetimeMinute" } },
-                ],
-                targets: [{ taskId: "t1", kind: "column", componentId: "list", field: "created_at", check: "display", intent: "changed" }],
+            // Build the initial unconfirmed proposal locally. No user approval or saved binding is simulated.
+            const prompt = context as { purpose: string; transformTargets: { fields: { name: string; ref: string }[] }[] }
+            if (prompt.purpose === "write_transform") {
+                return toolCall("write_transform", { source: "input => input == null ? null : String(input).slice(0,16)" })
+            }
+            const targetRef = prompt.transformTargets[0]!.fields.find(f => f.name === "created_at")!.ref
+            return toolCall("plan_transform", {
+                delivery: { goal: "edit", requirements: [{ id: "t1", requirement: "格式化创建时间" }] },
+                targetRef, scope: "value", output: "text", requirement: "创建时间保留到分钟",
             })
         }
-        if (stage === "followup" && options.deferReadDelivery)
-            assert.partialDeepStrictEqual(context, { lastSavedEdit: [{ id: "list", fields: ["created_at"] }] })
         if (stage === "explain" && options.finishMode !== "explanation") {
             // Emulate only the bad calls. The final explanation is real.
             return { kind: "metadata", calls: [toolCall("describe_workspace", {}), toolCall("inspect_field", { targetRef: "synthetic" })] }
@@ -124,7 +128,7 @@ async function main() {
     }
     const assistant = new WorkspaceAssistant(app.sources, () => ({ request, planEdit: request, modelId: live.modelId }), {
         limits: { ...defaultAssistantLimits, modelRequests: 5 },
-        dialogues: new DialogueReferences(),
+        dialogues: new DialogueReferences(), transformTickets: tickets,
         assertSavedEditor(editor) {
             app.workspaces.assertRevision(editor.workspaceId, editor.revision)
             return app.workspaces.requireWorkspace(editor.workspaceId).document
@@ -150,7 +154,9 @@ async function main() {
         let bytes = 0,
             tokens = 0
         const start = calls
+        let proposal: TransformProposal | undefined
         const result = await assistant.turn(input, {
+            transformProtocol: true, onProposal(value) { proposal = value },
             session,
             assertCurrent() {},
             onDialogue(ref) {
@@ -177,31 +183,32 @@ async function main() {
         if (draft?.mode === "edit") saved = await app.workspaces.update(saved.id, saved.revision, draft.document)
         const component = saved.document.components.find((c) => c.id === "list")
         const table = component?.type === "table" ? component : undefined
-        const date = table?.columns?.find((c) => c.field === "created_at")
         const renamed = table?.columns?.some((c) => c.field === "units" && c.label === "库存件数")
         const question = result.find((b) => b.kind === "question")
         const answer = result.find((b) => b.kind === "text")
         console.log(
             JSON.stringify({
                 ...summary,
-                format: date?.format,
-                zone: date?.timeZone,
+                proposal: proposal?.candidate.spec.target,
                 renamed,
                 question: question?.text.slice(0, 160),
                 answer: answer?.text.slice(0, 220),
                 blocked: answer?.blocked,
             }),
         )
-        if (name === "followup" && !draft && !question) {
+        if (name === "followup" && !proposal && !question) {
             process.exitCode = 1
             return
         }
         if (name === "format" && scenario === "followup") assert.equal(calls, start)
         else assert.ok(calls > start)
-        assert.ok(draft?.mode === "edit" || (name === "followup" && question && !question.blocked))
-        if (name === "format") assert.ok(date?.format?.startsWith("date"))
-        if (name === "followup" && draft) assert.equal(date?.timeZone, "local")
-        if (name === "rename") assert.ok(renamed)
+        if (name === "rename") assert.ok(draft?.mode === "edit" && renamed)
+        else if (name === "format" || !question) {
+            assert.equal(draft, undefined)
+            assert.equal(proposal?.candidate.componentId, "list")
+            assert.equal(proposal?.candidate.spec.target, "created_at")
+            assert.ok(proposal?.candidate.source)
+        } else assert.ok(!question.blocked)
     }
     if (scenario === "all" || scenario === "explain") await turn("explain", "请更新显示设置。")
     if (scenario !== "explain") {

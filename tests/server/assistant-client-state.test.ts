@@ -2,10 +2,61 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { randomUUID } from "node:crypto"
 import { activeControls, expiredComponent, expiredTable, reloadSubject, retainedScope, selectedTable } from "../../src/app/community/workspaces/assistant-controls.js"
-import { appendEvent, confirmedSources, editorHistory, failedThread, recordExchange, reloadThread, restoredHistory, type AssistantReply, type AssistantThread } from "../../src/app/community/workspaces/creation-history.js"
+import { appendEvent, confirmedSources, editorHistory, failedThread, recordExchange, reloadThread, replyNote, restoredHistory, type AssistantReply, type AssistantThread } from "../../src/app/community/workspaces/creation-history.js"
+import { activityResult, activitySummary } from "../../src/app/community/ai/diagnostic-labels.js"
+import { turnActivity } from "../../server/ai/activity.js"
 import { tabDialoguesSchema, type AssistantBlock } from "../../shared/schemas/assistant-turn.js"
 
 const table = { ref: "locked", label: "流水", fromChoice: true, limited: true }
+
+test("B32 execution counts exclude requests, cache hits and equivalent results are distinct", () => {
+    const tool = "list_workspace_capabilities"
+    const log = turnActivity()
+    log.write({ kind: "model", purpose: "step", action: "call", tool, bytes: 10, observations: 0, elapsedMs: 1 })
+    for (let i = 0; i < 4; i++) log.write({ kind: "tool", tool, code: "ok", elapsedMs: 2 })
+    log.write({ kind: "decision", tool, reason: "reuse", detail: "same_result", cached: false })
+    for (let i = 0; i < 5; i++) log.write({ kind: "decision", tool, reason: i < 4 ? "reuse" : "repeat_read",
+        detail: "same_request", cached: true })
+    assert.equal(activitySummary(log.items), "处理过程 · 查看组件能力（执行 4 次，复用 5 次）")
+    log.write({ kind: "decision", tool: "recall_results", reason: "reuse", detail: "same_request", cached: true })
+    assert.equal(activityResult(log.items.at(-1)!), "取回已读资料")
+    assert.equal(activityResult({ kind: "tool", tool: "validate_query", code: "ok" }), "预检通过，未执行语句")
+    assert.equal(activityResult({ kind: "tool", tool: "propose_workspace", code: "ok" }), "草稿通过校验")
+    for (let i = 0; i < 100; i++) log.write({ kind: "tool", tool, code: "ok", elapsedMs: 1 })
+    assert.match(activitySummary(log.items), /已省略部分步骤，仅统计所示记录/)
+    const unknown = { kind: "tool" as const, tool: "private-name", code: "private-value" }
+    assert.doesNotMatch(activitySummary([unknown]) + activityResult(unknown), /private-/)
+})
+
+test("C41–42 proposal failures, cache hits, successful checks and save acknowledgements are separate", () => {
+    const log = turnActivity()
+    const tool = "propose_workspace"
+    for (let i = 0; i < 6; i++) {
+        log.receipts.submit(tool)
+        if (i < 4) log.write({ kind: "tool", tool, code: "invalid_draft", elapsedMs: 1 })
+        else log.write({ kind: "decision", reason: "reuse", tool, detail: "same_failure", cached: true })
+    }
+    log.write({ kind: "tool", tool: "describe_workspace", code: "ok", elapsedMs: 1 })
+    assert.match(activitySummary(log.items), /生成工作台（执行 4 次，复用失败结果 2 次，草稿未通过校验 4 次）/)
+    assert.deepEqual(log.receipts.submissions, [{ tool, submitted: 6, executed: 4, failed: 4, passed: 0, cached: 2, cachedFailures: 2 }])
+    const blocked = { kind: "text" as const, text: "未完成。", refs: [], blocked: "validation" as const, modelText: true as const }
+    assert.match(replyNote(blocked, false, log.items)!, /已尝试生成草稿，未交付或保存/)
+    log.write({ kind: "tool", tool, code: "ok", system: true, elapsedMs: 1 })
+    assert.match(activitySummary(log.items), /草稿未通过校验 4 次，草稿通过校验 1 次/)
+    assert.match(replyNote(blocked, false, log.items)!, /草稿通过校验，未交付或保存/)
+    assert.doesNotMatch(activitySummary(log.items) + replyNote(blocked, false, log.items), /已保存/)
+    assert.match(replyNote(blocked, false, [{ kind: "tool", tool: "validate_query", code: "ok" }])!, /通过预检，未执行语句/)
+    assert.doesNotMatch(replyNote(blocked, false, [{ kind: "model", tool, code: "call" }])!, /已尝试生成草稿/)
+})
+
+test("B33–34 receipts distinguish the speaker, an unsubmitted change and a delivered partial result", () => {
+    const blocked = { kind: "text" as const, text: "未完成。", refs: [], blocked: "repeat_read" as const }
+    const activity = [{ kind: "tool" as const, tool: "list_workspace_capabilities", code: "ok" }]
+    const explained = { ...blocked, modelText: true as const }
+    assert.equal(replyNote(explained, false, activity), "本轮未完成 · 模型说明 · 未交付草稿或查询方案")
+    assert.equal(replyNote(blocked, false, activity), "本轮未完成 · 系统诊断 · 未交付草稿或查询方案")
+    assert.equal(replyNote(explained, true, activity), "部分交付 · 模型说明")
+})
 
 test("typed answers never replay a question signature, including a private question or one with no choices", () => {
     for (const block of [question, { ...question, options: [] }, { ...question, privateContext: true as const }]) {

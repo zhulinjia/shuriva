@@ -1,16 +1,25 @@
+import { transformLookupSchema, type TransformLookup } from "@shared/schemas/transform-lookup"
 import { identifier } from "@shared/schemas/table-query"
 import { transformLimits as limits, type TransformSpec } from "@shared/schemas/browser-transform"
+import { validTransformValue, type TransformValue } from "@shared/transform-result"
 
 export type InputValue = string | number | boolean | null
+export const workerCapacity = 4
+export const workerStartMs = 3000
+export const workerRunMs = 1000
+export function partitions(rows: number) {
+    return Math.min(Math.max(1, navigator.hardwareConcurrency || 1), workerCapacity, Math.max(1, Math.floor(rows / 40)))
+}
 export type SandboxJob = Pick<TransformSpec, "scope" | "output"> & {
     source: string
     checkOnly: boolean
     inputs: Record<string, InputValue>[]
+    lookup?: { field: string; entries: TransformLookup }
 }
 
 export type EntryError = "entry_missing" | "entry_ambiguous" | "entry_async"
 type Failure = EntryError | "syntax_invalid" | "contract_invalid" | "runtime_error" | "limit" | "unavailable" | "cancelled"
-export type SandboxReply = { ok: true; values: (string | number | null)[] } | { ok: false; code: Failure }
+export type SandboxReply = { ok: true; values: TransformValue[] } | { ok: false; code: Failure }
 
 export const failure = (code: Failure): SandboxReply => ({ ok: false, code })
 
@@ -23,6 +32,14 @@ export function measure(value: unknown, max: number) {
         if (bytes <= max) return bytes
     }
     return Infinity
+}
+
+// Account for JSON quoting, escapes, style fields and the array delimiter.
+// Call only after validating the complete result, never on a guest object.
+export function outputSize(value: TransformValue) {
+    const text = value !== null && typeof value === "object" ? value.text : value
+    if (typeof text === "string" && (text.length > limits.textBytes || /\p{Cs}/u.test(text))) return Infinity
+    return 1 + encoder.encode(JSON.stringify(value)).length
 }
 
 // Validate names once per batch. Every row must have exactly this set of own keys.
@@ -38,7 +55,6 @@ function inputFields(inputs: SandboxJob["inputs"]) {
 }
 
 export function inputSize(inputs: SandboxJob["inputs"]) {
-    if (inputs.length > limits.rows) return Infinity
     if (!inputs.length) return 2
     const fields = inputFields(inputs)
     if (!fields) return Infinity
@@ -60,16 +76,38 @@ export function inputSize(inputs: SandboxJob["inputs"]) {
     return size
 }
 
-export function validJob(job: SandboxJob): boolean {
-    if (!job || typeof job !== "object" || Object.keys(job).length !== 5 ||
+export function validJob(job: SandboxJob, beforePartition = false): boolean {
+    if (!job || typeof job !== "object" || Object.keys(job).length !== (job.lookup ? 6 : 5) ||
         !["source", "scope", "output", "inputs", "checkOnly"].every((key) => Object.hasOwn(job, key))) return false
     if ((job.scope !== "value" && job.scope !== "row" && job.scope !== "page")
         || (job.output !== "number" && job.output !== "text") || typeof job.source !== "string"
-        || !Array.isArray(job.inputs) || job.inputs.length > limits.rows || job.checkOnly !== (job.inputs.length === 0)
+        || !Array.isArray(job.inputs) || (!beforePartition && job.scope !== "page" && job.inputs.length > limits.rows)
+        || job.checkOnly !== (job.inputs.length === 0)
         || Object.keys(job.inputs).length !== job.inputs.length) return false
-    if (job.checkOnly) return true
+    if (job.checkOnly) return !job.lookup
     const fields = inputFields(job.inputs)
+    if (job.lookup && (!Object.hasOwn(job, "lookup") || !fields?.includes(job.lookup.field) ||
+        Object.keys(job.lookup).length !== 2 || !transformLookupSchema.safeParse(job.lookup.entries).success)) return false
     return !!fields && (job.scope !== "value" || fields.length === 1)
+}
+
+// Only independent invocations can be split. A collection must always see
+// the full sequence, including nulls and the original positions.
+export function* workerBatches(job: SandboxJob): Generator<SandboxJob> {
+    if (job.checkOnly || job.scope === "page") {
+        yield job
+        return
+    }
+    for (let start = 0; start < job.inputs.length;) {
+        let width = Math.min(limits.rows, job.inputs.length - start)
+        let inputs = job.inputs.slice(start, start + width)
+        while (width > 1 && inputSize(inputs) > limits.inputBytes) {
+            width = Math.ceil(width / 2)
+            inputs = job.inputs.slice(start, start + width)
+        }
+        yield { ...job, inputs }
+        start += width
+    }
 }
 
 export function validReply(reply: unknown, job: SandboxJob, budget: number = limits.outputBytes): SandboxReply {
@@ -85,10 +123,10 @@ export function validReply(reply: unknown, job: SandboxJob, budget: number = lim
     }
     if (reply.ok !== true || !("values" in reply) || !Array.isArray(reply.values)
         || reply.values.length !== (job.checkOnly ? 0 : job.inputs.length)) return failure("contract_invalid")
-    let bytes = 0
+    let bytes = 1
     for (const item of reply.values) {
-        if (item !== null && typeof item !== (job.output === "text" ? "string" : "number")) return failure("contract_invalid")
-        bytes += 4 + measure(item, limits.textBytes)
+        if (!validTransformValue(item, job.output)) return failure("contract_invalid")
+        bytes += outputSize(item)
         if (bytes > budget) return failure("limit")
     }
     return { ok: true, values: reply.values }

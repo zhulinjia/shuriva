@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { queryOperation } from "../../shared/schemas/workspace-query.js"
-import { matchesPlan } from "../../server/ai/edit-result.js"
+import { matchesTableView } from "../../server/ai/table-chart-view.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { fixturePrepareRead, fixtureSchema, assistantInput, finishDraft, type MockContext, scriptedDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
@@ -72,7 +72,7 @@ async function addChart(fixed = false, settings = {}, chartSettings = {}, shared
     }))
     const [reply] = await assistant.turn(assistantInput({ current: original, datasourceIds: [id],
         instruction: "明细照旧，上面来一张按天统计的折线图" }), turnOptions)
-    return { reply, original, plan }
+    return { reply, original }
 }
 
 test("a new view receives the original SQL definition without automatically inheriting its parameters or dropping control defaults", async () => {
@@ -92,12 +92,18 @@ test("a new view receives the original SQL definition without automatically inhe
     }
 })
 
+function matchesView(before: ReturnType<typeof workspaceDocumentSchema.parse>, result: typeof before) {
+    const source = before.components[0]
+    const chart = result.components.find(c => c.type === "chart")
+    return source?.type === "table" && chart && matchesTableView(source, before.queries[0]!, chart, before, result)
+}
+
 test("a table view keeps its time scope on plain rows and on the same time axis", async () => {
     for (const range of [{ type: "fixed", from: "2025-04-11", to: "2025-04-23" },
         { type: "calendar", unit: "month", startDay: 10, endDay: 30 }]) {
         const period = { field: "started", range }
         for (const shared of [false, true]) {
-            const { reply, original, plan } = await addChart(true, { period }, {}, shared)
+            const { reply, original } = await addChart(true, { period }, {}, shared)
             assert.ok(reply?.kind === "draft")
             const doc = reply.document
             const view = doc.components[0]
@@ -105,9 +111,9 @@ test("a table view keeps its time scope on plain rows and on the same time axis"
             assert.deepEqual(view.period, shared ? period : undefined)
             assert.deepEqual(view.time?.range, shared ? undefined : range)
             assert.deepEqual(doc.components[1], original.components[0])
-            assert.ok(matchesPlan(original, doc, plan))
+            assert.ok(matchesView(original, doc))
             const { period: _period, time: _time, ...widened } = view
-            assert.equal(matchesPlan(original, { ...doc, components: [widened, doc.components[1]!] }, plan), false)
+            assert.equal(matchesView(original, { ...doc, components: [widened, doc.components[1]!] }), false)
             const different = { type: "rolling", unit: "hour", count: 8 }
             const settings = shared ? { period: { field: "started", range: different } } : { time: { range: different } }
             assert.equal((await addChart(false, { period }, settings, shared)).reply?.kind, "question")
@@ -116,16 +122,16 @@ test("a table view keeps its time scope on plain rows and on the same time axis"
 })
 
 test("a grouped chart can be a table view without replacing its list or changing the data scope", async () => {
-    const { reply, original, plan } = await addChart()
+    const { reply, original } = await addChart()
     assert.ok(reply?.kind === "draft")
     const doc = reply.document
     assert.deepEqual(doc.components[1], original.components[0])
     assert.deepEqual(doc.queries.find(q => q.id === "list"), original.queries[0])
-    assert.ok(matchesPlan(original, doc, plan))
+    assert.ok(matchesView(original, doc))
     const query = doc.queries.find(q => q.id === timeline.id)!
     for (const change of [{ datasourceId: randomUUID() }, { table: "another" }]) {
         const altered = workspaceDocumentSchema.parse({ ...doc, queries: [original.queries[0], { ...query, ...change }] })
-        assert.equal(matchesPlan(original, altered, plan), false)
+        assert.equal(matchesView(original, altered), false)
     }
-    assert.equal(matchesPlan(original, { ...doc, components: doc.components.toReversed() }, plan), false)
+    assert.equal(matchesView(original, { ...doc, components: doc.components.toReversed() }), true)
 })

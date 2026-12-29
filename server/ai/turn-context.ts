@@ -50,11 +50,10 @@ export function initialDirectory(turn: Turn, prompt: object) {
 
 export function modelContext(input: AssistantTurn, prepared: PreparedScope, continuingEdit: boolean,
     today: string, dialogue: ReturnType<typeof openDialogue>, planBytes: number, onDescribe?: (success: boolean) => void) {
-    const { history, editor, selection, selectedTable, scope, rebind, optionsForModel } = prepared
-    const { protectedDraft, count } = editor
-    const partial = dialogue.pendingDisplay?.partial
+    const { editor, selection, selectedTable, scope, rebind, optionsForModel } = prepared
+    const { protectedDraft } = editor
     const canInsert = !!editor.remainder
-    const display = displayScope(count ? undefined : editor.original, history, input.editor?.document)
+    const display = displayScope(input.editor?.document ?? editor.original)
     const targets = scope.toolSources()
     const [year, month, day] = today.split("-").map(Number)
     const visible = protectedDraft.current
@@ -91,26 +90,28 @@ export function modelContext(input: AssistantTurn, prepared: PreparedScope, cont
         const first = queries[0]
         if (!first || queries.some(q => q.api ||
             q.datasourceId !== first.datasourceId || q.table !== first.table)) return
-        const page = describeDataset.execute({ sourceId: first.datasourceId, tableName: first.table },
-            { getDataset: (id, name) => scope.getDataset(id, name) })
-        onDescribe?.(page.ok)
-        if (!page.ok || page.data.api) return
         const selected = new Set(queries.flatMap(q => q.fields))
-        const columns = page.data.columns.filter(c => selected.has(c.name) && c.description).map(({ name, type, description }) => ({ name, type, description }))
+        const page = describeDataset.execute({ sourceId: first.datasourceId, tableName: first.table }, {
+            getDataset(id, name) {
+                const dataset = scope.getDataset(id, name)
+                return dataset && { ...dataset, columns: dataset.columns.filter(c => selected.has(c.name)) }
+            },
+        })
+        onDescribe?.(page.ok)
+        if (!page.ok || page.data.api || !page.data.complete) return
+        const columns = page.data.columns.filter(c => c.description).map(({ name, type, description }) => ({ name, type, description }))
         if (columns.length && Buffer.byteLength(JSON.stringify(columns)) <= planBytes / 8) return columns
     }
-    const planning = visible && !count && !editor.remainder ? {
+    const planning = visible && !editor.remainder ? {
         ...planningContext(visible, selectedTable || editor.projection ? undefined : input.editor, input.editor?.document, dialogue.verifiedEdit),
         boundColumns: boundColumns(), queries: context.queries,
         componentScope: editor.projection?.context,
         purpose: "edit_plan", calendar: context.calendar, instruction: context.instruction, sources: context.sources, attention: context.attention,
-        displayRules: display.displayRules, displayRulesOmitted: display.displayRulesOmitted,
-        pendingDisplay: partial && { targetId: partial.targetId, field: partial.field, missing: partial.conditions ? "result" : "conditions" },
         question: context.question,
         ...historyContext,
     } : undefined
     const focus = planning?.focus
     if (planning && editor.projection) planning.capabilities = targetCapabilities(editor.projection, planning.capabilities)
     if (planning) fitSubviewContext(planning, focus?.ownerId, planBytes)
-    return { context, planning, displayRefs: display.refs }
+    return { context, planning }
 }

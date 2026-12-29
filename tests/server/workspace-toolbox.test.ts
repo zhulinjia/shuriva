@@ -217,13 +217,17 @@ test("OpenAI toolbox bounds unknown tool calls and preserves the previously save
     const requests: string[] = []
     t.mock.method(globalThis, "fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as ModelRequest
-        const planning = body.tools?.some((tool) => tool.function.name === "plan_workspace")
+        const planning = requests.length === 0
         if (JSON.parse(body.messages[1]!.content).purpose === "explain_failure") {
             requests.push("explain")
             assert.deepEqual(body.tools?.map(tool => tool.function.name), ["finish_turn"])
             assert.doesNotMatch(body.messages[1]!.content, /unregistered_tool|sales_orders|reference_code/)
             return nativeReply(body, toolCall(2, "unregistered_tool", {}))
         }
+        // Planning remains available after the first decision. The model
+        // deliberately changes course and submits an unregistered call.
+        assert.ok(body.tools?.some(tool => tool.function.name === "plan_workspace"))
+        assert.ok(!body.tools?.some(tool => tool.function.name === "unregistered_tool"))
         requests.push(planning ? "plan" : "edit")
         if (planning) return nativeReply(body, toolCall(0, "plan_workspace", { delivery: { goal: "edit", requirements: [{ requirement: "修改订单记录表标题" }] },
             actions: [{ kind: "workspace", aspect: "title" }] }))
@@ -243,7 +247,9 @@ test("a batch of identical metadata reads executes once and subsequent duplicate
     const { sales, assistant } = await scopedSources(t)
     const observed: string[] = []
     let first = true
-    const fetch = t.mock.method(globalThis, "fetch", async () => {
+    let lastBody = ""
+    const fetch = t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+        lastBody = String(init.body)
         const delivery = first ? { goal: "answer", requirements: [{ requirement: "查看订单数据集" }] } : undefined
         first = false
         return completion({
@@ -258,7 +264,12 @@ test("a batch of identical metadata reads executes once and subsequent duplicate
     assert.equal(assertClarification(remaining).blocked, "repeat_read")
 
     assert.deepEqual(observed, ["ok"])
-    assert.equal(fetch.mock.callCount(), 3)
+    assert.equal(fetch.mock.callCount(), 4)
+    const body = JSON.parse(lastBody)
+    const prompt = JSON.parse(body.messages[1].content)
+    assert.partialDeepStrictEqual(prompt, { purpose: "explain_failure", stopped: "repeat_read" })
+    assert.deepEqual(body.tools.map((item: { function: { name: string } }) => item.function.name), ["finish_turn"])
+    assert.doesNotMatch(JSON.stringify(prompt), /results|sample|orders/)
 })
 
 test("a date range draft starts unfiltered and rejects new placeholders and duplicated controls", async (t) => {

@@ -21,12 +21,11 @@ const original = workspaceDocumentSchema.parse({
     components: [{
         id: "t", type: "table", queryId: "q", title: "列表",
         views: [{ name: "private-view", columns: [{ field: "x", order: 0 }], options: { search: { fields: ["x"], value: "private-search" } } }],
-        columns: [{ field: "x", hint: "private-hint", dictionary: [{ value: "private-id", label: "内容" }],
-            rules: [{ when: [{ operator: "eq", value: "private-match" }], color: "green" }] }],
+        columns: [{ field: "x", hint: "private-hint" }],
     }],
 })
 
-test("private view searches and display literals never enter model descriptions or version previews", () => {
+test("private view searches and private column text never enter model descriptions or version previews", () => {
     for (const doc of [describeForModel(original), versionLayout(original).document]) {
         assert.doesNotMatch(JSON.stringify(doc), /private-/)
     }
@@ -35,14 +34,14 @@ test("private view searches and display literals never enter model descriptions 
 
 function rebind(fields = original.queries[0]!.fields) {
     const context = describeForModel(original)
-    // The visible SQL belongs to the authorized definition, unlike private view and formatting values.
+    // The visible SQL belongs to the authorized definition, unlike private view and column text.
     assert.equal(context.queries[0]?.sql, original.queries[0]?.sql)
     assert.doesNotMatch(JSON.stringify(context), /private-/)
     return workspaceDocumentSchema.parse({ ...context, queries: [{ ...original.queries[0], fields,
         sql: "SELECT " + fields.join(", ") + " FROM items" }] })
 }
 
-test("only unchanged bindings retain private views and formatting", () => {
+test("only unchanged bindings retain private views and column text", () => {
     const proposal = rebind()
     retainPrivateColumns(original, proposal)
     assert.equal(losesTableSettings(original, proposal), false)

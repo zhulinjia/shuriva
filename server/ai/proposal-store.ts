@@ -184,9 +184,9 @@ export class ProposalStore {
         return {
             revision: this.#revision, editable: active.editable, submitted: previous,
             ...(active.objects.length && { objects: active.objects }),
-            correction: (active.objects.length ? "优先用 repair_proposal。objects 的 retained 是原样保留的已声明属性，具体值不回显。请核对需求，若这些属性已足够，对每个相应 path 提交 op=keep_declared，勿传 value。若需要补充表达意图或不确定，请完整重提或说明限制。" : "") +
-                (active.editable.length ? "可局部修改 editable 中的属性，也" : "") +
-                "可依据 validation 用 " + active.original.tool + " 完整重提，仍须通过全部检查。可查缺少的资料或用 replan 重新规划。无法完成时用 explanation 说明原因。",
+            correction: (active.objects.length ? "objects 的 retained 是可原样保留的已声明属性，具体值不回显。若满足需求，可用 repair_proposal 对相应 path 提交 op=keep_declared，勿传 value。" : "") +
+                (active.editable.length ? "可局部修改 editable 中的属性。" : "") +
+                "可依据 validation 用 " + active.original.tool + " 完整重提、补查或换用其他可用方案。仍须通过全部检查。无法完成时用 explanation 说明原因。",
         }
     }
 

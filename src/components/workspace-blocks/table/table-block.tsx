@@ -1,4 +1,4 @@
-import { needsTableDisplay, recordLayoutFields, recordVisibleFields } from "@shared/schemas/workspace-blocks/record-view"
+import { recordLayoutFields, recordVisibleFields } from "@shared/schemas/workspace-blocks/record-view"
 import { lazy, Suspense } from "react"
 import { recordPage } from "../records/record-page"
 import { useMemo, useRef, useState, type ReactNode } from "react"
@@ -7,7 +7,7 @@ import { Sheet, SheetClose, SheetContent, SheetHeader, SheetTitle } from "@/comp
 import type { WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import { WorkspaceFilterControls } from "../shared/filter-controls"
-import { tableControlDictionaries } from "../shared/control-values"
+import { tableControlLabels } from "../shared/control-values"
 import { CloseOnEdit } from "../shared/edit-target"
 import { TableQueryContent, type TableResult } from "./table-query-content"
 import { WorkspaceComponentTitle, WorkspaceQueryDescription, WorkspaceReadError } from "../shared/query-content"
@@ -16,8 +16,7 @@ import { WorkspacePagination } from "./table-pagination"
 import { recordKey } from "./record-key"
 import { RowActions, type RelatedRows } from "./table-row-actions"
 import { WorkspaceTable } from "./table-view"
-import { displayPage, tableDecisions } from "./cells/display-page"
-import type { DisplayFormulaTools } from "./columns/display-formula-types"
+import { tableDecisions, type DisplayPage } from "./cells/display-page"
 import { useTableLayout } from "./columns"
 import { applyViewColumns } from "./views"
 import { TableHeaderTools } from "./table-header-tools"
@@ -25,6 +24,7 @@ import { BlockViewport } from "../shared/block-viewport"
 import { usePageSelection } from "./selection/page-selection"
 import type { useTableState } from "./use-table-state"
 
+const rawPage: DisplayPage = new Map()
 const RecordPresentation = lazy(() => import("../records/record-view"))
 
 type RowButton = (row: WorkspaceQueryRow) => ReactNode
@@ -49,7 +49,6 @@ export type TableBlockProps = QueryBlockProps<"table"> & {
     storageKey?: string
     savedRevision?: number
     selectionScope?: { key: string; revision: number }
-    formula?: DisplayFormulaTools
     commitTable?: (component: QueryBlockProps<"table">["component"]) => void
     rowActions?: { keyField?: string; render: (rows: (button?: RowButton) => ReactNode, hideKey: boolean) => ReactNode }
 }
@@ -62,10 +61,9 @@ function useTablePresentation(props: TableBlockProps) {
     if (tableFor !== undefined && tableFor !== viewKey) setTableFor(undefined)
     const asTable = tableFor !== undefined && tableFor === viewKey
     const setAsTable = (enabled: boolean) => setTableFor(enabled ? viewKey : undefined)
-    const fallback = needsTableDisplay(component.recordView, component.transforms)
-    const recordView = !fallback && !asTable ? component.recordView : undefined
+    const recordView = !asTable ? component.recordView : undefined
     const view = state.activeView
-    const { rows, versionDisplay } = result
+    const { rows } = result
     // Only a save of the same page can keep its empty viewport. Switching the parent
     // record or losing access still tears down the old table immediately.
     const pageKey = JSON.stringify(props.displayed)
@@ -92,12 +90,8 @@ function useTablePresentation(props: TableBlockProps) {
             setViewport({ storageKey, revision: savedRevision, pageKey, defaultHidden })
         }
     } else if (viewport && !keepViewport) setViewport(undefined)
-    const history = result.versionDisplay !== undefined
-    // Local visibility must not change how much budget is available to another column.
-    const page = useMemo(() => displayPage(layout.columns, rows, versionDisplay, query.fields),
-        [layout.columns, rows, versionDisplay, query.fields])
-    // Script output is time limited. Recheck its lease independently of the display plan.
-    const decisions = component.transforms?.length ? tableDecisions(page, component, result) : page
+    const history = !!result.history
+    const decisions = component.transforms?.length ? tableDecisions(component, result) : rawPage
     const copyReady = !history && result.status === "ready" && !result.pending && !result.retained
     const custom = recordView?.kind === "cards" || recordView?.kind === "list"
     const displayedColumns = useMemo(() => {
@@ -105,23 +99,17 @@ function useTablePresentation(props: TableBlockProps) {
         const byField = new Map(layout.visible.map(column => [column.field, column]))
         return recordVisibleFields(recordView, [...byField.keys()]).map(field => byField.get(field)!)
     }, [custom, recordView, layout.visible])
-    // Copy uses displayed values. Editing and export use raw data, so avoid prefilling or
-    // preselecting fields with a configured text replacement, private script or mask.
-    const visibleFields = displayedColumns.filter(column => !custom ||
-        (!column.displayPlan && column.format !== "maskedPhone" && !decisions.has(column.field))).map(column => column.field)
+    // Raw values behind display scripts never prefill an editor or an export.
+    const visibleFields = displayedColumns.filter(column => !decisions.has(column.field)).map(column => column.field)
     // Subsets and collapsed branches must never submit a hidden selection or export unrelated rows.
     const fullPage = !recordView || (["list", "cards", "timeline", "kanban"].includes(recordView.kind) &&
         recordLayoutFields(recordView).every(field => displayedColumns.some(c => c.field === field)))
     const allowPageOrder = !recordView || recordView.kind !== "kanban"
-    // Every batch, highlight and clipboard operation uses the same clock until the next read.
-    const timed = !history && component.columns?.some(column => column.format === "relativeTime" ||
-        column.rules?.some(rule => rule.when.some(({ operator }) => operator === "expired" || operator === "withinDays")))
-    const snapshotAt = timed ? result.updatedAt : undefined
     const selection = usePageSelection({
-        columns: displayedColumns, fields: query.fields, rows: result.rows, decisions, snapshotAt,
+        columns: displayedColumns, fields: query.fields, rows: result.rows, decisions,
     }, copyReady && fullPage, allowPageOrder, fullPage ? props.selectionScope : undefined)
     const orderedPage = fullPage && allowPageOrder
-    return { asTable, setAsTable, fallback, recordView, pageKey, keepViewport, layout, history, decisions, snapshotAt,
+    return { asTable, setAsTable, recordView, pageKey, keepViewport, layout, history, decisions,
         copyReady, fullPage, selection, orderedPage, displayedColumns, visibleFields, custom }
 }
 
@@ -190,7 +178,7 @@ function TablePage({ block, presentation, button, editRow, onDetail }: {
         <RowActions
             row={row}
             component={component}
-            hideKey={history || presentation.custom && !presentation.visibleFields.includes(keyField)}
+            hideKey={history || !presentation.visibleFields.includes(keyField)}
             relatedRows={relatedRows}
             controls={controls}
             detailField={detail?.keyField}
@@ -206,14 +194,13 @@ function TablePage({ block, presentation, button, editRow, onDetail }: {
             {(rows) => !layout.visible.length ? <p className="p-4 text-sm text-muted-foreground">没有显示的列，请在列设置中选择字段。</p> : recordView ? (
                 <Suspense fallback={<p role="status" className="p-4 text-sm">正在打开视图…</p>}>
                     <RecordPresentation view={recordView} retained={result.retained}
-                        page={recordPage(result.rows, query, presentation.displayedColumns, decisions, presentation.snapshotAt)}
+                        page={recordPage(result.rows, query, presentation.displayedColumns, decisions)}
                         partial={offset > 0 || result.hasMore}
                         selection={fullPage && !history ? i => selection.cell(i, selection.checked.has(i)) : undefined}
                         actions={rowAction && (i => rowAction(result.rows[i]!))} />
                 </Suspense>
             ) : (
                 <WorkspaceTable
-
                     fields={query.fields}
                     disabledSorts={result.disabledFields?.sort}
                     columns={component.columns}
@@ -229,7 +216,6 @@ function TablePage({ block, presentation, button, editRow, onDetail }: {
                     busy={result.pending}
                     pageKey={presentation.pageKey}
                     copyReady={copyReady}
-                    snapshotAt={presentation.snapshotAt}
                     orderBy={orderBy ?? query.orderBy}
                     sortOrders={table?.sorts}
                     onSort={state.onSort}
@@ -246,7 +232,7 @@ export function TableBlock(props: TableBlockProps) {
     const { component, query, source, result, state, parent, parentTitle, detail, rowActions } = props
     const { offset = 0, table } = props.displayed
     const presentation = useTablePresentation(props)
-    const { fallback, asTable, setAsTable, fullPage, layout, decisions, selection, copyReady, orderedPage } = presentation
+    const { asTable, setAsTable, fullPage, layout, decisions, selection, copyReady, orderedPage } = presentation
     const detailSelection = useRowDetail(props, orderedPage)
 
     if (component.rowsFrom && !parent) {
@@ -276,19 +262,16 @@ export function TableBlock(props: TableBlockProps) {
         return <BlockViewport kind="表格" title={component.title}>
             {(fullscreen) => <>
                 <TableHeaderTools {...props} page={page} formTools={tools} layout={layout} visible={displayedColumns} decisions={decisions} fullscreen={<>
-                    {!fallback && component.recordView && <Button size="sm" variant="outline" onClick={() => setAsTable(!asTable)}>
+                    {component.recordView && <Button size="sm" variant="outline" onClick={() => setAsTable(!asTable)}>
                         {asTable ? "返回业务视图" : "切换为表格"}
                     </Button>}
                     {fullscreen}
                 </>} />
-                {fallback && <p role="status" className="px-4 py-2 text-caption text-muted-foreground">
-                    分析或层级字段已使用显示脚本，当前以表格展示。移除该字段的脚本后会恢复原视图。
-                </p>}
                 {state.localControls.length > 0 && (
                     <WorkspaceFilterControls controls={state.localControls} applied={state.local} onApply={state.onApply}
-                        filterOptions={result.filterOptions} dictionaries={tableControlDictionaries(component, query, result.filterOptions)} />
+                        filterOptions={result.filterOptions} controlLabels={tableControlLabels(component.controls, query, result.filterOptions, result.rows, decisions)} />
                 )}
-                {rowActions ? rowActions.render(renderRows, custom && !!rowActions.keyField && !visibleFields.includes(rowActions.keyField)) : renderRows()}
+                {rowActions ? rowActions.render(renderRows, !!rowActions.keyField && !visibleFields.includes(rowActions.keyField)) : renderRows()}
                 {copyReady && selection.bar}
                 {(!parent || result.retained || (!result.pending && (result.status === "ready" || result.status === "error"))) && (
                     <WorkspacePagination

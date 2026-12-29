@@ -3,6 +3,7 @@ import type { RegisteredTool } from "../workspace-tools.js"
 import type { WorkspaceToolResult } from "./types.js"
 import { taskProgressPageSchema } from "../schemas/task-progress-page.js"
 import { historyLookupSchema } from "../schemas/workspace-tool-input.js"
+import { bindingIssue } from "./diagnostic.js"
 
 const descriptions = {
     search_conversation: "按 search 原文查找当前可见对话。cursor 从 0 起，可用 nextCursor 翻页。",
@@ -43,7 +44,7 @@ export function page(length: number, cursor: number, offset: number, limit: numb
         if (bytes > limit || offset) {
             if (items.length) break
             const data = segment(item, offset, limit, i + 1 < length)
-            return data ? { ok: true, data } : { ok: false, code: "invalid_input", message: "无法读取此片段，请核对游标和可用容量。" }
+            return data ? { ok: true, data } : bindingIssue(["offset"], "片段位置或容量无效，请按上页 nextCursor 和 nextOffset 续读。", "invalid_page")
         }
         items.push(item)
     }

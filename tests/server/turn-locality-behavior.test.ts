@@ -31,16 +31,16 @@ async function run(request: WorkspaceModel["request"]) {
 }
 
 for (const goal of ["answer", "create"] as const) {
-    test(`explicit replan after a public read ${goal === "create" ? "preserves the workspace goal" : "reopens the answer goal"}`, async () => {
+    test(`explicit replan after a public read preserves the ${goal} declaration and allows revision on submission`, async () => {
         let step = 0
         const blocks = await run(async (context, options) => {
             const decision = await modelDecision(context, options, "native")
             if (++step === 1) return decision.calls([goalRead(goal)])
             if (step === 2) return decision.calls([restart])
             assert.equal(step, 3)
-            assert.equal(options.declareDelivery, goal === "answer")
-            if (goal === "create") assert.partialDeepStrictEqual(context, goalRead(goal).input)
-            else assert.ok(!Object.hasOwn(context as object, "delivery"))
+            assert.equal(options.declareDelivery, false)
+            assert.equal(options.reviseDelivery, true)
+            assert.partialDeepStrictEqual(context, goalRead(goal).input)
             assert.ok(decision.tools.propose_workspace)
             return decision.calls([{ toolName: "finish_turn", input: { blocks: [{ kind: "question", text: "需要哪些信息？" }] } }])
         })

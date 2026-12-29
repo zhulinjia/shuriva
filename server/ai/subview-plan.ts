@@ -1,3 +1,4 @@
+import { unchanged } from "../workspaces/editing/unchanged.js"
 import { randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { canInspect, containingSubview, ownedBlocks, ownedTable, subviewOf } from "../../shared/workspace-subviews.js"
@@ -135,17 +136,17 @@ export function scopedAction(actions: EditPlan["actions"]): Action | ColumnActio
 async function columnPatches(original: WorkspaceDocument, table: Table, fields: string[], action: ColumnAction | Action, names: NameColumns) {
     const patches = new Map(action.columns?.map(column => [column.field, column]))
     if (action.columns?.some(c => !fields.includes(c.field))) return
-    if (action.language === "zh") {
+    if (action.language) {
         // Only an explicit label in this plan can fill a slot. Do not infer
         // the language of output keys or send previous private captions.
         const pending = fields.filter(field => !patches.get(field)?.label)
             .map((field, index) => ({ field, ref: "f" + (index + 1) }))
         if (pending.length) {
             const instruction = taskRequirement(original, action.requirement)
-            if (action.requirement && !instruction) return
-            const prompt = { purpose: table.subview ? "subview_labels" : "table_labels", language: "zh",
+            if (!instruction && (action.requirement || action.language === "custom")) return
+            const prompt = { purpose: table.subview ? "subview_labels" : "table_labels", language: action.language,
                 groups: [{ fields: pending }], ...(instruction && { instruction }) }
-            const resolved = await names(prompt, raw => checkedNames(pending.map(c => c.ref), "zh", raw))
+            const resolved = await names(prompt, raw => checkedNames(pending.map(c => c.ref), raw, true))
             if (!resolved) return
             for (const { field, ref } of pending) patches.set(field, { ...patches.get(field), field, label: resolved.get(ref)! })
         }
@@ -183,7 +184,7 @@ function subviewFields(action: Action, dataset: NonNullable<ReturnType<Generatio
 }
 
 function removeSubview(original: WorkspaceDocument, action: Action, prior?: { id: string; queryId: string }) {
-    if (!prior) return { kind: "text" as const, refs: [], text: "这个组件还没有单独的明细入口。" }
+    if (!prior) return unchanged()
     if (action.fields || action.title || action.mode || action.columns || action.language || action.requirement) return clarify("请确认是移除入口还是修改明细。")
     const parsed = workspaceDocumentSchema.safeParse({
         ...original, queries: original.queries.filter(q => q.id !== prior.queryId),
@@ -235,9 +236,9 @@ export async function planSubview(original: WorkspaceDocument, action: Action, s
         return clarify("部分列不在当前明细字段中。请确认要显示的字段，原列表已保留。")
     }
     const queries = previous ? original.queries.map(q => q.id === query.id ? query : q) : [...original.queries, query]
-    const invalid = clarify("明细列设置与当前字段不匹配，请检查显示格式并至少保留一列。")
+    const invalid = clarify("明细列设置与当前字段不匹配，请检查列布局并至少保留一列。")
     const columns = await columnPatches(full, child, fields, action, nameColumns)
-    if (!columns) return clarify("未能完整生成明细表的中文表头，未保存本轮修改。可重试。")
+    if (!columns) return clarify("未能完整生成明细表的表头，请核对字段和命名要求。本轮修改未保存。")
     if (columns.length && !patchTableColumns({ ...original, queries }, child, columns)) return invalid
     const parsed = workspaceDocumentSchema.safeParse({
         ...original,
@@ -246,8 +247,7 @@ export async function planSubview(original: WorkspaceDocument, action: Action, s
     })
     if (!parsed.success) return action.columns ? invalid : clarify("无法为这个组件单独确定明细范围。请检查分组和查询配置，原有组件已保留。")
     if (isDeepStrictEqual(original, parsed.data)) {
-        return { kind: "text" as const, refs: [], subviewOwnerId: owner.id,
-            text: `「${owner.title}」的明细已按此配置，无需重复保存。接下来可以继续调整这张明细表。` }
+        return unchanged(owner.id, owner.title)
     }
     return parsed.data
 }

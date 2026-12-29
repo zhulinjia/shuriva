@@ -7,6 +7,7 @@ export function applyLocalEnvironment(environment: NodeJS.ProcessEnv, text: stri
     for (const name of [
         "SHURIVA_PRODUCTION", "SHURIVA_ORIGIN", "SHURIVA_SECURE_COOKIE",
         "SHURIVA_AI_ALLOWED_ORIGINS", "SHURIVA_AI_DAILY_REQUESTS", "SHURIVA_AI_DAILY_TOKENS",
+        "SHURIVA_AI_EXTENDED_FIELDS", "SHURIVA_AI_SAMPLE_FIELDS",
         ...Object.values(assistantLimitEnvironment),
     ]) {
         const value = local[name]

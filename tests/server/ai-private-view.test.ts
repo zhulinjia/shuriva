@@ -1,4 +1,6 @@
-import { fitSubviewContext, respectsOwnership } from "../../server/ai/subview-plan.js"
+import { fitSubviewContext, planTableColumns, respectsOwnership } from "../../server/ai/subview-plan.js"
+import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
+import { planOutlineSchema } from "../../server/ai/schemas/tool-outline.js"
 import { PLAN_BYTES } from "../../server/ai/model-budget.js"
 import { recordEdit, refocusSubview, visibleEdits } from "../../shared/recent-edits.js"
 import assert from "node:assert/strict"
@@ -280,11 +282,20 @@ test("compatible split settings commit once, conflicts and cross-target settings
     }
 })
 
+const nameFailure = "字段名称未通过校验，原配置已保留。"
+function explainNames(context: unknown, options: { tools: object; finishMode?: string }) {
+    assert.partialDeepStrictEqual(context, { purpose: "explain_failure" })
+    assert.equal(options.finishMode, "explanation")
+    assert.deepEqual(Object.keys(options.tools), [])
+    assert.doesNotMatch(JSON.stringify(context), /private-|rows_|detail_|local_only|原姓名|targetRef/)
+    return { kind: "finish", blocks: [{ kind: "explanation", text: nameFailure }] }
+}
+
 test("saved focus preserves the specific nested table without exposing private IDs, records or stale targets", async t => {
     const { initial, edit, source, id } = await setup(t)
     const current = draft(await edit(initial, "侧边栏显示注册用户", { ...point, fields: defaults }))
     const { child } = childOf(current, chart.id)
-    child.columns = [{ field: "name", label: "姓名", hint: "private-hint", dictionary: [{ value: "private-row", label: "private-label" }] }]
+    child.columns = [{ field: "name", label: "姓名", hint: "private-hint", group: "private-label" }]
     const recent = recordEdit(initial, { document: current, id, revision: 2 })
     const editor = { workspaceId: id, revision: 2, recent }
     const projected = [[{ id: chart.id, change: "updated", part: "subview" }]]
@@ -324,14 +335,14 @@ test("saved focus preserves the specific nested table without exposing private I
             checks++
             return toolCall("plan_workspace", { actions: [{ kind: "labelFields", scope: "charts", language: "zh" }] })
         },
-        async request() { throw Error("must not fall back to a generic edit") },
+        async request(context, options) { return explainNames(context, options) },
     }), { limits: { ...defaultAssistantLimits, repairs: 1 } })
     const [rejected] = await mistaken.turn(assistantTurnSchema.parse({
         ...input, instruction: "里面的列表数据字段要用中文显示", editor: { ...input.editor, ...editor, kind: "saved" },
     }), turnOptions)
     // One planning call followed by one label attempt and its configured repair.
     assert.equal(checks, 3)
-    assert.equal(rejected?.kind, "question")
+    assert.partialDeepStrictEqual(rejected, { kind: "text", modelText: true, text: nameFailure })
 })
 
 test("opening a new detail view without fields cannot silently expose every authorized field", async t => {
@@ -548,8 +559,8 @@ test("nested column patches survive field changes without modifying the source c
     const start = draft(await edit(initial, "点卡片查看", { ...point, targetId: count.id, fields: defaults }))
     const original = draft(await edit(start, "点折线图", { ...point, fields: defaults }))
     childOf(original, chart.id).child.title = "独立的内表标题"
-    const columns = [{ field: "name", label: "姓名", order: 0 }, { field: "registered", format: "datetimeMinute" }]
-    const formatted = draft(await edit(original, "里面的姓名放第一列，注册时间显示到分钟", { ...point, columns }))
+    const columns = [{ field: "name", label: "姓名", order: 0 }, { field: "registered", label: "注册时间" }]
+    const formatted = draft(await edit(original, "里面的姓名放第一列，注册时间列改标题", { ...point, columns }))
     const resized = draft(await edit(formatted, "姓名列宽180", { ...point, columns: [{ field: "name", width: 180 }] }))
     const { child, query } = childOf(resized, chart.id)
     assert.equal(child.title, "独立的内表标题")
@@ -571,6 +582,52 @@ test("nested column patches survive field changes without modifying the source c
         { columns: defaults.map(field => ({ field, hidden: true })) },
         { columns, remove: true },
     ]) assert.equal((await edit(resized, "修改明细", { ...point, ...changes })).kind, "question")
+})
+
+test("custom headers require a scoped instruction and complete the authorized slots for tables and owned details", async t => {
+    const { initial, edit, source, id } = await setup(t)
+    const current = draft(await edit(initial, "查看当天用户", { ...point, fields: defaults }))
+    const { child } = childOf(current, chart.id)
+    child.columns = [{ field: "name", label: "private-caption", width: 151 }]
+    const requirement = "表头使用法语，保留指定的缩写"
+    for (const nested of [false, true]) {
+        const action = { ...(nested ? point : { kind: "tableColumns", targetId: list.id }), language: "custom",
+            columns: [{ field: "id", label: "ID" }] }
+        assert.equal(editPlanSchema.safeParse({ actions: [action] }).success, false)
+        assert.match(planOutlineSchema.shape.actions.element.description!, new RegExp(action.kind + ".*language\\?=zh\\|custom"))
+        let requests = 0
+        const assistant = new WorkspaceAssistant(source, () => ({
+            async planEdit(input, options) {
+                const prompt = input as { purpose: string; groups: { fields: { field: string; ref: string }[] }[] }
+                if (prompt.purpose === "edit_plan") return toolCall("plan_workspace", { actions: [{ ...action, requirement }] })
+                assert.deepEqual(Object.keys(options.tools), ["name_fields"])
+                assert.partialDeepStrictEqual(prompt, {
+                    purpose: nested ? "subview_labels" : "table_labels", language: "custom", instruction: requirement,
+                })
+                assert.doesNotMatch(JSON.stringify(prompt), /private-|rows_|detail_|local_only|SELECT|datasourceId|queryId/)
+                const fields = prompt.groups[0]!.fields
+                assert.deepEqual(fields.map(f => f.field), nested ? ["name", "status", "registered"] : ["name"])
+                const labels = fields.map(({ ref }, i) => ({ ref, label: ["Nom", "Statut", "Inscription"][i] }))
+                requests++
+                if (nested && requests === 1) return toolCall("name_fields", { labels: labels.slice(1) })
+                if (nested) assert.match(JSON.stringify(prompt), /missing_ref/)
+                return toolCall("name_fields", { labels })
+            },
+            async request() { assert.fail("naming cannot use a general workspace request") },
+        }))
+        const result = assertDraft(await assistant.turn(assistantInput({ current, instruction: requirement, datasourceIds: [id] }), turnOptions))
+        assert.equal(requests, nested ? 2 : 1)
+        const target = result.components.find(c => c.id === (nested ? child.id : list.id))
+        assert.ok(target?.type === "table")
+        assert.deepEqual(Object.fromEntries(target.columns!.map(c => [c.field, c.label])), nested
+            ? { id: "ID", name: "Nom", status: "Statut", registered: "Inscription" } : { id: "ID", name: "Nom" })
+        if (nested) assert.equal(target.columns!.find(c => c.field === "name")?.width, 151)
+        assert.deepEqual(result.queries, current.queries)
+        assert.deepEqual(result.components.filter(c => c.id !== target.id), current.components.filter(c => c.id !== target.id))
+    }
+    assert.equal(await planTableColumns(current, {
+        kind: "tableColumns", targetId: list.id, language: "custom", requirement: "引用 private-filter 命名",
+    }, async () => assert.fail("private filter must not reach name_fields")), undefined)
 })
 
 test("Chinese headers use only private output keys, reject incomplete batches and preserve other settings", async t => {
@@ -595,13 +652,19 @@ test("Chinese headers use only private output keys, reject incomplete batches an
                 const labels = fields.map(({ ref }, i) => ({ ref, label: ["编号", "姓名", "状态", "注册时间"][i] }))
                 return toolCall("name_fields", { labels: valid ? labels : labels.slice(1) })
             },
-            async request() { throw Error("unexpected generic proposal") },
+            async request(context, options) {
+                assert.equal(valid, false)
+                return explainNames(context, options)
+            },
         }), { limits: { ...defaultAssistantLimits, repairs: 1 } })
         const input = assistantInput({ current, instruction: "里面的列表数据字段要用中文显示", datasourceIds: [id] })
         const [block] = await assistant.turn(input, turnOptions)
         assert.equal(requests, valid ? 1 : 2)
         assert.deepEqual(current, before)
-        if (!valid) { assert.equal(block?.kind, "question"); continue }
+        if (!valid) {
+            assert.partialDeepStrictEqual(block, { kind: "text", modelText: true, text: nameFailure })
+            continue
+        }
         const result = draft(block!)
         const translated = childOf(result, chart.id).child
         assert.deepEqual(translated.columns?.map(c => c.label), ["姓名", "编号", "状态", "注册时间"])

@@ -76,7 +76,7 @@ export function verifyEvidence(
         if (count) {
             const binding = getWorkspaceComponentBinding(document, count.component.id)
             if (observed.has(binding.query.id)) validateWorkspaceComponentBinding(binding, known)
-        } else validateWorkspaceBindings(document, known, observed, "draft", index => { failed = index })
+        } else validateWorkspaceBindings(document, known, observed, index => { failed = index })
     } catch {
         // Only after the complete plan has passed the authorized schema.
         // Never infer a source, choose another field or expand a hidden binding.

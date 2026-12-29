@@ -4,7 +4,6 @@ import { preflightEdit } from "../../server/workspaces/editing/edit-preflight.js
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { matchesPlan } from "../../server/ai/edit-result.js"
 import type { EditPlan } from "../../server/workspaces/editing/schemas/edit-plan.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { changedBindingQueries } from "../../server/workspaces/bindings.js"
@@ -34,7 +33,7 @@ const workspace = (components: object[]) => workspaceDocumentSchema.parse({
 })
 const panel = { id: "billing", mode: "group", title: "支付", text: "仅限已付款", tab: "概览" }
 const update = (componentId: string, panel: object | null) => ({ type: "component.update", componentId, changes: { panel } })
-const plan = (...ids: string[]): EditPlan => ({ actions: ids.map(targetId => ({ kind: "update", aspect: "presentation", targetId })) })
+
 
 test("panel membership and removal are replayable presentation edits with stable bindings and visible history", () => {
     const before = workspace([list, card("total"), card("other")])
@@ -42,20 +41,18 @@ test("panel membership and removal are replayable presentation edits with stable
     assert.ok(result?.target.type === "structure")
     const grouped = workspaceDocumentSchema.parse(result.document)
     assert.ok(matchesEdit(before, grouped, result.target))
-    assert.ok(matchesPlan(before, grouped, plan("list", "total")))
-    assert.ok(!matchesPlan(before, grouped, plan("list")))
     assert.deepEqual(grouped.queries, before.queries)
     assert.deepEqual(changedBindingQueries(grouped, before), new Set())
     assert.match(describeVersionChanges(before, grouped).join(" "), /分组/)
     const forged = structuredClone(grouped)
     forged.queries[0]!.parameters = { p0: "cancelled" }
-    assert.ok(!matchesPlan(before, forged, plan("list", "total")))
+    assert.ok(!matchesEdit(before, forged, result.target))
     assert.deepEqual(changedBindingQueries(forged, before), new Set([query.id]))
 
     const move = prepareWorkspaceEdit(grouped, { operations: [update("list", null)] })
     assert.ok(move)
     const moved = workspaceDocumentSchema.parse(move.document)
-    assert.ok(matchesPlan(grouped, moved, plan("list")))
+    assert.ok(matchesEdit(grouped, moved, move.target))
     assert.deepEqual(moved.components[0], before.components[0])
     assert.deepEqual(moved.components[1], grouped.components[1])
     assert.deepEqual(changedBindingQueries(moved, grouped), new Set())
@@ -98,12 +95,11 @@ test("one edit can change record presentation, form and page filter together, wi
     const updated = prepareWorkspaceEdit(before, { operations: [{ type: "component.update", componentId: "list", changes }] })
     assert.ok(updated)
     const result = workspaceDocumentSchema.parse(updated.document)
-    assert.ok(matchesPlan(before, result, actions))
-    assert.ok(!matchesPlan(before, result, { actions: actions.actions.slice(0, 2) }))
+    assert.ok(matchesEdit(before, result, updated.target))
     const partial = workspace([{ ...list, ...changes, form: undefined }])
-    assert.ok(!matchesPlan(before, partial, actions))
+    assert.ok(!matchesEdit(before, partial, updated.target))
     result.queries[0]!.parameters = { p0: "cancelled" }
-    assert.ok(!matchesPlan(before, result, actions))
+    assert.ok(!matchesEdit(before, result, updated.target))
 })
 
 test("layout moves whole panels and tabs at boundaries and never interleaves groups", () => {
@@ -123,5 +119,5 @@ test("assistant placement cannot silently split a panel without a visible change
     const before = workspace([{ ...list, panel }, { ...card("a"), panel }, card("b")])
     const after = workspace([{ ...list, panel }, card("b"), { ...card("a"), panel }])
     assert.equal(compilePresentation(before, { actions: [{ kind: "place", targetId: "a", position: "end" }] })?.kind, "question")
-    assert.ok(!matchesPlan(before, after, { actions: [{ kind: "move", targetId: "a" }] }))
+    assert.deepEqual(panelOrder(after.components), panelOrder(before.components))
 })

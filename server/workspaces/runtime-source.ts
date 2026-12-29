@@ -1,6 +1,4 @@
-import { subviewOf } from "../../shared/workspace-subviews.js"
 import { effectiveAccess, validationAccess } from "../datasources/access-policy.js"
-import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { bindingTables, buildAiMetadata, completeKeyTables } from "../datasources/ai-metadata.js"
 import { getQueryRelations } from "../datasources/query.js"
 import type { DatasourceService } from "../datasources/service.js"
@@ -17,12 +15,6 @@ export async function readBindingSource(sources: WorkspaceSources, id: string, s
 }
 
 export type ReadSource = Awaited<ReturnType<typeof readBindingSource>>
-
-export function linkedChart(document: WorkspaceDocument, componentId: string) {
-    const component = document.components.find(item => item.id === componentId)
-    if (component?.type !== "chart") return false
-    return document.components.some(item => subviewOf(item)?.ownerId === componentId)
-}
 
 export function bindingMetadata(source: ReadSource, scoped: boolean, requireComplete = scoped): WorkspaceBindingSource {
     const { id, schema } = source.prepared

@@ -27,9 +27,8 @@ export function insertChoices(schema: DatasourceSchema, query: WorkspaceQuery, t
         if (!query.fields.includes(field) || column.generated || !readable) return []
         const display = table.columns?.find(c => c.field === field)
         // Record forms submit raw source values. A converted column heading is not an input unit.
-        const converted = display?.scale && display.scale !== "unit"
-        const unit = display?.scale === "cents" ? "原值，分" : "原值"
-        const label = converted ? field.slice(0, 110) + "（" + unit + "）" : display?.label
+        const label = table.transforms?.some(script => script.target === field)
+            ? field.slice(0, 110) + "（原值）" : display?.label
         const hint = column.hasDefault ? "有默认值" :
             column !== key && column.nullable === false && column.hasDefault === false ? "非空且无默认值，建议设为必填" : ""
         return [{ field, label, type: column.type, hint }]

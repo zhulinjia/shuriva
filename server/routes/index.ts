@@ -60,7 +60,6 @@ import { createWorkspace } from "./workspaces/create.js"
 import { duplicateWorkspace } from "./workspaces/duplicate.js"
 import { manageWorkspace } from "./workspaces/manage.js"
 import { deleteWorkspace } from "./workspaces/delete.js"
-import { checkDisplayFormula } from "./workspaces/display-formula.js"
 import { getWorkspace } from "./workspaces/get.js"
 import { listWorkspaces } from "./workspaces/list.js"
 import { getQueryDetails } from "./workspaces/query-details.js"
@@ -150,13 +149,11 @@ function registerDatasourceRoutes(api: FastifyInstance, { sources, operations, s
 
 function registerWorkspaceRoutes(api: FastifyInstance, { workspaces, memory, sessions, transforms, operations, apiTransfers, apiActions, tableExports, logs }: Application) {
     const log = logRequests(logs)
-    api.post("/workspaces/display-formula", { bodyLimit: 16 * 1024 },
-        (request) => checkDisplayFormula(request, workspaces, sessions))
-    api.post("/workspaces/transforms/trial", { bodyLimit: 128 * 1024 },
+    api.post("/workspaces/transforms/trial",
         (request) => transformTrial(request, transforms, sessions))
     api.post("/workspaces/transforms/run", { bodyLimit: 8 * 1024 },
         (request) => transformRun(request, transforms, sessions))
-    api.post("/workspaces/transforms/renew", { bodyLimit: 8 * 1024 },
+    api.post("/workspaces/transforms/renew",
         (request) => transformRenew(request, transforms, sessions))
     api.post("/workspaces/transforms/pause", { bodyLimit: 8 * 1024 },
         (request) => transformPause(request, transforms, sessions))

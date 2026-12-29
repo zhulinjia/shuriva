@@ -63,6 +63,14 @@ test("counts distinguish grouped outputs and text extrema never become a numeric
     const scalar = { ...query, fields: ["code"], sql: "SELECT MIN(stage) AS code FROM events", parameters: undefined,
         annotations: { measures: [{ field: "stage", fn: "min" as const, as: "code" }] } }
     assert.match(queryEvidence(count, scalar, [{ count: 1 }], false)[0]!, /聚合后的输出行数/)
+    assert.match(queryEvidence(count, scalar, [{ count: 0 }], false).join(""), /计数结果为零/)
+    for (const state of ["ready", "paused", "failed", "pending"]) {
+        const bindings = new Map([["count", state]])
+        const hidden = queryEvidence(count, scalar, [{ count: 0 }], false, bindings)
+        assert.deepEqual(hidden, queryEvidence(count, scalar, [{ count: 9 }], false, bindings))
+        assert.doesNotMatch(hidden.join(""), /为零/)
+        assert.match(hidden.join(""), /聚合后的输出行数/)
+    }
     const protectedNotes = queryEvidence(detail, scalar, [{ code: 0 }], false, new Map([["code", "paused"]]))
     assert.doesNotMatch(protectedNotes.join(""), /为零/)
     assert.doesNotMatch(queryEvidence(detail, scalar, [{ code: "000" }], false).join(""), /为零/)

@@ -4,6 +4,7 @@ import test, { type TestContext } from "node:test"
 import Database from "better-sqlite3"
 import { SecretCodec } from "../../server/secrets.js"
 import { SourceDictionaries } from "../../server/datasources/source-dictionaries.js"
+import { readExtendedFields } from "../../server/datasources/schemas/inspection-policy.js"
 import { createDatasourceModule } from "../../server/datasources/module.js"
 import type { DictionaryMapping, DictionaryRequest, SourceDictionary } from "../../shared/schemas/source-dictionary.js"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
@@ -13,16 +14,19 @@ const first: DictionaryMapping = { value: "red-code", label: "待复核", color:
 const later: DictionaryMapping = { value: "blue-code", label: "已复核", color: "blue" }
 const analysis = { sensitivity: "normal" as const, dictionary: true, businessRole: "分类", reason: "可供分类" }
 
-function fieldStore(t: TestContext) {
+function fieldStore(t: TestContext, extended = false) {
     const db = new Database(":memory:")
     t.after(() => db.close())
     db.exec("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     const secret = new SecretCodec(randomBytes(32))
-    const store = new SourceDictionaries({ db, seal: secret.seal.bind(secret), open: secret.open.bind(secret),
-        fingerprint: secret.fingerprint.bind(secret) })
     const id = randomUUID()
     const source = { id, name: "库存", engine: "sqlite" as const, config: { path: "local.sqlite" } }
     const target = { id, engine: source.engine, table: "products", field: "phase", metadataRevision: 1 }
+    const allowed = readExtendedFields(extended ? { SHURIVA_AI_EXTENDED_FIELDS: JSON.stringify([
+        { sourceId: id, table: target.table, field: target.field },
+    ]) } : {})
+    const store = new SourceDictionaries({ db, seal: secret.seal.bind(secret), open: secret.open.bind(secret),
+        fingerprint: secret.fingerprint.bind(secret) }, allowed)
     const grant = { name: target.field, allowAiValues: true, permissionOrigin: "auto" as const }
     const schema: DatasourceSchema = {
         tables: [{ name: target.table, columns: [{ name: target.field, type: "text" }] }], warnings: [],
@@ -36,6 +40,27 @@ function fieldStore(t: TestContext) {
         store.manage(source, schema, { ...target, change: { binding: old.binding, revision: old.revision, ...update } })
     return { db, store, source, schema, grant, target, read, merge, change }
 }
+
+test("C03/C14 extended policy is exact and 100 visible plus removed entries is an atomic limit", t => {
+    const rows = Array.from({ length: 101 }, (_, i) => ({ value: String(i), label: "分类" + i }))
+    const ordinary = fieldStore(t)
+    assert.throws(() => ordinary.merge(ordinary.read(), rows.slice(0, 21)), { code: "invalid_input" })
+    const { store, target, read, merge, change } = fieldStore(t, true)
+    assert.ok(store.canExtendInspection(target))
+    for (const other of [{ id: randomUUID() }, { field: "Phase" }, { table: "products2" }])
+        assert.equal(store.canExtendInspection({ ...target, ...other }), false)
+    for (const raw of ["malformed", "true", '[{"field":"phase"}]', '["all"]'])
+        assert.throws(() => readExtendedFields({ SHURIVA_AI_EXTENDED_FIELDS: raw }), /SHURIVA_AI_EXTENDED_FIELDS/)
+    assert.throws(() => merge(read(), rows.slice(0, 51)), { code: "invalid_input" })
+    const initial = merge(read(), rows.slice(0, 50))
+    assert.deepEqual(read().entries, rows.slice(0, 50))
+    const removed = change(initial, { action: "remove", value: "0" })
+    const full = merge(removed, rows.slice(50, 100))
+    assert.equal(full.entries.length, 99)
+    assert.deepEqual(full.removed, ["0"])
+    assert.throws(() => merge(full, rows.slice(100)), { code: "invalid_input" })
+    assert.deepEqual(read(), full)
+})
 
 test("on-demand classification is scoped to an authorized field and cannot override a recorded decision", t => {
     const { store, source, schema, target, grant, read, merge } = fieldStore(t)

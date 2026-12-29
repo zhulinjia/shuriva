@@ -95,12 +95,7 @@ function PreviewBody({ preview, sourceNames }: {
     if (!layout.data || !scope) return <p role="status" className="pt-4 text-label text-muted-foreground">正在读取工作台布局…</p>
     return (
         <>
-            <p className="pt-3 text-caption text-muted-foreground">历史预览省略命名视图、列说明、字典和条件规则。图表按历史范围查询，预览省略自定义日期边界。恢复时会保留这些配置。</p>
-            {!!layout.data.displayColumns.length && (
-                <p className="pt-1 text-caption text-muted-foreground">
-                    仅预览当前有权读取的数据。自定义替换文字已省略，统一显示为“已替换”。无权查看或无法计算的效果显示为“不可预览”。
-                </p>
-            )}
+            <p className="pt-3 text-caption text-muted-foreground">历史预览省略命名视图和列说明。图表按历史范围查询，预览省略自定义日期边界。恢复时会保留这些配置。</p>
             {layout.data.hasDefaults && (
                 <p className="pt-3 text-caption text-muted-foreground">已应用此版本的默认筛选。可临时输入新值，清空后恢复默认。</p>
             )}
@@ -218,7 +213,6 @@ function VersionPicker({ id, revision, versions, sourceNames, onRestore, onClose
                         index > 0 && selected.identical ? "与当前版本内容相同，无需恢复。" :
                         expected && !canRestore ? "脚本默认暂停。请在各组件预览脚本，也可仅恢复配置。" :
                         preview.failed ? "预览未完整加载，请检查出错的模块。" :
-                        preview.layout.data?.displayColumns.length ? "恢复时会完整还原显示规则和省略的文字，自动保存为新版本，可撤销。" :
                         "恢复后自动保存为新版本，可撤销。业务数据不变。"}
                 </p>
                 <div className="flex flex-wrap justify-end gap-2">

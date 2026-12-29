@@ -7,6 +7,7 @@ import type { z } from "zod"
 import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
 import type { DatasourceColumn, DatasourceTable } from "../../../shared/schemas/datasource-metadata.js"
 import type { buildAiMetadata } from "../../datasources/ai-metadata.js"
+import type { ToolResultDetail } from "../../../shared/schemas/assistant-activity.js"
 
 export type ModelOutputContract<Name extends string, Input> = {
     name: Name
@@ -85,12 +86,19 @@ export type WorkspaceDraftIssue = {
 
 export type InspectionReference = {
     targetRef: string
+    allowSample?: true
+    scriptOnly?: true
+    allowExtended?: true
     sourceDictionary?: number
     dictionaryReuse?: import("../../../shared/schemas/source-dictionary.js").DictionarySummary["reuse"]
     dictionaryHint?: "recommended" | "classify" | "excluded" | "disabled"
 }
 
 export type WorkspaceToolContext = {
+    target?: ToolStep["target"]
+    componentOnly?: boolean
+    workspaceTargets?: Pick<import("../workspace-targets.js").WorkspaceTargets, "page">
+    remainingBytes?: number
     standaloneOnly?: boolean
     /** Server-selected destination. The model cannot set or redirect an append target. */
     appendTo?(): import("../../../shared/schemas/workspace.js").WorkspaceDocument | undefined
@@ -99,16 +107,16 @@ export type WorkspaceToolContext = {
     recordApiAction?(datasourceId: string, operationId: string, revision: string): void
     sources: readonly WorkspaceToolSource[]
     getDataset(sourceId: string, tableName: string): WorkspaceToolDataset | undefined
-    inspectionTarget?(sourceId: string, tableName: string, field: string): InspectionReference | undefined
+    inspectionTarget?(sourceId: string, tableName: string, field: string, preview: boolean): InspectionReference | undefined
     recordAction?(action: ReadAction): void
     recordPage?(id: string, table: string, columns: string[], relations: WorkspaceToolDataset["relations"]): void
     observedColumns?(id: string, table: string): ReadonlySet<string> | undefined
     describeSql?(id: string, sql: string, parameters?: import("../../../shared/schemas/workspace.js").WorkspaceQuery["parameters"]): WorkspaceToolResult<import("./propose-sql.js").SqlDescription>
-    describeWorkspace?(queryId?: string): unknown
+    describeWorkspace?(queryId?: string, remainingBytes?: number): unknown
     propose?(input: import("../schemas/workspace-tool-input.js").Proposal, staged?: boolean): readonly WorkspaceDraftIssue[]
 }
 
-export type WorkspaceToolEvent = {
+export type WorkspaceToolEvent = ToolResultDetail & {
     tool: string
     code: "ok" | WorkspaceToolError
     elapsedMs: number

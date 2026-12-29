@@ -66,8 +66,7 @@ export default function WorkspaceChart({ component, time, window, today, partial
     const trend = explainTrend(component, plot, window, partial)
     return (
         <figure style={plotStyle(component, expanded)} className="min-w-0 space-y-3 p-4 max-[880px]:p-3">
-            <figcaption className="text-caption text-muted-foreground wrap-anywhere">{describeChart(component)}
-                {component.appearance?.unit && " · 单位 " + component.appearance.unit}</figcaption>
+            <figcaption className="text-caption text-muted-foreground wrap-anywhere">{describeChart(component)}</figcaption>
             <Visual select={select} partial={partial} key={JSON.stringify([plot.metrics, component.appearance?.legend])} plot={plot} component={component} />
             {trend && <details className="text-caption tabular-nums wrap-anywhere" data-chart-trend="">
                 <summary className="cursor-pointer font-medium">{trend.headline}</summary>

@@ -1,8 +1,6 @@
-import { displayRuleId } from "./workspace-blocks/display-plan.js"
 import { z } from "zod"
 import { taskReceiptSchema } from "./workspace-memory.js"
 import { uuidSchema } from "./identifiers.js"
-import { transformLimits } from "./browser-transform.js"
 import { transformReadSchema } from "./transform-access.js"
 import { transformChangeSchema } from "./transform-edit.js"
 import { workspaceDocumentSchema, workspaceRuntimeParamsSchema } from "./workspace.js"
@@ -15,14 +13,16 @@ const componentRequest = z.strictObject({
 
 export const listWorkspacesSchema = z.strictObject({})
 export const deleteWorkspaceSchema = z.strictObject({ revision })
-const transformChanges = z.array(transformChangeSchema).min(1).max(transformLimits.sources)
-    .refine((items) => items.length === 1 || items.every((item) => item.action === "remove"))
+const transformChanges = z.array(transformChangeSchema).min(1).refine(items => {
+    const keys = items.map(item => JSON.stringify([item.componentId, item.action === "apply" ? item.spec.target : item.target]))
+    return new Set(keys).size === items.length
+})
 export const createWorkspaceSchema = z.union([
     workspaceDocumentSchema,
     z.strictObject({ document: workspaceDocumentSchema, initialDocument: workspaceDocumentSchema }),
     z.strictObject({ document: workspaceDocumentSchema, initialDocument: workspaceDocumentSchema.optional(), taskReceipt: taskReceiptSchema }),
     z.strictObject({ document: workspaceDocumentSchema, initialDocument: workspaceDocumentSchema.optional(),
-        transformChanges: transformChanges.refine((items) => items[0]?.action === "apply") }),
+        transformChanges: transformChanges.refine((items) => items.every(item => item.action === "apply")) }),
 ])
 const historyDirection = z.enum(["undo", "redo"])
 const targetRevision = z.number().int().nonnegative()
@@ -33,22 +33,14 @@ export type VersionQueryRequest = z.infer<typeof versionQueryRequestSchema>
 const historyInput = {
     revision, confirmBindings: z.literal(true).optional(),
     transformMode: z.enum(["pause", "enable"]).optional(),
-    transformLeases: z.array(transformReadSchema).max(transformLimits.sources).optional(),
+    transformLeases: z.array(transformReadSchema).optional(),
 }
 export const workspaceHistoryRequestSchema = z.discriminatedUnion("history", [
     z.strictObject({ ...historyInput, history: historyDirection }),
     z.strictObject({ ...historyInput, history: z.literal("restore"), targetRevision }),
 ]).refine((input) => input.transformMode === "enable" || input.transformLeases === undefined)
-export const displayChangesSchema = z.strictObject({
-    version: z.literal(1),
-    columns: z.array(z.strictObject({
-        componentId: z.string().min(1).max(255), field: z.string().min(1).max(255),
-        priorIds: z.array(displayRuleId).max(8), nextIds: z.array(displayRuleId).max(8),
-    })).max(1024),
-})
-export type DisplayChanges = z.infer<typeof displayChangesSchema>
 export const updateWorkspaceSchema = z.union([
-    z.strictObject({ revision, document: workspaceDocumentSchema, displayChanges: displayChangesSchema.optional(),
+    z.strictObject({ revision, document: workspaceDocumentSchema,
         transformChanges: transformChanges.optional(), taskReceipt: taskReceiptSchema.optional() })
         .refine(input => !input.taskReceipt || !input.transformChanges),
     workspaceHistoryRequestSchema,

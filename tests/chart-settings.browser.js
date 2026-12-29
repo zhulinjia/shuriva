@@ -6,7 +6,6 @@ import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 export default async function chartSettings(page, origin) {
     const { post, source } = await createChartSource(page, origin)
     await grantFixture(page, origin, source.id)
-    const format = { format: "currency", scale: "cents", currency: "CNY" }
     const saved = await post("/api/workspaces", {
         version: 2, title: "支付趋势",
         queries: [{
@@ -22,7 +21,7 @@ export default async function chartSettings(page, origin) {
         }],
         components: [{
             id: "trend", type: "chart", title: "申请金额", queryId: "daily", chartType: "line",
-            xField: "period", yField: "total", valueFormat: format, series: [{ field: "largest", label: "最大单笔", format }],
+            xField: "period", yField: "total", series: [{ field: "largest", label: "最大单笔" }],
         }],
     })
     const workspace = origin + "/api/workspaces/" + saved.id
@@ -108,7 +107,7 @@ export default async function chartSettings(page, origin) {
     await field("图表类型").selectOption("area")
     await field("横轴标题").fill("申请日")
     await field("纵轴标题").fill("支付金额")
-    await field("单位").fill("元")
+    assert.equal(await field("单位").count(), 0)
     await field("图表高度").fill("601")
     await button("应用设置").click()
     await dialog.getByRole("alert").filter({ hasText: /180 到 600/ }).waitFor()
@@ -123,7 +122,8 @@ export default async function chartSettings(page, origin) {
     assert.equal(await field("默认时间粒度").inputValue(), "auto")
     await field("缺失时段").selectOption("zero")
     await field("total 显示名").fill("申请总额")
-    await field("total 小数位").selectOption("1")
+    assert.equal(await field("total 显示格式").count(), 0)
+    assert.equal(await field("total 小数位").count(), 0)
     await field("largest 图形").selectOption("line")
     assert.deepEqual(writes, [])
     const updated = await commit("应用设置")
@@ -137,16 +137,17 @@ export default async function chartSettings(page, origin) {
     assert.equal(chart.time.fill, "zero")
     assert.deepEqual(chart.appearance, {
         legend: false, grid: false, labels: true, smooth: true, height: 320, palette: "warm",
-        unit: "元", xTitle: "申请日", yTitle: "支付金额",
+        xTitle: "申请日", yTitle: "支付金额",
     })
-    assert.deepEqual(chart.valueFormat, { ...format, precision: 1 })
+    assert.equal(chart.valueFormat, undefined)
+    assert.equal(chart.series[0].format, undefined)
     assert.equal(chart.fieldLabels.find((label) => label.field === "total").label, "申请总额")
     assert.equal(chart.series[0].mark, "line")
     const checkSaved = async () => {
         await after.locator("path.recharts-area-area").waitFor()
         await after.locator("path.recharts-line-curve").waitFor()
         await after.getByText(/缺少 5 个时段，按设置补零/).waitFor()
-        assert.match(await after.locator("figcaption").innerText(), /面积图 · 横轴 申请日 · 纵轴 支付金额.*单位 元/)
+        assert.match(await after.locator("figcaption").innerText(), /面积图 · 横轴 申请日 · 纵轴 支付金额/)
         assert.equal(await after.getByLabel("时间范围", { exact: true }).locator("option:checked").textContent(), "最近 7 天")
         assert.equal(await after.getByLabel("时间粒度", { exact: true }).locator("option:checked").textContent(), "自动（按日）")
         assert.equal(await after.getByRole("group", { name: "图例" }).count(), 0)
@@ -165,7 +166,7 @@ export default async function chartSettings(page, origin) {
     await checkSaved()
     await page.reload()
     await checkSaved()
-    await after.locator("text.recharts-label").filter({ hasText: /^¥101\.0$/ }).waitFor()
+    await after.locator("text.recharts-label").filter({ hasText: /^10100$/ }).waitFor()
     const desktop = await labelConflicts()
     await page.setViewportSize({ width: 375, height: 740 })
     await page.waitForFunction(() => document.documentElement.scrollWidth <= window.innerWidth)
@@ -183,6 +184,7 @@ export default async function chartSettings(page, origin) {
     await after.waitFor()
     await after.locator("text.recharts-label").first().waitFor()
     const narrow = await labelConflicts()
+    assert.equal(await after.locator("text.recharts-label").filter({ hasText: "补零" }).count(), 0)
     await button("图表全屏").click()
     await settings()
     await field("默认时间范围").selectOption({ label: "最近 30 天" })

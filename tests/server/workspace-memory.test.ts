@@ -18,7 +18,7 @@ import { mergeProgress, WorkspaceMemoryService } from "../../server/ai/workspace
 import { stageProgressIssues } from "../../server/ai/workspace-stage.js"
 import { createStorage } from "../../server/storage.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
-import { assistantTurnSchema, type AssistantTurn } from "../../shared/schemas/assistant-turn.js"
+import { assistantResponseSchema, assistantTurnSchema, type AssistantTurn } from "../../shared/schemas/assistant-turn.js"
 import { taskProgressSchema } from "../../shared/schemas/task-progress.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { memoryChangeSchema, type SavedTask, type WorkspaceMemory } from "../../shared/schemas/workspace-memory.js"
@@ -302,7 +302,97 @@ test("a full encrypted directory preserves all groups but loads only the selecte
         }),
     )
     await assert.rejects(() => env.memory.manage(env.saved.id, check, { ...version(view), action: "saveRule", rule }))
+    const current = env.store.requireWorkspace(env.saved.id)
+    const receipt = (await env.open()).issue(session, "edit", document, tasks[0]!.progress, false)
+    assert.ok(receipt)
+    const apply = await env.memory.bind(receipt, session, document, current)
+    assert.throws(() => env.store.write(() => apply(env.store.update(current.id, current.revision, document))),
+        { reason: "workspace_progress_full" })
+    assert.equal(env.store.requireWorkspace(current.id).revision, current.revision)
     assert.deepEqual(await env.get(), view)
+})
+
+test("A22 A23 verified column evidence survives a table caption change but rechecks bindings, formats, grants and dependants", async t => {
+    const env = environment(t)
+    const original = structuredClone(doc)
+    const table = original.components[0]!
+    assert.ok(table.type === "table")
+    table.columns = [{ field: "amount", label: "单位" }]
+    // Stored documents go back through Zod, which may reorder object keys.
+    const report = structuredClone(progress)
+    report.items[0]!.requirement = "金额列显示四位小数"
+    report.items[0]!.evidence = [{ kind: "column", componentId: table.id, field: "amount" }]
+    const receipt = (await env.open()).issue(session, "edit", original, report, false)
+    assert.ok(receipt)
+    const apply = await env.memory.bind(receipt, session, original, env.saved)
+    env.store.write(() => apply(env.store.update(env.saved.id, env.saved.revision, original)))()
+    const renamed = structuredClone(original)
+    renamed.components[0]!.title = "新标题"
+    const extra = workspaceDocumentSchema.parse({ ...renamed, queries: [{ ...renamed.queries[0],
+        fields: ["amount", "another"], sql: "SELECT amount, amount AS another FROM invoices" }] })
+    const unrelated = structuredClone(extra)
+    const other = unrelated.components[0]!
+    assert.equal(other.type, "table")
+    other.columns!.push({ field: "another", label: "分组" })
+    assert.deepEqual(taskChecks(extra, report), taskChecks(unrelated, report))
+    const mixed = structuredClone(report)
+    mixed.items[0]!.evidence!.push({ kind: "component", componentId: table.id })
+    assert.notDeepEqual(taskChecks(original, mixed), taskChecks(renamed, mixed))
+    let saved = env.store.update(env.saved.id, 2, renamed)
+    const view = await env.get()
+    const task = view.tasks[0]!
+    assert.deepEqual(task.needsReview, [])
+    assert.equal(task.progress.items[0]?.status, "completed")
+    const continued = await env.open(env.input(reference(task, view)))
+    assert.deepEqual(continued.task?.needsReview, [])
+    for (const kind of ["format", "query", "binding", "transform"]) {
+        const after = structuredClone(renamed)
+        const updated = after.components[0]!
+        assert.ok(updated.type === "table")
+        if (kind === "format") updated.columns![0]!.label = "新单位"
+        if (kind === "query") after.queries[0]!.sql = "SELECT amount / 100 AS amount FROM invoices"
+        if (kind === "binding") after.queries[0]!.datasourceId = randomUUID()
+        if (kind === "transform") updated.transforms = [{ id: randomUUID(), target: "amount", version: 1, kind: "browser-js",
+            scope: "value", output: "text", digest: "x".repeat(43), bindingFingerprint: "y".repeat(43) }]
+        const result = mergeProgress(task, { items: [report.items[2]!] }, renamed, after)
+        assert.deepEqual(result.needsReview, ["a", "b"], kind)
+        if (kind === "format") {
+            saved = env.store.update(saved.id, saved.revision, after)
+            assert.deepEqual((await env.get()).tasks[0]?.needsReview, ["a", "b"])
+            saved = env.store.update(saved.id, saved.revision, renamed)
+            assert.deepEqual((await env.get()).tasks[0]?.needsReview, [])
+        }
+    }
+    env.revoke()
+    assert.deepEqual((await env.get()).tasks, [])
+    await assert.rejects(() => env.open(env.input(reference(task, view))))
+})
+
+test("independent quoted rule proposals require their own confirmation and reject duplicate, unavailable and private inputs", async t => {
+    const env = environment(t)
+    const request = env.input(undefined, "以后按全部月份统计，金额显示四位小数。不要记录 token。")
+    const turn = await env.open(request)
+    const tool = turn.tools.find(t => t.name === "suggest_workspace_rule")!
+    const submit = (value: object) => tool.execute({ rule: value }, { sources: [], getDataset() { return } })
+    assert.ok((await submit(rule)).ok)
+    const scoped = { title: "金额精度", requirement: "金额显示四位小数", componentId: "first" }
+    assert.ok((await submit(scoped)).ok)
+    for (const denied of [rule, { ...scoped, title: "重复" }, { ...scoped, componentId: "missing" },
+        { ...rule, title: "改写", requirement: "每月统计" }, { ...rule, title: "敏感", requirement: "不要记录 token" }])
+        assert.equal((await submit(denied)).ok, false)
+    const suggestions = turn.proposals!()!
+    assert.deepEqual(suggestions.map(p => p.rule), [rule, scoped])
+    const feedback = assistantResponseSchema.shape.feedback
+    const base = { action: "none", notices: [] }
+    assert.ok(feedback.safeParse({ ...base, ruleProposals: suggestions }).success)
+    assert.equal(feedback.safeParse({ ...base, ruleProposal: suggestions[0] }).success, false)
+    const before = await env.get()
+    assert.equal(before.rules.length, 0)
+    const first = await env.memory.manage(env.saved.id, check, { ...version(before), action: "saveRule", rule })
+    assert.equal(first.rules.length, 1)
+    await assert.rejects(() => env.memory.manage(env.saved.id, check, { ...version(before), action: "saveRule", rule: scoped }))
+    const second = await env.memory.manage(env.saved.id, check, { ...version(first), action: "saveRule", rule: scoped })
+    assert.deepEqual(second.rules.map(r => r.requirement), [rule.requirement, scoped.requirement])
 })
 
 test("durable task is independent of expired sessions, encrypted, revalidated after restart, scoped and deleted with workspace", async (t) => {

@@ -1,6 +1,7 @@
 import { z } from "zod"
 import { aiProviderSchema } from "./ai-settings.js"
 import { assistantToolEventSchema, blockedReasonSchema } from "./assistant-diagnostics.js"
+import { toolIssueSchema } from "./assistant-activity.js"
 export { blockedReasonSchema }
 import { assistantErrorSchema } from "./assistant-error.js"
 import { uuidSchema } from "./identifiers.js"
@@ -22,11 +23,23 @@ export const requestSizesSchema = z.strictObject({
 export type RequestSizes = z.infer<typeof requestSizesSchema>
 const fingerprint = z.string().regex(/^[0-9a-f]{16}$/)
 const tool = assistantToolEventSchema.shape.tool
-// The persisted trace is narrower than in-turn feedback. Tool-only paths and
-// dynamic keys never require a second list of server contracts in the client.
+// Persist only document properties and the structural slots of an edit.
+// An identically named dynamic key must stay hidden, even below an operation.
 const draft = protocolFields([workspaceProposalSchema])
-export const draftTracePath = draft.pathOf
-const draftPropertySchema = z.enum(["*", ...draft.names])
+const editRoots = z.enum(["operations", "editPlan", "placement", "mode", "independent", "presentation", "target"])
+const operationSlots = z.enum(["changes", "component", "componentId", "query", "beforeId"])
+export function draftTracePath(path: readonly PropertyKey[]) {
+    const result = draft.pathOf(path)
+    const root = editRoots.safeParse(path[0]).data
+    if (!root) return result
+    result[0] = root
+    if (root === "editPlan" && path[1] === "unchanged") result[1] = "unchanged"
+    if (root === "operations" && typeof result[1] === "number" && result[2] === "*") {
+        result[2] = operationSlots.safeParse(path[2]).data ?? "*"
+    }
+    return result
+}
+const draftPropertySchema = z.enum(["*", ...draft.names, ...editRoots.options, ...operationSlots.options, "unchanged"])
 const issuePath = z.array(draftPropertySchema.or(count)).max(16)
 export type DraftPath = z.infer<typeof issuePath>
 export const draftRuleSchema = z.enum([
@@ -71,14 +84,21 @@ export type ReviewIssue = z.infer<typeof reviewIssueSchema>
 // Fixed protocol properties only. Never accept a model-supplied key or value.
 export const traceTargetPropertySchema = z.enum([
     "taskId", "kind", "componentId", "intent", "field", "operator", "scope", "controlId", "queryId",
-    "role", "chartType", "sourceId", "colors", "minEntries", "minDistinct", "check",
+    "role", "chartType", "sourceId", "colors", "minEntries", "minDistinct", "expectedDisplay", "check",
+])
+export const workspaceBindingIssueSchema = z.enum([
+    "workspace_invalid_params", "workspace_invalid_chart_binding", "workspace_invalid_query",
+    "workspace_source_unavailable", "workspace_field_unavailable", "workspace_invalid_filter_operand",
+    "workspace_invalid_count_filter", "workspace_invalid_control_binding", "workspace_invalid_rows_binding",
+    "workspace_invalid_row_binding",
 ])
 export const traceIssueSchema = z.enum([
+    ...toolIssueSchema.options,
     ...reviewIssueSchema.options,
     ...draftRuleSchema.options, "invalid_key", "invalid_step", "invalid_input", "invalid_response", "invalid_reference",
     "invalid_document", "invalid_binding", "invalid_filter", "unconfirmed_query_value", "unavailable_tool",
-    "scope_restricted", "unavailable_dependency", "sql_contract", "sql_invalid", "workspace_invalid_params",
-    "workspace_field_unavailable", "source", "dataset", "unknown_query", "destination", "sql_destination",
+    "scope_restricted", "unavailable_dependency", "sql_contract", "sql_invalid", ...workspaceBindingIssueSchema.options,
+    "source", "dataset", "unknown_query", "destination", "sql_destination",
     "question", "missing_edit", "missing_proposal", "edit_constraint", "unchanged", "invalid_draft",
     ...bindingReasonSchema.options, "missing_row_identity", "output_count", "unknown_target", "view_conflict", "duplicate_change",
     "invalid_display_rule", "display_slots", "label_refs", "invalid_transform", "metadata_only",
@@ -108,7 +128,6 @@ export const traceEventSchema = z.discriminatedUnion("kind", [
         kind: z.literal("tool"), system: z.literal(true).optional(), search: z.boolean().optional(), matches: count.optional(), suggestions: count.optional(),
         columns: count.optional(), relations: count.optional(), more: z.boolean().optional(),
         dataset: count.optional(),
-        inspection: z.enum(["success", "unsupported", "too_many_values", "access_denied", "unavailable", "empty", "timeout", "scope_changed"]).optional(),
         valueCount: count.optional(),
         proposalVersion: fingerprint.optional(), parameterIssues: z.array(traceProposalIssueSchema).max(6).optional(),
     }),

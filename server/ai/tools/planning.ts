@@ -4,15 +4,13 @@ import { planTransformSchema, repairTransformSchema, writeTransformSchema } from
 import { asSchema, jsonSchema, type JSONSchema7, type ToolSet } from "ai"
 import { declarations, publicParameters } from "./declarations.js"
 import { deliveryTargetsSchema } from "../schemas/delivery.js"
-import { outline, planOutlineSchema } from "../schemas/tool-outline.js"
-import { columnFormatSchema } from "../../../shared/schemas/workspace-blocks/value-format.js"
+import { planOutlineSchema } from "../schemas/tool-outline.js"
 import { creationOverview } from "../schemas/proposal-parameters.js"
-import { workspaceStageSchema, stageCreationDeltaSchema } from "../schemas/workspace-stage.js"
+import { firstStageSchema, nextStageSchema, stageCreationDeltaSchema } from "../schemas/workspace-stage.js"
 import { resultRecallSchema } from "../schemas/result-recall.js"
 
 const planWorkspace = { name: "plan_workspace",
-    description: EDIT_PLAN_PROMPT + "\nformatField 的 column 角色使用 display " + outline(columnFormatSchema) +
-        "。按字段和格式选择适用参数，保留用户未要求改变的设置。",
+    description: EDIT_PLAN_PROMPT,
     inputSchema: planOutlineSchema, rawInput: true as const }
 
 export const recallTools = declarations([{
@@ -36,7 +34,7 @@ function scopeProposal(schema: JSONSchema7, scope: ProposalScope) {
         const choices = mode.enum.filter(item => (item === "create") === (scope.goal === "create"))
         if (choices.length) properties.mode = { ...mode, enum: choices }
     }
-    if (scope.groups) properties.stage = publicParameters(workspaceStageSchema, true)
+    if (scope.groups) properties.stage = publicParameters(scope.continuing ? nextStageSchema : firstStageSchema, true)
     if (scope.continuing && scope.goal === "create" && properties.candidate) {
         properties.candidate = { anyOf: [properties.candidate, publicParameters(stageCreationDeltaSchema, true)] }
         // The full document's version and title do not belong to a delta.
@@ -56,14 +54,20 @@ function scopeProposal(schema: JSONSchema7, scope: ProposalScope) {
 // tool registry or a provider. Preserve the effective step's projected schema.
 export async function withDeliveryTargets(tools: ToolSet, discovering = false, scope: ProposalScope = {}) {
     const offered = { ...tools }
+    if (!tools.propose_workspace && !tools.plan_workspace) return offered
+    const targets = publicParameters(deliveryTargetsSchema, true)
     for (const name of ["propose_workspace", "plan_workspace"]) {
         const tool = tools[name]
         if (!tool) continue
         let schema = discovering && name === "propose_workspace"
             ? publicParameters(creationOverview, "compact") : await asSchema(tool.inputSchema).jsonSchema
         if (name === "propose_workspace") schema = scopeProposal(schema, scope)
-        const inputSchema = jsonSchema({ ...schema,
-            properties: { ...schema.properties, targets: publicParameters(deliveryTargetsSchema, true) } })
+        // The same catalog carries both tools. Keep one full target definition,
+        // including all display properties, in the executable proposal contract.
+        const targetList = name === "plan_workspace" && tools.propose_workspace
+            ? { ...targets, items: { type: "object" as const, description: "同本步 propose_workspace.targets 每项，使用实际 taskId、componentId 和 kind。" } }
+            : targets
+        const inputSchema = jsonSchema({ ...schema, properties: { ...schema.properties, targets: targetList } })
         const multiple = name === "propose_workspace" && schema.properties?.independent &&
             typeof schema.properties.mode === "object" && schema.properties.mode.enum
         const description = multiple && scope.goal === "create" ? "新建独立工作台，mode=create，independent=true。"

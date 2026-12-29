@@ -12,8 +12,7 @@ export function componentRead(binding: ComponentBinding, chartParams?: Workspace
     if (component.type === "chart") {
         const time = component.time
         const requested = chartParams ?? (time && query.timeAxis ? { range: time.range, unit: time.unit ?? (time.range ? undefined : "day") } : undefined)
-        if (requested) options.chart = component.transforms?.length && requested.range && !requested.unit
-            ? { range: requested.range, unit: "day", anchor: requested.anchor } : requested
+        if (requested) options.chart = requested
     }
     return {
         query: row ? { ...query, filters: getFixedRowFilters(query, row), limit: 1, offset: 0 } : query,

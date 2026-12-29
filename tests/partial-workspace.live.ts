@@ -19,7 +19,6 @@ import { previewWorkspaceSchema } from "../shared/schemas/workspace-requests.js"
 import type { WorkspaceDocument } from "../shared/schemas/workspace.js"
 
 let stage = "explicit consent"
-const dictionary = [{ value: "pending", label: "待处理" }, { value: "fulfilled", label: "已完成" }]
 
 function selectModel(directory: string) {
     const state = readInstanceConfiguration(directory, readConfiguration)
@@ -95,7 +94,7 @@ async function exercise(app: Application, source: string, target: ReturnType<typ
         const draft = reply.blocks.find(b => b.kind === "draft")
         const report = reply.feedback?.taskProgress
         const items = report?.items ?? []
-        const { project } = displayScope(undefined, undefined, draft?.document)
+        const { project } = displayScope(draft?.document)
         const protectedTasks = items.filter(i => [i.requirement, i.id, i.reason, i.suggestion, ...i.componentIds ?? []]
             .some(value => value && !project(value))).length
         console.log(input.surface, JSON.stringify({ blocks: reply.blocks.map(b => b.kind), components: draft?.document.components.map(c => c.type),
@@ -117,13 +116,11 @@ async function exercise(app: Application, source: string, target: ReturnType<typ
     assert.ok(table && chart)
     const list = await preview(first.document, table.id)
     const sales = await preview(first.document, chart.id)
-    const column = table.columns?.find(c => c.field === "status")
-    const mapped = dictionary.map(d => column?.dictionary?.find(m => m.value === d.value && m.label === d.label))
-    const colors = mapped.map(m => m?.color)
     const checks = {
         list: list.length === 4,
-        translated: mapped.every(Boolean),
-        colored: colors.every(Boolean) && new Set(colors).size === 2,
+        raw: list.map(row => row.status).sort().join() === "fulfilled,fulfilled,pending,pending",
+        conversionPending: first.items.some(item => item.status !== "completed" &&
+            /状态|颜色|翻译|待处理|已完成/.test(item.requirement)),
         dailySales: chart.chartType === "line" && sales.length === 2 &&
             sales.map(row => Number(row[chart.yField])).sort((a, b) => a - b).join() === "340,920",
         partial: first.items.some(i => i.status === "completed") &&

@@ -28,7 +28,7 @@ export default async function workspaceStatistics(page, origin) {
         id: "amountDetail", type: "detail", title: "最低支付金额", queryId: "amountRows",
         subview: { ownerId: amount.id, event: "inspect", mode: "drawer", title: "金额明细" },
         sections: [
-            { title: "收款信息", fields: [{ field: "amount", label: "入账金额", format: { format: "currency", currency: "CNY", precision: 2 } }] },
+            { title: "收款信息", fields: [{ field: "amount", label: "入账金额" }] },
             { title: "业务状态", fields: [{ field: "state", label: "交易状态" }] },
         ],
     }
@@ -59,20 +59,20 @@ export default async function workspaceStatistics(page, origin) {
     const region = item => page.getByRole("region", { name: item.title, exact: true })
     const show = item => region(item).getByRole("button", { name: "查看明细", exact: true })
     const dialog = item => page.getByRole("dialog", { name: item.subview.title, exact: true })
-    await region(amount).getByText(/^3,?000$/).waitFor()
+    await region(amount).getByText(/^3000$/).waitFor()
     await region(count).getByText("4", { exact: true }).waitFor()
-    assert.match(await region(amount).innerText(), /目标\s*4,?000 · 75\.0%/)
-    assert.match(await region(amount).innerText(), /较基准 2,?000 · \+50\.0%/)
-    assert.equal(await region(amount).getByRole("progressbar", { name: "目标进度" }).getAttribute("value"), "75")
+    assert.match(await region(amount).innerText(), /目标\s*4000 · 0\.75/)
+    assert.match(await region(amount).innerText(), /较基准 2000 · 0\.5/)
+    assert.equal(await region(amount).getByRole("progressbar", { name: "目标进度" }).getAttribute("value"), "0.75")
     assert.match(await region(amount).innerText(), /超出预警范围/)
-    assert.match(await region(count).innerText(), /目标\s*8 · 50\.0%/)
-    assert.match(await region(count).innerText(), /较基准 5 · -20\.0%/)
+    assert.match(await region(count).innerText(), /目标\s*8 · 0\.5/)
+    assert.match(await region(count).innerText(), /较基准 5 · -0\.2/)
     assert.doesNotMatch(await region(count).innerText(), /超出预警范围/, "An exact threshold is not below the threshold")
     assert.deepEqual(reads, new Set([amount.id, count.id]))
 
     await show(amount).click()
     const drawer = dialog(detail)
-    for (const text of ["收款信息", "入账金额", "¥500.00", "业务状态", "交易状态", "PAID", "paid_at", "2026-05-01"]) {
+    for (const text of ["收款信息", "入账金额", "500", "业务状态", "交易状态", "PAID", "paid_at", "2026-05-01"]) {
         await drawer.getByText(text, { exact: true }).waitFor()
     }
     assert.ok(reads.has(detail.id) && !reads.has(second.id))

@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto"
 import assert from "node:assert/strict"
 import { submittedQuery } from "../../server/ai/proposal-store.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
+import { ServiceError } from "../../server/errors.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { fixturePrepareRead, fixtureSchema, assistantInput, assertDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
@@ -51,6 +52,55 @@ test("a bad edit reference returns its precise path to the planner", async () =>
     assert.partialDeepStrictEqual(activity.filter(e => e.tool === "propose_workspace"), [{ kind: "system", code: "ok" }])
 })
 
+test("a rejected edit can use an authorized alternative directly, without accepting standalone SQL", async () => {
+    const instruction = "标题改成 stage"
+    const delivery = { goal: "edit", requirements: [{ requirement: instruction }] }
+    const invalid = toolCall("propose_workspace", { mode: "operations", delivery, candidate: { operations: [
+        { type: "component.update", componentId: "t", changes: { title: "" } },
+    ] } })
+    const rename = toolCall("plan_workspace", { actions: [{ kind: "rename", targetId: "t", title: "stage" }] })
+    for (const attempts of [[invalid, rename], [invalid, query(), rename]]) {
+        const { result, prompts, activity } = await simulate(attempts, instruction, true)
+        assert.equal(assertDraft(result).components[0]?.title, "stage")
+        assert.ok(prompts[1]?.validation?.length)
+        assert.ok(!activity.some(item => item.kind === "tool" && item.tool === "propose_sql"))
+        assert.equal(activity.filter(item => item.kind === "system" && item.tool === "propose_workspace").length, 1)
+    }
+})
+
+test("a failed inspection can replan without disclosing the rejected reference or unlocking private mappings", async () => {
+    const instruction = "排名列按数字显示"
+    const schema = fixtureSchema({ warnings: [], tables: [{ name: table, columns: [
+        { name: "state", type: "TEXT" }, { name: "rank", type: "INTEGER" },
+    ] }] })
+    schema.preferences.access.tables[0]!.columns[1]!.allowAiValues = true
+    const steps = [
+        toolCall("inspect_field", { targetRef: "private-wrong-ref", mode: "distinct",
+            delivery: { goal: "edit", requirements: [{ requirement: instruction }] } }),
+        toolCall("replan", {}),
+        toolCall("plan_workspace", { actions: [
+            { kind: "columnWidth", targetId: "t", field: "rank", width: 140 },
+        ] }),
+    ]
+    const assistant = new WorkspaceAssistant({
+        getPublic: () => ({ id, name: "测试", engine: "sqlite" }),
+        prepareRead: fixturePrepareRead, isScopeCurrent: () => true, describe: async () => schema,
+        execute: async () => assert.fail("invalid references cannot read a value"),
+    }, () => ({
+        async request(context, { tools }) {
+            const step = steps.shift()
+            assert.ok(step && tools[step.tool])
+            assert.ok(!tools.apply_field_dictionary)
+            assert.doesNotMatch(JSON.stringify(context), /private-wrong-ref/)
+            return step
+        },
+    }))
+    const blocks = await assistant.turn(assistantInput({ datasourceIds: [id], instruction, current }), turnOptions)
+    const [component] = assertDraft(blocks).components
+    assert.ok(component?.type === "table" && component.columns?.some(c => c.field === "rank" && c.width === 140))
+    assert.equal(steps.length, 0)
+})
+
 test("a model read batch and a cache hit retain their respective origins in activity", async () => {
     const lookup = toolCall("list_datasets", { search: "ticket" })
     const { activity } = await simulate([{ kind: "metadata", calls: [lookup, describe] }, describe, query()])
@@ -70,16 +120,59 @@ test("a metadata argument failure identifies its path before either a single rea
     }
 })
 
-test("a conflict between a non-edit plan and an edit goes back to the planner without applying the conflicting operation", async () => {
+test("a non-edit estimate does not veto a subsequent authorized edit", async () => {
     const first = toolCall("plan_workspace", { actions: [{ kind: "other" }] })
-    const wrong = toolCall("propose_workspace", { mode: "operations", candidate: {
-        operations: [{ type: "component.rename", componentId: "t", title: "uncommitted" }],
+    const edit = toolCall("propose_workspace", { mode: "operations", candidate: {
+        operations: [{ type: "component.rename", componentId: "t", title: "committed" }],
     } })
-    const corrected = toolCall("plan_workspace", { actions: [{ kind: "rename", targetId: "t", title: "committed" }] })
-    const { result, prompts } = await simulate([first, wrong, corrected], "改一下标题", true)
-    assert.deepEqual(prompts[2]?.validation?.[0]?.path, ["actions", 0, "kind"])
-    assert.doesNotMatch(JSON.stringify(prompts[2]), /uncommitted/)
-    assert.equal(assertDraft(result).components[0]?.title, "committed")
+    const { result, prompts } = await simulate([first, edit], "改一下标题", true)
+    assert.equal(prompts.length, 2)
+    assert.deepEqual(assertDraft(result), { ...current, components: [{ ...current.components[0], title: "committed" }] })
+})
+
+test("C22 distinct operations under the same synthetic editPlan diagnostic do not trigger a split", async () => {
+    const plan = toolCall("plan_workspace", { actions: [{ kind: "add", outputs: ["count"] }] })
+    const propose = (op: object) => toolCall("propose_workspace", { mode: "operations", candidate: { operations: [op] } })
+    const { prompts, result } = await simulate([
+        plan,
+        propose({ type: "workspace.rename", title: current.title }),
+        propose({ type: "component.rename", componentId: "t", title: "明细" }),
+        propose({ type: "component.update", componentId: "t", changes: { title: "明细" } }),
+        propose({ type: "component.rename", componentId: "t", title: "修订" }),
+    ], "修改", true)
+    for (const prompt of prompts.slice(2)) {
+        assert.deepEqual(prompt.validation?.[0]?.path, ["editPlan"])
+        assert.ok(!Object.hasOwn(prompt, "recovery"))
+    }
+    assert.equal(assertDraft(result).components[0]?.title, "修订")
+})
+
+test("C27 an identical SELECT rechecks a failed preflight instead of replaying a driver failure", async () => {
+    const steps = [describe, query(), query()]
+    let calls = 0
+    const assistant = new WorkspaceAssistant({
+        getPublic: () => ({ id, name: "虚构测试", engine: "sqlite" }),
+        isScopeCurrent: () => true,
+        describe: async () => fixtureSchema({ warnings: [], tables: [{ name: table,
+            columns: [{ name: "state", type: "TEXT" }, { name: "rank", type: "INTEGER" }] }] }),
+        prepareRead: async prepared => {
+            if (!calls++) throw new ServiceError("invalid_input", "预检未通过", "sql_invalid")
+            return fixturePrepareRead(prepared)
+        },
+    }, () => ({ async request() { return steps.shift() } }))
+    const result = await assistant.turn(assistantInput({ datasourceIds: [id], instruction: "读取明细" }), turnOptions)
+    assert.equal(calls, 2)
+    assert.equal(result[0]?.kind, "sql")
+    assert.deepEqual(steps, [])
+})
+
+test("C22 distinct query lookups retain independent correction opportunities", async () => {
+    const missing = ["one", "two", "three"].map(queryId => toolCall("describe_workspace", { queryId }))
+    const valid = toolCall("describe_workspace", { queryId: "q" })
+    const changed = sql + " ORDER BY rank"
+    const { result, prompts } = await simulate([...missing, valid, replace(changed)], "排序", true)
+    assert.equal(assertDraft(result).queries[0]?.sql, changed)
+    for (const prompt of prompts.slice(1, 4)) assert.deepEqual(prompt.validation?.[0]?.path, ["queryId"])
 })
 
 test("a denied dataset cannot leak its name to a fresh plan", async () => {

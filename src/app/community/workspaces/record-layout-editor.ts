@@ -47,8 +47,7 @@ export function inspectLayout(table: Table, view: RecordLayout | undefined, visi
     const shown = new Set(recordVisibleFields(view, visible))
     const form = table.form
     const blocked = form?.updateEntry ? form.fields.filter(({ field }) => field !== form.keyField &&
-        (!shown.has(field) || hasDisplayOverride(table, field) ||
-            !!view && table.columns?.some(c => c.field === field && c.format === "maskedPhone"))).map(f => f.field) : []
+        (!shown.has(field) || hasDisplayOverride(table, field))).map(f => f.field) : []
     let error = ""
     if (view && !view.titleField) error = "请选择主标题。"
     else if (assigned.length !== used.size) error = "同一字段只能使用一次，请移除重复字段。"

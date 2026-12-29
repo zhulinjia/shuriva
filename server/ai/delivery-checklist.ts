@@ -3,7 +3,7 @@ import type { TaskProgress } from "../../shared/schemas/task-progress.js"
 import { proofOf, type DeliveryFact } from "./delivery-facts.js"
 import { tasksOf } from "./delivery-goal.js"
 import { matchTarget } from "./delivery-match.js"
-import { needsField, type DeliveryTarget } from "./schemas/delivery-target.js"
+import type { DeliveryTarget } from "./schemas/delivery-target.js"
 import { reviewEnvelopeSchema, reviewIdSchema, reviewItemSchema, type Delivery, type ReviewItem } from "./schemas/delivery.js"
 import type { Turn } from "./turn-state.js"
 
@@ -19,42 +19,38 @@ export type Expected = {
     issue?: ReviewIssue
 }
 
-// Plan conservatively before evidence exists. During split recovery reserve
-// a review only for declared obligations, otherwise keep room for the draft.
+// Reserve review space only for the current evidence requirements.
 export function reviewPolicy({ delivery, priorTaskProgress, targets }: Pick<Turn, "delivery" | "priorTaskProgress" | "targets">) {
-    const mandatory = !!(delivery?.allOrNothing || (delivery?.requirements.length ?? 0) > 1 ||
-        priorTaskProgress || (targets?.length ?? 0) > 1)
-    const display = !!targets?.some(target => target.check === "display")
-    const mapping = delivery?.goal === "create" && targets?.some(t => t.kind === "dictionary" || t.kind === "color")
+    const mandatory = !!(delivery?.review || delivery?.allOrNothing || priorTaskProgress)
     return {
         mandatory,
-        reserve: mandatory || display,
-        reserveRecovery: !!delivery && mandatory,
-        checkEvidence: display || !!mapping,
+        reserve: mandatory,
+        checkEvidence: (delivery?.requirements.length ?? 0) > 1 || (targets?.length ?? 0) > 1,
     }
 }
 
 export function expectedItems(turn: Turn, delivery: Delivery, facts: Facts): Expected[] {
-    const available = Array.from(facts.values())
-    const multiple = available.filter(f => f.kind === "component").length > 1
-    return tasksOf(turn, delivery).map(({ requirement, id: taskId, proof }) => {
+    return tasksOf(turn, delivery).map(({ requirement, id: taskId }) => {
         const targets = turn.targets?.filter(target => target.taskId === taskId) ?? []
-        const kind = proof ?? targets[0]?.kind
+        const kinds = new Set(targets.map(t => t.kind))
+        const kind = kinds.size === 1 ? targets[0]?.kind : undefined
         const base = { taskId, requirement, kind }
-        if (!targets.length) {
-            // A single, unambiguous structural fact may stand alone. Field
-            // bindings and repeated kinds must be named before the review.
-            const choices = available.filter(f => !f.removed && f.kind === kind)
-            const ambiguous = !kind || needsField(kind) || choices.length > 1 ||
-                multiple && kind !== "copy" || delivery.requirements.filter(t => t.proof === kind).length > 1
-            return { ...base, possibleRefs: ambiguous ? [] : choices.map(f => f.ref),
-                ...(ambiguous && { issue: "review_ambiguous" as const }) }
-        }
-        const matched = targets.map(t => matchTarget(t, facts))
+        if (!targets.length) return { ...base, possibleRefs: [], issue: "review_ambiguous" as const }
+        const matched = targets.map(t => {
+            // Only the server can know the new ID assigned by a copy action.
+            if (t.kind === "copy" && t.sourceId === t.componentId) {
+                const copies = [...facts.values()].filter(f => f.kind === "copy" && f.sourceId === t.sourceId)
+                if (copies.length === 1) return matchTarget({ ...t, componentId: copies[0]!.componentId }, facts)
+            }
+            return matchTarget(t, facts)
+        })
         const issue = matched.find(m => m.issue)?.issue
         const possibleRefs = [...new Set(matched.flatMap(m => m.refs))]
-        if (!issue && !possibleRefs.some(ref => facts.get(ref)?.kind === kind))
-            return { ...base, possibleRefs: [], issue: "review_kind_mismatch" as const }
+        // Aliases and optional control properties may describe the same control.
+        // Count verified bindings, not the number of submitted target objects.
+        const controls = targets.filter(t => t.kind === "control").length
+        if (!issue && possibleRefs.filter(r => facts.get(r)?.kind === "control").length < controls)
+            return { ...base, possibleRefs, issue: "review_incomplete" as const }
         return { ...base, possibleRefs, ...(issue && { issue }) }
     })
 }
@@ -63,6 +59,26 @@ export function pendingItem(turn: Turn, { taskId: id, requirement }: Expected, e
     const existing = turn.taskProgress?.items.find(p => p.id === id) ?? turn.priorTaskProgress?.items.find(p => p.id === id)
     const deps = existing?.dependsOn?.filter(dep => expected.some(e => e.taskId === dep))
     return { id, requirement, status: "in_progress", ...(deps?.length && { dependsOn: deps }) }
+}
+
+// Only the model’s explicit bindings can be verified locally. Preserve reported gaps
+// and require the same concrete facts as a model-supplied review.
+export function verifiedItems(turn: Turn, expected: Expected[], facts: Facts) {
+    const items = new Map<string, Item>()
+    for (const target of expected) {
+        const id = target.taskId
+        const report = turn.taskProgress?.items.find(item => item.id === id)
+        if (report && report.status !== "completed") {
+            items.set(id, { ...report, requirement: target.requirement })
+            continue
+        }
+        const item = checkItem({ taskId: id, status: "completed", refs: target.possibleRefs }, target, facts)
+        if ("issue" in item) continue
+        if (report && (report.componentIds?.some(id => !item.componentIds?.includes(id)) ||
+            item.componentIds?.some(id => !report.componentIds?.includes(id)))) continue
+        items.set(id, item)
+    }
+    return items
 }
 
 function checkItem(item: ReviewItem, expected: Expected, facts: Facts): Item | ReviewIssueDetail {

@@ -27,6 +27,10 @@ function updateDimension(draft: WorkspaceDocument, component: Chart, splitBy: st
 
 export function patchChart(draft: WorkspaceDocument, component: Chart,
     { appearance, analysis, series, splitBy, time }: Pick<Changes, "appearance" | "analysis" | "series" | "splitBy" | "time">) {
+    if (analysis?.warning === null && analysis.warningOperator === undefined) analysis = { ...analysis, warningOperator: null }
+    if ((analysis?.anomaly === false || analysis?.anomaly === null) && analysis.anomalyMultiplier === undefined) {
+        analysis = { ...analysis, anomalyMultiplier: null }
+    }
     for (const [key, patch] of [["appearance", appearance], ["analysis", analysis]] as const) {
         if (patch === undefined) continue
         const options = patch && Object.entries({ ...component[key], ...patch }).filter(([, value]) => value != null)

@@ -45,7 +45,7 @@ test("growth handles scientific notation and refuses partial, zero and missing b
     const base = projectSeries(chart, ["2024-01-04","2024-01-05","2024-01-06"].map((period) => ({period,value:"1.15e22"})), undefined,undefined,current)
     const plot = projectSeries(chart, [{period:"2024-01-01",value:"1e22"},{period:"2024-01-02",value:0}],undefined,undefined,plan.other)
     const combined = comparePeriod(base,chart,{plan,plot},false)
-    assert.deepEqual(combined.slots.map((s) => s.notes?.[0]), ["较上期 +15.00%","较上期 基期为 0，无法计算增幅","较上期 数据不完整"])
+    assert.deepEqual(combined.slots.map((s) => s.notes?.[0]), ["较上期 0.15","较上期 基期为 0，无法计算增幅","较上期 数据不完整"])
     assert.equal(comparePeriod(base,chart,{plan,plot},true).metrics.length,1)
 })
 
@@ -72,7 +72,7 @@ test("full days compare by matching local hours; precise baselines use only serv
     const period = "2026-05-02 11:20 至 2026-05-02 12:00"
     const combined = comparePeriod(base, chart, { plot, matches: [{ key: window.firstKey, period }] }, false)
     assert.equal(combined.slots[0]?.baseline?.period, period)
-    assert.equal(combined.slots[0]?.baseline?.change, "+50.00%")
+    assert.equal(combined.slots[0]?.baseline?.change, "0.5")
     assert.equal(combined.slots[1]?.baseline?.change, "无对应时段")
     assert.equal(combined.slots[1]?.values.at(-1), null)
 })

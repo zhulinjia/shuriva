@@ -9,6 +9,32 @@ function project(chart: Chart, amounts: (number | string | null)[]) {
     return projectSeries(chart, rows)
 }
 
+for (const [id, operator, label, matches] of [
+    ["A09", "gt", "高于", [2, 4]],
+    ["A10", "lt", "低于", [0, 3]],
+] as const) {
+    test(`${id} strict ${operator} warning uses raw decimals on both complete and partial charts`, () => {
+        const chart: Chart = { ...base, analysis: { warning: 80, warningOperator: operator } }
+        const plot = project(chart, [70, 80, 90, "79.99999999999999999999", "80.00000000000000000001", null])
+        for (const partial of [true, false]) {
+            const result = analyze(plot, chart, partial)
+            assert.deepEqual(result.slots.flatMap(({ notes }, i) => notes ? [i] : []), matches)
+            for (const index of matches) assert.deepEqual(result.slots[index]?.notes, [label + "预警线"])
+            assert.equal(result.summary, (partial ? "当前结果中有 " : "") + "2 项" + label + "预警线")
+        }
+    })
+}
+
+test("configurable IQR fences use the exact multiplier and exclude neither boundary", () => {
+    const plot = project({ ...base, analysis: { anomaly: true } }, ["9007199254740992.01", "9007199254740992.02", "9007199254740992.03",
+        "9007199254740992.04", "9007199254740992.05"])
+    for (const [anomalyMultiplier, count] of [[0.499, 2], [0.5, 0], [2, 0], [undefined, 0]] as const) {
+        const output = analyze(plot, { ...base, analysis: { anomaly: true, anomalyMultiplier } }, false)
+        assert.equal(output.summary, `异常值 ${count} 项（${anomalyMultiplier ?? 1.5} 倍四分位距）`)
+        assert.equal(output.slots.filter(slot => slot.notes).length, count)
+    }
+})
+
 test("sum, moving mean and warning compare raw decimals independently of chart coordinates", () => {
     const chart = { ...base, analysis: { cumulative: true, movingAverage: 2, summary: true, warning: 0.02 } }
     const plot = project(chart, ["9007199254740993.01", ".02", "-9.007199254740993e15"])
@@ -24,15 +50,15 @@ test("sum, moving mean and warning compare raw decimals independently of chart c
     assert.deepEqual(plot, copy)
 })
 
-test("currency formatting follows the configured scale but reference lines use raw units, including zero", () => {
+test("ordinary derived values and reference lines stay in raw units, including zero", () => {
     const chart: Chart = {
-        ...base, valueFormat: { format: "currency", scale: "cents" },
+        ...base,
         analysis: { summary: true, warning: 101, target: 0, cumulative: true, movingAverage: 2 },
     }
     const result = analyze(project(chart, [101, 202, 303]), chart, false)
     assert.deepEqual(result.lines?.map(({ kind, value }) => [kind, value]), [["target", 0], ["warning", 101], ["average", 202]])
-    assert.deepEqual(result.slots[1]?.originals, ["¥2.02", "¥3.03", "¥1.52"])
-    assert.equal(result.summary, "最高 ¥3.03（3） · 最低 ¥1.01（1） · 平均 ¥2.02")
+    assert.deepEqual(result.slots[1]?.originals, ["202", "303", "151.5"])
+    assert.equal(result.summary, "最高 303（3） · 最低 101（1） · 平均 202")
 })
 
 test("a gap stops cumulative totals and restarts the moving window, explicit zero fill counts as a real period", () => {
@@ -49,7 +75,7 @@ test("a gap stops cumulative totals and restarts the moving window, explicit zer
     const zero = run("zero")
     assert.deepEqual(zero.slots.map((s) => s.values[1]), [2, 2, 8, 16, 26])
     assert.deepEqual(zero.slots.map((s) => s.values[2]), [null, 1, 3, 7, 9])
-    assert.equal(zero.slots[1]?.originals[3], "0.00%")
+    assert.equal(zero.slots[1]?.originals[3], "0")
     assert.match(zero.summary!, /平均 5.2/)
 })
 
@@ -59,13 +85,13 @@ test("ranking keeps stable ties, source indices and the full denominator for sha
     const result = analyze(plot, chart, false)
     assert.deepEqual(result.slots.map((s) => s.indices[0]), [2, 0])
     assert.deepEqual(result.slots.map((s) => s.values), [[4, 0.4], [3, 0.3]])
-    assert.deepEqual(result.slots.map((s) => s.originals[1]), ["40.00%", "30.00%"])
+    assert.deepEqual(result.slots.map((s) => s.originals[1]), ["0.4", "0.3"])
     assert.equal(result.metrics[1]?.mark, "line")
     assert.equal(result.metrics[1]?.axis, "right")
     assert.match(result.summary!, /平均 3\.333333/)
     const horizontal = analyze(plot, { ...chart, chartType: "horizontalBar" }, false)
     assert.equal(horizontal.metrics.length, 1)
-    assert.deepEqual(horizontal.slots[0]?.notes, ["占比 40.00%"])
+    assert.deepEqual(horizontal.slots[0]?.notes, ["占比 0.4"])
     const large = analyze(project(chart, ["9007199254740992.01", "9007199254740992.02"]), chart, false)
     assert.equal(large.slots[0]?.indices[0], 1)
 })
@@ -97,13 +123,13 @@ test("truncated results or an incomplete timeline suppress derived metrics, reta
     }
 })
 
-test("small decimals retain nonzero means and shares with exact percentage rounding", () => {
+test("small decimals retain nonzero means and shares without fixed percentage rounding", () => {
     const chart = { ...base, analysis: { share: true, movingAverage: 2 } }
     const result = analyze(project(chart, [0, "0.00000001", "1e30"]), chart, false)
     assert.equal(result.slots[1]?.originals[1], "0.000000005")
     assert.equal(result.slots[1]?.values[2], 1e-38)
     const edge = analyze(project(chart, [1, "19999.0000000000000000001"]), chart, false)
-    assert.equal(edge.slots[0]?.originals[2], "0.00%")
+    assert.ok(Number(edge.slots[0]?.originals[2]) > 0)
 })
 
 test("invalid input, negative parts, zero totals and overflow never produce fabricated curves", () => {

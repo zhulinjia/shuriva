@@ -1,3 +1,4 @@
+import { TransformIntents } from "./transform-intents.js"
 import { randomBytes } from "node:crypto"
 import { MAX_DIALOGUE_REF } from "../../shared/assistant-limits.js"
 import type { DialogueStatus } from "../../shared/schemas/assistant-trace.js"
@@ -62,6 +63,7 @@ class MemorySnapshots {
 
 /** History proves no authority. Evidence, choices and approvals remain process-local. */
 export class DialogueReferences {
+    readonly transformIntents = new TransformIntents(capacity)
     readonly #codec: Pick<Storage, "seal" | "open">
     readonly #snapshots: SnapshotStore | MemorySnapshots
     readonly #issuer = randomBytes(16).toString("hex")
@@ -98,7 +100,8 @@ export class DialogueReferences {
         const dialogue = saved.dialogue
         if (saved.issuer === this.#issuer) return { status: "restored", dialogue }
         // Pending private edits are transient, even when the user can resume the conversation.
-        delete dialogue.display
+        delete dialogue.pending
+        delete dialogue.transformQueue
         return { status: "restarted", dialogue }
     }
 }

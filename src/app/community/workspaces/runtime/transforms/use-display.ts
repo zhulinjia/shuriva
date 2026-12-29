@@ -1,3 +1,4 @@
+import type { chartFrame } from "@/components/workspace-blocks/chart/derived"
 import { PreviewLeases } from "./host"
 import { reportRuntime } from "@/services/api/log-center"
 import { useContext, useLayoutEffect, useState, useSyncExternalStore } from "react"
@@ -16,7 +17,7 @@ export function useRuntimeGeneration(active: boolean) {
 type Snapshot = { read: string; epoch: string; fields: ReadonlyMap<string, TransformDisplay> }
 export function useTransformDisplay(
     { document, scope }: QueryContext, componentId: string, epoch: string,
-    rows?: WorkspaceQueryRow[], read?: string,
+    rows?: WorkspaceQueryRow[], read?: string, frame?: ReturnType<typeof chartFrame>,
 ) {
     const [snapshot, setSnapshot] = useState<Snapshot>()
     const [permission, setPermission] = useState<string>()
@@ -48,12 +49,12 @@ export function useTransformDisplay(
                 setSnapshot({ read, epoch, fields: new Map(fields) })
             }
             void displayTransform({
-                workspace, component, query, rows, read, binding, history, confirmed,
+                workspace, component, query, rows, read, frame, binding, history, confirmed,
                 register: register ? (lease) => register([lease]) : undefined,
             }, controller.signal, publish).catch(() => publish({ state: "failed" }))
         }
         return () => controller.abort()
-    }, [workspace, revision, bindings, component, query, read, rows, epoch, confirmed, history, register])
+    }, [workspace, revision, bindings, component, query, read, rows, frame, epoch, confirmed, history, register])
 
     function confirm(token: string) { setPermission(token) }
 

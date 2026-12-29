@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { refundConfirmationLabel } from "../action-operations.js"
 import { uuidSchema } from "./identifiers.js"
 import { tableQueryParamsSchema, type TableQueryParams } from "./table-query.js"
 import { workspaceRuntimeParamsSchema } from "./workspace.js"
@@ -45,7 +46,7 @@ export const exportTicketSchema = downloadSchema.extend({ expiresAt: z.int().pos
 export const refundRequestSchema = pageRequest.extend({ key: z.int().positive() })
 export const refundConfirmSchema = refundRequestSchema.extend({ confirmation: token })
 export const refundPreviewSchema = z.strictObject({
-    ...preview, keyField: name, key: z.int().positive(), actionName: z.literal("申请退款（沙箱）"), executionId: uuidSchema,
+    ...preview, keyField: name, key: z.int().positive(), actionName: z.literal(refundConfirmationLabel), executionId: uuidSchema,
 })
 export const refundStatusSchema = z.strictObject({
     executionId: uuidSchema,

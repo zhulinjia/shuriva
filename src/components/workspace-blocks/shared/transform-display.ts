@@ -1,7 +1,6 @@
 import type { TransformBinding } from "@shared/schemas/browser-transform"
-import type { ValueFormat } from "@shared/schemas/workspace-blocks/value-format"
+import { displayText, validTransformValue } from "@shared/transform-result"
 import type { BlockResult, TransformDisplay } from "./types.js"
-import { formattedValue } from "./scalar.js"
 
 type Source = { transforms?: readonly TransformBinding[] }
 
@@ -20,8 +19,13 @@ export function transformColumn(
     for (let i = 0; i < count; i++) {
         const value = display.values[i]
         if (!Object.hasOwn(display.values, i)) return { state: "failed" }
-        if (value == null) continue
-        if (binding.output === "text" ? typeof value !== "string" : !Number.isFinite(value)) return { state: "failed" }
+        if (value !== undefined && !validTransformValue(value, binding.output)) return { state: "failed" }
+    }
+    if (display.derived) {
+        if (binding.scope !== "value") return { state: "failed" }
+        for (const value of display.derived.values()) {
+            if (!validTransformValue(value, binding.output)) return { state: "failed" }
+        }
     }
     return display
 }
@@ -33,9 +37,7 @@ const status = {
     pending: "正在处理…",
 }
 
-export function transformText(display: TransformDisplay, index: number, format?: ValueFormat) {
+export function transformText(display: TransformDisplay, index: number) {
     if (display.state !== "ready") return status[display.state]
-    const value = display.values[index]
-    if (value === undefined) return "未匹配"
-    return formattedValue(value, typeof value === "number" ? format : undefined)
+    return displayText(display.values[index])
 }

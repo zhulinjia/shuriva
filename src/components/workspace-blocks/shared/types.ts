@@ -1,6 +1,6 @@
 import type { WorkspaceDocument, WorkspaceQuery } from "@shared/schemas/workspace"
 import type { QueryDetails, WorkspaceQueryRow } from "@shared/schemas/workspace-results"
-import type { VersionDisplay } from "@shared/schemas/workspace-versions"
+import type { TransformValue } from "@shared/transform-result"
 
 type Component = WorkspaceDocument["components"][number]
 type Configs = { [C in Component as C["type"]]: C }
@@ -8,7 +8,7 @@ export type BlockType = keyof Configs
 export type BlockConfig<T extends BlockType> = Configs[T]
 
 export type TransformDisplay =
-    | { state: "ready"; values: readonly (string | number | null | undefined)[]; deadline: number }
+    | { state: "ready"; values: readonly (TransformValue | undefined)[]; derived?: ReadonlyMap<string, TransformValue>; deadline: number }
     | { state: "pending" | "paused" | "failed" | "confirmation" }
 
 export type QueryInspection = {
@@ -34,8 +34,7 @@ export type BlockResult = {
     transformControl?: import("react").ReactNode
     transformScope?: string
     rows: WorkspaceQueryRow[]
-    /** Present only in read-only history. Marks use the same response row order. */
-    versionDisplay?: VersionDisplay
+    history?: boolean
     hasMore: boolean
     status: "loading" | "paused" | "ready" | "error"
     pending: boolean

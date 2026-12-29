@@ -1,3 +1,4 @@
+import { activateProposal } from "./fixtures/display-proposal.js"
 import assert from "node:assert/strict"
 import { grantFixture } from "./fixtures/browser-access.js"
 
@@ -23,7 +24,7 @@ export default async function assistantFollowup(page, origin) {
         }],
         components: ["paymentsFirst", "paymentsSecond"].map((id, index) => ({
             id, queryId: "payments", type: "table", title: index ? "第二张表" : "第一张表",
-            columns: [{ field: "amount", label: "金额", format: "number", precision: 1 }],
+            columns: [{ field: "amount", label: "金额" }],
         })),
     })
     const endpoint = origin + "/api/workspaces/" + saved.id
@@ -36,44 +37,39 @@ export default async function assistantFollowup(page, origin) {
     const editor = page.getByLabel("描述工作台需求", { exact: true })
     const cell = (name, value) => page.getByRole("region", { name, exact: true }).getByText(value, { exact: true })
     async function edit(text, precision) {
-        await cell("第一张表", "600.0").waitFor()
+        await cell("第一张表", "600").waitFor()
         if (!await editor.isVisible()) await page.getByRole("button", { name: "展开 AI", exact: true }).click()
         await editor.fill(text)
-        const [result, persisted] = await Promise.all([
+        const [result] = await Promise.all([
             page.waitForResponse(turns).then(async response => {
                 const body = await response.json()
                 assert.ok(response.ok(), body.code)
-                assert.ok(body.blocks.some(b => b.kind === "draft" && b.mode === "edit"), text)
+                assert.equal(body.proposal?.candidate.componentId, "paymentsSecond")
                 return { input: response.request().postDataJSON(), body }
             }),
-            page.waitForResponse(r => r.url() === endpoint && r.request().method() === "PUT"),
             editor.press("Enter"),
         ])
-        assert.ok(persisted.ok())
-        const next = await persisted.json()
-        const expected = structuredClone(saved.document)
-        expected.components[1].columns[0].precision = precision
-        assert.deepEqual(next.document, expected)
+        const next = await activateProposal(page, origin, saved.id, result.body.proposal)
+        assert.deepEqual(next.document.queries, saved.document.queries)
+        assert.deepEqual(next.document.components[0], saved.document.components[0])
+        assert.deepEqual(next.document.components[1].columns, saved.document.components[1].columns)
+        assert.deepEqual(next.document.components[1].transforms.map(binding => binding.target), ["amount"])
         assert.equal(next.revision, saved.revision + writes.length)
         await cell("第二张表", "600." + "0".repeat(precision)).waitFor()
-        await cell("第一张表", "600.0").waitFor()
+        await cell("第一张表", "600").waitFor()
         return result
     }
 
     await page.goto(origin + "/community?workspace=" + saved.id)
-    const first = await edit("第二张表的金额保留两位小数", 2)
-    assert.ok(first.body.dialogueRef)
+    await edit("第二张表的金额保留两位小数", 2)
     await page.reload()
     const next = await edit("再多一位", 3)
     assert.equal(next.input.instruction, "再多一位")
-    assert.equal(next.input.conversationId, first.input.conversationId)
-    assert.equal(next.input.dialogueRef, first.body.dialogueRef)
-    assert.equal(next.input.restoreHistory, true)
-    assert.equal(next.input.editor.recent, undefined)
-    assert.equal(next.input.focus, undefined)
+    assert.doesNotMatch(JSON.stringify(next.input), /toFixed\(|member-only-/)
     assert.equal(writes.length, 2)
     const final = await info()
-    assert.equal(final.generationRequests - initial.generationRequests, 3)
+    // Two plans and two isolated script generations.
+    assert.equal(final.generationRequests - initial.generationRequests, 4)
     assert.equal(final.unexpectedRequests, 0)
     assert.deepEqual(errors, [])
 }

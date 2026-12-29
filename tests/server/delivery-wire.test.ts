@@ -81,23 +81,23 @@ test("target diagnostics distinguish the proof kind from the presentation role w
         assert.match(role.reason, /普通表格.*省略 role.*recordView.*图表/)
         const kind = issue({ kind: "private-kind" })
         assert.partialDeepStrictEqual(kind, { tool, path: ["targets", 1, "kind"], constraint: { choices: taskEvidenceKindSchema.options } })
-        assert.match(kind.reason, /proof.*操作名/)
+        assert.match(kind.reason, /kind.*操作名/)
         assert.partialDeepStrictEqual(issue({ taskId: "private-task" }), { tool, code: "invalid_reference", path: ["targets", 1, "taskId"] })
         assert.deepEqual(issue({ "private-key": "private-value" }).path, ["targets", 1])
         assert.equal(turn.targets, undefined)
     }
 })
 
-test("first and later delivery errors identify the same declared options across provider protocols", async () => {
+test("first and later declarations reject a superseded proof field consistently across provider protocols", async () => {
     const broken = { ...delivery, requirements: [
-        { requirement: "private-item", proof: "column" }, { requirement: "private-next", proof: "private-proof" },
+        { requirement: "private-item" }, { requirement: "private-next", proof: "private-proof" },
     ] }
     const args = { delivery: broken }
     const call = { kind: "call" as const, tool: toolName, args }
     const turn = { context: {}, delivery } as Turn
     const issue = rejected(() => acceptDeclaration(turn, call))
-    assert.partialDeepStrictEqual(issue, { tool: toolName, path: ["delivery", "requirements", 1, "proof"], code: "invalid_value",
-        constraint: { choices: taskEvidenceKindSchema.options } })
+    assert.partialDeepStrictEqual(issue, { tool: toolName, path: ["delivery", "requirements", 1], code: "unrecognized_keys", unknownCount: 1 })
+    assert.match(issue.reason, /requirement.*targets/)
     assert.equal(rejected(() => acceptDeclaration(turn, { ...call, tool: "private-tool" })).tool, undefined)
     const native = await modelDecision({}, options, "native")
     const catalog = await modelDecision({}, options, "catalog")
@@ -108,7 +108,7 @@ test("first and later delivery errors identify the same declared options across 
     const first = { toolName, input: { delivery } }
     const second = (input: object) => rejected(() => native.calls([first, { toolName, input }]))
     assert.deepEqual(second(args), { ...issue, callIndex: 1 })
-    assert.match(second({}).reason, /delivery.goal.*requirements.*proof/)
+    assert.equal(native.calls([first, { toolName, input: {} }]).kind, "metadata")
     assert.partialDeepStrictEqual(second({ delivery: { ...delivery, goal: "private-goal" } }), {
         path: ["delivery", "goal"], constraint: { choices: deliverySchema.shape.goal.options },
     })
@@ -117,15 +117,11 @@ test("first and later delivery errors identify the same declared options across 
         { code: "destination", tool: toolName, path: ["delivery"], callIndex: 1 })
 })
 
-test("a complete replacement cannot inherit a color instruction by reusing the previous output alias", () => {
+test("a retired dictionary target is rejected before binding any proposal", () => {
     const turn = { context: {}, delivery } as Turn
-    acceptTargets(turn, { kind: "call", tool: "propose_workspace", args: { mode: "create",
-        targets: [{ taskId: "t1", kind: "dictionary", componentId: "a", colors: "none", field: "phase" }] } })
-    acceptTargets(turn, { kind: "call", tool: "repair_proposal", args: {} })
-    assert.equal(turn.dictionaryTargets?.[0]?.colors, "none")
-    acceptTargets(turn, { kind: "call", tool: "propose_workspace", args: { mode: "create" } })
-    assert.equal(turn.dictionaryTargets, undefined)
-    assert.equal(turn.targets?.[0]?.colors, "none")
+    assert.throws(() => acceptTargets(turn, { kind: "call", tool: "propose_workspace", args: { mode: "create",
+        targets: [{ taskId: "t1", kind: "dictionary", componentId: "a", colors: "none", field: "phase" }] } }))
+    assert.equal(turn.targets, undefined)
 })
 
 test("catalog prefixes are stable across instructions and metadata, with delivery prose sent only once", async () => {
@@ -158,30 +154,85 @@ test("the workspace decision offers targets consistently without changing the re
             const schema = protocol === "native" ? await asSchema(decision.tools[name]!.inputSchema).jsonSchema :
                 JSON.parse(decision.prompt).toolCatalog.find((t: { name: string }) => t.name === name).parameters
             assert.equal(!!schema.properties.targets, name !== toolName)
-            assert.ok(schema.required.includes("delivery"))
+            assert.ok(schema.properties.delivery)
+            assert.equal(!!schema.required?.includes("delivery"), name !== toolName)
         }
     }
 })
 
-test("the first tool decision must declare an outcome on all provider protocols", async () => {
+test("C11–12 metadata can precede a declaration, and conflicting batch declarations identify the actual call", async () => {
     const native = await modelDecision({}, options, "native")
-    assert.throws(() => native.calls([{ toolName, input: {} }]))
-    assert.throws(() => native.calls([{ toolName, input: {} }, { toolName, input: { delivery } }]))
+    const read = { toolName, input: {} }
+    const declared = { toolName, input: { delivery } }
+    assert.equal(native.calls([read]).kind, "call")
+    for (const batch of [[read, read], [read, declared], [declared, read], [declared, read, declared]]) {
+        assert.equal(native.calls(batch).kind, "metadata")
+    }
+    assert.partialDeepStrictEqual(rejected(() => native.calls([read, declared, read,
+        { toolName, input: { delivery: { ...delivery, goal: "answer" } } }])), { code: "destination", callIndex: 3 })
     assert.throws(() => native.calls([{ toolName, input: { delivery: { ...delivery, requirements: ["明细", "筛选"] } } }]))
     assert.throws(() => native.calls([{ toolName, input: { delivery: { ...delivery, requirements: ["列表"], proofs: ["component"] } } }]))
     assert.throws(() => native.calls([{ toolName, input: { delivery: { ...delivery, requirements: [
-        { id: "p", requirement: "甲", proof: "control" }, { id: "p", requirement: "乙", proof: "component" },
+        { id: "p", requirement: "甲" }, { id: "p", requirement: "乙" },
     ] } } }]))
     assert.throws(() => native.calls([{ toolName, input: { delivery: { ...delivery, requirements: [
         { requirement: "甲", proof: "control" }, { requirement: "乙" },
     ] } } }]))
+    assert.equal(native.calls([{ toolName, input: { delivery: { ...delivery, requirements: [
+        { requirement: "甲" }, { requirement: "乙" },
+    ] } } }]).kind, "call")
     assert.throws(() => native.calls([{ toolName, input: { delivery } },
         { toolName, input: { delivery: { ...delivery, goal: "query" } } }]))
     assert.equal(native.calls([{ toolName, input: { delivery } }]).kind, "call")
     const catalog = await modelDecision({}, options, "catalog")
     const step = { kind: "call", tool: toolName }
-    assert.throws(() => catalog.calls([{ toolName: "assistant_step", input: { ...step, args: {} } }]))
+    assert.equal(catalog.calls([{ toolName: "assistant_step", input: { ...step, args: {} } }]).kind, "call")
     const structured = await modelDecision({}, options, "structured")
-    assert.throws(() => structured.structured({ ...step, argsJson: "{}" }))
+    assert.equal(structured.structured({ ...step, argsJson: "{}" }).kind, "call")
     assert.equal(structured.structured({ ...step, argsJson: JSON.stringify({ delivery }) }).kind, "call")
+})
+
+test("C54 optional declarations share a current full contract without losing a standalone target or bypassing validation", async () => {
+    const tool = options.tools.describe_dataset
+    const alone = await withDeliveryTargets({ plan_workspace: tool })
+    const pair = await withDeliveryTargets({ plan_workspace: tool, propose_workspace: tool })
+    const full = JSON.parse(JSON.stringify((await asSchema(alone.plan_workspace!.inputSchema).jsonSchema).properties?.targets))
+    assert.ok(full.items.properties.check && full.items.properties.taskId)
+    assert.equal(full.items.properties.expectedDisplay, undefined)
+    for (const protocol of ["native", "catalog", "structured"] as const) {
+        const decision = await modelDecision({}, { ...options, tools: { ...options.tools, ...pair } }, protocol)
+        const props = async (name: string) => JSON.parse(JSON.stringify(protocol === "native"
+            ? (await asSchema(decision.tools[name]!.inputSchema).jsonSchema).properties
+            : JSON.parse(decision.prompt).toolCatalog.find((t: { name: string }) => t.name === name).parameters.properties))
+        assert.deepEqual((await props("propose_workspace")).targets, full)
+        assert.match((await props("plan_workspace")).targets.items.description, /propose_workspace/)
+        assert.match((await props(toolName)).delivery.description, /plan_workspace/)
+        assert.ok((await props("plan_workspace")).delivery.properties.requirements)
+    }
+})
+
+test("C13 only the first executable submission requires delivery, later revisions are optional on every adapter", async () => {
+    const tool = "propose_workspace"
+    const tools = { ...options.tools, [tool]: options.tools.describe_dataset }
+    for (const protocol of ["native", "catalog", "structured"] as const) {
+        for (const first of [true, false]) {
+            const decision = await modelDecision({}, { ...options, tools, declareDelivery: first, reviseDelivery: !first }, protocol)
+            const submit = (args: object) => {
+                if (protocol === "native") return decision.calls([{ toolName: tool, input: args }])
+                if (protocol === "structured") return decision.structured({ kind: "call", tool, argsJson: JSON.stringify(args) })
+                return decision.calls([{ toolName: "assistant_step", input: { kind: "call", tool, args } }])
+            }
+            const schema = protocol === "native" ? await asSchema(decision.tools[tool]!.inputSchema).jsonSchema :
+                JSON.parse(decision.prompt).toolCatalog.find((t: { name: string }) => t.name === tool).parameters
+            assert.ok(schema.properties.delivery)
+            assert.equal(!!schema.required?.includes("delivery"), first)
+            if (first) assert.deepEqual(rejected(() => submit({})).path, ["delivery"])
+            else assert.equal(submit({}).kind, "call")
+            if (protocol === "native") assert.equal(rejected(() => decision.calls([
+                { toolName, input: {} }, { toolName: tool, input: { delivery } },
+            ])).code, "metadata_only")
+            assert.equal(submit({ delivery }).kind, "call")
+            assert.deepEqual(rejected(() => submit({ delivery: { ...delivery, goal: "private-invalid" } })).path, ["delivery", "goal"])
+        }
+    }
 })

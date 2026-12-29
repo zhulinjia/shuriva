@@ -1,3 +1,4 @@
+import { actionOperations, exportOperation, refundOperation } from "../../shared/action-operations.js"
 import { resolveQueryTable } from "../datasources/query-binding.js"
 import { uuidSchema } from "../../shared/schemas/identifiers.js"
 import { fieldPolicy, tablePolicy, type SourceAccess } from "../../shared/schemas/source-access.js"
@@ -47,7 +48,7 @@ export function assertExportProjection(query: WorkspaceQuery, source: Datasource
 export type Sandbox = { protocol: "idempotent-refund-status-v1"; serviceId: string; port: number; secret: string; grants(): readonly RefundGrant[] }
 export type WorkflowPilot = { exports?(): readonly ExportGrant[]; refunds?: Sandbox; reviewer?: "local-operator" }
 type Operation = WorkflowBinding["operation"]
-type Reference = Exclude<ActionReference, { operation: "support.note.update" }>
+type Reference = Extract<ActionReference, { operation: Operation }>
 
 export function validSandbox(service: Pick<Sandbox, "protocol" | "port" | "serviceId" | "secret">) {
     return service.protocol === "idempotent-refund-status-v1" && uuidSchema.safeParse(service.serviceId).success && Number.isInteger(service.port) && service.port >= 1024 &&
@@ -71,20 +72,20 @@ export class WorkflowPolicy {
     private resolve(id: string, operation: Operation) {
         let grant: ExportGrant | RefundGrant
         let endpoint: unknown
-        if (operation === "file.export") {
+        if (operation === exportOperation.id) {
             grant = single(this.pilot.exports?.() ?? [], id)
             if (!Array.isArray(grant.columns) || !grant.columns.length || grant.columns.length > 100 ||
                 grant.columns.some((name) => typeof name !== "string" || !name) || new Set(grant.columns).size !== grant.columns.length) unavailable()
-        } else {
+        } else if (operation === refundOperation.id) {
             const service = this.pilot.refunds
             if (!service || !validSandbox(service) || this.pilot.reviewer !== "local-operator") unavailable()
             grant = single(service.grants(), id)
             if (!grant.keyField || !uuidSchema.safeParse(grant.resourceId).success || grant.resourceId !== grant.resourceId.toLowerCase()) unavailable()
             endpoint = [service.serviceId, service.port]
-        }
+        } else unavailable()
         const source = this.requireSource(id)
-        if (source.id !== id || isApiEngine(source.engine) || (operation === "refund.request" && source.engine === "file")) unavailable()
-        const stamp = this.storage.fingerprint(JSON.stringify([operation, 1, grant, source.id, source.engine, source.config, endpoint]))
+        if (source.id !== id || isApiEngine(source.engine) || (operation === refundOperation.id && source.engine === "file")) unavailable()
+        const stamp = this.storage.fingerprint(JSON.stringify([operation, actionOperations[operation].version, grant, source.id, source.engine, source.config, endpoint]))
         return { grant, source, stamp }
     }
 
@@ -115,8 +116,8 @@ export class WorkflowPolicy {
         const descriptor = this.describe(query.datasourceId, reference.operation, tables, access)
         if (!descriptor || descriptor.table !== query.table) unavailable()
         const { stamp, source } = this.resolve(query.datasourceId, reference.operation)
-        if (reference.operation === "file.export") assertExportProjection(query, source, tables, access)
-        const binding = reference.operation === "file.export"
+        if (reference.operation === exportOperation.id) assertExportProjection(query, source, tables, access)
+        const binding = reference.operation === exportOperation.id
             ? { ...reference, bindingFingerprint: stamp }
             : { ...reference, bindingFingerprint: stamp, keyField: descriptor.keyField ?? unavailable() }
         this.authorize(query, binding, access)
@@ -130,8 +131,8 @@ export class WorkflowPolicy {
         if (!tablePolicy(access, grant.table)) unavailable()
         if ("columns" in grant) {
             const allowed = allowedExportColumns(grant, access)
-            if (action.operation !== "file.export" || !query.fields.some(name => allowed.includes(name))) unavailable()
-        } else if (!fieldPolicy(tablePolicy(access, grant.table), grant.keyField) || action.operation !== "refund.request" || action.keyField !== grant.keyField ||
+            if (action.operation !== exportOperation.id || !query.fields.some(name => allowed.includes(name))) unavailable()
+        } else if (!fieldPolicy(tablePolicy(access, grant.table), grant.keyField) || action.operation !== refundOperation.id || action.keyField !== grant.keyField ||
             !query.fields.includes(grant.keyField) || query.filters.length >= WORKSPACE_QUERY_FILTER_LIMIT) unavailable()
         return target
     }

@@ -127,7 +127,7 @@ test("changed fields, source scope, cancellation, timeout and provider errors ca
     await assert.rejects(repair(revoked.ref), invalid)
 })
 
-test("current activation generation and bounded proposal eviction invalidate stale candidates", async (t) => {
+test("activation changes invalidate stale candidates but unrelated tickets do not evict a valid proposal", async (t) => {
     const { input } = fixture(t)
     let epoch = "first"
     const tickets = new TransformTickets(() => epoch)
@@ -141,26 +141,40 @@ test("current activation generation and bounded proposal eviction invalidate sta
     const latest = attempt()
     for (let i = 0; i < 32; i++) tickets.issue({ ...input, session: "other " + i })
     const controller = new AbortController()
-    await assert.rejects(tickets.repair({ ref: latest.ref, code: "syntax_invalid" }, actor, controller.signal), invalid)
+    assert.deepEqual((await tickets.repair({ ref: latest.ref, code: "syntax_invalid" }, actor, controller.signal)).candidate, fixed)
     const pending = attempt()
     tickets.dispose()
     await assert.rejects(tickets.repair({ ref: pending.ref, code: "syntax_invalid" }, actor, controller.signal), invalid)
 })
 
-test("explicit trial and hand edits retire feedback before a worker can receive any input", async (t) => {
-    const { tickets, input, repair } = fixture(t)
-    for (const manual of [false, true]) {
-        const { ref } = tickets.issue(input)
-        assert.throws(() => tickets.startTrial(trial, actor, read), invalid)
-        const verify = tickets.startTrial({ ...trial, proposalRef: ref, source: manual ? "hand edited" : trial.source }, actor, read)
-        assert.equal(Boolean(verify), !manual)
-        await assert.rejects(repair(ref), invalid)
-        assert.throws(() => tickets.startTrial({ ...trial, proposalRef: ref }, actor, read), invalid)
-        assert.equal(tickets.startTrial(trial, actor, read), undefined)
+test("identical source text for 100 distinct display targets has independent preview tickets and separately checked writes", t => {
+    const { tickets, input } = fixture(t)
+    t.after(() => tickets.dispose())
+    const proposals = Array.from({ length: 100 }, (_, index) => tickets.issue({
+        ...input, candidate: { ...candidate, spec: { ...candidate.spec, target: "field" + index } },
+    }))
+    for (const proposal of proposals) {
+        const trialInput = { ...trial, ...proposal.candidate, proposalRef: proposal.ref }
+        assert.ok(tickets.startTrial(trialInput, actor, read))
+        assert.ok(tickets.startTrial(trialInput, actor, read))
+        tickets.cancel(proposal.ref, actor)
+        assert.throws(() => tickets.startTrial(trialInput, actor, read), invalid)
     }
+})
+
+test("only the exact proposal may be retried and previews close the model feedback channel", async t => {
+    const { tickets, input, repair } = fixture(t)
     const { ref } = tickets.issue(input)
-    assert.equal(tickets.startTrial({ ...trial, source: "manual editor" }, actor, read), undefined)
+    const original = { ...trial, proposalRef: ref }
+    assert.throws(() => tickets.startTrial(trial, actor, read), invalid)
+    assert.throws(() => tickets.startTrial({ ...original, source: "hand edited" }, actor, read), invalid)
+    assert.throws(() => tickets.startTrial({ ...original, spec: { ...original.spec, scope: "page" } }, actor, read), invalid)
+    const check = tickets.startTrial(original, actor, read)
     await assert.rejects(repair(ref), invalid)
+    assert.ok(tickets.startTrial(original, actor, read))
+    tickets.cancel(ref, actor)
+    assert.throws(check, invalid)
+    assert.throws(() => tickets.startTrial(original, actor, read), invalid)
 })
 
 test("real Community routes share trial authority, reject extra data and support idempotent cancellation", async (t) => {
@@ -213,4 +227,21 @@ test("real Community routes share trial authority, reject extra data and support
     assert.equal((await post(trialEndpoint, { ...current, ...fixed, proposalRef: fixedProposal.ref })).statusCode, 409)
     assert.equal((await post(repair, { ...request, ref: fixedProposal.ref })).statusCode, 409)
     assert.deepEqual(sent, ["contract_invalid"])
+})
+
+test("synthetic examples stay outside the bound candidate through correction and trial", async t => {
+    const { tickets, input, repair } = fixture(t)
+    t.after(() => tickets.dispose())
+    const example = { inputs: [{ name: "synthetic" }], expected: ["original"] }
+    const corrected = { ...example, expected: ["corrected"] }
+    const proposal = tickets.issue({ ...input, example, repair: async () => ({ ...fixed, example: corrected }) })
+    assert.deepEqual(proposal.example, example)
+    assert.deepEqual(proposal.candidate, candidate)
+    const next = await repair(proposal.ref)
+    assert.deepEqual(next.example, corrected)
+    assert.deepEqual(next.candidate, fixed)
+    const check = tickets.startTrial({ ...trial, ...fixed, proposalRef: next.ref }, actor, read)
+    check()
+    assert.ok(!Object.hasOwn(check, "example"))
+    assert.throws(() => tickets.issue({ ...input, example: { ...example, expected: [] } }))
 })

@@ -4,6 +4,8 @@ export type AssistantLimits = {
     toolCalls: number | null
     modelRequests: number | null
     timeoutSeconds: number
+    explanationSeconds: number
+    explanationTokens: number
     repairs: number | null
     inputTokens: number | null
     outputTokens: number | null
@@ -20,6 +22,8 @@ export const defaultAssistantLimits: AssistantLimits = Object.freeze({
     toolCalls: null,
     modelRequests: null,
     timeoutSeconds: 90,
+    explanationSeconds: 8,
+    explanationTokens: 512,
     repairs: null,
     inputTokens: null,
     outputTokens: null,
@@ -35,6 +39,8 @@ export const assistantLimitEnvironment = {
     toolCalls: "SHURIVA_AI_TOOL_CALLS",
     modelRequests: "SHURIVA_AI_MODEL_REQUESTS",
     timeoutSeconds: "SHURIVA_AI_TIMEOUT_SECONDS",
+    explanationSeconds: "SHURIVA_AI_EXPLANATION_SECONDS",
+    explanationTokens: "SHURIVA_AI_EXPLANATION_TOKENS",
     inputTokens: "SHURIVA_AI_INPUT_TOKENS",
     outputTokens: "SHURIVA_AI_OUTPUT_TOKENS",
     repairs: "SHURIVA_AI_REPAIRS",
@@ -57,7 +63,7 @@ export function readAssistantLimits(env: NodeJS.ProcessEnv = process.env): Assis
             throw new ModelConfigError(name + (key === "repairs" ? " 必须为非负安全整数。" : " 必须为正安全整数。"))
         }
         // Node treats overflowing timer delays as 1 ms.
-        if (key === "timeoutSeconds" && parsed * 1000 > 2 ** 31 - 1) {
+        if ((key === "timeoutSeconds" || key === "explanationSeconds") && parsed * 1000 > 2 ** 31 - 1) {
             throw new ModelConfigError(name + " 超出计时器支持的秒数上限。")
         }
         if ((key === "promptKiB" || key === "requestKiB") && !Number.isSafeInteger(parsed * 1024)) {

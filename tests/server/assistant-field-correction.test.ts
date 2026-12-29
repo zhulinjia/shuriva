@@ -225,11 +225,12 @@ test("a complete replacement is revalidated directly in the original tool", asyn
     assert.equal(trial.sent.length, 3)
 })
 
-test("a repair cannot replace the original tool and must fix malformed arguments before acceptance", async () => {
-    for (const answer of [finishDraft("r1"), toolCall("propose_sql", {}), toolCall("repair_proposal", {}),
+test("a workspace repair cannot finish with standalone SQL and must fix malformed arguments before acceptance", async () => {
+    const declared = toolCall("propose_workspace", { ...broken.args, delivery: { goal: "create", requirements: [{ requirement: instruction }] } })
+    for (const answer of [finishDraft("r1"), toolCall("propose_sql", { destination: "query", sourceId, sql: query.sql }), toolCall("repair_proposal", {}),
         toolCall("repair_proposal", { revision: 1, componentId: count.id, edits: [] }),
         toolCall("repair_proposal", { revision: 1, edits: [{op:"remove",path:["filters"]}] })]) {
-        const trial = fixture(broken, width, { answer, retryFix: true })
+        const trial = fixture(declared, width, { answer, retryFix: true })
         const [draft] = await trial.run()
         assert.ok(draft?.kind === "draft")
         assert.deepEqual(draft.document, workspaceDocumentSchema.parse({ ...saved, components: [{ ...table, layout: { width: "full" } }] }))

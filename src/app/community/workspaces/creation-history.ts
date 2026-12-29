@@ -55,9 +55,26 @@ export type AiMessage = { role: "user" | "assistant"; text: string; transient?: 
 export type CreationExchange = NonNullable<AssistantResponse["transcript"]>[number] & { traceId?: string }
 export type CreationAnswer = { reply: AssistantReply; history: readonly CreationExchange[]; selected?: Selection }
 export const resumedMessage = "发送时将尝试恢复本页对话，并重新核对数据源权限。"
-export function modelNote(delivered?: boolean, blocked?: string) {
-    if (blocked) return "本轮未完成 · 模型说明"
-    return delivered ? "模型说明" : "模型说明 · 本轮没有执行查询或保存修改"
+export function replyNote(block: Extract<AssistantBlock, { kind: "question" | "text" }>, delivered: boolean, activity?: AssistantResponse["activity"]) {
+    const completed = activity?.filter(step => step.kind === "tool" || step.kind === "system")
+    const verified = completed?.some(step => step.tool === "validate_query" && step.code === "ok")
+    if (block.blocked) {
+        const source = block.modelText ? "模型说明" : "系统诊断"
+        if (delivered) return "部分交付 · " + source
+        const drafts = completed?.filter(step => step.tool === "propose_workspace" || step.tool === "apply_field_dictionary")
+        if (drafts?.length) {
+            const result = drafts.some(step => step.code === "ok") ? "草稿通过校验" : "已尝试生成草稿"
+            return "本轮未完成 · " + source + " · " + result + "，未交付或保存"
+        }
+        if (verified) return "本轮未完成 · " + source + " · 有语句通过预检，未执行语句或保存修改"
+        return "本轮未完成 · " + source + (activity?.length ? " · 未交付草稿或查询方案" : "")
+    }
+    if (!block.modelText) return
+    if (delivered) return "模型说明"
+    if (completed?.some(step => step.tool === "inspect_field"))
+        return "模型说明 · 已尝试核对字段取值，未保存修改"
+    if (verified) return "模型说明 · 有语句通过预检，未执行语句或保存修改"
+    return "模型说明 · 本轮没有执行查询或保存修改"
 }
 
 export function privateExchange(reply: AssistantReply) {
@@ -66,8 +83,11 @@ export function privateExchange(reply: AssistantReply) {
 }
 
 function publicText(reply: AssistantReply) {
-    const parts = reply.blocks.flatMap(block => (block.kind === "text" || block.kind === "question") && !block.privateContext
-        ? block.modelText ? [modelNote(reply.delivered, block.blocked), block.text] : [block.text] : [])
+    const parts = reply.blocks.flatMap(block => {
+        if ((block.kind !== "text" && block.kind !== "question") || block.privateContext) return []
+        const note = replyNote(block, reply.delivered, reply.activity)
+        return note ? [note, block.text] : [block.text]
+    })
     return [...(reply.feedback?.notices ?? []), ...parts]
 }
 

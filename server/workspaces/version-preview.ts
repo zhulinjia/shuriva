@@ -1,8 +1,7 @@
-import { compileDisplayPlan, DisplayPageBudget } from "../../shared/display-plan/evaluate.js"
 import { statisticFields } from "../../shared/schemas/workspace-blocks/statistic-labels.js"
 import type { WorkspaceQueryRow } from "../../shared/schemas/workspace-results.js"
 import type { VersionQueryRequest } from "../../shared/schemas/workspace-requests.js"
-import { versionQueryPageSchema, versionQueryResultSchema, type VersionDisplay, type VersionDisplayColumn } from "../../shared/schemas/workspace-versions.js"
+import { versionQueryPageSchema, versionQueryResultSchema } from "../../shared/schemas/workspace-versions.js"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
 import { versionLabel } from "./version-changes.js"
 import { getWorkspaceComponentBinding } from "./runtime-validation.js"
@@ -13,12 +12,12 @@ function sanitizeChart(component: Extract<Component, { type: "chart" }>) {
     if (component.analysis) {
         delete component.analysis.target
         delete component.analysis.warning
+        delete component.analysis.warningOperator
         delete component.analysis.comparison
     }
     if (component.appearance) {
         delete component.appearance.xTitle
         delete component.appearance.yTitle
-        delete component.appearance.unit
     }
     for (const series of component.series ?? []) {
         if (series.label) series.label = versionLabel(series.label)
@@ -26,7 +25,7 @@ function sanitizeChart(component: Extract<Component, { type: "chart" }>) {
     if (component.time?.range?.type === "fixed") delete component.time.range
 }
 
-function sanitizeTable(component: Extract<Component, { type: "table" }>, columns: VersionDisplayColumn[]) {
+function sanitizeTable(component: Extract<Component, { type: "table" }>) {
     const view = component.recordView
     if (view?.kind === "alert") delete component.recordView
     if (view?.kind === "cards" || view?.kind === "list") {
@@ -41,13 +40,6 @@ function sanitizeTable(component: Extract<Component, { type: "table" }>, columns
         if (column.label) column.label = versionLabel(column.label)
         if (column.group) column.group = versionLabel(column.group)
         delete column.hint
-        // Historical SQL and parameter values must not become a second source of record values.
-        delete column.dictionary
-        delete column.rules
-        if (column.displayPlan) {
-            columns.push({ componentId: component.id, field: column.field })
-            delete column.displayPlan
-        }
     }
     if (component.columns) {
         component.columns = component.columns.filter((column) => Object.keys(column).some((key) => key !== "field"))
@@ -71,7 +63,6 @@ export function versionLayout(source: WorkspaceDocument) {
     const document = structuredClone(source)
     delete document.sqlActions
     delete document.actions
-    const columns: VersionDisplayColumn[] = []
     document.title = versionLabel(document.title)
     document.description = ""
     for (const component of document.components) {
@@ -110,7 +101,7 @@ export function versionLayout(source: WorkspaceDocument) {
         }
         if (component.type === "count") delete component.filters
         if (component.type !== "table") continue
-        sanitizeTable(component, columns)
+        sanitizeTable(component)
         for (const control of component.controls ?? []) {
             control.label = versionLabel(control.label)
             if (control.defaultValue === undefined) continue
@@ -118,40 +109,14 @@ export function versionLayout(source: WorkspaceDocument) {
             delete control.defaultValue
         }
     }
-    return { document, hasDefaults, filterCounts, displayColumns: columns }
-}
-
-// Community's authenticated owner can preview the effects on authorized outputs only.
-// Never compute on a probe row, a missing field.
-export function versionMarks(document: WorkspaceDocument, componentId: string, rows: WorkspaceQueryRow[]): VersionDisplay {
-    const table = document.components.find((item) => item.id === componentId)
-    if (table?.type !== "table") return []
-    const query = document.queries.find((item) => item.id === table.queryId)
-    const columns: VersionDisplay = []
-    const budget = new DisplayPageBudget()
-    const ordered = [...table.columns ?? []].sort((a, b) => a.field < b.field ? -1 : a.field === b.field ? 0 : 1)
-    for (const { field, displayPlan } of ordered) {
-        if (!displayPlan) continue
-        if (!query?.fields.includes(field) || rows.some((row) => !Object.hasOwn(row, field))) {
-            columns.push({ field, marks: rows.map(() => "unavailable") })
-            continue
-        }
-        const decisions = compileDisplayPlan(displayPlan).page(rows.map((row) => row[field]), budget)
-        columns.push({ field, marks: decisions.map((decision) => {
-            if (decision.kind === "inherit") return "inherit"
-            if (decision.kind === "error") return "unavailable"
-            return decision.value === "-" ? "dash" : "custom"
-        }) })
-    }
-    return columns
+    return { document, hasDefaults, filterCounts }
 }
 
 export function versionResult(
-    document: WorkspaceDocument, { revision, targetRevision, componentId }: VersionQueryRequest, readId: string,
+    { revision, targetRevision, componentId }: VersionQueryRequest, readId: string,
     result: { rows: WorkspaceQueryRow[]; hasMore?: boolean },
 ) {
-    const columns = versionMarks(document, componentId, result.rows)
-    const versionDisplay = { readId, revision, targetRevision, componentId, columns }
+    const versionDisplay = { readId, revision, targetRevision, componentId }
     const schema = result.hasMore === undefined ? versionQueryResultSchema : versionQueryPageSchema
     return schema.parse({ ...result, versionDisplay })
 }

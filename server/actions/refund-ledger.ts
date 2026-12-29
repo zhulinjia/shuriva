@@ -1,3 +1,4 @@
+import { refundOperation } from "../../shared/action-operations.js"
 import { randomUUID, timingSafeEqual } from "node:crypto"
 import type { RefundConfirm, RefundRequest, RefundStatus } from "../../shared/schemas/workflow.js"
 import { ServiceError } from "../errors.js"
@@ -48,7 +49,7 @@ export class RefundLedger {
     }
 
     private hash(kind: string, ...values: unknown[]) {
-        return this.storage.fingerprint(JSON.stringify(["refund.request", 1, kind, ...values]))
+        return this.storage.fingerprint(JSON.stringify([refundOperation.id, refundOperation.version, kind, ...values]))
     }
 
     private audit(record: RefundRecord, state: State, event: string, actor = "admin:1") {

@@ -6,13 +6,19 @@ import { fileURLToPath } from "node:url"
 // Each group owns its direct checks. Compose groups without starting a
 // second instance of the same test. The full CI suite remains independent.
 const groups = {
+    delivery: {
+        server: ["assistant-tool-policy", "assistant-replanning", "delivery-replanning", "delivery-effects", "delivery-match",
+            "turn-progress", "assistant-request-window", "workspace-stage", "partial-delivery", "assistant-explanation",
+            "assistant-diagnostics", "assistant-batch-recovery", "recovery-window", "field-inspection", "task-progress-page"],
+        browser: ["assistant-diagnostics", "assistant-followup", "repeated-repair", "field-inspection", "workspace-increment"],
+    },
     progress: {
         server: ["turn-progress"],
         browser: ["assistant-repair"],
     },
     format: {
-        server: ["table-format", "value-format", "column-format", "delivery-match"],
-        browser: ["table-format", "chart-settings"],
+        server: ["display-contract", "value-format", "transform-boundaries", "delivery-match"],
+        browser: ["table-format", "table-display", "dictionary-controls", "chart-settings"],
     },
     count: {
         server: ["count-display-contract", "query-row-count"],
@@ -37,7 +43,7 @@ const groups = {
     },
     script: {
         server: ["transform-contract", "transform-policy", "transform-ai", "transform-boundaries", "transform-repair"],
-        browser: ["transform-ai", "transform-components"],
+        browser: ["transform-ai", "transform-batch", "transform-bindings", "transform-components", "transform-fields", "transform-views"],
     },
     replay: {
         server: ["assistant-followup", "assistant-explanation", "assistant-request-window", "assistant-batch-recovery",

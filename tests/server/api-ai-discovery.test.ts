@@ -89,6 +89,26 @@ test("API discovery returns only authorized operation names, labels and public i
     assert.deepEqual(calls, [])
 })
 
+test("API field inspection exposes approved declarations only and never requests response data", async t => {
+    const { calls, tools, rest, graph } = await setup(t)
+    for (const target of [rest, graph]) {
+        const session = tools()
+        const detail = session.run("describe_dataset", { ...target, field: "name" })
+        assert.ok(detail.ok)
+        const json = JSON.stringify(detail.data)
+        assert.match(json, /"inspection":\{"mode":"schema","valuesReturned":false,"blockedReason":"接口仅授权结构发现/)
+        assert.match(json, /"name":"name","type":"TEXT"/)
+        assert.match(json, /"nullable":(false|true)/)
+        assert.doesNotMatch(json, /targetRef|sampleRef|allowExtended/)
+        assert.doesNotMatch(json, privateData)
+        const hidden = session.run("describe_dataset", { ...target, field: "unlistedField" })
+        assert.ok(hidden.ok)
+        assert.match(JSON.stringify(hidden.data), /"columns":\[\]/)
+        assert.doesNotMatch(JSON.stringify(hidden.data), privateData)
+    }
+    assert.deepEqual(calls, [])
+})
+
 test("interface row proposals carry no credentials or revision, and reject SQL-only semantics", async t => {
     const { calls, proposals, tools, rest, graph } = await setup(t)
     for (const target of [rest, graph]) {

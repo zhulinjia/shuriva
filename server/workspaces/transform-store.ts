@@ -4,6 +4,7 @@ import { TRANSFORM_PROTOCOL, transformSpec, type TransformBinding, type Transfor
 import type { Storage } from "../storage.js"
 import { ServiceError } from "../errors.js"
 import { sealedTransformSchema } from "./schemas/transform-source.js"
+import type { TransformLookup } from "../../shared/schemas/transform-lookup.js"
 
 export function installTransformStorage(db: Database.Database) {
     db.exec(`
@@ -20,8 +21,10 @@ export function installTransformStorage(db: Database.Database) {
     `)
 }
 
-export function transformDigest(spec: TransformSpec, source: string) {
-    return createHash("sha256").update(JSON.stringify(["quickjs-sync", TRANSFORM_PROTOCOL, transformSpec(spec), source])).digest("base64url")
+export function transformDigest(spec: TransformSpec, source: string, dictionary?: TransformLookup) {
+    if (!!spec.lookup !== !!dictionary) unavailable()
+    const payload = ["quickjs-sync", TRANSFORM_PROTOCOL, transformSpec(spec), source, ...(dictionary ? [dictionary] : [])]
+    return createHash("sha256").update(JSON.stringify(payload)).digest("base64url")
 }
 
 type Activation = { epoch: string; digest: string; paused: number }
@@ -71,10 +74,10 @@ export class TransformStore {
         for (const row of keys) if (stale.has(row.binding_id + row.digest)) remove.run(workspaceId, row.binding_id, row.digest)
     }
 
-    put(workspaceId: string, binding: TransformBinding, source: string) {
-        if (transformDigest(binding, source) !== binding.digest) unavailable()
+    put(workspaceId: string, binding: TransformBinding, source: string, dictionary?: TransformLookup) {
+        if (transformDigest(binding, source, dictionary) !== binding.digest) unavailable()
         const payload = sealedTransformSchema.parse({ version: 1, workspaceId, bindingId: binding.id,
-            digest: binding.digest, fingerprint: binding.bindingFingerprint, source })
+            digest: binding.digest, fingerprint: binding.bindingFingerprint, source, dictionary })
         this.storage.db.prepare(`
             INSERT OR IGNORE INTO workspace_transform_sources(workspace_id, binding_id, digest, payload) VALUES (?,?,?,?)
         `).run(workspaceId, binding.id, binding.digest, this.storage.seal(payload))
@@ -82,6 +85,10 @@ export class TransformStore {
     }
 
     source(workspaceId: string, binding: TransformBinding) {
+        return this.payload(workspaceId, binding).source
+    }
+
+    payload(workspaceId: string, binding: TransformBinding) {
         const row = this.storage.db.prepare<[string, string, string], { payload: string }>(`
             SELECT payload FROM workspace_transform_sources WHERE workspace_id = ? AND binding_id = ? AND digest = ?
         `).get(workspaceId, binding.id, binding.digest)
@@ -89,8 +96,8 @@ export class TransformStore {
         try {
             const item = sealedTransformSchema.parse(this.storage.open(row.payload))
             if (item.workspaceId !== workspaceId || item.bindingId !== binding.id || item.digest !== binding.digest ||
-                item.fingerprint !== binding.bindingFingerprint || transformDigest(binding, item.source) !== binding.digest) unavailable()
-            return item.source
+                item.fingerprint !== binding.bindingFingerprint || transformDigest(binding, item.source, item.dictionary) !== binding.digest) unavailable()
+            return item
         } catch {
             unavailable()
         }

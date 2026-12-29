@@ -5,6 +5,8 @@ import { taskProgressSchema } from "./task-progress.js"
 const revision = z.int().positive()
 const memoryRevision = z.int().nonnegative()
 const reference = z.string().trim().min(1).max(255)
+export const maxWorkspaceTasks = 32
+export const maxWorkspaceRules = 128
 export const taskReceiptSchema = uuidSchema
 export const resumeTaskSchema = z.strictObject({ id: uuidSchema, revision, memoryRevision })
 
@@ -24,6 +26,7 @@ export const ruleProposalSchema = z.strictObject({
     memoryRevision,
     workspaceRevision: revision,
 })
+export const ruleProposalsSchema = z.array(ruleProposalSchema).min(1).max(maxWorkspaceRules)
 export const ruleStatusSchema = z.enum(["confirmed", "disabled", "needs_review"])
 export const savedRuleSchema = ruleContentSchema.safeExtend({
     id: uuidSchema,

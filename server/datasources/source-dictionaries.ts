@@ -11,6 +11,8 @@ import type { InspectionTarget } from "./inspect-field.js"
 import { dictionaryEligibility, dictionaryReuse, type DictionaryAssessment } from "./dictionary-policy.js"
 import { restricted } from "./access-policy.js"
 import { storedDictionarySchema, type StoredDictionary as Stored } from "./schemas/source-dictionary.js"
+import { readExtendedFields } from "./schemas/inspection-policy.js"
+import { dictionaryLimits } from "../../shared/dictionary-limits.js"
 
 type Change = NonNullable<DictionaryRequest["change"]>
 const prefix = (id: string) => "source-dictionary:" + id + ":"
@@ -63,7 +65,8 @@ function applyChange(current: Stored, change: Change) {
 // The settings key has no raw table/column names or values. The sealed payload also
 // contains its binding, so swapping ciphertext between fields cannot transfer a mapping.
 export class SourceDictionaries {
-    constructor(private readonly storage: Pick<Storage, "db" | "open" | "seal" | "fingerprint">) {}
+    constructor(private readonly storage: Pick<Storage, "db" | "open" | "seal" | "fingerprint">,
+        readonly canExtendInspection = readExtendedFields()) {}
 
     private binding(source: Datasource, fileRevision: number | undefined, table: DatasourceTable, column: DatasourceColumn) {
         // Rotating a password, editing a note, or adding enum choices keeps the field's identity.
@@ -134,7 +137,7 @@ export class SourceDictionaries {
         if (eligibility === "classify" && !current.generated.length && (!assessment ||
             assessment.binding !== current.binding || assessment.metadataRevision !== target.metadataRevision ||
             dictionaryEligibility(assessment.classification) !== "recommended")) restricted()
-        if (additions.length > 20) throw invalid()
+        if (additions.length > (this.canExtendInspection(target) ? dictionaryLimits.extended : dictionaryLimits.distinct)) throw invalid()
         const known = new Map(current.generated.map(({ value }) => [String(value), value]))
         const incoming = new Set<string>()
         const count = current.entries.length

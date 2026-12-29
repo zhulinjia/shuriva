@@ -11,6 +11,7 @@ export { identifier, WORKSPACE_QUERY_FILTER_LIMIT, WORKSPACE_QUERY_ROW_LIMIT }
 // These are descriptions interpreted by the application, never executable code.
 const scalar = z.union([z.string().max(4000), z.number().finite(), z.boolean(), z.null()])
 export const queryOperation = { id: "data.query", version: 2 } as const
+export const SQL_TEXT_LIMIT = 8192
 export const WORKSPACE_QUERY_OFFSET_LIMIT = 1_000_000
 const offsetSchema = z.number().int().min(0).max(WORKSPACE_QUERY_OFFSET_LIMIT)
 export const workspaceFilterOperators = ["eq", "ne", "gt", "gte", "lt", "lte", "contains"] as const
@@ -57,7 +58,7 @@ export const querySchema = z.strictObject({
     operation: z.strictObject({ id: z.literal(queryOperation.id), version: z.literal(queryOperation.version) }),
     table: identifier,
     fields: z.array(identifier).min(1).max(WORKSPACE_QUERY_FIELD_LIMIT),
-    sql: z.string().trim().min(1).max(8192).optional(),
+    sql: z.string().trim().min(1).max(SQL_TEXT_LIMIT).optional(),
     inputs: z.array(identifier).max(WORKSPACE_QUERY_FIELD_LIMIT).optional(),
     parameters: sqlParameterSchema.optional(),
     identity: identifier.optional(),

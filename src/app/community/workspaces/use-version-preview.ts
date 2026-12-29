@@ -29,10 +29,9 @@ export function useVersionPreview({ id, revision, targetRevision }: VersionPrevi
         refetchOnWindowFocus: false,
     })
     const filterCounts = layout.data?.filterCounts
-    const displayColumns = layout.data?.displayColumns
-    const previewScope = useMemo<VersionReadScope | undefined>(() => filterCounts && displayColumns
-        ? { kind: "version", instance, version, filterCounts, displayColumns }
-        : undefined, [instance, version, filterCounts, displayColumns])
+    const previewScope = useMemo<VersionReadScope | undefined>(() => filterCounts
+        ? { kind: "version", instance, version, filterCounts }
+        : undefined, [instance, version, filterCounts])
     return {
         scope: previewScope,
         register,

@@ -79,7 +79,10 @@ test("the workflow prompt advertises just the registered tools and reserves actu
     const markdown = await readFile(new URL("../../server/ai/prompts/workspace-prompt.md", import.meta.url), "utf8")
     const system = messages.find(({ role }) => role === "system")!.content
     assert.equal(system, markdown.trim())
-    assert.match(system, /自主选择对象与步骤/)
+    assert.match(system, /自主决定.*目标.*依赖.*分组.*方案/)
+    assert.match(system, /修正参数、补查或更换实现/)
+    assert.match(system, /explanation.*本轮真实证据.*阻碍.*未生效部分/)
+    assert.match(system, /仅在无法自行取得必要信息时询问/)
     assert.match(system, /delivery.*requirements/)
     assert.doesNotMatch(system, /reviewed:true/)
     assert.match(system, /replan/)
@@ -126,7 +129,7 @@ test("DeepSeek metadata reads are deduplicated and run serially, mixed calls nev
         chatToolReply({ blocks: [{ kind: "question", text: "请选择统计范围" }] }, "finish_turn"),
         ...[read("unknown", {}), read("finish_turn", { blocks: [{ kind: "text", text: "提前结束" }] }),
             read("propose_sql", { destination: "create", sourceId: id, sql: "SELECT id FROM a" }),
-            read("propose_workspace", { mode: "create", candidate: {} }), read("describe_dataset", {})]
+            read("propose_workspace", { mode: "create", candidate: {} }), read("describe_dataset", { sourceId: id, tableName: "b", delivery: { ...delivery, goal: "answer" } })]
             .flatMap((invalid) => Array.from({ length: 3 }, () => batch(describe("a"), invalid))),
         chatToolReply({ sourceId: id, tableName: "a", delivery }, "describe_dataset"),
         chatToolReply({ mode: "create", candidate: {
@@ -169,7 +172,7 @@ test("DeepSeek metadata reads are deduplicated and run serially, mixed calls nev
         const failure = JSON.parse(requests.at(-1)!)
         assert.equal(failure.purpose, "explain_failure")
         assert.ok(JSON.parse(requests.at(-2)!).validation?.length)
-        // Only the pure read batch reaches delivery declaration validation.
+        // A conflicting declaration rejects the whole read batch. Omission alone is valid.
         if (i === 4) assert.equal(failure.failedCheck.section, "delivery")
         else {
             assert.equal(failure.failedCheck.batch.executed, false)
@@ -241,7 +244,15 @@ test("DeepSeek native tools bind omissions and request only a rejected property 
     const requests: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
         requests.push(String(init.body))
-        return Response.json(replies.shift())
+        if (replies.length) return Response.json(replies.shift())
+        const request = JSON.parse(String(init.body))
+        const { expected } = JSON.parse(request.messages[1].content)
+        assert.deepEqual(request.tools.map((tool: { function: { name: string } }) => tool.function.name), ["review_delivery"])
+        assert.equal(expected.length, 1)
+        assert.equal(expected[0].possibleRefs.length, ranges.length)
+        return Response.json(chatToolReply({ decision: "deliver", items: [{
+            taskId: expected[0].taskId, status: "completed", refs: expected[0].possibleRefs,
+        }] }, "review_delivery"))
     })
     const assistant = new WorkspaceAssistant({
         getPublic: () => ({ id, name: "测试", engine: "sqlite" }), isScopeCurrent: () => true,
@@ -254,7 +265,7 @@ test("DeepSeek native tools bind omissions and request only a rejected property 
         datasourceIds: [id], instruction: "显示今天、昨天、最近7天、最近30天的订单统计",
     }), turnOptions)
     assert.ok(draft?.kind === "draft")
-    assert.equal(requests.length, 4)
+    assert.equal(requests.length, 5)
     assert.doesNotMatch(requests.join(""), /private-proposal-marker/)
     const { tools } = JSON.parse(requests[3]!)
     const names = tools.map((item: { function: { name: string } }) => item.function.name)

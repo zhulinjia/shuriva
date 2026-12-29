@@ -1,3 +1,4 @@
+import { DisplayLabel } from "../shared/display-label"
 import { useState, type ReactNode } from "react"
 import { NativeSelect } from "@/components/ui/native-select"
 import type { RecordPage } from "./record-page"
@@ -16,13 +17,15 @@ function group(page: RecordPage, label: (i: number) => string) {
 }
 
 export function Kanban({ page, field, card }: ScheduleProps) {
-    const groups = group(page, i => page.cell(i, field)?.text || "未分组")
+    const groups = group(page, i => String(page.group(i, field)))
     return <div className="flex items-start gap-3 overflow-x-auto pb-2">
-        {Array.from(groups, ([label, items]) =>
-            <section key={label} data-record-group={label} className="grid w-72 max-w-[90%] min-w-0 shrink-0 gap-2 rounded-xl bg-muted/60 p-2">
-                <h3 className="px-1 py-1 text-sm font-medium wrap-anywhere">{label} · {items.length}</h3>
+        {Array.from(groups, ([key, items]) => {
+            const label = page.cell(items[0]!, field)
+            return <section key={key} data-record-group={label?.text} className="grid w-72 max-w-[90%] min-w-0 shrink-0 gap-2 rounded-xl bg-muted/60 p-2">
+                <h3 className="px-1 py-1 text-sm font-medium wrap-anywhere">{label ? <DisplayLabel {...label} /> : "显示不可用"} · {items.length}</h3>
                 {items.map(card)}
-            </section>)}
+            </section>
+        })}
     </div>
 }
 
@@ -37,12 +40,10 @@ function isoDay(input: unknown) {
 
 export function Calendar({ page, field, card }: ScheduleProps) {
     const [selected, select] = useState("")
-    const groups = group(page, index => {
-        const cell = page.cell(index, field)
-        return isoDay(cell?.value) ?? isoDay(cell?.text) ?? ""
-    })
+    const groups = group(page, index => isoDay(page.input(index, field)) ?? "")
     const months = [...new Set([...groups.keys()].filter(Boolean).map(day => day.slice(0, 7)))].sort()
     const month = months.includes(selected) ? selected : months[0]
+    const scripted = page.scripted(field)
     const start = new Date(month + "-01T00:00:00Z")
     const blanks = (start.getUTCDay() + 6) % 7
     const last = new Date(start)
@@ -51,8 +52,11 @@ export function Calendar({ page, field, card }: ScheduleProps) {
     return <div className="@container/calendar grid min-w-0 grid-cols-1 gap-3">
         {month && <>
             <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <NativeSelect aria-label="选择记录月份" value={month} onChange={event => select(event.target.value)}>
-                    {months.map(item => <option key={item}>{item}</option>)}
+                <NativeSelect aria-label="选择记录月份" value={scripted ? months.indexOf(month) : month}
+                    onChange={event => select(scripted ? months[Number(event.target.value)]! : event.target.value)}>
+                    {months.map((item, index) => <option key={item} value={scripted ? index : item}>
+                        {scripted ? "月份 " + (index + 1) : item}
+                    </option>)}
                 </NativeSelect>
                 按来源日期显示 · 仅列出本页有记录的月份
             </div>
@@ -63,9 +67,11 @@ export function Calendar({ page, field, card }: ScheduleProps) {
                 {Array.from({ length: last.getUTCDate() }, (_, i) => {
                     const day = month + "-" + String(i + 1).padStart(2, "0")
                     const items = groups.get(day)
-                    return <section key={day} data-record-group={day}
+                    const label = scripted && items ? page.cell(items[0]!, field) : undefined
+                    return <section key={day} data-record-group={scripted ? label?.text : day}
                         className={(items ? "grid" : "hidden") + " min-h-16 min-w-0 content-start gap-1 rounded-md bg-muted/50 p-1 @min-[980px]/calendar:grid"}>
-                        <h3 className="p-1 text-xs font-medium"><time dateTime={day}>{day}</time></h3>
+                        <h3 className="p-1 text-xs font-medium">{!scripted ? <time dateTime={day}>{day}</time>
+                            : label ? <DisplayLabel {...label} /> : items ? "显示不可用" : null}</h3>
                         {items?.map(card)}
                     </section>
                 })}

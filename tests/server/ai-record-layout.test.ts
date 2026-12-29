@@ -42,8 +42,8 @@ const list = {
 }
 const form = { keyField: "id", fields: [{ field: "owner" }], operations: ["update"], updateEntry: "both" }
 const columns = [
-    { field: "status", group: "private-column-group", rules: [{ when: [{ operator: "eq", value: "private-match" }], color: "red" }] },
-    { field: "notes", dictionary: [{ value: "private-value", label: "private-label", color: "gold" }] },
+    { field: "status", group: "private-column-group" },
+    { field: "notes", hint: "private-label" },
 ]
 function query(table: string, fields: string[]) {
     return { id: table, datasourceId: id, table, fields, operation: queryOperation, identity: "id",
@@ -65,9 +65,11 @@ test("a reviewed copy is a new independent component and cannot inherit the orig
     let report: TaskProgress | undefined
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit() {
-            return toolCall("plan_workspace", { delivery: { goal: "edit", requirements: [
-                { requirement: "复制记录", proof: "copy" }, { requirement: "为副本增加行编辑", proof: "rowEdit" },
-            ] }, actions: [{ kind: "copy", targetId: "member" }] })
+            return toolCall("plan_workspace", { delivery: { goal: "edit", review: true, requirements: [
+                { requirement: "复制记录" }, { requirement: "为副本增加行编辑" },
+            ] },
+                targets: [{ taskId: "t1", kind: "copy", componentId: "member", sourceId: "member" }],
+                actions: [{ kind: "copy", targetId: "member" }] })
         },
         async request(context) {
             const { expected } = context as { expected: { possibleRefs: string[] }[] }
@@ -115,7 +117,7 @@ test("create membership cards and inventory list from field metadata alone", asy
     }
 })
 
-test("whole and selected edits retain form, format rules and redacted titles even when moving fields", async () => {
+test("whole and selected edits retain form, field labels and redacted titles even when moving fields", async () => {
     const initial = page()
     const next = { ...cards, kind: "list", sections: [{ ...cards.sections[0], columns: 1, fields: ["owner", "contact"] }] }
     for (const targetComponentId of [undefined, "member"]) {
@@ -138,7 +140,7 @@ test("whole and selected edits retain form, format rules and redacted titles eve
     assert.deepEqual(replaced, { ...initial, title: "调整分组" })
     assert.deepEqual(initial, page())
     const scope = displayScope(initial)
-    for (const title of ["private-members", "private-stock", "private-column-group", "private-match", "private-label"]) {
+    for (const title of ["private-members", "private-stock", "private-column-group", "private-label"]) {
         assert.equal(scope.project("继续上次 " + title), undefined)
         assert.doesNotMatch(scope.history("继续上次 " + title) ?? "", /private-/)
     }
@@ -249,7 +251,7 @@ test("borrowing prompts review for exact role mappings and leaves the destinatio
     assert.deepEqual(current, page())
 })
 
-test("scripted fields never transfer their descriptor or value format when borrowing, and copies drop scripts", async () => {
+test("scripted fields never transfer their descriptor when borrowing or copying", async () => {
     const current = page()
     const inventory = current.components[1]
     assert.ok(inventory?.type === "table")
@@ -257,26 +259,24 @@ test("scripted fields never transfer their descriptor or value format when borro
     const spec = { version: 1, kind: "browser-js", scope: "value", output: "text", target: "quantity" } as const
     inventory.transforms = [{ ...spec, id: randomUUID(), digest: "a".repeat(43),
         bindingFingerprint: transformFingerprint(inventory, q, spec, "sqlite", resolveQueryTable(q, schema.tables, "sqlite")) }]
-    inventory.columns = [{ field: "quantity", format: "number" }, { field: "warehouse", format: "badge" }]
-    const borrowed = assertDraft(await planned(current, "借用库存的展示和通用格式", { kind: "recordEdit", targetId: "member",
-        edit: { kind: "borrow", sourceId: "inventory", fields: stockToMember, formats: true } }))
+    inventory.columns = [{ field: "quantity", width: 150 }, { field: "warehouse", width: 130 }]
+    const borrowed = assertDraft(await planned(current, "借用库存布局", { kind: "recordEdit", targetId: "member",
+        edit: { kind: "borrow", sourceId: "inventory", fields: stockToMember } }))
     const destination = borrowed.components[0]
     assert.ok(destination?.type === "table")
     assert.equal(destination.transforms, undefined)
-    assert.deepEqual(destination.columns, [...columns, { field: "contact", format: "badge" }])
+    assert.deepEqual(destination.columns, columns)
     assert.deepEqual(borrowed.components[1], inventory)
-    const duplicate = assertDraft(await planned(current, "复制库存风险清单", { kind: "copy", targetId: "inventory" }))
-    const copy = duplicate.components[2]
-    assert.ok(copy?.type === "table")
-    assert.equal(copy.transforms, undefined)
-    assert.deepEqual(duplicate.components[1], inventory)
+    const duplicate = await planned(current, "复制库存风险清单", { kind: "copy", targetId: "inventory" })
+    assert.ok(!duplicate.some(block => block.kind === "draft"))
+    assert.deepEqual(current.components[1], inventory)
 })
 
 test("row editing only appears when its prefill fields are rendered", () => {
-    function check(current: WorkspaceDocument, row: boolean) {
+    function check(current: WorkspaceDocument, row: boolean, toolbar = true) {
         const component = current.components[0]
         assert.ok(component?.type === "table")
-        assert.deepEqual(recordEntryVisibility(component), { row, toolbar: true })
+        assert.deepEqual(recordEntryVisibility(component), { row, toolbar })
         assert.equal(projectTarget(current, "member").context.rowEdit, row || undefined)
     }
     check(page(), true)
@@ -287,8 +287,8 @@ test("row editing only appears when its prefill fields are rendered", () => {
     for (const current of [page(), page(null)]) {
         const component = current.components[0]
         assert.ok(component?.type === "table")
-        component.columns?.push({ field: "owner", format: "maskedPhone" })
-        check(current, !component.recordView)
+        component.columns?.push({ field: "owner", hidden: true })
+        check(current, false, !component.recordView)
     }
 })
 
@@ -331,7 +331,7 @@ async function review(current: WorkspaceDocument, operations: object[], requirem
     choose: (facts: Fact[]) => object[], complete = false, targetComponentId?: string) {
     let report: TaskProgress | undefined
     let reviews = 0
-    const delivery = { goal: "edit", requirements: requirements.map((requirement, i) => ({ requirement, proof: proofs[i] })) }
+    const delivery = { goal: "edit", ...(!complete && { review: true }), requirements: requirements.map(requirement => ({ requirement })) }
     const assistant = new WorkspaceAssistant(source, () => ({
         async request(context) {
             assert.doesNotMatch(JSON.stringify(context), /private-/)
@@ -341,6 +341,7 @@ async function review(current: WorkspaceDocument, operations: object[], requirem
                 return toolCall("review_delivery", { decision: "deliver",
                     items: choose(prompt.facts).map((item, i) => ({ taskId: "t" + (i + 1), ...item })) })
             }
+            if (prompt.purpose === "explain_failure") return { kind: "finish", blocks: [{ kind: "explanation", text: "未找到已核实的目标入口。" }] }
             if (!prompt.results.length) return toolCall("describe_workspace", { delivery })
             const taskProgress = { items: [{ id: "t1", requirement: requirements[0], status: "completed", componentIds: ["member"] }] }
             const targets = proofs.map((kind, i) => ({
@@ -360,50 +361,6 @@ async function review(current: WorkspaceDocument, operations: object[], requirem
     })
     return { blocks, reviews, report }
 }
-
-test("style proofs require raw values and respect every AND / any OR condition including compareField", async () => {
-    const absent = { field: "name", operator: "eq" as const, value: "private-match" }
-    const masked = { operator: "eq" as const, compareField: "owner" }
-    const local = { operator: "eq" as const, value: "private-match" }
-    for (const mode of ["missing", "mixed", "masked", "script"] as const) {
-        const current = page(null)
-        const member = current.components[0]
-        assert.ok(member?.type === "table")
-        const rules = mode === "mixed" ? [
-            { color: "blue" as const, when: [absent, local] },
-            { color: "gold" as const, join: "or" as const, when: [masked, absent] },
-            { color: "red" as const, join: "or" as const, when: [masked, local] },
-        ] : [{ color: "red" as const, when: [mode === "missing" ? absent : local] }]
-        member.columns = [{ field: "owner", format: "maskedPhone" }, { field: "status", rules,
-            ...(mode === "masked" && { format: "maskedPhone" as const }),
-            ...((mode === "masked" || mode === "script") && {
-                dictionary: [{ value: "private-value", label: "private-label", color: "gold" as const }],
-            }) }]
-        if (mode === "script") {
-            const q = current.queries[0]!
-            const spec = { version: 1, kind: "browser-js", scope: "value", output: "text", target: "status" } as const
-            member.transforms = [{ ...spec, id: randomUUID(), digest: "a".repeat(43),
-                bindingFingerprint: transformFingerprint(member, q, spec, "sqlite", resolveQueryTable(q, schema.tables, "sqlite")) }]
-        }
-        const view = { kind: mode === "mixed" ? "list" : "cards", titleField: "status", sections: [],
-            ...(mode === "mixed" && { subtitleField: "owner" }) }
-        const checked = await review(current, [update("member", view)], ["状态配色"], ["color"], facts => {
-            const field = facts.filter(f => f.componentId === "member" && f.field === "status")
-            assert.ok(field.some(f => f.kind === "column"))
-            assert.ok(!field.some(f => f.kind === "dictionary"))
-            const color = field.find(f => f.kind === "color")
-            if (mode === "mixed") {
-                assert.equal(color?.colored, 1)
-                return [{ status: "completed", refs: [color.ref] }]
-            }
-            assert.equal(color, undefined)
-            return [{ status: "blocked", reason: "配色无法生效", suggestion: "请核对展示字段" }]
-        })
-        assertDraft(checked.blocks)
-        assert.equal(checked.reviews, 1)
-        assert.equal(checked.report?.items[0]?.status, mode === "mixed" ? "completed" : "blocked")
-    }
-})
 
 test("review sees layout roles, group structure, usable edits and only fields displayed in the card", async () => {
     const view = { ...cards, sections: [{ titleRef: 1, columns: 3, fields: ["owner"] }] }
@@ -425,13 +382,13 @@ test("review sees layout roles, group structure, usable edits and only fields di
     assert.deepEqual(checked.report?.items.map(i => i.evidence?.[0]?.kind), proofs)
 })
 
-test("an omitted field or a masked input cannot prove column, dictionary, color or edit completion", async () => {
+test("omitted fields cannot prove column or edit completion", async () => {
     const current = page()
     const member = current.components[0]
     assert.ok(member?.type === "table")
-    member.columns?.push({ field: "owner", format: "maskedPhone" })
-    const operations = [update("member", { kind: "list", titleField: "owner", sections: [] })]
-    for (const proof of ["column", "dictionary", "color"]) {
+    member.columns?.push({ field: "owner", hidden: true })
+    const operations = [update("member", { kind: "list", titleField: "name", sections: [] })]
+    for (const proof of ["column"]) {
         const checked = await review(current, operations, ["展示备注信息"], [proof], facts => {
             const member = facts.filter(f => f.componentId === "member")
             assert.ok(!member.some(f => f.field === "notes" || f.kind === "rowEdit" || f.kind === "recordSections"))

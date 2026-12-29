@@ -7,7 +7,7 @@ import { publicPanel } from "./candidate-editor.js"
 import { publicRecordView } from "./table-presentation.js"
 import { publicAnalysis } from "./chart-config.js"
 import { publicChartTime, publicPeriod, publicTimeCaptions } from "./time-projection.js"
-import { formatTargets } from "../workspaces/editing/presentation-plan.js"
+import { fieldTargets } from "../workspaces/editing/presentation-plan.js"
 import { describeSubview } from "./subview-plan.js"
 import { visibleEdit, type EditPositions } from "./saved-edit.js"
 
@@ -18,7 +18,7 @@ export function planningContext(visible: WorkspaceDocument, editor?: AssistantTu
     const recentEdits = editor?.kind === "saved" ? visibleEdits(editor, visible) : undefined
     const last = recentEdits?.[0]
     const focus = last?.length === 1 && last[0]?.part === "subview" ? { ownerId: last[0].id, part: "subview" } : undefined
-    const fields = formatTargets({ ...visible, components: roots })
+    const fields = fieldTargets({ ...visible, components: roots })
     const lastSavedEdit = editor?.kind === "saved" && verifiedEdit ? visibleEdit(full, verifiedEdit, roots, fields) : undefined
     return publicTimeCaptions(full, {
         recentEdits, focus,

@@ -5,9 +5,9 @@ import { applyViewColumns, captureView } from "../../src/components/workspace-bl
 
 const fields = ["__proto__", "owner"]
 const saved = captureView("  Best  ", fields, [
-    { field: "owner", hidden: true, width: 99, dictionary: [{ value: "secret", label: "隐藏" }] },
+    { field: "owner", hidden: true, width: 99 },
     { field: "amount", label: "金额" },
-    { field: "__proto__", label: "编号", align: "right", format: "number", pin: "left" },
+    { field: "__proto__", label: "编号", align: "right", pin: "left" },
 ], {
     sorts: [{ field: "__proto__", direction: "desc" }],
     pageSize: 10,

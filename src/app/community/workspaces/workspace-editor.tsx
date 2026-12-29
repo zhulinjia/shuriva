@@ -1,5 +1,5 @@
 import { WorkspaceMemoryDialog } from "./workspace-memory-dialog"
-import { TransformHost } from "./runtime/transforms/host"
+import { ScriptProvider } from "./runtime/transforms/batch"
 import { sessionQuery } from "../auth/session-query"
 import { labelSources } from "@shared/datasource-labels"
 import { workspaceSourceIds } from "@shared/workspace-sources"
@@ -180,7 +180,8 @@ function EditorCanvas({ editor, saved, onBack, onToggleSidebar }: {
                 <WorkspaceDraftChanges previous={saved.document} draft={draft} sourceNames={sourceNames} />
             )}
             {session.previewDocument ? (
-                <TransformHost value={editor.using ? null : { enabled: scripts, commit: session.commitScript,
+                <ScriptProvider proposal={assistant.proposal.current?.checking ? undefined : assistant.proposal.current?.value}
+                    host={editor.using ? null : { enabled: scripts, commit: session.commitScript,
                     candidate: assistant.proposal.current?.checking ? undefined : assistant.proposal.current?.value.candidate,
                     proposalRef: assistant.proposal.current?.value.ref, note: assistant.proposal.current?.note,
                     dismiss: (applied) => assistant.scriptFinished(!!applied),
@@ -199,7 +200,7 @@ function EditorCanvas({ editor, saved, onBack, onToggleSidebar }: {
                     editTarget={editor.using ? undefined : assistant.editTarget}
                     commitBlock={controls.commitBlock}
                 />
-                </TransformHost>
+                </ScriptProvider>
             ) : (
                 <p className="py-8 text-label text-muted-foreground">工作台草稿不可用，请返回创建入口。</p>
             )}
@@ -228,7 +229,7 @@ export default function WorkspaceEditor(props: WorkspaceEditorProps) {
         <LiveAiSidebar
             {...assistant.sidebar}
             memory={saved && <WorkspaceMemoryDialog key={saved.id} saved={saved} disabled={busy || !!assistant.proposal.current}
-                onContinue={assistant.continueTask} proposal={assistant.ruleProposal} onDismiss={assistant.clearRuleProposal} />}
+                onContinue={assistant.continueTask} proposals={assistant.ruleProposals} setProposals={assistant.setRuleProposals} />}
             onReadLatest={editor.readLatest}
             onEditAfterError={editor.readLatest ? undefined : assistant.sidebar.onEditAfterError}
             promptOnly={sidebarView === "prompt" && !assistant.sidebar.error}

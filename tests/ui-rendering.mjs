@@ -205,7 +205,7 @@ async function measure(page, files, timing) {
     if (timing) {
         data = fixture(1, 200, 100, true)
         if (timing === "pinned") {
-            data.workspace.document.components[0].columns = [{ field: "id", pin: "left" }, { field: "status", format: "badge" }]
+            data.workspace.document.components[0].columns = [{ field: "id", pin: "left" }, { field: "status" }]
         }
         console.log(timing, JSON.stringify(await timeWidePage(page, reads)))
         assert.deepEqual(errors, [])
@@ -326,7 +326,7 @@ async function measure(page, files, timing) {
     })
     assert.ok(await first.isChecked())
     data = fixture(1, 200, 100, true)
-    data.workspace.document.components[0].columns = [{ field: "id", pin: "left" }, { field: "status", format: "badge" }]
+    data.workspace.document.components[0].columns = [{ field: "id", pin: "left" }, { field: "status" }]
     await visit("?workspace=" + id + "&scenario=print")
     await page.waitForFunction(() => window.printGap !== undefined)
     assert.ok(await page.evaluate(() => window.printGap > 0 && window.printComplete))

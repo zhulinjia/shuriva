@@ -1,3 +1,4 @@
+import { DisplayLabel } from "../shared/display-label"
 import { Alerts, Insight, Pivot } from "./analysis"
 import { Calendar, Kanban } from "./schedule"
 import type { ReactNode } from "react"
@@ -17,6 +18,11 @@ function Branches({ nodes, card }: { nodes: Tree; card: Card }) {
     </li>)}</ul>
 }
 
+function label(page: RecordPage, index: number, field: string) {
+    const cell = page.cell(index, field)
+    return cell ? <DisplayLabel {...cell} /> : "显示不可用"
+}
+
 function body(view: Exclude<RecordView, RecordLayout>, page: RecordPage, card: Card) {
     switch (view.kind) {
         case "pivot": return <Pivot page={page} view={view} />
@@ -32,7 +38,7 @@ function body(view: Exclude<RecordView, RecordLayout>, page: RecordPage, card: C
         case "timeline": return <ol className="ml-1 space-y-3 border-l pl-4">{page.indices.map(index =>
             <li key={index} className="relative grid gap-1">
                 <span className="absolute top-1 -left-5 size-2 rounded-full bg-primary" />
-                <span className="text-xs font-medium text-muted-foreground">{page.cell(index, view.dateField)?.text ?? "时间不可用"}</span>
+                <span className="text-xs font-medium text-muted-foreground">{label(page, index, view.dateField)}</span>
                 {card(index)}
             </li>)}</ol>
     }
@@ -46,15 +52,15 @@ export default function RecordPresentation({ view, page, partial, selection, act
     }
     const titleField = "titleField" in view ? view.titleField : page.columns[0]!.field
     function card(index: number) {
-        const title = page.cell(index, titleField)?.text
+        const title = label(page, index, titleField)
         return <article className="min-w-0 rounded-lg border bg-card p-3 text-sm wrap-anywhere" key={index}>
-            <div className="flex flex-wrap items-center gap-2">{selection?.(index)}{actions?.(index)}<strong className="font-medium">{title ?? "显示不可用"}</strong></div>
+            <div className="flex flex-wrap items-center gap-2">{selection?.(index)}{actions?.(index)}<strong className="font-medium">{title}</strong></div>
             <dl className="mt-1 flex flex-wrap gap-x-4 gap-y-1 text-xs">
-                {page.columns.map(column => column.field === titleField || "dateField" in view && column.field === view.dateField ||
+                {page.columns.map(column => column.field === titleField || view.kind === "timeline" && column.field === view.dateField ||
                     view.kind === "kanban" && column.field === view.groupField ? null :
                     <div key={column.field} className="min-w-0">
                         <dt className="inline text-muted-foreground">{column.label ?? column.field} </dt>
-                        <dd className="inline">{page.cell(index, column.field)?.text ?? "显示不可用"}</dd>
+                        <dd className="inline">{label(page, index, column.field)}</dd>
                     </div>)}
             </dl>
         </article>

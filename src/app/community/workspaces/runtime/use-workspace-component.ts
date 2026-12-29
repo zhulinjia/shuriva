@@ -2,6 +2,7 @@ import { createElement, useEffect, useSyncExternalStore } from "react"
 import { observeServerCalendar, serverCalendar } from "@/services/api/server-calendar"
 import { followsCalendar } from "./workspace-filter-state"
 import { readFailure } from "./read-guidance"
+import { chartFrame } from "@/components/workspace-blocks/chart/derived"
 import { TransformControl } from "./transforms/control"
 import { useRuntimeGeneration, useTransformDisplay } from "./transforms/use-display"
 import { useBlockStatus } from "@/components/workspace-blocks/shared/block-status"
@@ -13,13 +14,11 @@ import { reportRuntime } from "@/services/api/log-center"
 import { browserSession } from "@/services/api/session-lifecycle"
 import { readQueryDetails, readWorkspaceRows, type VersionPreviewTarget } from "@/services/api/workspaces"
 import type { StoredWorkspace } from "@shared/schemas/workspace-response"
-import type { VersionDisplayColumn } from "@shared/schemas/workspace-versions"
 import { type WorkspaceDocument, type WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 
 type SavedVersion = Pick<StoredWorkspace, "id" | "revision">
 export type VersionReadScope = { kind: "version"; version: VersionPreviewTarget; instance: string
     filterCounts: readonly { id: string; count: number }[]
-    displayColumns: readonly VersionDisplayColumn[]
 }
 export type WorkspaceQueryScope =
     | VersionReadScope
@@ -102,7 +101,8 @@ function useComponentRows(
         gcTime: scripted || params.link || component && "subview" in component && component.subview || params.parent || params.rowKey !== undefined || scope.kind === "version" ? 0 : undefined,
         queryFn: async ({ signal }) => {
             try {
-                return await readWorkspaceRows(context, componentId, params, signal, pageInfo, scripted)
+                const page = await readWorkspaceRows(context, componentId, params, signal, pageInfo, scripted)
+                return { ...page, frame: scripted && component?.type === "chart" ? chartFrame(params, page) : undefined }
             } catch (error) {
                 if (error instanceof ApiError && error.code === "workspace_revision_conflict") {
                     void client.invalidateQueries({ queryKey: workspaceListQuery.queryKey })
@@ -131,7 +131,7 @@ export function useWorkspaceComponent(
         useComponentRows(context, componentId, input, enabled, pageInfo, client)
     const fresh = active && result.isSuccess && result.fetchStatus === "idle"
     const display = useTransformDisplay(context, componentId, epoch, fresh ? result.data.rows : undefined,
-        fresh ? result.data.transformRead : undefined)
+        fresh ? result.data.transformRead : undefined, fresh ? result.data.frame : undefined)
     const transformControl = createElement(TransformControl, {
         context, componentId, params, ready: fresh, display, updatedAt: result.dataUpdatedAt,
         refresh: async () => {
@@ -165,7 +165,7 @@ export function useWorkspaceComponent(
         defaultHidden: result.data?.defaultHidden,
         filterOptions: result.data && "filterOptions" in result.data ? result.data.filterOptions : undefined,
         disabledFields: result.data?.disabledFields,
-        versionDisplay: scope.kind === "version" ? result.data?.versionDisplay ?? [] : undefined,
+        history: scope.kind === "version",
         hasMore: result.data?.hasMore === true,
         pending: result.isPending || result.isFetching || display?.pending === true,
         refreshing: result.isFetching,

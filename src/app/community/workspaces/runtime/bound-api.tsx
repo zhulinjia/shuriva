@@ -1,3 +1,5 @@
+import { TransformControl } from "./transforms/control"
+import { useRuntimeGeneration, useTransformDisplay } from "./transforms/use-display"
 import { useState } from "react"
 import { useQuery } from "@tanstack/react-query"
 import type { ApiCapability } from "@shared/schemas/api-source"
@@ -10,7 +12,7 @@ import type { BlockConfig, BlockResult } from "@/components/workspace-blocks/sha
 import { blockRegistry } from "@/components/workspace-blocks/registry"
 import { WorkspaceTable } from "@/components/workspace-blocks/table"
 import { ColumnSettings, useTableLayout } from "@/components/workspace-blocks/table/columns"
-import { displayPage } from "@/components/workspace-blocks/table/cells/display-page"
+import { tableDecisions } from "@/components/workspace-blocks/table/cells/display-page"
 import { getDatasourceSchema } from "@/services/api/datasources"
 import { schemaQueryKey } from "../../queries"
 import type { QueryContext } from "./use-workspace-component"
@@ -44,10 +46,10 @@ function ApiTable({ component, query, source, result, page, capability }: Pick<P
     component: BlockConfig<"table">; result: BlockResult; page: ApiPage; capability: ApiCapability
 }) {
     const layout = useTableLayout(query.fields, component.columns)
-    const decisions = displayPage(layout.columns, result.rows)
-    const history = result.versionDisplay !== undefined
+    const decisions = tableDecisions(component, result)
+    const history = !!result.history
     return <QueryBlock id={component.id} title={component.title} query={query} result={result} source={source}
-        actions={!history && <ColumnSettings layout={layout} query={query} result={result} />}>
+        actions={!history && <ColumnSettings layout={layout} />}>
         {rows => !layout.visible.length ? <p className="p-4 text-sm">没有显示的列，请在列设置中选择字段。</p> :
             <WorkspaceTable fields={query.fields} columns={component.columns} rows={rows} layout={layout}
                 decisions={decisions} history={history} rowKeyField={capability.identity}
@@ -69,7 +71,13 @@ function ApiResult({ component, query, source, context, capability, values, chan
     const problem = data && (component.type === "metric" || component.type === "detail")
         ? singleResultIssue(data, capability) : !table && incompleteData
             ? "接口结果不完整或还有分页，无法展示完整结果。请缩小范围或改用表格。" : undefined
+    const fresh = !busy && !editing && !problem && !failure ? data : undefined
+    const epoch = useRuntimeGeneration(!!component.transforms?.length)
+    const display = useTransformDisplay(context, component.id, epoch, fresh?.rows, fresh?.transformRead)
     const result: BlockResult = {
+        transforms: display?.fields, transformScope: component.transforms?.length ? epoch : undefined,
+        transformControl: <TransformControl context={context} componentId={component.id} params={{}} display={display}
+            ready={!!fresh?.transformRead} apiPage={fresh} updatedAt={page.updatedAt} refresh={async () => fresh?.transformRead} />,
         queryControls: <div className="grid min-w-0 gap-2 border-b px-4 py-2 max-[880px]:px-3">
             <ApiQueryForm inputs={capability.inputs} busy={busy} applied={!!data && !editing} values={values} change={change}
                 edited={page.edit} submit={page.submit} />
@@ -82,13 +90,13 @@ function ApiResult({ component, query, source, context, capability, values, chan
         </div>,
         rows: problem ? [] : data?.rows ?? [],
         emptyMessage: !data && !failure ? "点击读取数据后才会请求此接口。" : undefined,
-        versionDisplay: history ? [] : undefined,
+        history,
         hasMore: !!incompleteData,
         status: busy && !data ? "loading" : failure || problem ? "error" : "ready",
         pending: busy, refreshing: busy && !!data, refresh: () => page.restart({}),
         failure: problem ? { message: problem, retryable: false } : failure,
     }
-    useBlockStatus(!history ? undefined : page.stale ? "stale" : busy ? "loading" : failure || problem ? "failed" : "ready")
+    useBlockStatus(!history ? undefined : page.stale ? "stale" : busy || display?.pending ? "loading" : failure || problem || display && !display.verified ? "failed" : "ready")
     switch (component.type) {
         case "table": return <ApiTable {...{ component, query, source, result, page, capability }} />
         case "metric": return <blockRegistry.metric {...{ component, query, source, result }} />

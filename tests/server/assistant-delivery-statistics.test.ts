@@ -52,6 +52,13 @@ test("a rejected edit-mode submission can create independent metrics without cha
         async request(context, options) {
             requests++
             if (requests === 1) return toolCall("describe_dataset", { delivery, sourceId: id, tableName: "events" })
+            if (options.tools.review_delivery) {
+                const { expected } = context as { expected: { taskId: string; possibleRefs: string[] }[] }
+                assert.equal(requests, 4)
+                assert.equal(expected[0]?.possibleRefs.length, 4)
+                return toolCall("review_delivery", { decision: "deliver", items: expected.map(({ taskId, possibleRefs }) =>
+                    ({ taskId, status: "completed", refs: possibleRefs })) })
+            }
             const contract = await asSchema(options.tools.propose_workspace!.inputSchema).jsonSchema
             assert.partialDeepStrictEqual(contract.properties?.mode, { enum: ["create"] })
             if (requests === 2) return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [] } })

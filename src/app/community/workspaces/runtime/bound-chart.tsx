@@ -1,4 +1,4 @@
-import { useContext, useState } from "react"
+import { useState } from "react"
 import type { ChartProps } from "@/components/workspace-blocks/chart/chart-block"
 import type { WorkspaceQuery, WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import type { BlockConfig } from "@/components/workspace-blocks/shared/types"
@@ -6,14 +6,12 @@ import { comparisonRead } from "@/components/workspace-blocks/chart/comparison"
 import { projectSeries } from "@/components/workspace-blocks/chart/series"
 import { blockRegistry } from "@/components/workspace-blocks/registry"
 import { chartRequest, defaultTime, interval, preciseWindow, type ChartViewTime } from "@/components/workspace-blocks/chart/calendar"
-import { TransformHost } from "./transforms/host"
 import { useWorkspaceComponent, type QueryContext } from "./use-workspace-component"
 
 export default function BoundChart({ component, query, source, context, commitChart, link, onPoint }: {
     link?: WorkspaceRuntimeParams["link"]; onPoint?: ChartProps["onPoint"]
     component: BlockConfig<"chart">; query: WorkspaceQuery; source?: string; context: QueryContext; commitChart?: (chart: BlockConfig<"chart">) => void
 }) {
-    const pendingScript = useContext(TransformHost)?.candidate?.componentId === component.id
     const timed = query.timeAxis?.as === component.xField
     const defaults = JSON.stringify(component.time)
     const initial = defaultTime(component.time, query.timeAxis?.unit)
@@ -26,8 +24,7 @@ export default function BoundChart({ component, query, source, context, commitCh
         setOriginal(defaults)
         changeTime(initial)
     }
-    const scripted = !!component.transforms?.length
-    const time: ChartViewTime = scripted ? { range: selection.range, fill: selection.fill, unit: "day" } : selection
+    const time = selection
     const automatic = timed && !!time.range && !time.unit
     const params = { chart: timed ? chartRequest(time, targetPoints) : undefined, link }
     const result = useWorkspaceComponent(context, component.id, params, { enabled: !automatic || !!targetPoints, pageInfo: true })
@@ -63,7 +60,7 @@ export default function BoundChart({ component, query, source, context, commitCh
     const comparison = !compare ? undefined : {
         unavailable, retry: comparisonQuery && prior.failure?.retryable ? prior.refresh : undefined,
         plan: comparisonQuery?.plan, matches: comparisonQuery?.params.compare ? prior.calendar?.matches : undefined, message,
-        plot: comparisonQuery && !message ? projectSeries(component, prior.rows, undefined, time, otherWindow) : undefined,
+        plot: comparisonQuery && !message ? projectSeries(component, prior.rows, prior.transforms, time, otherWindow) : undefined,
     }
     const primary = restored ? { ...result, refresh: () => navigate({ ...time, anchor: undefined }) } : result
     const combined = !comparisonQuery ? primary : {
@@ -75,9 +72,9 @@ export default function BoundChart({ component, query, source, context, commitCh
         pending: result.pending || prior.pending, refreshing: result.refreshing || prior.refreshing,
         refresh: (trigger?: "automatic") => { primary.refresh(trigger); if (!dependent) prior.refresh(trigger) },
     }
-    return <blockRegistry.chart pendingScript={pendingScript} document={context.document}
+    return <blockRegistry.chart document={context.document}
         onPoint={onPoint} comparison={comparison} commitChart={commitChart} readOnly={context.scope.kind === "version"} component={component} query={query} source={source} result={combined}
-        time={timed ? time : undefined} onBudget={timed && !scripted ? setTargetPoints : undefined}
+        time={timed ? time : undefined} onBudget={timed ? setTargetPoints : undefined}
         window={calendar} today={result.calendar?.today ?? result.today}
         changeTime={timed && context.scope.kind !== "version" ? navigate : undefined} />
 }

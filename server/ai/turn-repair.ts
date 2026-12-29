@@ -1,13 +1,13 @@
+import { batchAttempt, failureContext } from "./turn-progress.js"
 import type { AssistantBlock } from "../../shared/schemas/assistant-turn.js"
 import { draftRuleSchema, modelToolSchema, traceTargetPropertySchema } from "../../shared/schemas/assistant-trace.js"
 import { workspaceOperationsSchema } from "../workspaces/editing/schemas/operations.js"
 import { draftDiagnostics } from "./draft-validation.js"
 import { aiFailure } from "./failure.js"
 import { draftFeedback, type Feedback } from "./validation-feedback.js"
-import { checkDelivery, recoverCheckpoint } from "./turn-recovery.js"
+import { checkDelivery, recoverCheckpoint, unchangedReason } from "./turn-recovery.js"
 import { isSqlTool } from "./tools/propose-sql.js"
-import { isReadTool } from "./turn-reads.js"
-import { beginWorkspaceRecovery, correctRecovery } from "./workspace-recovery.js"
+import { beginWorkspaceRecovery } from "./workspace-recovery.js"
 import { rejectedBindings, submittedQuery } from "./proposal-store.js"
 import { targetQuestion } from "./targeted-edit.js"
 import type { Call, Progress, Turn } from "./turn-state.js"
@@ -15,11 +15,43 @@ import type { WorkspaceToolResult } from "./tools/types.js"
 
 type Failure = Extract<WorkspaceToolResult<unknown>, { ok: false }>
 
-// All regular corrections use the same progress and budget checks. Split
-// recovery has a stricter admission rule and cannot start another split.
+export async function handleUnchanged(turn: Turn, progress: Progress, step: Call, receipt?: import("../workspaces/editing/unchanged.js").Unchanged): Promise<AssistantBlock[] | undefined> {
+    await checkDelivery(turn)
+    turn.options.record?.({ kind: "decision", reason: "unchanged" })
+    if (turn.checkpoint) return recoverCheckpoint(turn)
+    if (!turn.delivery && !turn.resumed) {
+        const prefix = receipt?.ownerTitle ? "「" + receipt.ownerTitle + "」的明细" : "本次设置"
+        return [{ kind: "text", refs: [], text: prefix + "与当前配置相同，未重复保存。",
+            ...(receipt?.subviewOwnerId && { subviewOwnerId: receipt.subviewOwnerId }) }]
+    }
+    turn.candidates.restart()
+    progress.pending = []
+    progress.invalidPlan = "unchanged"
+    progress.editPlan = undefined
+    progress.proposals.clear()
+    progress.reads.resumePlanning()
+    retryPlan(turn, step, [{ tool: step.tool, path: [step.tool === "plan_workspace" ? "actions" : "candidate"],
+        code: "unchanged", reason: unchangedReason +
+            "请核对实际效果，按原目标改用可行方案。若已有证据证明无需更改或仍无法完成，用 explanation 说明依据、限制和未生效部分。" }])
+}
+
+// A failed display check is not a checkpoint. Return to the original editor,
+// keeping the goal, authorization and the same correction budget.
+export function retryEffect(turn: Turn, progress: Progress, step: Call, reason: string) {
+    const evidence = failureContext(turn, progress, step)
+    turn.candidates.accepted = undefined
+    turn.candidates.restart()
+    progress.editPlan = undefined
+    progress.pending = []
+    progress.invalidPlan = "review_incomplete"
+    progress.proposals.clear()
+    progress.reads.resumePlanning()
+    retryPlan(turn, step, [{ tool: step.tool, path: ["candidate"], code: "review_incomplete", reason }], evidence)
+}
+
+// Replanning and ordinary correction spend the same cumulative budget.
 export function rejectDecision(turn: Turn, progress: Progress, validation: Feedback[], input: unknown) {
-    turn.failures.rejectDecision(validation, progress, !!turn.recovery)
-    if (turn.recovery) return correctRecovery(turn, validation)
+    turn.failures.rejectDecision(validation, progress)
     admitCorrection(turn, validation, attempt(turn, input, validation, progress.proposals.active?.original))
 }
 
@@ -29,9 +61,13 @@ export function retryPlan(turn: Turn, step: Call, validation: Feedback[], eviden
 }
 
 function attempt(turn: Turn, input: unknown, validation: Feedback[], evidence?: unknown) {
-    // Varying arguments or order cannot repair an invalid combination.
-    if (validation[0]?.batch) return turn.budget.attempt("batch", "metadata_only")
-    const outcome = validation.map(({ callIndex: _position, ...issue }) => issue)
+    const batch = validation[0]?.batch
+    if (batch) {
+        const key = input && typeof input === "object" && "calls" in input && Array.isArray(input.calls)
+            ? batchAttempt(input.calls.map(call => call.tool)) : input
+        return turn.budget.attempt(key, "metadata_only")
+    }
+    const outcome = validation.map(({ code, tool, path, stage }) => ({ code, tool, path, stage }))
     return turn.budget.attempt(input, outcome, evidence)
 }
 
@@ -49,12 +85,36 @@ function admitCorrection(turn: Turn, validation: Feedback[], advancing: boolean)
     turn.options.record?.({ kind: "decision", reason: "correction", ...details })
 }
 
-// Titles, explanations and other presentation fields cannot fix an SQL
-// analysis error. Keep the exact payload for validation and correction.
+// Only compare the rejected fields here. The full proposal is still used for
+// validation and repair, and these private values never enter the feedback.
+function rejectedField(args: Call["args"], { path, code, allowedProperties }: Feedback) {
+    let value: unknown = args
+    for (const key of path) {
+        if (key === "*" || !value || typeof value !== "object" || !Object.hasOwn(value, key)) return
+        value = Reflect.get(value, key)
+    }
+    if (!value || typeof value !== "object") return value
+    if (code === "unrecognized_keys") return Object.keys(value).filter(key => !allowedProperties?.includes(key)).sort()
+    if (Array.isArray(value) && (code === "too_small" || code === "too_big")) return value.length
+    if (!path.length) return
+    if (path[0] === "candidate" && path.length === 1 && code === "custom") {
+        // Duplicate IDs are reported on the document, not the individual entry.
+        return ["queries", "components"].map(key => {
+            const items: unknown = Reflect.get(value, key)
+            return Array.isArray(items) && items.map(item => item?.id)
+        })
+    }
+    return value
+}
+
 function failedInput(step: Call, validation: Feedback[]) {
-    if (isReadTool(step.tool) && validation.some(issue => issue.code === "unknown_query")) return { tool: step.tool }
     if (!validation.every(issue => issue.path.at(-1) === "sql" &&
-        (issue.stage === "analysis" || issue.stage === "prepare" || issue.code === "sql_invalid"))) return step
+        (issue.stage === "analysis" || issue.stage === "prepare" || issue.code === "sql_invalid"))) {
+        if (step.tool !== "propose_workspace") return step
+        const fields = validation.map(issue => rejectedField(step.args, issue))
+        // A redacted, synthetic or missing path cannot identify an edit.
+        return { tool: step.tool, mode: step.args.mode, fields: fields.includes(undefined) ? step.args.candidate : fields }
+    }
     if (isSqlTool(step.tool)) {
         const { sourceId, sql, parameters, destination } = step.args
         return { tool: step.tool, sourceId, sql: typeof sql === "string" ? sql.trim() : sql, parameters, destination }
@@ -94,6 +154,16 @@ function excludedOperation({ args }: Call, validation: Feedback[]) {
     })
 }
 
+export const scopeReason = "操作超出本轮选中的组件、允许操作或共享查询范围，未应用任何更改。"
+export const wrongTargetReason = "目标与本轮选中组件不一致，未执行。仅能使用 componentScope.targetComponentId。请根据用户意图纠正引用，确需其他组件时说明范围限制。"
+
+export function blockedTarget(turn: Turn, step: Call, message?: string): AssistantBlock {
+    const block = targetQuestion()
+    if (turn.delivery?.goal !== "edit" || block.kind !== "question") return block
+    turn.failures.rejectPlan([{ code: "scope_restricted", tool: step.tool, path: ["target"], reason: scopeReason }])
+    return { ...block, text: message ?? block.text, blocked: "validation" }
+}
+
 // Explicit confirmation and user-chosen security boundaries are never model fixes.
 export async function rejectTool(turn: Turn, progress: Progress, step: Call, failure: Failure): Promise<AssistantBlock[] | undefined> {
     const { tools, budget, options, candidates } = turn
@@ -113,17 +183,22 @@ export async function rejectTool(turn: Turn, progress: Progress, step: Call, fai
     if (turn.targetId && tool === "propose_workspace" && excludedOperation(step, validation)) {
         options.record?.({ kind: "decision", reason: "target" })
         if (turn.checkpoint) return recoverCheckpoint(turn)
-        return [targetQuestion()]
+        return [blockedTarget(turn, step)]
     }
     if (issues.some(issue => issue.path[0] === "editPlan" && issue.path[1] === "unchanged")) {
-        options.record?.({ kind: "decision", reason: "unchanged" })
-        if (turn.checkpoint) return recoverCheckpoint(turn)
-        return [{ kind: "text", refs: [], text: "本次设置与当前配置相同，未重复保存。" }]
+        return handleUnchanged(turn, progress, step)
     }
     const clarification = issues.find(issue => issue.code === "unconfirmed_query_value" || issue.targetBlocked)
     if (clarification) {
         // The previous editor anchor cannot authorize a filter on a different draft.
         if (turn.checkpoint) return recoverCheckpoint(turn, clarification.message)
+        if (clarification.targetBlocked && turn.delivery?.goal === "edit") {
+            if (clarification.path[1] === "componentId" && turn.targetId) {
+                retryPlan(turn, step, [{ tool, code: "unknown_target", path: ["candidate", "operations"], reason: wrongTargetReason }])
+                return
+            }
+            return [blockedTarget(turn, step, clarification.message)]
+        }
         candidates.filterQuestion = clarification.filterApproval
         options.record?.({ kind: "decision", reason: clarification.targetBlocked ? "target" : "validation" })
         return [{ kind: "question", text: clarification.message, options: clarification.options ?? [] }]
@@ -134,14 +209,10 @@ export async function rejectTool(turn: Turn, progress: Progress, step: Call, fai
     // With no more tool calls, the model may still use a remaining decision
     // to explain the rejection. The next request offers only finish_turn.
     if (!tools.remainingCalls && !budget.canCorrect) budget.stop("tools")
-    const evidence = [progress.editPlan, progress.reads.dependencies(step)]
-    if (turn.recovery) {
-        correctRecovery(turn, validation)
-        return
-    }
-    const bindings = rejectedBindings(step, validation)
-    const advancing = attempt(turn, bindings ?? failedInput(step, validation), validation, evidence)
-    if (beginWorkspaceRecovery(turn, progress, step, validation, [evidence, bindings], !advancing)) return
+    const evidence = failureContext(turn, progress, step)
+    const input = rejectedBindings(step, validation) ?? failedInput(step, validation)
+    const advancing = attempt(turn, input, validation, evidence)
+    if (!advancing && beginWorkspaceRecovery(turn, progress, step, validation)) return
     admitCorrection(turn, validation, advancing)
     if (!probe) {
         progress.proposals.reject(step, validation)

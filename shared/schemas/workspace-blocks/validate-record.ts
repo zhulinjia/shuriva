@@ -3,7 +3,6 @@ import type { z } from "zod"
 import type { interactiveDocument } from "../workspace.js"
 import { hasRowIdentity, type WorkspaceQuery } from "../workspace-query.js"
 import { validRecordView } from "./record-view.js"
-import { supportsValueFormat } from "./value-format.js"
 
 type RecordBlock = Extract<z.infer<typeof interactiveDocument>["components"][number], { type: "table" | "detail" }>
 
@@ -23,9 +22,9 @@ function isInsertOnly(document: Document, component: Extract<RecordBlock, { type
 export function validateRecordFields(document: Document, component: RecordBlock, query: WorkspaceQuery, path: (number | string)[], context: z.RefinementCtx) {
     if (component.type === "detail" && component.sections) {
         const seen = new Set<string>()
-        for (const { field, format } of component.sections.flatMap(section => section.fields)) {
-            if (seen.has(field) || !query.fields.includes(field) || format && !supportsValueFormat(query, field, format)) {
-                context.addIssue({ code: "custom", path: [...path, "sections"], ...publicRule("详情字段必须唯一，且格式应与当前查询输出匹配。") })
+        for (const { field } of component.sections.flatMap(section => section.fields)) {
+            if (seen.has(field) || !query.fields.includes(field)) {
+                context.addIssue({ code: "custom", path: [...path, "sections"], ...publicRule("详情字段必须唯一，且应与当前查询输出匹配。") })
             }
             seen.add(field)
         }

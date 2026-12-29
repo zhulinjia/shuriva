@@ -1,12 +1,16 @@
-import { isApiEngine } from "../../../shared/schemas/datasource.js"
+import { isApiEngine, type DatasourceEngine } from "../../../shared/schemas/datasource.js"
+import { databaseOperation } from "../../../shared/schemas/database.js"
 import { workspaceControlTypes } from "../../../shared/workspace-controls.js"
-import { chartTimeUnits, workspaceFilterOperators } from "../../../shared/schemas/workspace-query.js"
+import { chartTimeUnits, sqlParameterSchema, workspaceFilterOperators } from "../../../shared/schemas/workspace-query.js"
+import { sqlFunctions, sqlJoins, sqlLimits, sqlUnions } from "../../datasources/sql/capabilities.js"
+import { queryDialect } from "../../datasources/dialects/sql.js"
 import { contracts, listCapabilitiesInputSchema } from "../schemas/capability-contracts.js"
 import { parameterHelp } from "./compact-parameters.js"
 import { publicParameters } from "./declarations.js"
 import { editCatalog, workspaceBlockCapabilities } from "../../../shared/schemas/workspace-blocks/capabilities.js"
-import type { WorkspaceToolDefinition } from "./types.js"
+import type { WorkspaceToolContext, WorkspaceToolDefinition } from "./types.js"
 import { bindingIssue } from "./diagnostic.js"
+import { displayCapabilities } from "./display-capabilities.js"
 
 const capabilities = {
     query: {
@@ -23,20 +27,46 @@ const capabilities = {
     },
 }
 
+export function canDescribeSql(context: WorkspaceToolContext) {
+    return !context.componentOnly && context.target !== "count" && !!context.describeSql
+}
+
+const mutations = {
+    operations: databaseOperation.options.map(op => op.toUpperCase()),
+    approval: "仅提案，不带查询参数。须另行授权、预检并经用户逐次确认，助手不能执行。",
+}
+const read = ["SELECT", "WITH", "CASE", "CAST", "OVER", ...sqlUnions.map(op => op.toUpperCase())]
+
+function sqlDetails(engine: DatasourceEngine, constraints: { joins: boolean; maxRows: number; maxFilters: number }) {
+    const dialect = queryDialect(engine)
+    return {
+        engine, dialect: engine === "file" ? "sqlite" : engine, read,
+        joins: constraints.joins ? [...sqlJoins] : [], mappedJoinsOnly: true, singleSource: true,
+        functions: structuredClone(sqlFunctions(engine)),
+        output: "显式列名，表达式用唯一 AS 别名。函数对应推断类型，窗口函数必须指定 OVER 排序。语法、类型和版本仍须经实际预检。",
+        parameters: { input: ":name", namePattern: sqlParameterSchema.keyType.toJSONSchema().pattern,
+            usage: "只读 SQL 在 parameters 传入全部且仅用到的命名值，服务端自动转换绑定符。",
+            driverExample: dialect.parameter(1), identifierExample: dialect.quote("column") },
+        limits: { ...sqlLimits, maxRows: constraints.maxRows, maxFilters: constraints.maxFilters },
+    }
+}
+
 export const listWorkspaceCapabilities = {
     name: "list_workspace_capabilities",
-    description: "按 category 查看能力。按 contract 查具体参数，如 component.table 或 operation.component.update。",
+    description: "按 category 查看能力。display 查脚本提案与图表预警，sql 配合 sourceId 查方言和限制。按 contract 查具体参数，如 component.table 或 operation.component.update。",
     inputSchema: listCapabilitiesInputSchema,
     provides(data) {
         if (data && typeof data === "object" && "contract" in data && typeof data.contract === "string" && contracts.has(data.contract))
             return `contract:${data.contract}`
     },
-    execute({ category, sourceId, contract }, { sources, recordAction, describeSql, standaloneOnly }) {
+    execute({ category, sourceId, contract }, context) {
+        const { sources, recordAction, standaloneOnly } = context
         const selected = sourceId ? sources.filter(({ id }) => id === sourceId) : sources
         if (sourceId && !selected.length) return bindingIssue(["sourceId"], "请从本次授权目录选择来源。", "source", true)
         const schema = contract && contracts.get(contract)
         const detail = schema && { contract, ...parameterHelp(publicParameters(schema, "compact")) }
         if (detail && !category) return { ok: true, data: detail }
+        if (category === "display") return { ok: true, data: { ...detail, capabilities: { display: displayCapabilities() } } }
         const actions = selected.flatMap((source) => source.actions ?? [])
             .filter(action => !standaloneOnly || action.id === "data.query" || action.id === "schema.describe")
         if (!category || category === "action") {
@@ -45,11 +75,22 @@ export const listWorkspaceCapabilities = {
         const queries = actions.filter(({ id }) => id === "data.query")
         const databases = queries.filter(q => !isApiEngine(q.engine))
         const insertSources = standaloneOnly ? [] : databases.filter(q => q.engine !== "file").map(q => q.sourceId)
+        if (category === "sql") {
+            if (selected.length > 1) return bindingIssue(["sourceId"], "请指定一个已授权的 SQL 来源。", "source")
+            const query = databases.find(q => q.sourceId === selected[0]?.id && q.engine === selected[0]?.engine)
+            if (!canDescribeSql(context) || !query || !("joins" in query.constraints))
+                return bindingIssue(["sourceId"], "当前范围无法提供该来源的 SQL 能力，请核实授权及可用操作。", "source", true)
+            const sql = {
+                sourceId: query.sourceId, ...sqlDetails(query.engine, query.constraints),
+                ...(insertSources.includes(query.sourceId) && { proposalsOnly: mutations }),
+            }
+            return { ok: true, data: { ...detail, capabilities: { sql } } }
+        }
         const interaction = {
             ...capabilities.interaction,
             ...(databases.length && !standaloneOnly && { recordView: {
                 sourceIds: databases.map(q => q.sourceId),
-                layout: "table.recordView 的 kind 选 cards 或 list。titleField 必填，subtitleField、statusField 可选，emphasis 取 1–4 个重点字段。全部引用可见输出名，不能重复。保留列格式和规则，逐条编辑需要展示原始表单字段。",
+                layout: "table.recordView 的 kind 选 cards 或 list。titleField 必填，subtitleField、statusField 可选，emphasis 取 1–4 个重点字段。全部引用可见输出名，不能重复。保留列设置，逐条编辑需要展示原始表单字段。",
                 sections: "省略时继承其余可见列和分组。指定时只展示标题区、重点及各组 fields，[] 隐去其余列。最多 20 组，每组 title、columns（1、2 或 3）、fields（1–100 个字段）。",
                 edit: "局部调整仅用 plan.recordEdit 或单独 component.update 的 changes.recordEdit（place、remove、section、removeSection、borrow）。完整设置用 changes.recordView，null 恢复表格。原分组标题用原 titleRef 代替 title，不猜测名称。",
             } }),
@@ -63,13 +104,11 @@ export const listWorkspaceCapabilities = {
         const api = queries.filter(q => isApiEngine(q.engine)).map(q => ({
             sourceId: q.sourceId, modes: ["rows"], features: ["field_projection"], parameters: "仅接口声明的输入",
         }))
-        const relational = databases.length ? { ...capabilities.query, ...(describeSql && {
+        const relational = databases.length ? { ...capabilities.query, ...(canDescribeSql(context) && {
                 sql: {
-                    read: ["SELECT", "WITH", "INNER JOIN", "LEFT JOIN", "UNION", "CASE", "OVER"],
-                    singleSource: true, mappedJoinsOnly: true, explicitColumns: true, maxLength: 8192,
-                    proposalsOnly: insertSources.map(id => ({
-                        sourceId: id, operations: ["INSERT", "UPDATE", "DELETE"], approval: "每次预检后由用户确认，助手不能执行",
-                    })),
+                    read: databases.some(q => "joins" in q.constraints && q.constraints.joins) ? [...read, ...sqlJoins] : read,
+                    singleSource: true, mappedJoinsOnly: true, explicitColumns: true, maxLength: sqlLimits.maxLength,
+                    proposalsOnly: insertSources.map(id => ({ sourceId: id, ...mutations })),
                 },
             }) } : undefined
         const available = {

@@ -1,3 +1,4 @@
+import { filterLabel } from "./control-values"
 import { useId, useState } from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -13,14 +14,14 @@ export function WorkspaceFilterControls({
     page = false,
     controlKeys,
     filterOptions,
-    dictionaries,
+    controlLabels,
 }: {
     controls: readonly WorkspaceControl[]
     filterOptions?: readonly import("@shared/schemas/workspace-results").FilterOption[]
     applied: ControlValues
     page?: boolean
     controlKeys?: ReadonlyMap<string, string>
-    dictionaries?: ReadonlyMap<string, ReadonlyMap<string, string>>
+    controlLabels?: ReadonlyMap<string, ReadonlyMap<string, string>>
     onApply: (values: ControlValues) => void
 }) {
     const formId = useId()
@@ -58,7 +59,7 @@ export function WorkspaceFilterControls({
                     key={`${reset}-${controlKeys?.get(control.id) ?? control.id}`}
                     control={control}
                     values={filterOptions?.find(option => option.field === control.field)?.values}
-                    labels={dictionaries?.get(control.id)}
+                    labels={controlLabels?.get(control.id)}
                     initial={Object.hasOwn(applied, control.id) ? applied[control.id] : undefined}
                     name={String(index)}
                     id={`${formId}-${index}`}
@@ -116,8 +117,8 @@ function FilterControl({ control, initial, name, id, values, labels }: {
     const boolean = control.valueType === "boolean"
     const options = values?.length ? values : boolean ? ["true", "false"] : Array.from(labels?.keys() ?? [])
     const selected = initial != null && typeof initial !== "object" ? String(initial) : ""
-    const label = (value: string) => labels?.get(value) ?? (boolean ? value === "true" ? "是" : "否" : value)
-    // A display dictionary can be partial. Only an enum or boolean closes the list.
+    const label = (value: string) => filterLabel(labels, value)
+    // A page can have only a subset of labels. Only an enum or boolean closes the list.
     const editable = !boolean && !values?.length
     const raw = editable && manual
     let other = id
@@ -127,7 +128,7 @@ function FilterControl({ control, initial, name, id, values, labels }: {
             <Label htmlFor={id} className="text-xs">
                 {control.label}
             </Label>
-            {control.operator === "eq" && options.length > 0 ? (
+            {control.operator === "eq" && (options.length > 0 || !!labels) ? (
                 <div className="flex min-w-0 flex-wrap gap-2">
                     <NativeSelect id={id} name={raw ? undefined : name} defaultValue={selected} className="min-w-24 max-w-full"
                         onChange={event => setManual(event.target.value === other)}>

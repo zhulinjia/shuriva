@@ -44,6 +44,24 @@ test("a new target can be bound independently without reading a sibling script's
     assert.deepEqual(automaticTransformInputs(current, "name", "row"), ["name", "id", "status"])
 })
 
+test("declared raw inputs are exact, separately authorized and bound to the approval", () => {
+    const { component, query, projection } = documents(randomUUID())
+    const fields = ["status", "name"]
+    const scoped = { ...spec, target: "status", fields }
+    const fingerprint = transformFingerprint(component, query, scoped, "sqlite", projection)
+    const current = transformProjection(component, query, "sqlite", projection)
+    assert.deepEqual(automaticTransformInputs(current, scoped.target, scoped.scope, fields), fields)
+    assert.notEqual(fingerprint, transformFingerprint(component, query, { ...scoped, fields: ["status", "id"] }, "sqlite", projection))
+    const altered = { ...records, columns: records.columns.map(c => c.name === "name" ? { ...c, type: "INTEGER" } : c) }
+    assert.notEqual(fingerprint, transformFingerprint(component, query, scoped, "sqlite", resolveQueryTable(query, [altered], "sqlite")))
+    const hidden = { ...component, columns: [{ field: "name", hidden: true }] }
+    assert.throws(() => transformFingerprint(hidden, query, scoped, "sqlite", projection), { reason: "workspace_transform_binding" })
+    const denied = transformProjection(component, query, "sqlite", projection, name => name !== "name")
+    for (const requested of [fields, ["status", "absent"], ["name", "status"], ["status", "status"]]) {
+        assert.throws(() => automaticTransformInputs(denied, scoped.target, scoped.scope, requested), { reason: "workspace_transform_binding" })
+    }
+})
+
 async function fixture(t: TestContext) {
     const { app, login, storage, createSource, createSqliteFile } = await createFixture(t)
     const cookie = await login()

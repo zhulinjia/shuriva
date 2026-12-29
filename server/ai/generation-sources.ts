@@ -1,6 +1,7 @@
-import { inspectField, type InspectionTarget } from "../datasources/inspect-field.js"
+import { inspectField, inspectScriptField, type InspectionTarget, type InspectionMode, type ScriptInspectionMode,
+    type ScriptInspectionTarget } from "../datasources/inspect-field.js"
 import { dictionaryEligibility, type DictionaryClassification } from "../datasources/dictionary-policy.js"
-import type { DictionaryMapping, DictionarySummary, SourceDictionary } from "../../shared/schemas/source-dictionary.js"
+import type { DictionarySummary, SourceDictionary } from "../../shared/schemas/source-dictionary.js"
 import { fieldPolicy, tablePolicy } from "../../shared/schemas/source-access.js"
 import { getWorkspacePrimaryKey } from "../../shared/datasource-metadata.js"
 import type { ActionReference } from "../../shared/schemas/action-binding.js"
@@ -24,10 +25,11 @@ import { aiFailure, waitForGeneration } from "./failure.js"
 import type { WorkspaceToolDataset } from "./tools/types.js"
 
 export type GenerationSources = Pick<DatasourceService, "getPublic" | "describe" | "isScopeCurrent"> &
-    Partial<Pick<DatasourceService, "prepareRead" | "connectionStamp" | "execute" | "readDictionary" | "mergeDictionary" | "dictionaryCurrent">>
+    Partial<Pick<DatasourceService, "prepareRead" | "connectionStamp" | "execute" | "readDictionary" | "mergeDictionary" | "dictionaryCurrent" | "canExtendInspection" | "canSampleInspection">>
 export type GenerationTarget = { sourceId: string; tableName: string; componentQuery?: WorkspaceQuery }
 type SourceWarning = { name: string; message: string }
 type ActionGrant = { sourceId: string; operation: ActionReference["operation"]; stamp: string }
+type SampleGrant = Pick<InspectionTarget, "id" | "table" | "field">
 type SourceVersion = Pick<GenerationSource, "id" | "metadataRevision" | "fileRevision">
 
 function assertVersions(sources: GenerationSources, versions: Iterable<SourceVersion>, catalog: ReadActionCatalog, grants: ActionGrant[]) {
@@ -42,6 +44,7 @@ function assertVersions(sources: GenerationSources, versions: Iterable<SourceVer
 type DictionaryInfo = Pick<DictionarySummary, "count" | "disabled" | "reuse"> & { eligibility: ReturnType<typeof dictionaryEligibility> }
 type GenerationSource = Omit<WorkspaceBindingSource, "relations"> & {
     dictionaryFields: Map<string, DictionaryInfo>
+    sampleFields: Set<string>
     validationTables: WorkspaceBindingSource["tables"]
     apiActions?: DatasourceSchema["apiActions"]
     id: string
@@ -167,8 +170,10 @@ export async function prepareSources(
         if (!tables.length && !apiActions?.length) warnings.push({ name: source.name, message: "没有可供 AI 使用的表和字段，请检查所选范围。" })
         const validationTables = bindingTables(schema.tables, tables)
         const dictionaryFields = new Map<string, DictionaryInfo>()
+        const sampleFields = new Set<string>()
         for (const t of schema.preferences.tables) {
             for (const c of t.columns) if (c.analysis) {
+                if (c.analysis.sensitivity === "normal") sampleFields.add(JSON.stringify([t.name, c.name]))
                 dictionaryFields.set(JSON.stringify([t.name, c.name]), {
                     count: 0, disabled: false, eligibility: dictionaryEligibility(c.analysis),
                 })
@@ -183,6 +188,7 @@ export async function prepareSources(
         }
         metadata.set(id, {
             dictionaryFields,
+            sampleFields,
             validationTables,
             apiActions,
             access,
@@ -224,6 +230,7 @@ export class GenerationScope {
     readonly #sources: GenerationSources
     readonly #catalog: ReadActionCatalog
     readonly #actionGrants: ActionGrant[] = []
+    readonly #sampleGrants: SampleGrant[] = []
     readonly #actions: ReadonlyMap<string, ReturnType<ReadActionCatalog["describe"]>>
 
     constructor(
@@ -279,27 +286,40 @@ export class GenerationScope {
         return snapshot
     }
 
-    async extendDictionary(target: InspectionTarget, additions: DictionaryMapping[], signal: AbortSignal, check: () => void,
-        classification?: DictionaryClassification) {
-        const used = this.#usedDictionaries.get(JSON.stringify([target.id, target.table, target.field]))
-        const info = this.dictionaryInfo(target.id, target.table, target.field)
-        if (!used || !this.#sources.mergeDictionary || !additions.length || !info || info.disabled ||
-            info.eligibility === "excluded" || info.eligibility === "classify" && dictionaryEligibility(classification) !== "recommended") return
-        check()
-        const assessment = classification && { classification, binding: used.snapshot.binding, metadataRevision: target.metadataRevision }
-        used.snapshot = await this.#sources.mergeDictionary(target, used.snapshot, additions, signal, check, assessment)
-        this.assertScopeCurrent()
-        return used.snapshot
+    canExtendInspection({ id, table, field }: Pick<InspectionTarget, "id" | "table" | "field">) {
+        const info = this.dictionaryInfo(id, table, field)
+        return !!info && !info.disabled && info.eligibility !== "excluded" && this.#sources.canExtendInspection?.({ id, table, field }) === true
     }
 
-    async inspect(target: InspectionTarget, signal: AbortSignal) {
+    canSampleInspection({ id, table, field }: SampleGrant) {
+        const source = this.bindings.get(id)
+        return !!source && !isApiEngine(source.engine) && !!this.#sources.execute &&
+            source.sampleFields.has(JSON.stringify([table, field])) &&
+            !!fieldPolicy(tablePolicy(source.access, table), field)?.allowAiValues &&
+            this.#sources.canSampleInspection?.({ id, table, field }) === true
+    }
+
+    async inspectScript(target: ScriptInspectionTarget, signal: AbortSignal, mode: ScriptInspectionMode) {
+        if (!this.#sources.execute || !this.getDataset(target.id, target.table)) throw aiFailure("ai_source_scope_changed")
+        this.assertScopeCurrent()
+        const result = await inspectScriptField({
+            describe: this.#sources.describe.bind(this.#sources), isScopeCurrent: this.#sources.isScopeCurrent.bind(this.#sources),
+            execute: this.#sources.execute.bind(this.#sources), canSampleInspection: this.canSampleInspection.bind(this),
+        }, target, signal, mode)
+        const { id, table, field } = target
+        if (result.status === "success") this.#sampleGrants.push({ id, table, field })
+        this.assertScopeCurrent()
+        return result
+    }
+
+    async inspect(target: InspectionTarget, signal: AbortSignal, mode: InspectionMode = "distinct", classification?: DictionaryClassification) {
         const source = this.bindings.get(target.id)
         if (!source || !this.#sources.execute || !this.getDataset(target.id, target.table)) throw aiFailure("ai_source_scope_changed")
         this.assertScopeCurrent()
         const result = await inspectField({
             describe: this.#sources.describe.bind(this.#sources), isScopeCurrent: this.#sources.isScopeCurrent.bind(this.#sources),
-            execute: this.#sources.execute.bind(this.#sources),
-        }, target, signal)
+            execute: this.#sources.execute.bind(this.#sources), canExtendInspection: this.canExtendInspection.bind(this),
+        }, target, signal, undefined, mode, classification)
         this.assertScopeCurrent()
         return result
     }
@@ -316,6 +336,7 @@ export class GenerationScope {
 
     assertScopeCurrent(): void {
         assertVersions(this.#sources, this.#metadata.values(), this.#catalog, this.#actionGrants)
+        if (this.#sampleGrants.some(grant => !this.canSampleInspection(grant))) throw aiFailure("ai_source_scope_changed")
         for (const { target, snapshot } of this.#usedDictionaries.values()) {
             if (this.#sources.dictionaryCurrent?.(target, snapshot) === false) throw aiFailure("ai_source_scope_changed")
         }
@@ -328,9 +349,13 @@ export class GenerationScope {
         const sources = this.#sources
         const catalog = this.#catalog
         const grants = this.#actionGrants
+        const samples = this.#sampleGrants.slice()
         const target = this.target
         const fingerprint = this.fingerprint()
-        const assertScopeCurrent = () => assertVersions(sources, versions, catalog, grants)
+        const assertScopeCurrent = () => {
+            assertVersions(sources, versions, catalog, grants)
+            if (samples.some(grant => !sources.canSampleInspection?.(grant))) throw aiFailure("ai_source_scope_changed")
+        }
         return {
             assertScopeCurrent,
             async assertStructureCurrent(signal: AbortSignal) {

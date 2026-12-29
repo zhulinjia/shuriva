@@ -1,3 +1,4 @@
+import { exportOperation } from "../../shared/action-operations.js"
 import { randomBytes, timingSafeEqual } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import {
@@ -153,7 +154,7 @@ export class PageExport {
     }
 
     #hash(domain: string, ...values: unknown[]) {
-        return this.storage.fingerprint(JSON.stringify(["file.export", 1, domain, ...values]))
+        return this.storage.fingerprint(JSON.stringify([exportOperation.id, exportOperation.version, domain, ...values]))
     }
 
     #operationKey(input: ExportRequest) {

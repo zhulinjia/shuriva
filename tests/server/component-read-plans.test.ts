@@ -131,8 +131,15 @@ test("the daily recharge request resumes from a repeated description and produce
     const submit = toolCall("propose_sql", { sourceId: id, destination: "create", title: "每天的充值订单数",
         sql: "SELECT DATE(created_at) AS day, COUNT(id) AS orders FROM sales GROUP BY DATE(created_at) ORDER BY day" })
     const steps = [inspect, inspect, inspect, inspect, submit]
+    let explanations = 0
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async request(context) {
+        async request(context, options) {
+            if (options.finishMode === "explanation") {
+                assert.equal(++explanations, 1)
+                assert.deepEqual(options.tools, {})
+                assert.partialDeepStrictEqual(context, { readSummary: { executed: 1, cached: 2 } })
+                return { kind: "finish", blocks: [] }
+            }
             if (steps.length === 2) assert.partialDeepStrictEqual(context, {
                 dialogue: [{ user: goal, blocked: "repeat_read" }],
             })
@@ -144,6 +151,7 @@ test("the daily recharge request resumes from a repeated description and produce
     let dialogueRef: string | undefined
     const stopped = await assistant.turn(input, { ...turnOptions, onDialogue(ref) { dialogueRef = ref } })
     const message = stopped.at(-1)
+    assert.equal(explanations, 1)
     assert.ok(dialogueRef && message?.kind === "question" && message.blocked === "repeat_read")
     assert.match(message.text, /1 张表.*没有查询结果.*尚未生成预览/)
     assert.deepEqual(executed, [])

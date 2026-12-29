@@ -1,8 +1,9 @@
 import { transformSourceSchema, transformLimits } from "@shared/schemas/browser-transform"
 import { transformWorkerPolicy } from "@shared/transform-csp"
+import type { TransformValue } from "@shared/transform-result"
 import workerUrl from "./sandbox-worker.ts?worker&url"
 import wasmUrl from "@jitl/quickjs-wasmfile-release-sync/wasm?url"
-import { failure, inputSize, validJob, validReply, type SandboxJob, type SandboxReply } from "./protocol"
+import { failure, inputSize, partitions, validJob, validReply, workerCapacity, workerStartMs, workerRunMs, type SandboxJob, type SandboxReply } from "./protocol"
 
 declare const __SHURIVA_ENGINE_HASH__: string
 let loading: Promise<ArrayBuffer> | undefined
@@ -77,12 +78,13 @@ let running = 0
 export function runSandbox(input: SandboxJob, signal?: AbortSignal): Promise<SandboxReply> {
     if (signal?.aborted) return Promise.resolve(failure("cancelled"))
     if (!validJob(input)) return Promise.resolve(failure("contract_invalid"))
-    const count = input.scope !== "page" && input.inputs.length >= 80 ? 2 : 1
-    if (running + count > 2 || !transformSourceSchema.safeParse(input.source).success || inputSize(input.inputs) > transformLimits.inputBytes) {
+    const count = input.scope === "page" ? 1 : partitions(input.inputs.length)
+    if (running + count > workerCapacity || !transformSourceSchema.safeParse(input.source).success || inputSize(input.inputs) > transformLimits.inputBytes) {
         return Promise.resolve(failure("limit"))
     }
     const { source, scope, output, checkOnly } = input
-    const job = { source, scope, output, checkOnly, inputs: input.inputs.map((row) => ({ ...row })) }
+    const job = { source, scope, output, checkOnly, inputs: input.inputs.map((row) => ({ ...row })),
+        ...(input.lookup && { lookup: structuredClone(input.lookup) }) }
     const width = Math.ceil(job.inputs.length / count)
     const parts = Array.from({ length: count }, (_, i) => ({ ...job, inputs: job.inputs.slice(i * width, (i + 1) * width) }))
     return executeParts(job, parts, signal)
@@ -93,12 +95,12 @@ function executeParts(job: SandboxJob, parts: SandboxJob[], signal?: AbortSignal
     running += count
     return new Promise((resolve) => {
         const workers: Worker[] = []
-        const results: (string | number | null)[][] = []
+        const results: TransformValue[][] = []
         let finished = false
         let ready = 0
         let pending = count
-        let deadline = performance.now() + 3000
-        let timer = window.setTimeout(() => finish(failure("unavailable")), 3000)
+        let deadline = performance.now() + workerStartMs
+        let timer = window.setTimeout(() => finish(failure("unavailable")), workerStartMs)
         const cancel = () => finish(failure("cancelled"))
         function finish(reply: SandboxReply) {
             if (finished) return
@@ -119,7 +121,7 @@ function executeParts(job: SandboxJob, parts: SandboxJob[], signal?: AbortSignal
             clearTimeout(timer)
             const end = performance.now() + 500
             deadline = end + 500
-            timer = window.setTimeout(() => finish(failure("limit")), 1000)
+            timer = window.setTimeout(() => finish(failure("limit")), workerRunMs)
             workers.forEach((worker, i) => worker.postMessage({
                 job: parts[i], count, deadline: performance.timeOrigin + end,
             }))
@@ -147,7 +149,7 @@ function executeParts(job: SandboxJob, parts: SandboxJob[], signal?: AbortSignal
                         return prepared()
                     }
                     if (ready !== count || results[i]) return finish(failure("contract_invalid"))
-                    const reply = validReply(data, parts[i]!, transformLimits.outputBytes / count)
+                    const reply = validReply(data, parts[i]!)
                     if (!reply.ok) return finish(reply)
                     results[i] = reply.values
                     if (--pending === 0) finish(validReply({ ok: true, values: results.flat() }, job))

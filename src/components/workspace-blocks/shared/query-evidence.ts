@@ -40,7 +40,7 @@ export function queryEvidence(detail: QueryDetails, query: WorkspaceQuery | unde
     if (!detail.sql || !query || query.datasourceId !== detail.datasourceId || query.table !== detail.table ||
         detail.mode === "tableTotal") return []
     if (detail.mode === "count") {
-        const zero = rows.length === 1 && decimal(rows[0]?.count)?.units === 0n
+        const zero = !scripted?.has("count") && rows.length === 1 && decimal(rows[0]?.count)?.units === 0n
         return [countScope(query), zero ? "计数结果为零。" : "计数结果不受当前页大小限制。"]
     }
     const notes = [rows.length ? "本次返回 " + rows.length + " 行。" : "当前范围未返回记录，不能视为统计值为零。"]

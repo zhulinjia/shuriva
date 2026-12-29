@@ -13,21 +13,19 @@ import { MAX_ASSISTANT_DATASOURCES, type AssistantBlock, type AssistantTurn } fr
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import type { AiMessage } from "./ai-sidebar"
 import { editorHistory, privateExchange, restoredHistory, resumedMessage, type CreationAnswer } from "./creation-history"
-import { displayEdit } from "./display-feedback"
-import { styleChanges } from "./table-edit-review"
 import type { EditReview } from "./review-workspace-edit"
 import { expiredComponent } from "./assistant-controls"
 import { useAssistantContext } from "./use-assistant-context"
 import { sameSourceSelection, useAssistantTurn, type AssistantReply } from "./use-assistant-turn"
 
 const initialMessages: AiMessage[] = [
-    { role: "assistant", text: "可以查看表结构、查询记录或提出修改。修改会自动保存，可以连续调整。" },
+    { role: "assistant", text: "可以查看表结构、查询记录或提出修改。普通修改会自动保存，需要确认时会先显示草稿。" },
 ]
 
 type DraftBlock = Extract<AssistantBlock, { kind: "draft" }>
 
 function liveFeedback(candidate: DraftBlock, previous: WorkspaceDocument | null) {
-    if (!previous) return "查询已打开。继续修改时会自动保存为工作台。"
+    if (!previous) return "查询已打开。继续修改后可保存为工作台。"
     if (candidate.mode === "create") return "已单独打开查询，原工作台保持不变。"
     const additions = candidate.document.components.filter((item) => !previous.components.some(({ id }) => id === item.id))
     return additions.length ? `已添加「${additions.map((item) => item.title).join("、")}」。` : "查询已更新。"
@@ -190,7 +188,7 @@ function useConversation(options: AssistantOptions) {
             [{ role: "assistant", text: resumedMessage }] : initialMessages)
     const [separate, setSeparate] = useState<(DraftBlock & { taskReceipt?: string }) | null>(null)
     const [resume, setResume] = useState<{ ref: NonNullable<AssistantTurn["resumeTask"]>; scope: string; submitted?: boolean }>()
-    const [ruleProposal, setRuleProposal] = useState<import("@shared/schemas/workspace-memory").RuleProposal>()
+    const [ruleProposals, setRuleProposals] = useState<import("@shared/schemas/workspace-memory").RuleProposal[]>()
     useEffect(() => instructions.subscribe(value => {
         if (!value.trim()) setResume(current => current?.submitted ? current : undefined)
     }), [instructions])
@@ -217,7 +215,7 @@ function useConversation(options: AssistantOptions) {
     const context = useAssistantContext(currentScope, modelScope, initial, "edit", () => {
         turn.newConversation()
         setResume(undefined)
-        setRuleProposal(undefined)
+        setRuleProposals(undefined)
         receiptOwner.current = undefined
         if (!restriction) setTargetId(null)
         setScopeNotice(undefined)
@@ -232,7 +230,7 @@ function useConversation(options: AssistantOptions) {
     })
     const resetSource = useEffectEvent((id: string) => {
         if (!selectedIds.includes(id) && !turn.thread?.sourceIds.includes(id)) return
-        setRuleProposal(undefined)
+        setRuleProposals(undefined)
         setResume(undefined)
         turn.resetSource(selectedIds.includes(id))
         receiptOwner.current = undefined
@@ -285,7 +283,7 @@ function useConversation(options: AssistantOptions) {
             setInstructions("继续完善所选制作任务，保留已有修改，先核实待复核事项。")
             requestAnimationFrame(() => instructionRef.current?.focus())
         },
-        ruleProposal, setRuleProposal,
+        ruleProposals, setRuleProposals,
         instructions, setInstructions, instructionRef, messages, setMessages, history, setHistory, selectedIds, setSelectedIds,
         consultation, revisionConflict, setConflictRevision,
         scopeNotice, setScopeNotice, setPriorRevision, staleReceipt: priorRevision !== undefined && priorRevision === revision,
@@ -301,7 +299,7 @@ function submitTurn(options: AssistantOptions, conversation: Conversation, instr
     const { draft, workspaceId, revision, localRevision, aiModel, onApply, sourceNames } = options
     const {
         proposal, busy, context, targetId, target, consultation, selectedIds, turn, scope,
-        setMessages, setInstructions, setSeparate, setReview, client,
+        setMessages, setInstructions, setSeparate, setReview,
     } = conversation
     const text = instruction.trim()
     if (proposal.current || !draft || !aiModel || !text || busy) return
@@ -327,7 +325,7 @@ function submitTurn(options: AssistantOptions, conversation: Conversation, instr
     const resumeTask = !consultation && !restriction && !table && !input.continuation?.objectRef && !input.continuation?.pageRef ? conversation.resumeTask : undefined
     if (resumeTask) conversation.markSubmitted()
     void turn.submit({ ...input, resumeTask, instruction: text, surface: "edit", aiModel }, (reply, script) => {
-        conversation.setRuleProposal(reply.feedback?.ruleProposal)
+        conversation.setRuleProposals(reply.feedback?.ruleProposals)
         if (reply.transcript) {
             conversation.setHistory(restoredHistory(editorHistory(conversation.history, conversation.messages), reply.transcript))
             setMessages([])
@@ -338,24 +336,21 @@ function submitTurn(options: AssistantOptions, conversation: Conversation, instr
             context.clear()
             setMessages((current) => [...current, ...replyMessages(reply, draft, target?.title)])
             clearSubmitted()
-            void proposal.offer(script, () => {
+            void proposal.offer(script, cause => {
                 setInstructions(previous => previous || instruction)
                 setMessages((current) => [...current, { role: "assistant",
-                    text: "脚本自动修复未完成，提案已取消。原配置未改变，可重新发送需求。" }])
+                    text: "系统诊断 · " + cause + "脚本自动修复未完成，提案已取消。原配置未改变，可重新发送需求。" }])
             })
             return
         }
         const candidate = reply.blocks.find((block) => block.kind === "draft")
         const answer = { ...reply, blocks: reply.blocks.filter((block) => block.kind !== "draft") }
         const editing = candidate?.mode === "edit"
-        const display = editing ? displayEdit(draft, candidate.document) : undefined
-        const styles = editing ? styleChanges(draft, candidate.document) : []
-        const presentationEdit = !!display || styles.length > 0
         // Never present optimistic completion prose before review and the save receipt.
         const { feedback } = answer
         const visible = editing ? { ...answer, blocks: [], feedback: feedback && { ...feedback, taskProgress: undefined } } : reply
         setMessages((current) => [...current, ...replyMessages(visible, draft, target?.title,
-            presentationEdit || privateExchange(answer))])
+            privateExchange(answer))])
         if (!candidate) {
             const only = reply.blocks.length === 1 && reply.blocks[0]
             const recent = only && only.kind === "text" && only.subviewOwnerId && workspaceId && revision !== undefined &&
@@ -375,8 +370,8 @@ function submitTurn(options: AssistantOptions, conversation: Conversation, instr
         reviewAssistantEdit({
             candidate, answer: { ...answer, feedback: feedback?.taskProgress ? { ...feedback, notices: [], partial: undefined } : undefined },
             reviewRequired: !!feedback?.reviewEdit,
-            display, styles, context, draft, revision, workspaceId, client, scope,
-            target: restriction ? target : undefined, targetId: restriction, sourceNames, clearSubmitted, setMessages, setReview,
+            context, draft, scope,
+            target: restriction ? target : undefined, sourceNames, clearSubmitted, setMessages, setReview,
             onApply: (document, remember) => onApply(document, saved => {
                 if (conversation.receiptOwner.current !== reply.requestId) return
                 conversation.receiptOwner.current = undefined
@@ -489,8 +484,8 @@ export function useWorkspaceAssistant(options: AssistantOptions) {
             resetGeneration()
         },
         editTarget: { targetId, disabled: !!editBlocked || busy || editingLocked || !!proposal.current, select: selectTarget },
-        ruleProposal: conversation.ruleProposal,
-        clearRuleProposal: () => conversation.setRuleProposal(undefined),
+        ruleProposals: conversation.ruleProposals,
+        setRuleProposals: conversation.setRuleProposals,
         continueTask: conversation.restriction || conversation.consultation || conversation.standaloneOnly || conversation.context.selected?.limited || options.dirty
             ? undefined : conversation.continueTask,
         sidebar: instructionForm(options, conversation),

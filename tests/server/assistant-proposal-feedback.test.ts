@@ -98,7 +98,9 @@ test("an unresolved binding remains the primary diagnosis if the model keeps rea
     assert.match(notice.text, /第 2 个筛选框.*字段.*未生成预览/)
     assert.doesNotMatch(notice.text, /反复核对|选一项操作|原筛选条件|order_status/)
     assert.equal(trial.prepared.length, 0)
-    assert.partialDeepStrictEqual(trial.requests.at(-1), { progress: { repeatWouldStop: true } })
+    assert.partialDeepStrictEqual(trial.requests.at(-2), { progress: { repeatWouldStop: true } })
+    assert.partialDeepStrictEqual(trial.requests.at(-1), { purpose: "explain_failure", stopped: "repeat_read",
+        failedCheck: { code: "control_field" }, readSummary: { executed: 2, cached: 2 } })
 })
 
 test("the model may explain a failure with checked evidence, optionally ask a question, and cannot attach a success claim", async () => {

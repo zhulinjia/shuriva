@@ -4,6 +4,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select"
 import { Textarea } from "@/components/ui/textarea"
 import type { TransformSpec } from "@shared/schemas/browser-transform"
+import { displayText } from "@shared/transform-result"
 import { TransformHost } from "./host"
 import { targetFields, type Trial } from "./trial"
 import { useScriptEditor, type EditorProps, type FieldEditorProps } from "./use-script-editor"
@@ -13,8 +14,8 @@ export default function TransformEditor({ finalFocus, ...props }: EditorProps & 
     const host = useContext(TransformHost)!
     const candidate = host.candidate?.componentId === component.id ? host.candidate : undefined
     const fields = targetFields(props)
-    const [manualField, setField] = useState(component.transforms?.[0]?.target ?? fields[0])
-    const field = candidate?.spec.target ?? manualField
+    const [selectedField, setField] = useState(component.transforms?.[0]?.target ?? fields[0])
+    const field = candidate?.spec.target ?? selectedField
     const [saving, setSaving] = useState(false)
     const saved = props.context.scope.kind === "saved" ? props.context.scope.version
         : props.context.scope.kind === "draft" ? props.context.scope.baseline : undefined
@@ -45,15 +46,14 @@ export default function TransformEditor({ finalFocus, ...props }: EditorProps & 
 }
 
 function ScriptTarget({
-    component, field, candidate, onField, fields, editor,
-}: Pick<FieldEditorProps, "component" | "field" | "candidate" | "fields" | "onField"> & {
+    field, candidate, onField, fields, editor,
+}: Pick<FieldEditorProps, "field" | "candidate" | "fields" | "onField"> & {
     editor: ReturnType<typeof useScriptEditor>
 }) {
-    const { host, busy, spec, changeSpec } = editor
+    const { host, busy, spec } = editor
     const targetId = useId()
     const scopeId = useId()
     const outputId = useId()
-    const metric = component.type === "metric"
     return (
         <div className="grid min-w-0 grid-cols-2 gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)]">
             <div className="col-span-2 min-w-0 space-y-1.5 sm:col-span-1">
@@ -65,30 +65,18 @@ function ScriptTarget({
                     ))}
                 </NativeSelect>
             </div>
-            {host.enabled && <>
+            {host.enabled && spec && <>
                 <div className="min-w-0 space-y-1.5">
                     <label htmlFor={scopeId} className="block text-label">处理范围</label>
-                    <NativeSelect id={scopeId} className="w-full" value={spec.scope} disabled={!!busy} onChange={(e) => {
-                        const scope = e.target.value as TransformSpec["scope"]
-                        changeSpec({ ...spec, scope })
-                    }}>
-                        <NativeSelectOption value="value">单个值</NativeSelectOption>
-                        <NativeSelectOption value="row">同一行</NativeSelectOption>
-                        {(component.type === "chart" || component.type === "table") &&
-                            <NativeSelectOption value="page">当前结果</NativeSelectOption>}
+                    <NativeSelect id={scopeId} className="w-full" value={spec.scope} disabled>
+                        <NativeSelectOption value={spec.scope}>{scopeNames[spec.scope]}</NativeSelectOption>
                     </NativeSelect>
                 </div>
                 <div className="min-w-0 space-y-1.5">
                     <label htmlFor={outputId} className="block text-label">返回类型</label>
-                    {metric ? (
-                        <NativeSelect id={outputId} className="w-full" value={spec.output} disabled={!!busy}
-                            onChange={(e) => changeSpec({ ...spec, output: e.target.value as TransformSpec["output"] })}>
-                            <NativeSelectOption value="text">纯文本</NativeSelectOption>
-                            <NativeSelectOption value="number">数值</NativeSelectOption>
-                        </NativeSelect>
-                    ) : <output id={outputId} className="flex h-8 items-center rounded-lg bg-muted/60 px-2.5 text-sm">
-                        {spec.output === "text" ? "纯文本" : "数值"}
-                    </output>}
+                    <NativeSelect id={outputId} className="w-full" value={spec.output} disabled>
+                        <NativeSelectOption value={spec.output}>{spec.output === "text" ? "文本" : "数值"}</NativeSelectOption>
+                    </NativeSelect>
                 </div>
             </>}
         </div>
@@ -96,21 +84,22 @@ function ScriptTarget({
 }
 
 function FieldEditor(props: FieldEditorProps) {
-    const { component, field, candidate, close } = props
+    const { field, candidate, close } = props
     const id = useId()
     const editor = useScriptEditor(props)
     const { host, bound, spec, source, loadError, reload, busy, trial, error, notice, remove, canRun, act,
-        changeSource, confirmRemoval } = editor
-    const different = bound && (bound.scope !== spec.scope || bound.output !== spec.output)
-    const replacing = component.type === "table" && component.columns?.some((c) => c.field === field && c.displayPlan)
-    const multi = spec.scope !== "value"
+        confirmRemoval } = editor
+    const different = bound && spec && (bound.scope !== spec.scope || bound.output !== spec.output ||
+        bound.lookup !== spec.lookup || JSON.stringify(bound.fields) !== JSON.stringify(spec.fields))
     return (
         <>
             <div className="min-h-0 space-y-3 overflow-y-auto overscroll-contain p-4 sm:px-5">
-                <ScriptTarget component={component} field={field} candidate={candidate} fields={props.fields} onField={props.onField} editor={editor} />
-                {host.enabled && <>
+                <ScriptTarget field={field} candidate={candidate} fields={props.fields} onField={props.onField} editor={editor} />
+                {host.enabled && !spec && <p className="text-label text-muted-foreground">
+                    此字段尚未绑定显示脚本。请在 AI 工作台助手中描述需要的显示效果，生成后可试运行并确认启用。
+                </p>}
+                {host.enabled && spec && <>
                     {different && bound && <ScopeChange previous={bound} next={spec} />}
-                    {replacing && <p className="text-label text-destructive">启用将替换本列的显示规则。试运行会读取原值。</p>}
                     <div className={trial ? "grid min-w-0 gap-3 sm:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]" : "space-y-3"}>
                         <div className="min-w-0 space-y-1.5">
                             <div className="flex items-center justify-between">
@@ -118,32 +107,30 @@ function FieldEditor(props: FieldEditorProps) {
                                 <span className="text-caption text-muted-foreground">JavaScript</span>
                             </div>
                             <Textarea id={id} aria-describedby={id + "-hint"} value={source ?? ""} spellCheck={false}
-                                autoComplete="off" disabled={!!busy || source === undefined}
+                                autoComplete="off" readOnly
                                 className="h-[clamp(8rem,29dvh,16rem)] field-sizing-fixed resize-none bg-muted/25 p-3 font-mono text-xs leading-5 md:text-xs"
-                                placeholder={source !== undefined ? exampleSource(spec) : loadError ? "源码加载失败" : "正在加载脚本…"}
-                                onChange={(event) => changeSource(event.target.value)} />
+                                placeholder={loadError ? "源码加载失败" : "正在加载脚本…"} />
                         </div>
                         {trial && <TrialPreview values={trial.values} />}
                     </div>
                     <p id={id + "-hint"} className="text-caption text-muted-foreground">
-                        支持匿名函数、具名函数和箭头函数，参数名自定。
-                        {spec.scope === "page" ? "每次查询自动传入当前结果的全部已授权字段。用 map 的第二个参数获取行号，按原顺序返回等长的 { index, value } 数组。"
-                            : multi ? '每次查询自动传入同一行的全部已授权字段。字段名含空格时用 row["字段名"]。' : "参数是当前字段的原值。"}
-                        {spec.scope === "page" ? "value" : "返回值"}可为 null。
+                        {describeScope(spec)}。如需修改，请告诉 AI 工作台助手。
                     </p>
                     {loadError && <div role="alert" className="flex items-center gap-2 text-label text-destructive">
                         <span className="min-w-0 wrap-anywhere">{loadError}</span>
                         <Button type="button" size="sm" variant="outline" disabled={!!busy} onClick={reload}>重新加载</Button>
                     </div>}
-                    {!trial && <p className="text-caption text-muted-foreground">试运行会刷新当前数据，在浏览器中执行，不修改数据库。</p>}
+                    {!trial && <p className="text-caption text-muted-foreground">
+                        {props.apiPage ? "试运行使用当前接口结果，不重复请求。" : "试运行会刷新当前数据。"}脚本在浏览器中执行，不修改数据库。
+                    </p>}
                 </>}
-                {!props.ready && <p className="text-label text-muted-foreground">请先加载当前数据。有关联时，请在上级表格选择一条记录。</p>}
+                {host.enabled && spec && !props.ready && <p className="text-label text-muted-foreground">请先加载当前数据。有关联时，请在上级表格选择一条记录。</p>}
                 {!host.enabled && <p className="text-label">实例已关闭脚本运行。仍可暂停或移除已有配置。</p>}
             </div>
             <div className="shrink-0 space-y-2 border-t px-4 py-3 sm:px-5">
                 {error && <p role="alert" className="text-label wrap-anywhere text-destructive">{error}</p>}
                 {notice && <p role="status" className="text-label wrap-anywhere">{notice}</p>}
-                {remove && <p role="alert" className="text-label">移除后会恢复原有格式，可能显示原值。</p>}
+                {remove && <p role="alert" className="text-label">移除后将显示授权原值。</p>}
                 <div className="flex flex-wrap items-center justify-end gap-2">
                     {bound && !candidate && <div className="mr-auto flex gap-1">
                         <Button type="button" variant="ghost" size="sm" disabled={!!busy} onClick={() => void act("pause")}>暂停脚本</Button>
@@ -152,8 +139,10 @@ function FieldEditor(props: FieldEditorProps) {
                     </div>}
                     <div className="flex flex-wrap justify-end gap-2">
                         <Button type="button" variant="ghost" size="sm" onClick={() => close()} disabled={busy === "apply" || busy === "remove"}>取消</Button>
-                        {host.enabled && !remove && <>
-                            {!trial && <Button type="button" variant="outline" size="sm" disabled={!canRun} onClick={() => void act("check")}>检查语法</Button>}
+                        {host.enabled && spec && !remove && <>
+                            {trial
+                                ? <Button type="button" variant="outline" size="sm" disabled={!canRun || !props.ready} onClick={() => void act("trial")}>重新试运行</Button>
+                                : <Button type="button" variant="outline" size="sm" disabled={!canRun} onClick={() => void act("check")}>检查语法</Button>}
                             <Button type="button" size="sm" disabled={!canRun || !props.ready}
                                 onClick={() => void act(trial ? "apply" : "trial")}>
                                 {busy === "trial" ? "试运行中…" : busy === "apply" ? "保存中…" : trial ? (different ? "确认替换并启用" : "启用并应用") : "试运行"}
@@ -166,23 +155,6 @@ function FieldEditor(props: FieldEditorProps) {
     )
 }
 
-function exampleSource({ scope, output, target }: TransformSpec) {
-    const member = /^[$_\p{ID_Start}][$\u200c\u200d\p{ID_Continue}]*$/u.test(target)
-        ? "row." + target : "row[" + JSON.stringify(target) + "]"
-    const convert = output === "text" ? "String" : "Number"
-    if (scope === "page") return `function(rows) {
-  return rows.map(function(row, index) {
-    const value = ${member} == null ? null : ${convert}(${member})
-    return { index, value }
-  })
-}`
-    const key = scope === "row" ? member : "input"
-    return `function(${scope === "row" ? "row" : "input"}) {
-  if (${key} == null) return null
-  return ${convert}(${key})
-}`
-}
-
 function TrialPreview({ values }: Pick<Trial, "values">) {
     const preview = useRef<HTMLElement>(null)
     useEffect(() => {
@@ -193,16 +165,18 @@ function TrialPreview({ values }: Pick<Trial, "values">) {
             <p role="status" className="font-medium">试运行成功 · 本次 {values.length} 行</p>
             <ol className="max-h-[clamp(8rem,29dvh,16rem)] list-decimal overflow-y-auto overscroll-contain rounded-lg border py-1 pr-2 pl-9 text-muted-foreground">
                 {values.map((value, i) => <li key={i} className="py-1 whitespace-pre-wrap wrap-anywhere">
-                    <span className="text-foreground">{value === undefined ? "未匹配" : value === null ? "—" : String(value)}</span>
+                    <span className="text-foreground">{displayText(value)}</span>
                 </li>)}
             </ol>
         </section>
     )
 }
 
+const scopeNames = { value: "单个值", row: "同一行", page: "当前结果" }
+
 function describeScope(spec: TransformSpec) {
-    const scope = { value: "单个值", row: "同一行", page: "当前结果" }[spec.scope]
-    return [scope, spec.scope === "value" ? spec.target : "全部已授权字段", spec.output === "text" ? "文本" : "数值"].join(" · ")
+    const fields = spec.fields?.join("、") ?? (spec.scope === "value" ? spec.target : "全部已授权字段")
+    return [scopeNames[spec.scope], fields, spec.lookup && "私有映射", spec.output === "text" ? "文本" : "数值"].filter(Boolean).join(" · ")
 }
 
 function ScopeChange({ previous, next }: { previous: TransformSpec; next: TransformSpec }) {

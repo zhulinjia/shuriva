@@ -371,7 +371,7 @@ test("reject unbound, stale, unauthenticated, malformed and historical selection
     assert.ok((await post(url, { ...request, componentId: "separate" }, headers)).json().transformRead)
     assert.ok(!("transformRead" in await read(buyer, {}, table.id, headers)))
     assert.ok(!("transformRead" in await read(buyer, {}, trend.id, headers)))
-    assert.ok(!("transformRead" in (await post(url, { ...request, componentId: source.id }, headers)).json()))
+    assert.ok((await post(url, { ...request, componentId: source.id }, headers)).json().transformRead)
     for (const link of [
         { ...buyer, componentId: "forged" }, { ...buyer, componentId: trend.id }, { ...buyer, field: "channel" },
         { ...buyer, value: null }, { ...buyer, value: true }, { ...buyer, value: 123 }, { ...buyer, value: "a".repeat(4001) },

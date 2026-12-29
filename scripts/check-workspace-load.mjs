@@ -10,7 +10,7 @@ import { workspaceDocumentSchema } from "../dist-server/shared/schemas/workspace
 import { capacityCheck, observeJobs } from "./workspace-capacity.mjs"
 
 const mode = process.argv[2]
-assert.ok([undefined, "--capacity", "--soak"].includes(mode) && process.argv.length <= 3, "Unknown load scenario")
+assert.ok([undefined, "--capacity", "--soak", "--short-soak"].includes(mode) && process.argv.length <= 3, "Unknown load scenario")
 const rowsPerSource = mode ? 1_000_000 : 100_000
 const pageSize = 50
 const cards = Array.from({ length: 36 }, (_, i) => ({ id: "c" + i, queryId: "a", type: "count", title: "Total" }))
@@ -111,7 +111,7 @@ async function checkLoad(directory, application, storage) {
     const b = await seed(directory, sources, "b")
     const saved = await workspaces.create(documentFor([a, b]))
     const read = (id, params) => workspaces.queryResult(saved.id, saved.revision, id, params, { sessionScope: "load", pageInfo: true })
-    if (mode) return capacityCheck({ directory, application, storage, saved, read, checkPage, rowsPerSource, soak: mode === "--soak" })
+    if (mode) return capacityCheck({ directory, application, storage, saved, read, checkPage, rowsPerSource, mode })
 
     const shared = await measure("36 shared counts", async () => {
         const results = await Promise.all(cards.map(({ id }) => read(id)))

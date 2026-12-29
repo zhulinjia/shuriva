@@ -30,7 +30,7 @@ export function useApiPage(context: QueryContext, componentId: string, capabilit
     const [pending, load] = useState<Read | undefined>(() =>
         !filled && scope.kind === "saved" && capability.automatic && !capability.inputs.some(input => input.required)
             ? first({ inputs: {}, size: maxSize }, true) : undefined)
-    const [page, display] = useState<{ read: Read; data: ApiPageResult }>()
+    const [page, display] = useState<{ read: Read; data: ApiPageResult; updatedAt: number }>()
     const [error, fail] = useState<unknown>()
     const [editing, edit] = useState(false)
 
@@ -48,7 +48,7 @@ export function useApiPage(context: QueryContext, componentId: string, capabilit
         const timer = window.setTimeout(async () => {
             try {
                 const data = await readApiComponent(pending.request, signal, draftId)
-                if (!signal.aborted) display({ read: pending, data })
+                if (!signal.aborted) display({ read: pending, data, updatedAt: performance.now() })
             } catch (problem) {
                 if (signal.aborted) return
                 if (problem instanceof ApiError) {
@@ -89,7 +89,7 @@ export function useApiPage(context: QueryContext, componentId: string, capabilit
         apply({ ...first({ ...params, ...position }), index: targetPage, cursors })
     }
     return {
-        busy: !!pending, data, sort, size, index, move, next, editing,
+        busy: !!pending, updatedAt: page?.updatedAt ?? 0, data, sort, size, index, move, next, editing,
         failure: error ? error instanceof ApiError && error.status === 400
             ? { message: error.message, retryable: false } : { ...getQueryFailure(error), retryable: false } : undefined,
         stale: error instanceof ApiError && error.code === "workspace_revision_conflict",

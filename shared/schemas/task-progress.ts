@@ -1,11 +1,15 @@
 import { z } from "zod"
 import { workspaceControlSchema } from "./workspace-blocks/layout.js"
+import { workspaceLimits } from "../workspace-limits.js"
+
+export const MAX_TASK_ITEMS = 40
+export const MAX_TASK_EVIDENCE = 40
 
 const summary = z.string().trim().min(1).max(200)
 const taskId = z.string().trim().min(1).max(64)
 const reference = z.string().min(1).max(255)
 export const taskEvidenceKindSchema = z.enum([
-    "component", "control", "column", "dictionary", "color", "query",
+    "component", "control", "column", "query",
     "rowEdit", "toolbarEdit", "toolbarInsert", "toolbarDelete", "insertButton", "insertForm",
     "cards", "list", "recordSections", "copy", "borrow", "chart", "metric", "count",
 ])
@@ -26,17 +30,17 @@ const taskItemSchema = z.strictObject({
     id: taskId,
     requirement: summary,
     status: z.enum(["pending", "in_progress", "completed", "needs_input", "blocked", "alternative", "skipped", "paused", "cancelled"]),
-    dependsOn: z.array(taskId).max(39).optional(),
-    componentIds: z.array(reference).min(1).max(40).optional(),
-    evidence: z.array(evidenceSchema).min(1).max(40).optional(),
+    dependsOn: z.array(taskId).max(MAX_TASK_ITEMS - 1).optional(),
+    componentIds: z.array(reference).min(1).max(workspaceLimits.components).optional(),
+    evidence: z.array(evidenceSchema).min(1).max(MAX_TASK_EVIDENCE).optional(),
     reason: summary.optional(),
     suggestion: summary.optional(),
 })
 
 export const taskReportSchema = z.strictObject({
-    items: z.array(taskItemSchema).min(1).max(40),
+    items: z.array(taskItemSchema).min(1).max(MAX_TASK_ITEMS),
 }).superRefine(({ items }, ctx) => {
-    if (items.length > 40) return
+    if (items.length > MAX_TASK_ITEMS) return
     const ids = new Set<string>()
     const dependencies = new Map(items.map(item => [item.id, item.dependsOn ?? []]))
     const visiting = new Set<string>()
@@ -76,7 +80,7 @@ export const taskReportSchema = z.strictObject({
 
 // Concrete evidence is attached by the server from the final verified draft.
 export const taskSubmissionSchema = taskReportSchema.safeExtend({
-    items: z.array(taskItemSchema.omit({ evidence: true })).min(1).max(40),
+    items: z.array(taskItemSchema.omit({ evidence: true })).min(1).max(MAX_TASK_ITEMS),
 })
 
 // Only the server can mark a delivery as interrupted or restrict its history.
@@ -88,6 +92,11 @@ export type TaskProgress = z.infer<typeof taskProgressSchema>
 
 export function isActiveTask({ status }: TaskProgress["items"][number]) {
     return status !== "completed" && status !== "skipped" && status !== "paused" && status !== "cancelled"
+}
+
+// A closed task list can still contain work the user never accepted.
+export function requiresDraftReview(report: TaskProgress) {
+    return !!report.interrupted || report.items.some(item => item.status !== "completed")
 }
 
 export function hasRemainingTasks(report: TaskProgress) {

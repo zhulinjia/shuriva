@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert"
 import { test } from "node:test"
 import { z } from "zod"
-import { ConfiguredWorkspaceModel } from "../../server/ai/provider.js"
+import { ConfiguredWorkspaceModel, descriptionGenerator, dictionaryGenerator, testAiConnection } from "../../server/ai/provider.js"
 import { modelAttempt, modelDecision } from "../../server/ai/model-decision.js"
 import { rejectionFeedback, type Feedback } from "../../server/ai/validation-feedback.js"
 import { planningTools } from "../../server/ai/tools/planning.js"
@@ -34,6 +34,42 @@ async function rejected(request: Promise<unknown>): Promise<Feedback[]> {
 }
 
 for (const provider of ["custom", "anthropic", "openai", "deepseek"] as const) {
+    test("F04/F08 " + provider + " sends only the selected adapter's options and never retries a failed call", async t => {
+        // Even an identical model alias must not grant another provider's capabilities.
+        const service = { ...config, provider, model: "deepseek-flash" }
+        const requests: string[] = []
+        t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+            requests.push(String(init.body))
+            return Response.json({ error: { message: "private-error" } }, { status: 429 })
+        })
+        const model = new ConfiguredWorkspaceModel(service)
+        const rejected = { reason: "ai_rate_limited" }
+        await assert.rejects(testAiConnection(service, signal), rejected)
+        await assert.rejects(model.request({ purpose: "connection_test" }, options), rejected)
+        await assert.rejects(model.planEdit({ purpose: "fill_dictionary" }, { ...options, maxOutputTokens: 3001 }), rejected)
+        await assert.rejects(descriptionGenerator(service)([{ index: 1, table: "t" }], signal, options.beforeSend), rejected)
+        await assert.rejects(dictionaryGenerator(service)({
+            table: "t", field: "f", usedColors: [], businessRole: "类别", values: [{ index: 1, value: "input" }],
+        }, signal, options.beforeSend, undefined, { maxOutputTokens: 97 }), rejected)
+        assert.equal(requests.length, 5)
+        const limits = [provider === "custom" ? 256 : 2048, 511, 3001, 8192, 97]
+        for (const [i, raw] of requests.entries()) {
+            const body = JSON.parse(raw)
+            assert.equal(body.model, service.model)
+            assert.equal(body.max_tokens ?? body.max_completion_tokens, limits[i])
+            assert.deepEqual(body.thinking, provider === "deepseek" ? { type: "disabled" } : undefined)
+            assert.equal(body.temperature, provider === "deepseek" && i > 0 ? 0 : undefined)
+            assert.equal(body.parallel_tool_calls, provider === "openai" && i > 0 ? false : undefined)
+            assert.equal(body.reasoning_effort, undefined)
+            if (provider === "custom") {
+                assert.equal(body.response_format, undefined)
+                assert.equal(body.tool_choice.function.name, [
+                    "confirm_model_connection", "assistant_step", "assistant_step", "fill_descriptions", "fill_dictionary",
+                ][i])
+            }
+        }
+    })
+
     test(provider + " keeps raw arguments and enforces the same delivery contract and output reservation", async t => {
         const model = new ConfiguredWorkspaceModel({ ...config, provider })
         const question = { kind: "question", text: "确认范围？" }
@@ -133,7 +169,8 @@ test("a dedicated channel never advertises finish and exposes the source-only re
         const { name, parameters } = tools[0].function
         assert.equal(name, "write_transform")
         assert.ok(parameters.properties.source)
-        assert.equal("question" in parameters.properties, task === "source")
+        assert.equal("question" in parameters.properties, false)
+        assert.equal("blocked" in parameters.properties, task === "source")
         if (task === "repairSource") assert.deepEqual(parameters.required, ["source"])
     }
 })

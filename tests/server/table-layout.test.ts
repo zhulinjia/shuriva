@@ -7,7 +7,7 @@ import { groupHeaders, tableGeometry } from "../../src/components/workspace-bloc
 
 const fields = ["__proto__", "private_field", "identifier"]
 const { originals, defaults } = defaultLayout(fields, [
-    { field: "private_field", width: 180, label: "私人字段", format: "badge" },
+    { field: "private_field", width: 180, label: "私人字段", hint: "列说明" },
     { field: "identifier", pin: "left", width: 96 },
 ])
 
@@ -20,11 +20,11 @@ test("layout overrides follow source slots without persisting data, names or lab
     const hidden = changeColumn(defaults, 0, { hidden: true })
     const next = moveColumn(changeColumn(hidden, 2, { width: undefined, align: "right", wrap: false }), 2, 1)
     const raw = JSON.stringify(next)
-    assert.doesNotMatch(raw, /__proto__|identifier|private_field|私人字段|badge/)
+    assert.doesNotMatch(raw, /__proto__|identifier|private_field|私人字段|列说明/)
     const columns = layoutColumns(originals, parsePreferences(raw, defaults))
     assert.deepEqual(columns.map((item) => item.field), ["identifier", "private_field", "__proto__"])
     assert.equal(columns[1]?.label, "私人字段")
-    assert.equal(columns[1]?.format, "badge")
+    assert.equal(columns[1]?.hint, "列说明")
     assert.equal(columns[1]?.width, undefined)
     assert.equal(columns[1]?.wrap, false)
     assert.equal(columns[0]?.hidden, true)

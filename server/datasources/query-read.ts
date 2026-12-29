@@ -5,7 +5,7 @@ import type { Period } from "../../shared/schemas/time-range.js"
 import type { TableQueryParams } from "../../shared/schemas/table-query.js"
 import { effectiveAccess } from "./access-policy.js"
 import type {
-    ChartLinkConstraint, Datasource, ExportRead, ParentConstraint, QueryExecutionOptions, QueryResultMode, RowIdentity,
+    ChartLinkConstraint, Datasource, ExportRead, ParentConstraint, ProbeRead, QueryExecutionOptions, QueryResultMode, RowIdentity,
 } from "./contracts.js"
 import { compileQuery, getQueryRelations } from "./query.js"
 
@@ -13,7 +13,7 @@ type PreparedSchema = Pick<DatasourceSchema, "tables" | "warnings" | "fileRevisi
     preferences: Pick<DatasourcePreferences, "revision" | "relations">
 }
 
-export type ReadOptions = QueryExecutionOptions & ExportRead & {
+export type ReadOptions = QueryExecutionOptions & ExportRead & ProbeRead & {
     prepared?: { id: string; schema: PreparedSchema }
     rowIdentity?: RowIdentity
     parent?: ParentConstraint

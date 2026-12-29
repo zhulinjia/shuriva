@@ -1,3 +1,4 @@
+import { exportOperation } from "../../shared/action-operations.js"
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { TABLE_EXPORT_LIMIT, tableExportOptionsSchema, type TableExportRequest } from "../../shared/schemas/table-export.js"
@@ -72,7 +73,7 @@ export class TableExports {
         const { document } = saved
         const table = document.components.find(c => c.id === componentId)
         if (table?.type !== "table" || document.queries.find(q => q.id === table.queryId)?.api) forbidden()
-        if (document.actions?.some(a => a.trigger.componentId === componentId && a.operation === "file.export")) {
+        if (document.actions?.some(a => a.trigger.componentId === componentId && a.operation === exportOperation.id)) {
             throw new ServiceError("forbidden", "请使用此表格已配置的导出操作。")
         }
         let fields: string[] = []

@@ -4,6 +4,7 @@ import sqlitePackage from "node-sql-parser/build/sqlite.js"
 import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
 import { ServiceError } from "../../errors.js"
 import type { QueryParameter } from "../contracts.js"
+import { sqlLimits } from "./capabilities.js"
 
 const parser = new parserPackage.Parser()
 const readers = { mysql: parser, sqlite: new sqlitePackage.Parser(), postgresql: new postgresPackage.Parser() }
@@ -49,7 +50,8 @@ export function literal(input: unknown): QueryParameter {
 }
 
 function normalize(sql: string, engine?: keyof typeof readers, quoted?: Map<string, string>) {
-    if (!sql.trim() || sql.length > 8192 || /[\0\\\p{Surrogate}]/u.test(sql)) reject("SQL 不能为空、包含反斜杠或超过 8192 个字符。")
+    if (!sql.trim() || sql.length > sqlLimits.maxLength || /[\0\\\p{Surrogate}]/u.test(sql))
+        reject("SQL 不能为空、包含反斜杠或超过 " + sqlLimits.maxLength + " 个字符。")
     let marker = "__shuriva_quoted_"
     while (sql.toLowerCase().includes(marker)) marker += "q"
     let depth = 0
@@ -59,7 +61,8 @@ function normalize(sql: string, engine?: keyof typeof readers, quoted?: Map<stri
     // Bound the parser's input lexically. SQL values remain opaque, including strings
     // containing semicolons, placeholders or quoted keywords.
     const result = sql.trim().replace(/;$/, "").replace(/'(?:[^']|'')*'|"(?:[^"`]|"")*"|`(?:[^`]|``)*`|--|\/\*|[;'"`#()]|(?:\d+\.\d*|\.\d+)[\w$]*|[\w$]+|[^\s]/gu, token => {
-        if (++count > 800 || (token === "(" && ++depth > 16) || (token === ")" && --depth < 0)) reject("SQL 过于复杂或括号不匹配。")
+        if (++count > sqlLimits.tokens || (token === "(" && ++depth > sqlLimits.parenthesesDepth) || (token === ")" && --depth < 0))
+            reject("SQL 过于复杂或括号不匹配。")
         // The parser can silently round long decimals before emitting a number node.
         if (/^(?:\d|\.\d)/.test(token) && (!/^\d+(?:\.\d+)?$/.test(token) ||
             (token.includes(".") && token.replace(".", "").replace(/^0+/, "").length > 15))) {

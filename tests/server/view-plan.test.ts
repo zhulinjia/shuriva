@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
+import { isReadTool } from "../../server/ai/turn-reads.js"
 import { defaultAssistantLimits } from "../../server/ai/assistant-limits.js"
 import { assistantInput, fixturePrepareRead, fixtureSchema, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
@@ -144,7 +145,7 @@ test("a row detail is compiled from the authorized primary key and preserves the
     assert.ok(combined.document.components.some(c => c.id === "bars" && c.type === "chart" && c.chartType === "bar"))
 })
 
-test("only an explicit addition plan permits adding a display with existing chart settings", async () => {
+test("an open plan and a specific addition plan allow the same explicit new view", async () => {
     const submit = (action: object) => new WorkspaceAssistant(source, () => ({
         async planEdit() { return toolCall("plan_workspace", { actions: [action] }) },
         async request() {
@@ -153,13 +154,10 @@ test("only an explicit addition plan permits adding a display with existing char
                 candidate: { operations: [{ type: "component.add", component }] } })
         },
     })).turn(assistantInput({ current, datasourceIds: [id], instruction: "原图也保留" }), turnOptions)
-    const denied = await submit({ kind: "other" })
-    assert.equal(denied.length, 1)
-    const [blocked] = denied
-    assert.ok(blocked?.kind === "question" && blocked.blocked === "no_progress")
-    assert.match(blocked.text, /交付方式/)
+    const revised = await submit({ kind: "other" })
     const [answer] = await submit({ kind: "add", outputs: ["line"] })
     assert.ok(answer?.kind === "draft")
+    assert.deepEqual(revised, [answer])
     assert.deepEqual(answer.document, { ...current, components: [...current.components, { ...current.components[0], id: "redundant" }] })
 })
 
@@ -263,10 +261,10 @@ test("placement does not alter visible references during the full proposal and f
     }
 })
 
-test("a legal edit that replaces a chart instead of adding one is repaired once, or clarified without a draft", async () => {
-    const wrong = { type: "component.update", componentId: "trend", changes: { chartType: "bar" } }
+test("an operation on a missing component can be corrected directly, resubmitted after recovery or explained", async () => {
+    const wrong = { type: "component.update", componentId: "missing", changes: { chartType: "bar" } }
     const extra = { ...current.components[0], id: "bars", chartType: "bar" }
-    for (const outcome of ["corrected", "limited", "explain"] as const) {
+    for (const outcome of ["corrected", "resubmitted", "limited", "explain"] as const) {
         let plans = 0
         let submissions = 0
         const assistant = new WorkspaceAssistant(source, () => ({
@@ -277,18 +275,22 @@ test("a legal edit that replaces a chart instead of adding one is repaired once,
             async request(input, { tools }) {
                 assert.match(JSON.stringify(input), /private-guard/)
                 if (submissions === 2) {
-                    assert.equal(outcome, "explain")
-                    assert.deepEqual(Object.keys(tools), ["update_task_progress"])
-                    assert.partialDeepStrictEqual(input, { recovery: { phase: "plan" }, validation: [{ path: ["editPlan"] }] })
-                    return { kind: "finish", blocks: [{ kind: "explanation", text: "未能按编辑计划新增图表，原图未修改。" }] }
+                    assert.ok(outcome === "explain" || outcome === "resubmitted")
+                    assert.ok(tools.describe_workspace && tools.describe_dataset)
+                    assert.deepEqual(Object.keys(tools).filter(name => !isReadTool(name)).sort(), ["propose_workspace", "update_task_progress"])
+                    assert.partialDeepStrictEqual(input, { recovery: { phase: "plan" }, validation: [{ path: ["candidate", "operations", 0, "componentId"] }] })
+                    if (outcome === "explain") {
+                        return { kind: "finish", blocks: [{ kind: "explanation", text: "未能按编辑计划新增图表，原图未修改。" }] }
+                    }
                 }
                 assert.ok(tools.propose_workspace)
-                if (submissions) {
-                    assert.ok(tools.replan && !tools.repair_proposal)
-                    assert.partialDeepStrictEqual(input, { validation: [{ path: ["editPlan"] }] })
+                if (submissions === 1) {
+                    assert.ok(tools.replan)
+                    assert.partialDeepStrictEqual(input, { validation: [{ path: ["candidate", "operations", 0, "componentId"] }] })
                 }
                 submissions++
-                const operation = outcome === "corrected" && submissions === 2 ? { type: "component.add", component: extra } : wrong
+                const corrected = outcome === "corrected" && submissions === 2 || outcome === "resubmitted" && submissions === 3
+                const operation = corrected ? { type: "component.add", component: extra } : wrong
                 return toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: { operations: [operation] } })
             },
         }), { limits: { ...defaultAssistantLimits, stallLimit: 1, repairs: outcome === "limited" ? 1 : null } })
@@ -296,8 +298,8 @@ test("a legal edit that replaces a chart instead of adding one is repaired once,
         assert.equal(blocks.length, 1)
         const [result] = blocks
         assert.equal(plans, 1)
-        assert.equal(submissions, 2)
-        if (outcome === "corrected") {
+        assert.equal(submissions, outcome === "resubmitted" ? 3 : 2)
+        if (outcome === "corrected" || outcome === "resubmitted") {
             assert.ok(result?.kind === "draft")
             assert.deepEqual(result.document.queries, current.queries)
             assert.deepEqual(result.document.components, [...current.components, extra])
@@ -306,7 +308,7 @@ test("a legal edit that replaces a chart instead of adding one is repaired once,
             assert.match(result.text, /原图未修改/)
         } else {
             assert.ok(result?.kind === "question" && result.blocked === "no_progress")
-            assert.match(result.text, /编辑计划|修改范围/)
+            assert.match(result.text, /组件|修改范围|方案/)
         }
     }
 })

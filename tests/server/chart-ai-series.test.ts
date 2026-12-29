@@ -4,7 +4,7 @@ import test from "node:test"
 import { fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { matchesPlan } from "../../server/ai/edit-result.js"
+import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { assertClarification, assertDraft, assistantInput, scriptedDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
@@ -39,7 +39,7 @@ const chart = {
     id: "trend", type: "chart", title: "趋势", chartType: "line", queryId: "q", xField: "day", yField: "total",
     time: { range: { type: "fixed", from: "2025-02-01", to: "2025-02-28" } }, fieldLabels: [{ field: "total", label: "人数" }],
 }
-const series = [{ field: "gross", label: "Revenue", axis: "right", mark: "bar", format: { format: "currency", currency: "CNY" } }]
+const series = [{ field: "gross", label: "Revenue", axis: "right", mark: "bar" }]
 const base = workspaceDocumentSchema.parse({ version: 2, title: "统计", queries: [query], components: [chart] })
 const withMeasure = { ...query, fields: [...query.fields, "gross"], sql: query.sql.replace(" FROM", ", SUM(amount) AS gross FROM"), annotations: { ...query.annotations, measures: [...query.annotations.measures, sum] } }
 const multiple = workspaceDocumentSchema.parse({ ...base, queries: [withMeasure], components: [{ ...chart, series }] })
@@ -49,6 +49,24 @@ const plan = { actions: [{ kind: "update", targetId: chart.id, aspect: "series" 
 const patch = (changes: object) => ({ operations: [{ type: "component.update", componentId: chart.id, changes }] })
 const privateDates = /2025-02-01|2025-02-28/
 const task = { datasourceIds: [id], current: base, instruction: "同时看销售额" }
+
+test("A05 a retired series format goes back for correction without changing the chart or exposing its query", async () => {
+    let calls = 0
+    async function request(raw: unknown) {
+        if (++calls === 1) return toolCall("plan_workspace", {
+            delivery: { goal: "edit", requirements: [{ requirement: task.instruction }] },
+            actions: [{ kind: "formatField", role: "series", targetId: chart.id, field: "gross",
+                display: { format: "number", grouping: true } }],
+        })
+        assert.ok(Reflect.get(raw as object, "validation"))
+        assert.doesNotMatch(JSON.stringify((raw as { validation: unknown }).validation), /private-value|SELECT/)
+        return { kind: "finish", blocks: [{ kind: "explanation", text: "系列的展示效果没有改变。" }] }
+    }
+    const assistant = new WorkspaceAssistant(source, () => ({ request, planEdit: request }))
+    const blocks = await assistant.turn(assistantInput({ ...task, current: multiple }), turnOptions)
+    assert.equal(calls, 2)
+    assert.ok(blocks[0]?.kind === "text" && blocks[0].modelText && !blocks.some(b => b.kind === "draft"))
+})
 
 function assertEditContext(input: unknown, current: typeof base) {
     assert.doesNotMatch(JSON.stringify(input), privateDates)
@@ -60,16 +78,16 @@ function assertEditContext(input: unknown, current: typeof base) {
 }
 
 test("series additions compose with style and time while retaining query ownership checks", () => {
-    const actions = [...plan.actions, { ...plan.actions[0], aspect: "appearance" } as const,
-        { ...plan.actions[0], aspect: "time" } as const]
+    const edit = prepareWorkspaceEdit(projected, patch({ series, appearance: { grid: false }, time: { unit: "month" } }))
+    assert.ok(edit)
     const component = { ...chart, series, appearance: { grid: false }, time: { ...chart.time, unit: "month" } }
     const result = workspaceDocumentSchema.parse({ ...multiple, components: [component] })
-    assert.ok(matchesPlan(projected, result, { actions }))
+    assert.ok(matchesEdit(projected, result, edit.target))
     const widened = workspaceDocumentSchema.parse({ ...result, queries: [{ ...withMeasure, parameters:{ p0:"different" } }] })
-    assert.ok(!matchesPlan(base, widened, { actions }))
+    assert.ok(!matchesEdit(base, widened, edit.target))
     const shared = workspaceDocumentSchema.parse({ ...base, components: [chart, extra] })
     const changed = workspaceDocumentSchema.parse({ ...result, components: [component, extra] })
-    assert.ok(!matchesPlan(shared, changed, { actions }))
+    assert.ok(!matchesEdit(shared, changed, edit.target))
 })
 
 async function update(current: typeof base, changes: object, read = true) {
@@ -117,8 +135,10 @@ test("an added series must use projected fields and preserve the original SQL pa
     assert.doesNotMatch(description, /private-value/)
 })
 
-test("a series plan cannot change existing measures, filters, time, limits, source, or another component's read", () => {
-    const matches = (left: typeof base, right: typeof base) => matchesPlan(left, right, { actions: [...plan.actions] })
+test("a series-only operation cannot change existing measures, filters, time, limits, source, or another component's read", () => {
+    const edit = prepareWorkspaceEdit(projected, patch({ series }))
+    assert.ok(edit)
+    const matches = (left: typeof base, right: typeof base) => matchesEdit(left, right, edit.target)
     assert.ok(matches(projected, multiple))
     assert.ok(!matches(base, multiple))
     for (const changed of [
@@ -133,7 +153,6 @@ test("a series plan cannot change existing measures, filters, time, limits, sour
     assert.ok(!matches(addOther(base), addOther(multiple)))
     const altered = workspaceDocumentSchema.parse({ ...multiple, components: [{ ...chart, series, time: { unit: "day" } }] })
     assert.ok(!matches(base, altered))
-    assert.ok(!matchesPlan(base, multiple, { actions: [{ ...plan.actions[0], aspect: "presentation" }] }))
 })
 
 test("dimension splitting can only use an explicitly projected dimension", async () => {
@@ -152,7 +171,7 @@ test("dimension splitting can only use an explicitly projected dimension", async
 })
 
 test("an additional series has its own numeric display, and label edits change the visible series name", async () => {
-    for (const labels of [false, true]) {
+    {
         const assistant = new WorkspaceAssistant(source, () => ({
             async planEdit(input) {
                 assertEditContext(input, multiple)
@@ -163,8 +182,7 @@ test("an additional series has its own numeric display, and label edits change t
                     return toolCall("name_fields", { labels: [{ ref: gross.ref, label: "销售额" }] })
                 }
                 assert.match(JSON.stringify(input), /"role":"series"/)
-                const action = labels ? { kind: "labelFields", scope: "charts", language: "custom", requirement: "把 gross 名称改成销售额" }
-                    : { kind: "formatField", targetId: "trend", role: "series", field: "gross", display: { format: "number" } }
+                const action = { kind: "labelFields", scope: "charts", language: "custom", requirement: "把 gross 名称改成销售额" }
                 return toolCall("plan_workspace", { actions: [action] })
             },
             async request() { throw Error("No new query is needed") },
@@ -173,7 +191,7 @@ test("an additional series has its own numeric display, and label edits change t
         assert.ok(block?.kind === "draft")
         const item = block.document.components[0]
         assert.ok(item?.type === "chart")
-        assert.deepEqual(item.series, [{ ...series[0], ...(labels ? { label: "销售额" } : { format: { format: "number" } }) }])
+        assert.deepEqual(item.series, [{ ...series[0], label: "销售额" }])
         assert.deepEqual(item.time, chart.time)
         assert.deepEqual(block.document.queries, multiple.queries)
     }
@@ -182,8 +200,7 @@ test("an additional series has its own numeric display, and label edits change t
 test("duplicate detection and repair preserve all series even on a shared query", () => {
     const single = workspaceDocumentSchema.parse({ ...multiple, components: [chart] })
     const added = workspaceDocumentSchema.parse({ ...multiple, components: [chart, { ...chart, series, id: "other" }] })
-    assert.ok(matchesPlan(single, added, { actions: [{ kind: "add", outputs: ["line"] }] }))
-    assert.ok(!matchesPlan(single, added, { actions: [{ kind: "addView", targetId: "trend", chartType: "line" }] }))
+    assert.deepEqual(prepareWorkspaceEdit(single, { operations: [{ type: "component.add", component: added.components[1] }] })?.document, added)
     const addition = (component: object) => ({ operations: [
         { type: "query.add", query: withMeasure }, { type: "component.add", component },
     ] })

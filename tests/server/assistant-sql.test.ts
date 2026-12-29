@@ -18,7 +18,7 @@ const query = (sql: string, destination: "query" | "create" | "mutation" = "crea
 const validate = (sql: string) => toolCall("validate_query", { sourceId, sql })
 const input = (instruction = "按金额排名") => assistantInput({ instruction, datasourceIds: [sourceId] })
 
-// The only source capabilities available to the assistant are metadata reads and revision checks.
+// The fixture grants schema reads but never permission to share values.
 function run(steps: object[], turn = input(), mutate?: (step: number) => boolean) {
     const visible = [
         { name: "id", type: "integer", primaryKeyPosition: 1, nullable: false },
@@ -30,6 +30,7 @@ function run(steps: object[], turn = input(), mutate?: (step: number) => boolean
         access: fixtureAccess({ ledger: visible.map(column => column.name) }),
     }
     const contexts: MockContext[] = []
+    let reads = 0
     const tools = new Set<string>()
     const sources: GenerationSources = {
         getPublic: () => ({ id: sourceId, engine: "sqlite", name: "test" }),
@@ -38,6 +39,7 @@ function run(steps: object[], turn = input(), mutate?: (step: number) => boolean
             preferences, warnings: [],
         }),
         prepareRead: fixturePrepareRead,
+        execute: async () => { reads++; return [{ amount: "private-row" }] },
         isScopeCurrent: () => !mutate?.(contexts.length),
     }
     const assistant = new WorkspaceAssistant(sources, () => ({
@@ -48,8 +50,20 @@ function run(steps: object[], turn = input(), mutate?: (step: number) => boolean
             return steps.shift()
         },
     }))
-    return { result: assistant.turn(turn, turnOptions), contexts, tools }
+    return { result: assistant.turn(turn, turnOptions), contexts, tools, reads: () => reads }
 }
+
+test("a DISTINCT preflight and proposal cannot disclose values on a metadata-only field", async () => {
+    const sql = "SELECT DISTINCT amount FROM ledger"
+    const { result, contexts, reads } = run([describe, validate(sql), query(sql, "query")])
+    const [proposal] = await result
+    assert.ok(proposal?.kind === "sql" && proposal.operation === "select")
+    assert.equal(proposal.sql, sql)
+    assert.deepEqual(contexts.at(-1)?.results.find(r => r.tool === "validate_query")?.data,
+        { operation: "select", table: "ledger", fields: ["amount"] })
+    assert.equal(reads(), 0)
+    assert.doesNotMatch(JSON.stringify(contexts), /private-row/)
+})
 
 test("validate_query exposes only result metadata and a verified advanced SELECT yields a live draft", async () => {
     const { result, contexts, tools } = run([describe, validate(ranking), query(ranking)])
@@ -87,9 +101,11 @@ test("a repeated preflight only points to the observation; the following decisio
     assert.equal(contexts[3]?.results.length, 2)
     for (const sql of [ranking, "UPDATE ledger SET amount=10 WHERE id=1"]) {
         const step = validate(sql)
-        const stopped = run([describe, step, step, step])
+        const stopped = run([describe, step, step, step, { kind: "finish", blocks: [] }])
         assert.equal(assertClarification(await stopped.result).blocked, "no_progress")
-        assert.equal(stopped.contexts.length, 4)
+        assert.equal(stopped.contexts.length, 5)
+        assert.partialDeepStrictEqual(stopped.contexts.at(-1), { purpose: "explain_failure", stopped: "no_progress",
+            preflight: { operation: sql === ranking ? "select" : "mutation", executed: false } })
         assert.ok(!JSON.stringify(stopped.contexts).includes(sql))
     }
     for (const step of [validate("SELECT hidden_column FROM ledger"), query("DELETE FROM ledger WHERE hidden_column=1", "mutation")]) {
@@ -300,4 +316,12 @@ test("syntax repair of an explicit mutation preserves its verb and only returns 
     assert.equal(sqlProposalBlockSchema.parse((await result)[0]).sql, sql)
     const changed = run([describe, broken, query("DELETE FROM ledger WHERE id=1", "mutation")])
     assert.equal(assertClarification(await changed.result).blocked, "validation")
+    const initial = toolCall("describe_dataset", { ...target, delivery: { goal: "mutation", requirements: [{ requirement: "修正记录" }] } })
+    const declared = run([initial, broken, query("DELETE FROM ledger WHERE id=1", "mutation"),
+        { kind: "finish", blocks: [{ kind: "explanation", text: "修正改变了操作类型，已拦截，未执行。" }] }])
+    const [reply] = await declared.result
+    assert.ok(reply?.kind === "text" && reply.modelText && reply.blocked === "validation")
+    assert.partialDeepStrictEqual(declared.contexts.at(-1), { purpose: "explain_failure",
+        failedCheck: { code: "sql_destination", stage: "binding", tool: "propose_sql" } })
+    assert.doesNotMatch(JSON.stringify(declared.contexts.at(-1)), /UPDATE|DELETE|ledger|instruction/)
 })

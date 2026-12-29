@@ -1,4 +1,3 @@
-import { protectContext } from "./turn-privacy.js"
 import { recoveryReportIssues } from "./workspace-recovery.js"
 import { stageIssues, stageProgressIssues } from "./workspace-stage.js"
 import { recordProgress, reportIssues, stageCandidate } from "./task-delivery.js"
@@ -15,6 +14,7 @@ import type { SqlDescription } from "./tools/propose-sql.js"
 import type { WorkspaceToolResult } from "./tools/types.js"
 import type { Call, Turn } from "./turn-state.js"
 import { mapSourceField } from "./source-field-mapping.js"
+import { selectShapes } from "./script-inspection.js"
 
 function operationOf(sql: unknown, explicitMutation = false) {
     if (typeof sql !== "string") return
@@ -68,26 +68,25 @@ export class SqlChecks {
 
 export async function prepareToolResult(turn: Turn, { tool, args, stage }: Call, result: WorkspaceToolResult<unknown>): Promise<WorkspaceToolResult<unknown>> {
     if (!result.ok) return result
-    if (turn.inspections) turn.inspections.dictionaries.style = turn.delivery?.dictionaryStyle
     if (tool === "update_task_progress") {
         const report = taskReportSchema.parse(args)
         const validation = reportIssues(turn, report, turn.checkpoint?.draft, true)
+        if (turn.recovery) validation.push(...recoveryReportIssues(turn, report))
         if (turn.checkpoint?.stage) validation.push(...stageProgressIssues(turn, turn.checkpoint.stage, report, true))
         if (validation.length) return { ok: false, code: "invalid_input", message: "请核对进度引用。", validation }
         recordProgress(turn, report, "update")
         return result
     }
     if (tool === "inspect_field" && turn.inspections) {
-        const isolated = turn.inspections.creation || (turn.delivery?.requirements.length ?? 0) > 1 ||
-            turn.inspections.usesSourceDictionary(args.targetRef)
-        if (!isolated) protectContext(turn)
-        const inspected = await turn.inspections.inspect(result.data, turn.signal)
+        const inspected = await turn.inspections.inspect(result.data, turn.signal, selectShapes(turn))
+        // Only a verified target can supersede an earlier specialist's pending task.
+        if (inspected.ok || inspected.validation?.some(issue => issue.code === "inspection_limit")) turn.lastSpecialist = "inspection"
         turn.check()
-        if (isolated && turn.inspections.active) return mapSourceField(turn, turn.inspections, inspected)
+        if (turn.inspections.active) return mapSourceField(turn, turn.inspections, inspected)
         return inspected
     }
-    if (tool === "propose_workspace" || tool === "query_dataset" || tool === "apply_field_dictionary") {
-        const issues = await turn.candidates.prepare(turn.signal, turn.inspections, turn.dictionaryTargets)
+    if (tool === "propose_workspace" || tool === "query_dataset") {
+        const issues = await turn.candidates.prepare(turn.signal)
         if (issues.length) return { ok: false, code: "invalid_draft", message: "候选未通过查询预检。", issues }
         if (tool === "propose_workspace") {
             if (turn.checkpoint && (stage || args.checkpoint) &&
@@ -96,10 +95,10 @@ export async function prepareToolResult(turn: Turn, { tool, args, stage }: Call,
                 throw aiFailure("ai_no_progress")
             }
             const report = args.taskProgress ? taskReportSchema.parse(args.taskProgress) :
-                turn.recovery || turn.review ? undefined : turn.taskProgress
+                turn.review ? undefined : turn.taskProgress
             const validation = reportIssues(turn, report, turn.candidates.accepted)
             if (stage) validation.push(...stageProgressIssues(turn, stage, report), ...stageIssues(turn, stage))
-            if (turn.recovery) validation.push(...recoveryReportIssues(turn, report))
+            if (turn.recovery && !stage && !turn.review) validation.push(...recoveryReportIssues(turn, report))
             if (validation.length) {
                 if (!turn.checkpoint && !stage) stageCandidate(turn, "validated", args)
                 else turn.candidates.accepted = undefined
@@ -119,7 +118,7 @@ export async function prepareToolResult(turn: Turn, { tool, args, stage }: Call,
                 components: [{ type: "table", id: "result", queryId: "sql", title: label }],
             }
             let issues = turn.candidates.propose({ mode: "create", presentation: "live", candidate })
-            if (!issues.length) issues = await turn.candidates.prepare(turn.signal, turn.inspections)
+            if (!issues.length) issues = await turn.candidates.prepare(turn.signal)
             if (issues.length) {
                 return { ok: false, code: "invalid_input", message: draftFeedback(issues)[0]!.reason, validation: draftFeedback(issues) }
             }

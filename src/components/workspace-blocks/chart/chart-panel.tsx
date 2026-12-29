@@ -1,7 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "react"
 import { pointBudget } from "@shared/time-grain"
 import { Ellipsis } from "lucide-react"
-import { chartSupportsTransforms } from "@shared/schemas/browser-transform"
 import { chartTypeIssue, chartTypeNames, type ChartType } from "@shared/schemas/workspace-blocks/chart"
 import { NativeSelect } from "@/components/ui/native-select"
 import { Button } from "@/components/ui/button"
@@ -11,6 +10,7 @@ import { WorkspaceComponentTitle, WorkspaceQueryActions, WorkspaceQueryContent, 
 import { TimeControls } from "./time-controls"
 import { useExploration } from "./exploration"
 import { projectSeries } from "./series"
+import { derivedLabel } from "./chart-projection"
 import { analyze } from "./analysis"
 import { comparePeriod } from "./comparison"
 import { units } from "./calendar"
@@ -93,7 +93,7 @@ export default function ChartPanel(props: ChartProps) {
     const view = temporary && !chartTypeIssue({ ...component, chartType: temporary }) ? { ...component, chartType: temporary } : component
     const partial = result.hasMore || query.offset > 0
     const series = projectSeries(view, result.rows, result.transforms, time, window, partial)
-    const full = comparePeriod(analyze(series, view, partial), view, props.comparison, partial)
+    const full = comparePeriod(analyze(series, view, partial, raw => derivedLabel(component, result.transforms, component.yField, raw)), view, props.comparison, partial)
     const explore = useExploration(props, full)
     return (
         <BlockViewport title={component.title} kind="图表">
@@ -102,16 +102,12 @@ export default function ChartPanel(props: ChartProps) {
                     <WorkspaceComponentTitle title={component.title} source={source} />
                     {time && changeTime && (
                         <div className="min-w-0 @max-[40rem]/chart-header:order-last @max-[40rem]/chart-header:mt-2 @max-[40rem]/chart-header:basis-full">
-                            <TimeControls time={time} change={explore.change} fixed={!!component.transforms?.length}
+                            <TimeControls time={time} change={explore.change}
                                 resolved={result.status === "ready" ? window?.unit : undefined} />
                         </div>
                     )}
                     <WorkspaceQueryActions id={component.id} title={component.title} result={result} paused={props.comparison?.unavailable}
-                        leading={!props.onPoint && chartSupportsTransforms(component, query) && (
-                            !window || window.unit === "day" && !time?.clip && (!time?.range || time.unit === "day") ? result.transformControl
-                                : props.pendingScript && time && changeTime && <Button type="button" size="sm" variant="outline"
-                                    onClick={() => explore.change({ range: time.range, fill: time.fill, unit: "day" })}>切回按日查看脚本</Button>
-                        )}>
+                        leading={result.transformControl}>
                         {fullscreen}
                         {!props.readOnly && <ChartTools controls={explore.controls} props={props} type={view.chartType} select={select} />}
                     </WorkspaceQueryActions>

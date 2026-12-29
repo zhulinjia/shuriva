@@ -35,7 +35,7 @@ export default async function runScenario(page, origin) {
     let expectedCalls = 0
     let submittedEdits = 0
     let workspace
-    async function edit(instruction, interruptSave = false) {
+    async function edit(instruction, interruptSave = false, changesFilter = false) {
         assert(await modelCalls() === expectedCalls, "Daily interactions unexpectedly invoked the model before editing")
         submittedEdits++
         await view.getByRole("textbox", { name: "描述工作台需求" }).fill(instruction)
@@ -49,7 +49,7 @@ export default async function runScenario(page, origin) {
                 : view.waitForResponse((r) => r.url() === origin + path && r.request().method() === method),
         ])
         const request = response.request().postDataJSON()
-        expectedCalls += 2 // describe_workspace, propose_workspace
+        expectedCalls += changesFilter ? 3 : 2 // A changed filter adds a separate review of the affected statistic.
         assert(await modelCalls() === expectedCalls, "Unexpected number of model requests during a card edit")
         assert(request.editor.targetComponentId === "alert", "Local edit must identify the intended card")
         if (workspace) {
@@ -93,7 +93,7 @@ export default async function runScenario(page, origin) {
         await view.getByLabel("选择 验收测试库").check()
         await view.getByRole("button", { name: "确认选择", exact: true }).click()
         await submit("/api/assistant/turns", "POST", () => button("发送").click())
-        expectedCalls = info.generationRequests + 2 // describe_dataset, propose_workspace
+        expectedCalls = info.generationRequests + 3 // describe_dataset, propose_workspace, review_delivery
         assert(await modelCalls() === expectedCalls, "Unexpected number of model requests during creation")
         await counts(26, 26, true)
         await table.getByRole("cell", { name: "江北", exact: true }).first().waitFor()
@@ -146,7 +146,7 @@ export default async function runScenario(page, origin) {
         assert(await store.inputValue() === "江南", "Editing reset the active store")
         await counts(26, 26, true)
         // Exercise discard on a failed save. The preceding threshold edit is already committed.
-        const narrowed = await edit("这张卡只统计「待付款」订单，仍然跟随门店筛选", true)
+        const narrowed = await edit("这张卡只统计「待付款」订单，仍然跟随门店筛选", true, true)
         assert(narrowed.filters?.[0]?.value === "待付款" && narrowed.display.props.threshold === 20, "Second edit lost the first")
         const conversation = view.locator(".workspace-conversation")
         const filterChange = conversation.getByText(/卡片专属筛选从「无」.*待付款/).filter({ visible: true })
@@ -166,7 +166,7 @@ export default async function runScenario(page, origin) {
         await counts(26, 26, true)
         await button("修改指标卡：订单量告警").click()
         await button("解除限制").waitFor()
-        await edit("只统计「待付款」订单，超过 20 笔才提醒，仍然跟随门店筛选")
+        await edit("只统计「待付款」订单，超过 20 笔才提醒，仍然跟随门店筛选", false, true)
         await filterChange.first().waitFor()
         await scopeNotice.first().waitFor()
         await counts(26, 21, true)

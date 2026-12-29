@@ -56,7 +56,7 @@ function History({ context, pendingId, prompt, hasTableTarget, onSelect, onRevis
         {reply && (
             <Exchange key={reply.requestId} question={reply.instruction} run={reply}>
                 <AssistantNotices feedback={reply.feedback} />
-                <AssistantResults conversation delivered={reply.delivered} blocks={reply.blocks} controls={{
+                <AssistantResults conversation delivered={reply.delivered} activity={reply.activity} blocks={reply.blocks} controls={{
                     context, disabled: !!pendingId, hasTableTarget, onSelect, onFill,
                 }} />
                 {reply.feedback?.dictionaryProposal && <DictionaryConfirmation proposal={reply.feedback.dictionaryProposal}

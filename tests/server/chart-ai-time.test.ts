@@ -6,7 +6,7 @@ import { publicTimeCaptions } from "../../server/ai/time-projection.js"
 import { describeForModel } from "../../server/ai/candidate-editor.js"
 import { retainChartConfig } from "../../server/ai/chart-config.js"
 import { planningContext } from "../../server/ai/planning-context.js"
-import { matchesPlan } from "../../server/ai/edit-result.js"
+import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
@@ -39,15 +39,15 @@ const query = {
 const custom = { range: { type: "fixed", from: "2025-02-01", to: "2025-02-28" }, unit: "week", fill: "zero" }
 const chart = {
     id: "trend", type: "chart", title: "趋势", chartType: "line", queryId: "q", xField: "day", yField: "total",
-    time: custom, fieldLabels: [{ field: "total", label: "人数" }], valueFormat: { format: "number" },
+    time: custom, fieldLabels: [{ field: "total", label: "人数" }],
 }
 const original = workspaceDocumentSchema.parse({
     version: 2, title: "统计", queries: [{ ...query, sql:query.sql.replace(" GROUP BY", " WHERE state = :state GROUP BY"),parameters:{state:"private-value"} }],
     components: [chart, { ...chart, id: "bars", chartType: "bar", time: { range: { type: "rolling", unit: "day", count: 7 } } }],
 })
 test("previous instructions and goals cannot echo saved unit or alternate date spellings", () => {
-    const full = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, appearance: { unit: "内部单位" } }] })
-    const { project } = displayScope(undefined, undefined, full)
+    const full = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, appearance: { xTitle: "内部单位" } }] })
+    const { project } = displayScope(full)
     for (const text of ["原图从 2025年2月1日 开始", "到2025/2/28", "起点２０２５－２－１", "沿用内部单位"]) {
         assert.equal(project(text), undefined)
     }
@@ -122,7 +122,7 @@ test("saved periods and their captions are private on both planning and replacem
     const wire = JSON.stringify([planningContext(current), describeForModel(current)])
     assert.doesNotMatch(wire, /2025/)
     assert.match(wire, /"period":\{"field":"created","range":\{"type":"fixed"\}\}/)
-    assert.equal(displayScope(undefined, undefined, current).project("沿用2025年2月1日"), undefined)
+    assert.equal(displayScope(current).project("沿用2025年2月1日"), undefined)
     const renamed = await scriptedDraft(source, { ...task, current, instruction: "标题改成流水报表" },
         "replace", visible => {
             assert.doesNotMatch(JSON.stringify(visible), /2025/)
@@ -255,16 +255,16 @@ test("a mixed metric and chart addition can reuse a custom range without exposin
     assert.deepEqual(block.document.queries, original.queries)
 })
 
-test("time plans cannot switch queries, change formats, or silently widen a retry", () => {
+test("time-only operations cannot switch queries, change formats, or silently widen a retry", () => {
     const after = workspaceDocumentSchema.parse({ ...original, components: [
         { ...chart, time: { ...custom, range: { ...custom.range, to: "2025-03-01" } } }, original.components[1],
     ] })
     assert.deepEqual(describeVersionChanges(original, after), ["「趋势」调整了自定义时间范围"])
-    assert.ok(matchesPlan(original, after, { actions: [action] }))
-    assert.ok(!matchesPlan(original, after, { actions: [{ ...action, aspect: "presentation" }] }))
+    const edit = prepareWorkspaceEdit(original, { operations: [change({ range: { ...custom.range, to: "2025-03-01" } })] })
+    assert.ok(edit && matchesEdit(original, after, edit.target))
     for (const patch of [{ title: "其他" }, { yField: "other" }, { queryId: "other" }, { valueFormat: { format: "plain" } }] as const) {
         const modified = { ...after, components: [{ ...after.components[0]!, ...patch }, after.components[1]!] }
-        assert.ok(!matchesPlan(original, modified, { actions: [action] }))
+        assert.ok(!matchesEdit(original, modified, edit.target))
     }
     for (const unit of ["second", "minute", "15m", "3h", null]) {
         const result = prepareWorkspaceEdit(original, { operations: [change({ unit })] })
@@ -274,7 +274,7 @@ test("time plans cannot switch queries, change formats, or silently widen a retr
         assert.equal(first.time?.unit, unit ?? undefined)
         assert.deepEqual(first.time?.range, custom.range)
         assert.equal(first.time?.fill, "zero")
-        assert.ok(matchesPlan(original, result.document, { actions: [action] }))
+        assert.ok(matchesEdit(original, result.document, result.target))
     }
     for (const patch of [{}, { unit: "61s" }, { from: "2025-02-30" }, { range: "today", from: "2025-02-14" }]) {
         const result = prepareWorkspaceEdit(original, { operations: [change(patch)] })

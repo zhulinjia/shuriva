@@ -8,8 +8,6 @@ import type { AssistantError } from "../../shared/schemas/assistant-turn.js"
 import type { TransformProposal } from "../../shared/schemas/transform-access.js"
 import type { FieldInspections } from "./field-inspections.js"
 import type { Candidates } from "./candidates.js"
-import type { PendingDisplay } from "./display-edit.js"
-import type { DisplayReferences } from "./display-scope.js"
 import type { WorkspaceDraftDiagnostic } from "./draft-validation.js"
 import type { AssistantEvidence } from "./evidence.js"
 import type { GenerationScope } from "./generation-sources.js"
@@ -61,8 +59,6 @@ export type Turn = {
     planning?: object
     targetId?: string
     transformPlan?: TransformPlan
-    displayRefs?: DisplayReferences
-    pendingDisplay?: PendingDisplay
     scope: GenerationScope
     candidates: Candidates
     evidence: AssistantEvidence
@@ -72,27 +68,31 @@ export type Turn = {
     recovery?: WorkspaceRecovery
     delivery?: Delivery
     targets?: DeliveryTarget[]
-    dictionaryTargets?: DeliveryTarget[]
+    targetCoverage?: Map<string, { controls: number; specific: boolean }>
+    singleEffectReview?: Candidates["accepted"]
     reviewedDraft?: Candidates["accepted"]
-    reviewedColumns?: DeliveryFact[]
+    reviewedEffects?: { fact: DeliveryFact; local?: string }[]
     reviewRevision?: number
     review?: { instruction: Pick<TaskProgress["items"][number], "id" | "reason" | "suggestion">[] }
-    inspected?: Map<string, boolean>
-    repeatInspection?: boolean
     checkpoint?: Checkpoint
     taskProgress?: TaskProgress
     publicTaskProgress?: TaskProgress
     privateContext?: true
+    isolatedStep?: "script" | "inspection"
+    lastSpecialist?: "script" | "inspection"
+    privateReviewBlocked?: true
     privateTask?: "script" | "labels"
+    modelInterruption?: string
     preflight?: "select" | "mutation"
     deliveryRequired?: boolean
     readonly failures: TurnFailures
+    readonly receipts: import("./activity.js").DeliveryReceipts
     usage: TurnUsage
     options: TurnOptions
     check(): void
 }
 
-export type WorkspaceStage = { groups: string[][]; index: number }
+export type WorkspaceStage = { groups: string[][]; index: number; from?: string; continuing?: string[] }
 export type Call = Extract<ModelStep, { kind: "call" }> & { stage?: WorkspaceStage }
 
 // Scoped to a single run. Queued metadata and repairs share the original budgets and evidence.

@@ -1,18 +1,14 @@
 import type { DictionaryMapping, DictionaryProposal, SourceDictionary } from "../../shared/schemas/source-dictionary.js"
-import type { WorkspaceDocument, WorkspaceTableColumn } from "../../shared/schemas/workspace.js"
+import { dictionaryLimits } from "../../shared/dictionary-limits.js"
 import type { InspectionTarget } from "../datasources/inspect-field.js"
 import { dictionaryEligibility, dictionaryReuse } from "../datasources/dictionary-policy.js"
-import type { DeliveryTarget } from "./schemas/delivery-target.js"
 import type { GenerationScope } from "./generation-sources.js"
 import type { InspectionInput } from "./schemas/field-inspection.js"
-import type { Delivery } from "./schemas/delivery.js"
 
-export type Dictionary = NonNullable<WorkspaceTableColumn["dictionary"]>
-export type FieldTarget = InspectionTarget & { componentId?: string; output?: string; queryId?: string; prior?: Dictionary }
+export type Dictionary = DictionaryMapping[]
+export type FieldTarget = InspectionTarget & { componentId?: string; output?: string; queryId?: string }
 type Entry = Dictionary[number]
-type Output = { table: Extract<WorkspaceDocument["components"][number], { type: "table" }>; field: string }
 const clean = ({ value, label, color }: Entry): Entry => ({ value, label, ...(color && { color }) })
-const keyOf = (target: InspectionTarget) => JSON.stringify([target.id, target.table, target.field])
 
 function correct(entry: Entry, change: NonNullable<InspectionInput["correction"]>): Entry {
     const color = change.color === undefined ? entry.color : change.color
@@ -32,16 +28,12 @@ function sourceProposal(scope: GenerationScope, target: FieldTarget, saved: Sour
 // retries. A turn can only bind them to a checked, unambiguous physical output.
 export class FieldDictionaries {
     readonly #saved = new Map<string, SourceDictionary>()
-    readonly #pending = new Map<string, { target: FieldTarget; entries: DictionaryMapping[] }>()
+    readonly #reusable = new Map<string, DictionaryMapping[]>()
     readonly #display = new Map<string, InspectionInput["display"]>()
-    readonly #classified = new Map<string, NonNullable<InspectionInput["classification"]>>()
     readonly #needsTone = new Map<string, Set<Entry["value"]>>()
     readonly #used = new Map<string, NonNullable<Entry["color"]>[]>()
     proposal?: DictionaryProposal
-    style?: Delivery["dictionaryStyle"]
     constructor(private readonly scope: GenerationScope) {}
-
-    get pending() { return this.#pending.size > 0 }
 
     private choices(target: FieldTarget) {
         return this.scope.bindings.get(target.id)?.tables.find(t => t.name === target.table)
@@ -54,27 +46,34 @@ export class FieldDictionaries {
             (!saved || dictionaryReuse(saved, this.choices(target)) !== "incomplete")
     }
 
+    changesDisplay(ref: string, display: unknown) {
+        return this.#display.has(ref) && display !== undefined && display !== (this.#display.get(ref) ?? "recommended")
+    }
+
     async resolve(target: FieldTarget, input: InspectionInput, signal: AbortSignal) {
-        const { targetRef, display, correction, classification } = input
+        // A retry that only changes the mode still needs the same completeness
+        // guarantees. Never silently turn a failed refresh into snapshot reuse.
+        const { targetRef, display = this.#display.get(targetRef), correction, classification } = input
+        if (!correction) this.#display.set(targetRef, display)
+        this.#reusable.delete(targetRef)
+        this.#needsTone.delete(targetRef)
+        this.#used.delete(targetRef)
         const info = this.scope.dictionaryInfo(target.id, target.table, target.field)
         if (!correction && info) {
             if (info.disabled) return "disabled"
-            if (this.style === "original" || info.eligibility === "excluded" ||
+            if (info.eligibility === "excluded" ||
                 classification && dictionaryEligibility(classification) !== "recommended") return "skip"
             if (info.eligibility === "classify") {
                 if (!classification) return "classify"
-                this.#classified.set(targetRef, classification)
             }
         }
         const saved = await this.scope.dictionary(target, signal)
         if (saved) this.#saved.set(targetRef, saved)
-        this.#display.set(targetRef, display)
-        const local = target.prior ?? []
         if (correction) {
             const global = correction.scope === "source"
-            const entries = global ? saved?.entries : local.length ? local : saved?.entries
+            const entries = saved?.entries
             const matches = entries?.filter(item => String(item.value) === correction.current || item.label === correction.current)
-            if (!entries || matches?.length !== 1 || saved?.disabled && (global || !local.length)) return "unknown"
+            if (!entries || matches?.length !== 1 || saved?.disabled) return "unknown"
             const item = matches[0]!
             if (global && saved) {
                 this.proposal = sourceProposal(this.scope, target, saved, item, correction)
@@ -85,7 +84,7 @@ export class FieldDictionaries {
         if (saved?.disabled) return "disabled"
         if (!saved?.entries.length || display === "refresh") return
         if (display === "distinct_colors") {
-            const current = this.combine(targetRef, target, [])
+            const current = this.combine(targetRef, [])
             if (current === "collision") return current
             // Keep every pinned tone, including an explicit absence of color.
             // Only missing or colliding automatic tones need a model decision.
@@ -104,11 +103,20 @@ export class FieldDictionaries {
             }
         }
         if (!this.canReuse(targetRef, target)) return
-        return this.combine(targetRef, target, [])
+        return this.combine(targetRef, [])
     }
 
     missing(ref: string, values: Entry["value"][]) {
         const saved = this.#saved.get(ref)
+        // Display keys are strings. A differently typed spelling must not
+        // resurrect a removal or expose a value before the conflict is known.
+        const known = new Map<string, Entry["value"]>()
+        for (const value of [...(saved?.removed ?? []), ...(saved?.entries ?? []).map(e => e.value)]) {
+            const key = String(value)
+            if (known.has(key) && known.get(key) !== value) return "collision"
+            known.set(key, value)
+        }
+        if (values.some(value => known.has(String(value)) && known.get(String(value)) !== value)) return "collision"
         if (!saved) return values
         return values.filter(value => !saved.removed.includes(value) &&
             (this.#needsTone.get(ref)?.has(value) || !saved.entries.some(e => e.value === value)))
@@ -119,16 +127,11 @@ export class FieldDictionaries {
         return this.#used.get(ref) ?? existing?.flatMap(row => row.color ?? [])
     }
 
-    combine(ref: string, target: FieldTarget, generated: Dictionary) {
+    combine(ref: string, generated: Dictionary) {
         const saved = this.#saved.get(ref)
         const display = this.#display.get(ref)
         const entries = new Map<string, Entry>()
         for (const row of saved?.entries ?? []) entries.set(String(row.value), clean(row))
-        for (const row of target.prior ?? []) {
-            const key = String(row.value)
-            if (entries.has(key) && entries.get(key)!.value !== row.value) return "collision"
-            entries.set(key, clean(row))
-        }
         for (const row of generated) {
             const key = String(row.value)
             const previous = entries.get(key)
@@ -137,71 +140,34 @@ export class FieldDictionaries {
             const color = this.#needsTone.get(ref)?.has(row.value) || !saved || !previous ? row.color : previous.color
             entries.set(key, { value: row.value, label: previous?.label ?? row.label, ...(color && { color }) })
         }
-        if (entries.size > 100) return "collision"
-        return [...entries.values()].map(row => display === "labels" || this.style === "labels"
+        if (entries.size > dictionaryLimits.capacity) return "collision"
+        return [...entries.values()].map(row => display === "labels"
             ? { value: row.value, label: row.label } : row)
     }
 
     stage(ref: string, target: FieldTarget, generated: DictionaryMapping[]) {
         const saved = this.#saved.get(ref)
         const display = this.#display.get(ref)
-        if (!saved || saved.disabled || display === "labels" || this.style || !generated.length) return
+        if (!saved || saved.disabled || display === "labels" || !generated.length) return
         const additions = generated.filter(item => !saved.removed.includes(item.value) &&
-            !saved.entries.some(prior => prior.value === item.value) && !target.prior?.some(prior => prior.value === item.value))
+            !saved.entries.some(prior => prior.value === item.value))
         // A local edit never changes an existing source color. Only reuse a
         // generic repair when creating from the source's own unmodified palette.
         const repairs = target.componentId ? [] : generated.filter(item => item.color && this.#needsTone.get(ref)?.has(item.value))
         const entries = [...additions, ...repairs]
-        if (entries.length && saved.entries.length + saved.removed.length + additions.length <= 100)
-            this.#pending.set(ref, { target, entries })
+        if (entries.length && saved.entries.length + saved.removed.length + additions.length <= dictionaryLimits.capacity)
+            this.#reusable.set(ref, entries)
     }
 
-    async commit(bindings: Set<string>, signal: AbortSignal, check: () => void) {
-        for (const [ref, { target, entries }] of this.#pending) {
-            if (!bindings.has(ref)) continue
-            await this.scope.extendDictionary(target, entries, signal, check, this.#classified.get(ref))
-        }
+    distinctColors(ref: string) { return this.#display.get(ref) === "distinct_colors" }
+
+    reusableEntries(ref: string) { return this.#reusable.get(ref) }
+
+    fits(ref: string, missing: Entry["value"][]) {
+        const saved = this.#saved.get(ref)
+        if (!saved) return true
+        const additions = missing.filter(value => !saved.entries.some(e => e.value === value))
+        return saved.entries.length + saved.removed.length + additions.length <= dictionaryLimits.capacity
     }
 
-    async defaults(targets: Map<string, FieldTarget>, mappings: Map<string, Dictionary>, outputs: Map<string, Output[]>,
-        signal: AbortSignal, goals: readonly DeliveryTarget[]) {
-        if (this.style === "original") return
-        const seen = new Set<string>()
-        // Prioritize explicitly requested outputs within the existing limit. A
-        // target may change the display of this copy, never its physical origin.
-        const selected = new Map<string, DeliveryTarget[]>()
-        for (const [ref, matches] of outputs) {
-            if (matches.length !== 1) continue
-            const { table, field } = matches[0]!
-            const requests = goals.filter(g => (g.kind === "dictionary" || g.kind === "color") && g.intent !== "removed" &&
-                g.componentId === table.id && g.field === field && (!g.queryId || g.queryId === table.queryId))
-            if (requests.length) selected.set(ref, requests)
-        }
-        for (const ref of new Set([...selected.keys(), ...outputs.keys()])) {
-            const matches = outputs.get(ref)!
-            if (matches.length !== 1 || mappings.has(ref)) continue
-            const { table, field } = matches[0]!
-            const column = table.columns?.find(c => c.field === field)
-            if (column?.hidden || column?.format || column?.rules?.length || column?.dictionary) continue
-            const target = targets.get(ref)!
-            const info = this.scope.dictionaryInfo(target.id, target.table, target.field)
-            if (!info?.count || info.disabled || info.eligibility !== "recommended" || seen.size >= 5 || seen.has(keyOf(target))) continue
-            seen.add(keyOf(target))
-            const saved = await this.scope.dictionary(target, signal)
-            if (!saved || saved.disabled) continue
-            // Recompute against the authorized snapshot. A stale summary or a
-            // failed refresh cannot certify that all choices were mapped.
-            this.#saved.set(ref, saved)
-            if (!this.canReuse(ref, target)) continue
-            const entries = this.combine(ref, target, [])
-            if (Array.isArray(entries) && entries.length) mappings.set(ref, entries)
-            this.scope.assertScopeCurrent()
-        }
-        for (const [ref, requests] of selected) {
-            const entries = mappings.get(ref)
-            if (entries && requests.some(g => g.colors === "none") && !requests.some(g => g.colors === "distinct")) {
-                mappings.set(ref, entries.map(({ value, label }) => ({ value, label })))
-            }
-        }
-    }
 }

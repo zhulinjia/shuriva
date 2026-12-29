@@ -6,9 +6,9 @@ import { localPath, moduleId } from "./source-review.mjs"
 const owners = new Map()
 for (const [file, fields] of Object.entries({
     "turn-privacy": ["privateContext"],
-    "task-delivery": ["taskProgress", "publicTaskProgress", "checkpoint"],
+    "task-delivery": ["taskProgress", "publicTaskProgress", "checkpoint", "targetCoverage"],
     "delivery-goal": ["delivery", "deliveryRequired", "dictionaryTargets", "targets"],
-    "delivery-review": ["review", "reviewedDraft", "reviewedColumns", "reviewRevision"],
+    "delivery-review": ["review", "reviewedDraft", "reviewedEffects", "reviewRevision"],
 })) for (const field of fields) owners.set(field, "server/ai/" + file + ".ts")
 
 function unwrap(node) {

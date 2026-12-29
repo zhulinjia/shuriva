@@ -8,7 +8,6 @@ import { versionLayout } from "../../server/workspaces/version-preview.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { matchesPlan } from "../../server/ai/edit-result.js"
 import { compileStatisticLabels, prepareStatisticLabels } from "../../server/ai/statistic-labels.js"
 import { rejectionFeedback } from "../../server/ai/validation-feedback.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
@@ -151,7 +150,14 @@ async function labelTurn(action: object, current = original, failures = 0, revok
             naming++
             return toolCall("name_fields", { labels: naming <= failures ? labels.slice(0, 2) : labels })
         },
-        async request() { throw Error("Unexpected general model call") },
+        async request(context, options) {
+            assert.equal(failures, Infinity)
+            assert.equal(options.finishMode, "explanation")
+            assert.deepEqual(options.tools, {})
+            assert.partialDeepStrictEqual(context, { failedCheck: { tool: "name_fields", code: "label_refs" } })
+            assert.doesNotMatch(JSON.stringify(context), /private-value|unused|instruction|groups|datasourceId|sourceId|queryId/)
+            return { kind: "finish", blocks: [{ kind: "explanation", text: "命名结果未通过校验，未应用改动。" }] }
+        },
     }))
     const [block] = await assistant.turn(assistantInput({ current, datasourceIds: [id], instruction: "统计里面的字段使用中文" }), {
         ...turnOptions,
@@ -200,7 +206,7 @@ test("mixed scripts and non-Chinese names are included in translation and checke
     const complete = compileStatisticLabels(task, { labels })
     assert.equal(complete?.kind, "call")
     const edit = prepareWorkspaceEdit(document, complete.args.candidate)
-    assert.ok(edit && matchesPlan(document, edit.document, { actions: [all] }))
+    assert.ok(edit && matchesEdit(document, edit.document, edit.target))
     assert.deepEqual(edit.document.queries, document.queries)
 })
 
@@ -209,12 +215,10 @@ test("selected statistics change only labels, never titles, layout, scope, or ot
     assert.ok(block?.kind === "draft" && block.document.version === 2)
     const document = block.document
     assert.deepEqual(document.components.slice(1), original.components.slice(1))
-    assert.ok(matchesPlan(original, document, { actions: [selected] }))
-    for (const index of [0, 1, 2, 3]) {
-        const changed = structuredClone(document)
-        changed.components[index]!.title += "!"
-        assert.equal(matchesPlan(original, changed, { actions: [selected] }), false)
-    }
+    const edited = document.components[0]
+    assert.ok(edited?.type === "chart" && edited.fieldLabels)
+    assert.deepEqual(edited, { ...original.components[0], fieldLabels: edited.fieldLabels })
+    assert.deepEqual(document.queries, original.queries)
     for (const targetIds of [undefined, ["table"], ["trend", "unknown"]]) {
         const missing = await labelTurn({ ...selected, targetIds })
         assert.equal(missing.block?.kind, "question")
@@ -225,7 +229,7 @@ test("selected statistics change only labels, never titles, layout, scope, or ot
 test("incomplete names never lead to a partial write, and authorization is rechecked on retry", async () => {
     const failed = await labelTurn(all, original, Infinity)
     assert.equal(failed.naming, 3)
-    assert.equal(failed.block?.kind, "question")
+    assert.ok(failed.block?.kind === "text" && failed.block.modelText && failed.block.privateContext && failed.block.blocked)
     await assert.rejects(labelTurn(all, original, 1, true), /revoked/)
 })
 
@@ -237,7 +241,7 @@ test("an incomplete list cannot silently narrow the requested scope or pass the 
     }
     const { block } = await labelTurn(selected)
     assert.ok(block?.kind === "draft")
-    assert.ok(!matchesPlan(original, block.document, { actions: [all] }))
+    assert.deepEqual(block.document.components.slice(1), original.components.slice(1))
     const complete = await labelTurn({ ...all, targetIds: ["trend", "metric", "bars"] })
     assert.equal(complete.block?.kind, "draft")
 })
@@ -255,7 +259,71 @@ test("a partial name change alongside a title edit preserves every other field l
     assert.deepEqual(revised.document.queries, original.queries)
 })
 
-test("an undecided plan cannot apply a batch of title renames or infer an alternative labeling task", async () => {
+for (const count of [20, 21, 40]) test("name all fields of " + count + " statistics with model-selected groups", async () => {
+    const components = Array.from({ length: count }, (_, i) => ({
+        id: "m" + i, type: "metric", queryId: "q", field: "total", title: "指标" + i,
+    }))
+    const current = workspaceDocumentSchema.parse({ ...original, components })
+    let plans = 0
+    const seen = new Set<string>()
+    const groupSizes: number[] = []
+    const assistant = new WorkspaceAssistant(source, () => ({
+        async planEdit(input) {
+            const context = input as { purpose: string; validation?: unknown; groups: { fields: { ref: string }[] }[] }
+            if (context.purpose === "edit_plan") {
+                plans++
+                if (plans === 1) return toolCall("plan_workspace", { actions: [all] })
+                assert.equal(plans, 2)
+                assert.match(JSON.stringify(context.validation), /groups/)
+                const groups = [1, 0].map(parity => components.filter((_, i) => i % 2 === parity).map(c => c.id))
+                return toolCall("plan_workspace", { actions: [{ ...all, groups }] })
+            }
+            assert.equal(context.purpose, "statistic_labels")
+            assert.doesNotMatch(JSON.stringify(context), /private-value|datasourceId|queryId/)
+            groupSizes.push(context.groups.length)
+            const labels = context.groups.flatMap(group => group.fields.map(({ ref }) => {
+                assert.ok(!seen.has(ref))
+                seen.add(ref)
+                return { ref, label: "统计" + ref }
+            }))
+            return toolCall("name_fields", { labels })
+        },
+        async request() { throw new Error("unexpected request") },
+    }))
+    const blocks = await assistant.turn(assistantInput({ current, datasourceIds: [id], instruction: "统计字段改为中文" }), turnOptions)
+    assert.equal(plans, count > 20 ? 2 : 1)
+    assert.deepEqual(groupSizes, count > 20 ? [Math.floor(count / 2), Math.ceil(count / 2)] : [count])
+    const draft = blocks.find(b => b.kind === "draft")
+    assert.ok(draft)
+    assert.deepEqual(draft.document.queries, current.queries)
+    assert.equal(draft.document.components.length, count)
+    for (const c of draft.document.components) assert.ok(c.type === "metric" && c.fieldLabels?.length === 4)
+})
+
+test("a bad naming partition or revoked second group never delivers the first group's labels", async () => {
+    const before = structuredClone(original)
+    for (const groups of [[["trend"], ["trend", "metric"]], [["trend"], ["bars"]], [["bars", "metric"], ["trend"]]]) {
+        let names = 0
+        const assistant = new WorkspaceAssistant(source, () => ({
+            async planEdit(input) {
+                const context = input as { purpose: string; groups: { fields: { ref: string }[] }[] }
+                if (context.purpose === "edit_plan") return toolCall("plan_workspace", { actions: [{ ...all, groups }] })
+                names++
+                return toolCall("name_fields", { labels: context.groups.flatMap(g => g.fields.map(({ ref }) => ({ ref, label: "中文" }))) })
+            },
+            async request() { return { kind: "finish", blocks: [{ kind: "explanation", text: "无法核实完整范围。" }] } },
+        }))
+        const result = assistant.turn(assistantInput({ current: original, datasourceIds: [id], instruction: "修改统计名称" }),
+            { ...turnOptions, assertCurrent() { if (names === 2) throw new Error("revoked") } })
+        if (groups[0]!.length === 1) {
+            assert.ok(!(await result).some(b => b.kind === "draft"))
+            assert.equal(names, 0)
+        } else await assert.rejects(result, /revoked/)
+        assert.deepEqual(original, before)
+    }
+})
+
+test("an undecided plan allows explicit title operations without inferring a labeling task", async () => {
     const before = structuredClone(original)
     const assistant = new WorkspaceAssistant(source, () => ({
         async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "other" }] }) },
@@ -265,8 +333,9 @@ test("an undecided plan cannot apply a batch of title renames or infer an altern
             } })
         },
     }))
-    const [block] = await assistant.turn(assistantInput({ current: original, datasourceIds: [id], instruction: "字段用中文" }), turnOptions)
-    assert.ok(block?.kind === "question" && block.blocked)
-    assert.doesNotMatch(block.text, /字段显示名|新标题|private-value/)
+    const [block] = await assistant.turn(assistantInput({ current: original, datasourceIds: [id], instruction: "统计标题用中文" }), turnOptions)
+    assert.ok(block?.kind === "draft")
+    assert.deepEqual(block.document, { ...original, components: original.components.map(item =>
+        ["trend", "bars", "metric"].includes(item.id) ? { ...item, title: "新标题" } : item) })
     assert.deepEqual(original, before)
 })

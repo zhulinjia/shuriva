@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
-import { matchesPlan } from "../../server/ai/edit-result.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { chartTypeNames, type ChartType } from "../../shared/schemas/workspace-blocks/chart.js"
 import { editCatalog } from "../../shared/schemas/workspace-blocks/capabilities.js"
@@ -75,7 +74,6 @@ test("every registered chart shape is available for planned creation, a second v
         const extra = added.document.components[1]
         assert.ok(extra?.type === "chart")
         assert.deepEqual(extra, { ...current.components[0], id: extra.id, chartType, title: "分析（" + chartTypeNames[chartType] + "）" })
-        assert.ok(matchesPlan(current, added.document, editPlanSchema.parse({ actions: [action] })))
         const switched = await run(current, [view(chartType)])
         assert.ok(switched?.kind === "draft", chartType)
         assert.deepEqual(switched.document, { ...current, components: [{ ...current.components[0], chartType }] })
@@ -107,8 +105,6 @@ test("changing shape and adding or adapting series is one scoped edit", async ()
     const combo = await run(original, [view("combo"), series], changes)
     assert.ok(combo?.kind === "draft")
     assert.deepEqual(combo.document.components[0], { ...chart, ...changes })
-    assert.ok(!matchesPlan(original, combo.document, { actions: [view("combo")] }))
-    assert.ok(!matchesPlan(original, combo.document, { actions: [series] }))
     const marked = document({ series: [{ field: "orders", mark: "area", label: "订单数" }] })
     const stacked = await run(marked, [series, view("stackedBar")], {
         chartType: "stackedBar", series: [{ field: "orders", mark: null }],

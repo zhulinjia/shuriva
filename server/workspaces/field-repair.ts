@@ -32,7 +32,7 @@ function suggestions(name: string, options: string[]) {
 
 function bindingProblem(document: WorkspaceDocument, item: FieldComponent, sources: Map<string, ReturnType<typeof bindingMetadata>>) {
     try {
-        validateWorkspaceComponentBinding(getWorkspaceComponentBinding(document, item.id), sources, "stored")
+        validateWorkspaceComponentBinding(getWorkspaceComponentBinding(document, item.id), sources)
     } catch (error) {
         if (!(error instanceof ServiceError)) throw error
         return "查询或展示绑定失效，请核对字段类型、关联、指标和权限。"

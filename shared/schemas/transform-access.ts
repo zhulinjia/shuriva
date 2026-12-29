@@ -1,13 +1,16 @@
+import { transformExampleSchema } from "./transform-preview.js"
 import { z } from "zod"
 import { transformDigestSchema, transformLimits, transformSourceSchema } from "./browser-transform.js"
 import { transformCandidateSchema, transformKeySchema } from "./transform-edit.js"
 import { identifier } from "./table-query.js"
 import { uuidSchema } from "./identifiers.js"
+import { transformLookupSchema } from "./transform-lookup.js"
 
 export const TRANSFORM_READ_HEADER = "x-shuriva-transform-read"
 export const TRANSFORM_TTL_MS = 30_000
 export const transformReadSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/)
-export const transformProposalSchema = z.strictObject({ candidate: transformCandidateSchema, ref: transformReadSchema })
+const proposal = z.strictObject({ candidate: transformCandidateSchema, ref: transformReadSchema, example: transformExampleSchema.optional() })
+export const transformProposalSchema = proposal.extend({ additional: z.array(proposal).min(1).optional() })
 export const transformRepairRequestSchema = z.strictObject({
     ref: transformReadSchema, code: z.enum(["syntax_invalid", "contract_invalid"]),
 })
@@ -29,16 +32,18 @@ const fields = z.array(identifier).min(1).max(transformLimits.inputs)
     .refine((names) => new Set(names).size === names.length)
 
 export const transformTrialResponseSchema = validity.extend({
+    dictionary: transformLookupSchema.optional(),
     fields, trial: transformReadSchema, digest: transformDigestSchema, bindingFingerprint: transformDigestSchema,
 })
 export const transformRunRequestSchema = transformKeySchema.extend({
     read: transformReadSchema, confirmed: z.literal(true).optional(),
 })
 export const transformRunResponseSchema = validity.extend({
+    dictionary: transformLookupSchema.optional(),
     fields, lease: transformReadSchema, source: transformSourceSchema,
 })
 export const transformRenewRequestSchema = z.strictObject({
-    leases: z.array(transformReadSchema).min(1).max(transformLimits.sources)
+    leases: z.array(transformReadSchema).min(1)
         .refine((leases) => new Set(leases).size === leases.length),
 })
 export const transformRenewResponseSchema = validity

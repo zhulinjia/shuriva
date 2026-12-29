@@ -1,5 +1,6 @@
 import { z } from "zod"
 import { assistantToolLabels } from "../assistant-tool-labels.js"
+import { toolResultDetailSchema } from "./assistant-activity.js"
 import { assistantErrorSchema } from "./assistant-error.js"
 import { uuidSchema } from "./identifiers.js"
 
@@ -10,6 +11,7 @@ export const blockedReasonSchema = z.enum([
     "turn_limit", "repeat_read", "no_progress",
 ])
 export const assistantToolEventSchema = z.strictObject({
+    ...toolResultDetailSchema.shape,
     tool: z.enum(Object.keys(assistantToolLabels) as (keyof typeof assistantToolLabels)[]),
     code: z.enum(["ok", "scope_restricted", "invalid_input", "output_limit", "budget_exhausted", "unavailable", "invalid_draft"]),
     elapsedMs: duration,

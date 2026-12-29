@@ -101,10 +101,15 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
         apiActions.recover()
         ledger?.recoverPending()
         refundLedger?.recoverPending()
-        auth.expire(Date.now())
+        function sweep() {
+            const now = Date.now()
+            auth.expire(now)
+            transforms.pruneSessions(session => (auth.expiresAt(session) ?? 0) > now)
+        }
+        sweep()
         sessionCleanup ??= setInterval(() => {
             // Expired sessions already fail access checks. Retry disk cleanup after transient contention.
-            try { auth.expire(Date.now()) } catch { /* next sweep */ }
+            try { sweep() } catch { /* next sweep */ }
         }, 5 * 60_000).unref()
     }
     const logs = new LogCenter(storage.dataDir)

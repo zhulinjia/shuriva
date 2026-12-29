@@ -11,13 +11,13 @@ const presets = [
     shortcuts.week, shortcuts.month, shortcuts.quarter, shortcuts.year,
 ]
 
-export function GrainSelect({ unit, resolved, fixed, compact, change }: {
-    unit?: ChartTimeUnit; resolved?: ChartTimeUnit; fixed: boolean; compact?: boolean
+export function GrainSelect({ unit, resolved, compact, change }: {
+    unit?: ChartTimeUnit; resolved?: ChartTimeUnit; compact?: boolean
     change: (unit?: ChartTimeUnit) => void
 }) {
     return <NativeSelect size={compact ? "sm" : "default"} className={compact ? "max-w-full" : "w-full"}
-        aria-label={compact ? "时间粒度" : "默认时间粒度"} value={fixed ? "day" : unit ?? "auto"} disabled={fixed}
-        title={fixed ? "已绑定显示脚本，保持按日统计" : "自动根据时间范围和图表宽度调整粒度"}
+        aria-label={compact ? "时间粒度" : "默认时间粒度"} value={unit ?? "auto"}
+        title="自动根据时间范围和图表宽度调整粒度"
         onChange={e => change(e.target.value === "auto" ? undefined : e.target.value as ChartTimeUnit)}>
         <option value="auto">{resolved && !unit ? "自动（按" + grainLabels[resolved] + "）" : "自动"}</option>
         {Object.entries(grainLabels).map(([value, label]) => <option key={value} value={value}>按{label}</option>)}

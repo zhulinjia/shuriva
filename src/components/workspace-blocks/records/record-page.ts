@@ -1,40 +1,33 @@
+import { displayText, isDisplayResult } from "@shared/transform-result"
 import type { WorkspaceQuery, WorkspaceTableColumn } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
-import { cellContent, type DisplayPage } from "../table/cells/display-page.js"
-import { formatCellText } from "../table/cells/format-value.js"
+import { cellContent, decisionAt, type DisplayPage } from "../table/cells/display-page.js"
 
 export type RecordPage = ReturnType<typeof recordPage>
 export function recordPage(rows: WorkspaceQueryRow[], _query: WorkspaceQuery, columns: readonly WorkspaceTableColumn[],
-    decisions: DisplayPage, snapshotAt?: number) {
+    decisions: DisplayPage) {
     const visible = new Map(columns.map(c => [c.field, c]))
-    function read(index: number, column: WorkspaceTableColumn) {
-        const row = rows[index]
-        if (!row) return
-        const { field } = column
-        const decision = cellContent(row, column, decisions.get(field)?.[index])
-        if (decision.kind === "error") return
-        return decision.kind === "text" ? { text: decision.value } : { value: row[field] }
-    }
     function cell(index: number, field: string) {
         const column = visible.get(field)
-        if (!column) return
-        const resolved = read(index, column)
-        if (!resolved) return
-        return { text: resolved.text ?? formatCellText(resolved.value, column, undefined, snapshotAt), value: resolved.value }
+        const row = rows[index]
+        if (!column || !row) return
+        const decision = cellContent(row, column, decisionAt(decisions, field, index))
+        if (decision.kind === "error") return
+        return { text: decision.value, appearance: decision.appearance }
     }
-    // Only values actually shown by this card may participate in conditional formatting.
-    // A replacement or expired script has no underlying value available to the renderer.
-    function card(index: number) {
-        const values: WorkspaceQueryRow = Object.create(null)
-        const text = new Map<string, string>()
-        for (const column of columns) {
-            const resolved = read(index, column)
-            if (!resolved) continue
-            if (resolved.text !== undefined) text.set(column.field, resolved.text)
-            else if (column.format === "maskedPhone") text.set(column.field, formatCellText(resolved.value, column))
-            else if (resolved.value !== undefined) values[column.field] = resolved.value
-        }
-        return { values, text }
+    function derived(field: string, raw: string) {
+        if (!visible.has(field)) return
+        if (!decisions.has(field)) return { text: raw }
+        const first = decisionAt(decisions, field, 0)
+        if (first?.kind !== "text" || first.deadline == null || !(performance.now() < first.deadline)) return
+        const value = first.derived?.get(raw)
+        if (value === undefined) return
+        return { text: displayText(value), appearance: isDisplayResult(value) ? value : undefined }
+    }
+    // Structural comparisons and aggregation operate on authorized inputs, never on script labels.
+    function input(index: number, field: string) {
+        const row = rows[index]
+        if (row && visible.has(field) && Object.hasOwn(row, field)) return row[field]
     }
     // Only expose a page-local ordinal. Display replacements must never reveal
     // a protected axis value, even when two distinct groups use the same label.
@@ -46,22 +39,7 @@ export function recordPage(rows: WorkspaceQueryRow[], _query: WorkspaceQuery, co
         if (!identities.has(key)) identities.set(key, identities.size)
         return identities.get(key)
     }
-    return { columns, visible, cell, card, snapshotAt, group, indices: rows.map((_, i) => i) }
-}
-
-export function pivotAxes(page: RecordPage) {
-    const groups = new Map<string, number>()
-    const labels = new Map<number, string>()
-    return (index: number, field: string) => {
-        const cell = page.cell(index, field)
-        const id = page.group(index, field)
-        if (!cell || id === undefined) return
-        const label = JSON.stringify([field, cell.text])
-        if ((groups.has(label) && groups.get(label) !== id) || (labels.has(id) && labels.get(id) !== label)) return
-        groups.set(label, id)
-        labels.set(id, label)
-        return cell.text
-    }
+    return { columns, visible, cell, input, group, derived, scripted: (field: string) => decisions.has(field), indices: rows.map((_, i) => i) }
 }
 
 // Parent IDs may be missing, duplicated, self-referential or cyclic. Never drop or repeat a row.
@@ -69,14 +47,14 @@ export function forest(page: RecordPage, idField: string, parentField: string) {
     const key = (value: unknown) => typeof value === "number" || typeof value === "string" && value !== "" ? value : undefined
     const ids = new Map<string | number, number | null>()
     for (const index of page.indices) {
-        const id = key(page.cell(index, idField)?.value)
+        const id = key(page.input(index, idField))
         if (id !== undefined) ids.set(id, ids.has(id) ? null : index)
     }
     const children = new Map<number, number[]>()
     const roots: number[] = []
     let incomplete = false
     for (const index of page.indices) {
-        const parentKey = key(page.cell(index, parentField)?.value)
+        const parentKey = key(page.input(index, parentField))
         const parent = parentKey == null ? undefined : ids.get(parentKey)
         if (parent == null || index === parent) {
             roots.push(index)

@@ -73,7 +73,7 @@ function usePageTotal(
         }
     }
 
-    const blank = { rows: [], hasMore: false, versionDisplay: scope.kind === "version" ? [] : undefined }
+    const blank = { rows: [], hasMore: false, history: scope.kind === "version" }
     const result = denied ? { ...read, ...blank, status: "error" as const, pending: false, failure: denied } : read
     const inconsistent = ready && result.hasMore && count.data !== undefined && count.data <= end
     const failed = result.status === "error" || result.status === "paused"
@@ -111,7 +111,7 @@ export function useTablePage(context: QueryContext, componentId: string, params:
             retained: Boolean(previous),
             ...(previous && {
                 rows: previous.rows, defaultHidden: previous.defaultHidden, filterOptions: previous.filterOptions, disabledFields: previous.disabledFields,
-                hasMore: previous.hasMore, updatedAt: previous.updatedAt, versionDisplay: previous.versionDisplay, transforms: previous.transforms,
+                hasMore: previous.hasMore, updatedAt: previous.updatedAt, history: previous.history, transforms: previous.transforms,
                 pending: result.pending || emptyPage, refreshing: result.refreshing || emptyPage,
                 failure: result.pending ? undefined : result.failure,
             }),

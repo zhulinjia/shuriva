@@ -1,4 +1,5 @@
 import { z } from "zod"
+import { noteOperation } from "../action-operations.js"
 import type { ActionBinding, ActionReference } from "./action-binding.js"
 import { uuidSchema } from "./identifiers.js"
 
@@ -13,15 +14,15 @@ export const notePrepareSchema = z.strictObject({
 export const noteExecuteSchema = notePrepareSchema.extend({ confirmation })
 export const notePreviewSchema = z.strictObject({
     executionId: uuidSchema, confirmation, expiresAt: z.int().positive(), affected: z.literal(1),
-    actionName: z.literal("修改客服备注"), sourceId: uuidSchema, sourceName: name, table: name, keyField: name, key, field: name,
+    actionName: z.literal(noteOperation.label), sourceId: uuidSchema, sourceName: name, table: name, keyField: name, key, field: name,
     before: z.string().max(4000).nullable(), after: notePrepareSchema.shape.note,
 })
 export const actionStatusSchema = z.strictObject({
     executionId: uuidSchema,
     state: z.enum(["prepared", "dispatching", "succeeded", "failed", "unknown", "cancelled", "expired"]),
 })
-export type NoteBinding = Extract<ActionBinding, { operation: "support.note.update" }>
-export type NoteReference = Extract<ActionReference, { operation: "support.note.update" }>
+export type NoteBinding = Extract<ActionBinding, { operation: typeof noteOperation.id }>
+export type NoteReference = Extract<ActionReference, { operation: typeof noteOperation.id }>
 export type NotePrepare = z.infer<typeof notePrepareSchema>
 export type NoteExecute = z.infer<typeof noteExecuteSchema>
 export type NotePreview = z.infer<typeof notePreviewSchema>

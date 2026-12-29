@@ -86,7 +86,9 @@ function sample() {
 }
 
 export async function capacityCheck(input) {
-    const { application, saved, directory, soak } = input
+    const { application, saved, directory, mode } = input
+    const short = mode === "--short-soak"
+    const soak = short || mode === "--soak"
     await checkCatalog(directory, application.sources)
     await checkDirectory(application.workspaces, saved, input.storage)
     await interruption(input)
@@ -103,7 +105,8 @@ export async function capacityCheck(input) {
     const stop = observeJobs(observe)
     lag.enable()
     const start = performance.now()
-    const duration = 72 * hour
+    const duration = short ? 5 * 60_000 : 72 * hour
+    if (short) console.log(JSON.stringify({ sample: "short", duration, baseline }))
     let previous = start
     try {
         for (let round = 1; ; round++) {
@@ -116,10 +119,11 @@ export async function capacityCheck(input) {
             assert.ok(peak <= 8 && peak > 0)
             const elapsed = performance.now() - start
             const done = soak ? elapsed >= duration : round >= 8
-            if (done || round === 1 || round % 10 === 0) {
+            if (short || done || round === 1 || round % 10 === 0) {
                 const current = sample()
                 const eventLoopP99 = Math.round(lag.percentile(99) / 1e6)
-                console.log(JSON.stringify({ soak, round, elapsedSeconds: Math.round(elapsed / 1000), peak, time, eventLoopP99, ...current }))
+                console.log(JSON.stringify({ soak, ...(short && { sample: "short", active }), round,
+                    elapsedSeconds: Math.round(elapsed / 1000), peak, time, eventLoopP99, ...current }))
                 assert.ok(current.heapMiB - baseline.heapMiB < maxHeapGrowth, "Retained heap growth over limit")
                 assert.ok(current.rssMiB - baseline.rssMiB < maxResidentGrowth, "Resident growth over limit")
                 lag.reset()
@@ -133,6 +137,7 @@ export async function capacityCheck(input) {
     }
     times.sort((a, b) => a - b)
     const p95 = times[Math.ceil(times.length * 0.95) - 1]
-    console.log(JSON.stringify({ rounds: times.length, refreshP95Ms: p95, maxMs: times.at(-1) }))
+    console.log(JSON.stringify({ ...(short && { sample: "short" }), rounds: times.length,
+        refreshP50Ms: times[Math.ceil(times.length / 2) - 1], refreshP95Ms: p95, maxMs: times.at(-1) }))
     assert.ok(p95 < 10000, "40 concurrent reads took over ten seconds at p95")
 }

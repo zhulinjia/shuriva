@@ -4,7 +4,7 @@ import type { CandidateBlock } from "./candidate-validation.js"
 import { aiFailure } from "./failure.js"
 import { ServiceError } from "../errors.js"
 import { resultRecallSchema } from "./schemas/result-recall.js"
-import { isReadTool } from "./turn-reads.js"
+import { deferredRead, isReadTool } from "./turn-reads.js"
 import { parseToolInput, rejectedInput } from "./validation-feedback.js"
 import type { finishTurnSchema } from "./schemas/model-output.js"
 
@@ -24,43 +24,53 @@ export class TurnResults {
 
     add(entry: RecordOfCall, presentTogether = false) {
         this.#items.set(entry.observation.ref, entry)
-        // Only these tools register binding evidence at execution time.
-        // Workspace and history SQL are recorded from the actual wire view.
+        // Presentation and registration are distinct. Workspace and history
+        // SQL are registered only from the final authorized wire view.
         const { tool, ref } = entry.observation
-        if (presentTogether && (tool === "describe_dataset" || tool === "list_api_actions" ||
-            tool === "list_workspace_capabilities")) this.#requested.add(ref)
+        if (presentTogether && isReadTool(tool)) this.#requested.add(ref)
     }
 
     observations() {
         return Array.from(this.#items.values(), ({ observation }) => observation)
     }
 
+    // requiredContextBytes already includes this page's compact reference.
+    restoreBytes(ref: string) {
+        const item = this.#items.get(ref)?.observation
+        if (!item) return 0
+        const bytes = Buffer.byteLength(JSON.stringify(item))
+        const marker = deferredRead(item, bytes)
+        return marker === item ? 0 : Math.max(0, bytes - Buffer.byteLength(JSON.stringify(marker)))
+    }
+
     // Only an already projected, public metadata observation may be recalled.
     // Drafts, evidence, field probes and validation receipts never enter the index.
     window(maxBytes: number, minimal = false) {
         const items = this.observations()
-        const deferred = new Set<string>()
+        const deferred = new Map<string, Observation>()
         const latest = items.at(-1)
-        // Explicitly selected pages take priority over recency. Account for
-        // all of them first, including a page from the start of the turn.
-        for (const ref of this.#requested) maxBytes -= Buffer.byteLength(JSON.stringify(this.#items.get(ref)!.observation))
-        for (const item of items.slice().reverse()) {
-            if (!isReadTool(item.tool) || this.#requested.has(item.ref)) continue
-            const size = Buffer.byteLength(JSON.stringify(item))
-            if ((!this.#requested.size && latest === item) || (!minimal && size <= maxBytes)) {
-                maxBytes -= size
-            } else if (size > 256) deferred.add(item.ref)
+        // Reserve mandatory receipts, newly requested pages and compact
+        // references first. Only earlier pages compete for the remainder.
+        const optional = []
+        for (const item of items) {
+            const bytes = Buffer.byteLength(JSON.stringify(item))
+            maxBytes -= bytes + 1
+            if (this.#requested.has(item.ref) || (!this.#requested.size && latest === item)) continue
+            const marker = deferredRead(item, bytes)
+            if (marker === item) continue
+            const extra = bytes - Buffer.byteLength(JSON.stringify(marker))
+            if (extra <= 0) continue
+            maxBytes += extra
+            optional.push({ ref: item.ref, extra })
+            deferred.set(item.ref, marker)
         }
-        this.#deferred = deferred
-        return items.map(item => {
-            if (!deferred.has(item.ref)) return item
-            const { tool, ref, data } = item
-            // Never echo the lookup arguments (history search, input values etc.).
-            const table = tool === "describe_dataset" && data && typeof data === "object" &&
-                "sourceId" in data && typeof data.sourceId === "string" && "name" in data && typeof data.name === "string"
-                ? { sourceId: data.sourceId, name: data.name } : undefined
-            return { tool, ref, data: { deferred: true, ...table } }
-        })
+        if (!minimal) for (const { ref, extra } of optional.reverse()) {
+            if (extra > maxBytes) continue
+            maxBytes -= extra
+            deferred.delete(ref)
+        }
+        this.#deferred = new Set(deferred.keys())
+        return items.map(item => deferred.get(item.ref) ?? item)
     }
 
     get deferred() { return this.#deferred.size }
@@ -68,9 +78,9 @@ export class TurnResults {
     // A cache hit on a compacted page moves it into the next window. Moving the
     // same page back and forth is not unbounded new evidence.
     restore(ref?: string) {
-        if (!ref || !this.#deferred.has(ref)) return false
+        if (!ref || !isReadTool(this.#items.get(ref)?.observation.tool ?? "")) return false
         this.#requested.add(ref)
-        if (this.#restored.has(ref)) return false
+        if (!this.#deferred.has(ref) || this.#restored.has(ref)) return false
         this.#restored.add(ref)
         return true
     }
@@ -85,10 +95,10 @@ export class TurnResults {
             tool: "recall_results", code: "invalid_reference", path: ["refs"],
             reason: "只取回当前 results 中标为 deferred 的引用。已提供的内容可直接使用。",
         }])
-        if (refs.length > 1 && refs.reduce((n, ref) =>
-            n + Buffer.byteLength(JSON.stringify(this.#items.get(ref)!.observation)), 0) > room) {
+        if (refs.reduce((n, ref) => n + this.restoreBytes(ref), 0) > room) {
             throw rejectedInput([{ tool: "recall_results", code: "too_big", path: ["refs"],
-                reason: "所选页面合计过大。请按当前任务需要选取更少的引用，分次取回。" }])
+                reason: refs.length > 1 ? "所选页面合计过大。请按当前任务需要选取更少的引用，分次取回。"
+                    : "此页超过当前可用容量。请缩小查询范围或根据现有资料选择下一步。" }])
         }
         let changed = false
         for (const ref of refs) if (this.restore(ref)) changed = true

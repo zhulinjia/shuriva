@@ -1,3 +1,4 @@
+import { refundConfirmationLabel } from "../../shared/action-operations.js"
 import { refundPreviewSchema, type RefundConfirm, type RefundRequest, type RefundStatus } from "../../shared/schemas/workflow.js"
 import { unavailable, type ActionCaller } from "./bindings.js"
 import type { ActionLocation, RefundReader, WorkflowPilot } from "./workflow-policy.js"
@@ -29,7 +30,7 @@ export class RefundService {
         return refundPreviewSchema.parse({
             ...this.ledger.prepare(location, input, caller.session, row, this.#endpoint.serviceId),
             sourceId: row.sourceId, sourceName: row.sourceName, table: row.table, keyField: row.keyField, key: input.key,
-            actionName: "申请退款（沙箱）",
+            actionName: refundConfirmationLabel,
         })
     }
 

@@ -4,7 +4,10 @@ import { aiFailure } from "./failure.js"
 import { defaultAssistantLimits, type AssistantLimits } from "./assistant-limits.js"
 import type { TurnUsage } from "./turn-state.js"
 
-export const PLAN_BYTES = defaultAssistantLimits.promptKiB * 1024 - 512
+function planCapacity(limits: AssistantLimits) {
+    return limits.promptKiB * 1024 - 512
+}
+export const PLAN_BYTES = planCapacity(defaultAssistantLimits)
 
 // One immutable settings snapshot per user turn. A batch of reads is one
 // model request. Local validation and deterministic binding never reserve a send.
@@ -27,7 +30,7 @@ export class TurnBudget {
         this.deadline = performance.now() + settings.timeoutSeconds * 1000
     }
 
-    get planBytes() { return this.limits.promptKiB * 1024 - 512 }
+    get planBytes() { return planCapacity(this.limits) }
 
     get remainingBytes() { return this.limits.requestKiB * 1024 - this.usage.bytes }
 

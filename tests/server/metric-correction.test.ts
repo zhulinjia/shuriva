@@ -39,13 +39,13 @@ test("an explicit replan can rebind a rejected metric without changing either ag
     assert.doesNotMatch(JSON.stringify(task.requests),/private_key/)
 })
 
-test("a single SQL metric requires its declared output name and preserves display formatting", async () => {
+test("a single SQL metric requires its declared output name and preserves its label without injecting a format", async () => {
     const one = "SELECT COUNT(DISTINCT state) AS people FROM events"
-    const valueFormat = { format:"number" }
-    const task = scriptedReads(id,[inspect,readProposal(id,one,[{...metric("people"),valueFormat}])])
+    const fieldLabels = [{field:"people",label:"人数"}]
+    const task = scriptedReads(id,[inspect,readProposal(id,one,[{...metric("people"),fieldLabels}])])
     const doc = assertDraft(await task.run())
     assert.equal(doc.queries[0]?.sql,one)
-    assert.partialDeepStrictEqual(doc.components[0],{field:"people",valueFormat})
+    assert.partialDeepStrictEqual(doc.components[0],{field:"people",fieldLabels})
 })
 
 test("an invalid metric in a multi-card candidate prevents any partial delivery",async () => {

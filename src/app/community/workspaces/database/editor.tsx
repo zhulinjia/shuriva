@@ -9,6 +9,7 @@ import { createClientId } from "@/lib/client-id"
 import type { AssistantBlock } from "@shared/schemas/assistant-turn"
 import type { SavedStatement } from "@shared/schemas/database"
 import { workspaceDocumentSchema } from "@shared/schemas/workspace"
+import { SQL_TEXT_LIMIT } from "@shared/schemas/workspace-query"
 import { useSqlPreview } from "./use-sql-preview"
 import { GrantPanel } from "./access"
 import { InsertReviewPanel } from "./insert-review"
@@ -114,7 +115,7 @@ export default function Editor(props: EditorProps) {
                                 </NativeSelect>
                             </label>}
                         </div>
-                        <Textarea className="min-h-32 max-h-56 font-mono text-sm" aria-label="SQL 语句" maxLength={8192}
+                        <Textarea className="min-h-32 max-h-56 font-mono text-sm" aria-label="SQL 语句" maxLength={SQL_TEXT_LIMIT}
                             placeholder="输入单条 SQL，列出要查询的字段…" spellCheck={false} value={sql}
                             onChange={e => change({ ...draft, sql: e.target.value })} />
                         {draft.parameters && <pre className="max-h-32 overflow-auto whitespace-pre-wrap wrap-anywhere text-xs">{JSON.stringify(draft.parameters, null, 2)}</pre>}

@@ -1,9 +1,10 @@
 import { modelDecision } from "./model-decision.js"
 import { createModelRequest, type UsageObserver } from "./model-transport.js"
+import { providerRequest, type SourceTool } from "./provider-options.js"
 import type { ModelPolicy } from "./model-policy.js"
 import {
     APICallError, generateText, NoObjectGeneratedError, NoOutputGeneratedError, Output,
-    stepCountIs, ToolChoiceViolationError,
+    ToolChoiceViolationError,
 } from "ai"
 import type { AiConnectionResult } from "../../shared/schemas/ai-settings.js"
 import { ServiceError } from "../errors.js"
@@ -61,17 +62,15 @@ function classifyProviderFailure(error: unknown, signal: AbortSignal, decision =
 // One outbound request. Tool execution, correction and re-planning belong to
 // the task engine, even when the SDK rejects an invalid response envelope.
 async function sendDecision(config: AiConfig, system: string, context: unknown,
-    options: WorkspaceModelOptions, policy?: ModelPolicy, dedicated?: string) {
-    const { signal, beforeSend, maxOutputTokens, onDispatch, onTokens } = options
-    const protocol = dedicated ? "native" : config.provider === "anthropic" ? "structured"
-        : config.provider === "custom" ? "catalog" : "native"
+    options: WorkspaceModelOptions, policy?: ModelPolicy, dedicated?: SourceTool) {
+    const { signal, beforeSend, onDispatch, onTokens } = options
+    const { protocol, maxOutputTokens, generation } = providerRequest(config.provider, dedicated ?? "workspace", options.maxOutputTokens)
     const decision = await modelDecision(context, options, protocol)
     const { settleUsage, ...transport } = createModelRequest(config, {
         policy, maxOutputTokens, beforeSend, onDispatch, onUsage: onTokens, catalogBytes: decision.catalogBytes,
     })
     const request = {
-        ...transport, system, prompt: decision.prompt,
-        maxRetries: 0, abortSignal: signal, stopWhen: stepCountIs(1),
+        ...transport, ...generation, system, prompt: decision.prompt, abortSignal: signal,
     }
     try {
         if (protocol === "structured") {
@@ -84,10 +83,7 @@ async function sendDecision(config: AiConfig, system: string, context: unknown,
         const forced = dedicated ?? (protocol === "catalog" ? "assistant_step" : undefined)
         const result = await generateText({
             ...request, tools: decision.tools,
-            ...(config.provider === "deepseek" && { temperature: 0 }),
             toolChoice: forced ? { type: "tool", toolName: forced } : "required",
-            providerOptions: config.provider === "openai" ? { openai: { parallelToolCalls: false, strictJsonSchema: false } }
-                : config.provider === "deepseek" ? { deepseek: { thinking: { type: "disabled" } } } : undefined,
         })
         return decision.calls(result.toolCalls)
     } catch (error) {
@@ -130,8 +126,8 @@ export function descriptionGenerator(config: AiConfig, policy?: ModelPolicy): De
         const step = await sendDecision(config, SOURCE_DESCRIPTIONS_PROMPT, {
             purpose: "source_descriptions", targets, validation,
         }, {
-            signal, beforeSend, onTokens: usage?.onTokens, maxOutputTokens: Math.min(8192, usage?.maxOutputTokens ?? 8192),
-            tools: { [name]: { description: "按编号提交中文说明和字段分析", inputSchema: generatedDescriptionsSchema } },
+            signal, beforeSend, onTokens: usage?.onTokens, maxOutputTokens: usage?.maxOutputTokens,
+            tools: { [name]: { description: "按编号提交业务说明和字段分析", inputSchema: generatedDescriptionsSchema } },
         }, policy, name)
         if (step.kind !== "call") throw aiFailure("ai_invalid_response")
         return step.args
@@ -145,7 +141,7 @@ export function dictionaryGenerator(config: AiConfig, policy?: ModelPolicy): Dic
         const step = await sendDecision(config, SOURCE_DICTIONARY_PROMPT, {
             purpose: "source_dictionary", ...input, validation,
         }, {
-            signal, beforeSend, onTokens: usage?.onTokens, maxOutputTokens: Math.min(2048, usage?.maxOutputTokens ?? 2048),
+            signal, beforeSend, onTokens: usage?.onTokens, maxOutputTokens: usage?.maxOutputTokens,
             tools: { [name]: { description: "为本字段按编号提交显示名称及推荐颜色", inputSchema: generatedDictionarySchema } },
         }, policy, name)
         if (step.kind !== "call") throw aiFailure("ai_invalid_response")
@@ -158,22 +154,21 @@ export async function testAiConnection(config: AiConfig, signal?: AbortSignal, p
     const started = performance.now()
     const deadline = AbortSignal.timeout(CONNECTION_TEST_TIMEOUT_MS)
     const abortSignal = signal ? AbortSignal.any([deadline, signal]) : deadline
-    const { settleUsage, ...transport } = createModelRequest(config, { policy, maxOutputTokens: config.provider === "custom" ? 256 : 2_048 })
+    const { protocol, maxOutputTokens, generation } = providerRequest(config.provider, "connection")
+    const { settleUsage, ...transport } = createModelRequest(config, { policy, maxOutputTokens })
     const request = {
-        ...transport,
+        ...transport, ...generation,
         system: CONNECTION_TEST_SYSTEM_PROMPT,
         prompt: JSON.stringify({ purpose: "connection_test" }),
-        maxRetries: 0,
         abortSignal,
     }
     const { name, tool } = confirmModelConnection
     try {
-        if (config.provider === "deepseek" || config.provider === "custom") {
+        if (protocol === "native") {
             const result = await generateText({
                 ...request,
                 tools: { [name]: tool },
                 toolChoice: { type: "tool", toolName: name },
-                providerOptions: config.provider === "deepseek" ? { deepseek: { thinking: { type: "disabled" } } } : undefined,
             })
             const [reply] = result.toolCalls
             if (result.toolCalls.length !== 1 || !reply || reply.invalid || reply.toolName !== name ||

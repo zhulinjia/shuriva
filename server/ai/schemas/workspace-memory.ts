@@ -1,6 +1,6 @@
 import { z } from "zod"
 import { uuidSchema } from "../../../shared/schemas/identifiers.js"
-import { ruleContentSchema, savedRuleSchema, savedTaskSchema } from "../../../shared/schemas/workspace-memory.js"
+import { maxWorkspaceRules, maxWorkspaceTasks, ruleContentSchema, savedRuleSchema, savedTaskSchema } from "../../../shared/schemas/workspace-memory.js"
 
 export const suggestRuleSchema = z.strictObject({ rule: ruleContentSchema, replaces: uuidSchema.optional() })
 export const storedMemorySchema = z.strictObject({
@@ -15,7 +15,7 @@ export const storedMemorySchema = z.strictObject({
                 checks: z.array(z.string().nullable()),
             }),
         )
-        .max(32),
-    rules: z.array(savedRuleSchema.safeExtend({ stamp: z.string(), binding: z.string() })).max(128),
+        .max(maxWorkspaceTasks),
+    rules: z.array(savedRuleSchema.safeExtend({ stamp: z.string(), binding: z.string() })).max(maxWorkspaceRules),
 })
 export type StoredMemory = z.infer<typeof storedMemorySchema>

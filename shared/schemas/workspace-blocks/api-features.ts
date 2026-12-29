@@ -9,7 +9,6 @@ const unavailable = {
     controls: (c) => c.type === "table" && c.controls?.length,
     recordView: (c) => c.type === "table" && c.recordView,
     form: (c) => c.type === "table" && c.form,
-    displayRule: (c) => c.type === "table" && c.columns?.some(column => column.displayPlan),
     addRowDetail: (c) => c.type === "detail" && c.rowFrom,
     period: (c) => c.period,
     time: (c) => c.type === "chart" && c.time,
@@ -21,7 +20,7 @@ export function apiRestrictsEdit(operation: string) {
 }
 
 export function invalidApiBlock(component: Block) {
-    return component.type === "count" || component.transforms?.length || component.subview ||
+    return component.type === "count" || component.subview ||
         component.type === "table" && (component.rowsFrom || component.views) ||
         Object.values(unavailable).some(test => test(component))
 }

@@ -1,11 +1,14 @@
 import { createContext } from "react"
-import type { ScriptWrite } from "@/services/api/transform-write"
+import type { ScriptSubmission } from "@/services/api/transform-write"
+import type { TrialTarget } from "./trial"
 import type { TransformCandidate } from "@shared/schemas/transform-edit"
 
-type Host = {
+export type LiveTarget = TrialTarget & { updatedAt: number }
+export type Host = {
     enabled: boolean
     locked: boolean
-    commit: (write: ScriptWrite) => Promise<void>
+    commit: (write: ScriptSubmission) => Promise<void>
+    register?: (target: LiveTarget) => () => void
     candidate?: TransformCandidate
     proposalRef?: string
     note?: string

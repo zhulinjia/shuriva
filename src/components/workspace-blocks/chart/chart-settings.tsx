@@ -36,11 +36,10 @@ function Appearance({ draft, update }: { draft: Chart; update: (next: Chart) => 
             <NativeSelect className="w-full" aria-label="图表类型" value={chartType}
                 onChange={(e) => update({ ...draft, chartType: e.target.value as ChartType })}>
                 {types.map((type) => {
-                    // Keep fixable combinations available while editing axes, marks and units.
-                    const incompatible = chartTypeIssue({ ...draft, chartType: type, valueFormat: undefined,
+                    // Keep fixable combinations available while editing axes and marks.
+                    const incompatible = chartTypeIssue({ ...draft, chartType: type,
                         series: draft.series?.map(({ field }) => ({ field })) })
-                    const scripted = type === "scatter" && draft.transforms?.some((script) => script.target === draft.xField)
-                    return <option key={type} value={type} disabled={!!incompatible || scripted} title={incompatible}>
+                    return <option key={type} value={type} disabled={!!incompatible} title={incompatible}>
                         {chartTypeNames[type]}
                     </option>
                 })}
@@ -56,10 +55,6 @@ function Appearance({ draft, update }: { draft: Chart; update: (next: Chart) => 
             <label className={control}>图表高度
                 <Input aria-label="图表高度" type="number" min={180} max={600} placeholder="自动（180–600）"
                     value={appearance.height ?? ""} onChange={(e) => change({ height: e.target.value ? e.target.valueAsNumber : undefined })} />
-            </label>
-            <label className={control}>单位
-                <Input value={appearance.unit ?? ""} placeholder="可选" maxLength={16}
-                    onChange={(e) => change({ unit: e.target.value || undefined })} />
             </label>
             <label className={control}>横轴标题
                 <Input value={appearance.xTitle ?? ""} placeholder="可选" maxLength={40}
@@ -83,8 +78,8 @@ function Appearance({ draft, update }: { draft: Chart; update: (next: Chart) => 
     </div>
 }
 
-function DefaultTime({ time = {}, fixed, change }: {
-    time?: ChartTime; fixed: boolean; change: (time: ChartTime) => void
+function DefaultTime({ time = {}, change }: {
+    time?: ChartTime; change: (time: ChartTime) => void
 }) {
     return <section className="grid grid-cols-2 gap-3 sm:grid-cols-3">
         <h3 className="col-span-full text-body font-medium">时间设置</h3>
@@ -93,7 +88,7 @@ function DefaultTime({ time = {}, fixed, change }: {
                 edit={kind => change({ ...time, range: selectRange(time.range, kind) })} />
         </label>
         <label className={control}>默认时间粒度
-            <GrainSelect unit={time.unit} fixed={fixed} change={unit => change({ ...time, unit })} />
+            <GrainSelect unit={time.unit} change={unit => change({ ...time, unit })} />
         </label>
         <label className={control}>缺失时段
             <NativeSelect className="w-full" aria-label="缺失时段" value={time.fill ?? "gap"}
@@ -102,7 +97,6 @@ function DefaultTime({ time = {}, fixed, change }: {
             </NativeSelect>
         </label>
         {time.range && time.range.type !== "calendar" && <RangeFields range={time.range} change={range => change({ ...time, range })} />}
-        {fixed && <p className="col-span-full text-muted-foreground">此图表已绑定显示脚本，时间粒度固定为日。</p>}
     </section>
 }
 
@@ -133,7 +127,8 @@ export default function ChartSettings({ component, query, commitChart, document,
         } : { version: 2, title: "图表设置", queries: [query], components: [nextChart] })
         if (!result.success) {
             const first = result.error.issues[0]
-            return setError(first?.code === "custom" ? first.message : "请检查日期和字段设置，名称与单位不能只包含空格。")
+            if (first?.path.at(-1) === "anomalyMultiplier") return setError("四分位距倍数须大于 0。")
+            return setError(first?.code === "custom" ? first.message : "请检查日期和字段设置，名称不能只包含空格。")
         }
         const next = result.data.components.find((c) => c.id === draft.id)
         if (next?.type !== "chart") return setError("图表配置无效，请检查设置。")
@@ -149,9 +144,9 @@ export default function ChartSettings({ component, query, commitChart, document,
             <form className="flex min-h-0 flex-col" noValidate onSubmit={(event) => { event.preventDefault(); apply() }}>
                 <div className="min-h-0 divide-y overflow-auto overscroll-contain px-4 text-label [&>*]:py-4">
                     <Appearance draft={draft} update={update} />
-                    {query.timeAxis?.as === draft.xField && <DefaultTime time={defaultTime(draft.time, query.timeAxis.unit)} fixed={!!draft.transforms?.length}
+                    {query.timeAxis?.as === draft.xField && <DefaultTime time={defaultTime(draft.time, query.timeAxis.unit)}
                         change={(time) => update({ ...draft, time })} />}
-                    <SettingsFields chart={draft} query={query} update={update} />
+                    <SettingsFields chart={draft} update={update} />
                     <AnalysisSettings chart={draft} update={update} query={query} />
                 </div>
                 <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t px-4 py-3">

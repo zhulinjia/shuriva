@@ -30,7 +30,7 @@ type Prompt = {
 }
 type Batch = { toolName: string; input: object }[]
 
-async function run(batches: Batch[], instruction = "展示明细") {
+async function run(batches: Batch[], instruction = "展示明细", autoDeclare = true, toolCalls: number | null = null, totalToolOutputBytes = defaultAssistantLimits.totalToolOutputBytes) {
     const requests: { prompt: Prompt; allowBatch?: boolean; declareDelivery?: boolean; tools: string[]; explanation: boolean }[] = []
     const events: unknown[] = []
     const executed: string[] = []
@@ -54,10 +54,10 @@ async function run(batches: Batch[], instruction = "展示明细") {
             const calls = batches.shift()
             assert.ok(calls, "unexpected extra decision")
             return decision.calls(calls.map(({ toolName, input }) => ({
-                toolName, input: options.declareDelivery ? { ...input, delivery } : input,
+                toolName, input: autoDeclare && options.declareDelivery ? { ...input, delivery } : input,
             })))
         },
-    }))
+    }), { limits: { ...defaultAssistantLimits, toolCalls, totalToolOutputBytes } })
     const input = assistantInput({ instruction, datasourceIds: [sourceId] })
     const blocks = await assistant.turn(input, {
         ...turnOptions, onToolEvent(event) { executed.push(event.tool) }, record(event) { events.push(event) },
@@ -65,6 +65,45 @@ async function run(batches: Batch[], instruction = "展示明细") {
     assert.doesNotMatch(JSON.stringify({ requests, events, blocks }), /private-title|private-tool|UPDATE example|72133|82214/)
     return { requests, executed, prepared, blocks }
 }
+
+test("C12 a batch reserves only uncached calls before a declaration or first read can commit", async () => {
+    const finish = [{ toolName: "finish_turn", input: { blocks: [explanation] } }]
+    const declared = { ...list, input: { delivery } }
+    const rejected = await run([[declared, inspect], finish], "展示明细", false, 1)
+    assert.deepEqual(rejected.executed, [])
+    assert.equal(rejected.requests[1]?.prompt.validation?.[0]?.code, "too_big")
+    assert.equal(rejected.requests[1]?.declareDelivery, true)
+    for (const bytes of [200, 300, 400, 500]) {
+        const over = await run([[declared, inspect], finish], "展示明细", false, 3, bytes)
+        assert.deepEqual(over.executed, [])
+        assert.equal(over.requests[1]?.prompt.validation?.[0]?.code, "too_big")
+        assert.equal(over.requests[1]?.declareDelivery, true)
+    }
+    assert.deepEqual((await run([[list, inspect], finish], "展示明细", false, 3, 600)).executed,
+        ["list_datasets", "describe_dataset"])
+    const cached = await run([[list], [list, inspect], finish], "展示明细", false, 2)
+    assert.deepEqual(cached.executed, ["list_datasets", "describe_dataset"])
+    assert.deepEqual((await run([[list, list], finish], "展示明细", false, 1)).executed, ["list_datasets"])
+})
+
+test("C11–12 first metadata reads and declarations within a batch can lead to the same draft", async () => {
+    const declared = { ...inspect, input: { ...inspect.input, delivery } }
+    const proposal = { ...submit, input: { ...submit.input, delivery } }
+    const mixed = [{ ...list, input: { delivery: { ...delivery, goal: "answer" } } }, declared]
+    for (const first of [[inspect], [list, inspect], [list, declared], mixed]) {
+        const result = await run(first === mixed ? [first, [inspect], [proposal]] :
+            [first, [first.includes(declared) ? submit : proposal]], undefined, false)
+        assert.equal(assertDraft(result.blocks).title, candidate.title)
+        assert.equal(result.requests.at(-1)?.declareDelivery, first === mixed || !first.includes(declared))
+        const reads = first === mixed ? [inspect] : first
+        assert.deepEqual(result.executed, [...reads.map(item => item.toolName), submit.toolName])
+        assert.deepEqual(result.prepared, [candidate.queries[0]!.sql])
+        if (first === mixed) {
+            assert.partialDeepStrictEqual(result.requests[1]?.prompt.validation?.[0], { code: "destination", callIndex: 1 })
+            assert.deepEqual(result.requests[1]?.prompt.results, [])
+        }
+    }
+})
 
 test("native parallel metadata survives an atomic mixed-batch rejection and a single corrected submission", async () => {
     const result = await run([[list, inspect], [help, rejected, mutation], [submit]])
@@ -95,6 +134,14 @@ test("the correction after a mixed opening batch cannot run another batch even i
     assert.deepEqual(result.requests[2]?.prompt.results, [])
 })
 
+test("B06 one corrected read reopens parallel metadata without executing a rejected mixed batch", async () => {
+    const result = await run([[help, mutation], [list], [help, inspect], [submit]])
+    assert.deepEqual(result.requests.map(r => r.allowBatch).slice(0, 3), [true, false, true])
+    assert.deepEqual(result.executed, [list.toolName, help.toolName, inspect.toolName, submit.toolName])
+    assert.deepEqual(result.prepared, [candidate.queries[0]!.sql])
+    assert.equal(assertDraft(result.blocks).title, candidate.title)
+})
+
 test("an unregistered native name cannot leak through batch diagnostics or start a metadata read", async () => {
     const unknown = { toolName: "private-tool", input: { title: "private-title" } }
     const result = await run([[inspect], [list, unknown], [submit]])
@@ -104,7 +151,16 @@ test("an unregistered native name cannot leak through batch diagnostics or start
         { code: "metadata_only", tool: "unknown_tool", callIndex: 1 })
 })
 
-test("varying rejected arguments cannot postpone an isolated explanation with only safe batch facts", async () => {
+test("C25 different invalid batches remain correctable without executing any member", async () => {
+    for (const prefix of [[], Array.from({ length: 12 }, () => list)]) {
+        const result = await run([[...prefix, inspect, rejected], [...prefix, help, list], [...prefix, inspect, list], [inspect], [submit]])
+        assert.deepEqual(result.executed, [inspect.toolName, submit.toolName])
+        assert.equal(result.requests.length, 5)
+        assertDraft(result.blocks)
+    }
+})
+
+test("C28 varying rejected arguments cannot postpone an isolated explanation with only safe batch facts", async () => {
     const attempts = defaultAssistantLimits.stallLimit + 1
     const batches = Array.from({ length: attempts + 1 }, (_, index) => [
         inspect, mutation,

@@ -9,6 +9,8 @@ import { finishTurn } from "./tools/finish-turn.js"
 import { contracts } from "./schemas/capability-contracts.js"
 import { proposalTrace } from "./trace-proposal.js"
 import { versionOf, type TraceWriter } from "./turn-trace.js"
+import { publicToolEvent } from "./activity.js"
+import { dictionaryLimits } from "../../shared/dictionary-limits.js"
 
 type ModelEvent = Extract<TraceEvent, { kind: "model" }>
 
@@ -95,7 +97,8 @@ export function toolRecorder(record: TraceWriter, current?: () => ToolSet[string
     const read = new Set<string>()
     return (event: WorkspaceToolEvent, input: unknown, result?: WorkspaceToolResult<unknown>, system = false) => {
         const tool = knownTool(event.tool)
-        const item: Extract<TraceEvent, { kind: "tool" }> = { kind: "tool", tool, ...(system && { system: true }), code: event.code, elapsedMs: event.elapsedMs }
+        const item: Extract<TraceEvent, { kind: "tool" }> = { kind: "tool", ...(system && { system: true }),
+            ...publicToolEvent.parse({ ...event, tool }) }
         const args = input && typeof input === "object" ? input : {}
         if (tool === "propose_workspace") Object.assign(item, proposalTrace(current?.(), args, read,
             result && !result.ok ? result.validation : undefined, componentType))
@@ -104,12 +107,9 @@ export function toolRecorder(record: TraceWriter, current?: () => ToolSet[string
             if (tool === "list_workspace_capabilities" && "contract" in data &&
                 typeof data.contract === "string" && contracts.has(data.contract)) read.add(data.contract)
             if (tool === "inspect_field" && "status" in data) {
-                const { status } = data
-                if (status === "success" || status === "too_many_values" || status === "access_denied" || status === "unavailable" ||
-                    status === "empty" || status === "timeout" || status === "scope_changed" || status === "unsupported") item.inspection = status
-                if ("values" in data && Array.isArray(data.values)) item.valueCount = data.values.length
+                if ("values" in data && Array.isArray(data.values) && data.values.length <= dictionaryLimits.extended) item.valueCount = data.values.length
                 else if ("valueCount" in data && typeof data.valueCount === "number" && Number.isSafeInteger(data.valueCount) &&
-                    data.valueCount >= 0 && data.valueCount <= 20) item.valueCount = data.valueCount
+                    data.valueCount >= 0 && data.valueCount <= dictionaryLimits.capacity) item.valueCount = data.valueCount
             }
             if (tool === "list_datasets" && "datasets" in data && Array.isArray(data.datasets)) {
                 item.search = "search" in args && !!args.search

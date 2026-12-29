@@ -13,11 +13,8 @@ export default async function workspaceAnalysis(page, origin) {
     // Only North/Open and South/Done remain, so no intersection repeats even when one axis collides.
     const sparse = { ...grouped, sql: "SELECT team, stage, SUM(amount) AS total FROM tasks WHERE amount < :max GROUP BY team, stage",
         parameters: { max: 30 } }
-    const alias = (field, values) => [{ field, dictionary: values.map(value => ({ value, label: "相同标签" })) }]
     const mapped = {
         query: { fields: ["id", "name", "amount"], sql: "SELECT id, name, amount FROM tasks", identity: "id" },
-        columns: [{ field: "amount", format: "dictionary",
-            dictionary: [11, 31, 42, 58, 75].map(value => ({ value, label: "分级展示" })) }],
     }
     const { view, read, table, checkSelectionReset, finish } = await openRecordViews(page, origin, {
         pivot, insight, above, below, sameRows: pivot, sameColumns: pivot,
@@ -30,8 +27,8 @@ export default async function workspaceAnalysis(page, origin) {
         pivot: { query: grouped },
         insight: mapped,
         above: mapped,
-        sameRows: { query: sparse, columns: alias("team", ["North", "South"]) },
-        sameColumns: { query: sparse, columns: alias("stage", ["Open", "Done"]) },
+        sameRows: { query: sparse },
+        sameColumns: { query: sparse },
     })
 
     await read("pivot")
@@ -48,8 +45,8 @@ export default async function workspaceAnalysis(page, origin) {
         }
     }
     for (const id of ["sameRows", "sameColumns"]) {
-        assert.match(await read(id), /分组标签重复或不可用/)
-        assert.equal(await view(id).getByRole("table").count(), 0)
+        await read(id)
+        assert.equal(await view(id).getByRole("row").count(), 3)
     }
     const insights = await read("insight")
     assert.match(insights, /最小值\s*11(?:\.0+)?\b/)
@@ -61,7 +58,7 @@ export default async function workspaceAnalysis(page, origin) {
         assert.deepEqual(names.filter(name => text.includes(name)), hits)
         if (id === "above") {
             assert.match(text, /高于 42/)
-            assert.match(text, /分级展示/)
+            assert.match(text, /58/)
         }
         await table(id, "Delta")
         await checkSelectionReset(id)

@@ -62,7 +62,7 @@ export default async function workspaceMode(page, origin) {
     const settings = page.getByRole("dialog", { name: "列设置" })
     await settings.waitFor()
     assert.equal(await settings.getByText("设为默认布局").count(), 0)
-    assert.equal(await settings.getByText("表头与格式").count(), 0)
+    assert.equal(await settings.getByText("表头设置").count(), 0)
     await button("完成").click()
     await settings.waitFor({ state: "hidden" })
     const [details] = await Promise.all([

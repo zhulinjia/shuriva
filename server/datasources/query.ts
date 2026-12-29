@@ -4,6 +4,7 @@ import { TABLE_EXPORT_LIMIT } from "../../shared/schemas/table-export.js"
 import { allowField, policyTable } from "./access-policy.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { CompiledQuery, Datasource, QueryParameter, QueryResultMode, TableInfo } from "./contracts.js"
+import { probeOutput } from "./contracts.js"
 import { compileDataset } from "./sql/select.js"
 import { controlField } from "./field-capabilities.js"
 import { periodBoundary, zonedTimestamp } from "./dialects/sql.js"
@@ -156,7 +157,8 @@ export function compileQuery(
     const { query, dialect, options, exportFields } = resolved
     const { from, parameters, dataset } = readBody(resolved)
     const { quote, selectHint } = dialect
-    const outputs = exportFields ?? query.fields
+    const sampled = params[probeOutput]
+    const outputs = sampled === undefined ? exportFields ?? query.fields : [sampled]
     const select = "SELECT" + selectHint + " "
     let sql: string
     if (resultMode === "rows") {

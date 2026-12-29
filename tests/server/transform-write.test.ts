@@ -1,7 +1,7 @@
+import { scriptProposals } from "../fixtures/script-proposals.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test, { type TestContext } from "node:test"
-import { displayChanges } from "../../shared/display-plan/document.js"
 import { TRANSFORM_HEADER, TRANSFORM_PROTOCOL, type TransformSpec } from "../../shared/schemas/browser-transform.js"
 import { TRANSFORM_READ_HEADER, transformRunResponseSchema, transformTrialResponseSchema } from "../../shared/schemas/transform-access.js"
 import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
@@ -18,6 +18,7 @@ const spec: TransformSpec = { version: 1, kind: "browser-js", target: "name", sc
 const optIn = { [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL, [TRANSFORM_READ_HEADER]: "1" }
 
 async function fixture(t: TestContext) {
+    const propose = scriptProposals(t)
     const prior = process.env.SHURIVA_BROWSER_TRANSFORMS
     process.env.SHURIVA_BROWSER_TRANSFORMS = "1"
     t.after(() => {
@@ -36,7 +37,7 @@ async function fixture(t: TestContext) {
         app.inject({ method: "POST", url: path, headers: { ...WRITE_HEADERS, cookie, ...optIn, ...headers }, payload })
     const put = (payload: object, path = url, auth = cookie) =>
         app.inject({ method: "PUT", url: path, headers: { ...WRITE_HEADERS, cookie: auth, ...optIn }, payload })
-    const access = (path: string, payload: object, auth = cookie) => post(root + "/transforms/" + path, payload, { cookie: auth })
+    const access = (path: string, payload: object, auth = cookie) => post(root + "/transforms/" + path, path === "trial" ? propose.withProposal(payload) : payload, { cookie: auth })
     async function read(revision: number, path = url, auth = cookie): Promise<string> {
         const response = await post(path + "/query", { componentId, revision }, { cookie: auth })
         assert.equal(response.statusCode, 200, response.body)
@@ -60,11 +61,24 @@ async function fixture(t: TestContext) {
         assert.deepEqual(response.json().document, saved.document)
         return { key, saved, change }
     }
-    return { app, storage, login, cookie, document, store, scripts, id, url, post, put, access, read, apply, save }
+    return { propose, app, storage, login, cookie, document, store, scripts, id, url, post, put, access, read, apply, save }
 }
 
+test("retired formula, format and rule inputs cannot alter a saved revision or its history", async t => {
+    const { post, put, document, id, store } = await fixture(t)
+    assert.equal((await post(root + "/display-formula", { source: "value" })).statusCode, 404)
+    for (const setting of [{ format: "datetime" }, { displayPlan: { version: 1, rules: [] } }, { dictionary: [] }]) {
+        const invalid = { ...document, components: [{ ...document.components[0], columns: [{ field: "name", ...setting }] }] }
+        assert.equal((await post(root, invalid)).statusCode, 400)
+        assert.equal((await put({ revision: 1, document: invalid })).statusCode, 400)
+    }
+    assert.equal((await put({ revision: 1, document, displayChanges: { version: 1, columns: [] } })).statusCode, 400)
+    assert.deepEqual(store.requireWorkspace(id).document, document)
+    assert.equal(store.revision(id), 1)
+})
+
 test("apply binds one current trial to one revision, session, document and private source", async (t) => {
-    const { access, apply, put, read, store, document, login, url, id } = await fixture(t)
+    const { propose, access, apply, put, read, store, document, login, url, id } = await fixture(t)
     const other = await login()
     const { change, key } = await apply(await read(1))
     const payload = { revision: 1, document, transformChanges: [change] }
@@ -75,7 +89,9 @@ test("apply binds one current trial to one revision, session, document and priva
     assert.equal((await put({ ...payload, document: { ...document, title: "unrelated edit" } })).statusCode, 409)
     assert.equal((await put(payload, url, other)).statusCode, 409)
     assert.equal(store.revision(id), 1)
+    assert.deepEqual(propose.committed, [])
     const replies = await Promise.all([put(payload), put(payload)])
+    assert.deepEqual(propose.committed, [spec.target])
     assert.deepEqual(replies.map((r) => r.statusCode).sort(), [200, 409])
     assert.equal(store.revision(id), 2)
     const settings = { workspaceId: id, revision: 2, ...key }
@@ -86,6 +102,76 @@ test("apply binds one current trial to one revision, session, document and priva
     assert.equal(response.headers["cache-control"], "no-store")
     assert.equal((await access("run", { ...key, read: await read(2, url, other) }, other)).statusCode, 403)
     assert.equal((await access("run", { ...key, read: await read(2) })).statusCode, 200)
+})
+
+test("100 independent trials commit as one revision with exact raw inputs, renew together and roll back together", async t => {
+    const { store, document: original, read, access, apply, put, storage } = await fixture(t)
+    const fields = Array.from({ length: 100 }, (_, i) => "f" + i)
+    const sql = "SELECT " + fields.map(name => "name AS " + name).join(", ") + " FROM records"
+    const document = workspaceDocumentSchema.parse({ ...original, queries: [{ ...original.queries[0], sql, fields, identity: undefined }] })
+    const { id, revision } = store.create(document)
+    const path = root + "/" + id
+    const token = await read(revision, path)
+    const candidates = []
+    const text = "input => String(input.f0)" + " ".repeat(750)
+    for (const target of fields) {
+        const inputs = target === "f0" ? ["f0"] : [target, "f0"]
+        candidates.push(await apply(token, null, text, { ...spec, scope: "row", target, fields: inputs }))
+    }
+    const changes = candidates.map(c => c.change)
+    const update = (transformChanges: object[]) => put({ revision, document, transformChanges }, path)
+    const last = changes.at(-1)!
+    const altered = { ...last, spec: { ...last.spec, fields: [last.spec.target, "f1"] } }
+    assert.equal((await update([...changes.slice(0, -1), altered])).statusCode, 409)
+    assert.equal(store.revision(id), revision)
+    const count = () => storage.db.prepare("SELECT COUNT(*) AS n FROM workspace_transform_state WHERE workspace_id=?").get(id)
+    assert.deepEqual(count(), { n: 0 })
+    storage.db.exec("CREATE TEMP TRIGGER fail_batch BEFORE INSERT ON workspace_transform_state " +
+        "WHEN (SELECT COUNT(*) FROM workspace_transform_state) = 99 BEGIN SELECT RAISE(ABORT, 'rollback'); END")
+    const failed = await update(changes)
+    assert.equal(failed.statusCode, 500, failed.body)
+    storage.db.exec("DROP TRIGGER fail_batch")
+    assert.deepEqual(count(), { n: 0 })
+    assert.equal(storage.db.prepare("SELECT 1 FROM workspace_transform_sources WHERE workspace_id=?").get(id), undefined)
+    assert.equal(store.revision(id), revision)
+    const saved = await update(changes)
+    assert.equal(saved.statusCode, 200, saved.body)
+    assert.equal(saved.json().revision, revision + 1)
+    assert.deepEqual(count(), { n: 100 })
+    assert.equal(saved.json().document.components[0].transforms.length, 100)
+    assert.doesNotMatch(saved.body, /String\(input|trial|lease/)
+    const confirmed = await read(revision + 1, path)
+    const leases: string[] = []
+    for (const { key, change } of candidates) {
+        const run = await access("run", { ...key, read: confirmed })
+        assert.equal(run.statusCode, 200, run.body)
+        assert.deepEqual(run.json().fields, change.spec.fields)
+        leases.push(run.json().lease)
+    }
+    assert.equal((await access("renew", { leases })).statusCode, 200)
+    const pause = { ...candidates.at(-1)!.key, revision: revision + 1, workspaceId: id }
+    assert.equal((await access("pause", pause)).statusCode, 200)
+    assert.equal((await access("renew", { leases })).statusCode, 409)
+    assert.equal((await access("renew", { leases: leases.slice(0, -1) })).statusCode, 200)
+    const first = candidates[0]!
+    const second = candidates[1]!
+    const remove = { action: "remove", ...first.key }
+    const replace = (read: string) => apply(read, second.key.digest, "input => input.f0", second.change.spec)
+    const beforePause = await replace(confirmed)
+    const mixed = (change: object) => put({ revision: revision + 1, document: saved.json().document,
+        transformChanges: [remove, change] }, path)
+    assert.equal((await mixed(first.change)).statusCode, 400)
+    assert.equal((await access("pause", { ...second.key, workspaceId: id, revision: revision + 1 })).statusCode, 200)
+    assert.equal((await mixed(beforePause.change)).statusCode, 409)
+    assert.deepEqual(count(), { n: 100 })
+    const fresh = await replace(await read(revision + 1, path))
+    const changed = await mixed(fresh.change)
+    assert.equal(changed.statusCode, 200, changed.body)
+    assert.equal(changed.json().revision, revision + 2)
+    assert.deepEqual(count(), { n: 99 })
+    const next = await read(revision + 2, path)
+    assert.equal((await access("run", { ...first.key, read: next })).statusCode, 409)
+    assert.deepEqual((await access("run", { ...fresh.key, read: next })).json().fields, ["f1", "f0"])
 })
 
 for (const scope of ["row", "page"] as const) {
@@ -208,30 +294,28 @@ test("concurrent pause invalidates a pending save and explicit same-content acti
     assert.equal((await put({ ...payload, transformChanges: [same.change] })).statusCode, 409)
 })
 
-test("explicit trial replaces only its own display plan and rejects it as another input", async (t) => {
-    const { document, read, post, put, access, apply } = await fixture(t)
-    const plan = { version: 1, rules: [{ id: randomUUID(), when: { op: "text.startsWith", input: { op: "cell" }, expected: "x" },
-        then: { op: "literal", value: "-" } }] }
-    const withPlan = { ...document, components: [{ ...document.components[0], columns: [{ field: "name", displayPlan: plan }] }] }
-    const saved = await post(root, withPlan)
-    assert.equal(saved.statusCode, 201, saved.body)
-    const path = root + "/" + saved.json().id
-    const baseline = saved.json().document
-    const token = await read(1, path)
-    const extra = { ...spec, target: "status", scope: "row", inputs: [{ slot: "v1", field: "status" }, { slot: "v2", field: "name" }] }
-    const forbidden = await access("trial", { read: token, componentId, source, confirmed: true, spec: extra })
-    assert.equal(forbidden.statusCode, 400)
-    const allowed = { ...spec, target: "status", scope: "row" }
-    const authorized = await access("trial", { read: token, componentId, source, confirmed: true, spec: allowed })
-    assert.equal(authorized.statusCode, 200, authorized.body)
-    assert.deepEqual(authorized.json().fields, ["status", "id"])
-    const { change } = await apply(token)
-    const response = await put({ revision: 1, document: baseline, displayChanges: displayChanges(baseline, baseline),
-        transformChanges: [change] }, path)
-    assert.equal(response.statusCode, 200, response.body)
-    const component = response.json().document.components[0]
-    assert.ok(component.transforms[0].digest)
-    assert.equal(component.columns, undefined)
+test("only the count response is available to a count script, without the underlying rows", async t => {
+    const { document, read, store, put, post, access } = await fixture(t)
+    const count = workspaceDocumentSchema.parse({ ...document, components: [{ id: componentId, title: "Total",
+        type: "count", queryId: document.queries[0]!.id }] })
+    const { id, revision } = store.create(count)
+    const path = root + "/" + id
+    const token = await read(revision, path)
+    const target = "count"
+    const trial = (fields: string[]) => access("trial", { read: token, componentId, source, confirmed: true,
+        spec: { ...spec, target, scope: "row", fields } })
+    assert.equal((await trial([target, "name"])).statusCode, 400)
+    const allowed = await trial([target])
+    assert.equal(allowed.statusCode, 200, allowed.body)
+    const change = { action: "apply", componentId, source, confirmed: true, priorDigest: null, trial: allowed.json().trial,
+        spec: { ...spec, target, scope: "row", fields: [target] } }
+    const updated = await put({ revision, document: count, transformChanges: [change] }, path)
+    assert.equal(updated.statusCode, 200, updated.body)
+    const grant = await access("run", { componentId, target, digest: allowed.json().digest, read: await read(revision + 1, path) })
+    assert.equal(grant.statusCode, 200, grant.body)
+    assert.deepEqual(grant.json().fields, [target])
+    const old = { ...document, components: [{ ...document.components[0], columns: [{ field: "name", displayPlan: {} }] }] }
+    assert.equal((await post(root, old)).statusCode, 400)
 })
 
 test("a second device granting an active script and ordinary undo preserve both devices' approvals", async (t) => {
@@ -312,4 +396,39 @@ test("undo, redo and history restore never inherit activation from old snapshots
     assert.equal((await access("run", { ...key, read: await read(6) })).statusCode, 200)
     assert.equal((await access("run", { ...key, read: await read(6, url, other) }, other)).statusCode, 403)
     assert.equal((await access("renew", { leases: restore.transformLeases })).statusCode, 409)
+})
+
+test("private lookup releases only exact values in the authorized page during trial and saved use", async t => {
+    const { propose, read, access, put, document, id, storage } = await fixture(t)
+    await read(1)
+    const visible = [{ value: "a", label: "shown", color: "blue" as const }]
+    const dictionary = [...visible, { value: "not-on-page", label: "private-label" }, { value: 1, label: "numeric-only" }]
+    const candidate = { componentId, spec: { ...spec, lookup: true as const }, source: "(v,lookup) => lookup(v)?.label ?? v" }
+    const proposalRef = propose(candidate, document, { id, revision: 1 }, dictionary)
+    const result = await access("trial", { ...candidate, read: await read(1), confirmed: true, proposalRef })
+    assert.equal(result.statusCode, 200, result.body)
+    const { trial, digest, dictionary: entries } = transformTrialResponseSchema.parse(result.json())
+    assert.deepEqual(entries, visible)
+    const change = { ...candidate, action: "apply", confirmed: true, trial, priorDigest: null }
+    const saved = await put({ revision: 1, document, transformChanges: [change] })
+    assert.equal(saved.statusCode, 200, saved.body)
+    assert.doesNotMatch(saved.body, /shown|private-label|numeric-only/)
+    const response = await access("run", { componentId, target: spec.target, digest, read: await read(2) })
+    assert.equal(response.statusCode, 200, response.body)
+    assert.deepEqual(transformRunResponseSchema.parse(response.json()).dictionary, visible)
+    assert.doesNotMatch(JSON.stringify(storage.db.prepare("SELECT * FROM workspace_transform_sources").all()), /shown|private-label|not-on-page/)
+})
+
+test("new or changed JavaScript needs an exact AI proposal and stored scripts can be resumed unchanged", async t => {
+    const { post, read, save } = await fixture(t)
+    const endpoint = root + "/transforms/trial"
+    const original = { spec, source, confirmed: true, componentId }
+    assert.equal((await post(endpoint, { ...original, read: await read(1) })).statusCode, 409)
+    await save()
+    const input = { ...original, read: await read(2) }
+    for (const patch of [{ source: source + "new" }, { spec: { ...spec, scope: "row" } }, { proposalRef: "b".repeat(43) }]) {
+        assert.equal((await post(endpoint, { ...input, ...patch })).statusCode, 409)
+    }
+    const resumed = await post(endpoint, input)
+    assert.equal(resumed.statusCode, 200, resumed.body)
 })
