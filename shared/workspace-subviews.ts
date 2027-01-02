@@ -15,10 +15,15 @@ export function containingSubview(document: Pick<WorkspaceDocument, "components"
     return subviewOf(component)
 }
 
-export function blockOwner(component: Component) {
-    if ("rowFrom" in component && component.rowFrom) return component.rowFrom.componentId
-    if ("rowsFrom" in component && component.rowsFrom) return component.rowsFrom.componentId
-    return subviewOf(component)?.ownerId
+export type LayoutMember = {
+    id: string
+    rowFrom?: { componentId: string }
+    rowsFrom?: { componentId: string }
+    subview?: { ownerId: string }
+}
+
+export function blockOwner(component: LayoutMember) {
+    return component.rowFrom?.componentId ?? component.rowsFrom?.componentId ?? component.subview?.ownerId
 }
 
 export function ownedBlocks<T extends Component>(document: { components: readonly T[] }, ownerId: string) {
@@ -33,7 +38,7 @@ export function ownedTable<T extends Component>(document: { components: readonly
 export function canInspect(item: Component, document: Scope) {
     if (item.type !== "chart" && item.type !== "count" && item.type !== "metric" || blockOwner(item)) return false
     const base = document.queries.find(q => q.id === item.queryId)
-    if (!base || base.api) return false
+    if (!base) return false
     if (item.type === "chart") return base.annotations?.dimensions?.length === 1 && base.annotations?.dimensions[0] === item.xField &&
         !("splitBy" in item && item.splitBy)
     return true
@@ -68,15 +73,17 @@ export function subviewIssue(document: Scope, id: string) {
     })) return "同一入口最多包含六个子组件，标题和打开方式必须一致。"
     const base = document.queries.find(q => q.id === owner.queryId)
     const query = document.queries.find(q => q.id === child.queryId)
-    if (!base || !query || base.api || query.api ||
-        query.datasourceId !== base.datasourceId || query.table !== base.table ||
+    if (!base || !query || query.datasourceId !== base.datasourceId || query.table !== base.table ||
         document.components.some(c => c.type !== "placeholder" && c.id !== child.id && c.queryId === child.queryId &&
             !(c.type === "detail" && c.rowFrom?.componentId === child.id))) return "子视图需要同源同表的独立查询。"
+    if (base.api?.revision !== query.api?.revision || base.api && (child.type !== "table" || query.timeAxis)) {
+        return "接口快照的子视图只支持同一接口、同一修订的明细表格。"
+    }
     if (owner.type === "chart" && (base.annotations?.dimensions?.length !== 1 || base.annotations?.dimensions[0] !== owner.xField ||
         owner.splitBy)) return "只有单一分组的图表可打开分组明细。"
     if (document.components.some(c => c.type === "detail" && c.rowFrom?.componentId === id &&
         (event === "inspect" || c.queryId !== child.queryId || c.transforms?.length))) return "行详情需要沿用分组明细的原查询。"
-    if (child.panel || child.pageFilters || child.type === "table" && (child.form || child.rowsFrom) ||
+    if (child.pageFilters || child.type === "table" && (child.form || child.rowsFrom) ||
         child.type === "detail" && child.rowFrom ||
         "transforms" in child && child.transforms?.length ||
         document.actions?.some(a => a.trigger.componentId === id) ||

@@ -1,5 +1,5 @@
 import Database from "better-sqlite3"
-import { closeSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync } from "node:fs"
+import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmSync } from "node:fs"
 import { randomUUID } from "node:crypto"
 import { join } from "node:path"
 import { uuidSchema } from "../../../shared/schemas/identifiers.js"
@@ -35,7 +35,7 @@ class StagedSnapshot {
 }
 
 /** Retain temporarily inaccessible artifacts for the next recovery pass. */
-function discardArtifact(path: string, recursive = false) {
+export function discardArtifact(path: string, recursive = false) {
     try {
         rmSync(path, { force: true, recursive })
     } catch (error) {
@@ -46,7 +46,8 @@ function discardArtifact(path: string, recursive = false) {
 function stageIsIdle(path: string) {
     const lease = join(path, "lease")
     try {
-        statSync(lease)
+        const file = lstatSync(lease)
+        if (!file.isFile() || file.nlink !== 1) return false
     } catch (error) {
         return (error as NodeJS.ErrnoException).code === "ENOENT"
     }
@@ -64,6 +65,30 @@ function stageIsIdle(path: string) {
     }
 }
 
+/** Private staging directories stay leased across asynchronous worker jobs. */
+export function reserveStage(directory: string) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 })
+    if (!lstatSync(directory).isDirectory()) throw new Error("Invalid snapshot directory")
+    const stage = join(directory, randomUUID() + ".stage")
+    mkdirSync(stage, { mode: 0o700 })
+    const lease = join(stage, "lease")
+    let owner: Database.Database | undefined
+    try {
+        closeSync(openSync(lease, "wx", 0o600))
+        owner = new Database(lease, { fileMustExist: true, timeout: 0 })
+        owner.exec("BEGIN EXCLUSIVE")
+        return { stage, owner }
+    } catch (error) {
+        owner?.close()
+        discardArtifact(stage, true)
+        throw error
+    }
+}
+
+export function discardIdleStage(path: string) {
+    if (stageIsIdle(path)) discardArtifact(path, true)
+}
+
 /** Creation, publication and recovery share the catalog write lock. The OS releases this separate stage lock if its uploader exits. */
 export class SnapshotStaging {
     readonly #directory: string
@@ -76,20 +101,13 @@ export class SnapshotStaging {
 
     reserve(destination: string) {
         return this.#catalog.write(() => {
-            mkdirSync(this.#directory, { recursive: true, mode: 0o700 })
-            const stage = join(this.#directory, randomUUID() + ".stage")
-            mkdirSync(stage, { mode: 0o700 })
-            const lease = join(stage, "lease")
-            let owner: Database.Database | undefined
+            const { stage, owner } = reserveStage(this.#directory)
             try {
-                closeSync(openSync(lease, "wx", 0o600))
-                owner = new Database(lease, { fileMustExist: true, timeout: 0 })
-                owner.exec("BEGIN EXCLUSIVE")
                 const snapshot = new StagedSnapshot(stage, destination, owner, this.#catalog)
                 closeSync(openSync(snapshot.path, "wx", 0o600))
                 return snapshot
             } catch (error) {
-                owner?.close()
+                owner.close()
                 discardArtifact(stage, true)
                 throw error
             }
@@ -114,7 +132,7 @@ export class SnapshotStaging {
                     continue
                 }
                 if (entry.isDirectory()) {
-                    if (stageIsIdle(path)) discardArtifact(path, true)
+                    discardIdleStage(path)
                 } else if (entry.isFile()) {
                     // Earlier snapshots had one staging file and no accompanying lease.
                     discardArtifact(path)

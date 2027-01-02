@@ -73,7 +73,7 @@ export default async function generationLimit(page, origin) {
     const title = "十一源计数"
     const queries = ids.map((datasourceId, i) => ({ id: "query" + i, datasourceId, table: "records", fields: ["id"], operation: { id: "data.query", version: 2 }, sql: "SELECT id FROM records", identity: "id" }))
     const components = queries.map(({ id }, i) => ({ id: "card" + i, queryId: id, type: "count", title: "数量" + (i + 1) }))
-    const created = await post("workspaces", { version: 2, title, queries, components })
+    const created = await post("workspaces", { version: 3, title, queries, components })
     assert.equal(created.status(), 201)
     await page.goto(origin)
     await main.getByRole("button", { name: title, exact: true }).click()

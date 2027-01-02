@@ -13,7 +13,7 @@ test("assistant verifies editor descriptors against the saved revision before mo
     const { app, storage, login, createSource, createSqliteFile } = await createFixture(t)
     const cookie = await login()
     const datasourceId = await createSource(cookie, "空表", createSqliteFile("empty", []))
-    const plain = workspaceDocumentSchema.parse({ ...documentFor(datasourceId), version: 2 })
+    const plain = workspaceDocumentSchema.parse({ ...documentFor(datasourceId), version: 3 })
     const component = plain.components[0]
     const query = plain.queries[0]!
     assert.ok(component?.type === "table")

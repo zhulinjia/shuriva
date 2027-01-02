@@ -27,11 +27,13 @@ export type BlockResult = {
     emptyMessage?: string
     inspection?: QueryInspection
     defaultHidden?: string[]
+    defaultSorts?: NonNullable<WorkspaceQuery["orderBy"]>[]
     filterOptions?: import("@shared/schemas/workspace-results").FilterOption[]
     disabledFields?: { filter: string[]; sort: string[] }
     /** A configured target without a ready display must never use its underlying value. */
     transforms?: ReadonlyMap<string, TransformDisplay>
     transformControl?: import("react").ReactNode
+    columnScripts?: { componentId: string; fields: string[]; enabled: boolean; open: (field: string) => void }
     transformScope?: string
     rows: WorkspaceQueryRow[]
     history?: boolean
@@ -39,9 +41,12 @@ export type BlockResult = {
     status: "loading" | "paused" | "ready" | "error"
     pending: boolean
     refreshing: boolean
+    sourceUpdatedAt?: number
     updatedAt?: number
     /** Only an enabled, saved component can schedule reads. Not part of the workspace document. */
     autoRefreshKey?: string
+    retainOnFailure?: boolean
+    refreshPaused?: boolean
     refresh: (trigger?: "automatic") => void
     failure?: { message: string; guidance?: string; retryable: boolean; transient?: boolean }
 }

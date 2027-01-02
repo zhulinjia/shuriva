@@ -1,3 +1,4 @@
+import { unavailableExplanation, proposalDocument } from "../fixtures/assistant-input.js"
 import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
@@ -31,7 +32,7 @@ const goal = "查看上周登记的客户"
 const blocked: AssistantBlock = { kind: "text", text: "未获得新的可用信息。", refs: [], blocked: "repeat_read" }
 const question: AssistantBlock = { kind: "question", text: "按哪个地区筛选？", options: [] }
 const draft = workspaceDocumentSchema.parse({
-    version: 2, title: "名单", queries: [{ operation: queryOperation, id: "q", datasourceId: id, table: "a", fields: ["c"], sql: "SELECT c FROM a" }],
+    version: 3, title: "名单", queries: [{ operation: queryOperation, id: "q", datasourceId: id, table: "a", fields: ["c"], sql: "SELECT c FROM a" }],
     components: [{ id: "list", queryId: "q", type: "table", title: "客户" }],
 })
 
@@ -65,11 +66,10 @@ test("free text preserves two questions without a ticket or a mode switch", asyn
     const observed: Record<string, unknown>[] = []
     let dialogueRef: string | undefined
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async planEdit(context) {
+        async request(context) {
             observed.push(context as Record<string, unknown>)
-            return toolCall("plan_workspace", { actions: [{ kind: "clarify", question: observed.length === 1 ? "A 用哪个字段？" : "B 选哪个字段？" }] })
+            return { kind: "finish", blocks: [{ kind: "question", text: observed.length === 1 ? "A 用哪个字段？" : "B 选哪个字段？" }] }
         },
-        async request() { throw new Error("Unexpected execution step") },
     }))
     for (const instruction of ["任务 A", "任务 B", "字段 c"]) {
         const input = { ...assistantInput({ instruction, current: draft, datasourceIds: [id] }), conversationId, dialogueRef }
@@ -109,17 +109,14 @@ test("creation, editing, independent SQL and a different target share only autho
     const prompts: Record<string, unknown>[] = []
     let step = 0
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async planEdit(context) {
-            prompts.push(context as Record<string, unknown>)
-            if (step === 3) return toolCall("plan_workspace", { actions: [{ kind: "other" }] })
-            return toolCall("plan_workspace", { actions: [{ kind: "rename", targetId: "list", title: "已更名" }] })
-        },
         async request(raw) {
             const context = raw as { results: unknown[] }
+            if (step > 1 && !context.results.length) prompts.push(raw as Record<string, unknown>)
+            if (step === 2) return toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: "list", changes: { title: "已更名" } }] })
             if (!context.results.length) return toolCall("describe_dataset", { sourceId: id, tableName: step === 1 ? "a" : "b" })
-            if (step === 1) return toolCall("propose_workspace", { mode: "create", presentation: "live", candidate: {
+            if (step === 1) return toolCall("propose_workspace", { create: proposalDocument({
                 ...draft, queries: [{ id: "q", datasourceId: id, sql: "SELECT c FROM a" }],
-            } })
+            }) })
             return toolCall("propose_sql", { sourceId: id, destination: "query", sql: "SELECT c FROM b" })
         },
     }))
@@ -205,13 +202,15 @@ test("omitting an API action's source locks a mixed editor to independent querie
         apiActions: [{ id: "hidden_action", datasourceId: other, operationId: "privateOperation", revision: "a".repeat(64) }],
     })
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async request(context, { tools }) {
+        async request(context, options) {
+            if (options.finishMode === "explanation") return unavailableExplanation(context, options)
+            const { tools } = options
             assert.partialDeepStrictEqual(context, { standaloneOnly: true, current: false })
             assert.equal(tools.propose_workspace, undefined)
             assert.equal(tools.describe_workspace, undefined)
             assert.doesNotMatch(JSON.stringify(context), /hidden-title|privateOperation|hidden_action/)
             assert.ok(!JSON.stringify(context).includes(other))
-            return toolCall("propose_workspace", { mode: "replace", candidate: draft })
+            return toolCall("propose_workspace", { replace: proposalDocument(draft) })
         },
     }))
     const result = await assistant.turn(assistantInput({ instruction: "改工作台", datasourceIds: [id], current }), turnOptions)
@@ -279,10 +278,6 @@ test("a sealed retry supplies the original task to planning and execution, witho
         let malformed = true
         const contexts: unknown[] = []
         const assistant = new WorkspaceAssistant(sources, () => ({
-            async planEdit(ctx) {
-                if (!malformed) contexts.push(ctx)
-                return toolCall("plan_workspace", { actions: [{ kind: "other" }] })
-            },
             async request(ctx) {
                 if (malformed) return { kind: "wrong", payload: "private-provider-payload" }
                 contexts.push(ctx)
@@ -294,7 +289,7 @@ test("a sealed retry supplies the original task to planning and execution, witho
         assert.ok(failure?.kind === "question" && failure.blocked === "no_progress" && ref)
         malformed = false
         await assistant.turn({ ...input, instruction: "重试", requestId: randomUUID(), dialogueRef: ref }, options)
-        assert.equal(contexts.length, current ? 2 : 1)
+        assert.equal(contexts.length, 1)
         for (const ctx of contexts) {
             assert.partialDeepStrictEqual(ctx, { dialogue: [{ user: input.instruction, blocked: failure.blocked }] })
             assert.doesNotMatch(JSON.stringify(ctx), /private-provider-payload/)

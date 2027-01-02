@@ -12,7 +12,7 @@ async function revokedSource(page, origin, source) {
     const { paymentPath } = await (await page.request.get(origin + "/test-info")).json()
     const payments = await post("/api/datasources", { name: "独立支付库", engine: "sqlite", config: { path: paymentPath } })
     const saved = await post("/api/workspaces", {
-        version: 2, title: "读取授权变化",
+        version: 3, title: "读取授权变化",
         queries: [
             {
                 id: "records",
@@ -131,7 +131,7 @@ export default async function tableTransition(page, origin) {
     const saved = await page.request.post(origin + "/api/workspaces", {
         headers: { origin, "x-shuriva-request": "1" },
         data: {
-            version: 2, title: "更新表格",
+            version: 3, title: "更新表格",
             queries: [{
                 id: "q",
                 datasourceId: source.id,
@@ -225,8 +225,6 @@ export default async function tableTransition(page, origin) {
 
     await transition(() => button("下一页").click(), "SO-05")
     await transition(() => button("上一页").click(), "SO-01")
-    // The SQL order is part of the dataset. Header sorting starts with its own ascending selection.
-    await transition(() => button("id").click(), "SO-01")
     assert.equal((await measure()).order, "ascending")
     await transition(() => button("id").click(), "SO-13")
     assert.equal((await measure()).order, "descending")

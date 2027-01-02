@@ -90,9 +90,8 @@ export function transformProjection(component: Target, query: WorkspaceQuery, en
         fields.clear()
         if (query.fields.every(allowed)) fields.set("count", ["integer", columnOrigin(query, "count", projection)])
     }
-    const { id, datasourceId, table, limit, offset } = query
     const names = component.type === "count" ? ["count"] : query.fields
-    return { origin, target, fields, query: { id, datasourceId, operation: query.operation, table, fields: names, limit, offset, filters: [], timeAxis: query.timeAxis } }
+    return { origin, target, fields, query: { id: query.id, datasourceId: query.datasourceId, fields: names } }
 }
 
 export function automaticTransformInputs(projection: ReturnType<typeof transformProjection>, target: string,

@@ -22,7 +22,7 @@ export const databaseApi = {
         const table = { id: "preview", title, type: "table" as const, queryId: query.id }
         return readWorkspaceRows({
             scope: { kind: "draft" },
-            document: { version: 2, title, description: "", components: [table], queries: [{ ...query, limit: 10, offset: 0 }] },
+            document: { version: 3, title, description: "", components: [table], queries: [{ ...query, limit: 10, offset: 0 }] },
         }, table.id, {})
     },
     grant: (body: Pick<GrantInput, "datasourceId" | "table">) => api("/database/grant", { method: "POST", body, response: permission }),

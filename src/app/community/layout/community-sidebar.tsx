@@ -1,6 +1,6 @@
 import type { WorkspaceSummary } from "@shared/schemas/workspace-summary"
 import type { CommunitySection } from "../navigation"
-import { Database, LayoutGrid, LogOut, Settings, ShieldCheck, Table2 } from "lucide-react"
+import { Database, LayoutGrid, ListTree, LogOut, Settings, ShieldCheck, Table2 } from "lucide-react"
 import { useState } from "react"
 import { InstanceActivity } from "./instance-activity"
 import { BrandGlyph } from "@/components/layout/brand-glyph"
@@ -54,6 +54,11 @@ export function CommunitySidebar({ section, selection, workspaces, workspacesLoa
             <SidebarMenuItem>
               <SidebarMenuButton tooltip="模型服务" aria-label="模型服务" isActive={section === "settings"} onClick={() => sectionClick("settings")}>
                 <Settings aria-hidden="true" /><span>模型服务</span>
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+            <SidebarMenuItem>
+              <SidebarMenuButton tooltip="AI 执行日志" aria-label="AI 执行日志" isActive={section === "ai-logs"} onClick={() => sectionClick("ai-logs")}>
+                <ListTree aria-hidden="true" /><span>AI 执行日志</span>
               </SidebarMenuButton>
             </SidebarMenuItem>
           </SidebarMenu>

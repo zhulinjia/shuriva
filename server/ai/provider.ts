@@ -1,6 +1,7 @@
 import { modelDecision } from "./model-decision.js"
 import { createModelRequest, type UsageObserver } from "./model-transport.js"
 import { providerRequest, type SourceTool } from "./provider-options.js"
+import { batchMode } from "./decision-capabilities.js"
 import type { ModelPolicy } from "./model-policy.js"
 import {
     APICallError, generateText, NoObjectGeneratedError, NoOutputGeneratedError, Output,
@@ -10,7 +11,7 @@ import type { AiConnectionResult } from "../../shared/schemas/ai-settings.js"
 import { ServiceError } from "../errors.js"
 import { aiFailure, cancellationFailure } from "./failure.js"
 import { rejectedInput } from "./validation-feedback.js"
-import { CONNECTION_TEST_SYSTEM_PROMPT, SOURCE_DESCRIPTIONS_PROMPT, SOURCE_DICTIONARY_PROMPT, WORKSPACE_SYSTEM_PROMPT } from "./prompt.js"
+import { CONNECTION_TEST_SYSTEM_PROMPT, SOURCE_DESCRIPTIONS_PROMPT, SOURCE_DICTIONARY_PROMPT, workspacePrompt } from "./prompt.js"
 import { generatedDictionarySchema, type DictionaryGenerator } from "./schemas/source-dictionary.js"
 import { generatedDescriptionsSchema, type DescriptionGenerator } from "./schemas/source-descriptions.js"
 import type { AiConfig } from "./schemas/configuration.js"
@@ -61,13 +62,22 @@ function classifyProviderFailure(error: unknown, signal: AbortSignal, decision =
 
 // One outbound request. Tool execution, correction and re-planning belong to
 // the task engine, even when the SDK rejects an invalid response envelope.
-async function sendDecision(config: AiConfig, system: string, context: unknown,
+async function sendDecision(config: AiConfig, override: string | undefined, context: unknown,
     options: WorkspaceModelOptions, policy?: ModelPolicy, dedicated?: SourceTool) {
     const { signal, beforeSend, onDispatch, onTokens } = options
-    const { protocol, maxOutputTokens, generation } = providerRequest(config.provider, dedicated ?? "workspace", options.maxOutputTokens)
-    const decision = await modelDecision(context, options, protocol)
+    const parallel = options.finishMode === "normal"
+        ? options.allowBatch && Object.keys(options.tools).some(name => batchMode(name) !== "single")
+        : !options.finishMode && options.allowBatch
+    const { protocol, maxOutputTokens, generation, allowBatch } = providerRequest(config.provider, dedicated ?? "workspace",
+        options.maxOutputTokens, parallel)
+    const decision = await modelDecision(context, { ...options, allowBatch }, protocol)
+    const system = override ?? workspacePrompt(context, options.tools, {
+        ...decision.scope, allowBatch, allowStage: options.allowStage, finishMode: options.finishMode,
+    })
     const { settleUsage, ...transport } = createModelRequest(config, {
         policy, maxOutputTokens, beforeSend, onDispatch, onUsage: onTokens, catalogBytes: decision.catalogBytes,
+        toolCatalog: decision.toolCatalog,
+        published: options.onPresentation && (tools => options.onPresentation!({ protocol, system, prompt: decision.prompt, tools })),
     })
     const request = {
         ...transport, ...generation, system, prompt: decision.prompt, abortSignal: signal,
@@ -97,14 +107,10 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
     readonly #config: AiConfig
     readonly modelId: string
 
-    constructor(config: AiConfig, private readonly prompt = WORKSPACE_SYSTEM_PROMPT, private readonly onUsage?: UsageObserver,
+    constructor(config: AiConfig, private readonly prompt?: string, private readonly onUsage?: UsageObserver,
         private readonly policy?: ModelPolicy) {
         this.#config = config
         this.modelId = config.model
-    }
-
-    planEdit(context: unknown, options: WorkspaceModelOptions) {
-        return this.send(context, options, options.allowFinish ?? false)
     }
 
     request(context: unknown, options: WorkspaceModelOptions) {
@@ -113,7 +119,7 @@ export class ConfiguredWorkspaceModel implements WorkspaceModel {
 
     private send(context: unknown, options: WorkspaceModelOptions, allowFinish: boolean) {
         return sendDecision(this.#config, options.systemPrompt ?? this.prompt, context, {
-            ...options, allowFinish, allowBatch: options.allowBatch ?? allowFinish,
+            ...options, allowFinish, allowBatch: options.allowBatch ?? (allowFinish && options.finishMode === "normal"),
             onTokens: usage => { this.onUsage?.(usage); options.onTokens?.(usage) },
         }, this.policy)
     }

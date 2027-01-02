@@ -19,7 +19,7 @@ const control = { operator: "eq", valueType: "text", field: "status", label: "�
 function bind(columns: string, fields: string[], local = true) {
     const query = nativeQuery(randomUUID(), "SELECT " + columns + " FROM items", "items", fields, { inputs: ["status"] })
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "展示", queries: [query],
+        version: 3, title: "展示", queries: [query],
         components: [{
             id: "list", type: "table", queryId: query.id, title: "列表",
             ...(local && { controls: [{ ...control, id: "local" }] }),

@@ -16,7 +16,7 @@ export default async function fieldInspection(page, origin) {
     await post("/api/auth/login", { username: "admin", password: "shuriva" })
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const workspace = await post("/api/workspaces", {
-        version: 2, title: "订单管理",
+        version: 3, title: "订单管理",
         queries: [{ id: "q", operation: { id: "data.query", version: 2 }, datasourceId: source.id, table: "orders",
             fields: ["id", "reference", "status"], sql: "SELECT id, reference, status FROM orders ORDER BY id", identity: "id" }],
         components: [

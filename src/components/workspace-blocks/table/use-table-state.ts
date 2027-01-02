@@ -26,24 +26,24 @@ export function useTableState(localControls: WorkspaceControl[], pageFilters: Co
     }
 
     return {
-        localControls, local, options, apply, warning, activeView, fixedCount,
+        localControls, local, options, apply, warning, activeView, fixedCount, applied: fixedCount,
         selectView(view?: TableView) {
             setWarning("")
             onQuery({ ...current, viewName: view?.name, options: view?.options })
         },
         params: { controls: { ...pageFilters, ...local }, offset, orderBy: single, ...(table && { table }) },
         onPage,
-        onSort(order: NonNullable<WorkspaceQuery["orderBy"]>, additive = false) {
-            const previous = sorts ?? (initialOrder ? [initialOrder] : [])
+        onSort(order: NonNullable<WorkspaceQuery["orderBy"]>, additive = false, defaults?: TableQueryParams["sorts"]) {
+            const previous = sorts ?? defaults ?? (initialOrder ? [initialOrder] : [])
             const present = previous.some((item) => item.field === order.field)
-            if (additive && !present && previous.length >= 5) {
+            if (additive && previous.length + Number(!present) > 5) {
                 setWarning("最多按 5 列排序，请先恢复默认排序。")
                 return
             }
             const next = present ? previous.map((item) => item.field === order.field ? order : item) : [...previous, order]
             apply({ ...rest, sorts: additive ? next : [order] })
         },
-        onApply(values: Controls) {
+        onApply(values: Controls): string | void {
             onQuery({ ...current, local: retainControlValues(local, values) })
         },
     }

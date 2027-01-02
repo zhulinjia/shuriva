@@ -1,10 +1,10 @@
 import { queryOperation } from "../../shared/schemas/workspace-query.js"
-import { fixtureAccess } from "../fixtures/assistant-input.js"
+import { fixtureAccess, proposalDocument } from "../fixtures/assistant-input.js"
 import { strict as assert } from "node:assert"
 import { test } from "node:test"
 import Database from "better-sqlite3"
 import { ConfiguredWorkspaceModel } from "../../server/ai/provider.js"
-import { assertClarification, assertDraft, assistantInput, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, assistantInput, turnOptions, unavailableExplanation } from "../fixtures/assistant-input.js"
 import { WorkspaceAssistant, type TurnOptions } from "../../server/ai/service.js"
 import { createApplication } from "../../server/application.js"
 import { ServiceError } from "../../server/errors.js"
@@ -71,14 +71,17 @@ function editAssistant(
     dataset?: { sourceId: string; tableName: string },
 ) {
     const assistant = new WorkspaceAssistant(sources, () => ({
-        request: async (context) => {
+        request: async (context, options) => {
+            if (options.finishMode === "explanation") return unavailableExplanation(context, options)
             const current = result(context, "describe_workspace")
             if (!current) return { kind: "call", tool: "describe_workspace", args: {} }
             if (dataset && !result(context, "describe_dataset")) return { kind: "call", tool: "describe_dataset", args: dataset }
             const accepted = result(context, "propose_workspace")
             if (accepted) return { kind: "finish", blocks: [{ kind: "draft", ref: accepted.ref }] }
-            const mode = task.targetComponentId ? "count" : "replace"
-            return { kind: "call", tool: "propose_workspace", args: { mode, candidate: candidate(current.data) } }
+            const content = candidate(current.data) as object
+            return { kind: "call", tool: "propose_workspace", args: task.targetComponentId
+                ? { operations: [{ type: "component.update", componentId: task.targetComponentId, changes: content }] }
+                : { replace: proposalDocument(content) } }
         },
     }))
     return assistant
@@ -99,7 +102,7 @@ async function runTurn(
 test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draft bindings before final validation", async (t) => {
     const { sales, services, assistant } = await scopedSources(t)
     const current = workspaceDocumentSchema.parse({
-        version: 2,
+        version: 3,
         title: "销售记录",
         queries: [{
             id: "orders",
@@ -124,15 +127,13 @@ test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draf
         const body = JSON.parse(String(init?.body)) as ModelRequest
         const user = JSON.parse(body.messages.find(({ role }) => role === "user")!.content)
         requests.push(body)
-        if (user.purpose === "edit_plan") {
+        if (!user.results?.length && !user.validation) {
             assert.deepEqual(body.tools?.map((t) => t.function.name).sort(), [
-                "describe_dataset", "describe_workspace", "finish_turn", "list_datasets",
-                "list_workspace_capabilities", "plan_workspace", "propose_sql",
-                "propose_workspace", "replan", "update_task_progress", "validate_query",
+                "check_workspace", "describe_dataset", "describe_workspace", "finish_turn", "list_datasets",
+                "list_workspace_capabilities", "propose_sql",
+                "propose_workspace", "update_task_progress", "validate_query",
             ])
             assert.deepEqual(user.components, [{ id: "orders", type: "table", title: "订单" }])
-            return nativeReply(body, toolCall(0, "plan_workspace", { delivery: { goal: "edit", requirements: [{ requirement: "修改记录标题" }] },
-                actions: [{ kind: "workspace", aspect: "title" }] }))
         }
         if (invalid === "source" && user.validation?.[0]?.reason) {
             assert.ok(!JSON.stringify(user).includes(services.id))
@@ -155,7 +156,7 @@ test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draf
             title: "已审核的销售记录",
             queries: invalid === "field" ? [{id:"orders",datasourceId:sales.id,sql:"SELECT warehouse_note FROM sales_orders"}] : [{id:"orders"}],
         }
-        return nativeReply(body, toolCall(5, "propose_workspace", { mode: "replace", candidate }))
+        return nativeReply(body, toolCall(5, "propose_workspace", { replace: proposalDocument(candidate) }))
     })
     const observed: string[] = []
     const run = () => runTurn(assistant, {
@@ -173,12 +174,12 @@ test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draf
         "describe_workspace:ok",
         "propose_workspace:ok",
     ])
-    assert.equal(requests.length, 6)
-    const initialContext = JSON.parse(requests[1]!.messages.find(({ role }) => role === "user")!.content)
+    assert.equal(requests.length, 5)
+    const initialContext = JSON.parse(requests[0]!.messages.find(({ role }) => role === "user")!.content)
     assert.ok(initialContext.sources.every((source: object) => !("tables" in source)))
     assert.deepEqual(initialContext.results, [])
-    assert.ok(JSON.stringify(requests[3]!.messages).includes("reference_code"))
-    const afterDiscovery = requests[4]!
+    assert.ok(JSON.stringify(requests[2]!.messages).includes("reference_code"))
+    const afterDiscovery = requests[3]!
     const proposal = afterDiscovery.tools?.find(tool => tool.function.name === "propose_workspace")
     assert.ok(proposal?.function.description.includes("operations"))
     const context = JSON.parse(afterDiscovery.messages.find(({ role }) => role === "user")!.content)
@@ -188,11 +189,11 @@ test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draf
     invalid = "source"
     assertClarification(await run())
     assert.equal(observed.at(-1), "describe_dataset:scope_restricted")
-    assert.equal(requests.length, 10)
+    assert.equal(requests.length, 8)
     invalid = "field"
     assertClarification(await run())
     assert.equal(observed.at(-1), "propose_workspace:invalid_draft")
-    assert.equal(requests.length, 17)
+    assert.equal(requests.length, 14)
     const rejected = "SELECT warehouse_note FROM sales_orders"
     for (const [index, body] of requests.entries()) {
         const { submitted, ...context } = JSON.parse(body.messages.find(m => m.role === "user")!.content)
@@ -209,7 +210,7 @@ test("OpenAI toolbox uses authorized metadata on demand and rejects invalid draf
 test("OpenAI toolbox bounds unknown tool calls and preserves the previously saved document", async (t) => {
     const { workspaces, sales, assistant } = await scopedSources(t)
     const saved = await workspaces.create(workspaceDocumentSchema.parse({
-        version: 2,
+        version: 3,
         title: "已保存的订单",
         queries: [{ operation: queryOperation, id: "orders", datasourceId: sales.id, table: "sales_orders", fields: ["reference_code"],sql:"SELECT reference_code FROM sales_orders" }],
         components: [{ id: "orders", type: "table", title: "订单", queryId: "orders" }],
@@ -217,20 +218,15 @@ test("OpenAI toolbox bounds unknown tool calls and preserves the previously save
     const requests: string[] = []
     t.mock.method(globalThis, "fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
         const body = JSON.parse(String(init?.body)) as ModelRequest
-        const planning = requests.length === 0
         if (JSON.parse(body.messages[1]!.content).purpose === "explain_failure") {
             requests.push("explain")
             assert.deepEqual(body.tools?.map(tool => tool.function.name), ["finish_turn"])
             assert.doesNotMatch(body.messages[1]!.content, /unregistered_tool|sales_orders|reference_code/)
             return nativeReply(body, toolCall(2, "unregistered_tool", {}))
         }
-        // Planning remains available after the first decision. The model
-        // deliberately changes course and submits an unregistered call.
-        assert.ok(body.tools?.some(tool => tool.function.name === "plan_workspace"))
+        assert.ok(body.tools?.some(tool => tool.function.name === "propose_workspace"))
         assert.ok(!body.tools?.some(tool => tool.function.name === "unregistered_tool"))
-        requests.push(planning ? "plan" : "edit")
-        if (planning) return nativeReply(body, toolCall(0, "plan_workspace", { delivery: { goal: "edit", requirements: [{ requirement: "修改订单记录表标题" }] },
-            actions: [{ kind: "workspace", aspect: "title" }] }))
+        requests.push("edit")
         return nativeReply(body, toolCall(1, "unregistered_tool", {}))
     })
     assertClarification(await runTurn(assistant, {
@@ -239,22 +235,19 @@ test("OpenAI toolbox bounds unknown tool calls and preserves the previously save
             current: saved.document,
         }))
 
-    assert.deepEqual(requests, ["plan", "edit", "edit", "edit", "explain"])
+    assert.deepEqual(requests, ["edit", "edit", "edit", "explain"])
     assert.deepEqual(workspaces.requireWorkspace(saved.id), saved)
 })
 
 test("a batch of identical metadata reads executes once and subsequent duplicates stall", async (t) => {
     const { sales, assistant } = await scopedSources(t)
     const observed: string[] = []
-    let first = true
     let lastBody = ""
     const fetch = t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
         lastBody = String(init.body)
-        const delivery = first ? { goal: "answer", requirements: [{ requirement: "查看订单数据集" }] } : undefined
-        first = false
         return completion({
             content: null,
-            tool_calls: Array.from({ length: 12 }, (_, index) => toolCall(index, "list_datasets", { delivery })),
+            tool_calls: Array.from({ length: 12 }, (_, index) => toolCall(index, "list_datasets", {})),
         }, "tool_calls")
     })
     const [evidence, ...remaining] = await runTurn(assistant, { instruction: "查看订单数据集", datasourceIds: [sales.id] }, {
@@ -264,7 +257,7 @@ test("a batch of identical metadata reads executes once and subsequent duplicate
     assert.equal(assertClarification(remaining).blocked, "repeat_read")
 
     assert.deepEqual(observed, ["ok"])
-    assert.equal(fetch.mock.callCount(), 4)
+    assert.equal(fetch.mock.callCount(), 5)
     const body = JSON.parse(lastBody)
     const prompt = JSON.parse(body.messages[1].content)
     assert.partialDeepStrictEqual(prompt, { purpose: "explain_failure", stopped: "repeat_read" })
@@ -279,9 +272,9 @@ test("a date range draft starts unfiltered and rejects new placeholders and dupl
         datasourceId: services.id,
         sql:"SELECT subscription_code, expires_on FROM subscriptions",
     }
-    const range = { id: "window", label: "到期日期", field: "expires_on", operator: "range", valueType: "date" } as const
+    const range = { id: "window", label: "到期日期", field: "expires_on", operator: "range" } as const
     const component = { id: "results", type: "table", title: "订阅", queryId: query.id, controls: [range] }
-    const draft = { version: 2, title: "订阅到期表", queries: [query], components: [component] }
+    const draft = { version: 3, title: "订阅到期表", queries: [query], components: [component] }
     const invalidPlaceholder = {
         ...draft,
         queries: [{ ...query, filters: [{ field: "expires_on", operator: "gte", value: "{{start_date}}" }] }],
@@ -295,19 +288,23 @@ test("a date range draft starts unfiltered and rejects new placeholders and dupl
         components: [{ ...component, controls: [{ ...range, valueType: "integer" }] }],
     }
     let candidate: unknown = draft
+    const explanations: ModelRequest[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
         const body = JSON.parse(String(init.body)) as ModelRequest
         const context = JSON.parse(body.messages.find((message) => message.role === "user")!.content)
+        if (context.purpose === "explain_failure") {
+            explanations.push(body)
+            return completion({ content: null }, "stop")
+        }
         if (!result(context, "describe_dataset")) {
-            return nativeReply(body, toolCall(1, "describe_dataset", { sourceId: services.id, tableName: "subscriptions",
-                delivery: { goal: "create", requirements: [{ requirement: "创建订阅列表" }] } }))
+            return nativeReply(body, toolCall(1, "describe_dataset", { sourceId: services.id, tableName: "subscriptions" }))
         }
         if (!result(context, "list_workspace_capabilities")) {
             return nativeReply(body, toolCall(2, "list_workspace_capabilities", { category: "component" }))
         }
         const accepted = result(context, "propose_workspace")
         if (accepted) return nativeReply(body, toolCall(4, "finish_turn", { blocks: [{ kind: "draft", ref: accepted.ref }] }))
-        return nativeReply(body, toolCall(3, "propose_workspace", { mode: "create", candidate }))
+        return nativeReply(body, toolCall(3, "propose_workspace", { create: proposalDocument(candidate as object) }))
     })
     const generate = (diagnostics: unknown[]) => runTurn(assistant, {
         instruction: "显示订阅编号和到期日期，用户可自行选择起止日期。",
@@ -323,10 +320,16 @@ test("a date range draft starts unfiltered and rejects new placeholders and dupl
         assert.deepEqual(diagnostics[0], issue)
     }
     candidate = invalidControlType
-    const [corrected] = assertDraft(await generate([])).components
-    assert.ok(corrected?.type === "table" && corrected.controls?.[0]?.valueType === "date")
+    assertClarification(await generate([]))
+    assert.ok(explanations.length)
+    for (const request of explanations) {
+        assert.deepEqual(request.tools?.map(tool => tool.function.name), ["finish_turn"])
+        assert.doesNotMatch(request.messages.find(message => message.role === "user")!.content, /SELECT |"results":|"queries":/)
+    }
     candidate = draft
     const valid = assertDraft(await generate([]))
+    const [bound] = valid.components
+    assert.ok(bound?.type === "table" && bound.controls?.[0]?.valueType === "date")
     const initialRows = await executeWorkspaceComponent(sources, valid, component.id)
     assert.deepEqual(initialRows.map((row) => row.subscription_code).sort(), ["SUB-0", "SUB-1", "SUB-2", "SUB-3"])
     const filteredRows = await executeWorkspaceComponent(sources, valid, component.id, {
@@ -338,7 +341,7 @@ test("a date range draft starts unfiltered and rejects new placeholders and dupl
 test("editing a saved draft exposes its authorized SQL parameters and preserves existing controls", async (t) => {
     const { services, assistant } = await scopedSources(t)
     const current = workspaceDocumentSchema.parse({
-        version: 2,
+        version: 3,
         title: "订阅表",
         queries: [{
             id: "subscriptions",
@@ -361,14 +364,12 @@ test("editing a saved draft exposes its authorized SQL parameters and preserves 
         assert.match(String(init?.body), /2025-10-20/)
         const body = JSON.parse(String(init?.body)) as ModelRequest
         const context = JSON.parse(body.messages.find(({ role }) => role === "user")!.content)
-        if (context.purpose === "edit_plan") return nativeReply(body, toolCall(0, "plan_workspace", {
-            delivery: { goal: "edit", requirements: [{ requirement: "修改订阅表标题" }] }, actions: [{ kind: "workspace", aspect: "title" }] }))
         const prior = result(context, "describe_workspace")
         if (!prior) return nativeReply(body, toolCall(1, "describe_workspace", {}))
         const accepted = result(context, "propose_workspace")
         if (accepted) return nativeReply(body, toolCall(3, "finish_turn", { blocks: [{ kind: "draft", ref: accepted.ref }] }))
         const renamed = { ...(prior.data as typeof current), title: "新订阅表", queries:[{id:"subscriptions"}] }
-        return nativeReply(body, toolCall(2, "propose_workspace", { mode: "replace", candidate: renamed }))
+        return nativeReply(body, toolCall(2, "propose_workspace", { replace: proposalDocument(renamed) }))
     })
 
     const updated = assertDraft(await runTurn(assistant, {
@@ -389,7 +390,7 @@ test("narrowing AI visibility between model requests stops the next outbound req
             access: fixtureAccess({ sales_orders: ["reference_code"] }),
         })
         return completion({ content: null, tool_calls: [
-            toolCall(1, "describe_dataset", { sourceId: sales.id, tableName: "sales_orders", delivery: { goal: "create", requirements: [{ requirement: "查看订单" }] } }),
+            toolCall(1, "describe_dataset", { sourceId: sales.id, tableName: "sales_orders" }),
         ] }, "tool_calls")
     })
 
@@ -403,16 +404,14 @@ test("narrowing AI visibility between model requests stops the next outbound req
 test("removing a selected source before the model completes rejects its draft", async (t) => {
     const { sources, sales, assistant } = await scopedSources(t)
     const draft = {
-        version: 2,
+        version: 3,
         title: "订单记录",
         queries: [{ operation: queryOperation, id: "orders", datasourceId: sales.id, table: "sales_orders", fields: ["reference_code"],sql:"SELECT reference_code FROM sales_orders" }],
         components: [{ id: "orders", type: "table", title: "订单", queryId: "orders" }],
     }
     const fetch = t.mock.method(globalThis, "fetch", async () => {
         await sources.remove(sales.id)
-        return completion({ content: null, tool_calls: [toolCall(1, "propose_workspace", {
-            delivery: { goal: "create", requirements: [{ requirement: "查看订单" }] }, mode: "create", candidate: draft,
-        })] }, "tool_calls")
+        return completion({ content: null, tool_calls: [toolCall(1, "propose_workspace", { create: proposalDocument(draft) })] }, "tool_calls")
     })
 
     await assert.rejects(
@@ -427,7 +426,7 @@ test("targeted count edits preflight the same bounded patch that is applied on f
     const pageFilters = [{ id: "code", label: "订单号", field: "reference_code", operator: "eq", valueType: "text",
         defaultValue: "private-default" }]
     const current = workspaceDocumentSchema.parse({
-        version: 2, title: "其他页面的标题",
+        version: 3, title: "其他页面的标题",
         queries: [{
             id: "orders", datasourceId: sales.id, operation: queryOperation, table: "sales_orders", fields: ["fulfillment_state"],
             sql:"SELECT fulfillment_state FROM sales_orders WHERE fulfillment_state <> :state", parameters:{state:"private-query-filter"}, inputs:["reference_code"],
@@ -454,12 +453,10 @@ test("targeted count edits preflight the same bounded patch that is applied on f
         assert.match(JSON.stringify(context), /private-query-filter/)
         assert.doesNotMatch(JSON.stringify(context), /private-(?:card|other|default)|其他页面的标题|其他组件的标题|其他卡|warehouse_note/)
         const prior = result(context, "describe_workspace")
-        if (!prior) return nativeReply(body, toolCall(1, "describe_workspace", {
-            delivery: { goal: "edit", requirements: [{ requirement: input.instruction }] },
-        }))
+        if (!prior) return nativeReply(body, toolCall(1, "describe_workspace", {}))
         const accepted = result(context, "propose_workspace")
         if (accepted) return nativeReply(body, toolCall(3, "finish_turn", { blocks: [{ kind: "draft", ref: accepted.ref }] }))
-        return nativeReply(body, toolCall(2, "propose_workspace", { mode: "count", candidate: patch }))
+        return nativeReply(body, toolCall(2, "propose_workspace", { operations:[{ type: "component.update", componentId: "alert", changes: patch }] }))
     })
     const draft = assertDraft(await runTurn(assistant, input, { onToolEvent: ({ code }) => events.push(code) }))
     assert.deepEqual(events, ["ok", "ok"])
@@ -493,7 +490,7 @@ test("whole-workspace editing keeps protected filter values bound to their own c
     const { sources, sales } = await scopedSources(t)
     const filter = (value: string) => ({ field: "fulfillment_state", operator: "eq", value })
     const current = workspaceDocumentSchema.parse({
-        version: 2, title: "统计",
+        version: 3, title: "统计",
         queries: [{ operation: queryOperation, id: "q", datasourceId: sales.id, table: "sales_orders", fields: ["fulfillment_state"], sql:"SELECT fulfillment_state FROM sales_orders WHERE fulfillment_state = :state", parameters:{state:"private-query"} }],
         components: ["first", "second"].map((id) => ({
             id, type: "count", title: id, queryId: "q", filters: [filter("private-" + id)],
@@ -531,7 +528,7 @@ test("AI count conditions check value types independently of the instruction and
         ] }],
     })
     const current = workspaceDocumentSchema.parse({
-        version: 2, title: "付款", queries: [{ operation: queryOperation, id: "q", datasourceId: source.id, table: "payments", fields: ["label"],sql:"SELECT label FROM payments",inputs:["code","settled","documented_code","documented_flag"] }],
+        version: 3, title: "付款", queries: [{ operation: queryOperation, id: "q", datasourceId: source.id, table: "payments", fields: ["label"],sql:"SELECT label FROM payments",inputs:["code","settled","documented_code","documented_flag"] }],
         components: [{ type: "count", id: "count", title: "数量", queryId: "q" }],
     })
     const run = (field: string, value: string | number | boolean | null, instruction: string, targeted = true, operator = "eq") => {
@@ -588,7 +585,7 @@ test("all toolbox references execute and the count requires both page filter rec
     const table = { type: "table", title: "订单", id: "table", queryId: "q" }
     const card = { type: "count", title: "笔数", id: "count", queryId: "q", display: { type: "threshold-alert", props: { threshold: 2 } } }
     const draft = {
-        version: 2, title: "订单", queries: [{ operation: queryOperation, id: "q", datasourceId: scenario.input.datasourceIds[0], table: "sales_orders",
+        version: 3, title: "订单", queries: [{ operation: queryOperation, id: "q", datasourceId: scenario.input.datasourceIds[0], table: "sales_orders",
             fields: ["reference_code", "fulfillment_state", "placed_day"], sql:"SELECT reference_code, fulfillment_state, placed_day FROM sales_orders" }],
     }
     await scenario.verify(workspaceDocumentSchema.parse({

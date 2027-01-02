@@ -28,7 +28,7 @@ const sources = {
 
 test("a native projection preserves the exact date expression, alias and declared time axis", async () => {
     const doc = await scriptedDraft(sources, { instruction: "按周", datasourceIds: [id] }, "create", () => ({
-        version: 2, title: "趋势", queries: [timeline], components: [line],
+        version: 3, title: "趋势", queries: [timeline], components: [line],
     }), table)
     assert.equal(doc.queries[0]?.sql, timeline.sql)
     assert.deepEqual(doc.queries[0]?.timeAxis, timeline.timeAxis)
@@ -38,25 +38,19 @@ test("a native projection preserves the exact date expression, alias and declare
 test("a title never injects a grouping, date expression or a missing time axis", async () => {
     const sql = "SELECT started AS day, seq AS events FROM activity"
     const doc = await scriptedDraft(sources, { instruction: "合计每天的数量", datasourceIds: [id] }, "create", () => ({
-        version: 2, title: "按天汇总", queries: [{ id: timeline.id, datasourceId: id, sql }], components: [line],
+        version: 3, title: "按天汇总", queries: [{ id: timeline.id, datasourceId: id, sql }], components: [line],
     }), table)
     assert.equal(doc.queries[0]?.sql, sql)
     assert.equal(doc.queries[0]?.timeAxis, undefined)
 })
 
 async function addChart(fixed = false, settings = {}, chartSettings = {}, shared = false) {
-    const original = workspaceDocumentSchema.parse({ version: 2, title: "流水",
+    const original = workspaceDocumentSchema.parse({ version: 3, title: "流水",
         queries: [{ id: "list", datasourceId: id, table, fields: ["seq", "started"], operation: queryOperation, inputs: ["region"],
             sql: "SELECT seq, started FROM activity" + (fixed ? " WHERE region = :private" : "") + " ORDER BY started DESC",
             ...fixed && { parameters: { private: "sql-region-value" } } }],
         components: [{ type: "table", id: "original", queryId: "list", title: "流水", ...settings }] })
-    const plan = { actions: [{ kind: "addView" as const, targetId: "original", position: "before" as const, chartType: "line" as const }] }
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), /private-constant|2025-04-(11|23)/)
-            if (fixed) assert.match(JSON.stringify(input), /sql-region-value/)
-            return toolCall("plan_workspace", plan)
-        },
         async request(input) {
             assert.doesNotMatch(JSON.stringify(input), /private-constant|2025-04-(11|23)/)
             if (fixed) assert.match(JSON.stringify(input), /sql-region-value/)
@@ -64,10 +58,10 @@ async function addChart(fixed = false, settings = {}, chartSettings = {}, shared
             if (!results.length) return toolCall("describe_workspace", {})
             if (results.length === 1) return toolCall("describe_dataset", {sourceId:id,tableName:table})
             if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
-            return toolCall("propose_workspace", { mode: "operations", candidate: { placement: "start", operations: [
+            return toolCall("propose_workspace", { placement: "start", operations: [
                 ...shared ? [] : [{ type: "query.add", query: timeline }],
-                { type: "component.add", component: { ...line, ...shared && { queryId: "list", xField: "started", yField: "seq" }, ...chartSettings } },
-            ] } })
+                { type: "component.add", deriveFrom:"original", component: { ...line, ...shared && { queryId: "list", xField: "started", yField: "seq" }, ...chartSettings } },
+            ] })
         },
     }))
     const [reply] = await assistant.turn(assistantInput({ current: original, datasourceIds: [id],
@@ -82,13 +76,14 @@ test("a new view receives the original SQL definition without automatically inhe
     assert.deepEqual(reply.document.queries.find(q => q.id === "list"), original.queries[0])
     const control = { id: "area", label: "地区", field: "region", operator: "eq", valueType: "text" }
     const same = { pageFilters: [control] }
-    assert.equal((await addChart(false, same, same)).reply?.kind, "draft")
+    const intent = { pageFilters: [{ id: control.id, field: control.field, label: control.label, operator: control.operator }] }
+    assert.equal((await addChart(false, same, intent)).reply?.kind, "draft")
     for (const shared of [false, true]) {
         for (const key of ["controls", "pageFilters"]) {
             const result = await addChart(false, { [key]: [{ ...control, defaultValue: "private-constant" }] }, {}, shared)
             assert.equal(result.reply?.kind, "question")
         }
-        assert.equal((await addChart(false, {}, { pageFilters: [control] }, shared)).reply?.kind, "question")
+        assert.equal((await addChart(false, {}, intent, shared)).reply?.kind, "question")
     }
 })
 

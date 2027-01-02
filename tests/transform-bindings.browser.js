@@ -6,7 +6,7 @@ async function independentTrial(page, origin, datasourceId) {
     const base = { datasourceId, table: "records", operation: { id: "data.query", version: 2 } }
     const created = await page.request.post(origin + "/api/workspaces", {
         headers: { ...headers, origin }, data: {
-            title: "独立显示", version: 2,
+            title: "独立显示", version: 3,
             queries: [
                 { ...base, id: "rows", fields: ["id", "status", "name"], identity: "id", sql: "SELECT id, status, name FROM records" },
                 { ...base, id: "counts", fields: ["status", "n"], sql: "SELECT status, COUNT(id) AS n FROM records GROUP BY status ORDER BY n DESC",
@@ -36,6 +36,18 @@ async function independentTrial(page, origin, datasourceId) {
     await edit.write(edit.activate)
     await by(table, "cell", "new-Alpha").waitFor()
     await by(table, "cell", "done-Beta").waitFor()
+    await by(table, "cell", "done-Beta").click({ button: "right" })
+    await by(page, "menuitem", "查看完整内容").waitFor()
+    assert.equal(await by(page, "menuitem", "仅显示此值").count(), 0)
+    assert.equal(await by(page, "menuitem", "排除此值").count(), 0)
+    await by(page, "menuitem", "查看完整内容").click()
+    const viewer = by(page, "dialog", "name")
+    assert.equal(await viewer.locator("pre").textContent(), "done-Beta")
+    await by(viewer, "button", "复制").click()
+    await viewer.getByText("已复制单元格").waitFor()
+    assert.equal(await page.evaluate(() => window.copies.at(-1)), "done-Beta")
+    await page.keyboard.press("Escape")
+    await viewer.waitFor({ state: "hidden" })
     await edit.unchanged()
 }
 
@@ -56,7 +68,7 @@ async function dynamicQuery(page, origin, datasourceId) {
     const titles = ["动态同一行", "动态当前结果"]
     const created = await page.request.post(origin + "/api/workspaces", {
         headers: { ...headers, origin }, data: {
-            title: "动态查询列", version: 2, queries: [query],
+            title: "动态查询列", version: 3, queries: [query],
             components: titles.map((title, i) => ({ id: "table" + i, type: "table", queryId: query.id, title })),
         },
     })

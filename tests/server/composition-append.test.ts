@@ -63,7 +63,7 @@ type Document = ReturnType<typeof workspaceDocumentSchema.parse>
 
 function workspace(dependents: object[], queries: object[] = []) {
     return workspaceDocumentSchema.parse({
-        version: 2, title: "订单管理", queries: [query, ...queries], components: [list, ...dependents],
+        version: 3, title: "订单管理", queries: [query, ...queries], components: [list, ...dependents],
     })
 }
 
@@ -71,14 +71,11 @@ async function run(current: Document, inspect: string | null = "orders", policy 
     const steps = [
         toolCall("describe_workspace", {}),
         ...(inspect ? [toolCall("describe_dataset", { sourceId: datasourceId, tableName: inspect })] : []),
-        toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: { operations: append } }),
+        toolCall("propose_workspace", { operations: append }),
     ]
     const assistant = new WorkspaceAssistant({ ...sources, describe: async () => ({ tables, warnings: [], preferences: policy }) }, () => ({
-        async planEdit(context) {
-            assert.doesNotMatch(JSON.stringify(context), /private-(?:page|control|count)|mappingFingerprint/)
-            return toolCall("plan_workspace", { actions: [{ kind: "update", targetId: list.id, aspect:"columns"}] })
-        },
         async request(context) {
+            assert.doesNotMatch(JSON.stringify(context), /private-(?:page|control|count)|mappingFingerprint/)
             const prompt = JSON.stringify(context)
             assert.doesNotMatch(prompt, /private-(?:page|control|count)|mappingFingerprint/)
             if (policy !== preferences) assert.doesNotMatch(prompt, /unitCost/)
@@ -92,7 +89,7 @@ async function run(current: Document, inspect: string | null = "orders", policy 
 async function verify(current: Document) {
     const snapshot = structuredClone(current)
     const [result] = await run(current)
-    assert.ok(result?.kind === "draft" && result.document.version === 2 && result.mode === "edit")
+    assert.ok(result?.kind === "draft" && result.document.version === 3 && result.mode === "edit")
     const after = result.document
     assert.deepEqual(current, snapshot)
     await validateWorkspaceForSave(sources, after, new ReadActionCatalog(), current)

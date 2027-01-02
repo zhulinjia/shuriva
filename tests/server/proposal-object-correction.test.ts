@@ -17,7 +17,7 @@ const path = (name: string, index: number) => ["candidate", "components", 0, nam
 const keep = (name: string, index: number) => ({ path: path(name, index), op: "keep_declared" })
 const patch = (...edits: object[]) => toolCall("repair_proposal", { revision: 1, edits })
 const contract = workspaceContract({ target: "new", componentOnly: false, partialEdit: false, standaloneOnly: false,
-    append: false, evidence: new Set(), apiSources: [], sqlSources: [{ id, tables: [] }] }).inputSchema
+    evidence: new Set(), sqlSources: [{ id, tables: [] }] }).inputSchema
 
 test("two control objects are fixed in one explicit decision, without a second proposal or an unsafe echo", async () => {
     const broken = readProposal(id, sql, [{ ...table, controls: [{ ...numbered, ...hidden }, { ...control, ...hidden }] }])
@@ -28,7 +28,7 @@ test("two control objects are fixed in one explicit decision, without a second p
     assert.partialDeepStrictEqual(doc.components[0], { ...table, controls: [numbered, control] })
     assert.equal(trial.prepared.length, 1)
     assert.equal(trial.requests.length, 3)
-    for (const name of ["repair_proposal", "replan", "describe_dataset", "propose_workspace"]) {
+    for (const name of ["repair_proposal", "describe_dataset", "propose_workspace"]) {
         assert.ok(trial.contracts[2]?.includes(name), name)
     }
     assert.partialDeepStrictEqual(trial.requests[2], {
@@ -61,8 +61,9 @@ test("a successful SQL preflight still allows choosing between a new proposal an
     const broken = readProposal(id, sql, [{ ...table, controls: [{ ...control, ...hidden }] }])
     const trial = scriptedReads(id, [inspect, toolCall("validate_query", { sourceId: id, sql }), broken, patch(keep("controls", 0))])
     assertDraft(await trial.run())
-    assert.match(JSON.stringify(trial.requests[2]), /用 propose_workspace 提交工作台/)
-    assert.match(JSON.stringify(trial.requests[3]), /用 propose_workspace 提交工作台/)
+    assert.match(JSON.stringify(trial.requests[2]), /预检.*尚未执行或交付/)
+    assert.match(JSON.stringify(trial.requests[3]), /当前问题见 validation/)
+    assert.doesNotMatch(JSON.stringify(trial.requests[3]), /尚未提交|用 propose_workspace 提交工作台/)
     assert.ok(trial.contracts[3]?.includes("propose_workspace"))
     assert.ok(trial.contracts[3]?.includes("repair_proposal"))
 })
@@ -70,10 +71,11 @@ test("a successful SQL preflight still allows choosing between a new proposal an
 test("the model can decline an object projection and replan when retained properties would lose intent", async () => {
     const broken = readProposal(id, sql, [{ ...table, controls: [{ ...numbered, ...hidden }] }])
     const rebuilt = readProposal(id, sql, [{ ...table, controls: [numbered, control] }])
-    const trial = scriptedReads(id, [inspect, broken, toolCall("replan", {}), rebuilt])
+    const trial = scriptedReads(id, [inspect, broken, rebuilt])
     const doc = assertDraft(await trial.run())
-    assert.ok(trial.contracts[3]?.includes("propose_workspace"))
-    assert.ok(!trial.contracts[3]?.includes("repair_proposal"))
+    assert.ok(trial.contracts[2]?.includes("propose_workspace"))
+    assert.ok(trial.contracts[2]?.includes("repair_proposal"))
+    assert.ok(!trial.contracts[2]?.includes("replan"))
     assert.partialDeepStrictEqual(doc.components[0], { controls: [numbered, control] })
     assert.equal(trial.prepared.length, 1)
 })
@@ -94,7 +96,7 @@ test("invalid nested SQL metadata and malformed envelopes never reflect arbitrar
     const query = { id: "q", datasourceId: id, sql, timeAxis: { field: "observed_at", as: "day", ...hidden } }
     const entry = { ...table, controls: [{ ...control, ...hidden }] }
     for (const args of [
-        { mode: "create", candidate: { version: 2, title: "明细", queries: [query], components: [entry] } },
+        { mode: "create", candidate: { version: 3, title: "明细", queries: [query], components: [entry] } },
         { mode: "operations", candidate: { operations: [{ type: "query.replace", query }] } },
         { mode: hidden, candidate: { queries: [{ ...query, limit: hidden }] } },
     ]) {
@@ -112,28 +114,41 @@ test("invalid nested SQL metadata and malformed envelopes never reflect arbitrar
     assert.equal(store.context()?.submitted, undefined)
 })
 
-test("replanning retains only the last filtered submission until cleared or replaced", () => {
+const stored = (controls:object[]) => ({ mode:"create",candidate:{version:3,title:"分析", queries:[{id:"q",datasourceId:id,sql}],components:[{...table, controls}]}})
+
+test("the active revision retains only the filtered submission until cleared or replaced", () => {
     const store = new ProposalStore()
-    const proposal = readProposal(id, sql, [{ ...table, controls: [{ ...control, ...hidden }] }])
-    for (const next of ["clear", "reject", "replan"]) {
-        store.reject({ kind: "call", tool: proposal.tool, args: { ...proposal.args } }, [])
+    const proposal = stored([{...control,...hidden}])
+    for (const next of ["clear", "reject"]) {
+        store.reject({ kind: "call", tool:"propose_workspace",args:proposal }, [])
         const submitted = store.context()?.submitted
         assert.ok(submitted)
-        store.replan()
-        assert.equal(store.active, undefined)
-        assert.equal(store.hasPrevious, true)
-        assert.deepEqual(store.context(), { submitted })
+        assert.ok(store.active)
         assert.doesNotMatch(JSON.stringify(store.context()), /privateExtra|unseen-token|anotherSecret|not-public/)
         if (next === "reject") store.reject({ kind: "call", tool: "propose_workspace", args: {} }, [])
-        else if (next === "clear") store.clear()
-        else store.replan()
-        assert.equal(store.hasPrevious, false)
+        else store.clear()
         assert.equal(store.context()?.submitted, undefined)
     }
 })
 
+test("component projection can discard a misplaced setting but cannot silently discard binding keys", async () => {
+    const root = { op: "keep_declared", path: ["candidate", "components", 0] }
+    const broken = readProposal(id, sql, [{ ...table, placeholder: "not-public" }])
+    const trial = scriptedReads(id, [inspect, broken, patch(root)])
+    assert.partialDeepStrictEqual(assertDraft(await trial.run()).components[0], table)
+    assert.doesNotMatch(JSON.stringify(trial.requests), /not-public/)
+    for (const key of ["sourceId", "destination", "actions", "script", "__proto__"]) {
+        const proposal = readProposal(id, sql, [{ ...table, [key]: "not-public" }])
+        const parsed = parseToolInput(contract, proposal.args)
+        assert.ok(!parsed.success)
+        const store = new ProposalStore()
+        store.reject({ kind: "call", tool: proposal.tool, args: { ...proposal.args } }, parsed.validation)
+        assert.throws(() => store.apply({ revision: 1, edits: [root] }))
+    }
+})
+
 test("object correction cannot replace valid values, touch siblings or use a stale or repeated path", () => {
-    const proposal = readProposal(id, sql, [{ ...table, controls: [{ ...control, ...hidden }, numbered] }])
+    const proposal = { tool:"propose_workspace",args:stored([{...control,...hidden}, numbered]) }
     const original = structuredClone(proposal)
     const parsed = parseToolInput(contract, proposal.args)
     assert.ok(!parsed.success)
@@ -149,7 +164,7 @@ test("object correction cannot replace valid values, touch siblings or use a sta
     }
     assert.throws(() => store.apply({ revision: 2, edits: [valid] }))
     const fixed = store.apply({ revision: 1, edits: [valid] })
-    assert.deepEqual(fixed.args, readProposal(id, sql, [{ ...table, controls: [control, numbered] }]).args)
+    assert.deepEqual(fixed.args, stored([control,numbered]))
     assert.deepEqual(proposal, original)
     store.reject({ kind: "call", tool: proposal.tool, args: { ...proposal.args } }, parsed.validation)
     assert.throws(() => store.apply({ revision: 1, edits: [valid] }))

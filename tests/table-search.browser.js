@@ -14,7 +14,7 @@ export default async function tableSearch(page, origin) {
     const saved = await page.request.post(origin + "/api/workspaces", {
         headers,
         data: {
-            version: 2, title: "筛选验收",
+            version: 3, title: "筛选验收",
             queries: [{
                 id: "records",
                 datasourceId: source.id,
@@ -144,6 +144,12 @@ export default async function tableSearch(page, origin) {
     assert.equal(reads.at(-1).table.pageSize, 10)
     const sorted = (predicate) => page.waitForResponse((response) => response.url().endsWith("/" + id + "/query")
         && predicate(response.request().postDataJSON().params))
+    const appended = sorted(params => params.table?.sorts?.length === 2)
+    await button("姓名").click({ modifiers: ["Shift"] })
+    assert.equal((await appended).status(), 200)
+    assert.deepEqual(reads.at(-1).table.sorts, [{ field: "id", direction: "asc" }, { field: "name", direction: "asc" }])
+    await button("恢复默认排序").click()
+    await button("恢复默认排序").waitFor({ state: "hidden" })
     const first = sorted((params) => (params.orderBy ?? params.table?.sorts?.[0])?.field === "status")
     await button("状态").click()
     assert.equal((await first).status(), 200)

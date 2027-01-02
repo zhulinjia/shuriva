@@ -4,7 +4,7 @@ import { test } from "node:test"
 import { assistantTurnSchema } from "../../shared/schemas/assistant-turn.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { ServiceError } from "../../server/errors.js"
-import { fixturePrepareRead, fixtureSchema, assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import { fixturePrepareRead, fixtureSchema, assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext, proposalDocument } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const table = "源_" + randomUUID()
@@ -20,15 +20,15 @@ const source = {
     isScopeCurrent: () => true,
 }
 const document = {
-    version: 2, title: "演示", queries: [{ id: "q", datasourceId: id, sql: `SELECT "${field}" FROM "${table}"` }],
+    version: 3, title: "演示", queries: [{ id: "q", datasourceId: id, sql: `SELECT "${field}" FROM "${table}"` }],
     components: [{ type: "table", id: "view", title: "示例", queryId: "q",
-        controls: [{ id: "filter", field, label: "检索", operator: "eq", valueType: "text" }] }],
+        controls: [{ id: "filter", field, label: "检索", operator: "eq" }] }],
 }
 const inspect = toolCall("describe_dataset", { sourceId: id, tableName: table })
-const propose = toolCall("propose_workspace", { candidate: document, mode: "create" })
+const propose = toolCall("propose_workspace", { create: proposalDocument(document) })
 
 test("the first directory is scoped to authorized tables, without columns or a biased subset for large catalogs", async () => {
-    for (const size of [2, 64, 65]) {
+    for (const size of [2, 64, 65, 1200]) {
         const tables = Array.from({ length: size }, (_, i) => ({
             name: "entity_" + i, columns: [{ name: field, type: "TEXT" }], description: "说明".repeat(90),
         }))
@@ -38,10 +38,10 @@ test("the first directory is scoped to authorized tables, without columns or a b
             async request(context, { tools }) {
                 assert.ok(tools.list_datasets && tools.describe_dataset && tools.list_workspace_capabilities)
                 const { directory } = context as { directory?: { sourceId: string; tables: { tableName: string }[] }[] }
-                assert.equal(directory?.[0]?.tables.length, size <= 64 ? size : undefined)
+                assert.equal(directory?.[0]?.tables.length, size === 1200 ? undefined : size)
                 if (directory) {
                     assert.equal(directory[0]!.sourceId, id)
-                    assert.ok(Buffer.byteLength(JSON.stringify({ directory })) <= 4096)
+                    assert.ok(directory[0]!.tables.every((item, i) => item.tableName === tables[i]?.name))
                 }
                 const wire = JSON.stringify(context)
                 assert.ok(!wire.includes(field) && !wire.includes("never_exposed"))
@@ -52,7 +52,7 @@ test("the first directory is scoped to authorized tables, without columns or a b
     }
 })
 
-test("one turn composes tool evidence, text and a validated v2 preview for an unfamiliar schema", async () => {
+test("one turn composes tool evidence, text and a validated v3 preview for an unfamiliar schema", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
         async request(context) {
             const { results } = context as MockContext
@@ -62,7 +62,7 @@ test("one turn composes tool evidence, text and a validated v2 preview for an un
             assert.equal(wire.includes(field), results.length >= 2)
             if (!results.length) return toolCall("list_datasets", {})
             if (results.length === 1) return inspect
-            if (results.length === 2) return toolCall("propose_workspace", { candidate: document, mode: "create", followUp: true })
+            if (results.length === 2) return toolCall("propose_workspace", { create: proposalDocument(document), followUp: true })
             return { kind: "finish", blocks: [
                 { kind: "text", text: "字段为文本。", refs: ["r2"] }, { kind: "evidence", ref: "r2" },
                 { kind: "draft", ref: "r3" },
@@ -135,4 +135,17 @@ test("configuration or session revoked during a call stops the next send, duplic
     current = true
     await assert.rejects(assistant.turn(assistantInput(task), options), { code: "unauthorized" })
     assert.equal(calls, 2)
+})
+
+test("a single-table SQL creation returns the actual binding without a progress declaration", async () => {
+    let progress
+    const steps = [inspect, toolCall("propose_workspace", { create: { queries: [{ datasourceId: id, sql: document.queries[0]!.sql }], title: "测试", components: [{ type: "table" }] } })]
+    const assistant = new WorkspaceAssistant(source, () => ({ async request() {
+        assert.ok(steps.length)
+        return steps.shift()
+    } }))
+    const blocks = await assistant.turn(assistantInput(task), { ...turnOptions, onFeedback(value) { progress = value.taskProgress } })
+    assert.equal(blocks[0]?.kind, "draft")
+    assert.equal(progress, undefined)
+    assert.partialDeepStrictEqual(blocks[0].document, { queries: [{ fields: [field] }], components: [{ type: "table", queryId: blocks[0].document.queries[0]?.id }] })
 })

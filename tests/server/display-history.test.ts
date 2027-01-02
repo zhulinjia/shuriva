@@ -12,7 +12,7 @@ import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 const componentId = "table"
 const manifest = [{ componentId, field: "name" }]
 function versions(sourceId: string) {
-    const document = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
+    const document = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 3 })
     const columns = [{ field: "name", label: "原始值", hint: "private-text" }]
     const initialDocument = workspaceDocumentSchema.parse({
         ...document, components: [{ ...document.components[0], columns }, { ...document.components[0], id: "other" }],

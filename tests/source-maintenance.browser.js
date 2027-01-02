@@ -48,7 +48,7 @@ export default async function sourceMaintenance(page, origin) {
     await copyFile(path, target)
     const { id } = await post("/api/datasources", { engine: "sqlite", name: "连接验收", config: { path } })
     const document = {
-        version: 2, title: "关联报表",
+        version: 3, title: "关联报表",
         queries: [{
             id: "q",
             datasourceId: id,

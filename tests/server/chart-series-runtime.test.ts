@@ -19,7 +19,7 @@ const series = [
 ]
 const custom = { unit: "month", range: { type: "fixed", from: "2026-01-08", to: "2026-01-21" }, fill: "zero" }
 const documentFor = (query: object, changes: object) => ({
-    version: 2, title: "订单", queries: [query], components: [{ ...chart, ...changes }],
+    version: 3, title: "订单", queries: [query], components: [{ ...chart, ...changes }],
 })
 
 function daily(datasourceId: string) {

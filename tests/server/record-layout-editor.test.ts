@@ -14,7 +14,7 @@ function base() {
     const query = nativeQuery(randomUUID(), "SELECT id, name, status, total, owner FROM records",
         "records", ["id", "name", "status", "total", "owner"], { identity: "id" })
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "客户资料", queries: [query], components: [{
+        version: 3, title: "客户资料", queries: [query], components: [{
             type: "table", id: "customers", title: "客户", queryId: "q",
             columns: [{ field: "id", hidden: true }, { field: "status", group: "跟进" },
                 { field: "owner", order: 0, label: "负责人", group: "跟进" }, { field: "total", align: "right" }],

@@ -11,7 +11,7 @@ import { logPageSchema } from "../../shared/schemas/log-center.js"
 import { assistantInput } from "../fixtures/assistant-input.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
-test("administrator history survives restart and bounds pagination, size and age", async t => {
+test("administrator history survives restart and paginates without evicting active traces or model names", async t => {
     const close: (() => void)[] = []
     t.after(() => { for (const release of close) release() })
     const { directory } = await createFixture(t)
@@ -46,16 +46,19 @@ test("administrator history survives restart and bounds pagination, size and age
     close.push(() => db.close())
     db.transaction(() => {
         const insert = db.prepare(`INSERT INTO traces (trace, request, conversation, started, provider, model, outcome, summary, report)
-            SELECT ?, request, conversation, started, provider, model, outcome, summary, report FROM traces WHERE trace = ?`)
-        for (let i = 0; i < 2000; i++) insert.run(randomUUID(), first)
+            SELECT @id, request, conversation, started, provider, @model, outcome,
+                json_set(summary, '$.traceId', @id, '$.model', @model),
+                json_set(report, '$.traceId', @id, '$.model', @model) FROM traces WHERE trace = @first`)
+        for (let i = 0; i < 2001; i++) insert.run({ id: randomUUID(), model: i.toString(16).padStart(16, "0"), first })
     })()
     const workspaceId = randomUUID()
     const protectedTrace = randomUUID()
     reopened.save({ ...sample, traceId: protectedTrace, workspaceId })
     const latest = randomUUID()
     reopened.save({ ...sample, traceId: latest })
-    assert.deepEqual(db.prepare("SELECT COUNT(*) AS n FROM traces").get(), { n: 2001 })
-    assert.throws(() => reopened.read(first, null), { code: "not_found" })
+    assert.deepEqual(db.prepare("SELECT COUNT(*) AS n FROM traces").get(), { n: 2029 })
+    assert.equal(reopened.read(first, null).traceId, first)
+    assert.ok(logPageSchema.parse(reopened.list(null, {})).models.length > 2000)
     assert.equal(reopened.read(protectedTrace, workspaceId).workspaceId, workspaceId)
     assert.throws(() => reopened.read(protectedTrace, null), { code: "not_found" })
     now += 15 * 86_400_000

@@ -27,7 +27,7 @@ async function fixture(page, origin) {
     })
     const form = { keyField: "id", operations: ["insert"], fields: [{ field: "name", label: "姓名", required: true }] }
     const { id } = await post("workspaces", {
-        version: 2, title: "新增登记",
+        version: 3, title: "新增登记",
         queries: [{ id: "q", ...target, fields: ["id", "name", "status"], operation: { id: "data.query", version: 2 }, identity: "id",
                 sql: "SELECT id, name, status FROM records ORDER BY id" }],
         components: [{ id: "list", type: "table", title: "记录表", queryId: "q", form }],

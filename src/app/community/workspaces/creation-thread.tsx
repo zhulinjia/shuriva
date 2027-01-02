@@ -61,7 +61,8 @@ function History({ context, pendingId, prompt, hasTableTarget, onSelect, onRevis
                 }} />
                 {reply.feedback?.dictionaryProposal && <DictionaryConfirmation proposal={reply.feedback.dictionaryProposal}
                     disabled={!!pendingId || !!context.warning} />}
-                <TaskSummary progress={reply.feedback?.taskProgress} onFill={pendingId || !reply.dialogueRef ? undefined : text => {
+                <TaskSummary progress={reply.feedback?.taskProgress}
+                    onFill={pendingId || !reply.dialogueRef ? undefined : text => {
                     context.edited()
                     onFill(prompt.trim() && !context.suggestion ? prompt.trim() + "\n" + text : text)
                 }} />

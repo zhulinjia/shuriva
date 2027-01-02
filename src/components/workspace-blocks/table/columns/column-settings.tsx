@@ -101,7 +101,7 @@ function ColumnOptions({ column, layout, onHeader }: SettingsProps & { column: C
 
 function ColumnList({ layout, onHeader }: SettingsProps) {
     const [search, setSearch] = useState("")
-    const [expanded, setExpanded] = useState<string>()
+    const [expanded, setExpanded] = useState(typeof layout.settings === "string" ? layout.settings : undefined)
     const term = search.trim().toLowerCase()
     const matching = layout.columns.filter(({ label, field }) => [label, field].some((value) => value?.toLowerCase().includes(term)))
     return (
@@ -127,6 +127,7 @@ function ColumnList({ layout, onHeader }: SettingsProps) {
                                     onCheckedChange={(checked) => layout.change(field, { hidden: !checked })}
                                 />
                                 <button
+                                    autoFocus={layout.settings === field}
                                     type="button"
                                     className="flex min-w-0 flex-1 items-center gap-1.5 rounded-md px-1.5 py-2 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
                                     aria-expanded={open}
@@ -162,7 +163,7 @@ function ColumnList({ layout, onHeader }: SettingsProps) {
 
 export function ColumnSettings({ layout, onLayoutCommit, onHeader }: SettingsProps) {
     return (
-        <Sheet>
+        <Sheet open={layout.settings !== false} onOpenChange={layout.showSettings}>
             <SheetTrigger render={<Button type="button" size="sm" variant="ghost" />}><Columns3 aria-hidden />列设置</SheetTrigger>
             <SheetContent className="gap-0 data-[side=right]:w-full">
                 <SheetHeader className="gap-1 pr-12">

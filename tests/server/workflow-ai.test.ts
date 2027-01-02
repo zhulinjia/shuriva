@@ -12,7 +12,8 @@ import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { actionOperations } from "../../shared/action-operations.js"
 import { actionReferenceSchema } from "../../shared/schemas/action-binding.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { fixturePrepareRead, assertClarification, assertDraft, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import {
+    fixturePrepareRead, assertClarification, assertDraft, assistantInput, finishDraft, toolCall, turnOptions, unavailableExplanation, type MockContext, proposalDocument, } from "../fixtures/assistant-input.js"
 
 const sourceId = randomUUID()
 const other = randomUUID()
@@ -22,7 +23,7 @@ const page = { id: "page", operation: "file.export", version: 1, trigger: { comp
 const refund = { id: "request", operation: "refund.request", version: 1, trigger: { componentId: "items", event: "rowSubmit" } } as const
 const note = { ...refund, id: "note", operation: "support.note.update" }
 const candidate = {
-    version: 2, title: "售后", queries: [query],
+    version: 3, title: "售后", queries: [query],
     components: [{ type: "table", id: "items", queryId: "records", title: "记录" }],
     actions: [page, refund, note],
 }
@@ -67,16 +68,18 @@ function fixture(warnings: { code: string; message: string }[] = []) {
 
     async function propose(draft: object, calls = [inspect(), fields()], current?: WorkspaceDocument, onDelivery?: () => void) {
         const assistant = new WorkspaceAssistant(sources, () => ({
-            async request(context, { tools }) {
+            async request(context, options) {
+                const { tools } = options
                 const { results } = context as MockContext
                 const serialized = JSON.stringify(context)
                 assert.doesNotMatch(serialized, /bindingFingerprint|fixture-|private-stage|127\.0\.0\.1|"port":12345|executionId|idempotencyKey/)
                 for (const secret of [resourceId, refunds.secret, refunds.serviceId]) assert.ok(!serialized.includes(secret))
                 for (const { operation } of candidate.actions) assert.equal(Object.hasOwn(tools, operation), false)
+                if (options.finishMode === "explanation") return unavailableExplanation(context, options)
                 const next = calls[results.length]
                 if (next) return next
                 assert.notEqual(results.at(-1)?.tool, "propose_workspace")
-                return toolCall("propose_workspace", { mode: current ? "replace" : "create", candidate: draft })
+                return toolCall("propose_workspace", { [current ? "replace" : "create"]: proposalDocument(draft) })
             },
         }), { catalog })
         return assistant.turn(assistantInput({
@@ -137,28 +140,24 @@ async function removalFixture() {
     const { propose, catalog, sources } = fixture()
     const current = assertDraft(await propose({ ...candidate, actions: [page, refund] }))
     const original = structuredClone(current)
-    const remove = { kind: "removeAction", targetId: refund.trigger.componentId, actionId: refund.id }
+    const remove = { type: "action.remove", componentId: refund.trigger.componentId, actionId: refund.id }
     async function plan(actions: object[]) {
         let plans = 0
         const assistant = new WorkspaceAssistant(sources, () => ({
-            async planEdit(context, { tools }) {
-                plans++
-                assert.deepEqual(Object.keys(tools).sort(), [
-                    "describe_dataset", "describe_workspace",
-                    "list_datasets", "list_workspace_capabilities", "plan_workspace",
-                    "propose_sql", "propose_workspace", "replan", "update_task_progress", "validate_query",
-                ])
-                assert.ok(context && typeof context === "object" && "actionBindings" in context)
-                assert.deepEqual(context.actionBindings, [page, refund].map(item => ({
-                    targetId: item.trigger.componentId, actionId: item.id, operation: item.operation,
-                })))
+            async request(context, options) {
                 const serialized = JSON.stringify(context)
                 assert.doesNotMatch(serialized, /bindingFingerprint|fixture-|private-stage|executionId|idempotencyKey/)
                 for (const item of original.actions!) assert.ok(!serialized.includes(item.bindingFingerprint))
-                return toolCall("plan_workspace", { actions })
-            },
-            async request() {
-                assert.fail("Removing a reference requires neither document regeneration nor a business operation")
+                if (options.finishMode === "explanation") return unavailableExplanation(context, options)
+                const { tools } = options
+                plans++
+                assert.ok(tools.propose_workspace && tools.describe_workspace)
+                for (const action of original.actions!) assert.ok(!Object.hasOwn(tools, action.operation))
+                assert.ok(context && typeof context === "object" && "actionBindings" in context)
+                assert.deepEqual(context.actionBindings, [page, refund].map(item => ({
+                    componentId: item.trigger.componentId, actionId: item.id, operation: item.operation,
+                })))
+                return toolCall("propose_workspace", { operations: actions })
             },
         }), { catalog })
         const blocks = await assistant.turn(assistantInput({
@@ -172,20 +171,20 @@ async function removalFixture() {
     return { plan, original, remove }
 }
 
-test("a planned refund removal yields only a draft and preserves the export binding and table verbatim", async () => {
+test("a refund removal yields only a draft and preserves the export binding and table verbatim", async () => {
     const { plan, original, remove } = await removalFixture()
     const result = await plan([remove])
     assert.ok(result.kind === "draft" && result.mode === "edit")
     assert.deepEqual(result.document, { ...original, actions: original.actions!.filter(item => item.id === page.id) })
 })
 
-test("a mismatched table, unknown action or mixed plan cannot remove an operation", async () => {
+test("a mismatched table, unknown action or mixed proposal cannot remove an operation", async () => {
     const { plan, remove } = await removalFixture()
     for (const actions of [
-        [{ ...remove, targetId: "other" }],
+        [{ ...remove, componentId: "other" }],
         [{ ...remove, actionId: "absent" }],
         [remove, { ...remove, actionId: page.id }],
-        [{ kind: "rename", targetId: remove.targetId, title: "改名" }, remove],
+        [{ type: "component.update", componentId: remove.componentId, changes: { title: "改名" } }, remove],
         [{ ...remove, operation: page.operation }],
     ]) assert.equal((await plan(actions)).kind, "question")
 })
@@ -204,9 +203,7 @@ test("editing a separate selected source hides the original action bindings and 
             assert.ok(!serialized.includes(sourceId))
             assert.doesNotMatch(serialized, /bindingFingerprint|file\.export|refund\.request|support\.note\.update|memo|serial/)
             if (!results.length) return toolCall("describe_workspace", {})
-            if (results.length === 1) return toolCall("propose_workspace", { mode: "operations", candidate: {
-                operations: [{ type: "component.rename", componentId: "other", title: "新标题" }],
-            } })
+            if (results.length === 1) return toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: "other", changes: { title: "新标题" } }] })
             return finishDraft(results[1]!.ref)
         },
     }), { catalog })
@@ -215,7 +212,7 @@ test("editing a separate selected source hides the original action bindings and 
     assert.ok(first?.kind === "evidence" && first.objectRef)
     const edit = assistantInput({ instruction: "改独立列表标题", datasourceIds: input.datasourceIds, current })
     const [block] = await assistant.turn({ ...edit, continuation: { objectRef: first.objectRef } }, turnOptions)
-    assert.ok(block?.kind === "draft" && block.document.version === 2)
+    assert.ok(block?.kind === "draft" && block.document.version === 3)
     assert.deepEqual(block.document.actions, current.actions)
     assert.deepEqual(block.document.queries, current.queries)
     assert.equal(block.document.components[1]?.title, "新标题")
@@ -288,7 +285,7 @@ test("a whole-document edit exposes authorized SQL parameters but preserves priv
             const { results } = context as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
             if (results.length === 1) {
-                return toolCall("propose_workspace", { mode: "replace", candidate: { ...results[0]!.data as object, title: "新标题", queries: [{ id: query.id }] } })
+                return toolCall("propose_workspace", { replace: proposalDocument({ ...results[0]!.data as object, title: "新标题", queries: [{ id: query.id }] }) })
             }
             return finishDraft(results[1]!.ref)
         },

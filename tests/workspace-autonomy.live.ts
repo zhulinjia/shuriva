@@ -75,7 +75,7 @@ async function fixture(directory: string, { sources }: Application) {
     })
     const query = nativeQuery(id, "SELECT " + fields.join(", ") + " FROM " + table, table, fields)
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "录制诊断上报记录", queries: [query],
+        version: 3, title: "录制诊断上报记录", queries: [query],
         components: [
             { id: "total", type: "count", queryId: query.id, title: "诊断上报总数" },
             { id: "detail", type: "table", queryId: query.id, title: "诊断上报明细", columns },
@@ -285,8 +285,7 @@ async function live(app: Application, data: Awaited<ReturnType<typeof fixture>>,
                 const blocks = await assistant.turn(input, {
                     session, assertCurrent: profile.assertCurrent, transformProtocol: true,
                     record(event) {
-                        if (event.kind === "decision") decisions.push([event.reason, event.issue, event.goal, event.requirements, event.cached && "cache"].filter(Boolean).join("/"))
-                        if (event.kind === "model" && event.review) decisions.push("review/" + event.action)
+                        if (event.kind === "decision") decisions.push([event.reason, event.issue, event.goal, event.cached && "cache"].filter(Boolean).join("/"))
                         if (event.kind === "rejection" && event.rule) decisions.push("reject/" + event.rule)
                     },
                     onFeedback(feedback) {

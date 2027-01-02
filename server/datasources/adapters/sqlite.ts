@@ -10,8 +10,7 @@ import { fileDatasourcePath } from "../files/snapshot.js"
 
 export type SqliteJob =
     | { path: string; operation: "schema"; detailed: boolean }
-    | { path: string; operation: "prepare"; sql: string; parameters: (string | number | null)[] }
-    | { path: string; operation: "query"; sql: string; parameters: (string | number | null)[]; resultBudget?: CompiledQuery["resultBudget"] }
+    | ({ path: string; operation: "prepare" | "query" } & CompiledQuery)
 
 type WorkerReply<T> = { result: T } | { error: true; reason?: string; diagnostic?: string }
 
@@ -30,15 +29,17 @@ export function resolveDatasourcePath(source: SqliteSource, storage: Pick<Storag
     if (!isAbsolute(path)) throw new ServiceError("conflict", "SQLite 连接配置无效，已登记的文件路径必须为绝对路径。", "sqlite_invalid_path")
     const file = realpathSync(path)
     const fileStat = statSync(file, { bigint: true })
-    const { dbPath, tracePath, keyPath, snapshotsDir: managedDir } = storagePaths(realpathSync(storage.dataDir))
+    const { dbPath, tracePath, keyPath, snapshotsDir: managedDir, apiCacheDir } = storagePaths(realpathSync(storage.dataDir))
     const protectedPaths = [keyPath, ...[dbPath, tracePath].flatMap(base => [base, base + "-wal", base + "-shm", base + "-journal"])]
     if (source.engine === "file") {
         const expected = resolve(managedDir, basename(path))
         if (file !== expected) throw new Error("Invalid file datasource path")
-    } else {
-        if (file.toLowerCase().startsWith(managedDir.toLowerCase() + sep)) throw new Error("Managed file datasource")
-        if (fileStat.nlink > 1n && existsSync(managedDir)) {
-            for (const entry of readdirSync(managedDir, { recursive: true, encoding: "utf8" })) protectedPaths.push(resolve(managedDir, entry))
+    }
+    // Even registered file sources cannot point to private API data through a hard link.
+    for (const directory of source.engine === "file" ? [apiCacheDir] : [managedDir, apiCacheDir]) {
+        if (file.toLowerCase().startsWith(directory.toLowerCase() + sep)) throw new Error("Managed datasource")
+        if (fileStat.nlink > 1n && existsSync(directory)) {
+            for (const entry of readdirSync(directory, { recursive: true, encoding: "utf8" })) protectedPaths.push(resolve(directory, entry))
         }
     }
 
@@ -76,7 +77,7 @@ export function describeSqlite(source: SqliteSource, storage: Pick<Storage, "dat
 export function prepareSqlite(source: SqliteSource, query: CompiledQuery, storage: Pick<Storage, "dataDir">, signal?: AbortSignal): Promise<PreparedRead> {
     return runWorker({
         operation: "prepare", path: resolveDatasourcePath(source, storage), sql: query.sql,
-        parameters: query.parameters.map(value => typeof value === "boolean" ? Number(value) : value),
+        parameters: query.parameters,
     }, signal)
 }
 
@@ -86,6 +87,6 @@ export function executeSqlite(source: SqliteSource, query: CompiledQuery, storag
         path: resolveDatasourcePath(source, storage),
         sql: query.sql,
         resultBudget: query.resultBudget,
-        parameters: query.parameters.map((value) => (typeof value === "boolean" ? Number(value) : value)),
+        parameters: query.parameters,
     }, signal)
 }

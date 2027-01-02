@@ -28,11 +28,11 @@ test("C41 bounded receipt counters survive timeline truncation and omit unregist
 
 test("C22 edit diagnostics distinguish unchanged settings and structural constraints without persisting input", () => {
     const steps = [
-        draftIssue("invalid_document", ["editPlan"], "未改变预期目标。", "edit_constraint"),
-        draftIssue("invalid_document", ["editPlan", "unchanged"], "没有变化。", "unchanged"),
+        draftIssue("invalid_document", ["operations"], "未改变预期目标。", "edit_constraint"),
+        draftIssue("invalid_document", ["operations", "unchanged"], "没有变化。", "unchanged"),
         draftIssue("invalid_document", ["operations", 0, "changes", "columns", 1, "width"], "需要有效宽度。"),
     ]
-    const privatePath = ["operations", 1, "query", "parameters", "editPlan", "operations", "changes"]
+    const privatePath = ["operations", 1, "query", "parameters", "private-key", "operations", "changes"]
     const diagnostics = draftDiagnostics([...steps, { code: "invalid_document", path: privatePath, message: "private-value" }])
     assert.deepEqual(draftFeedback(steps).slice(0, 2).map(f => f.code), ["edit_constraint", "unchanged"])
     assert.deepEqual(diagnostics.map(d => d.path), [...steps.map(s => s.path), ["operations", 1, "query", "parameters", "*", "*", "*"]])
@@ -122,7 +122,7 @@ test("diagnostics only retain bounded event metadata, isolate attempts and expir
     assert.equal(runs.read("B", requestId), undefined)
     runs.start("A", requestId, trace)
     for (let i = 0; i < 128; ++i) runs.start("B", randomUUID(), randomUUID())
-    assert.equal(runs.read("A", requestId), undefined)
+    assert.equal(runs.read("A", requestId)?.traceId, trace)
 })
 
 test("live diagnostics expose actual stages and tool outcomes only to the originating session", async t => {
@@ -142,7 +142,7 @@ test("live diagnostics expose actual stages and tool outcomes only to the origin
     t.mock.method(globalThis, "fetch", async () => {
         if (!calls++) {
             active = (await read(cookie)).json()
-            return Response.json(chatToolReply(toolCall("list_datasets", { delivery: { goal: "answer", requirements: [{ requirement: "查看数据目录" }] } }), "assistant_step"))
+            return Response.json(chatToolReply(toolCall("list_datasets", {}), "assistant_step"))
         }
         return Response.json(chatToolReply({ kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }, "assistant_step"))
     })

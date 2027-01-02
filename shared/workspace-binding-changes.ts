@@ -27,10 +27,9 @@ export function queryBindingChange(before: WorkspaceQuery, after: WorkspaceQuery
     if (after.api) {
         if (!before.api) return "改用接口查询"
         if (before.api.revision !== after.api.revision) return "重新绑定了接口查询"
-    } else if (after.sql) {
-        if (before.sql !== after.sql) return "修改了 SQL 查询"
-        if (JSON.stringify(before.parameters) !== JSON.stringify(after.parameters)) return "修改了 SQL 参数"
     }
+    if (before.sql !== after.sql || before.api && !after.api) return "修改了 SQL 查询"
+    if (JSON.stringify(before.parameters) !== JSON.stringify(after.parameters)) return "修改了 SQL 参数"
 }
 
 export function apiActionsChanged(before: WorkspaceDocument, after: WorkspaceDocument) {

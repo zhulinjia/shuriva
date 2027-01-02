@@ -59,7 +59,7 @@ async function seedLegacy(directory, path) {
         db.prepare("INSERT INTO admin VALUES(1, ?, ?)").run(credentials.username, await hash(credentials.password))
         db.prepare("INSERT INTO datasources VALUES(?, 'History', 'sqlite', ?, ?)").run(sourceId, codec.seal({ path }), now)
         const document = {
-            version: 2, title: "History", description: "",
+            version: 3, title: "History", description: "",
             queries: [{ id: "list", datasourceId: sourceId, table: "records", fields: ["id", "name"], limit: 2,
                 operation: { id: "data.query", version: 2 }, sql: "SELECT id, name FROM records" }],
             components: [{ id: "orders", type: "table", title: "Orders", queryId: "list" }],
@@ -151,7 +151,7 @@ async function addSnapshot(post) {
     }, 201)).json()
     await allowRead(post, source.id, "orders", ["id"], 1)
     const saved = await (await post("/workspaces", {
-        version: 2, title: "Import",
+        version: 3, title: "Import",
         queries: [{ id: "orders", datasourceId: source.id, table: "orders", fields: ["id"],
             operation: { id: "data.query", version: 2 }, sql: "SELECT id FROM orders" }],
         components: [{ type: "count", id: "total", title: "Total", queryId: "orders" }],

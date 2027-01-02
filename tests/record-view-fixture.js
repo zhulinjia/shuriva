@@ -48,7 +48,7 @@ export async function openRecordViews(page, origin, views, invalid, pivots = {})
         id, type: "table", title: id, recordView,
         queryId: rows.id, columns: [{ field: "note", hidden: true }],
     })
-    const document = { version: 2, title: "任务记录" }
+    const document = { version: 3, title: "任务记录" }
     for (const view of invalid) {
         const data = { ...document, queries: [rows], components: [component("invalid", view)] }
         const rejected = await page.request.post(origin + "/api/workspaces", { headers, data })

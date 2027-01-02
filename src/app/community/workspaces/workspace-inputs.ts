@@ -3,7 +3,7 @@ import { browserSession } from "@/services/api/session-lifecycle"
 import { MAX_ASSISTANT_DATASOURCES, tabDialoguesSchema } from "@shared/schemas/assistant-turn"
 import type { ModelChoice } from "../ai/use-ai-model-selection"
 import type { ResumeContext } from "./use-assistant-context"
-import { expiredComponent, expiredTable, reloadSubject, selectedTable } from "./assistant-controls"
+import { expiredComponent, expiredTable, reloadSubject, retainedScope, selectedTable } from "./assistant-controls"
 import { resetThread, type AssistantThread } from "./use-assistant-turn"
 import { appendEvent, reloadThread, type CreationExchange } from "./creation-history"
 
@@ -28,10 +28,10 @@ export function tableReselection(context?: ResumeContext) {
 
 // One instance per signed-in shell. Never send unfinished text to browser storage.
 export class WorkspaceInputs {
-    private creation: CreationInput = { prompt: "", sourceIds: [] }
+    private creation?: CreationInput & { entryKey: string }
     private pendingTable?: { key: string; sourceId: string; table: string }
     private readonly instructions = new Map<string, string>()
-    private readonly editors = new Map<string, EditorDialogue>()
+    private readonly editors = new Map<string, EditorDialogue & { entryKey: string }>()
 
     constructor() {
         if (browserSession.generation || typeof performance === "undefined" ||
@@ -61,12 +61,14 @@ export class WorkspaceInputs {
         }
         const save = () => {
             if (generation !== browserSession.generation) return
-            const items = [...this.editors, ["new", this.creation] as const].flatMap(([workspace, { thread, sourceIds, choice, context }]) => {
+            const items = [...this.editors, ["new", this.creation] as const].flatMap(([workspace, entry]) => {
+                if (!entry) return []
+                const { entryKey, thread, sourceIds, choice, context } = entry
                 if (!thread) return []
-                const table = workspace === "new" ? this.creation.limited && this.creation.subject
+                const table = workspace === "new" ? this.creation?.limited && this.creation.subject
                     : context?.selected?.limited && context.selected.subject
                 const subject = reloadSubject(table || undefined, thread.sealedTable, !!this.editors.get(workspace)?.restriction, context)
-                return [{ workspace, sourceIds: sourceIds.length > MAX_ASSISTANT_DATASOURCES ? [] : sourceIds,
+                return [{ workspace, entryKey, sourceIds: sourceIds.length > MAX_ASSISTANT_DATASOURCES ? [] : sourceIds,
                     choice, subject, thread: reloadThread(thread) }]
             })
             try {
@@ -89,34 +91,44 @@ export class WorkspaceInputs {
         return key
     }
 
-    readCreation(key?: string): CreationInput {
+    // Back and reload revisit the same entry. A new navigation to the same
+    // URL starts a distinct task, even when its source and model are identical.
+    readCreation(entryKey: string, request?: string): CreationInput {
         const pending = this.pendingTable
-        if (!pending || pending.key !== key) return this.creation
-        return {
-            draftId: pending.key,
-            prompt: this.creation.prompt,
-            subject: pending.table,
-            sourceIds: [pending.sourceId],
-            choice: this.creation.choice,
-            thread: this.creation.thread,
-            context: { scope: JSON.stringify([pending.sourceId]), model: this.creation.context?.model ?? "null",
-                history: this.creation.context?.history },
+        if (pending && pending.key === request) {
+            return { draftId: pending.key, prompt: "", subject: pending.table, sourceIds: [pending.sourceId] }
         }
+        return this.creation?.entryKey === entryKey ? this.creation : { prompt: "", sourceIds: [] }
     }
 
-    rememberCreation(input: CreationInput) {
+    rememberCreation(entryKey: string, input: CreationInput) {
         this.pendingTable = undefined
-        this.creation = input
+        this.creation = { ...input, entryKey }
+    }
+
+    endCreation(entryKey: string) {
+        if (this.creation?.entryKey === entryKey) this.creation = undefined
+    }
+
+    // Manually applying a query also enters the editor within the same task.
+    // Keep its explicit limit, never the previous question's temporary controls.
+    readDraft(entryKey: string): EditorDialogue | undefined {
+        const { thread, context, choice, sourceIds, subject, limited } = this.readCreation(entryKey)
+        const scope = retainedScope(context)
+        if (limited && subject) scope.selected = selectedTable(subject, sourceIds[0])
+        if (!thread && !scope.selected && !scope.warning) return
+        return { thread, choice, sourceIds, history: context?.history ?? [],
+            context: { scope: JSON.stringify(sourceIds), model: context?.model ?? "null", ...scope } }
     }
 
     discardDraft() {
         // The draft editor unmounts immediately. Record the action in the retained creation thread.
-        if (this.creation.thread) this.creation.thread = appendEvent(this.creation.thread, "discarded")
+        if (this.creation?.thread) this.creation.thread = appendEvent(this.creation.thread, "discarded")
     }
 
     invalidateSource(sourceId: string) {
         if (this.pendingTable?.sourceId === sourceId) this.pendingTable = undefined
-        if (this.creation.sourceIds.includes(sourceId) || this.creation.thread?.sourceIds.includes(sourceId)) {
+        if (this.creation && (this.creation.sourceIds.includes(sourceId) || this.creation.thread?.sourceIds.includes(sourceId))) {
             const thread = this.creation.thread
             const prior = this.creation.context
             const warning = tableReselection(prior) ?? (this.creation.limited && this.creation.subject ? expiredTable : undefined)
@@ -136,12 +148,22 @@ export class WorkspaceInputs {
         }
     }
 
-    readEditor(workspaceId?: string) {
-        return workspaceId ? this.editors.get(workspaceId) : undefined
+    readEditor(workspaceId: string, entryKey: string): EditorDialogue | undefined {
+        const editor = this.editors.get(workspaceId)
+        if (!editor || editor.entryKey === entryKey) return editor
+        // An unsent instruction belongs to the document. Keep its explicit
+        // restrictions without replaying old replies or signed choices.
+        if (!this.getInstructions(workspaceId)) return
+        const { sourceIds, choice, restriction } = editor
+        const sourceIssue = editor.thread?.sourceIssue
+        const warning = tableReselection(editor.context)
+        return { sourceIds, choice, restriction, history: [],
+            thread: sourceIssue ? { conversationId: createClientId(), sourceIds, sourceIssue } : undefined,
+            context: warning ? { scope: JSON.stringify(sourceIds), model: "null", warning } : undefined }
     }
 
-    rememberEditor(workspaceId: string, dialogue?: EditorDialogue) {
-        if (dialogue) this.editors.set(workspaceId, dialogue)
+    rememberEditor(workspaceId: string, entryKey: string, dialogue?: EditorDialogue) {
+        if (dialogue) this.editors.set(workspaceId, { ...dialogue, entryKey })
         else this.editors.delete(workspaceId)
     }
 

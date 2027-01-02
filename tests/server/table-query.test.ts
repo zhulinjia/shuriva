@@ -53,7 +53,7 @@ test("table reads apply server filters, sort priority and page size without broa
         controls: [{ id: "state", label: "Status", field: "status", operator: "eq", valueType: "text" }],
     }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "Table", queries: [query],
+        version: 3, title: "Table", queries: [query],
         components: [table, { id: "total", title: "Count", type: "count", queryId: "records" }],
     })
     const endpoint = "/api/workspaces"

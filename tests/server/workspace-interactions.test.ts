@@ -40,7 +40,7 @@ test("text row identities reject SQLite display collisions and have their own li
     const cookie = await login()
     const datasourceId = await createSource(cookie, "cards", servicesPath)
     const document = {
-        version: 2, title: "Cards",
+        version: 3, title: "Cards",
         queries: [
             {
                 id: "list",
@@ -122,7 +122,7 @@ test("interactive workspaces filter, sort, resolve keys and persist independentl
     const sales = await createSource(cookie, "样例销售", ordersPath)
     const services = await createSource(cookie, "样例服务", servicesPath)
     const document = workspaceDocumentSchema.parse({
-        version: 2,
+        version: 3,
         title: "日常管理",
         queries: [
             {
@@ -312,7 +312,7 @@ test("the current workspace reopens and previews only a bound component", async 
     assert.equal(saved.statusCode, 201, saved.body)
     const { id, revision } = saved.json<{ id: string; revision: number }>()
     const reopened = await app.inject({ url: `/api/workspaces/${id}`, headers: { cookie } })
-    assert.equal(reopened.json().document.version, 2)
+    assert.equal(reopened.json().document.version, 3)
     const preview = await write("/api/workspaces/preview", { document, componentId: "table" })
     const current = await write(`/api/workspaces/${id}/query`, { revision, componentId: "table" })
     assert.equal(preview.statusCode, 200, preview.body)

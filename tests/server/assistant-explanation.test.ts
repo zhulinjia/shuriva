@@ -17,22 +17,18 @@ import type { WorkspaceModel } from "../../server/ai/workspace-model.js"
 import { assistantResponseSchema } from "../../shared/schemas/assistant-turn.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { queryOperation } from "../../shared/schemas/workspace-query.js"
-import { assertDraft, assistantInput, fixturePrepareRead, fixtureSchema, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assertDraft, assistantInput, fixturePrepareRead, fixtureSchema, scriptedReads, toolCall, turnOptions , proposalDocument } from "../fixtures/assistant-input.js"
 
 const sourceId = randomUUID()
 const field = "private_amount"
 const current = workspaceDocumentSchema.parse({
-    version: 2, title: "private-workspace",
+    version: 3, title: "private-workspace",
     queries: [{ id: "q", datasourceId: sourceId, operation: queryOperation, table: "orders", fields: [field],
         sql: "SELECT private_amount FROM orders" }],
     components: [{ type: "table", id: "orders", queryId: "q", title: "private-orders", columns: [{ field, label: "金额" }] }],
 })
 const task = { current, instruction: "将金额按两位小数显示", datasourceIds: [sourceId] }
-const delivery = { goal: "edit", requirements: [{ id: "t1", requirement: task.instruction }] }
-const target = { taskId: "t1", kind: "column", field, componentId: "orders", intent: "changed" }
-const targets = [{ ...target, role: "private-role" }]
-const invalid = toolCall("propose_workspace", { targets, mode: "operations",
-    candidate: { operations: [{ type: "private-operation" }] } })
+const invalid = toolCall("propose_workspace", { operations: [{ type: "private-operation" }] })
 const explanation = { kind: "explanation", text: "我已核对订单表。提交的列位置有误，金额显示还没改动。可以重新指定金额列后再试。" }
 const finish = { kind: "finish", blocks: [explanation] }
 
@@ -41,40 +37,28 @@ function fixture(request: WorkspaceModel["request"], limits: Partial<AssistantLi
         getPublic: () => ({ id: sourceId, name: "private-source", engine: "sqlite" }),
         describe: async () => fixtureSchema({ warnings: [], tables: [{ name: "orders", columns: [{ name: field, type: "REAL" }] }] }),
         prepareRead: fixturePrepareRead, isScopeCurrent: () => true,
-    }, () => ({ request, planEdit: request }), {
+    }, () => ({ request }), {
         limits: { ...defaultAssistantLimits, ...limits },
         transformTickets: tickets ?? { available: true, issue() { assert.fail("a script has not been requested") } },
     })
 }
 
-test("C22 an unrelated no-op reports its actual cause without echoing the private target", async () => {
+test("an unchanged proposal reports the actual outcome without echoing the private target", async () => {
     let decisions = 0
-    const steps = [
-        toolCall("plan_workspace", { delivery, actions: [{ kind: "update", targetId: "orders", aspect: "columns" }] }),
-        toolCall("propose_workspace", { mode: "operations", candidate: { operations: [
-            { type: "component.rename", componentId: "orders", title: "private-orders" },
-        ] } }),
-    ]
-    const assistant = fixture(async (context, options) => {
-        if (options.finishMode === "explanation") {
-            assert.partialDeepStrictEqual(context, { failedCheck: {
-                code: "edit_constraint", tool: "propose_workspace", stage: "contract", path: ["editPlan"],
-                reason: "提交的操作重复了已有设置，未改变预期的组件或属性。",
-            } })
-            assert.doesNotMatch(JSON.stringify(context), /private-|SELECT|orders/)
-            return finish
-        }
-        return steps[decisions++]
+    const assistant = fixture(async () => {
+        decisions++
+        return toolCall("propose_workspace", { operations: [
+            { type: "component.update", componentId: "orders", changes: { title: "private-orders" } },
+        ] })
     }, { modelRequests: 3, repairs: 0 })
     const [result] = await assistant.turn(assistantInput(task), turnOptions)
-    assert.equal(decisions, 2)
-    assert.ok(result?.kind === "text" && result.modelText && result.blocked)
+    assert.equal(decisions, 1)
+    assert.ok(result?.kind === "text" && !result.modelText && result.text.includes("相同"))
+    assert.doesNotMatch(result.text, /private-|SELECT|orders/)
 })
 
 test("C41 four failed checks and two cached failures remain visible after a successful lookup", async () => {
-    const calls = [1, 1, 2, 2, 3, 4].map(id => toolCall("propose_workspace", {
-        delivery, mode: "operations", candidate: { operations: [{ type: "private-operation-" + id }] },
-    }))
+    const calls = [1, 1, 2, 2, 3, 4].map(id => toolCall("propose_workspace", { operations: [{ type: "private-operation-" + id }] }))
     calls.splice(4, 0, toolCall("list_workspace_capabilities", {}))
     let explanations = 0
     const assistant = fixture(async (context, options) => {
@@ -101,24 +85,18 @@ test("C41 four failed checks and two cached failures remain visible after a succ
     assert.ok(block?.kind === "text" && block.modelText && block.blocked)
 })
 
-test("B32 a declared query or mutation needs a proposal, an explanation or a question", async () => {
-    for (const goal of ["query", "mutation"]) for (const ask of [true, false]) {
+test("public metadata alone allows an explanation or clarification without committing a proposal", async () => {
+    for (const ask of [true, false]) {
         const steps = [
-            toolCall("describe_dataset", { delivery: { goal, requirements: [{ requirement: "处理记录" }] }, sourceId, tableName: "orders" }),
-            { kind: "finish", blocks: [{ kind: "text", text: "操作已完成。" }] },
+            toolCall("describe_dataset", { sourceId, tableName: "orders" }),
             { kind: "finish", blocks: [ask ? { kind: "question", text: "需要哪些记录？" } :
-                { kind: "explanation", text: "我只查看了结构，尚未提交方案。" }] },
+                { kind: "text", refs: [], text: "我只查看了结构，尚未提交方案。" }] },
         ]
-        const assistant = fixture(async (raw, options) => {
-            assert.equal(options.finishMode, "normal")
-            if (steps.length === 1) assert.partialDeepStrictEqual(raw, { validation: [{ code: "missing_proposal" }] })
-            assert.ok(steps.length)
-            return steps.shift()
-        })
+        const assistant = fixture(async () => steps.shift())
         const blocks = await assistant.turn(assistantInput({ instruction: "处理记录", datasourceIds: [sourceId] }), turnOptions)
         assert.equal(steps.length, 0)
-        assert.doesNotMatch(JSON.stringify(blocks), /操作已完成/)
-        assert.partialDeepStrictEqual(blocks, [ask ? { kind: "question", modelText: true } : { kind: "text", modelText: true, blocked: "missing_step" }])
+        assert.equal(blocks[0]?.kind, ask ? "question" : "text")
+        assert.ok(!blocks.some(block => block.kind === "draft" || block.kind === "sql"))
     }
 })
 
@@ -128,16 +106,18 @@ test("B33–34 a pre-declaration help loop can explain once, without re-executio
         const assistant = fixture(async (raw, options) => {
             requests++
             options.beforeSend(Buffer.byteLength(JSON.stringify(raw)))
-            if (options.finishMode !== "explanation") return toolCall("list_workspace_capabilities", { contract: "plan.add" })
+            if (options.finishMode !== "explanation") return toolCall("list_workspace_capabilities", { contract: "operation.component.add" })
             assert.equal(++summaries, 1)
             assert.deepEqual(options.tools, {})
             assert.equal(options.allowBatch, false)
+            assert.match(options.systemPrompt!, /初步建议.*布局.*不要求用户拆分/)
+            assert.doesNotMatch(options.systemPrompt!, /分步提出需求/)
             assert.partialDeepStrictEqual(raw, { purpose: "explain_failure", stopped: "repeat_read",
                 completedChecks: ["list_workspace_capabilities"],
-                readSummary: { executed: 1, cached: 2, recalled: 0, stalled: [
+                readSummary: { executed: 1, cached: 3, recalled: 0, stalled: [
                     { tool: "list_workspace_capabilities", detail: "same_request", cached: true },
                 ] } })
-            assert.doesNotMatch(JSON.stringify(raw), /"ref"|"results"|plan\.add|private|orders|SELECT|credential/)
+            assert.doesNotMatch(JSON.stringify(raw), /"ref"|"results"|component\.add|private|orders|SELECT|credential/)
             if (mode === "invalid") return toolCall("describe_dataset", { sourceId, tableName: "orders" })
             if (mode === "offline") throw aiFailure("ai_connection_failed")
             return { kind: "finish", blocks: [{ kind: "explanation", text: "反复查阅了同一份功能说明，尚未提交修改。" }] }
@@ -145,7 +125,7 @@ test("B33–34 a pre-declaration help loop can explain once, without re-executio
         const blocks = await assistant.turn(assistantInput(task), { ...turnOptions, onToolEvent() { executions++ } })
         assert.equal(executions, 1)
         assert.equal(summaries, mode === "limited" ? 0 : 1)
-        assert.equal(requests, 3 + summaries)
+        assert.equal(requests, mode === "limited" ? 3 : 4 + summaries)
         const last = blocks.at(-1)
         if (mode === "valid") assert.ok(last?.kind === "text" && last.modelText && last.blocked === "repeat_read")
         else {
@@ -168,7 +148,7 @@ test("a failed SQL preflight is explained as a rejected check without forwarding
         execute: async () => assert.fail("no statement may run"),
     }, () => ({
         async request(context, options) {
-            if (++calls === 1) return toolCall("describe_dataset", { delivery: { goal: "query", requirements: [{ requirement: "查询" }] },
+            if (++calls === 1) return toolCall("describe_dataset", {
                 sourceId, tableName: "orders" })
             if (calls === 2) return toolCall("propose_sql", { sourceId, destination: "query", sql: "SELECT private_amount FROM orders" })
             assert.equal(calls, 3)
@@ -204,7 +184,6 @@ test("the terminal explanation unifies inspection and specialist facts without e
                 return Array.from({ length: 21 }, (_, index) => ({ [field]: "private-value-" + index }))
             },
         }, () => ({
-            planEdit(context, options) { return this.request(context, options) },
             async request(context, options) {
                 const prompt = context as { inspectionTargets: { targetRef: string }[]
                     transformTargets: { fields: { ref: string }[] }[] }
@@ -248,7 +227,7 @@ test("one failure explanation respects configured and remaining output limits", 
         const assistant = fixture(async (_context, options) => {
             options.beforeSend(100)
             options.onTokens?.({ inputTokens: 10, outputTokens: 10 })
-            if (!attempts++) return toolCall(invalid.tool, { ...invalid.args, delivery })
+            if (!attempts++) return toolCall(invalid.tool, invalid.args)
             assert.equal(options.finishMode, "explanation")
             assert.equal(options.maxOutputTokens, available ? available - 10 : 512)
             return finish
@@ -259,16 +238,69 @@ test("one failure explanation respects configured and remaining output limits", 
     }
 })
 
+test("a later rejected batch cannot erase the checked proposal or change the delivery receipt", async () => {
+    const sql = "SELECT id, state FROM events"
+    const description = toolCall("describe_dataset", {
+        sourceId, tableName: "events",
+    })
+    const checked = toolCall("validate_query", { sourceId, sql })
+    const table = { id: "private-table", type: "table", title: "清单", queryId: "q" }
+    const detail = { id: "private-detail", type: "detail", title: "明细", queryId: "q",
+        rowFrom: { componentId: table.id, keyField: "id" },
+        pageFilters: [{ field: "state", operator: "eq" }, { field: "id", operator: "eq" }] }
+    const candidate = { version: 3, title: "private-title", queries: [{ id: "q", datasourceId: sourceId, sql }] }
+    const rejected = toolCall("propose_workspace", { create: proposalDocument({
+        ...candidate, components: [table, detail], layout: { type: "container", id: "root", direction: "vertical",
+            children: [table, detail].map(({ id }) => ({ type: "component", componentId: id })) },
+    }) })
+    // Use an invalid mixed batch. Independent inspections of a single revision
+    // may themselves be legal, and must not be made illegal to trigger recovery.
+    const batch = { kind: "metadata", calls: [toolCall("inspect_proposal", { revision: 1 }), toolCall("propose_workspace", { operations: [] })] }
+    const attempts = defaultAssistantLimits.stallLimit + 1
+    const rejectedBatches = Array.from({ length: attempts }, () => batch)
+    const invented = { kind: "finish", blocks: [{ kind: "explanation", text: "未提交校验，已保存。" }] }
+    for (const reply of [invented, { kind: "finish", blocks: [] }]) {
+        const trial = scriptedReads(sourceId, [description, checked, rejected, ...rejectedBatches, reply])
+        const [notice] = await trial.run("查看记录及其详情")
+        const terminal = trial.requests.at(-1)
+        assert.partialDeepStrictEqual(terminal, {
+            purpose: "explain_failure", stopped: "no_progress",
+            failedCheck: { tool: "propose_workspace" },
+            proposalChecks: [{ reason: "关联组件不能单独放在画布上。" }, { reason: "关联详情不能独立接收页面筛选。" }],
+            latestFailure: { code: "metadata_only", batch: { attempts, executed: false } },
+            submissions: [{ tool: "validate_query", passed: 1 }, { tool: "propose_workspace", executed: 1, failed: 1 }],
+            outcome: { draftGenerated: false, saved: false, delivered: false, statementExecuted: false },
+        })
+        assert.doesNotMatch(JSON.stringify(terminal), /private-|SELECT|events/)
+        assert.ok((notice?.kind === "text" || notice?.kind === "question") && notice.systemFacts && notice.blocked)
+        assert.equal(!!notice.modelText, reply === invented)
+        assert.match(notice.systemFacts, /预检通过.*已提交校验.*画布.*页面筛选.*整批未执行.*未交付.*未保存/)
+        assert.doesNotMatch(notice.systemFacts, /已保存|private-|SELECT|inspect_proposal|\[\d+\]/)
+    }
+    const valid = toolCall("propose_workspace", { create: proposalDocument({ ...candidate, components: [table] }) })
+    const direct = scriptedReads(sourceId, [description, checked, rejected, invented])
+    const [directReply] = await direct.run()
+    assert.ok(directReply?.kind === "text" && directReply.modelText && directReply.systemFacts)
+    assert.match(directReply.systemFacts, /已提交校验.*画布.*页面筛选.*未保存/)
+    assert.equal(direct.requests.length, 4)
+    const corrected = scriptedReads(sourceId, [description, checked, rejected, batch, valid])
+    const blocks = await corrected.run()
+    assertDraft(blocks)
+    assert.doesNotMatch(JSON.stringify(blocks), /systemFacts|未通过/)
+    assert.doesNotMatch(JSON.stringify(corrected.requests), /explain_failure/)
+})
+
 test("a failed lookup cannot replace the rejected proposal in the final explanation", async () => {
     for (const phase of ["decision", "execution"]) {
         let steps = 0
         const assistant = fixture(async (context, options) => {
             if (options.finishMode === "explanation") {
                 assert.partialDeepStrictEqual(context, { failedCheck: { tool: "propose_workspace", code: "invalid_union" } })
-                assert.doesNotMatch(JSON.stringify(context), /private-|private_amount|SELECT|unknown_query/)
+                assert.partialDeepStrictEqual(context, { latestFailure: { tool: "describe_workspace" } })
+                assert.doesNotMatch(JSON.stringify(context), /private-|private_amount|SELECT|missing"/)
                 return finish
             }
-            if (++steps === 1) return toolCall(invalid.tool, { ...invalid.args, targets: [target], delivery })
+            if (++steps === 1) return invalid
             if (phase === "decision") throw rejectedInput([
                 { tool: "describe_workspace", code: "unknown_query", path: ["queryId"], reason: "未知查询" },
             ])
@@ -279,24 +311,6 @@ test("a failed lookup cannot replace the rejected proposal in the final explanat
         assert.ok(blocks[0]?.kind === "text" && blocks[0].modelText && blocks[0].blocked)
         assert.ok(!blocks.some(block => block.kind === "draft"))
     }
-})
-
-test("a conflicting action after committing to answer receives an isolated explanation of the real conflict", async () => {
-    let requests = 0
-    const assistant = fixture(async (context, options) => {
-        if (++requests === 1) return toolCall("list_workspace_capabilities", { delivery: { ...delivery, goal: "answer" } })
-        if (options.finishMode !== "explanation") {
-            assert.ok(options.tools.plan_workspace && options.tools.propose_workspace)
-            const decision = await modelDecision(context, options, "native")
-            return decision.calls([{ toolName: "plan_workspace", input: { actions: [{ kind: "other" }] } }])
-        }
-        assert.partialDeepStrictEqual(context, { failedCheck: { code: "destination", tool: "plan_workspace", goal: "answer" } })
-        assert.doesNotMatch(JSON.stringify(context), /private-|SELECT|actions/)
-        return { kind: "finish", blocks: [{ kind: "explanation", text: "我先选了答疑，之后的修改被拒绝，工作台未更改。" }] }
-    })
-    const [result] = await assistant.turn(assistantInput(task), turnOptions)
-    assert.ok(result?.kind === "text" && result.modelText && result.blocked)
-    assert.match(result.text, /答疑/)
 })
 
 test("the final failure contract permits only one explanation on all three transports", async () => {
@@ -311,6 +325,7 @@ test("the final failure contract permits only one explanation on all three trans
             : decision.calls([{ toolName: "assistant_step", input: value }])
         assert.deepEqual(submit(finish), finish)
         for (const rejected of [{ ...finish, taskProgress: {} }, { blocks: [explanation, explanation] },
+            { blocks: [{ ...explanation, systemFacts: "已保存" }] },
             { blocks: [{ ...explanation, refs: ["r1"] }] }, { blocks: [{ kind: "text", text: "成功" }] },
             toolCall("accidental_tool", {})]) {
             assert.throws(() => submit({ kind: "finish", ...rejected }), { reason: "ai_invalid_response" })
@@ -365,7 +380,7 @@ test("an exhausted cumulative budget can only spend the exact remaining bytes on
             const size = sent.length ? 4097 : 16384 - remaining
             options.beforeSend(size)
             sent.push(size)
-            return toolCall("validate_query", { delivery, sourceId, sql: "SELECT private_amount FROM orders" })
+            return toolCall("validate_query", { sourceId, sql: "SELECT private_amount FROM orders" })
         }, { modelRequests: 2, requestKiB: 16 })
         const [block] = await assistant.turn(assistantInput(task), turnOptions)
         assert.deepEqual(sent, remaining ? [12288, 4096] : [16384])
@@ -385,29 +400,27 @@ test("mode conflicts retain the precise correction and only allowlisted properti
         assert.doesNotMatch(JSON.stringify(context), /private-mode|private-candidate/)
         if (options.finishMode === "explanation") {
             assert.doesNotMatch(JSON.stringify(context), /private|SELECT|orders/)
-            assert.partialDeepStrictEqual(context, { failedCheck: { section: "mode", goal: "edit",
-                allowedModes: ["operations", "replace"], path: ["mode"], code: "invalid_value" } })
+            assert.partialDeepStrictEqual(context, { failedCheck: { path: [], code: "unrecognized_keys" } })
             return finish
         }
-        if (decisions++) assert.partialDeepStrictEqual(context, { validation: [{ path: ["mode"], code: "invalid_value",
-            constraint: { expected: "string", choices: ["operations", "replace"] } }] })
-        return toolCall("propose_workspace", { delivery, mode: "private-mode", candidate: { payload: "private-candidate" } })
+        if (decisions++) assert.partialDeepStrictEqual(context, { validation: [{ path: [], code: "unrecognized_keys" }] })
+        return toolCall("propose_workspace", { mode: "private-mode", candidate: { payload: "private-candidate" } })
     }, { modelRequests: 3, repairs: 1 })
     const [block] = await assistant.turn(assistantInput(task), turnOptions)
     assert.equal(decisions, 2)
     assert.ok(block?.kind === "text" && block.modelText)
 })
 
-test("an intervening metadata lookup cannot erase the failed target before the final explanation", async () => {
+test("an intervening metadata lookup cannot erase the rejected operation before the final explanation", async () => {
     let attempts = 0
     const assistant = fixture(async (context, options) => {
         if (options.finishMode === "explanation") {
             assert.partialDeepStrictEqual(context, { completedChecks: ["describe_workspace"], stopped: "repeat_read",
-                failedCheck: { targetProperty: "role", section: "targets" } })
+                failedCheck: { tool: invalid.tool } })
             return finish
         }
-        if (!attempts++) return toolCall(invalid.tool, { ...invalid.args, delivery })
-        assert.match(JSON.stringify(context), /普通表格.*省略 role/)
+        if (!attempts++) return toolCall(invalid.tool, invalid.args)
+        assert.partialDeepStrictEqual(context, { validation: [{ path: ["candidate", "operations", 0, "type"], code: "invalid_union" }] })
         if (attempts === 2) return toolCall("describe_workspace", { queryId: 0 })
         return toolCall("describe_workspace", {})
     })
@@ -415,7 +428,7 @@ test("an intervening metadata lookup cannot erase the failed target before the f
     assert.ok(reply?.kind === "text" && reply.modelText && reply.blocked === "repeat_read")
 })
 
-test("failed targets get contextual repairs then a single isolated model explanation, with no business payload", async () => {
+test("rejected operations get contextual repairs then a single isolated model explanation, with no business payload", async () => {
     const input = assistantInput(task)
     const phases: string[] = []
     const executed: string[] = []
@@ -423,25 +436,28 @@ test("failed targets get contextual repairs then a single isolated model explana
         const decision = await modelDecision(context, options, "native")
         options.beforeSend(Buffer.byteLength(decision.prompt))
         phases.push(options.finishMode!)
-        if (phases.length === 1) return decision.calls([{ toolName: "describe_workspace", input: { delivery } }])
+        if (phases.length === 1) return decision.calls([{ toolName: "describe_workspace", input: {} }])
         if (options.finishMode === "explanation") {
             assert.equal(options.systemPrompt, FAILURE_EXPLANATION_PROMPT)
             assert.deepEqual(Object.keys(decision.tools), ["finish_turn"])
             assert.equal(options.allowBatch, false)
             assert.equal(options.maxOutputTokens, 512)
-            assert.doesNotMatch(decision.prompt, /private|SELECT|operations|queries|results|validation/)
+            assert.doesNotMatch(decision.prompt, /private|SELECT|candidate":|operations":|queries|results|validation/)
             assert.partialDeepStrictEqual(context, { instruction: task.instruction, completedChecks: ["describe_workspace"],
-                submissions: [{ tool: invalid.tool, submitted: 3, executed: 0, failed: 0, passed: 0, cached: 0 }],
-                stopped: "no_progress", failedCheck: { tool: invalid.tool, section: "targets", targetIndex: 0, targetProperty: "role" } })
+                submissions: [{ tool: invalid.tool, submitted: 4, executed: 1, failed: 1, cachedFailures: 3 }],
+                stopped: "no_progress", failedCheck: { tool: invalid.tool } })
             return decision.calls([{ toolName: "finish_turn", input: { blocks: [explanation] } }])
         }
-        if (phases.length > 2) assert.match(decision.prompt, /普通表格.*省略 role/)
+        if (phases.length > 2) assert.ok(Object.hasOwn(context as object, "validation"))
         return decision.calls([{ toolName: invalid.tool, input: invalid.args }])
     })
     const blocks = await assistant.turn(input, { ...turnOptions, onToolEvent: e => executed.push(e.tool) })
-    assert.deepEqual(executed, ["describe_workspace"])
-    assert.deepEqual(phases, ["normal", "normal", "normal", "normal", "explanation"])
-    assert.deepEqual(blocks, [{ kind: "text", text: explanation.text, refs: [], modelText: true, blocked: "no_progress" }])
+    assert.equal(executed[0], "describe_workspace")
+    assert.deepEqual(phases, ["normal", "normal", "normal", "normal", "normal", "explanation"])
+    assert.partialDeepStrictEqual(blocks, [{ kind: "text", text: explanation.text, refs: [], modelText: true, blocked: "no_progress" }])
+    const [notice] = blocks
+    assert.ok(notice?.kind === "text" && notice.systemFacts)
+    assert.match(notice.systemFacts, /提交|校验/)
     assistantResponseSchema.parse({ requestId: input.requestId, traceId: randomUUID(), blocks })
 })
 
@@ -452,8 +468,8 @@ test("invalid replies, timeouts and exhausted quota do not restart execution or 
         const assistant = fixture(async (context, options) => {
             options.beforeSend(100)
             if (options.finishMode !== "explanation") {
-                if (mode === "private") return toolCall("plan_workspace", { delivery, actions: [{ kind: "displayRule" }], targets })
-                return toolCall(invalid.tool, { ...invalid.args, delivery })
+                if (mode === "private") return toolCall("plan_transform", {})
+                return toolCall(invalid.tool, invalid.args)
             }
             count++
             if (mode === "private") {
@@ -469,15 +485,18 @@ test("invalid replies, timeouts and exhausted quota do not restart execution or 
         }, { repairs: 1, modelRequests: mode === "limit" ? 2 : 5 })
         const result = assistant.turn(assistantInput(task), { ...turnOptions, signal: controller.signal,
             assertCurrent() { if (revoked) throw new Error("permission changed") },
-            onToolEvent() { assert.fail("no executor may be reached") } })
+            onToolEvent(event) { assert.equal(event.tool, invalid.tool) } })
         if (mode === "cancel") await assert.rejects(result, { reason: "ai_cancelled" })
         else if (mode === "revoked") await assert.rejects(result, /permission changed/)
         else {
             const [block] = await result
-            if (mode === "private") assert.ok(block?.kind === "text" && block.privateContext && block.modelText)
+            if (mode === "private") {
+                assert.ok(block?.kind === "text" && block.privateContext && block.modelText && block.systemFacts)
+                assert.doesNotMatch(block.systemFacts, /private|金额|SELECT|orders/)
+            }
             else {
                 assert.ok(block?.kind === "question" && !block.modelText && block.blocked === "turn_limit")
-                assert.match(block.text, /展示位置/)
+                assert.match(block.text, /第 1 项修改未通过检查/)
                 assert.doesNotMatch(block.text, /private/)
             }
         }
@@ -485,22 +504,14 @@ test("invalid replies, timeouts and exhausted quota do not restart execution or 
     }
 })
 
-function verifiedDisplay(raw: unknown) {
-    const context = raw as { purpose?: string; expected?: { possibleRefs: string[] }[] }
-    if (context.purpose !== "review_delivery") return
-    return toolCall("review_delivery", { decision: "deliver", items: [{ taskId: "t1", status: "completed", refs: context.expected![0]!.possibleRefs }] })
-}
-
 test("valid correction can switch strategy and a model explanation can end recovery without a second explanation", async () => {
     for (const complete of [true, false]) {
-        const steps = [toolCall(invalid.tool, { ...invalid.args, delivery }), complete ?
-            toolCall("plan_workspace", { delivery, targets: [target],
-                actions: [{ kind: "columnWidth", targetId: "orders", field, width: 186 }] }) : finish]
-        const assistant = fixture(async (raw, options) => {
-            const review = verifiedDisplay(raw)
-            if (review) return review
+        const steps = [toolCall(invalid.tool, invalid.args), complete ?
+            toolCall("propose_workspace", {
+                operations: [{ type: "component.update", componentId: "orders", changes: { columns: [{ field, width: 186 }] } }] }) : finish]
+        const assistant = fixture(async (_raw, options) => {
             assert.equal(options.finishMode, "normal")
-            assert.ok(options.tools.plan_workspace && options.tools.propose_workspace)
+            assert.ok(options.tools.propose_workspace)
             return steps.shift()
         })
         const blocks = await assistant.turn(assistantInput(task), turnOptions)
@@ -527,21 +538,16 @@ test("authorized calculations use a query and display-only conversions use a pen
     for (const path of ["query", "script"]) {
         const instruction = path === "query" ? "把该列原值除以100，作为查询结果返回" : "按原值的百分之一展示该列"
         const input = assistantInput({ ...task, instruction })
-        const goal = { goal: "edit", requirements: [{ id: "t1", requirement: instruction }] }
         const proposals: TransformProposal[] = []
         let requests = 0
         const assistant = fixture(async (context, options) => {
-            const review = verifiedDisplay(context)
-            if (review) return review
             if (++requests === 2 && path === "script") {
                 assert.partialDeepStrictEqual(context, { purpose: "write_transform" })
                 return toolCall("write_transform", { source })
             }
             assert.equal(requests, 1)
-            assert.ok(options.tools.plan_transform && options.tools.plan_workspace && options.tools.propose_workspace)
-            if (path === "query") return toolCall("propose_workspace", { delivery: goal, mode: "operations",
-                targets: [{ taskId: "t1", componentId: "orders", kind: "query", queryId: "q", intent: "changed" }],
-                candidate: { operations: [{ type: "query.replace", query: { id: "q", datasourceId: sourceId, sql } }] } })
+            assert.ok(options.tools.plan_transform && options.tools.propose_workspace)
+            if (path === "query") return toolCall("propose_workspace", { operations: [{ type: "query.replace", query: { id: "q", datasourceId: sourceId, sql } }] })
             const { transformTargets } = context as { transformTargets: { fields: { name: string; ref: string }[] }[] }
             const selected = transformTargets[0]?.fields.find(item => item.name === field)
             assert.ok(selected)
@@ -563,28 +569,21 @@ test("authorized calculations use a query and display-only conversions use a pen
     }
 })
 
-test("replanning restores authorized alternatives and lets the model submit a checked replacement query", async () => {
+test("a failed proposal retains authorized alternatives and lets the model submit a checked replacement query", async () => {
     const instruction = "把金额从分换算为元，查询结果也要按元返回"
     const sql = "SELECT private_amount / 100.0 AS private_amount FROM orders"
     let attempts = 0
     const assistant = fixture(async (context, options) => {
         assert.equal(options.finishMode, "normal")
         if (++attempts === 1) {
-            return toolCall("propose_workspace", { mode: "operations", targets: [target],
-                delivery: { goal: "edit", requirements: [{ id: "t1", requirement: instruction }] },
-                candidate: { operations: [{ type: "table.columns", componentId: "orders", columns: [{ field, format: "unavailable" }] }] } })
+            return toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: "orders", changes: { columns: [{ field, format: "unavailable" }] } }] })
         }
-        if (attempts === 2) {
-            assert.ok(options.tools.replan)
-            return toolCall("replan", {})
-        }
-        assert.equal(attempts, 3)
-        assert.ok(options.tools.plan_workspace && options.tools.plan_transform && options.tools.propose_workspace)
+        assert.ok(!options.tools.replan)
+        assert.equal(attempts, 2)
+        assert.ok(options.tools.plan_transform && options.tools.propose_workspace)
         assert.ok(!options.tools.propose_sql)
-        assert.ok(!Object.hasOwn(context as object, "targets"), "failed target does not become a checkpoint")
-        return toolCall("propose_workspace", { mode: "operations",
-            targets: [{ taskId: "t1", componentId: "orders", kind: "query", queryId: "q", intent: "changed" }],
-            candidate: { operations: [{ type: "query.replace", query: { id: "q", datasourceId: sourceId, sql } }] } })
+        assert.ok(!Object.hasOwn(context as object, "targets"), "rejected operation does not become a checkpoint")
+        return toolCall("propose_workspace", { operations: [{ type: "query.replace", query: { id: "q", datasourceId: sourceId, sql } }] })
     })
     const blocks = await assistant.turn(assistantInput({ ...task, instruction }), {
         ...turnOptions, transformProtocol: true, onProposal() { assert.fail("no automatic script fallback") },

@@ -58,7 +58,7 @@ async function setup(t: TestContext, scripts = false) {
         timeAxis: { as: "day", field: "registered", unit: "day" }, annotations: { dimensions: ["day"], measures: [{ fn: "count", field: "id", as: "users" }] } }
     const users = { ...base, id: list.queryId, fields: ["id"], sql: "SELECT id FROM records ORDER BY id" }
     const dayRows = { ...users, identity: "id", id: child.queryId, fields: ["id", "name"], sql: "SELECT id, name FROM records ORDER BY id", limit: 1 }
-    const document = { version: 2, title: "独立点击明细", queries: [days, users, dayRows], components: [chart, list, child] }
+    const document = { version: 3, title: "独立点击明细", queries: [days, users, dayRows], components: [chart, list, child] }
     const saved = await post(root, document)
     assert.equal(saved.statusCode, 201, saved.body)
     const { id, revision } = saved.json<{ id: string; revision: number }>()
@@ -84,13 +84,13 @@ async function setup(t: TestContext, scripts = false) {
 
 test("chart-owned rows and totals intersect the clicked day, owner conditions and local filters without changing the user list", async t => {
     const { read, details } = await setup(t)
-    const original = { rows: [1, 2, 3, 4, 5, 6].map(id => ({ id })), hasMore: false }
+    const original = { rows: [1, 2, 3, 4, 5, 6].map(id => ({ id })), hasMore: false, defaultSorts: [{ field: "id", direction: "asc" }] }
     const search = { fields: ["name"], value: "end" }
     for (const draft of [false, true]) {
         assert.deepEqual((await read(list.id, {}, draft)).json(), original)
         const point = (extra = {}, total = false) => read(child.id, { link, ...extra }, draft, total)
-        assert.deepEqual((await point()).json(), { rows: [{ id: 2, name: "start" }], hasMore: true })
-        assert.deepEqual((await point({ offset: 1 })).json(), { rows: [{ id: 5, name: "end" }], hasMore: false })
+        assert.deepEqual((await point()).json(), { rows: [{ id: 2, name: "start" }], hasMore: true, defaultSorts: [{ field: "id", direction: "asc" }] })
+        assert.deepEqual((await point({ offset: 1 })).json(), { rows: [{ id: 5, name: "end" }], hasMore: false, defaultSorts: [{ field: "id", direction: "asc" }] })
         assert.deepEqual((await point({}, true)).json(), { total: 2 })
         assert.deepEqual((await point({ table: { search } }, true)).json(), { total: 1 })
         assert.deepEqual((await point({ link: { ...link, value: "2026-01-02" } })).json().rows, [{ id: 6, name: "after" }])
@@ -171,7 +171,7 @@ test("card inspections inherit owner predicates and page controls for pages and 
     for (const owner of [count, metric]) {
         const table = { ...child, subview: { ownerId: owner.id, event: "inspect", mode: "dialog", title: "明细" } }
         const document = {
-            version: 2, title: "卡片明细", queries: [owner === count ? base : total, dayRows], components: [owner, table],
+            version: 3, title: "卡片明细", queries: [owner === count ? base : total, dayRows], components: [owner, table],
         }
         const saved = await post(root, document)
         assert.equal(saved.statusCode, 201, saved.body)

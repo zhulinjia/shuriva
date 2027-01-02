@@ -58,16 +58,22 @@ export function PendingAssistantRun({ requestId }: { requestId: string }) {
     }, [])
     const { data, isError } = useRun(requestId, undefined, enabled)
     const last = data?.stages.at(-1)
-    if (!data || !last || isError) return <span className="text-caption text-muted-foreground">正在处理…</span>
+    if (!data || !last || isError) return <span className="text-caption text-muted-foreground">正在等待助手响应…</span>
     const current = data.adjustingFilters ? "正在调整筛选条件…" : stageLabel[last.stage]
+    const latest = data.tools.at(-1)
     return (
-        <span className="text-caption text-muted-foreground" data-assistant-stage={last.stage}>
-            {data.state === "running" ? current : stateLabel[data.state]} · {data.elapsedMs} ms
-            {!!data.toolsOmitted && <span className="block">已省略较早的 {data.toolsOmitted} 次操作</span>}
-            {data.tools.map((tool, index) => <span key={index} className="block wrap-anywhere">
-                {toolLabel[tool.tool]} · {toolOutcome(tool)} · {tool.elapsedMs} ms <code>{tool.tool}</code>
-            </span>)}
-        </span>
+        <div className="min-w-0 flex-1 text-caption leading-5 text-muted-foreground wrap-anywhere" data-assistant-stage={last.stage}>
+            <p>{data.state === "running" ? current : stateLabel[data.state]} · {data.elapsedMs} ms</p>
+            {latest && <p>最近结果 · {toolLabel[latest.tool]} · {toolOutcome(latest)} · {latest.elapsedMs} ms</p>}
+            {data.tools.length > 1 && <details>
+                <summary className="w-fit cursor-pointer hover:text-foreground">查看工具记录（{data.tools.length} 次）</summary>
+                <ol aria-label="本轮工具记录" className="mt-1 max-h-40 space-y-1 overflow-auto border-l pl-2 tabular-nums">
+                    {data.tools.map((tool, index) => <li key={index}>
+                        {index + 1}. {toolLabel[tool.tool]} · {toolOutcome(tool)} · {tool.elapsedMs} ms <code>{tool.tool}</code>
+                    </li>)}
+                </ol>
+            </details>}
+        </div>
     )
 }
 
@@ -86,7 +92,6 @@ function Report({ requestId, traceId }: Run) {
             </ol>
             {data.tools.length > 0 && (
                 <ol className="space-y-1 border-t pt-2">
-                    {!!data.toolsOmitted && <li className="text-muted-foreground">已省略较早的 {data.toolsOmitted} 次操作</li>}
                     {data.tools.map((step, i) => (
                         <li className="flex justify-between gap-2" key={i}>{toolLabel[step.tool]} · {toolOutcome(step)}<span className="shrink-0">{step.elapsedMs} ms</span></li>
                     ))}

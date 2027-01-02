@@ -36,6 +36,7 @@ export type TransformBinding = z.infer<typeof transformBindingSchema>
 export const transformShape = { transforms: z.array(transformBindingSchema).min(1).optional() }
 
 type Component = WorkspaceDocument["components"][number]
+type TransformQuery = Pick<WorkspaceQuery, "id" | "fields">
 export function hasTransforms(document: WorkspaceDocument) {
     return document.components.some((item) => "transforms" in item && item.transforms?.length)
 }
@@ -52,7 +53,7 @@ export function transformOutput(component: Component, field: string) {
     if (component.type === "table" || component.type === "detail") return "text"
 }
 
-export function transformAllowed(component: Component, query: WorkspaceQuery, spec: TransformSpec): boolean {
+export function transformAllowed(component: Component, query: TransformQuery, spec: TransformSpec): boolean {
     if (component.type === "placeholder" || component.queryId !== query.id) return false
     const { target, output } = spec
     const expected = transformOutput(component, target)
@@ -61,7 +62,7 @@ export function transformAllowed(component: Component, query: WorkspaceQuery, sp
 }
 
 // Two independent bindings may consume the same authorized raw projection.
-export function transformFieldAllowed(component: Component, query: WorkspaceQuery, _target: string, field: string) {
+export function transformFieldAllowed(component: Component, query: TransformQuery, _target: string, field: string) {
     if (component.type === "placeholder" || component.queryId !== query.id) return false
     if (component.type === "count") return field === "count"
     if (!query.fields.includes(field)) return false

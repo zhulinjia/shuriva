@@ -39,35 +39,64 @@ test("only an unsent attempt can return its slot, and a hard rejection does not 
     assert.throws(() => budget.begin({}), { reason: "ai_tool_budget_exhausted" })
 })
 
-test("progress gives an early warning for review or an expensive next read without changing hard limits", () => {
+test("progress warns before an expensive next read without reserving a separate review", () => {
     const budget = new TurnBudget({ ...defaultAssistantLimits, modelRequests: 3, requestKiB: 3 })
     const reads = new TurnReads()
     budget.begin({})
     budget.reserve(1024)
-    assert.equal(budget.shouldDeliver(false), false)
-    const review = reads.prompt(budget, 5, false, false, true)
-    assert.partialDeepStrictEqual(review?.progress, { remainingRequests: 2, remainingBytes: 2048,
-        lastChance: true, reserveForReview: true })
-    assert.match(review!.instructionOnReuse!, /复核/)
-    assert.match(review!.instructionOnReuse!, /explanation/)
+    assert.equal(budget.shouldDeliver(), false)
+    const progress = reads.prompt(budget, 5, { accepted: false, correcting: false, canDiscuss: false })
+    assert.equal(progress?.progress.remainingRequests, 2)
+    assert.equal(progress?.progress.reserveForCorrection, true)
+    assert.ok(!Object.hasOwn(progress!.progress, "reserveForReview"))
     budget.begin({})
     budget.reserve(512)
-    assert.match(reads.prompt(budget, 4, false, false)!.instructionOnReuse!, /最后一次请求/)
+    const last = reads.prompt(budget, 4, { accepted: false, correcting: false, canDiscuss: true })
+    assert.match(last!.instructionOnReuse!, /最后一次请求/)
     assert.equal(budget.remainingRequests, 1)
     assert.equal(budget.requestIssue(1536), undefined)
 
     const expensive = new TurnBudget({ ...defaultAssistantLimits, requestKiB: 3 })
     expensive.begin({})
     expensive.reserve(1025)
-    assert.equal(expensive.shouldDeliver(false), true)
+    assert.equal(expensive.shouldDeliver(), true)
     assert.equal(expensive.requestIssue(2047), undefined)
+})
+
+test("an expensive recent request warns early without withholding the remaining bytes", () => {
+    const budget = new TurnBudget({ ...defaultAssistantLimits, requestKiB: 10 })
+    budget.begin({})
+    budget.reserve(1024)
+    budget.begin({})
+    budget.reserve(4096)
+    assert.equal(budget.estimatedRequestBytes, 4096)
+    assert.deepEqual(budget.decisionRoom(), { affordable: 1, delivery: 1 })
+    assert.equal(budget.shouldDeliver(), true)
+    assert.equal(budget.requestIssue(5120), undefined)
+    budget.begin({})
+    budget.reserve(5120)
+    assert.equal(budget.remainingBytes, 0)
+})
+
+test("room for a correction is advisory and respects a disabled repair budget", () => {
+    for (const repairs of [0, 1]) {
+        const budget = new TurnBudget({ ...defaultAssistantLimits, modelRequests: 3, repairs })
+        budget.begin({})
+        budget.reserve(512)
+        const hint = new TurnReads().prompt(budget, 4, {
+            accepted: false, correcting: false, canDiscuss: true,
+        })
+        assert.equal(!!hint?.progress.reserveForCorrection, repairs === 1)
+        assert.equal(budget.remainingRequests, 2)
+        assert.equal(budget.usage.repair, "none")
+    }
 })
 
 test("restoring a compacted page retains reuse feedback and only non-empty evidence can advance the batch", () => {
     const reads = new TurnReads()
     const prior = { tool: "describe_dataset" as const, ref: "r2" }
     reads.reuse(prior, 2, false, true)
-    assert.deepEqual(reads.complete(), { advanced: true, reused: [{ ...prior, cached: true, detail: "same_request", callIndex: 2 }] })
+    assert.deepEqual(reads.complete(), { advanced: true, reused: [{ ...prior, cached: true, detail: "restored", callIndex: 2 }] })
     reads.reuse(prior)
     assert.equal(reads.complete().advanced, false)
     reads.reuse({ ...prior, emptyPage: true }, 0, false, true)

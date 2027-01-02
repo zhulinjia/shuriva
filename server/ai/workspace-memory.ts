@@ -2,9 +2,9 @@ import { randomUUID } from "node:crypto"
 import { isDeepStrictEqual } from "node:util"
 import { stableDocumentJson } from "../../shared/document-json.js"
 import type { AssistantTurn } from "../../shared/schemas/assistant-turn.js"
-import { MAX_TASK_ITEMS, hasRemainingTasks, taskProgressSchema, type TaskProgress } from "../../shared/schemas/task-progress.js"
+import { hasRemainingTasks, type TaskProgress } from "../../shared/schemas/task-progress.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { maxWorkspaceRules, maxWorkspaceTasks, type MemoryChange, type RuleContent, type SavedTask, type WorkspaceMemory } from "../../shared/schemas/workspace-memory.js"
+import { maxWorkspaceRules, maxWorkspaceTasks, type MemoryChange, type RuleContent, type WorkspaceMemory } from "../../shared/schemas/workspace-memory.js"
 import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
 import { workspaceSourceIds } from "../../shared/workspace-sources.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
@@ -14,12 +14,9 @@ import type { WorkspaceStore } from "../workspaces/store.js"
 import { prepareEditor, validateEditor } from "./candidate-editor.js"
 import { prepareSources, type GenerationScope, type GenerationSources } from "./generation-sources.js"
 import {
-    propagateReview,
     publicDescription,
     publicProgress,
-    reconcile,
     ruleBinding,
-    taskChecks,
     visibleRule,
     visibleTask,
 } from "./memory-projection.js"
@@ -116,27 +113,6 @@ function changeRule(
     state.rules.push({ ...rule, ...binding, id: prior?.id ?? randomUUID(), revision: (prior?.revision ?? 0) + 1, status: "confirmed" })
 }
 
-export function mergeProgress(prior: SavedTask, report: TaskProgress, before?: WorkspaceDocument, after?: WorkspaceDocument) {
-    const updated = before && after ? reconcile(prior, after, taskChecks(before, prior.progress)) : prior
-    const items = updated.progress.items.map((item) => {
-        const next = report.items.find((candidate) => candidate.id === item.id)
-        if (!next || item.status === "cancelled" || item.status === "paused") return item
-        if (next.requirement !== item.requirement) invalid("继续制作时沿用原有事项的 ID 和需求，新增事项请分配独立 ID。")
-        const dependsOn = [...new Set([...(item.dependsOn ?? []), ...(next.dependsOn ?? [])])]
-        return { ...next, ...(dependsOn.length && { dependsOn }) }
-    })
-    for (const item of report.items) if (!items.some((previous) => previous.id === item.id)) items.push(item)
-    const result = taskProgressSchema.safeParse({ ...report, items })
-    if (!result.success) invalid(`合并后的任务有重复、循环依赖或超过 ${MAX_TASK_ITEMS} 项，请拆分为独立任务组。`)
-    const needsReview = updated.needsReview.filter((id) => !items.some((i) => i.id === id && i.status === "completed"))
-    return propagateReview({
-        ...updated,
-        progress: result.data,
-        needsReview,
-        missingComponents: updated.missingComponents.filter((id) => needsReview.includes(id)),
-    })
-}
-
 export class WorkspaceMemoryService {
     readonly #receipts = new Map<string, Receipt>()
     constructor(
@@ -151,7 +127,10 @@ export class WorkspaceMemoryService {
             .prepare("SELECT revision, encrypted_payload FROM workspace_assistant_memory WHERE workspace_id=?")
             .get(id) as { revision: number; encrypted_payload: string } | undefined
         if (!row) return { purpose: "workspace-memory", workspaceId: id, revision: 0, rules: [], tasks: [] }
-        const data = storedMemorySchema.parse(this.storage.open(row.encrypted_payload))
+        const result = storedMemorySchema.safeParse(this.storage.open(row.encrypted_payload))
+        if (!result.success)
+            throw new ServiceError("conflict", "此工作台的制作进度或规则格式不受支持，未修改原数据。")
+        const { data } = result
         if (data.workspaceId !== id || data.revision !== row.revision) conflict()
         return data
     }
@@ -255,7 +234,7 @@ export class WorkspaceMemoryService {
                     else {
                         if (
                             current.status === "cancelled" ||
-                            current.status === "completed" ||
+                            current.status === "closed" ||
                             (change.state === "resume" && current.status !== "paused") ||
                             (change.state === "pause" && current.status !== "active")
                         )
@@ -335,7 +314,6 @@ export class WorkspaceMemoryService {
                 document: WorkspaceDocument,
                 progress: TaskProgress,
                 allOrNothing: boolean,
-                merged?: SavedTask,
             ) => {
                 if (
                     !full ||
@@ -353,7 +331,6 @@ export class WorkspaceMemoryService {
                 const now = Date.now()
                 for (const [key, value] of this.#receipts) if (value.expires <= now) this.#receipts.delete(key)
                 if (this.#receipts.size >= 128) this.#receipts.delete(this.#receipts.keys().next().value!)
-                const needsReview = merged?.needsReview ?? []
                 taskLink = {
                     id: task?.id ?? randomUUID(),
                     revision: (task?.revision ?? 0) + 1,
@@ -374,10 +351,7 @@ export class WorkspaceMemoryService {
                         allOrNothing,
                         sourceIds,
                         stamp,
-                        checks: [],
-                        needsReview,
-                        missingComponents: merged?.missingComponents ?? [],
-                        status: hasRemainingTasks(progress) || progress.items.some((i) => i.status === "paused") ? "active" : "completed",
+                        status: hasRemainingTasks(progress) || progress.items.some((i) => i.status === "paused") ? "active" : "closed",
                     },
                 })
                 return id
@@ -410,7 +384,7 @@ export class WorkspaceMemoryService {
             if (!previous && state.tasks.length >= maxWorkspaceTasks)
                 throw new ServiceError("invalid_input", `制作任务已达 ${maxWorkspaceTasks} 组。再次保存将仅保存工作台文档。可在“制作进度与规则”中移除不再需要的任务，再发起新任务。`, "workspace_progress_full")
             state.tasks = state.tasks.filter((t) => t !== previous)
-            state.tasks.unshift({ ...task, workspaceRevision: saved.revision, checks: taskChecks(saved.document, task.progress) })
+            state.tasks.unshift({ ...task, workspaceRevision: saved.revision })
             this.write(state)
             return () => this.#receipts.delete(id)
         }

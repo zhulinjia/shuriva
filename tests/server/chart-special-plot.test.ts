@@ -52,7 +52,7 @@ test("scatter validates the raw X type independently of the X label script", asy
     const headers = { ...WRITE_HEADERS, cookie }
     const root = "/api/workspaces"
     const document = (chartType: string) => workspaceDocumentSchema.parse({
-        version: 2, title: "统计", components: [{ id: "chart", queryId: "q", type: "chart", chartType, title: "分布", xField: "name", yField: "id" }],
+        version: 3, title: "统计", components: [{ id: "chart", queryId: "q", type: "chart", chartType, title: "分布", xField: "name", yField: "id" }],
         queries: [{
             id: "q",
             datasourceId,

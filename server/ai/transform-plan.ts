@@ -1,6 +1,7 @@
 import type { TransformExample } from "../../shared/schemas/transform-preview.js"
 import type { TransformIntents } from "./transform-intents.js"
 import { publicTimeCaptions } from "./time-projection.js"
+import { chartFieldLabels } from "../../shared/schemas/workspace-blocks/statistic-labels.js"
 import { taskRequirement } from "./display-scope.js"
 import { containingSubview } from "../../shared/workspace-subviews.js"
 import { randomBytes } from "node:crypto"
@@ -10,7 +11,7 @@ import {
 } from "../../shared/schemas/browser-transform.js"
 import type { TransformRepairRequest } from "../../shared/schemas/transform-access.js"
 import { transformCandidateSchema } from "../../shared/schemas/transform-edit.js"
-import type { TaskProgress } from "../../shared/schemas/task-progress.js"
+import { MAX_TASK_ITEMS, type TaskProgress } from "../../shared/schemas/task-progress.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { transformKey } from "../workspaces/transform-access.js"
 import { resolveBindingTable } from "../workspaces/runtime-validation.js"
@@ -28,7 +29,6 @@ import { planningTools } from "./tools/planning.js"
 import { SPECIALIST_PROMPT } from "./prompt.js"
 import { planTransformSchema, repairTransformSchema, scriptReasons, transformValidation, writeTransformSchema, type TransformBlock, type TransformTargetPlan } from "./schemas/transform-plan.js"
 import { attemptKey } from "./turn-progress.js"
-import { tasksOf } from "./delivery-goal.js"
 import type { TransformTickets } from "./transform-tickets.js"
 import type { Turn, TurnOptions } from "./turn-state.js"
 import type { WorkspaceModel } from "./workspace-model.js"
@@ -80,7 +80,7 @@ function scriptQueue() {
 
 // Per-turn handles never serve as authorization. Resolve the same current projection as the runtime.
 function targetsFor(document: WorkspaceDocument, scope: GenerationScope, targetId?: string,
-    intents?: ReturnType<TransformIntents["read"]>) {
+    intents?: ReturnType<TransformIntents["read"]>, visible?: ReadonlySet<string>) {
     const targets: Target[] = []
     // Only share query facts during this synchronous scan. Each component
     // still has its own visibility, transforms and field handles.
@@ -90,7 +90,7 @@ function targetsFor(document: WorkspaceDocument, scope: GenerationScope, targetI
     const lookup = new Map<string, { field: Field; byName: Map<string, Field>; projection: ReturnType<typeof transformProjection> }>()
     const anchors = new Map<string, (field: string) => QueuedTransform>()
     for (const component of document.components) {
-        if (targetId && targetId !== component.id) continue
+        if (targetId && targetId !== component.id || visible && !visible.has(component.id)) continue
         if (component.type === "table" && component.form?.standalone) continue
         if (component.type === "placeholder") continue
         const query = document.queries.find((item) => item.id === component.queryId)
@@ -113,6 +113,8 @@ function targetsFor(document: WorkspaceDocument, scope: GenerationScope, targetI
                 ...(previous && { previous: transformKey(previous) }) }
         })
         const byName = new Map<string, Field>()
+        const labels = component.type === "chart" ? chartFieldLabels(component) :
+            "fieldLabels" in component ? component.fieldLabels : undefined
         const fieldsForTarget = component.type === "count" ? [{ name: "count", type: "integer" }] : result.outputTable.columns
         for (const { name, type } of fieldsForTarget) {
             if (!projection.fields.has(name)) continue
@@ -133,7 +135,7 @@ function targetsFor(document: WorkspaceDocument, scope: GenerationScope, targetI
                     return handle
                 },
                 output,
-                label: column?.label ?? ("fieldLabels" in component ? component.fieldLabels?.find((item) => item.field === name)?.label : undefined),
+                label: column?.label ?? labels?.find((item) => item.field === name)?.label,
                 ...(existing && { existing: true, previous: { scope: existing.scope, output: existing.output, ...(requirement && { requirement }) } }),
                 ...(!output && { inputOnly: true }),
             }
@@ -225,39 +227,49 @@ function currentTargets(directory: ReturnType<typeof targetsFor>, queue: Transfo
     })
 }
 
-export function draftTransforms(turn: Turn, document: WorkspaceDocument, available: boolean, progress?: TaskProgress): FollowUp | undefined {
-    const plans = turn.targets?.filter(t => t.check === "transform")
-    if (!plans?.length || !turn.delivery) return
-    const directory = available && targetsFor(document, turn.scope, turn.targetId)
+export function draftTransforms(turn: Turn, document: WorkspaceDocument, available: boolean,
+    progress?: TaskProgress, visible?: ReadonlySet<string>): FollowUp | undefined {
+    const plans = turn.pendingTransforms
+    if (!plans?.length) return
+    const directory = available && targetsFor(document, turn.scope, turn.targetId, undefined, visible)
     const queue = scriptQueue()
-    const tasks: TaskProgress = progress ?? { items: tasksOf(turn, turn.delivery).map(({ id, requirement }) => ({ id, requirement, status: "pending" })) }
-    const items = tasks.items.map((item): TaskProgress["items"][number] => {
-        const selected = plans.filter(p => p.taskId === item.id)
-        if (!selected.length || ["skipped", "paused", "cancelled"].includes(item.status)) return item
-        const matches = selected.flatMap(({ componentId, kind, field }) => {
-            if (!directory) return []
-            const target = directory.targets.find(t => t.componentId === componentId && (t.type === "table" ? "column" : t.type === "detail" ? "component" : t.type) === kind)
-            if (!field || !target?.fields.some(f => f.name === field && !f.inputOnly)) return []
-            return [directory.anchors.get(componentId)!(field)]
-        })
-        const { evidence: _proof, componentIds: _ids, ...rest } = item
-        if (matches.length !== selected.length) return { ...rest, status: "blocked",
-            reason: available ? "无法在当前草稿中核实全部可提案的显示字段。" : "当前会话未开放显示脚本提案。",
+    const items = [...(progress?.items ?? [])]
+    const byId = new Map(items.map(item => [item.id, item]))
+    const updates = new Map<string, boolean>()
+    let id = "display"
+    while (byId.has(id)) id += "_"
+    for (const plan of plans) {
+        const task = plan.taskId ? byId.get(plan.taskId) : undefined
+        const status = task?.status ?? (plan.taskId && turn.priorTaskProgress?.items.find(i => i.id === plan.taskId)?.status)
+        if (status === "skipped" || status === "paused" || status === "cancelled") continue
+        const key = task?.id ?? id
+        const target = directory && directory.targets.find(t => t.componentId === plan.componentId)
+        const allowed = !!target && target.fields.some(f => f.name === plan.field && !f.inputOnly)
+        if (allowed && directory) queue.enqueue(directory.anchors.get(plan.componentId)!(plan.field))
+        updates.set(key, (updates.get(key) ?? true) && allowed)
+    }
+    if (!updates.size) return
+    // The task list holds one reminder for ungrouped fields. Its display
+    // capacity must never limit the number of independently bound targets.
+    const full = updates.has(id) && items.length === MAX_TASK_ITEMS
+    if (updates.has(id) && !full) items.push({ id, requirement: "生成并确认显示脚本", status: "pending" })
+    const reminders = items.map((item): TaskProgress["items"][number] => {
+        const availableFields = updates.get(item.id)
+        if (availableFields === undefined) return item
+        if (!availableFields) return { ...item, status: "blocked",
+            reason: available ? "无法在当前草稿中找到全部可提案的显示字段。" : "当前会话未开放显示脚本提案。",
             suggestion: "请核对字段和可用能力，或继续评估其他展示方式。" }
-        const componentIds = [...new Set(matches.map(t => t.componentId))]
-        matches.forEach(queue.enqueue)
-        return { ...rest, status: "needs_input", componentIds,
+        return { ...item, status: "needs_input",
             reason: "草稿已包含目标字段，显示脚本尚未提案。",
             suggestion: "根据草稿中的字段生成提案，试运行后确认所需脚本。" }
     })
-    return { queue: { targets: queue.targets }, progress: { ...tasks, items } }
+    return { queue: { targets: queue.targets }, progress: { ...progress, items: reminders, ...(full && { interrupted: true }) } }
 }
 
 function proposalTasks(sequence: QueuedTransform[]): FollowUp {
     const items = sequence.map((target, index): TaskProgress["items"][number] => {
         const { componentId, field } = target
-        const item = { id: "transform" + (index + 1), requirement: `「${componentId.slice(0, 80)}」的「${field.slice(0, 100)}」显示脚本`,
-            componentIds: [componentId] }
+        const item = { id: "transform" + (index + 1), requirement: `「${componentId.slice(0, 80)}」的「${field.slice(0, 100)}」显示脚本` }
         if (!index) return { ...item, status: "needs_input", reason: "已生成提案，尚未启用。", suggestion: "请试运行并确认。" }
         return { ...item, status: "pending", reason: "尚未生成此项提案。", suggestion: "核实已确认的修改后继续处理。" }
     })
@@ -271,11 +283,10 @@ function indexedIssue(issue: Feedback, index: number): Feedback {
 type SourceRequest = { inputs: { name: string }[]; output: TransformSpec["output"]; diagnostic?: Diagnostic }
 
 async function generate(model: WorkspaceModel, prompt: SourceRequest, signal: AbortSignal, check: () => void, budget: TurnBudget,
-    scope: Pick<GenerationScope, "assertStructureCurrent">, record?: TurnOptions["record"]) {
+    scope: Pick<GenerationScope, "assertStructureCurrent">, record?: TurnOptions["record"], journal?: TurnOptions["journal"]) {
     const repair = "diagnostic" in prompt
     const schema = repair ? repairTransformSchema : writeTransformSchema
-    const send = model.planEdit?.bind(model)
-    if (!send) throw aiFailure("ai_invalid_tool_call")
+    const send = model.request.bind(model)
     let retried = false
     const result = await generatePrivate("write_transform", {
         async request(validation) {
@@ -286,7 +297,8 @@ async function generate(model: WorkspaceModel, prompt: SourceRequest, signal: Ab
                 budget.begin(context)
                 const raw = await waitForGeneration(() => send(structuredClone(context), {
                     signal, systemPrompt: SPECIALIST_PROMPT, tools: planningTools(repair ? "repairSource" : "source"), allowBatch: false, allowFinish: false,
-                    maxOutputTokens: budget.remainingOutputTokens, onDispatch: span.sent,
+                    maxOutputTokens: budget.remainingOutputTokens,
+                    onDispatch(bytes, sizes) { span.sent(bytes, sizes); journal?.isolatedCall("script") },
                     onTokens(usage) { span.onTokens(usage); budget.tokens(usage) },
                     beforeSend(bytes) { check(); budget.reserve(bytes) },
                 }), signal)
@@ -371,7 +383,7 @@ export function createTransformPlan(request: Request): TransformPlan | undefined
     const { input, options, scope, model, signal, budget, tickets } = request
     const { editor } = input
     const { onProposal, session } = options
-    if (!options.transformProtocol || !onProposal || !tickets.available || !model.planEdit || !editor) return
+    if (!options.transformProtocol || !onProposal || !tickets.available || !editor) return
     const intents = request.intentRefs && request.intents?.read(request.intentRefs)
     const directory = targetsFor(editor.document, scope, editor.targetComponentId, intents)
     const { targets, resolve } = directory
@@ -418,7 +430,7 @@ export function createTransformPlan(request: Request): TransformPlan | undefined
                 }) }
                 const key = attemptKey([task.selection, prompt])
                 const prior = blocked.get(key)
-                const result = prior ? { blocked: prior } : await generate(model, prompt, signal, check, budget, scope, options.record)
+                const result = prior ? { blocked: prior } : await generate(model, prompt, signal, check, budget, scope, options.record, options.journal)
                 check()
                 if (result.blocked) {
                     pending = { componentId, field: spec.target, missing: result.blocked }

@@ -1,7 +1,9 @@
 import { isApiEngine } from "../../../shared/schemas/datasource.js"
-import { compileReadInput } from "../proposal-queries.js"
+import { compileReadBinding } from "../proposal-queries.js"
+import { queryGrain, type QueryGrain } from "../query-grain.js"
 import type { WorkspaceQuery } from "../../../shared/schemas/workspace-query.js"
 import { allowField, policyTable } from "../../datasources/access-policy.js"
+import type { bindNativeRead } from "../../datasources/query-binding.js"
 import { isReadStatement } from "../../datasources/sql/syntax.js"
 import { planMutation } from "../../datasources/sql/mutation.js"
 import { validateMutationTarget } from "../../datasources/sql/write-plan.js"
@@ -12,7 +14,41 @@ import type { WorkspaceToolDefinition, WorkspaceToolResult } from "./types.js"
 import { bindingIssue } from "./diagnostic.js"
 import type { WorkspaceBindingSources } from "../../workspaces/runtime-validation.js"
 
-export type SqlDescription = { table: string; operation: "select" | "insert" | "update" | "delete"; fields?: string[] }
+type Measure = NonNullable<NonNullable<WorkspaceQuery["annotations"]>["measures"]>[number]
+export type SqlDescription = Partial<QueryGrain> & {
+    table: string
+    operation: "select" | "insert" | "update" | "delete"
+    fields?: string[]
+    dimensionIndices?: number[]
+    order?: { index: number; direction: "asc" | "desc" }[]
+    measures?: { index: number; fn: Measure["fn"] }[]
+}
+
+function selectDescription(bound: ReturnType<typeof bindNativeRead>): SqlDescription {
+    const { query: { table, fields, annotations }, order } = bound
+    const data: SqlDescription = { operation: "select", table, fields, ...queryGrain({ ...bound, annotations }) }
+    // Report only resolved output positions. Window and subquery ordering
+    // must not become the effective ordering of the outer result.
+    if (order.length) data.order = order.map(({ field, direction }) => ({ index: fields.indexOf(field), direction }))
+    if (!annotations) return data
+    const dimensions = new Set(annotations.dimensions)
+    const aggregates = new Map(annotations.measures?.map(({ as, fn }) => [as, fn]))
+    for (const [index, field] of fields.entries()) {
+        if (dimensions.has(field)) (data.dimensionIndices ??= []).push(index)
+        const fn = aggregates.get(field)
+        if (fn) (data.measures ??= []).push({ index, fn })
+    }
+    return data
+}
+
+// Optional preflight hints must never crowd out the original field list.
+// A direct proposal has no need to project them at all.
+function projected(result: WorkspaceToolResult<SqlDescription>, bytes: number): WorkspaceToolResult<SqlDescription> {
+    if (!result.ok) return result
+    const { operation, table, fields } = result.data
+    if (operation !== "select" || bytes > 0 && Buffer.byteLength(JSON.stringify(result)) <= bytes) return result
+    return { ok: true, data: { operation, table, fields } }
+}
 
 // Return only validated statement metadata. Execution remains separate.
 export function describeStatement(known: WorkspaceBindingSources, id: string, sql: string, parameters?: WorkspaceQuery["parameters"]): WorkspaceToolResult<SqlDescription> {
@@ -21,10 +57,10 @@ export function describeStatement(known: WorkspaceBindingSources, id: string, sq
     if (!source || isApiEngine(source.engine)) return bindingIssue(["sourceId"], "请选择支持原生 SQL 的已授权来源。", "source", true)
     try {
         if (isReadStatement(sql)) {
-            const query = compileReadInput({ id: "sql", datasourceId: id, sql, parameters }, known, [])
-            if ("diagnostic" in query) return { ok: false, code: "invalid_input", message: query.message,
-                validation: [{ ...query.diagnostic, path: [...query.path] }] }
-            return { ok: true, data: { operation: "select", table: query.table, fields: query.fields } }
+            const bound = compileReadBinding({ id: "sql", datasourceId: id, sql, parameters }, known, [])
+            if ("diagnostic" in bound) return { ok: false, code: "invalid_input", message: bound.message,
+                validation: [{ ...bound.diagnostic, path: [...bound.path] }] }
+            return { ok: true, data: selectDescription(bound) }
         }
         if (parameters) return bindingIssue(["parameters"], "写入提案不支持查询参数。", "mutation_parameters")
         const mutation = planMutation(sql)
@@ -60,7 +96,7 @@ export const proposeSql = {
             return { ok: false, code: "invalid_input", message,
                 validation: [{ path: ["destination"], code: "sql_destination", reason: message }] }
         }
-        return result
+        return projected(result, 0)
     },
 } satisfies WorkspaceToolDefinition<"propose_sql", typeof proposeSqlSchema, SqlDescription>
 
@@ -70,9 +106,9 @@ export const validateQuery = {
     forStep: step => sqlContract(step, false),
     description: "可选预检 SQL 并获取输出列或诊断。直接提交也会预检。",
     rawInput: true,
-    execute(input, { describeSql }) {
+    execute(input, { describeSql, remainingBytes }) {
         if (!describeSql) return { ok: false, code: "scope_restricted", message: "未选择数据源。" }
-        return describeSql(input.sourceId, input.sql, input.parameters)
+        return projected(describeSql(input.sourceId, input.sql, input.parameters), remainingBytes ?? Infinity)
     },
 } satisfies WorkspaceToolDefinition<"validate_query", typeof validateSqlSchema, SqlDescription>
 

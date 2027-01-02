@@ -11,7 +11,7 @@ import { proposalSchema } from "./schemas/workspace-tool-input.js"
 import type { Feedback } from "./validation-feedback.js"
 
 export const unchangedReason = "提案与当前配置相同，未产生修改，尚不能据此确认用户要求已满足。"
-export const editConstraintReason = "提交的操作重复了已有设置，未改变预期的组件或属性。"
+export const memoryStallReason = "本次整理对话要点未带来新进展，助手已停止重复尝试。"
 
 export function missingMapping(): Feedback {
     return { tool: "apply_field_dictionary", code: "dictionary_unavailable", path: ["mappings"],
@@ -36,32 +36,42 @@ export function rejectedModes(issue?: Feedback) {
     return { section: "mode", goal: allowedModes.includes("create") ? "create" : "edit", allowedModes }
 }
 
+// Both the terminal model request and the visible receipt can use these
+// diagnoses. Never reuse the submitted filter, label, query or issue text.
+export function structureProblem(issue: Feedback) {
+    if (issue.constraint?.layout?.kind === "non_independent") return "关联组件不能单独放在画布上。"
+    switch (issue.constraint?.pageFilter?.kind) {
+        case "dependent": return "关联详情不能独立接收页面筛选。"
+        case "duplicate": return "筛选控件的标识重复。"
+        case "conflict": return "共享的页面筛选设置不一致。"
+        case "default": return "页面筛选的初始值不符合要求。"
+        case "operator": return "页面筛选的匹配方式不适用于所选字段。"
+    }
+    if (issue.path.includes("pageFilters")) return "页面筛选设置未通过检查。"
+    if (issue.path.includes("layout")) return "生成的组件位置或尺寸不符合工作台布局要求。"
+}
+
 // Translate the failed check, never its raw payload, driver exception or rejected identifier.
 function rejectedBinding(turn: Turn) {
     const issue = turn.failures.primary
     if (!issue) return
     const { code, path, stage, tool } = issue
+    if (tool === "organize_context" && code === "no_progress") return memoryStallReason
     const toolIssue = toolIssueSchema.safeParse(code).data
     if (toolIssue) return toolIssueLabels[toolIssue] + "。"
     if (issue.batch) return "助手同时提交了需要分开处理的操作，这批操作均未执行。"
+    const structure = structureProblem(issue)
+    if (structure && (issue.constraint?.layout || issue.constraint?.pageFilter)) return structure
     if (code === "too_big" && path[0] === "calls")
         return "本批读取超出剩余额度，整批未执行。可减少本批读取或复用已核实的资料。"
     if (code === "too_big" && tool === "recall_results" && path[0] === "refs")
         return "本次选取的资料合计过大，需分次取回。"
-    if (path[0] === "targets") {
-        const target = typeof path[1] === "number" ? `第 ${path[1] + 1} 个目标` : "目标"
-        const detail = path[2] === "role" ? "展示位置" : path[2] === "kind" ? "成果类型" : "设置"
-        return `${target}的${detail}未通过检查。可重新生成或选中组件单独调整。`
-    }
     const modes = rejectedModes(issue)
     if (modes) {
         const goal = modes.goal === "create" ? "新建工作台" : "修改当前工作台"
         return code === "invalid_type" ? `助手没有正确填写${goal}的提交方式。`
             : `助手选择的提交方式与本轮${goal}的目标不符。`
     }
-    if (path[0] === "delivery" && path[1] === "goal" && code === "destination")
-        return "助手尝试更换本轮已声明的交付目标，提交未通过检查。"
-    if (path[0] === "delivery") return "助手未能正确声明本轮要交付的内容。请重新生成。"
     const position = path.indexOf("operations")
     const index = path[position + 1]
     const operation = position >= 0 && typeof index === "number" ? `第 ${index + 1} 项修改未通过检查。` : ""
@@ -76,18 +86,10 @@ function rejectedBinding(turn: Turn) {
     if (code === "control_enum") return "筛选框的初始值不在该字段允许的枚举值中。"
     if (code === "control_uuid") return "筛选框的初始值需要完整的 UUID。"
     if (code === "unknown_target") return "找不到要修改的组件。请重新选中目标组件。"
-    if (code === "duplicate_change" || code === "view_conflict") return "编辑计划里有相互冲突的设置，无法一次应用。"
-    if (code === "review_incomplete") return "实际展示与本轮要求未能核对一致，本次修改未交付。"
+    if (code === "duplicate_change" || code === "view_conflict") return "修改内容里有相互冲突的设置，无法一次应用。"
     if (code === "unchanged") return unchangedReason
-    if (code === "edit_constraint" && path[0] === "editPlan") return editConstraintReason
     if (code === "destination" || code === "sql_destination" || path.at(-1) === "destination") return "助手选择的交付方式与当前任务不符，未应用修改或执行查询。"
     if (code === "scope_restricted") return "生成的方案引用了授权范围以外的表、字段或关联。请核对所选范围。"
-    if (tool === "plan_workspace") {
-        const action = path[0] === "actions" && typeof path[1] === "number" ? `计划中的第 ${path[1] + 1} 项操作` : "助手拟定的编辑计划"
-        if (code === "invalid_type") return action + "缺少必填设置或使用了错误的参数类型。"
-        if (code === "unrecognized_keys") return action + "包含未声明的属性。"
-        return action + "无法应用到当前组件或设置。"
-    }
     if (code === "workspace_invalid_params") return "查询条件和参数没有一一对应，查询未执行。"
     if (code === "workspace_field_unavailable" || code === "unavailable_dependency" || code === "unknown_query")
         return "无法核实查询引用的表、字段或关联，查询未执行。"
@@ -114,9 +116,9 @@ function rejectedBinding(turn: Turn) {
     if (operation) return operation + "操作类型、修改目标或设置不符合当前组件的要求。"
     if (tool === "describe_dataset" || tool && isDirectoryRead(tool))
         return "助手没有正确指定要查看的表或字段，无法核实查询所需的信息。"
-    if (path.includes("layout")) return "生成的组件位置或尺寸不符合工作台布局要求。"
+    if (structure) return structure
     if (path.includes("version")) return "生成的工作台格式与当前版本不符。"
-    if (tool === "propose_workspace" || tool === "query_dataset") return "助手生成的工作台缺少有效的组件或查询设置。"
+    if (tool === "propose_workspace") return "助手生成的工作台缺少有效的组件或查询设置。"
     return "助手未能生成当前可用的操作。"
 }
 
@@ -142,7 +144,7 @@ function stalled(stall: Stall) {
     return checked + "助手重复读取了相同的字段信息，没有生成可运行的查询，因此还没有查询结果。"
 }
 
-function limitReason(turn: Turn) {
+export function limitReason(turn: Turn) {
     const { limits, stopped } = turn.budget
     switch (stopped) {
         case "repairs": return limits.repairs ? "本轮自动修正次数已用完。" : "当前未启用自动修正。"
@@ -217,7 +219,7 @@ export async function recoverTurn(turn: Turn, error: unknown, privateTask = turn
     await checkDelivery(turn)
     // The last authorized lookup may have spent the final request. A
     // successful lookup is not evidence that the mapping was applied.
-    if (turn.inspections?.active && !turn.failures.primary) turn.failures.rejectPlan([missingMapping()])
+    if (turn.inspections?.active && !turn.failures.primary) turn.failures.rejectOperation([missingMapping()])
     const issue = turn.failures.primary
     const limited = error.reason === "ai_tool_budget_exhausted" || error.reason === "ai_context_too_large" || error.reason === "ai_response_too_large"
     const reason: BlockedReason = stall?.reason ?? (issue?.code === "missing_edit" ? "missing_edit" : issue?.code === "missing_proposal" ? "missing_step"

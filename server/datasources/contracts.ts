@@ -7,7 +7,9 @@ import type { DatasourceTable, SchemaRead } from "../../shared/schemas/datasourc
 
 // Managed file sources can only be created by the import service.
 export type Datasource = (DatasourceInput | { name: string; engine: "file"; config: Record<string, never> }) & { id: string }
-export type TableInfo = DatasourceTable
+// Only a validated, server-owned temporary table can carry a source window.
+export const snapshotScan = Symbol("snapshotScan")
+export type TableInfo = DatasourceTable & { [snapshotScan]?: { start: number; end: number; ordered: boolean } }
 export type QueryParameter = string | number | boolean | null
 export type CompiledQuery = {
     calendarZone?: string

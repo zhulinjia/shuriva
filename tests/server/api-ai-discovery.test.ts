@@ -2,15 +2,17 @@ import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { asSchema } from "ai"
 import { BindingEvidence } from "../../server/ai/binding-evidence.js"
+import { bindReadInputs, compileReadInput } from "../../server/ai/proposal-queries.js"
 import { prepareSources } from "../../server/ai/generation-sources.js"
 import type { Proposal } from "../../server/ai/schemas/workspace-tool-input.js"
 import { WorkspaceTools } from "../../server/ai/workspace-tools.js"
 import { importGraphql } from "../../server/datasources/api/graphql.js"
 import { createDatasourceModule } from "../../server/datasources/module.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
+import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { apiFixture, operation } from "../fixtures/api-origin.js"
 
-const privateData = /private|unlistedField|unlisted|127\.0\.0\.1|credential|revision|[0-9a-f]{64}|controlOperators|graphqlField/i
+const privateData = /private|unlistedField|unlisted|127\.0\.0\.1|credential|revision|[0-9a-f]{64}|graphqlField/i
 
 async function setup(t: TestContext) {
     const { calls, storage, source, save } = await apiFixture(t, () => ({ items: [{ name: "private-row" }] }))
@@ -22,6 +24,7 @@ async function setup(t: TestContext) {
             constants: { privateCommand: "private-value" },
             fields: [
                 { key: "name", type: "string", path: ["privateName"], label: "联系人姓名" },
+                { key: "nickname", type: "string", path: ["nickname"] },
                 { key: "unlistedField", type: "string", path: ["unlistedField"], ai: false },
                 { key: "privateField", type: "string", path: ["secret"], ai: false, label: "不对外字段" },
             ],
@@ -53,11 +56,15 @@ async function setup(t: TestContext) {
         const evidence = new BindingEvidence()
         return new WorkspaceTools({
             signal, sources: scope.toolSources(), getDataset: scope.getDataset.bind(scope),
-            recordPage: evidence.recordPage.bind(evidence), observedColumns: evidence.observedColumns.bind(evidence),
-            propose(proposal) { proposals.push(proposal); return [] },
+            recordPage: evidence.recordPage.bind(evidence),
+            propose(proposal) {
+                const { issues } = bindReadInputs(proposal, evidence.project(scope.bindings))
+                if (!issues.length) proposals.push(proposal)
+                return issues
+            },
         })
     }
-    return { calls, proposals, tools, rest: { sourceId: id, tableName: "directory" },
+    return { calls, proposals, tools, bindings: scope.bindings, rest: { sourceId: id, tableName: "directory" },
         graph: { sourceId: graph.id, tableName: "members" } }
 }
 
@@ -78,7 +85,13 @@ test("API discovery returns only authorized operation names, labels and public i
     assert.match(json, /"pagination":"offset"/)
     assert.match(json, /"sort":\["name"\]/)
     assert.match(json, /"required":true/)
-    results.push(detail, session.run("list_workspace_capabilities", { category: "query" }))
+    assert.match(json, /"controlOperators":\["contains","eq"\]/)
+    assert.match(json, /"dialect":"sqlite"/)
+    const capabilities = session.run("list_workspace_capabilities", { category: "query" })
+    assert.ok(capabilities.ok)
+    assert.match(JSON.stringify(capabilities.data), /"features":\[[^\]]*"period"/)
+    assert.match(JSON.stringify(capabilities.data), /"timeAxisUnits":\[[^\]]*"month"/)
+    results.push(detail, capabilities)
     for (const tableName of ["unlisted", "privateWrite", "privatePaused"]) {
         const denied = session.run("describe_dataset", { ...rest, tableName })
         assert.equal(denied.ok, false)
@@ -86,6 +99,22 @@ test("API discovery returns only authorized operation names, labels and public i
     }
     assert.doesNotMatch(JSON.stringify(results), privateData)
     assert.doesNotMatch(JSON.stringify(results), /不对外字段|grouped_aggregates|fixed_filters/)
+    assert.deepEqual(calls, [])
+})
+
+test("a visible API SQL alias gives no evidence for a same-named input column", async t => {
+    const { calls, rest, bindings } = await setup(t)
+    const input = { id: "q", datasourceId: rest.sourceId, sql: "SELECT name AS nickname FROM directory" }
+    const query = compileReadInput(input, bindings, [])
+    assert.ok(!("diagnostic" in query))
+    const document = workspaceDocumentSchema.parse({
+        version: 3, title: "联系人", queries: [query], components: [{ type: "table", id: "list", title: "列表", queryId: "q" }],
+    })
+    const evidence = new BindingEvidence()
+    evidence.recordDefinition(query, bindings)
+    const known = evidence.project(bindings, document)
+    assert.ok(!("diagnostic" in compileReadInput(input, known, [])))
+    assert.ok("diagnostic" in compileReadInput({ ...input, sql: "SELECT nickname FROM directory" }, known, []))
     assert.deepEqual(calls, [])
 })
 
@@ -109,28 +138,34 @@ test("API field inspection exposes approved declarations only and never requests
     assert.deepEqual(calls, [])
 })
 
-test("interface row proposals carry no credentials or revision, and reject SQL-only semantics", async t => {
+test("interface proposals use authorized workspace SQL with no credentials, revision or standalone execution", async t => {
     const { calls, proposals, tools, rest, graph } = await setup(t)
     for (const target of [rest, graph]) {
         const session = tools()
         const rows = { ...target, mode: "rows", fields: ["name"] }
+        const query = { id: "q", datasourceId: target.sourceId, sql: "SELECT name FROM " + target.tableName }
+        const submit = (value: object) => session.run("propose_workspace", { create: {
+            title: "记录", queries: [value], components: [{ type: "table", id: "list", title: "列表", queryId: "q" }],
+        } })
         assert.equal(session.run("query_dataset", rows).ok, false)
+        assert.equal(submit(query).ok, false)
         assert.ok(session.run("describe_dataset", target).ok)
         const proposal = session.forStep().propose_workspace!
         assert.doesNotMatch(JSON.stringify(asSchema(proposal.inputSchema).jsonSchema), /"api":|"revision":/)
-        assert.ok(session.run("query_dataset", rows).ok)
+        const sql = session.run("list_workspace_capabilities", { category: "sql", sourceId: target.sourceId })
+        assert.ok(sql.ok)
+        assert.partialDeepStrictEqual(sql.data, { capabilities: { sql: { dialect: "sqlite", singleOperation: true, joins: [] } } })
+        assert.doesNotMatch(JSON.stringify(sql.data), /INSERT|DELETE|UPDATE|proposalsOnly/)
+        assert.ok(submit(query).ok)
+        assert.equal(submit({ id: query.id, datasourceId: query.datasourceId, table: target.tableName, fields: ["name"] }).ok, false)
         for (const change of [
             { fields: ["privateField"] }, { distinct: true }, { includeCount: true },
             { filters: [{ field: "name", operator: "eq", value: "secret" }] },
             { orderBy: { field: "name", direction: "asc" } },
+            { api: { revision: "a".repeat(64) } }, { sql: query.sql + " WHERE privateField IS NOT NULL" },
+            { sql: "DELETE FROM " + target.tableName }, { sql: query.sql + " UNION ALL SELECT name FROM unlisted" },
         ]) {
-            assert.equal(session.run("query_dataset", { ...rows, ...change }).ok, false)
-        }
-        const bad = tools()
-        assert.ok(bad.run("describe_dataset", target).ok)
-        for (const change of [{ mode: "count", fields: undefined }, { controls: [{ field: "name", operator: "eq" }] },
-            { api: { revision: "a".repeat(64) } }]) {
-            assert.equal(bad.run("query_dataset", { ...rows, ...change }).ok, false)
+            assert.equal(submit({ ...query, ...change }).ok, false)
         }
     }
     assert.equal(proposals.length, 2)

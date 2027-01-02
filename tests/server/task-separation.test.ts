@@ -23,7 +23,7 @@ const sources = {
 
 function page(tables: string[]) {
     return workspaceDocumentSchema.parse({
-        version: 2, title: "test",
+        version: 3, title: "test",
         queries: tables.map((table, i) => ({
             id: "q" + i, operation: queryOperation, table, datasourceId: source, fields: ["id"], sql: "SELECT id FROM " + table,
         })),
@@ -37,28 +37,21 @@ test("planning can inspect both tables before selecting identical looking widget
         const transport = t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
             const { messages, tools } = JSON.parse(String(init.body))
             const prompt = JSON.parse(messages[1].content)
-            if (prompt.purpose !== "edit_plan") {
-                const draft = prompt.results.find((r: { tool: string }) => r.tool === "propose_workspace")
-                return Response.json(chatToolReply({ blocks: [{ kind: "draft", ref: draft.ref }] }, "finish_turn"))
-            }
             const names = tools.map((tool: { function: { name: string } }) => tool.function.name)
-            assert.ok(names.includes("describe_dataset") && names.includes("plan_workspace"))
+            assert.ok(names.includes("describe_dataset") && names.includes("propose_workspace"))
             assert.ok(names.includes("propose_workspace"))
             if (!prompt.results?.length) {
                 const reply = chatToolReply({}, "describe_workspace")
                 reply.choices[0]!.message.tool_calls = order.map((tableName, i) => ({
-                    ...chatToolReply({ sourceId: source, tableName, delivery: { goal: "edit", requirements: [{ requirement: "调整列名" }] } },
-                        "describe_dataset").choices[0]!.message.tool_calls[0]!,
+                    ...chatToolReply({ sourceId: source, tableName }, "describe_dataset").choices[0]!.message.tool_calls[0]!,
                     id: "r" + i,
                 }))
                 return Response.json(reply)
             }
             assert.equal(prompt.results.length, 2)
-            const actions = prompt.bindings.map((b: { tableName: string; componentIds: string[] }) => ({
-                kind: "rename", targetId: b.componentIds[0], title: b.tableName,
-            }))
-            actions.push({ kind: "tableColumns", targetId: "c0", columns: [{ field: "id", label: "No." }] })
-            return Response.json(chatToolReply({ actions }, "plan_workspace"))
+            const actions = prompt.bindings.map((b: { tableName: string; componentIds: string[] }) => ({ type: "component.update", componentId: b.componentIds[0], changes: { title: b.tableName } }))
+            actions.push({ type: "component.update", componentId: "c0", changes: { columns: [{ field: "id", label: "No." }] } })
+            return Response.json(chatToolReply({ operations: actions }, "propose_workspace"))
         })
         const assistant = new WorkspaceAssistant(sources, () => new ConfiguredWorkspaceModel({
             provider: "deepseek", model: "local", baseUrl: "https://mock.invalid", apiKey: "test",
@@ -81,11 +74,10 @@ test("authorized SQL definitions and parameters reach the planner intact", async
     query.parameters = { private: "never-send" }
     let received: unknown
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async planEdit(context) {
+        async request(context) {
             received = context
-            return { kind: "call", tool: "plan_workspace", args: { actions: [{ kind: "clarify", question: "请确认条件" }] } }
+            return { kind: "finish", blocks: [{ kind: "question", text: "请确认条件" }] }
         },
-        async request() { throw Error("Unexpected proposal") },
     }))
     await assistant.turn(assistantInput({ current, instruction: "调整排序", datasourceIds: [source] }), turnOptions)
     const projection = received as { queries?: unknown }
@@ -133,7 +125,11 @@ test("omitted draft citations preserve a validated follow-up, forged references 
 test("workspace exploration exposes the same public panel properties as planning", async () => {
     const original = page(["alpha"])
     const panel = { mode: "group", id: "a", title: "Group", text: "private-note" }
-    const document = workspaceDocumentSchema.parse({ ...original, components: [{ ...original.components[0], panel }] })
+    const document = workspaceDocumentSchema.parse({ ...original, layout: {
+        type: "container", id: "root", direction: "vertical", children: [
+            { type: "panel", ...panel, children: [{ type: "component", componentId: original.components[0]!.id }] },
+        ],
+    } })
     const description = JSON.stringify(describeForModel(document))
     assert.match(description, /Group/)
     assert.doesNotMatch(description, /private-note/)
@@ -146,23 +142,28 @@ test("workspace exploration exposes the same public panel properties as planning
 
 test("an explicitly independent preview can open next to the current document without editing or replacing it", async () => {
     const current = page(["alpha"])
-    for (const independent of [true, undefined]) {
+    for (const independent of [undefined,true]) {
         const assistant = new WorkspaceAssistant(sources, () => ({
-            async request(input) {
+            async request(input, options) {
+                if (options.finishMode === "explanation") {
+                    assert.equal(independent, true)
+                    assert.deepEqual(options.tools, {})
+                    return { kind: "finish", blocks: [{ kind: "explanation", text: "未明确另建工作台，保留当前工作台。" }] }
+                }
                 const { results } = input as MockContext
                 if (!results.length) return toolCall("describe_workspace", {})
                 if (results.length === 1) return toolCall("describe_dataset", { sourceId: source, tableName: "beta" })
                 const last = results.at(-1)!
                 if (last.tool === "propose_workspace") return finishDraft(last.ref)
-                return toolCall("propose_workspace", { mode: "create", independent, presentation: "live", candidate: {
-                    version: 2, title: "Separate", queries: [{ id: "b", datasourceId: source, sql: "SELECT id FROM beta" }],
+                return toolCall("propose_workspace", { ...(independent&&{independent}),create: {
+                    title: "Separate", queries: [{ id: "b", datasourceId: source, sql: "SELECT id FROM beta" }],
                     components: [{ type: "table", id: "c", queryId: "b", title: "Other" }],
                 } })
             },
         }))
         const blocks = await assistant.turn(assistantInput({ current, instruction: "查看另一张表", datasourceIds: [source] }), turnOptions)
         const draft = blocks.find(b => b.kind === "draft")
-        if (independent) {
+        if (!independent) {
             assert.equal(draft?.mode, "create")
             assert.equal(draft.document.queries[0]?.table, "beta")
         } else assert.equal(draft, undefined)

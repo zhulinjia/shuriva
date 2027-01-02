@@ -50,11 +50,6 @@ export function validateQueryBinding(query: WorkspaceQuery, sources: WorkspaceBi
         throw new ServiceError("invalid_input", "包含筛选需要文本，空值仅支持等于和不等于。", "workspace_invalid_filter_operand")
     }
     const resolved = resolveBindingTable(query, source)
-    if (!query.sql) {
-        const selected = policyTable(source.access, query.table)
-        for (const name of query.fields) allowField(selected, name)
-        for (const filter of query.filters) allowField(selected, filter.field)
-    }
     validateFixedFilters(query.filters, resolved.inputTable, source.engine, countFilters)
     return { source, ...resolved }
 }
@@ -91,7 +86,7 @@ function validateFilterAccess({ component, controls, query, row, parent, period:
     for (const period of periods) {
         const column = source.tables.find(t => t.name === query.table)?.columns.find(c => c.name === period.field)
         if (source.access) allowField(policyTable(source.access, query.table), period.field)
-        if (query.api || !column || !isDateTime(column.type)) {
+        if (!column || !isDateTime(column.type)) {
             invalidParams("时段需要可筛选的源表日期或时间字段。")
         }
     }
@@ -100,7 +95,7 @@ function validateFilterAccess({ component, controls, query, row, parent, period:
             ...(controls ?? []), ...(component.type === "count" ? component.filters ?? [] : []), ...periods,
         ]
         for (const { field } of fields) {
-            if (query.inputs?.includes(field) || !query.sql) allowField(policyTable(source.access, query.table), field)
+            if (query.inputs?.includes(field)) allowField(policyTable(source.access, query.table), field)
         }
         if (row) allowField(policyTable(source.access, query.table), row.keyField)
         if (parent) {
@@ -225,10 +220,21 @@ function validateComponent(binding: ComponentBinding, sources: WorkspaceBindingS
     const projection = prior || validateQueryBinding(query, sources, filters)
     if (!prior && !filters?.length) projections?.set(query, projection)
     const { source, inputTable } = projection
-    if (binding.scopeOwner && !validateQueryBinding(binding.scopeOwner, sources).dataset?.inspection) {
-        invalidParams("无法按原 SQL 还原明细范围，请使用单表直接投影或单行聚合。")
+    const owner = binding.scopeOwner
+    if (owner) {
+        const { dataset } = validateQueryBinding(owner, sources)
+        if (!dataset.inspection) invalidParams("无法按原 SQL 还原明细范围，请使用单表直接投影或单行聚合。")
+        // An output alias may shadow a different source field with the same name.
+        if (binding.scopeFields?.some(({ field, localOutput }) =>
+            !owner.inputs?.includes(field) && dataset.origins.get(field)?.field !== field ||
+            localOutput && projection.dataset.origins.get(field)?.field !== field)) {
+            invalidParams("卡片明细的筛选须绑定原始字段，不能将结果别名或聚合值当作同名源列。")
+        }
     }
-    if (binding.opensPointDetail && (component.type !== "chart" || projection.dataset?.grouping?.output !== component.xField)) {
+    const group = projection.dataset.grouping
+    if (binding.opensPointDetail && (component.type !== "chart" || group?.output !== component.xField ||
+        group.calendar !== !!query.timeAxis || controls?.some(c => !query.inputs?.includes(c.field) &&
+            (group.calendar || c.field !== group.output)))) {
         invalidParams("图表点选要求可准确还原的单表分组和筛选条件。")
     }
     if (binding.parent && (!projection.dataset?.inspection || projection.dataset.annotations ||
@@ -253,13 +259,14 @@ export function validateWorkspaceBindings(
     sources: WorkspaceBindingSources,
     selectedQueries?: ReadonlySet<string>,
     onFailure?: (componentIndex: number) => void,
+    onValidated?: (componentIndex: number, dataset: Projection["dataset"]) => void,
 ): void {
     const projections = new Map<WorkspaceQuery, Projection>()
     for (const [index, component] of document.components.entries()) {
         if (component.type === "placeholder" || (selectedQueries && !selectedQueries.has(component.queryId))) continue
         try {
             const binding = getWorkspaceComponentBinding(document, component.id)
-            validateComponent(binding, sources, undefined, projections)
+            validateComponent(binding, sources, onValidated && (projection => onValidated(index, projection.dataset)), projections)
         } catch (error) {
             onFailure?.(index)
             throw error

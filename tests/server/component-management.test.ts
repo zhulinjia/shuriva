@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { setComponentWidth } from "../../shared/workspace-layout.js"
+import { applyLayout, findNode, layoutRoot } from "../../shared/workspace-layout.js"
 import { hiddenComponentIds, manageComponent } from "../../src/app/community/workspaces/component-management.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
@@ -55,11 +55,11 @@ test("visibility follows ownership in either order, preserves independent hidden
     const hidden = manageComponent(original, "detail", { action: "visibility", hidden: true })
     const group = manageComponent(hidden, "chart", { action: "visibility", hidden: true })
     const chart = group.components[3]!
-    setComponentWidth(chart, "half")
-    assert.deepEqual(chart.layout, { hidden: true, width: "half" })
-    setComponentWidth(chart, "auto")
+    group.layout = applyLayout(layoutRoot(group), { type: "layout.patch", nodeId: chart.id, changes: { weight: 2 } })
+    assert.deepEqual(chart.layout, { hidden: true })
+    assert.equal(findNode(group.layout, chart.id)?.weight, 2)
     assert.deepEqual(hiddenComponentIds(group), new Set(["chart", "members", "detail"]))
-    assert.deepEqual(manageComponent(group, "chart", { action: "visibility", hidden: false }), hidden)
+    assert.deepEqual(manageComponent(group, "chart", { action: "visibility", hidden: false }), { ...hidden, layout: group.layout })
     assert.deepEqual(hiddenComponentIds(original), new Set())
 })
 

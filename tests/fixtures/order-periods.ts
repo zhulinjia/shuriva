@@ -23,7 +23,6 @@ export function seedPeriodOrders(db: Database.Database) {
 }
 
 type Context = {
-    purpose?: string
     correction?: string
     validation?: { path: (string | number)[] }[]
     instruction: string
@@ -53,8 +52,6 @@ const hoursMeasures = [
 
 export function orderPeriodModel() {
     const requestBytes: number[] = []
-    let step = 0
-    let corrected = false
     return {
         requestBytes,
         reply(context: Context, body: string) {
@@ -62,22 +59,13 @@ export function orderPeriodModel() {
             if (/SO-\d\d/u.test(body)) throw new Error("Order rows reached the model")
             const create = "创建一个订单管理工作台，可以搜索订单号，按订单状态筛选。"
             const hours = context.instruction.includes("工时")
-            if (context.correction && context.validation?.some(issue => issue.path.includes("field"))) {
-                corrected = true
-                return chatToolReply({}, "replan")
-            }
-            if (context.purpose === "edit_plan") {
-                step = corrected ? 3 : 0
-                const outputs = (hours ? hoursMeasures : periods).map(() => "metric")
-                return chatToolReply({ delivery: { goal: "edit", requirements: [{ requirement: context.instruction }] }, actions: [{ kind: "add", outputs }] }, "plan_workspace")
-            }
             const sourceId = context.sources[0]!.id
             const target = { sourceId, tableName: "commerce_orders" }
             const tickets = { sourceId, tableName: "work_tickets" }
             if (context.instruction === create) {
-                if (!context.results.length) return chatToolReply({ ...target, delivery: { goal: "create", requirements: [{ requirement: create }] } }, "describe_dataset")
-                return chatToolReply({ mode: "create", presentation: "live", candidate: {
-                    version: 2, title: "订单管理", queries: [{
+                if (!context.results.length) return chatToolReply({ ...target }, "describe_dataset")
+                return chatToolReply({ create: {
+                    title: "订单管理", queries: [{
                         id: "orders", datasourceId: sourceId,
                         sql: "SELECT id, status, created_at FROM commerce_orders ORDER BY id ASC", limit: 20,
                     }],
@@ -87,9 +75,8 @@ export function orderPeriodModel() {
                     ] }],
                 } }, "propose_workspace")
             }
-            const index = step++
-            const useAliases = corrected
-            if (useAliases) corrected = false
+            const index = context.results.length
+            const useAliases = context.correction && context.validation?.some(issue => issue.path.includes("field"))
             if (hours) {
                 if (!index) return batch(chatToolReply({}, "describe_workspace"), chatToolReply(tickets, "describe_dataset"),
                     chatToolReply({ category: "component" }, "list_workspace_capabilities"))
@@ -102,15 +89,15 @@ export function orderPeriodModel() {
                         type: "metric", id: "hours_" + fn, title, queryId: "tickets_" + fn, field: useAliases ? as : fn,
                     } },
                 ])
-                return chatToolReply({ mode: "operations", presentation: "live", candidate: { operations } }, "propose_workspace")
+                return chatToolReply({ operations }, "propose_workspace")
             }
             if (!context.dialogue?.some(turn => turn.user === create && turn.draft)) throw new Error("Order conversation lost")
             if (!index) return batch(chatToolReply({}, "describe_workspace"), chatToolReply({}, "list_datasets"))
-            if (index === 1) return batch(chatToolReply(target, "describe_dataset"),
+            if (index === 2) return batch(chatToolReply(target, "describe_dataset"),
                 chatToolReply({ category: "component" }, "list_workspace_capabilities"))
-            if (index === 2) return chatToolReply({ category: "query" }, "list_workspace_capabilities")
+            if (index === 4) return chatToolReply({ category: "query" }, "list_workspace_capabilities")
             // The model emits the function name instead of the only output alias.
-            return chatToolReply({ mode: "operations", presentation: "live", candidate: { operations: [
+            return chatToolReply({ operations: [
                 { type: "query.add", query: {
                     id: "stats",
                     datasourceId: sourceId,
@@ -123,7 +110,7 @@ export function orderPeriodModel() {
                         period: { field: "created_at", range },
                     },
                 })),
-            ] } }, "propose_workspace")
+            ] }, "propose_workspace")
         },
     }
 }

@@ -112,16 +112,15 @@ function totals(requests) {
 function summarize(events, usage) {
     const attempts = events.filter(e => e.kind === "model")
     const model = attempts.filter(e => e.bytes > 0)
-    const reviews = model.filter(e => e.review || e.tool === "review_delivery")
     const proposals = model.filter(e => e.tool === "propose_workspace")
     const tools = events.filter(e => e.kind === "tool")
     const accepted = tools.filter(e => e.tool === "propose_workspace" && e.code === "ok")
-    const decisions = events.filter(e => e.kind === "decision" && (e.issue || e.tool === "review_delivery" ||
-        ["retry", "repair", "correction", "split"].includes(e.reason)))
+    const decisions = events.filter(e => e.kind === "decision" && (e.issue ||
+        ["retry", "repair", "correction"].includes(e.reason)))
     const rejected = tools.filter(e => e.code !== "ok").map(e => [e.tool, e.code])
     const interrupted = attempts.filter(e => ["invalid", "error"].includes(e.action)).length
     return {
-        ...usage, model: totals(model), proposals: proposals.length, accepted: accepted.length, reviews: reviews.length,
+        ...usage, model: totals(model), proposals: proposals.length, accepted: accepted.length,
         // Nested operations overlap. Preserve the event order, never sum tools, model and preflight as wall time.
         timeline: events.filter(e => ["model", "tool", "timing"].includes(e.kind)).map(e => {
             if (e.kind === "timing") return e
@@ -132,12 +131,9 @@ function summarize(events, usage) {
             return { kind, tool, action, elapsedMs, bytes, toolBytes, systemBytes, contextBytes,
                 inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, noCacheTokens, reasoningTokens }
         }),
-        reviewUsage: reviews.map(event => ({ ...event.review, action: event.action, ...totals([event]) })),
         sequence: model.map(e => e.tool ?? e.action), decisions, rejected, interrupted,
         firstProposal: proposals.length === 1 && accepted.length === 1 && usage?.repair === "none" && !rejected.length &&
             !model.some(e => e.correction || e.tool === "repair_proposal") && !interrupted,
-        firstReview: reviews.length === 1 && reviews[0].action === "call" && reviews[0].tool === "review_delivery" &&
-            reviews[0].review?.phase === "initial" && !decisions.some(e => e.tool === "review_delivery" && e.issue),
     }
 }
 
@@ -190,16 +186,13 @@ function conversation({ app, id, check, aiModel }) {
         const draft = reply.blocks.find(b => b.kind === "draft")
         const tasks = reply.feedback?.taskProgress
         const items = tasks?.items ?? []
-        const completed = items.filter(i => i.status === "completed")
         result.blocks = reply.blocks.map(b => b.kind)
         result.restored = events.some(e => e.kind === "dialogue" && e.status === "restored")
-        result.tasks = items.map(i => ({ status: i.status, proofs: i.evidence?.map(e => e.kind) }))
-        result.complete = !!completed.length && completed.length === items.length && !tasks?.interrupted
+        result.tasks = items.map(i => i.status)
+        result.hasOpenWork = !!tasks?.interrupted || items.some(item => !["skipped", "cancelled"].includes(item.status))
         result.guidance = items.some(i => i.reason && i.suggestion && ["blocked", "alternative", "needs_input"].includes(i.status))
-        result.evidenced = !!completed.length && completed.every(i => i.evidence?.length &&
-            i.evidence.every(e => draft?.document.components.some(c => c.id === e.componentId)))
         assert.ok(draft && dialogueRef)
-        return { document: draft.document, reuse: draft.reuse, evidence: completed.flatMap(i => i.evidence ?? []) }
+        return { document: draft.document, reuse: draft.reuse }
     }
 }
 
@@ -216,7 +209,7 @@ async function preview(env, result, document, component, params) {
     }
 }
 
-async function verifyOrders(env, { document, evidence }, result, mode) {
+async function verifyOrders(env, { document }, result, mode) {
     stage = "order binding"
     const table = document.components.find(c => c.type === "table" && !c.layout?.hidden && !c.subview &&
         document.queries.some(q => q.id === c.queryId && q.datasourceId === env.id && q.table === orders))
@@ -233,17 +226,6 @@ async function verifyOrders(env, { document, evidence }, result, mode) {
     const status = controls.find(c => origin(c.field) === "status")
     result.bindings = { number: !!key, state: !!state, search: search?.operator, filter: status?.operator }
     assert.ok(key && state && search && status && status.id !== search.id)
-    const proofs = evidence.filter(e => e.componentId === table.id)
-    const controlProof = control => proofs.some(e => e.kind === "control" && e.field === control.field &&
-        e.controlId === control.id && e.operator === control.operator && !e.removed &&
-        e.scope === (table.controls?.includes(control) ? "component" : "page"))
-    result.matched = {
-        search: controlProof(search), filter: controlProof(status),
-        translation: proofs.some(e => e.kind === "dictionary" && e.field === state && !e.removed),
-        color: proofs.some(e => e.kind === "color" && e.field === state && !e.removed),
-    }
-    if (mode === "edit") result.removalProof = proofs.some(e => e.kind === "color" && e.field === state && e.removed)
-
     stage = "preview"
     const read = values => preview(env, result, document, table, { controls: values, table: { pageSize: 200 } })
     const first = await read({})
@@ -326,9 +308,9 @@ async function exercise(env, scenario, rounds) {
         const { table, mapping } = await verifyOrders(env, draft, result, "create")
         if (result.display.chinese && result.display.colored) reference ??= mapping
         result.consistent = isDeepStrictEqual(reference, mapping)
-        result.delivered = result.complete && result.evidenced && result.functional && result.display.chinese &&
-            result.display.colored && result.display.dictionaryMatch && result.consistent && Object.values(result.matched).every(Boolean)
-        result.passed = result.delivered && result.firstProposal && result.firstReview
+        result.delivered = !result.hasOpenWork && result.functional && result.display.chinese &&
+            result.display.colored && result.display.dictionaryMatch && result.consistent
+        result.passed = result.delivered && result.firstProposal
         if (result.delivered) created++
         if (result.passed) passed++
         return { turn, draft, table, mapping }
@@ -351,10 +333,8 @@ async function exercise(env, scenario, rounds) {
             result.retained = table.id === latest.table.id && table.title === manualTitle
             const labels = rows => rows.map(([value, label]) => [value, label])
             result.sameLabels = isDeepStrictEqual(labels(mapping), labels(latest.mapping))
-            // Either the removed color fact or the surviving uncolored dictionary can prove this edit.
             result.passed = result.restored && result.retained && result.sameLabels && result.display.chinese &&
-                result.display.uncolored && result.functional && result.complete && result.evidenced &&
-                !result.matched.color && (result.removalProof || result.matched.translation)
+                result.display.uncolored && result.functional && !result.hasOpenWork
         })
     }
     if (["continue", "all"].includes(scenario)) {
@@ -362,7 +342,7 @@ async function exercise(env, scenario, rounds) {
         const initial = await sample("partial", async result => {
             const draft = await turn(result, "创建一个订单管理工作台，可以搜索订单号，按订单状态筛选。再加一张按我司内部重点订单口径统计的重点订单数指标卡。我还没有提供这个口径，不要自行假设，请先交付能完成的部分。")
             const { table } = await verifyOrders(env, draft, result, "partial")
-            result.passed = result.functional && result.evidenced && result.guidance && !result.complete &&
+            result.passed = result.functional && result.guidance && result.hasOpenWork &&
                 !draft.document.components.some(c => c.type === "metric" || c.type === "count")
             return { draft, table }
         })
@@ -377,10 +357,7 @@ async function exercise(env, scenario, rounds) {
             assert.ok(metric)
             const { rows } = await preview(env, result, draft.document, metric)
             result.metricMatches = rows.length === 1 && Number(rows[0][metric.type === "count" ? "count" : metric.field]) === result.rows
-            result.metricProof = draft.evidence.some(e => e.componentId === metric.id && !e.removed && e.kind === metric.type &&
-                (e.kind === "count" || e.field === metric.field))
-            result.passed = result.restored && result.retained && result.metricMatches && result.metricProof &&
-                result.functional && result.complete && result.evidenced
+            result.passed = result.restored && result.retained && result.metricMatches && result.functional && !result.hasOpenWork
         })
     }
     if (["shortcuts", "all"].includes(scenario)) {
@@ -388,7 +365,7 @@ async function exercise(env, scenario, rounds) {
         if (latest) {
             const original = manual(latest)
             const title = "订单核对明细"
-            const direct = result => !result.reviews && result.repair === "none" && !result.rejected.length
+            const direct = result => result.repair === "none" && !result.rejected.length
             await sample("rename", async result => {
                 const draft = await conversation(env)(result, "只把表格“人工核对的订单明细”标题改成“订单核对明细”。", original)
                 const expected = structuredClone(original)

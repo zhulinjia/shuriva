@@ -26,7 +26,7 @@ async function setup(page, origin) {
     const [first] = await (await page.request.get(origin + "/api/datasources")).json()
     const second = await post("/api/datasources", { name: "付款测试库", engine: "sqlite", config: { path: paymentPath } })
     const saved = await post("/api/workspaces", {
-        version: 2, title: "双来源稳定性",
+        version: 3, title: "双来源稳定性",
         queries: [
             {
                 id: "records",

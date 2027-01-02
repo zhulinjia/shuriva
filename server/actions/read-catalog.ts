@@ -38,7 +38,7 @@ const readers = {
         constraints: (source: Scope) => {
             if (source.warnings.some((code) => code === "tables_truncated" || code === "columns_truncated")) return
             return {
-                maxRows: WORKSPACE_QUERY_ROW_LIMIT, maxFilters: isApiEngine(source.engine) ? 0 : WORKSPACE_QUERY_FILTER_LIMIT,
+                maxRows: WORKSPACE_QUERY_ROW_LIMIT, maxFilters: WORKSPACE_QUERY_FILTER_LIMIT,
                 joins: !isApiEngine(source.engine) && source.relations.some(({ id }) => !!id),
             }
         },

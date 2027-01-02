@@ -1,8 +1,8 @@
 import { unchanged } from "../workspaces/editing/unchanged.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { statisticFields } from "../../shared/schemas/workspace-blocks/statistic-labels.js"
+import { chartFieldLabels, statisticFields } from "../../shared/schemas/workspace-blocks/statistic-labels.js"
 import { containingSubview } from "../../shared/workspace-subviews.js"
-import { MAX_LABEL_COMPONENTS, type EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
+import { MAX_LABEL_COMPONENTS, type ConcreteEdits } from "../workspaces/editing/schemas/edit-commands.js"
 import { MAX_LABEL_REFS, nameFieldsSchema } from "./schemas/statistic-labels.js"
 import { checkedSlotValues } from "./private-generation.js"
 import { rejectedInput, parseToolInput } from "./validation-feedback.js"
@@ -10,14 +10,11 @@ import { publicTimeCaptions } from "./time-projection.js"
 import { taskRequirement } from "./display-scope.js"
 
 type Statistic = Extract<WorkspaceDocument["components"][number], { type: "chart" | "metric" }>
-type Action = Extract<EditPlan["actions"][number], { kind: "labelFields" }>
+type Action = Extract<ConcreteEdits["actions"][number], { kind: "labelFields" }>
 
 function statisticNames(item: Statistic) {
-    const names = new Map(item.fieldLabels?.map(({ field, label }) => [field, label]))
-    if (item.type === "chart") for (const series of item.series ?? []) {
-        if (series.label) names.set(series.field, series.label)
-    }
-    return names
+    const labels = item.type === "chart" ? chartFieldLabels(item) : item.fieldLabels
+    return new Map(labels?.map(({ field, label }) => [field, label]))
 }
 
 function targets(document: WorkspaceDocument, { scope, targetIds }: Action) {

@@ -19,7 +19,7 @@ async function setup(t: TestContext, respond: Parameters<typeof apiFixture>[1]) 
         const { id, revisions } = await save(input)
         const table = input.operations[0]!.id
         return { operation: queryOperation, id: "records", datasourceId: id, table, api: { revision: revisions[table]! },
-            fields, limit: 2, filters: [], offset: 0 }
+            sql: "SELECT " + fields.join(", ") + " FROM " + table, fields, limit: 2, filters: [], offset: 0 }
     }
     return { api, source, bind, calls }
 }
@@ -136,6 +136,35 @@ test("GraphQL uses only selected fields, returns partial status and keeps upstre
     assert.equal(result.partial, true)
     assert.doesNotMatch(query, /extra/)
     assert.doesNotMatch(JSON.stringify(result), /private|errors|locations/)
+})
+
+test("GraphQL date scalars keep their wire type, validate the declared format and invalidate a changed binding", async t => {
+    const sdl = "scalar DateTime type Query { items: [Item!]! } type Item { sentAt: DateTime!, note: String! }"
+    const schema = buildSchema(sdl)
+    let sentAt = "2024-02-29T05:02:01+08:00"
+    const { api, source, bind, calls } = await setup(t, (_url, raw) => graphqlSync({
+        schema, source: JSON.parse(raw).query, rootValue: { items: [{ sentAt, note: "original" }] },
+    }))
+    const discovered = importGraphql(sdl)
+    const op = discovered.operations[0]!
+    const field = op.fields.find(f => f.key === "sentAt")!
+    assert.equal(field.type, "string")
+    assert.equal(field.format, undefined)
+    field.format = "datetime"
+    const q = await bind({ ...source, engine: "graphql", schema: discovered.schema,
+        operations: [{ ...op, enabled: true }] }, ["sentAt"])
+    const columns = api.describe(q.datasourceId).tables[0]!.columns
+    assert.deepEqual(columns.map(c => [c.name, c.type]), [["sentAt", "DATETIME"], ["note", "TEXT"]])
+    const read = () => api.read(q, { inputs: {} }, false, "a", signal)
+    assert.deepEqual((await read()).rows, [{ sentAt }])
+    sentAt = "invalid"
+    await assert.rejects(read(), { code: "upstream_failure" })
+    const saved = api.settings(q.datasourceId)
+    saved.source.operations[0]!.fields[0]!.format = "date"
+    api.save({ source: saved.source, revision: saved.revision }, q.datasourceId)
+    assert.equal(api.describe(q.datasourceId).tables[0]!.columns[0]!.type, "DATE")
+    await assert.rejects(read(), { code: "conflict" })
+    assert.equal(calls.length, 2)
 })
 
 test("configuration changes during a request block the response", async t => {

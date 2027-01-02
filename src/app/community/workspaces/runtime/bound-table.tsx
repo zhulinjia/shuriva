@@ -3,16 +3,15 @@ import { exportOperation, noteOperation, refundOperation } from "@shared/action-
 import { QueryInspector } from "@/components/workspace-blocks/shared/query-inspector"
 import { EditTargetButton } from "@/components/workspace-blocks/shared/edit-target"
 import { RecordActions } from "../database/record-actions"
-import { reservedConditions } from "@shared/schemas/workspace-blocks/table-views"
-import { chartLinkBudget, type WorkspaceQuery, type WorkspaceRuntimeParams } from "@shared/schemas/workspace"
+import type { WorkspaceQuery, WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import { blockRegistry } from "@/components/workspace-blocks/registry"
 import { hasDisplayOverride } from "@/components/workspace-blocks/table/record-key"
-import { useTableState, type TableBlockProps, type TableQueryState } from "@/components/workspace-blocks/table"
+import type { TableBlockProps } from "@/components/workspace-blocks/table"
 import { WorkspaceDetailValues } from "@/components/workspace-blocks/detail/detail-block"
 import { WorkspaceQueryContent, WorkspaceSource } from "@/components/workspace-blocks/shared/query-content"
 import type { BlockConfig } from "@/components/workspace-blocks/shared/types"
 import { actionPage } from "./action-page"
-import { useTablePage } from "./use-table-page"
+import { useBoundTableState, useTablePage, type BoundTableState } from "./use-table-page"
 import { usePageFilterOutputs } from "./page-filter-outputs"
 import { tableReadParams } from "./workspace-events"
 import { workflowPageParams } from "./workflow-page"
@@ -22,16 +21,11 @@ import { TableExport } from "./table-export"
 import { NoteActionRows } from "./note-action-rows"
 import { RefundActionRows } from "./refund-action-rows"
 
-type TableBinding = Pick<TableBlockProps, "component" | "query" | "source" | "relatedRows" | "parent" | "parentTitle"> & {
-    context: QueryContext
+type TableBinding = BoundTableState & Pick<TableBlockProps, "source" | "relatedRows" | "parent" | "parentTitle"> & {
     link?: WorkspaceRuntimeParams["link"]
     commitTable?: (table: BlockConfig<"table">) => void
     enabledActionIds?: string[]
     tableExportsEnabled: boolean
-    offset: number
-    tableQuery?: TableQueryState
-    onQuery: (next: TableQueryState) => void
-    onPage: (offset: number) => void
     linkedDetail?: { component: BlockConfig<"detail">; query: WorkspaceQuery; context: QueryContext }
 }
 
@@ -103,14 +97,8 @@ function bindTableActions(
 }
 
 export function BoundTable(props: TableBinding) {
-    const { context, link, enabledActionIds: _actions, tableExportsEnabled: _exports, offset, onPage, tableQuery, onQuery, linkedDetail, ...view } = props
-    const { component, query, parent } = view
-    const initialOrder = query.orderBy && query.fields.includes(query.orderBy.field) ? query.orderBy : undefined
-    const fixed = context.scope.kind === "version"
-        ? context.scope.filterCounts.find(({ id }) => id === query.id)?.count : undefined
-    const state = useTableState(component.controls ?? [], context.filters, offset, onPage, tableQuery, onQuery, initialOrder, component.views,
-        reservedConditions(reservedConditions(fixed ?? query.filters.length, component.pageFilters), component.controls)
-            + chartLinkBudget(context.document, component.id))
+    const { context, link, onPage, linkedDetail, component, query, parent, relatedRows } = props
+    const state = useBoundTableState(props)
     const { params } = state
     const request = tableReadParams(params, parent, link)
     const page = useTablePage(context, component.id, request,
@@ -126,7 +114,8 @@ export function BoundTable(props: TableBinding) {
 
     return (
         <blockRegistry.table
-            {...view}
+            component={component} query={query} source={props.source} commitTable={props.commitTable}
+            parent={parent} parentTitle={props.parentTitle} relatedRows={relatedRows}
             parentKeyTransformed={context.scope.kind === "version" || hideParentKey}
             storageKey={context.scope.kind === "saved"
                 ? JSON.stringify([context.scope.version.id, component.id, query.datasourceId, query.table]) : undefined}

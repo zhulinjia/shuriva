@@ -48,7 +48,7 @@ async function checkDirectory(query: WorkspaceQuery, schema: unknown) {
     // A JOIN is never an exchange about only its first table.
     const full = await prepareSources(sources, ids, signal)
     const restricted = await prepareSources(sources, ids, signal, tableTarget)
-    const document = workspaceDocumentSchema.parse({ version: 2, title: "销售",
+    const document = workspaceDocumentSchema.parse({ version: 3, title: "销售",
         queries: [{ ...query, sql: "SELECT amount FROM sales", fields: ["amount"] }],
         components: [{ id: "one", type: "table", title: "销售", queryId: query.id }],
     })
@@ -76,7 +76,7 @@ test("targeted edits expose authorized JOIN definitions and manual edits while p
     } finally { database.close() }
     const datasourceId = await createSource(cookie, "销售库", path)
     const current = workspaceDocumentSchema.parse({
-        version: 2, title: "销售分析",
+        version: 3, title: "销售分析",
         queries: [{ operation: queryOperation, id: "q", datasourceId, table: "sales", fields: ["area", "total"], sql }],
         components: [{ type: "table", id: "table", queryId: "q", title: "销售列表" }],
     })
@@ -92,8 +92,8 @@ test("targeted edits expose authorized JOIN definitions and manual edits while p
     const messages: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
         messages.push(String(init.body))
-        return Response.json(chatToolReply(toolCall("plan_workspace", { delivery: { goal: "edit", requirements: [{ requirement: input.instruction }] }, actions: [
-            { kind: "rename", targetId: "table", title: "销售额" },
+        return Response.json(chatToolReply(toolCall("propose_workspace", { operations: [
+            { type: "component.update", componentId: "table", changes: { title: "销售额" } },
         ] }), "assistant_step"))
     })
     function ask(query = current.queries[0]!) {

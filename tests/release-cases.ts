@@ -18,7 +18,7 @@ export type ReleaseCase = WorkspacePromptEvalCase & {
 function edits(sources: DatasourceService, d: ReleaseDataset): ReleaseCase[] {
     const { id: datasourceId, table, code, amount, status, label } = d
     const current = workspaceDocumentSchema.parse({
-        version: 2, title: label + "概览",
+        version: 3, title: label + "概览",
         queries: [
             nativeQuery(datasourceId, `SELECT ${code}, ${amount}, ${status} FROM ${table}`, table, [code, amount, status], { id: "detail", identity: code }),
             nativeQuery(datasourceId, `SELECT ${status}, SUM(${amount}) AS metric_total FROM ${table} GROUP BY ${status}`, table,

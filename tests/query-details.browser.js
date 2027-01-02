@@ -30,7 +30,7 @@ async function verify(page, origin) {
     const measures = [{ fn: "sum", field: "id", as: "total" }]
     const names = { list: "订单列表", count: "订单数量", metric: "编号合计", chart: "按状态统计", first: "首条订单", selected: "选中订单" }
     const created = await page.request.post(workspace, { headers, data: {
-        version: 2, title: "查询详情验收",
+        version: 3, title: "查询详情验收",
         queries: [
             { ...base, id: "list", fields, sql, identity: "id", limit: 4 },
             { ...base, id: "first", fields, sql, identity: "id", limit: 1 },

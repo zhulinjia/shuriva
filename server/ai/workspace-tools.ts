@@ -6,10 +6,11 @@ import { resolveToolDefaults } from "./tool-defaults.js"
 import { declarations } from "./tools/declarations.js"
 import type { z } from "zod"
 import { toolCatalog, type ToolScope } from "./tools/catalog.js"
-import type { ToolEvidence, ToolStep, WorkspaceToolDefinition, WorkspaceToolEvent, WorkspaceToolResult } from "./tools/types.js"
-import { type proposalSchema, replanSchema } from "./schemas/workspace-tool-input.js"
+import type { ToolEvidence, WorkspaceToolDefinition, WorkspaceToolEvent, WorkspaceToolResult } from "./tools/types.js"
+import { type proposalSchema } from "./schemas/workspace-tool-input.js"
 import { workspaceModesOf } from "./schemas/workspace-modes.js"
 import { replayContract } from "./schemas/proposal-parameters.js"
+import { materializeRequest, workspaceRequest } from "./schemas/workspace-request.js"
 import { TurnBudget } from "./model-budget.js"
 import { toolResultDetail } from "./activity.js"
 
@@ -28,26 +29,22 @@ type WorkspaceToolOptions = ToolScope & {
 
 export type RegisteredTool = WorkspaceToolDefinition<string, z.ZodType, unknown>
 
-export const replanTools = declarations([{
-    name: "replan", inputSchema: replanSchema, rawInput: true,
-    description: "放弃未执行的方案，重新选择授权范围内的对象和步骤。保留本轮已核实的元数据，不改变权限。",
-}])
-
 /** Only declarations leave this process. All calls run through one turn's budget. */
 export class WorkspaceTools {
     readonly #definitions = new Map<string, RegisteredTool>()
     readonly #options: WorkspaceToolOptions
     readonly #step: ReturnType<typeof toolCatalog>["step"]
-    #active?: { editPlan?: ToolStep["editPlan"]; append: boolean; evidenceSize: number; tools: ToolSet
+    #active?: { evidenceSize: number; tools: ToolSet
         schemas: Map<string, z.ZodType>; workspaceModes: readonly string[] }
     readonly #evidence = new Set<ToolEvidence>()
+    /** Diagnostic view from the dispatched decision only. Never used for execution. */
+    presentedProposal?: ToolSet[string]
     readonly budget: TurnBudget
     #calls = 0
     #resultBytes = 0
     #requiredBytes = 0
 
     constructor(options: WorkspaceToolOptions, extensions: readonly RegisteredTool[] = []) {
-        if (extensions.some(tool => Object.hasOwn(replanTools, tool.name))) throw new Error("Reserved planning tool")
         this.#options = options
         this.budget = options.budget ?? new TurnBudget()
         const catalog = toolCatalog(options)
@@ -89,12 +86,11 @@ export class WorkspaceTools {
     }
 
     // Keep only this turn's current declaration. Rebuild when observed
-    // capabilities or the selected plan change, including after a replan.
-    private activeTools(editPlan?: ToolStep["editPlan"]) {
-        const step = this.#step(this.#evidence, editPlan)
+    // capabilities change.
+    private activeTools() {
+        const step = this.#step(this.#evidence)
         const current = this.#active
-        if (current && current.editPlan === editPlan && current.append === step.append &&
-            current.evidenceSize === this.#evidence.size) return current
+        if (current && current.evidenceSize === this.#evidence.size) return current
         const resolved = [...this.#definitions.values()].map(def => ({
             ...def, ...def.forStep?.(step),
             rawInput: isReadTool(def.name) ? true as const : def.rawInput,
@@ -103,21 +99,34 @@ export class WorkspaceTools {
         const schemas = new Map(resolved.map(({ name, inputSchema }) => [name, inputSchema]))
         const proposal = resolved.find(def => def.name === "propose_workspace")
         const workspaceModes = workspaceModesOf(proposal?.inputSchema)
-        this.#active = { editPlan, append: step.append, evidenceSize: this.#evidence.size, tools, schemas, workspaceModes }
+        this.#active = { evidenceSize: this.#evidence.size, tools, schemas, workspaceModes }
         return this.#active
     }
 
     get tools(): ToolSet {
-        return this.activeTools(this.#active?.editPlan).tools
+        return this.activeTools().tools
     }
 
     get workspaceModes() {
-        return this.activeTools(this.#active?.editPlan).workspaceModes
+        return this.activeTools().workspaceModes
     }
 
-    forStep(editPlan?: ToolStep["editPlan"]) {
+    // Check against the executable schema, including the current edit scope.
+    // The compact declaration sent to the provider is only a guide.
+    checkWorkspaceInput(input: unknown) {
+        const schema = this.activeTools().schemas.get("propose_workspace")
+        if (!schema) return
+        return parseToolInput(schema as typeof proposalSchema, input)
+    }
+
+    forStep(checkpoint = false) {
         if (this.#options.consultation) return {}
-        const tools = { ...this.activeTools(editPlan).tools, ...replanTools }
+        const tools = { ...this.activeTools().tools }
+        if (checkpoint && tools.propose_workspace) {
+            const tool = this.#definitions.get("propose_workspace")
+            if (tool?.forStep) Object.assign(tools, declarations([{ ...tool,
+                ...tool.forStep({ ...this.#step(this.#evidence), checkpoint: true }) }]))
+        }
         // A value mapping is available only to the dedicated, reference-bound step.
         delete tools.apply_field_dictionary
         return tools
@@ -126,11 +135,13 @@ export class WorkspaceTools {
     // Use the same authorized projection without registering fields, actions,
     // references or other evidence for a batch that might be rejected.
     previewRead(name: string, input: unknown, remaining = this.remainingOutput) {
-        if (!requiresPresentation(name)) return
+        if (!requiresPresentation(name) && name !== "validate_query") return
         const definition = this.#definitions.get(name)
         if (!definition) return
-        const parsed = parseToolInput(definition.inputSchema, input)
-        if (!parsed.success) return
+        const schema = this.activeTools().schemas.get(name)
+        if (!schema) return
+        const parsed = parseToolInput(schema, input)
+        if (!parsed.success) return { ok: false as const, code: "invalid_input" as const, message: "请核对本次工具参数。", validation: parsed.validation }
         const { inspectionTarget } = this.#options
         return definition.execute(parsed.data, {
             ...this.#options, remainingBytes: Math.min(remaining, this.pageBytes),
@@ -139,8 +150,26 @@ export class WorkspaceTools {
         })
     }
 
+    recordBoundEdit(input: unknown, started: number, result: WorkspaceToolResult<unknown>) {
+        this.#options.signal.throwIfAborted()
+        if (!this.remainingCalls) this.budget.stop("tools")
+        this.#calls++
+        this.report(this.#definitions.get("propose_workspace"), input, started, result)
+        this.accountPrivateResult(result)
+    }
+
     accountPrivateResult(result: WorkspaceToolResult<unknown>) {
-        if (!this.account(result).ok) this.budget.stop("output")
+        const charged = this.account(result)
+        if (!charged.ok && charged.code === "output_limit") this.budget.stop("output")
+    }
+
+    // A proposal inspection consumes the same tool/output budget without
+    // producing a reusable observation or registration of binding evidence.
+    accountInspection(page: object, count = 1) {
+        this.#options.signal.throwIfAborted()
+        if (this.remainingCalls < count) this.budget.stop("tools")
+        this.#calls += count
+        if (!this.account({ ok: true, data: page }).ok) this.budget.stop("output")
     }
 
     run(name: string, input: unknown): WorkspaceToolResult<unknown> {
@@ -149,6 +178,13 @@ export class WorkspaceTools {
         const definition = this.#definitions.get(name)
         let result: WorkspaceToolResult<unknown> | undefined
         try {
+            if (name === "propose_workspace" && definition && this.withinInput(input)) {
+                const parsed = workspaceRequest.safeParse(input)
+                const checked = parsed.success && materializeRequest(parsed.data, this.#options.countTargetId)
+                if (!checked || !checked.args || "stage" in checked.args || "allOrNothing" in checked.args)
+                    return result = { ok: false, code: "invalid_input", message: "请直接提交 create、operations 或 replace。" }
+                input = this.resolve({ kind: "call", tool: name, args: checked.args }).args
+            }
             result = this.execute(definition, input)
             this.#options.signal.throwIfAborted()
             return result
@@ -203,9 +239,9 @@ export class WorkspaceTools {
             this.budget.stopped = "input"
             return { ok: false, code: "output_limit", message: "工具参数过大。" }
         }
-        const active = this.activeTools(this.#active?.editPlan)
+        const active = this.activeTools()
         const replay = staged && definition.name === "propose_workspace" && active.workspaceModes.includes("operations")
-        const schema = replay ? replayContract(this.#step(this.#evidence, active.editPlan)) : active.schemas.get(definition.name)!
+        const schema = replay ? replayContract(this.#step(this.#evidence)) : active.schemas.get(definition.name)!
         const parsed = parseToolInput(schema, input)
         if (!parsed.success) return { ok: false, code: "invalid_input", message: "请核对本次工具参数。", validation: parsed.validation }
         const propose = this.#options.propose

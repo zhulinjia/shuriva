@@ -22,7 +22,7 @@ export default async function dictionaryControls(page, origin) {
         pageFilters: [{ id: "shared", field: field === "phase" ? "status" : field, label: "页面阶段", operator: "eq", valueType: "text" }],
     })
     const saved = await post("/api/workspaces", {
-        version: 2, title: "脚本筛选", queries,
+        version: 3, title: "脚本筛选", queries,
         components: [makeTable("phase", "处理记录"), makeTable("stage", "复核记录")],
     })
     const reads = []

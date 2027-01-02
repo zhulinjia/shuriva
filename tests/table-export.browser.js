@@ -10,7 +10,7 @@ async function prepare(page, origin) {
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const response = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
-            version: 2, title: "导出验收",
+            version: 3, title: "导出验收",
             queries: [{
                 id: "q",
                 datasourceId: source.id,

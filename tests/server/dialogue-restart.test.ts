@@ -26,7 +26,7 @@ test("a restart retains the blocked request for a retry and does not resume anot
     const id = await createSource(cookie, "测试订单", createSqliteFile("paid", ["private-row"]))
     const input = { ...assistantInput({ instruction, datasourceIds: [id] }), conversationId: randomUUID() }
     seedModelService(storage, { provider: "custom", baseUrl: "https://example.test", apiKey: "fixture", model: input.aiModel.modelId })
-    const inspect = toolCall("describe_dataset", { sourceId: id, tableName: "records", delivery: { goal: "create", requirements: [{ requirement: instruction }] } })
+    const inspect = toolCall("describe_dataset", { sourceId: id, tableName: "records" })
     const proposal = (field: string) => readProposal(id, "SELECT id, name AS order_no, status FROM records", [{
         type: "table", id: "orders", queryId: "q", title: "订单", controls: [
             { field, operator: "contains" }, { field: "status", operator: "eq" },

@@ -10,6 +10,8 @@ import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { datasourceSchemaResponse } from "../../shared/schemas/datasource-metadata.js"
 import { fileDatasourcePath } from "../../server/datasources/files/snapshot.js"
 import { FileImportParser } from "../../server/datasources/files/file-import-parser.js"
+import { parseFiles } from "../../server/datasources/files/parser.js"
+import { temporalFormat } from "../../server/datasources/temporal.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
 const csv = (name: string, data: string) => ({ name, content: Buffer.from(data).toString("base64") })
@@ -106,6 +108,68 @@ function customersExcel() {
     return { name: "客户.xlsx", content: Buffer.from(bytes).toString("base64") }
 }
 
+test("file date recognition checks the entire column and rejects ambiguous or invalid dates", async () => {
+    assert.equal(temporalFormat("2024-02-29"), "date")
+    for (const timestamp of ["2024-02-29T21:03", "2024-02-29 23:59:59.321", "2024-02-29T00:30Z", "2024-02-29T18:00:00+05:30"]) {
+        assert.equal(temporalFormat(timestamp), "datetime")
+    }
+    for (const invalid of ["0000-02-29", "2023-02-29", "2024-04-31", "2024-02-29 24:00", "2024-02-29T10:60",
+        "2024-02-29T23:59:60", "2024-02-29T10:00+14:01", "2024-02-29 12:00 junk", "2024/02/29", "02/03/2024", "1704067200"]) {
+        assert.equal(temporalFormat(invalid), undefined)
+    }
+    const file = csv("dates.csv", ["day,stamp,mixed,late,numeric,code",
+        ...Array<string>(5).fill("2024-02-29,2024-02-29T19:00:00+08:00,2024-02-29,2024-02-29,1,001"),
+        ",,2024-02-29 12:00,invalid,2024-02-29,002"].join("\n"))
+    const { tables } = await parseFiles([file], true)
+    assert.deepEqual(tables[0]?.types, ["DATE", "DATETIME", "TEXT", "TEXT", "TEXT", "TEXT"])
+    assert.equal(tables[0]?.rows.length, 5)
+    assert.deepEqual(tables[0]?.rows[0], ["2024-02-29", "2024-02-29T19:00:00+08:00", "2024-02-29", "2024-02-29", "1", "001"])
+})
+
+test("native Excel serial dates keep their calendar day and local clock, including midnight", async () => {
+    const { unzipSync, strFromU8 } = await import("fflate")
+    const workbook = customersExcel()
+    const entries = unzipSync(Buffer.from(workbook.content, "base64"))
+    const sheet = "xl/worksheets/sheet1.xml"
+    const rels = "xl/_rels/workbook.xml.rels"
+    entries[rels] = strToU8(strFromU8(entries[rels]!).replace("</Relationships>",
+        '<Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'))
+    entries["xl/styles.xml"] = strToU8('<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">' +
+        '<cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="14"/><xf numFmtId="22"/></cellXfs></styleSheet>')
+    entries[sheet] = strToU8(strFromU8(entries[sheet]!).replace(/<c r="([AB][23])"[^>]*>.*?<\/c>/g, (_, ref: string) =>
+        '<c r="' + ref + '" s="' + (ref.startsWith("A") ? 1 : 2) + '"><v>' + (ref === "B3" ? 45292.75 : 45292) + '</v></c>'))
+    const { tables } = await parseFiles([{ ...workbook, content: Buffer.from(zipSync(entries)).toString("base64") }], false)
+    assert.deepEqual(tables[0]?.types, ["DATE", "DATETIME"])
+    assert.deepEqual(tables[0]?.rows, [["2024-01-01", "2024-01-01T00:00:00.000"], ["2024-01-01", "2024-01-01T18:00:00.000"]])
+})
+
+test("file date columns expose typed previews, support periods and keep the last valid snapshot on type changes", async t => {
+    const { storage } = await createFixture(t)
+    const { fileImports, sources } = createApplication(storage)
+    const file = csv("events.csv", "id,day,stamp\n1,2024-02-29,2024-02-29 23:59:59\n2,2024-03-01,2024-03-01 00:00:00\n3,,")
+    const preview = await fileImports.preview([file])
+    assert.deepEqual(preview.tables[0]?.columnTypes, ["integer", "date", "datetime"])
+    const { id } = await fileImports.create({ name: "事件", files: [file], tables: [selection(0, "events")] })
+    const schema = await sources.describe(id)
+    assert.deepEqual(schema.tables[0]?.columns.map(column => column.type), ["INTEGER", "DATE", "DATETIME"])
+    const replace = (content: string) => fileImports.update(id, {
+        revision: 1, tables: [selection(0, "events", "replace")], files: [csv("events.csv", content)],
+    })
+    await assert.rejects(replace("id,day,stamp\n4,2023-02-29,2024-04-01 00:00:00"), /类型发生变化/)
+    const query = { id: "query", datasourceId: id, operation: { id: "data.query", version: 2 } as const, table: "events",
+        fields: ["id"], sql: "SELECT id FROM events", limit: 10, offset: 0, filters: [] }
+    for (const field of ["day", "stamp"]) {
+        const period = { field, range: { type: "fixed" as const, from: "2024-02-29", to: "2024-02-29" } }
+        assert.deepEqual(await sources.execute(query, "rows", { period }), [{ id: 1 }])
+    }
+    await replace("id,day,stamp\n4,2024-03-01,2024-03-01T02:30:00Z\n5,2024-03-01,2024-03-01T08:30:00+08:00")
+    const times = { ...query, fields: ["id", "stamp"], sql: "SELECT id, stamp FROM events" }
+    const first = { id: 5, stamp: "2024-03-01T08:30:00+08:00" }
+    const sorted = await sources.execute(times, "rows", { table: { sorts: [{ field: "stamp", direction: "asc" }] } })
+    assert.deepEqual(sorted, [first, { id: 4, stamp: "2024-03-01T02:30:00Z" }])
+    assert.deepEqual(await sources.execute({ ...times, sql: times.sql + " ORDER BY stamp ASC LIMIT 1" }), [first])
+})
+
 test("file import previews real CSV/XLSX, selects sheets, preserves identifiers, and atomically replaces compatible snapshots", async (t) => {
     const fixture = await createFixture(t)
     const headers = { ...WRITE_HEADERS, cookie: await fixture.login() }
@@ -154,7 +218,7 @@ test("file import previews real CSV/XLSX, selects sheets, preserves identifiers,
         operation: { id: "data.query", version: 2 }, sql: 'SELECT o."订单", c."姓名" AS "CustomerName" FROM orders o LEFT JOIN customers c ON o."客户编码" = c."编码"',
     }
     const workspace = await post("/api/workspaces", {
-        version: 2, title: "销售", queries: [query],
+        version: 3, title: "销售", queries: [query],
         components: [{ id: "list", type: "table", title: "订单", queryId: "orders" }],
     })
     assert.equal(workspace.statusCode, 201, workspace.body)
@@ -209,7 +273,7 @@ test("workspace saves recheck snapshots and relation metadata after async schema
     const snapshot = await sources.describe(id)
     await sources.updateMetadata(id, { ...snapshot.preferences, access: testAccess(snapshot.tables) })
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "销售",
+        version: 3, title: "销售",
         queries: [{ id: "orders", datasourceId: id, table: "orders", fields: ["订单"], operation: { id: "data.query", version: 2 } as const, sql: "SELECT \"订单\" FROM orders" }],
         components: [{ id: "list", type: "table", title: "订单", queryId: "orders" }],
     })
@@ -261,7 +325,6 @@ test("Excel error cells identify the sheet and coordinate and cannot be committe
         payload: { name: "客户", files: [file], tables: [selection(0, "customers")] },
     })
     assert.equal(commit.statusCode, 400, commit.body)
-    const { parseFiles } = await import("../../server/datasources/files/parser.js")
     const cell = /<c r="A2"[^>]*>.*?<\/c>/
     entries[worksheet] = strToU8(text.replace(cell, '<c r="A2"><f>1+2</f></c>'))
     const missing = await parseFiles([makeFile()], true)

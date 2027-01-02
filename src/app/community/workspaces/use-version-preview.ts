@@ -14,7 +14,7 @@ export function useVersionPreview({ id, revision, targetRevision }: VersionPrevi
     const instance = useId()
     // Parent-row selections are tied to the identity of this scope across loading and rendering transitions.
     const version = useMemo(() => ({ id, revision, targetRevision }), [id, revision, targetRevision])
-    const [checks, setChecks] = useState({ loading: 0, ready: 0, failed: 0, stale: 0 })
+    const [checks, setChecks] = useState({ loading: 0, ready: 0, failed: 0, stale: 0, unread: 0 })
     const register = useCallback((status: BlockStatus) => {
         setChecks((current) => ({ ...current, [status]: current[status] + 1 }))
         return () => setChecks((current) => ({ ...current, [status]: current[status] - 1 }))
@@ -38,6 +38,7 @@ export function useVersionPreview({ id, revision, targetRevision }: VersionPrevi
         layout,
         stale: isConflict(layout.error) || checks.stale > 0,
         failed: layout.isError || checks.failed > 0,
-        ready: layout.isSuccess && !layout.isFetching && checks.ready > 0 && !checks.loading && !checks.failed && !checks.stale,
+        unread: checks.unread,
+        canRestore: layout.isSuccess && !layout.isFetching && checks.ready + checks.unread > 0 && !checks.loading && !checks.failed && !checks.stale,
     }
 }

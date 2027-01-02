@@ -1,3 +1,4 @@
+import { apiDraftBinding } from "@shared/schemas/api-workspace"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import type { StoredWorkspace } from "@shared/schemas/workspace-response"
 import { workspaceSourceIds } from "@shared/workspace-sources"
@@ -9,10 +10,10 @@ import { componentReadKey, pageFilterBindings, tableInteractionKey } from "./wor
 
 type DetailComponent = Extract<WorkspaceDocument["components"][number], { type: "detail" }>
 
-function getQueryScope(document: WorkspaceDocument, id: string, saved: StoredWorkspace | null, instance: string, api: boolean, draft?: DraftLog): WorkspaceQueryScope {
-    const key = componentReadKey(document, id)
+function getQueryScope(document: WorkspaceDocument, id: string, saved: StoredWorkspace | null, instance: string, apiDraft?: string, draft?: DraftLog): WorkspaceQueryScope {
     const version = saved ? { id: saved.id, revision: saved.revision } : undefined
-    if (version && saved && (document === saved.document || !api && key === componentReadKey(saved.document, id))) {
+    const key = apiDraft ?? componentReadKey(document, id)
+    if (version && saved && (document === saved.document || !apiDraft && key === componentReadKey(saved.document, id))) {
         return { kind: "saved", version }
     }
     return { kind: "draft", instance, binding: key, baseline: version ?? draft?.baseline, draftId: version ? undefined : draft?.id }
@@ -39,12 +40,15 @@ export function getWorkspaceBindings(
     const filters = pageFilterBindings({ ...document, components: visible })
     const tables: TableStates<WorkspaceQueryScope> = new Map()
     const reads = new Map<string, WorkspaceQueryScope>()
+    // Use the same binding identity as the server, including private views.
+    const apiDraft = !preview && document !== saved?.document && document.queries.some(query => query.api)
+        ? apiDraftBinding(document) : undefined
     for (const component of visible) {
         const api = component.type !== "placeholder" && !!queries.get(component.queryId)?.api
-        reads.set(component.id, preview ?? getQueryScope(document, component.id, saved, instance, api, draft))
+        reads.set(component.id, preview ?? getQueryScope(document, component.id, saved, instance, api ? apiDraft : undefined, draft))
         if (component.type !== "table") continue
         tables.set(component.id, {
-            key: tableInteractionKey(document, component.id, filters.filterKeys),
+            key: tableInteractionKey(document, component.id, filters.filterKeys), views: component.views,
             offset: queries.get(component.queryId)?.offset ?? 0,
         })
     }

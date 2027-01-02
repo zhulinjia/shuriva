@@ -1,5 +1,6 @@
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import { DisplayLabel } from "../shared/display-label"
+import { DetailFields } from "../shared/detail-fields"
 import { displayValue } from "../shared/display-value"
 import { QueryBlock } from "../shared/query-content"
 import { transformColumn, transformText } from "../shared/transform-display"
@@ -28,19 +29,11 @@ export function WorkspaceDetailValues({ fields, row, component, result }: Detail
     const groups = component?.sections ?? []
     const grouped = new Set(groups.flatMap(group => group.fields.map(item => item.field)))
     const other = fields.filter(field => !grouped.has(field)).map(field => ({ field }))
-    function list(items: { field: string; label?: string }[]) {
-        return <dl className="grid gap-3 @min-[460px]/detail:grid-cols-2">
-            {items.map(({ field, label }) => <div key={field} className="min-w-0 wrap-anywhere">
-                <dt className="text-xs text-muted-foreground">{label ?? field}</dt>
-                <dd className="mt-1 text-sm">{value(field)}</dd>
-            </div>)}
-        </dl>
-    }
     return <div className="@container/detail grid gap-4 p-5">
         {groups.map(group => <div key={group.fields[0]!.field}>
             <h3 className="mb-3 border-b pb-2 text-sm font-medium wrap-anywhere">{group.title}</h3>
-            {list(group.fields)}
+            <DetailFields items={group.fields} value={value} />
         </div>)}
-        {other.length > 0 && list(other)}
+        {other.length > 0 && <DetailFields items={other} value={value} />}
     </div>
 }

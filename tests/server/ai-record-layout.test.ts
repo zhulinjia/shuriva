@@ -13,7 +13,7 @@ import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/sc
 import { planningCapabilities, recordEntryVisibility } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import {
-    assertDraft, assistantInput, fixturePrepareRead, fixtureSchema, scriptedDraft, scriptedTurn, toolCall, turnOptions,
+    assertDraft, assistantInput, fixturePrepareRead, fixtureSchema, scriptedDraft, scriptedTurn, toolCall, turnOptions, unavailableExplanation,
 } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
@@ -53,7 +53,7 @@ const memberTable = { type: "table", id: "member", title: "会员续费卡", que
 const stockTable = { type: "table", id: "inventory", title: "库存风险清单", queryId: "stock" }
 function page(view: object | null = cards) {
     return workspaceDocumentSchema.parse({
-        version: 2, title: task.instruction, queries: [query("members", members), query("stock", stock)],
+        version: 3, title: task.instruction, queries: [query("members", members), query("stock", stock)],
         components: [{ ...memberTable, columns, form, ...(view && { recordView: view }) }, { ...stockTable, recordView: list }],
     })
 }
@@ -61,34 +61,21 @@ function update(componentId: string, recordView: object | null) {
     return { type: "component.update", componentId, changes: { recordView } }
 }
 
-test("a reviewed copy is a new independent component and cannot inherit the original edit entry", async () => {
+test("a copied component cannot inherit the original edit entry", async () => {
     let report: TaskProgress | undefined
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit() {
-            return toolCall("plan_workspace", { delivery: { goal: "edit", review: true, requirements: [
-                { requirement: "复制记录" }, { requirement: "为副本增加行编辑" },
-            ] },
-                targets: [{ taskId: "t1", kind: "copy", componentId: "member", sourceId: "member" }],
-                actions: [{ kind: "copy", targetId: "member" }] })
-        },
-        async request(context) {
-            const { expected } = context as { expected: { possibleRefs: string[] }[] }
-            assert.equal(expected[0]?.possibleRefs.length, 1)
-            assert.equal(expected[1]?.possibleRefs.length, 0)
-            return toolCall("review_delivery", { decision: "deliver", items: [
-                { taskId: "t1", status: "completed", refs: expected[0]?.possibleRefs },
-                { taskId: "t2", status: "blocked", reason: "副本未配置表单", suggestion: "请补充可编辑字段" },
-            ] })
+        async request() {
+            return toolCall("propose_workspace", { operations: [{ type: "component.copy", componentId: "member" }] })
         },
     }))
     const blocks = await assistant.turn(assistantInput({ ...task, current: page() }), { ...turnOptions, onFeedback(f) { report = f.taskProgress } })
     const copy = assertDraft(blocks).components[1]
     assert.ok(copy?.type === "table" && !copy.form)
-    assert.deepEqual(report?.items[0]?.evidence, [{ kind: "copy", componentId: copy.id }])
-    assert.equal(report?.items[1]?.status, "blocked")
+    assert.notEqual(copy.id, "member")
+    assert.equal(report, undefined)
 })
 
-test("record layout discovery exposes create and edit contracts and keeps API results table-only", async () => {
+test("record layout discovery exposes create and edit contracts including API result cards", async () => {
     const signal = new AbortController().signal
     const scope = await prepareSources(source, new Set([id]), signal)
     const tools = new WorkspaceTools({ signal, sources: scope.toolSources(), getDataset: scope.getDataset.bind(scope) })
@@ -99,10 +86,11 @@ test("record layout discovery exposes create and edit contracts and keeps API re
         for (const name of ["cards", "list", "subtitleField", "statusField", "emphasis", "sections"]) assert.ok(text.includes(name), name)
         assert.equal(text.includes("titleRef"), args.contract !== "component.table")
     }
-    const api = workspaceDocumentSchema.parse({ version: 2, title: "目录", components: [memberTable],
-        queries: [{ id: "members", datasourceId: id, operation: queryOperation, table: "members", fields: members, api: { revision: "a".repeat(64) } }] })
-    assert.ok(!planningCapabilities(api.components, api).member?.includes("recordView"))
-    assert.ok(!workspaceDocumentSchema.safeParse({ ...api, components: [{ ...memberTable, recordView: cards }] }).success)
+    const api = workspaceDocumentSchema.parse({ version: 3, title: "目录", components: [memberTable],
+        queries: [{ id: "members", datasourceId: id, operation: queryOperation, table: "members", fields: members,
+            sql: "SELECT " + members.join(", ") + " FROM members", api: { revision: "a".repeat(64) } }] })
+    assert.ok(planningCapabilities(api.components, api).member?.includes("recordView"))
+    assert.ok(workspaceDocumentSchema.safeParse({ ...api, components: [{ ...memberTable, recordView: cards }] }).success)
 })
 
 test("create membership cards and inventory list from field metadata alone", async () => {
@@ -110,7 +98,7 @@ test("create membership cards and inventory list from field metadata alone", asy
         const { sql } = query(component.queryId, fields)
         const draft = await scriptedDraft(source, task, "create", observed => {
             assert.doesNotMatch(JSON.stringify(observed), /private-|recordValues/)
-            return { version: 2, title: component.title, queries: [{ id: component.queryId, datasourceId: id, sql }],
+            return { version: 3, title: component.title, queries: [{ id: component.queryId, datasourceId: id, sql }],
                 components: [{ ...component, recordView }] }
         }, component.queryId)
         assert.deepEqual(draft.components, [{ ...component, recordView }])
@@ -135,7 +123,7 @@ test("whole and selected edits retain form, field labels and redacted titles eve
     }
     const replaced = await scriptedDraft(source, { ...task, current: initial }, "replace", observed => {
         const { components } = observed as { components: object[] }
-        return { version: 2, title: "调整分组", queries: [{ id: "members" }, { id: "stock" }], components }
+        return { version: 3, title: "调整分组", queries: [{ id: "members" }, { id: "stock" }], components }
     })
     assert.deepEqual(replaced, { ...initial, title: "调整分组" })
     assert.deepEqual(initial, page())
@@ -152,15 +140,9 @@ test("the targeted planner can turn an inventory table into a risk list without 
     assert.ok(inventory?.type === "table")
     delete inventory.recordView
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit(context) {
-            const plan = context as { capabilities: { inventory: string[] } }
-            assert.ok(plan.capabilities.inventory.includes("recordView"))
-            assert.doesNotMatch(JSON.stringify(context), /private-|members|renewal/)
-            return toolCall("plan_workspace", { actions: [{ kind: "update", aspect: "recordView", targetId: "inventory" }] })
-        },
         async request(context) {
             assert.doesNotMatch(JSON.stringify(context), /private-|members|renewal/)
-            return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [update("inventory", list)] } })
+            return toolCall("propose_workspace", { operations: [update("inventory", list)] })
         },
     }))
     const request = assistantInput({ ...task, instruction: "改成库存风险清单", current, targetComponentId: "inventory" })
@@ -183,12 +165,12 @@ test("invalid section references and duplicate or unbound fields cannot replace 
 
 async function planned(current: WorkspaceDocument, instruction: string, action: object, targetComponentId?: string) {
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit(context) {
+        async request(context, options) {
+            if (options.finishMode === "explanation") return unavailableExplanation(context, options)
             assert.doesNotMatch(JSON.stringify(context), /private-|bindingFingerprint|browser-js/)
             if (targetComponentId) assert.doesNotMatch(JSON.stringify(context), /"stock"|"inventory"|"borrowLayout"/)
-            return toolCall("plan_workspace", { actions: [action] })
+            return toolCall("propose_workspace", { operations: [action] })
         },
-        async request() { return assert.fail("A local change must not ask the model to recreate the component") },
     }))
     const input = assistantInput({ ...task, instruction, current, targetComponentId })
     if (current.components.some(c => c.type === "table" && c.transforms?.length)) {
@@ -201,7 +183,7 @@ test("a planned local move and a direct section edit preserve every unrelated ma
     const current = page({ ...cards, emphasis: ["renewal", "id"] })
     const edit = { kind: "place", area: "emphasis", field: "id", before: "renewal" }
     for (const selected of [undefined, "member"]) {
-        const blocks = await planned(current, "把编号放在续费日期前面", { kind: "recordEdit", targetId: "member", edit }, selected)
+        const blocks = await planned(current, "把编号放在续费日期前面", { type: "component.update", componentId: "member", changes: { recordEdit: edit } }, selected)
         assert.deepEqual(assertDraft(blocks), page({ ...cards, emphasis: ["id", "renewal"] }))
         const result = await scriptedDraft(source, { ...task, current, targetComponentId: selected }, "operations", () => ({
             operations: [{ type: "component.update", componentId: "member",
@@ -214,7 +196,7 @@ test("a planned local move and a direct section edit preserve every unrelated ma
 
 test("planned record copies get fresh IDs and an independent query but no additional write entry", async () => {
     const current = page()
-    const blocks = await planned(current, "复制会员续费卡", { kind: "copy", targetId: "member" })
+    const blocks = await planned(current, "复制会员续费卡", { type: "component.copy", componentId: "member" })
     const draft = assertDraft(blocks)
     const copy = draft.components[1]
     assert.ok(copy?.type === "table" && copy.id !== "member" && copy.queryId !== "members")
@@ -226,7 +208,7 @@ test("planned record copies get fresh IDs and an independent query but no additi
     assert.ok(original?.type === "table")
     original.columns?.push({ field: "name", hidden: true })
     assert.ok(!planningCapabilities(current.components, current).member?.includes("copy"))
-    const blocked = await planned(current, "复制会员续费卡", { kind: "copy", targetId: "member" })
+    const blocked = await planned(current, "复制会员续费卡", { type: "component.copy", componentId: "member" })
     assert.ok(!blocked.some(b => b.kind === "draft"))
     assert.equal(current.components.length, 2)
 })
@@ -238,7 +220,7 @@ test("borrowing prompts review for exact role mappings and leaves the destinatio
     const current = page()
     const fields = stockToMember
     const edit = { kind: "borrow", sourceId: "inventory", fields }
-    const plan = { kind: "recordEdit", targetId: "member", edit }
+    const plan = { type: "component.update", componentId: "member", changes: { recordEdit: edit } }
     const run = (targetComponentId?: string) => scriptedTurn(source, { ...task, current, targetComponentId }, "operations", () => ({
         operations: [{ type: "component.update", componentId: "member", changes: { recordEdit: edit } }],
     }))
@@ -260,14 +242,13 @@ test("scripted fields never transfer their descriptor when borrowing or copying"
     inventory.transforms = [{ ...spec, id: randomUUID(), digest: "a".repeat(43),
         bindingFingerprint: transformFingerprint(inventory, q, spec, "sqlite", resolveQueryTable(q, schema.tables, "sqlite")) }]
     inventory.columns = [{ field: "quantity", width: 150 }, { field: "warehouse", width: 130 }]
-    const borrowed = assertDraft(await planned(current, "借用库存布局", { kind: "recordEdit", targetId: "member",
-        edit: { kind: "borrow", sourceId: "inventory", fields: stockToMember } }))
+    const borrowed = assertDraft(await planned(current, "借用库存布局", { type: "component.update", componentId: "member", changes: { recordEdit: { kind: "borrow", sourceId: "inventory", fields: stockToMember } } }))
     const destination = borrowed.components[0]
     assert.ok(destination?.type === "table")
     assert.equal(destination.transforms, undefined)
     assert.deepEqual(destination.columns, columns)
     assert.deepEqual(borrowed.components[1], inventory)
-    const duplicate = await planned(current, "复制库存风险清单", { kind: "copy", targetId: "inventory" })
+    const duplicate = await planned(current, "复制库存风险清单", { type: "component.copy", componentId: "inventory" })
     assert.ok(!duplicate.some(block => block.kind === "draft"))
     assert.deepEqual(current.components[1], inventory)
 })
@@ -296,7 +277,7 @@ test("AI layouts reject hidden fields in new, whole and selected proposals while
     const hidden = [{ field: "name", hidden: true }]
     const view = { kind: "cards", titleField: "name" }
     const created = await scriptedTurn(source, task, "create", () => ({
-        version: 2, title: "会员", queries: [{ id: "members", datasourceId: id, sql: query("members", members).sql }],
+        version: 3, title: "会员", queries: [{ id: "members", datasourceId: id, sql: query("members", members).sql }],
         components: [{ ...memberTable, recordView: view, columns: hidden }],
     }), "members")
     assert.ok(!created.some(b => b.kind === "draft"))
@@ -312,44 +293,30 @@ test("AI layouts reject hidden fields in new, whole and selected proposals while
             assert.ok(!blocked.some(b => b.kind === "draft"))
             assert.equal(member.recordView, undefined)
         }
-        const reveal = { type: "table.columns", componentId: "member", columns: [{ field: "name", hidden: false }] }
+        const reveal = { type: "component.update", componentId: "member", changes: { columns: [{ field: "name", hidden: false }] } }
         const visible = await scriptedDraft(source, edit, "operations", () => ({ operations: [reveal, update("member", view)] }))
         const hide = await scriptedTurn(source, { ...edit, current: visible }, "operations",
             () => ({ operations: [{ ...reveal, columns: hidden }] }))
         assert.ok(!hide.some(b => b.kind === "draft"))
         member.recordView = { kind: "cards", titleField: "name" }
         const renamed = await scriptedDraft(source, edit, "operations",
-            () => ({ operations: [{ type: "component.rename", componentId: "member", title: "新标题" }] }))
+            () => ({ operations: [{ type: "component.update", componentId: "member", changes: { title: "新标题" } }] }))
         assert.equal(renamed.components[0]!.title, "新标题")
         const recovered = await scriptedDraft(source, edit, "operations", () => ({ operations: [reveal] }))
         assert.deepEqual(recovered, visible)
     }
 })
 
-type Fact = { ref: string; componentId: string; kind: string; field?: string; layout?: unknown; colored?: number }
-async function review(current: WorkspaceDocument, operations: object[], requirements: string[], proofs: string[],
-    choose: (facts: Fact[]) => object[], complete = false, targetComponentId?: string) {
+async function editLayout(current: WorkspaceDocument, operations: object[], targetComponentId?: string) {
     let report: TaskProgress | undefined
-    let reviews = 0
-    const delivery = { goal: "edit", ...(!complete && { review: true }), requirements: requirements.map(requirement => ({ requirement })) }
     const assistant = new WorkspaceAssistant(source, () => ({
         async request(context) {
             assert.doesNotMatch(JSON.stringify(context), /private-/)
-            const prompt = context as { purpose?: string; facts: Fact[]; results: unknown[] }
-            if (prompt.purpose === "review_delivery") {
-                reviews++
-                return toolCall("review_delivery", { decision: "deliver",
-                    items: choose(prompt.facts).map((item, i) => ({ taskId: "t" + (i + 1), ...item })) })
-            }
+            const prompt = context as { purpose?: string; results: unknown[] }
+            if (targetComponentId) assert.doesNotMatch(JSON.stringify(context), /inventory|keyField|updateEntry|"form":\s*\{/)
             if (prompt.purpose === "explain_failure") return { kind: "finish", blocks: [{ kind: "explanation", text: "未找到已核实的目标入口。" }] }
-            if (!prompt.results.length) return toolCall("describe_workspace", { delivery })
-            const taskProgress = { items: [{ id: "t1", requirement: requirements[0], status: "completed", componentIds: ["member"] }] }
-            const targets = proofs.map((kind, i) => ({
-                taskId: "t" + (i + 1), kind, componentId: kind === "list" ? "inventory" : "member",
-                ...(kind === "column" ? { field: complete ? "notes" : "owner" } :
-                    kind === "color" || kind === "dictionary" ? { field: "status" } : {}),
-            }))
-            return toolCall("propose_workspace", { mode: "operations", targets, candidate: { operations }, ...(complete && { taskProgress }) })
+            if (!prompt.results.length) return toolCall("describe_workspace", {})
+            return toolCall("propose_workspace", { operations })
         },
     }))
     const input = assistantInput({ ...task, current, targetComponentId })
@@ -359,72 +326,27 @@ async function review(current: WorkspaceDocument, operations: object[], requirem
     const blocks = await assistant.turn(input, {
         ...turnOptions, transformProtocol: true, onFeedback(value) { report = value.taskProgress },
     })
-    return { blocks, reviews, report }
+    assert.equal(report, undefined)
+    return assertDraft(blocks)
 }
 
-test("review sees layout roles, group structure, usable edits and only fields displayed in the card", async () => {
+test("a card layout retains the chosen roles, section columns and fields without changing siblings", async () => {
     const view = { ...cards, sections: [{ titleRef: 1, columns: 3, fields: ["owner"] }] }
-    const proofs = ["cards", "recordSections", "list", "rowEdit", "column"]
-    const checked = await review(page(), [update("member", view)],
-        ["会员卡", "三列分组", "库存风险清单", "逐个编辑", "显示负责人"], proofs, facts => {
-            assert.doesNotMatch(JSON.stringify(facts), /SELECT|keyField|dictionary|contact|notes/)
-            const member = facts.filter(f => f.componentId === "member")
-            assert.deepEqual(member.filter(f => f.kind === "column").map(f => f.field), ["name", "tier", "status", "renewal", "owner"])
-            assert.deepEqual(member.find(f => f.kind === "cards")?.layout, {
-                titleField: "name", subtitleField: "tier", statusField: "status", emphasis: ["renewal"],
-                sections: [{ columns: 3, fields: ["owner"] }],
-            })
-            return proofs.map(kind => ({ status: "completed", refs: [facts.find(f =>
-                f.kind === kind && (kind !== "column" || f.field === "owner"))!.ref] }))
-        })
-    assertDraft(checked.blocks)
-    assert.equal(checked.reviews, 1)
-    assert.deepEqual(checked.report?.items.map(i => i.evidence?.[0]?.kind), proofs)
+    const original = page()
+    const draft = await editLayout(original, [update("member", view)])
+    assert.partialDeepStrictEqual(draft.components[0], { recordView: { ...cards,
+        sections: [{ title: cards.sections[0]!.title, columns: 3, fields: ["owner"] }] } })
+    assert.deepEqual(draft.components[1], original.components[1])
 })
 
-test("omitted fields cannot prove column or edit completion", async () => {
-    const current = page()
-    const member = current.components[0]
-    assert.ok(member?.type === "table")
-    member.columns?.push({ field: "owner", hidden: true })
-    const operations = [update("member", { kind: "list", titleField: "name", sections: [] })]
-    for (const proof of ["column"]) {
-        const checked = await review(current, operations, ["展示备注信息"], [proof], facts => {
-            const member = facts.filter(f => f.componentId === "member")
-            assert.ok(!member.some(f => f.field === "notes" || f.kind === "rowEdit" || f.kind === "recordSections"))
-            return [{ status: "blocked", reason: "备注未展示", suggestion: "请添加到分组" }]
-        }, true)
-        assertDraft(checked.blocks)
-        assert.equal(checked.reviews, 1)
-        assert.equal(checked.report?.items[0]?.status, "blocked")
-    }
-    for (const proof of ["rowEdit", "recordSections", "cards"]) {
-        const checked = await review(current, operations, ["修改记录"], [proof], () => [], true)
-        assert.equal(checked.reviews, 0)
-        assert.notEqual(checked.report?.items[0]?.status, "completed")
-    }
-})
-
-test("selected layout edits can prove retained row buttons without sharing the protected form or siblings", async () => {
+test("selected layout edits retain row buttons without sharing protected form settings or siblings", async () => {
     for (const entry of ["both", "row", "toolbar"] as const) {
         const original = page(null)
         const table = original.components[0]
         assert.ok(table?.type === "table" && table.form)
         table.form.updateEntry = entry
         const operations = [update("member", { kind: "cards", titleField: "name", statusField: "owner", sections: [] })]
-        const checked = await review(original, operations, ["会员卡", "保留单条编辑"], ["cards", "rowEdit"], facts => {
-            assert.doesNotMatch(JSON.stringify(facts), /inventory|toolbarEdit|keyField|updateEntry|"form"|SELECT/)
-            const button = facts.find(fact => fact.kind === "rowEdit")
-            assert.equal(!!button, entry !== "toolbar")
-            return [
-                { status: "completed", refs: [facts.find(fact => fact.kind === "cards")!.ref] },
-                button ? { status: "completed", refs: [button.ref] } :
-                    { status: "blocked", reason: "当前没有行编辑按钮", suggestion: "请先配置单条编辑入口" },
-            ]
-        }, false, "member")
-        const result = assertDraft(checked.blocks)
-        assert.equal(checked.reviews, 1)
-        assert.equal(checked.report?.items[1]?.status, entry === "toolbar" ? "blocked" : "completed")
+        const result = await editLayout(original, operations, "member")
         const updated = result.components[0]
         assert.ok(updated?.type === "table")
         assert.deepEqual(updated.form, table.form)

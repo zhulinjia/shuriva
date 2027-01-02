@@ -1,9 +1,10 @@
-import { hasRemainingTasks } from "../../shared/schemas/task-progress.js"
+import { hasRemainingTasks, requiresDraftReview } from "../../shared/schemas/task-progress.js"
 import type { AssistantDiagnostics } from "../../shared/schemas/assistant-diagnostics.js"
 import { publicToolEvent } from "./activity.js"
 import { assistantErrorSchema } from "../../shared/schemas/assistant-error.js"
 import { taskBlocker, type AssistantTurn, type AssistantResponse } from "../../shared/schemas/assistant-turn.js"
-import { TurnTrace, type TraceSink, type TraceWriter } from "./turn-trace.js"
+import { TurnTrace, type ExecutionSink, type TraceSink, type TraceWriter } from "./turn-trace.js"
+import { ExecutionJournal } from "./execution-journal.js"
 import { traceFailure } from "./trace-events.js"
 import type { TurnUsage } from "./turn-state.js"
 import type { WorkspaceToolEvent } from "./tools/types.js"
@@ -16,7 +17,6 @@ type Entry = {
     stageStart: number
 }
 const lifetime = 10 * 60 * 1000
-const capacity = 128
 
 function snapshot({ report, start, stageStart }: Entry, now: number): AssistantDiagnostics {
     if (report.state !== "running") return report
@@ -25,17 +25,19 @@ function snapshot({ report, start, stageStart }: Entry, now: number): AssistantD
     return { ...report, stages, elapsedMs: now - start }
 }
 
-/** Never retain model input, output, candidate data or request objects. Sessions are already hashed. */
+/** Live diagnostics hold metadata only. Protected execution details go directly to the separate journal. */
 export class TurnDiagnostics {
     readonly #entries = new Map<string, Entry>()
     readonly #cleanup = setInterval(() => this.expire(), 60_000).unref()
 
     constructor(private readonly now = () => Math.round(performance.now()),
-        private readonly save: (report: Parameters<TraceSink>[0], draft?: string) => void = () => {}) {}
+        private readonly save: (report: Parameters<TraceSink>[0], draft?: string) => void = () => {},
+        private readonly execution?: ExecutionSink) {}
 
     track(input: AssistantTurn, traceId: string, draft?: string) {
         const save: TraceSink = report => this.save(report, draft)
-        const timeline = new TurnTrace(input, traceId, input.conversationId)
+        const timeline = new TurnTrace(input, traceId, input.conversationId, this.execution, draft)
+        const journal = this.execution && new ExecutionJournal(input, timeline.detail)
         let counters: TurnUsage | undefined
         let lastDecision: string | undefined
         const record: TraceWriter = event => {
@@ -43,7 +45,7 @@ export class TurnDiagnostics {
             timeline.record(event)
         }
         return {
-            record,
+            record, journal,
             usage(usage: TurnUsage) { counters = usage },
             complete: ({ blocks, proposal, feedback }: AssistantResponse) => {
                 const reason = taskBlocker(blocks)
@@ -56,7 +58,9 @@ export class TurnDiagnostics {
                 const delivery = blocks.some(b => b.kind === "draft") ? "draft"
                     : proposal || feedback?.dictionaryProposal || blocks.some(b => b.kind === "sql") ? "proposal"
                     : followUp ? undefined : "answer"
-                const incomplete = feedback?.partial || (feedback?.taskProgress && hasRemainingTasks(feedback.taskProgress))
+                // Source warnings do not determine whether a draft was interrupted.
+                const incomplete = feedback?.taskProgress && (delivery === "draft"
+                    ? requiresDraftReview(feedback.taskProgress) : hasRemainingTasks(feedback.taskProgress))
                 const outcome = delivery && incomplete ? "partial" : delivery ?? "question"
                 timeline.finish(save, outcome, counters, undefined, {
                     delivery, followUp: delivery && followUp ? true : undefined, notices: feedback?.notices.length || undefined,
@@ -64,6 +68,7 @@ export class TurnDiagnostics {
                 return outcome === "draft" || outcome === "proposal" ? "succeeded" as const : outcome
             },
             fail: (state: "cancelled" | "failed", error: unknown) => {
+                journal?.failure("turn", error)
                 timeline.finish(save, state, counters, state === "failed" ? traceFailure(error) : undefined)
             },
         }
@@ -80,7 +85,7 @@ export class TurnDiagnostics {
             session, start, stageStart: start,
             report: { requestId, traceId, state: "running", elapsedMs: 0, stages: [{ stage: "input", elapsedMs: 0 }], tools: [] },
         }
-        if (this.#entries.size >= capacity) this.#entries.delete(this.#entries.keys().next().value!)
+        this.expire()
         this.#entries.set(traceId, entry)
         return {
             adjustingFilters(active: boolean) {
@@ -94,17 +99,12 @@ export class TurnDiagnostics {
                 const now = this.now()
                 entry.report = snapshot(entry, now)
                 entry.stageStart = now
-                if (entry.report.stages.length >= 64) entry.report.stages.shift()
                 entry.report.stages.push({ stage, elapsedMs: 0 })
             },
             tool: (event: WorkspaceToolEvent) => {
                 if (entry.report.state !== "running") return
                 const parsed = publicToolEvent.safeParse(event)
                 if (!parsed.success) return
-                if (entry.report.tools.length === 16) {
-                    entry.report.tools.shift()
-                    entry.report.toolsOmitted = (entry.report.toolsOmitted ?? 0) + 1
-                }
                 entry.report.tools.push(parsed.data)
             },
             finish: (state: Exclude<AssistantDiagnostics["state"], "running">, reason?: AssistantDiagnostics["reason"]) => {

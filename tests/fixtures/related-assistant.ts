@@ -5,7 +5,7 @@ export const mixedPrompt = "查会员、改备注、导出名单、申请退款"
 
 export function rowsProposal(datasourceId: string, relationId: string) {
     return {
-        version: 2, title: "会员与流水",
+        title: "会员与流水",
         queries: [
             { id: "people", datasourceId, sql: "SELECT id, nickname FROM members ORDER BY id", limit: 2 },
             { id: "transactions", datasourceId, limit: 2, inputs:["state"],
@@ -13,7 +13,7 @@ export function rowsProposal(datasourceId: string, relationId: string) {
         ],
         components: [
             { id: "members", type: "table", queryId: "people", title: "会员列表",
-                controls: [{ id: "nickname", field: "nickname", label: "会员昵称", operator: "contains", valueType: "text" }] },
+                controls: [{ id: "nickname", field: "nickname", label: "会员昵称", operator: "contains" }] },
             { id: "payments", type: "table", queryId: "transactions", title: "成功流水", rowsFrom: { componentId: "members", relationId } },
         ],
     }
@@ -41,18 +41,18 @@ export function relatedStep(context: Input) {
     if (results.length === 1) return toolCall("describe_dataset", { sourceId, tableName: "members" })
     if (instruction === mixedPrompt) {
         const { queries, components } = rowsProposal(sourceId, "")
-        return toolCall("propose_workspace", { mode: "create", presentation: "live", followUp: true, candidate: {
-            version: 2, title: "会员查询", queries: queries.slice(0, 1), components: components.slice(0, 1),
+        return toolCall("propose_workspace", { followUp: true, create: {
+            title: "会员查询", queries: queries.slice(0, 1), components: components.slice(0, 1),
         } })
     }
     if (results.length === 2) return toolCall("describe_dataset", { sourceId, tableName: "payments" })
     if (rebind) {
         const candidate = results[0]!.data as ReturnType<typeof rowsProposal>
-        return toolCall("propose_workspace", { mode: "replace", presentation: "live", candidate: {
-            ...candidate, queries: candidate.queries.map(({ id }) => ({ id })),
+        return toolCall("propose_workspace", { replace: {
+            title: candidate.title, components: candidate.components, queries: candidate.queries.map(({ id }) => ({ id })),
         } })
     }
     const { relations } = last.data as { relations: { id: string; source: string }[] }
     const relation = relations.find(({ source }) => source === "user") ?? relations[0]!
-    return toolCall("propose_workspace", { mode: "create", presentation: "live", candidate: rowsProposal(sourceId, relation.id) })
+    return toolCall("propose_workspace", { create: rowsProposal(sourceId, relation.id) })
 }

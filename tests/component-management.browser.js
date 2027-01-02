@@ -11,7 +11,7 @@ async function prepare(page, origin) {
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const base = { datasourceId: source.id, table: "records", fields: ["id", "name"], operation: { id: "data.query", version: 2 }, sql: "SELECT id, name FROM records ORDER BY id", identity: "id" }
     return post("/api/workspaces", {
-        version: 2, title: "组件管理",
+        version: 3, title: "组件管理",
         queries: ["main", "number", "child"].map(id => ({ ...base, id })),
         components: [
             { id: "table", type: "table", title: "原列表", queryId: "main" },
@@ -76,9 +76,10 @@ export default async function componentManagement(page, origin) {
     await edit("指定明细", "隐藏组件")
     assert.equal(await layout.getByRole("button", { name: "添加指标" }).count(), 0)
     await edit("原列表", "隐藏组件")
-    await layout.getByLabel("原列表宽度").selectOption("half")
+    await layout.getByLabel("原列表权重").fill("2")
     const hidden = await commit()
-    assert.deepEqual(hidden.components[0].layout, { width: "half", hidden: true })
+    assert.deepEqual(hidden.components[0].layout, { hidden: true })
+    assert.equal(hidden.layout.children.find(c => c.componentId === hidden.components[0].id).weight, 2)
     assert.equal(await region("原列表").count(), 0)
     assert.equal(await button("查看明细").count(), 0)
     reads.length = 0

@@ -17,10 +17,11 @@ import { createFixture, tablePreview, WRITE_HEADERS } from "./fixture.js"
 import { onNextSqliteProcess } from "./fixtures/sqlite-process.js"
 
 const selection = { parent: { key: 1 } }
-const first = { rows: [{ ref: 102, cost: 40 }], hasMore: true }
-const second = { rows: [{ ref: 101, cost: 10 }], hasMore: false }
-const other = { rows: [{ ref: 201, cost: 60 }], hasMore: false }
-const empty = { rows: [], hasMore: false }
+const defaultSorts = [{ field: "ref", direction: "desc" }]
+const first = { defaultSorts, rows: [{ ref: 102, cost: 40 }], hasMore: true }
+const second = { defaultSorts, rows: [{ ref: 101, cost: 10 }], hasMore: false }
+const other = { defaultSorts, rows: [{ ref: 201, cost: 60 }], hasMore: false }
+const empty = { defaultSorts, rows: [], hasMore: false }
 
 async function setup(t: TestContext) {
     const { app, storage, directory, createSource, createSqliteFile, login } = await createFixture(t)
@@ -85,7 +86,7 @@ async function setup(t: TestContext) {
         controls: [{ id: "cost", label: "费用", field: "cost", valueType: "integer", operator: "range" }],
     }
     const count = { id: "total", type: "count", title: "设备数", queryId: parent.id }
-    const draft = { version: 2, title: "设备维修", queries: [parent, child], components: [devices, jobs, count] }
+    const draft = { version: 3, title: "设备维修", queries: [parent, child], components: [devices, jobs, count] }
     const document = workspaceDocumentSchema.parse(draft)
     const headers = { ...WRITE_HEADERS, cookie, "x-shuriva-page-info": "1" }
     const post = (url: string, payload: object) => app.inject({ method: "POST", url, headers, payload })
@@ -309,7 +310,7 @@ test("disabled actions refuse new bindings, component previews and saved reads a
     const { sources, store, document, workspaces, devices, jobs, parent, open } = await setup(t)
     const { id, revision } = await open()
     const standalone = workspaceDocumentSchema.parse({
-        version: 2, title: "设备", queries: [parent],
+        version: 3, title: "设备", queries: [parent],
         components: [{ type: "table", id: devices.id, title: devices.title, queryId: parent.id }],
     })
     const old = await workspaces.create(standalone)
@@ -469,7 +470,7 @@ test("chart selection narrows a pivot before grouping and counts the filtered gr
     const table = { id: "pivot", title: "状态", type: "table", queryId: "groups",
         subview: { ownerId: chart.id, event: "point", mode: "drawer", title: "分组" },
         recordView: { kind: "pivot", rowField: "region", columnField: "label", valueField: "n" } }
-    const saved = await save({ version: 2, title: "透视", components: [chart, table], queries: [
+    const saved = await save({ version: 3, title: "透视", components: [chart, table], queries: [
         { ...base, id: "areas", fields: ["region", "n"], annotations: { dimensions: ["region"], measures }, sql: "SELECT region, COUNT(asset) AS n FROM devices GROUP BY region" },
         { ...base, id: "groups", fields: ["region", "label", "n"], annotations: { dimensions: ["region","label"], measures },
             sql: "SELECT region, label, COUNT(asset) AS n FROM devices WHERE enabled = 1 GROUP BY region, label" },
@@ -485,7 +486,7 @@ test("chart selection narrows a pivot before grouping and counts the filtered gr
 
 test("a standalone preview rechecks metadata after the read before returning any rows", async t => {
     const { sources, workspaces, parent, devices, preferences, datasourceId } = await setup(t)
-    const document = workspaceDocumentSchema.parse({ version: 2, title: "设备", queries: [parent], components: [devices] })
+    const document = workspaceDocumentSchema.parse({ version: 3, title: "设备", queries: [parent], components: [devices] })
     const input = { document, componentId: devices.id }
     assert.ok((await workspaces.preview(input)).length)
     const execute = sources.execute.bind(sources)

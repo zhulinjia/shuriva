@@ -53,7 +53,7 @@ test("a private hint added during partial access redacts the prompt, all four to
     const scope = await prepareSources(sources, new Set([id]), new AbortController().signal)
     const refs = new DialogueReferences()
     const marker = "hidden-value"
-    const draft = workspaceDocumentSchema.parse({ version: 2, title: "订单",
+    const draft = workspaceDocumentSchema.parse({ version: 3, title: "订单",
         queries: [{ operation: queryOperation, id: "q", datasourceId: id, table: "orders", fields: ["code"], sql: "SELECT code FROM orders" }],
         components: [{ id: "t", type: "table", queryId: "q", title: "单据", columns: [{ field: "code", hint: marker }] }],
     })

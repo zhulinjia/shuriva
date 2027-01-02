@@ -6,10 +6,14 @@ import { lazy, Suspense, useState } from "react"
 import type { ComponentProps } from "react"
 import type { StoredWorkspace } from "@shared/schemas/workspace-response"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
+import { requiresDraftReview } from "@shared/schemas/task-progress"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { useReportPending } from "../use-report-dirty"
 import { useWorkspaceDraft } from "./use-workspace-draft"
+import type { AssistantReply } from "./use-assistant-turn"
+import { AssistantNotices } from "./assistant-recovery"
+import { TaskSummary } from "./task-progress"
 import { LiveWorkspaceComponents } from "./runtime/workspace-components"
 
 const ActionPanel = lazy(() => import("./api-actions/panel"))
@@ -47,7 +51,7 @@ export function WorkspacePreview({ displayTitle, apiActionsEnabled, receiptWorks
 }
 
 type SeparatePreviewProps = {
-    taskReceipt?:string
+    feedback?: AssistantReply["feedback"]
     document: WorkspaceDocument
     sourceNames: ReadonlyMap<string, string>
     onClose: (saved: boolean) => void
@@ -62,10 +66,12 @@ export function SeparatePreview(props: SeparatePreviewProps) {
     </DraftLogContext>
 }
 
-function IndependentPreview({ document,taskReceipt, sourceNames, onClose, onPendingChange, onSaved }: SeparatePreviewProps & {
+function IndependentPreview({ document, feedback, sourceNames, onClose, onPendingChange, onSaved }: SeparatePreviewProps & {
     onSaved: (workspace: StoredWorkspace) => void
 }) {
-    const session = useWorkspaceDraft(null, document, onSaved,taskReceipt)
+    const session = useWorkspaceDraft(null, document, onSaved, feedback?.taskReceipt)
+    const progress = feedback?.taskProgress
+    const review = progress && requiresDraftReview(progress)
     const saved = session.previewSaved
     useReportPending(session.saving, onPendingChange)
     return (
@@ -76,6 +82,10 @@ function IndependentPreview({ document,taskReceipt, sourceNames, onClose, onPend
                     <DialogDescription>这是独立预览，不会更改正在编辑的工作台。</DialogDescription>
                 </DialogHeader>
                 <div className="min-w-0 overflow-auto">
+                    <AssistantNotices feedback={feedback} />
+                    {review && <div className="mb-3 mt-1">
+                        <TaskSummary progress={progress} />
+                    </div>}
                     <WorkspacePreview
                         document={document}
                         saved={null}

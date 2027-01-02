@@ -7,7 +7,7 @@ import { onWorkspaceResultsReset } from "../../queries"
 import type { QueryContext } from "./use-workspace-component"
 
 type PageInfo = { total?: number; totalFailed: boolean }
-type DisplayedPage = PageInfo & Pick<BlockResult, "rows" | "defaultHidden" | "filterOptions" | "disabledFields" | "hasMore" | "updatedAt" | "history" | "transforms"> & {
+type DisplayedPage = PageInfo & Pick<BlockResult, "rows" | "defaultHidden" | "defaultSorts" | "filterOptions" | "disabledFields" | "hasMore" | "updatedAt" | "history" | "transforms"> & {
     scope: string
     params: WorkspaceRuntimeParams
 }
@@ -41,11 +41,11 @@ export function useDisplayedPage(
             if (page) setPage(undefined)
             return
         }
-        const { rows, hasMore, updatedAt, history, transforms, defaultHidden, filterOptions, disabledFields } = result
-        if (page?.scope !== identity || page.rows !== rows || page.history !== history
+        const { rows, hasMore, updatedAt, history, transforms, defaultHidden, defaultSorts, filterOptions, disabledFields } = result
+        if (page?.scope !== identity || page.rows !== rows || page.history !== history || page.defaultSorts !== defaultSorts
             || page.transforms !== transforms || page.updatedAt !== updatedAt || page.hasMore !== hasMore
             || page.total !== total || page.totalFailed !== totalFailed || hashKey([page.params]) !== hashKey([params])) {
-            setPage({ scope: identity, params, rows, hasMore, updatedAt, history, transforms, defaultHidden, filterOptions, disabledFields, total, totalFailed })
+            setPage({ scope: identity, params, rows, hasMore, updatedAt, history, transforms, defaultHidden, defaultSorts, filterOptions, disabledFields, total, totalFailed })
         }
         return
     }

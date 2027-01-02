@@ -1,3 +1,4 @@
+import assert from "node:assert/strict"
 import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 
 export default async function runScenario(page, origin) {
@@ -15,9 +16,6 @@ export default async function runScenario(page, origin) {
     const store = main.getByLabel("门店", { exact: true })
     const errors = []
     view.on("pageerror", (error) => errors.push(error.message))
-    function assert(ok, message) {
-        if (!ok) throw new Error(message)
-    }
     async function counts(all, filtered, warning) {
         await total.getByText(String(all), { exact: true }).waitFor()
         await alert.getByText(String(filtered), { exact: true }).waitFor()
@@ -35,7 +33,7 @@ export default async function runScenario(page, origin) {
     let expectedCalls = 0
     let submittedEdits = 0
     let workspace
-    async function edit(instruction, interruptSave = false, changesFilter = false) {
+    async function edit(instruction, interruptSave = false) {
         assert(await modelCalls() === expectedCalls, "Daily interactions unexpectedly invoked the model before editing")
         submittedEdits++
         await view.getByRole("textbox", { name: "描述工作台需求" }).fill(instruction)
@@ -43,21 +41,35 @@ export default async function runScenario(page, origin) {
         const method = workspace ? "PUT" : "POST"
         if (interruptSave) await view.route(origin + path, (route) => route.abort("failed"), { times: 1 })
         const [response, saved] = await Promise.all([
-            submit("/api/assistant/turns", "POST", () => view.getByRole("button", { name: "发送", exact: true }).click()),
+            submit("/api/assistant/turns", "POST", async () => {
+                await view.getByRole("button", { name: "发送", exact: true }).click()
+                if (!workspace) {
+                    const dialog = view.getByRole("dialog", { name: "确认工作台变更" })
+                    await dialog.getByRole("button", { name: "确认并保存" }).click()
+                }
+            }),
             interruptSave
                 ? view.getByRole("alert").filter({ hasText: "保存失败" }).waitFor()
                 : view.waitForResponse((r) => r.url() === origin + path && r.request().method() === method),
         ])
         const request = response.request().postDataJSON()
-        expectedCalls += changesFilter ? 3 : 2 // A changed filter adds a separate review of the affected statistic.
-        assert(await modelCalls() === expectedCalls, "Unexpected number of model requests during a card edit")
+        const reply = await response.json()
+        const trace = await view.request.get(origin + "/api/assistant/executions/" + reply.traceId)
+        assert(trace.ok(), "Missing execution log for card edit")
+        const { summary } = await trace.json()
+        assert.equal(summary.requestId, reply.requestId)
+        assert.equal(summary.delivery, "draft")
+        assert.equal(summary.repair, "none")
+        assert.ok(summary.calls > 0)
+        expectedCalls += summary.calls
+        assert.equal(await modelCalls(), expectedCalls, "A card edit must account for every model request")
         assert(request.editor.targetComponentId === "alert", "Local edit must identify the intended card")
         if (workspace) {
             assert(request.editor.workspaceId === workspace.id && request.editor.revision === workspace.revision, "Follow-up edit used an outdated workspace")
         } else {
             assert(request.editor.kind === "newDraft", "The first card edit must start from an unsaved draft")
         }
-        const { document } = (await response.json()).blocks.find((block) => block.kind === "draft")
+        const { document } = reply.blocks.find((block) => block.kind === "draft")
         const withoutTarget = (doc) => ({ ...doc, components: doc.components.filter((c) => c.id !== "alert") })
         assert(JSON.stringify(withoutTarget(request.editor.document)) === JSON.stringify(withoutTarget(document)), "Local edit changed other bindings")
         if (interruptSave) {
@@ -93,7 +105,7 @@ export default async function runScenario(page, origin) {
         await view.getByLabel("选择 验收测试库").check()
         await view.getByRole("button", { name: "确认选择", exact: true }).click()
         await submit("/api/assistant/turns", "POST", () => button("发送").click())
-        expectedCalls = info.generationRequests + 3 // describe_dataset, propose_workspace, review_delivery
+        expectedCalls = info.generationRequests + 2 // describe_dataset, propose_workspace
         assert(await modelCalls() === expectedCalls, "Unexpected number of model requests during creation")
         await counts(26, 26, true)
         await table.getByRole("cell", { name: "江北", exact: true }).first().waitFor()
@@ -127,7 +139,7 @@ export default async function runScenario(page, origin) {
         const read = refreshed.request().postDataJSON()
         assert(read.componentId === "alert" && read.revision === workspace.revision, "Refresh must read the latest saved card")
         const refreshedCard = workspace.document.components.find((component) => component.id === "alert")
-        assert(refreshedCard.display.props.threshold === 30, "The first autosave lost the threshold")
+        assert(refreshedCard.display.props.threshold === 30, "The first save lost the threshold")
         await edit("超过 10 笔才提醒")
         await counts(26, 26, true)
         await button("修改指标卡：订单总数").focus()
@@ -146,7 +158,7 @@ export default async function runScenario(page, origin) {
         assert(await store.inputValue() === "江南", "Editing reset the active store")
         await counts(26, 26, true)
         // Exercise discard on a failed save. The preceding threshold edit is already committed.
-        const narrowed = await edit("这张卡只统计「待付款」订单，仍然跟随门店筛选", true, true)
+        const narrowed = await edit("这张卡只统计「待付款」订单，仍然跟随门店筛选", true)
         assert(narrowed.filters?.[0]?.value === "待付款" && narrowed.display.props.threshold === 20, "Second edit lost the first")
         const conversation = view.locator(".workspace-conversation")
         const filterChange = conversation.getByText(/卡片专属筛选从「无」.*待付款/).filter({ visible: true })
@@ -166,7 +178,7 @@ export default async function runScenario(page, origin) {
         await counts(26, 26, true)
         await button("修改指标卡：订单量告警").click()
         await button("解除限制").waitFor()
-        await edit("只统计「待付款」订单，超过 20 笔才提醒，仍然跟随门店筛选", false, true)
+        await edit("只统计「待付款」订单，超过 20 笔才提醒，仍然跟随门店筛选")
         await filterChange.first().waitFor()
         await scopeNotice.first().waitFor()
         await counts(26, 21, true)

@@ -10,7 +10,7 @@ export default async function tableRevision(page, origin) {
     const saved = await page.request.post(origin + "/api/workspaces", {
         headers,
         data: {
-            version: 2, title: "订单",
+            version: 3, title: "订单",
             queries: [{
                 id: "orders",
                 datasourceId: source.id,

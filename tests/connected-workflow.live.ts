@@ -23,7 +23,7 @@ import { workspaceQueryPageSchema } from "../shared/schemas/workspace-results.js
 import { assistantResponseSchema } from "../shared/schemas/assistant-turn.js"
 import type { WorkspaceDocument } from "../shared/schemas/workspace.js"
 import { exerciseTrace, orderScope } from "./fixtures/connected-traces.js"
-import { panelOrder, occupiesCell } from "../shared/workspace-layout.js"
+import { componentOrder, layoutRoot } from "../shared/workspace-layout.js"
 
 let step = "参数"
 const fields = ["id", "createdAt"]
@@ -114,7 +114,7 @@ function dialogue(page: Page, origin: string) {
 }
 
 function assertDailyTrend(doc: WorkspaceDocument, chartId: string, listId: string) {
-    const order = panelOrder(doc.components.filter(occupiesCell)).map(c => c.id)
+    const order = componentOrder(layoutRoot(doc))
     assert.ok(order.indexOf(chartId) >= 0 && order.indexOf(chartId) < order.indexOf(listId))
     const chart = doc.components.find(c => c.id === chartId)
     assert.ok(chart?.type === "chart" && chart.chartType === "line")

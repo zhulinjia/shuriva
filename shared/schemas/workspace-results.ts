@@ -1,3 +1,4 @@
+import { orderBySchema } from "./table-query.js"
 import { calendarBoundsSchema } from "./time-range.js"
 import { z } from "zod"
 import { publicDatasourceSchema } from "./datasource.js"
@@ -28,6 +29,7 @@ export const workspaceQueryResultSchema = z.object({
     transformRead: transformReadSchema.optional(),
     defaultHidden: z.array(z.string()).optional(),
     filterOptions: z.array(filterOptionSchema).optional(),
+    defaultSorts: z.array(orderBySchema).optional(),
     disabledFields: z.object({ filter: z.array(z.string()), sort: z.array(z.string()) }).optional(),
     hasMore: z.unknown().optional().transform((value) => value === true),
 })

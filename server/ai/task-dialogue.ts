@@ -1,8 +1,5 @@
-import type { TaskProgress } from "../../shared/schemas/task-progress.js"
+import { taskReportSchema, type TaskProgress } from "../../shared/schemas/task-progress.js"
 import type { AssistantTurn } from "../../shared/schemas/assistant-turn.js"
-import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { rootBindings } from "./binding-evidence.js"
-import { affectedTasks, taskChecks } from "./memory-projection.js"
 import type { GenerationScope } from "./generation-sources.js"
 
 type ReminderItem = Partial<TaskProgress["items"][number]> & { redacted?: true }
@@ -11,14 +8,14 @@ type Reminder = { items: ReminderItem[]; interrupted?: true }
 // Only the latest report belongs to the conversation. Neither the draft
 // document nor any credentials, selection handles or probe data are stored.
 export type TaskSnapshot = {
+    atomic?: { goal: "create" | "edit"; origin: string }
     link?: AssistantTurn["resumeTask"]
     rules?: string
     revision: number
     scope: string
     document?: string
-    checks?: (string | null)[]
     stamps?: string[]
-    report: Reminder
+    report?: Reminder
 }
 
 type Project = (text?: string) => string | undefined
@@ -39,25 +36,17 @@ function visibleDependencies(items: ReminderItem[]) {
 function projectReport(report: Reminder, project: Project): Reminder | undefined {
     const items = report.items.map((item): ReminderItem => {
         if (!project(item.requirement)) return { redacted: true }
-        const next = { ...item }
+        const { requirement, status, dependsOn, redacted } = item
+        const next: ReminderItem = { requirement, status, ...(dependsOn && { dependsOn }), ...(redacted && { redacted }) }
         for (const key of ["id", "reason", "suggestion"] as const) {
-            if (item[key] && !project(item[key])) {
-                delete next[key]
-                next.redacted = true
-            }
-        }
-        if (item.componentIds?.some(id => !project(id))) {
-            delete next.componentIds
-            next.redacted = true
-        }
-        if (item.evidence?.some(entry => !next.componentIds?.includes(entry.componentId) ||
-            [entry.field, entry.controlId, entry.queryId].some(ref => ref && !project(ref)))) {
-            delete next.evidence
-            next.redacted = true
+            const value = item[key]
+            if (!value) continue
+            if (project(value)) next[key] = value
+            else next.redacted = true
         }
         return next
     })
-    if (items.some(item => item.requirement)) return { ...report, items: visibleDependencies(items) }
+    if (items.some(item => item.requirement)) return { items: visibleDependencies(items), ...(report.interrupted && { interrupted: true }) }
 }
 
 function expanded(previous: string[], scope: GenerationScope) {
@@ -67,48 +56,40 @@ function expanded(previous: string[], scope: GenerationScope) {
 
 export function taskDialogue(snapshot: TaskSnapshot | undefined, scope: GenerationScope, fingerprint: string,
     canExpand: boolean, project: Project, rules?: string) {
-    const projected = snapshot && projectReport(snapshot.report, project)
-    const previous = snapshot && projected ? { ...snapshot, report: projected } : undefined
+    const status = taskReportSchema.shape.items.element.shape.status
+    const valid = snapshot?.report?.items.every(item => !item.status || status.safeParse(item.status).success)
+    const projected = valid && snapshot?.report ? projectReport(snapshot.report, project) : undefined
+    const previous = snapshot && (projected || snapshot.atomic) ? { ...snapshot, report: projected } : undefined
     return {
-        context(visible?: WorkspaceDocument | null, document?: string, current?: WorkspaceDocument) {
+        context(document?: string, originVisible?: boolean) {
             if (!previous || previous.rules !== rules) return
             const changed = previous.scope !== fingerprint
             if (changed && !(canExpand && previous.stamps && expanded(previous.stamps, scope))) return
-            const ids = new Set(visible && rootBindings(visible).components.filter(c => c.type !== "placeholder").map(c => c.id))
             const edited = previous.document !== document
-            const latest = !changed && edited && current && previous.checks
-                ? taskChecks(current, previous.report, "field") : undefined
-            const stale = new Set<string>()
-            const projected = previous.report.items.map((item, i): ReminderItem => {
-                const hidden = item.componentIds?.some(id => !ids.has(id))
-                const invalid = edited && item.status === "completed" && (!latest?.[i] || latest[i] !== previous.checks?.[i])
-                if (item.id && (hidden || invalid || changed || item.redacted)) stale.add(item.id)
-                return hidden ? { redacted: true } : item
-            })
-            affectedTasks(previous.report.items, stale)
-            const items = visibleDependencies(projected).map((item): ReminderItem => {
-                if (!item.evidence || (!item.redacted && item.id && !stale.has(item.id))) return item
-                const clean = { ...item }
-                delete clean.evidence
-                return clean
-            })
-            if (!items.some(item => item.requirement)) return
+            const { report, atomic } = previous
+            const hold = atomic && originVisible && !changed && !edited
+            if (!report && !hold) return
             return {
-                taskRevision: previous.revision,
-                taskProgress: { ...previous.report, items },
-                ...(changed || stale.size || items.some(item => item.redacted)
+                ...(hold && { taskConstraints: { allOrNothing: true as const, goal: atomic.goal } }),
+                ...(report && { taskRevision: previous.revision, taskProgress: report }),
+                ...(report && (changed || edited || report.items.some(item => item.redacted))
                     ? { taskProgressNeedsReview: true } : {}),
             }
         },
         retain(report: TaskProgress | undefined, document?: string, after?: Project, link?: TaskSnapshot["link"],
-            base?: WorkspaceDocument): TaskSnapshot | undefined {
+            atomic?: TaskSnapshot["atomic"]): TaskSnapshot | undefined {
+            // Without a new report keep existing reminders in their original scope.
+            // A delivered draft releases only the matching unresolved delivery hold.
             const fresh = report && !report.privateContext ? projectReport(report, project) : undefined
-            const current = fresh ? { revision: (snapshot?.revision ?? 0) + 1,
-                checks: base ? taskChecks(base, fresh, "field") : undefined,
-                scope: fingerprint, rules, link, document, report: fresh, stamps: canExpand ? scope.taskScope() : undefined } : previous
+            const sameScope = previous?.scope === fingerprint && previous.rules === rules
+            if (report && !report.privateContext && !report.items.length && !atomic) return
+            const current = fresh || atomic ? {
+                revision: (snapshot?.revision ?? 0) + 1, atomic, scope: fingerprint, rules, link, document,
+                report: fresh ?? (sameScope ? previous?.report : undefined), stamps: canExpand ? scope.taskScope() : undefined,
+            } : previous
             if (!current || !after) return current
-            const clean = projectReport(current.report, after)
-            if (clean) return { ...current, report: clean }
+            const clean = current.report && projectReport(current.report, after)
+            if (clean) return { ...current, report: clean, atomic: sameScope ? undefined : current.atomic }
         },
     }
 }

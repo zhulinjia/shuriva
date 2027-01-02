@@ -35,7 +35,7 @@ export default defineConfig({
       // Vite replaces its default deny list when one is supplied.
       deny: [
         ".env", ".env.*", "*.{crt,pem,key,p12,pfx,cer,der}", ".npmrc", ".yarnrc.yml", "**/.git/**",
-        "**/.shuriva/**", "**/{.backup,backups,dumps,file-sources}/**",
+        "**/.shuriva/**", "**/{.backup,backups,dumps,file-sources,api-cache}/**",
         "*.{db,sqlite,sqlite3,bolt,bbolt,dump,bak}", "*.{db,sqlite,sqlite3}-*", "*.sql.{gz,zip,zst}",
       ],
     },

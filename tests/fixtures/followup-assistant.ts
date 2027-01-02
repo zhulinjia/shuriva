@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 
 type FollowupContext = {
     purpose?: string
+    surface: "edit" | "create"
     instruction: string
     transformTargets?: { title: string; fields: { name: string; ref: string; existing?: boolean }[] }[]
     inputs?: { name: string }[]
@@ -17,7 +18,7 @@ export function followupStep(context: FollowupContext) {
         assert.deepEqual(context.inputs?.map(item => item.name), ["amount"])
         return { kind: "call", tool: "write_transform", args: { source: "v => Number(v).toFixed(" + places + ")" } }
     }
-    assert.equal(context.purpose, "edit_plan")
+    assert.equal(context.surface, "edit")
     const targets = context.transformTargets?.flatMap(table => table.fields
         .filter(field => field.name === "amount").map(field => ({ ...field, title: table.title })))
     assert.equal(targets?.length, 2)
@@ -33,7 +34,6 @@ export function followupStep(context: FollowupContext) {
         places = 2
     }
     return { kind: "call", tool: "plan_transform", args: {
-        delivery: { goal: "edit", requirements: [{ requirement: context.instruction }] },
         requirement: context.instruction, targetRef: target.ref, scope: "value", output: "text",
     } }
 }

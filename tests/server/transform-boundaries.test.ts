@@ -1,10 +1,10 @@
-import { fixturePrepareRead } from "../fixtures/assistant-input.js"
+import { fixturePrepareRead, proposalDocument } from "../fixtures/assistant-input.js"
 import { testAccess } from "../fixtures/native-query.js"
 import assert from "node:assert/strict"
 import { createHash, randomUUID } from "node:crypto"
 import test from "node:test"
 import { describeForModel } from "../../server/ai/candidate-editor.js"
-import { queryDatasetInputSchema } from "../../server/ai/schemas/workspace-tool-input.js"
+import { sqlReadInputSchema } from "../../server/ai/schemas/workspace-tool-input.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { resolveQueryTable } from "../../server/datasources/query-binding.js"
 import { workspaceOperationsSchema } from "../../server/workspaces/editing/schemas/operations.js"
@@ -18,7 +18,7 @@ import {
 } from "../../shared/schemas/browser-transform.js"
 import { workspaceDocumentSchema, workspaceProposalSchema } from "../../shared/schemas/workspace.js"
 import { VERSION_READ_HEADER } from "../../shared/schemas/workspace-versions.js"
-import { assertClarification, assertDraft, scriptedTurn, assistantInput, finishDraft, type MockContext, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, scriptedTurn, assistantInput, finishDraft, type MockContext, toolCall, turnOptions, unavailableExplanation } from "../fixtures/assistant-input.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
 const datasourceId = randomUUID()
@@ -36,7 +36,7 @@ const table = { ...base, type: "table" }
 const detail = { ...base, id: "detail", type: "detail" }
 const chart = { ...base, id: "chart", type: "chart", chartType: "line", xField: "name", yField: "id" }
 const metric = { ...base, id: "metric", type: "metric", field: "id" }
-const doc = (...components: object[]) => ({ version: 2, title: "记录", queries: [query], components })
+const doc = (...components: object[]) => ({ version: 3, title: "记录", queries: [query], components })
 const inputs = (...fields: string[]) => fields.map((field, index) => ({ slot: "v" + (index + 1), field }))
 const spec = { version: 1, kind: "browser-js", target: "name", scope: "value", output: "text" }
 const digest = createHash("sha256").update("opaque-content").digest("base64url")
@@ -186,14 +186,14 @@ const sources = {
 test("query tools, mixed edit batches and full model drafts cannot inject private bindings", async () => {
     const transforms = [binding()]
     const column = { field: "name", width: 180 }
-    const rows = { sourceId: datasourceId, tableName: query.table, mode: "rows", fields: query.fields }
-    assert.ok(queryDatasetInputSchema.safeParse({ ...rows, columns: [column] }).success)
-    assert.equal(queryDatasetInputSchema.safeParse({ ...rows, transforms }).success, false)
-    assert.equal(queryDatasetInputSchema.safeParse({ ...rows, columns: [{ ...column, transforms }] }).success, false)
-    const rename = { type: "component.rename", componentId: table.id, title: "新记录" }
+    const rows = { id: query.id, datasourceId, sql: query.sql }
+    assert.ok(sqlReadInputSchema.safeParse(rows).success)
+    assert.equal(sqlReadInputSchema.safeParse({ ...rows, transforms }).success, false)
+    assert.equal(sqlReadInputSchema.safeParse({ ...rows, columns: [{ ...column, transforms }] }).success, false)
+    const rename = { type: "component.update", componentId: table.id, changes: { title: "新记录" } }
     for (const invalid of [
         { type: "component.update", componentId: table.id, changes: { title: "新记录", transforms } },
-        { type: "table.columns", componentId: table.id, columns: [{ ...column, transforms }] },
+        { type: "component.update", componentId: table.id, changes: { columns: [{ ...column, transforms }] } },
     ]) assert.equal(workspaceOperationsSchema.safeParse({ operations: [rename, invalid] }).success, false)
 
     const current = workspaceDocumentSchema.parse(doc(table))
@@ -219,14 +219,15 @@ test("ordinary AI edits preserve the hidden binding and cannot transfer it to a 
     const editor = { kind: "saved" as const, workspaceId: randomUUID(), revision: 1, document: current, localRevision: 0 }
     async function propose(item: object, mode: "operations" | "replace" = "replace") {
         const assistant = new WorkspaceAssistant(sources, () => ({
-            async request(context) {
+            async request(context, options) {
                 const data = JSON.stringify(context)
                 assert.doesNotMatch(data, /transforms|bindingFingerprint|browser-js/)
                 assert.ok(!data.includes(privateBinding.id) && !data.includes(privateBinding.digest))
+                if (options.finishMode === "explanation") return unavailableExplanation(context, options)
                 const last = (context as MockContext).results.at(-1)
                 if (!last) return toolCall("describe_workspace", {})
                 if (last.tool === "propose_workspace") return finishDraft(last.ref)
-                return toolCall("propose_workspace", { mode, candidate: mode === "replace" ? { ...doc(item, detail), queries: [{ id: query.id }] } : { operations: [item] } })
+                return toolCall("propose_workspace", mode === "replace" ? { replace:proposalDocument({ ...doc(item,detail),queries:[{id:query.id}] }) } : {operations:[item]})
             },
         }))
         const blocks = await assistant.turn({ ...assistantInput(task), editor }, { ...turnOptions, transformProtocol: true })
@@ -249,7 +250,7 @@ test("ordinary HTTP writes and previews cannot smuggle descriptors even with a n
     const source = await createSource(cookie, "空表", createSqliteFile("empty", []))
     const headers = { ...WRITE_HEADERS, cookie }
     const path = "/api/workspaces"
-    const document = workspaceDocumentSchema.parse({ ...documentFor(source), version: 2 })
+    const document = workspaceDocumentSchema.parse({ ...documentFor(source), version: 3 })
     const injected = { ...document, components: [{ ...table, transforms: [binding()] }] }
     assert.ok(workspaceDocumentSchema.safeParse(injected).success)
     const created = await app.inject({ method: "POST", url: path, headers, payload: document })
@@ -290,7 +291,7 @@ test("negotiation gates saved and historical reads without authorizing moves, re
     const { app, storage, login, createSource, createSqliteFile } = await createFixture(t)
     const cookie = await login()
     const source = await createSource(cookie, "空表", createSqliteFile("empty", []))
-    const plain = workspaceDocumentSchema.parse({ ...documentFor(source), version: 2 })
+    const plain = workspaceDocumentSchema.parse({ ...documentFor(source), version: 3 })
     const document = workspaceDocumentSchema.parse({ ...plain, components: [{ ...table, transforms: [binding()] }] })
     const current = document.components[0]
     const records = document.queries[0]!

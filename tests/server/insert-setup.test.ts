@@ -19,7 +19,7 @@ const schema: DatasourceSchema = {
 }
 schema.preferences.access = testAccess(schema.tables)
 const document = workspaceDocumentSchema.parse({
-    version: 2, title: "登记", queries: [nativeQuery(randomUUID(), "SELECT id, name, status, computed FROM records",
+    version: 3, title: "登记", queries: [nativeQuery(randomUUID(), "SELECT id, name, status, computed FROM records",
         "records", ["id", "name", "status", "computed"], { identity: "id" })],
     components: [{ id: "t", type: "table", title: "列表", queryId: "q", columns: [{ field: "name", label: "姓名" }] }],
 })

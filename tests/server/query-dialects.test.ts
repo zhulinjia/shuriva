@@ -6,6 +6,7 @@ import { allExportFields, type Datasource, type TableInfo } from "../../server/d
 import { registerSqliteCalendar } from "../../server/datasources/adapters/sqlite-calendar.js"
 import { describeCompiledQuery } from "../../server/datasources/query-details.js"
 import { compileQuery } from "../../server/datasources/query.js"
+import { getControlFilters } from "../../server/workspaces/filter-values.js"
 import { nativeQuery, testAccess } from "../fixtures/native-query.js"
 import type { TimeRange } from "../../shared/schemas/time-range.js"
 import { localDay, shiftDay } from "../../shared/calendar-days.js"
@@ -89,6 +90,13 @@ test("one resolved window governs rows, totals, exports, grouping and detail int
     const options = (range: TimeRange, evaluatedAt = now) => ({ evaluatedAt, period: { field: "placed", range } })
     const selected = options({ type: "calendar", unit: "month", startDay: 10, endDay: 30 })
     const expected = [{ id: 2 }, { id: 3 }, { id: 5 }]
+    const filters = getControlFilters({ id: "dates", label: "日期", field: "placed", operator: "range", valueType: "date" },
+        { from: "2026-12-10", to: "2026-12-30" }, "sqlite")
+    assert.deepEqual(run(compileQuery(sqlite, { ...query, filters }, [table])), expected)
+    const onDay = { type: "fixed", from: "2026-12-10", to: "2026-12-10" } as const
+    assert.deepEqual(run(compileQuery(sqlite, { ...query, filters }, [table], "rows", [], options(onDay))), [{ id: 2 }, { id: 5 }])
+    assert.deepEqual(run(compileQuery(sqlite, { ...grouped, filters }, [table], "rows", [], { chart: { range: onDay, unit: "day" } })),
+        [{ day: "2026-12-10", events: 2 }])
     assert.deepEqual(run(compileQuery(sqlite, query, [table], "rows", [], selected)), expected)
     assert.deepEqual(run(compileQuery(sqlite, query, [table], "rows", [], { ...selected, [allExportFields]: ["id"], access: testAccess([table]) })), expected)
     for (const mode of ["tableTotal", "count"] as const) {

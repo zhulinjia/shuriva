@@ -15,19 +15,22 @@ type Props = {
     onPendingChange: (pending: boolean) => void
 }
 
+const typeLabels = { unknown: "类型待首个非空值确定", date: "日期", datetime: "日期时间", text: "", integer: "", number: "" }
+
 function TableSample({ preview }: { preview: ImportTablePreview }) {
     return (
         <Table aria-label={`${preview.table} 数据预览`} className="text-xs">
             <TableHeader>
                 <TableRow>
-                    {preview.columns.map((column, index) => (
-                        <TableHead key={column}>
+                    {preview.columns.map((column, index) => {
+                        const type = preview.columnTypes?.[index]
+                        return <TableHead key={column}>
                             {column}
-                            {preview.columnTypes?.[index] === "unknown" && (
-                                <span className="ml-2 font-normal text-muted-foreground">类型待首个非空值确定</span>
+                            {type && typeLabels[type] && (
+                                <span className="ml-2 font-normal text-muted-foreground">{typeLabels[type]}</span>
                             )}
                         </TableHead>
-                    ))}
+                    })}
                 </TableRow>
             </TableHeader>
             <TableBody>

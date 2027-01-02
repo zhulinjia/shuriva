@@ -38,7 +38,7 @@ export default async function creationThread(page, origin) {
         await button("数据源").click()
         await page.getByRole("heading", { name: "数据源", exact: true }).waitFor()
         if (reset) await resetSource()
-        await openWorkspaceCreation(page)
+        await page.goBack()
         await prompt.waitFor()
     }
     await page.setViewportSize({ width: 1440, height: 900 })
@@ -121,7 +121,7 @@ export default async function creationThread(page, origin) {
         ] } },
     })
     const progress = thread.getByRole("region", { name: "需求进度" })
-    await progress.getByText(/已取消 1 项/).waitFor()
+    await progress.getByText(/导出 · 已取消/).waitFor()
     await progress.getByText("已暂停", { exact: true }).waitFor()
     assert.equal(await button("继续完善").count(), 0)
     await button("恢复此项").click()
@@ -195,5 +195,33 @@ export default async function creationThread(page, origin) {
     assert.equal(await sidebar.getByText(first).count(), 0)
     await resetSource()
     await sidebar.getByText("核对数据", { exact: true }).waitFor({ state: "detached" })
+
+    // Leaving a discussion and explicitly creating again is distinct from Back.
+    await button("我的工作台").click()
+    await button("放弃并离开").click()
+    await button("创建工作台").waitFor()
+    await page.goBack()
+    await page.getByRole("heading", { name: "想看什么数据？" }).waitFor()
+    assert.equal(await thread.count(), 0)
+    await button("选择数据源").click()
+    await page.getByLabel("选择 验收测试库").check()
+    await button("确认选择").click()
+    await send("确认上一个任务的范围", text("只属于上一项任务。"), { dialogueRef: "old-task-ref" })
+    const old = requests.at(-1)
+    await prompt.fill("上一个任务未发出的补充")
+    await openWorkspaceCreation(page)
+    await page.getByRole("heading", { name: "想看什么数据？" }).waitFor()
+    assert.equal(await prompt.inputValue(), "")
+    assert.equal(await thread.count(), 0)
+    await button("选择数据源").click()
+    await page.getByLabel("选择 验收测试库").check()
+    await button("确认选择").click()
+    await send("独立的另一项任务", text("这是新的回复。"))
+    assert.notEqual(requests.at(-1).conversationId, old.conversationId)
+    for (const field of ["dialogueRef", "continuation", "restoreHistory", "events", "focus", "tableTarget"]) {
+        assert.equal(requests.at(-1)[field], undefined, field)
+    }
+    assert.deepEqual(await questions.allTextContents(), ["独立的另一项任务"])
+    assert.doesNotMatch(await thread.innerText(), /上一项任务/)
     assert.deepEqual(errors, [])
 }

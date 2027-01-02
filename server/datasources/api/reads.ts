@@ -5,11 +5,12 @@ import {
 import { apiPageResultSchema, type ApiPageResult } from "../../../shared/schemas/api-workspace.js"
 import { querySchema, type ApiQuery, type WorkspaceQuery } from "../../../shared/schemas/workspace-query.js"
 import { ServiceError } from "../../errors.js"
-import { invalid, parameters } from "./parameters.js"
+import { batchSize, invalid, parameters } from "./parameters.js"
 import { projectResponse, upstream } from "./result.js"
 import type { ApiStore } from "./store.js"
+import { compileDataset } from "../sql/select.js"
 
-type Read = (id: string, source: ApiSource, op: ApiOperation, values: ApiValues, signal: AbortSignal,
+export type Read = (id: string, source: ApiSource, op: ApiOperation, values: ApiValues, signal: AbortSignal,
     fields: string[]) => Promise<{ data: unknown; partial: boolean }>
 type Cursor = { expires: number; binding: string; value: string; seen: string[] }
 const maxCursors = 512
@@ -19,13 +20,13 @@ function digest(value: string) {
     return createHash("sha256").update(value).digest("base64url")
 }
 
-function checkRevision(query: ApiQuery, revisions: Record<string, string>) {
+export function checkRevision(query: ApiQuery, revisions: Record<string, string>) {
     if (query.api.revision !== revisions[query.table]) {
         throw new ServiceError("conflict", "接口已变更，请重新核对工作台中的接口绑定。")
     }
 }
 
-function authorize(query: ApiQuery, op: ApiOperation | undefined, automatic: boolean, params: ApiReadParams) {
+export function authorize(query: ApiQuery, op: ApiOperation | undefined, automatic: boolean, params: ApiReadParams) {
     if (!op?.enabled || op.kind !== "read") throw new ServiceError("forbidden", "该接口未开放读取。")
     if (automatic && !op.automatic) throw new ServiceError("forbidden", "此接口仅支持手动读取。")
     if (new Set(query.fields).size !== query.fields.length ||
@@ -72,7 +73,14 @@ export class ApiReads {
         checkRevision(query, revisions)
         const params = runtime.data
         const op = authorize(query, source.operations.find(o => o.id === query.table), automatic, params)
-        const size = Math.min(params.size ?? query.limit, query.limit, 200)
+        // A fresh operation read can reproduce only original, unfiltered row projections.
+        const projection = compileDataset(query.sql, [{ name: op.id, columns: op.fields.map(f => ({ name: f.key, type: f.type })) }], "sqlite")
+        if (!projection.streamable || projection.inspection?.predicate || projection.order.length || query.offset ||
+            query.filters.length || query.orderBy || query.fields.some(field => projection.origins.get(field)?.field !== field)) {
+            invalid("操作取值需要接口原始记录。")
+        }
+        // A configured batch can exceed the display limit. Validate it before selecting candidates.
+        const size = batchSize(op, Math.min(params.size ?? query.limit, query.limit))
         const binding = digest(JSON.stringify([scope, parsed.data, params.sort, size, Object.entries(params.inputs).sort(([a], [b]) =>
             a < b ? -1 : a > b ? 1 : 0)]))
         const prior = this.resolve(params.cursor, binding)

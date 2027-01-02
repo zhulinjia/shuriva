@@ -9,7 +9,7 @@ import { assistantInput } from "../fixtures/assistant-input.js"
 const id = randomUUID()
 const source = randomUUID()
 const document = workspaceDocumentSchema.parse({
-    version: 2, title: "统计",
+    version: 3, title: "统计",
     queries: [{
         id: "q",
         datasourceId: source,

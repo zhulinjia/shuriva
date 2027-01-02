@@ -257,7 +257,7 @@ test("a new grant revision, changed target snapshot or expired approval cannot w
 test("a saved workspace revision is part of the confirmation and later edits invalidate it", async (t) => {
     const { app, headers, authorize, prepare, post, table, read } = await isolatedDatabase(t)
     await authorize(permissions)
-    const document = { ...documentFor(table.datasourceId), version: 2 }
+    const document = { ...documentFor(table.datasourceId), version: 3 }
     const create = await app.inject({
         method: "POST", url: "/api/workspaces", headers: { ...headers, "idempotency-key": randomUUID() }, payload: document,
     })

@@ -23,7 +23,7 @@ function uniqueOutput(query: WorkspaceQuery, projection: Projection, field: stri
 
 export function tableFilterOptions({ component, controls, query }: ComponentBinding, projection: Projection,
     access: SourceAccess, engine: DatasourceEngine) {
-    if (component.type !== "table" || query.api) return []
+    if (component.type !== "table") return []
     const hints = new Map<string, FilterOption>()
     for (const { name, type } of projection.outputTable.columns) {
         if (!canUseOutput(access, query, name, projection)) continue

@@ -46,7 +46,9 @@ export default async function relatedRows(page, origin) {
     async function waiting() {
         await payments.getByText(/请先在「会员列表」中选择一行/).waitFor()
         assert.equal(await payments.getByRole("table").count(), 0)
-        assert.equal(await payments.getByRole("button").count(), 0)
+        // The script editor belongs to the component. Row, query and paging controls require a selected parent.
+        const buttons = payments.getByRole("button")
+        assert.equal(await buttons.count(), await button("显示脚本 · 成功流水", payments).count())
         assert.equal(await members.getByRole("button", { pressed: true }).count(), 0)
     }
     async function showRows(...cells) {
@@ -178,7 +180,7 @@ export default async function relatedRows(page, origin) {
     await select(1)
     await showRows("13", "130", "12", "120")
     await changeParent(() => button("id", members).click())
-    assert.deepEqual(reads.at(-1).params.orderBy, { field: "id", direction: "asc" })
+    assert.deepEqual(reads.at(-1).params.orderBy, { field: "id", direction: "desc" })
     await select(2)
     await showRows("21", "210")
     await members.getByLabel("会员昵称").fill("小林")

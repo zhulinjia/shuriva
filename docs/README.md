@@ -5,7 +5,7 @@
 | 要查的内容 | 入口 |
 | --- | --- |
 | Community 日常操作与验收 | [八个阶段的使用范围和验收记录](acceptance/2026-12-17-community-workflows.md) |
-| 工作台日志 | [目录入口与日志控制台](design/APP-IA.md#运行日志) · [助手链路验收与真实多轮复测](acceptance/2026-12-18-assistant-traces.md) |
+| 工作台日志 | [AI 执行日志与工作台运行日志](design/APP-IA.md#运行日志) · [助手链路验收与真实多轮复测](acceptance/2026-12-18-assistant-traces.md) |
 | Community 业务工作台 | [业务语义与六阶段验收](acceptance/2026-12-18-business.md) |
 | Community 发布验收 | [分阶段门槛与 AI 结果评测](acceptance/2026-12-18-release.md) |
 | Community 运维 | [部署与健康检查](operations/deployment.md) · [离线备份和恢复](operations/backup.md) |
@@ -21,9 +21,12 @@
 | 组件私有脚本 | [AI 展示脚本、授权探针与浏览器隔离](architecture/browser-script-transforms.md) · [本地性能对照](architecture/browser-script-transforms.md#4-验证) · [早期实施记录](acceptance/2026-12-15-browser-transforms.md) |
 | 工作台助手重规划与交付 | [五阶段独立验收与性能对照](acceptance/2026-12-29-assistant-decisions.md) |
 | 助手自主决策 | [五阶段重构与对照验收](acceptance/2026-12-29-assistant-autonomy.md) |
+| 用户验收工作台 | [移除独立业务验收后的 DeepSeek Flash 页面实测与执行日志](acceptance/2027-01-01-agent-user-review.md) |
+| 统一工作台提案 | [删除独立编辑规划后的七轮 DeepSeek Flash 实测与错误分析](acceptance/2027-01-01-agent-unified-edits.md) |
+| Agent 架构与真实模型对照 | [工具职责、业务验收和故障触达对照](acceptance/agent-responsibilities-deepseek-flash.md) · [工具协议与纠错重构对照](acceptance/agent-protocol-deepseek-flash.md) · [DeepSeek Flash 四轮业务验收、故障恢复和 Token 明细](acceptance/2026-12-31-agent-architecture.md) |
 | 工作台助手显示效果与自主纠错 | [五阶段验收、28 项对照和性能记录](acceptance/2026-12-29-display-evidence.md) |
 | 工作台助手失败说明与任务恢复 | [五阶段本地对照、能力边界和压力验收](acceptance/2026-12-29-assistant-recovery.md) |
-| 现有工作台追加统计与调整布局 | [工具调度、增量编辑、动态布局验收及独立复审](acceptance/2026-12-15-workspace-evolution.md) |
+| 现有工作台追加统计与调整布局 | [工作台布局与画布反馈](architecture/workspace-generation-architecture.md#工作台布局与画布反馈) · [早期增量编辑和动态布局验收](acceptance/2026-12-15-workspace-evolution.md) |
 | 业务表格 | [交互规则、数据边界与分阶段验收](acceptance/2026-12-14-table.md) |
 | 统一操作引擎 | [Knex 与 Directus 选型、操作协议和六阶段计划](architecture/action-engine-plan.md) · [独立方案评审](reviews/2026-12-14-action-engine-plan.md) · [阶段 2、3 验收与复审](acceptance/2026-12-14-action-engine.md) · [阶段 4 单条备注试点](acceptance/2026-12-14-note-pilot.md) · [阶段 5、6 文件、沙箱与组合验收](acceptance/2026-12-14-workflows.md) |
 | 工作台助手重构 | [系统规划与分阶段验收](architecture/workspace-assistant-refactor-plan.md) · [独立方案评审](reviews/2026-12-13-workspace-assistant-plan.md) · [阶段验收](acceptance/2026-12-13-assistant-turns.md) · [独立架构审查](reviews/2026-12-13-assistant-architecture.md) |

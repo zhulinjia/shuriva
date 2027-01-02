@@ -18,7 +18,7 @@ export default async function ownedSubviews(page, origin) {
     const open = { id: "state", label: "订单状态", field: "status", valueType: "text", operator: "eq", defaultValue: "open" }
     const subview = { ownerId: "trend", event: "point", mode: "drawer", title: "当天订单" }
     const saved = await post("/api/workspaces", {
-        version: 2, title: "独立明细验收",
+        version: 3, title: "独立明细验收",
         queries: [
             {
                 ...base, id: "days", fields: ["day", "n"], inputs: ["status"],
@@ -87,7 +87,6 @@ export default async function ownedSubviews(page, origin) {
     await close(settings)
 
     // Prepare a recognizable page, sort, selection and search unrelated to the chart's filter.
-    await button(list, "id").click()
     await list.locator('th[aria-sort="ascending"]').waitFor()
     await cell(list, "SO-01")
     await button(list, "id").click()

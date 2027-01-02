@@ -170,7 +170,7 @@ function VersionPicker({ id, revision, versions, sourceNames, onRestore, onClose
     const expected = document?.components.reduce((n, c) =>
         n + ("transforms" in c ? c.transforms?.length ?? 0 : 0), 0) ?? 0
     const canChoose = index !== 0 && selected.available && !selected.identical && !preview.stale && !!document
-    const canRestore = canChoose && preview.ready && leases.length === expected
+    const canRestore = canChoose && preview.canRestore && leases.length === expected
     return (
         <>
             <div className="workspace-versions-panes border-y">
@@ -211,8 +211,9 @@ function VersionPicker({ id, revision, versions, sourceNames, onRestore, onClose
                     {preview.stale ? "工作台已更新，请先读取当前版本。" :
                         !selected.available ? "此版本不可恢复。" :
                         index > 0 && selected.identical ? "与当前版本内容相同，无需恢复。" :
+                        preview.failed && !expected ? "预览未完整加载，请检查出错的模块。" :
+                        preview.unread ? `当前预览有 ${preview.unread} 个接口组件待手动读取。仅恢复配置无需读取接口。` :
                         expected && !canRestore ? "脚本默认暂停。请在各组件预览脚本，也可仅恢复配置。" :
-                        preview.failed ? "预览未完整加载，请检查出错的模块。" :
                         "恢复后自动保存为新版本，可撤销。业务数据不变。"}
                 </p>
                 <div className="flex flex-wrap justify-end gap-2">

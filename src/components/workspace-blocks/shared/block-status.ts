@@ -1,6 +1,6 @@
 import { createContext, useContext, useLayoutEffect } from "react"
 
-export type BlockStatus = "loading" | "ready" | "failed" | "stale"
+export type BlockStatus = "loading" | "ready" | "failed" | "stale" | "unread"
 type Register = (status: BlockStatus) => () => void
 export const BlockStatusContext = createContext<Register | null>(null)
 

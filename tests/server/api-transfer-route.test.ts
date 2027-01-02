@@ -15,7 +15,7 @@ test("cross-source preflight and confirmation derive values from the same curren
     const write = operation({ id: "request", method: "POST", path: "/apply", kind: "write", fields: [], result: [],
         inputs: [{ key: "account", type: "string", required: true }, { key: "purpose", type: "string" }] })
     const { id, revisions } = await save({ ...source, operations: [write] })
-    const doc = { ...documentFor(dbSource), version: 2,
+    const doc = { ...documentFor(dbSource), version: 3,
         apiActions: [{ id: "apply", datasourceId: id, operationId: write.id, revision: revisions.request }] }
     const create = await app.inject({ method: "POST", url: "/api/workspaces", headers, payload: doc })
     assert.equal(create.statusCode, 201, create.body)

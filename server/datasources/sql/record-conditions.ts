@@ -8,7 +8,7 @@ import { unavailableWrite } from "./write-plan.js"
 // No rows are fetched and no SELECT text is appended to a write. Reject any
 // shape whose eligible keys cannot be checked again by the writer under lock.
 export function recordConditions(query: WorkspaceQuery, engine: DatasourceEngine): Condition[] {
-    if (!query.sql || !query.identity || !query.fields.includes(query.identity) || query.filters.length ||
+    if (!query.identity || !query.fields.includes(query.identity) || query.filters.length ||
         query.timeAxis || query.api || query.offset) unavailableWrite()
     try {
         const statement = node(parseRead(query.sql, engine), "type columns from into where distinct orderby limit")

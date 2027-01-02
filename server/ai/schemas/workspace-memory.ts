@@ -12,7 +12,6 @@ export const storedMemorySchema = z.strictObject({
             savedTaskSchema.safeExtend({
                 sourceIds: z.array(uuidSchema),
                 stamp: z.string(),
-                checks: z.array(z.string().nullable()),
             }),
         )
         .max(maxWorkspaceTasks),

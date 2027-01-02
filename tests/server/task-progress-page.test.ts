@@ -31,7 +31,7 @@ const input = (dialogueRef?: string, current?: WorkspaceDocument, instruction = 
     ...assistantInput({ instruction, datasourceIds: [id], current }), conversationId, dialogueRef,
 })
 const draft = workspaceDocumentSchema.parse({
-    version: 2, title: "明细", queries: [{ operation: queryOperation, id: "q", datasourceId: id,
+    version: 3, title: "明细", queries: [{ operation: queryOperation, id: "q", datasourceId: id,
         table: "orders", fields: ["amount"], sql: "SELECT amount FROM orders" }],
     components: [{ id: "ordersList", type: "table", title: "订单", queryId: "q" }],
 })
@@ -87,7 +87,7 @@ test("B34 a stalled progress lookup cannot be described as reading the database 
         async request(prompt, options) {
             if (options.finishMode !== "explanation") return toolCall(name, {})
             assert.equal(++explanations, 1)
-            assert.partialDeepStrictEqual(prompt, { completedChecks: [name], readSummary: { executed: 1, cached: 2 } })
+            assert.partialDeepStrictEqual(prompt, { completedChecks: [name], readSummary: { executed: 1, cached: 3 } })
             assert.doesNotMatch(JSON.stringify(prompt), /乙|丙|丁|describe_dataset/)
             return { kind: "finish", blocks: [] }
         },
@@ -117,9 +117,9 @@ test("71 exchanges and 40 large tasks can be paged in a smaller turn and a defer
             if (!results.length) {
                 assert.match(JSON.stringify(prompt), /初始目标/)
                 assert.match(JSON.stringify(prompt), /补充69/)
-                return toolCall(name, { delivery: { goal: "answer", requirements: [{ requirement: report.items[39]!.requirement }] } })
+                return toolCall(name, {})
             }
-            assert.partialDeepStrictEqual(prompt as object, { delivery: { requirements: [{ id: report.items[39]!.id }] } })
+            assert.ok(!Object.hasOwn(prompt as object, "delivery"))
             if (recalled) {
                 assert.partialDeepStrictEqual(results[0]!.data as object, { items: [{ cursor: 0, ...report.items[0] }] })
                 return { kind: "finish", blocks: answer }
@@ -156,7 +156,7 @@ test("an oversized task batch is rejected before reading, then smaller groups an
             assert.ok(++requests <= 7 && bytes(prompt) <= limits.promptKiB * 1024)
             const { results } = prompt as MockContext
             if (requests === 1) return { kind: "metadata", calls: [0, 8, 16, 24, 32].map(cursor =>
-                toolCall(name, { cursor, ...(!cursor && { delivery: { goal: "answer", requirements: [{ requirement: "查阅待办" }] } }) })) }
+                toolCall(name, { cursor })) }
             if (requests === 2) {
                 assert.equal(results.length, 0)
                 assert.equal(reads, 0)
@@ -202,7 +202,7 @@ test("the last allowed page still leaves a compact answer step without reopening
             assert.ok(++requests <= 4 && bytes(prompt) <= limits.promptKiB * 1024)
             const { results } = prompt as MockContext
             assert.equal(results.length, requests - 1)
-            if (requests === 1) return toolCall(name, { delivery: { goal: "answer", requirements: [{ requirement: "核对待办" }] } })
+            if (requests === 1) return toolCall(name, {})
             const page = results.at(-1)!.data as { items: unknown[]; nextCursor: number }
             assert.ok(page.items.length && page.nextCursor)
             if (requests <= 3) return toolCall(name, { cursor: page.nextCursor })
@@ -247,31 +247,30 @@ test("single oversized task fragments reconstruct exactly, with distinct validat
         assert.throws(() => metadataRead(name, args))
 })
 
-const done = { id: "verified", status: "completed" as const, requirement: "已授权的订单明细", componentIds: ["ordersList"] }
-const proof = { componentId: "ordersList", kind: "column" as const, field: "amount", queryId: "q" }
-const mixed = taskProgressSchema.parse({ items: [{ ...done, evidence: [proof] },
+const done = { id: "open", status: "pending" as const, requirement: "核对订单明细" }
+const mixed = taskProgressSchema.parse({ items: [done,
     { ...report.items[1], dependsOn: [done.id] }, ...report.items.slice(2)] })
 
-test("pages respect the current scope, preserve redacted positions and drop obsolete proofs and dependencies", async () => {
+test("pages stay within the current scope and retain reminders through manual edits without fabricating proof", async () => {
     const { resume } = await seeded(mixed, draft)
     const page = (view: ReturnType<typeof resume>) => conversationTools(view, 8192, true).find(t => t.name === name)
     assert.equal(page(resume(draft, await scope(["amount"]))), undefined)
     const renamed = resume({ ...draft, title: "已手动修改" })
-    assert.equal(modelHistory(renamed.context, PLAN_BYTES).taskProgressNeedsReview, undefined)
-    assert.match(JSON.stringify(page(renamed)!.execute({}, read)), /evidence/)
+    assert.equal(modelHistory(renamed.context, PLAN_BYTES).taskProgressNeedsReview, true)
+    assert.doesNotMatch(JSON.stringify(page(renamed)!.execute({}, read)), /evidence|componentIds/)
     const changed = resume({ ...draft, queries: [{ ...draft.queries[0]!, sql: "SELECT amount + 1 AS amount FROM orders" }] })
     assert.equal(modelHistory(changed.context, PLAN_BYTES).taskProgressNeedsReview, true)
     assert.doesNotMatch(JSON.stringify(page(changed)!.execute({}, read)), /evidence/)
     const removed = resume({ ...draft, components: [{ ...draft.components[0]!, id: "replacement" }] })
     const result = page(removed)!.execute({}, read)
     assert.ok(result.ok)
-    assert.partialDeepStrictEqual(result.data as object, { items: [{ cursor: 0, redacted: true }, { cursor: 1, id: mixed.items[1]!.id }] })
-    assert.doesNotMatch(JSON.stringify(result), /verified|订单明细|dependsOn|ordersList/)
+    assert.partialDeepStrictEqual(result.data as object, { items: [{ cursor: 0, ...done }, { cursor: 1, dependsOn: [done.id] }] })
+    assert.doesNotMatch(JSON.stringify(result), /completed|componentIds|ordersList/)
     const restricted = (await seeded({ ...mixed, privateContext: true }, draft)).resume()
     assert.equal(page(restricted), undefined)
 })
 
-for (const changed of [true, false]) test(`a task index cannot authorize completion or replace verified evidence (modified=${changed})`, async () => {
+for (const changed of [true, false]) test(`a task index does not authorize self-reported completion (modified=${changed})`, async () => {
     const { refs, ref } = await seeded(mixed, draft)
     const document = changed ? { ...draft, queries: [{ ...draft.queries[0]!, sql: "SELECT amount + 1 AS amount FROM orders" }] } : draft
     const skipped = mixed.items.slice(1).map(({ id, requirement }) => ({ id, requirement, status: "skipped" }))
@@ -280,10 +279,10 @@ for (const changed of [true, false]) test(`a task index cannot authorize complet
         async request(prompt) {
             assert.partialDeepStrictEqual(prompt as object, { taskRevision: 1, taskProgressPage: { total: 40 } })
             const { taskProgress } = prompt as { taskProgress: TaskProgress }
-            assert.equal(taskProgress.items[0]?.componentIds, undefined)
-            if (++calls === 1) return { kind: "finish", blocks: answer, taskProgress: { items: [done, ...skipped] } }
-            assert.ok(changed && calls === 2)
-            assert.match(JSON.stringify(prompt), /invalid_reference/)
+            assert.ok(!Object.hasOwn(taskProgress.items[0]!, "componentIds"))
+            if (++calls === 1) return { kind: "finish", blocks: answer, taskProgress: { items: [{ ...done, status: "completed" }, ...skipped] } }
+            assert.equal(calls, 2)
+            assert.ok(Object.hasOwn(prompt as object, "validation"))
             return { kind: "finish", blocks: answer, taskProgress: { items: [
                 { id: done.id, requirement: done.requirement, status: "pending" }, ...skipped,
             ] } }
@@ -291,8 +290,8 @@ for (const changed of [true, false]) test(`a task index cannot authorize complet
     }), { dialogues: refs })
     let submitted: TaskProgress | undefined
     await assistant.turn(input(ref, document, "其余事项跳过"), { ...turnOptions, onFeedback(feedback) { submitted = feedback.taskProgress } })
-    assert.equal(calls, changed ? 2 : 1)
+    assert.equal(calls, 2)
     assert.equal(submitted?.items.length, 40)
-    assert.equal(submitted.items[0]?.status, changed ? "pending" : "completed")
-    assert.deepEqual(submitted.items[0]?.evidence, changed ? undefined : [proof])
+    assert.equal(submitted.items[0]?.status, "pending")
+    assert.doesNotMatch(JSON.stringify(submitted), /evidence|componentIds|completed/)
 })

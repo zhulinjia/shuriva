@@ -1,6 +1,5 @@
-import { isClockUnit } from "../../shared/time-grain.js"
 import type { CalendarBounds } from "../../shared/schemas/time-range.js"
-import { chartCalendar } from "../datasources/chart-window.js"
+import { readCalendar } from "../datasources/chart-window.js"
 import { containingSubview } from "../../shared/workspace-subviews.js"
 import { workflowPageSupported } from "../../shared/schemas/workflow.js"
 import { isSelectableRowKey, querySchema, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
@@ -31,7 +30,7 @@ export type ComponentReadOptions = QueryExecutionOptions & {
     calendar?: (bounds: CalendarBounds) => void
     tableTotal?: boolean
     exportFields?: (fields: string[]) => void
-    defaults?: (fields: { filterOptions?: FilterOption[] }) => void
+    defaults?: (fields: { filterOptions?: FilterOption[]; defaultSorts?: NonNullable<WorkspaceQuery["orderBy"]>[] }) => void
     capture?: (value: TransformProjection) => void
 }
 export type ComponentOrigin = ({ kind: "saved"; target?: ActionTarget }
@@ -152,7 +151,10 @@ function authorizeSelection({ params, options, origin, document, componentId }: 
             if (component.type === "table" && options.defaults) {
                 const filterOptions = options.pageInfo && !(origin.kind === "preview" && origin.snapshot)
                     ? tableFilterOptions(binding, projection, access, source.engine) : []
-                options.defaults({ ...(filterOptions.length && { filterOptions }) })
+                const defaultSorts = options.pageInfo && !(origin.kind === "preview" && origin.snapshot)
+                    ? projection.dataset.order.filter((item, i, all) => query.fields.includes(item.field) &&
+                        all.findIndex(other => other.field === item.field) === i) : []
+                options.defaults({ ...(filterOptions.length && { filterOptions }), ...(defaultSorts.length && { defaultSorts }) })
             }
             if (!target || target.type === "placeholder" || options.tableTotal) return
             options.capture?.({
@@ -162,7 +164,7 @@ function authorizeSelection({ params, options, origin, document, componentId }: 
                 related: !!parent, document, params,
             })
         })
-    return { keyType, link }
+    return { keyType, link, bindingSource: metadata.get(query.datasourceId)! }
 }
 
 type Authorization = ReturnType<typeof authorizeSelection>
@@ -235,16 +237,17 @@ export async function prepareComponentQuery(
     const resolved = resolveRequest(request)
     const source = await readBindingSource(sources, resolved.binding.query.datasourceId, options.signal)
     const authorization = authorizeSelection(request, resolved, source)
-    const base = componentRead(resolved.binding, params.chart)
+    const base = componentRead(document, resolved.binding, params.chart)
     const plan = buildQueryPlan(request, resolved, source, authorization, base)
     Object.assign(plan.options, base.options)
     const { chart, period, link, parent } = plan.options
     if (chart?.range || period || link?.period || link?.params.chart?.range || parent?.period) {
         const now = new Date()
         plan.options.evaluatedAt = now.getTime()
-        if (chart?.range && (chart.range.type !== "fixed" || !chart.unit || isClockUnit(chart.unit) || chart.clip || chart.compare) && options.calendar) {
-            options.calendar(chartCalendar(chart, now, { query: plan.query, tables: source.prepared.schema.tables }))
+        if (chart && options.calendar) {
+            const calendar = readCalendar(chart, now, { query: plan.query, tables: source.prepared.schema.tables })
+            if (calendar) options.calendar(calendar)
         }
     }
-    return plan
+    return { ...plan, bindingSource: authorization.bindingSource }
 }

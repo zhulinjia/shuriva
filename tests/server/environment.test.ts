@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
 import { applyLocalEnvironment } from "../../server/environment.js"
-import { defaultAssistantLimits, readAssistantLimits } from "../../server/ai/assistant-limits.js"
+import { defaultAssistantLimits, defaultDescriptionLimits, readAssistantLimits } from "../../server/ai/assistant-limits.js"
 import { ModelConfigError } from "../../server/config/model-limits.js"
 import { readExtendedFields } from "../../server/datasources/schemas/inspection-policy.js"
 
@@ -53,6 +53,8 @@ test("the extended field allowlist is opt-in, accepts quoted local JSON and hono
 test("assistant call counts are adaptive unless specified and all local options respect process overrides", () => {
     const defaults = readAssistantLimits({})
     assert.deepEqual(defaults, defaultAssistantLimits)
+    assert.partialDeepStrictEqual(defaults, { timeoutSeconds: 180, requestKiB: 4096, promptKiB: 128 })
+    assert.partialDeepStrictEqual(readAssistantLimits({}, defaultDescriptionLimits), { timeoutSeconds: 90, requestKiB: 1024 })
     assert.equal(defaults.toolCalls, null)
     assert.equal(defaults.repairs, null)
     assert.equal(readAssistantLimits({SHURIVA_AI_REPAIRS: ""}).repairs, null)
@@ -67,6 +69,7 @@ test("assistant call counts are adaptive unless specified and all local options 
     ].join("\n"))
     assert.equal(env.SHURIVA_AI_UNKNOWN, undefined)
     const limits = readAssistantLimits(env)
+    assert.deepEqual(readAssistantLimits(env, defaultDescriptionLimits), limits)
     assert.deepEqual(limits, {
         inputTokens: null, outputTokens: null, toolCalls: 37, modelRequests: 21, timeoutSeconds: 240, repairs: 0, stallLimit: 3,
         explanationSeconds: 6, explanationTokens: 384,

@@ -2,10 +2,12 @@ import { filterLabel, type Labels } from "../../shared/control-values.js"
 import { tableQueryParamsSchema, WORKSPACE_QUERY_FILTER_LIMIT } from "@shared/schemas/table-query"
 import type { TableFilterGroup, TableFilterRule, TableQueryParams } from "@shared/schemas/table-query"
 import type { WorkspaceTableColumn } from "@shared/schemas/workspace"
+import type { FilterOption, WorkspaceCellValue } from "@shared/schemas/workspace-results"
 
 export type SearchProps = {
+    openFilter?: import("react").RefObject<((field: string) => void) | null>
     fields: readonly string[]
-    columns?: readonly (WorkspaceTableColumn & { labels?: Labels; filter?: import("@shared/schemas/workspace-results").FilterOption })[]
+    columns?: readonly (WorkspaceTableColumn & { labels?: Labels; filter?: FilterOption })[]
     value?: TableQueryParams
     fixedCount?: number
     onChange: (value?: TableQueryParams) => void
@@ -34,6 +36,30 @@ export function makeRule(field: string, operator: Operator = "eq"): TableFilterR
         return { field, operator: operator === "emptyString" ? "eq" : "ne", values: [""] }
     }
     return { field, operator }
+}
+
+// Adding a group with OR would broaden a saved filter. Only combine conditions the
+// existing two-level editor can express without duplicating or dropping rules.
+export function appendRule(where: Where | undefined, rule: TableFilterRule): Where | undefined {
+    let groups = where?.groups ?? []
+    if (where?.join === "or" && groups.length > 1) {
+        if (groups.some(group => group.join === "and" && group.rules.length > 1)) return
+        groups = [{ join: "or", rules: groups.flatMap(group => group.rules) }]
+    }
+    // SQL <> does not include NULL. Excluding a value should keep those records.
+    const group: TableFilterGroup = rule.operator === "ne"
+        ? { join: "or", rules: [rule, makeRule(rule.field, "isNull")] }
+        : { join: "and", rules: [rule] }
+    return { join: "and", groups: [...groups, group] }
+}
+
+export function cellRules(field: string, value: WorkspaceCellValue, hint?: FilterOption): TableFilterRule[] {
+    if (value === null) return [makeRule(field, "isNull"), makeRule(field, "notNull")]
+    if (typeof value === "object" || (typeof value === "string" && value.length > 4000) ||
+        (typeof value === "number" && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value))))) return []
+    const equal: TableFilterRule = { field, operator: "eq", exact: true, values: [value] }
+    // Ordinary timestamp comparisons use calendar days. Only equality supports an exact timestamp.
+    return hint?.date || hint?.equalityOnly ? [equal] : [equal, { field, operator: "ne", values: [value] }]
 }
 
 export function ruleLabel(rule: TableFilterRule, column?: NonNullable<SearchProps["columns"]>[number]) {

@@ -1,4 +1,5 @@
 import type { WorkspaceTableColumn as Column } from "@shared/schemas/workspace"
+import { defaultTableColumns, pinOrder } from "../../../../../shared/table-presentation.js"
 import { maxWidth, minWidth, preferencesSchema, type LayoutPatch, type Preferences } from "./schemas/preferences.js"
 
 export { minWidth, maxWidth, type LayoutPatch, type Preferences }
@@ -22,23 +23,11 @@ export function preferenceKey(storageKey?: string) {
     return storageKey ? "shuriva.table.layout." + hash(storageKey) : undefined
 }
 
-function pinOrder(pin: Column["pin"]) {
-    return pin === "left" ? -1 : pin === "right" ? 1 : 0
-}
-
 export function defaultLayout(fields: readonly string[], columns?: readonly Column[]) {
-    const byField = new Map(columns?.map((column) => [column.field, column]))
-    const originals = fields.map((field): Column => byField.get(field) ?? { field })
+    const { originals, slots } = defaultTableColumns(fields, columns)
     const signature = hash(JSON.stringify(originals.map(({ field, width, order, pin, hidden, wrap, align, group }) =>
         [field, width, order, pin, hidden, wrap, align, group],
     )))
-    const slots = originals.map(({ width, pin, hidden, wrap, align }, slot) => ({ slot, width, pin, hidden, wrap, align }))
-    slots.sort((a, b) => {
-        const left = originals[a.slot]?.order
-        const right = originals[b.slot]?.order
-        return pinOrder(a.pin) - pinOrder(b.pin) || (left ?? a.slot) - (right ?? b.slot) ||
-            Number(left === undefined) - Number(right === undefined)
-    })
     const defaults: Preferences = { signature, slots, density: "normal" }
     return { originals, defaults }
 }

@@ -12,6 +12,14 @@ export function readFailure(error?: ReadError): NonNullable<BlockResult["failure
 function bindingFailure(error: ReadError) {
     // Keep the specific validation and binding instructions supplied by the workspace service.
     switch (error.code) {
+        case "api_display_cancelled":
+        case "api_snapshot_incomplete":
+            return { message: error.message, retryable: true, transient: true }
+        case "rate_limited":
+        case "unavailable":
+            return { message: error.message || "数据源暂时不可用，请稍后重试。", retryable: true, transient: true }
+        case "upstream_failure":
+            return { message: "接口读取失败，请核对请求条件或稍后重试。", retryable: true, transient: true }
         case "file_relation_unavailable":
         case "mysql_time_zone_unavailable":
         case "workspace_relation_unavailable":

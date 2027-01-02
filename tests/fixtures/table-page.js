@@ -8,7 +8,7 @@ export async function openTable(page, origin, settings = {}) {
     const response = await page.request.post(origin + "/api/workspaces", {
         headers,
         data: {
-            version: 2, title: "表格验收",
+            version: 3, title: "表格验收",
             queries: [{ id: "records", operation: { id: "data.query", version: 2 },
                 sql: "SELECT id, name, status FROM records ORDER BY id", identity: "id", datasourceId: source.id, table: "records", fields: ["id", "name", "status"] }],
             components: [{ id: "list", type: "table", title: "记录表", queryId: "records", ...settings }],

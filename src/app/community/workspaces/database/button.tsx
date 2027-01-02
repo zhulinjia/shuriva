@@ -11,7 +11,7 @@ export function SqlButton({ proposal }: { proposal?: Proposal }) {
     const [open, setOpen] = useState(false)
     if (!host || !host.sources.size || proposal && !host.sources.has(proposal.sourceId)) return null
     const templates = !proposal && host.document
-    if (templates && !templates.sqlActions?.length && !templates.queries.some(query => query.sql)) return null
+    if (templates && !templates.sqlActions?.length && !templates.queries.some(query => !query.api)) return null
     const stale = proposal?.workspace && (proposal.workspace.id !== host.workspace?.id || proposal.workspace.revision !== host.workspace?.revision)
     const disabled = host.disabled || !!stale
     const show = () => { if (!disabled) setOpen(true) }

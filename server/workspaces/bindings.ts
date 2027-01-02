@@ -3,10 +3,16 @@ import { isDeepStrictEqual } from "node:util"
 import { controlBinding } from "../../shared/control-binding.js"
 import { recordLayoutFields } from "../../shared/schemas/workspace-blocks/record-view.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
+import { apiDraftBinding, type ParsedApiComponentRequest } from "../../shared/schemas/api-workspace.js"
 import type { ReadActionCatalog } from "../actions/read-catalog.js"
 import { ServiceError } from "../errors.js"
 
 type DataComponent = Exclude<WorkspaceDocument["components"][number], { type: "placeholder" }>
+
+export function apiSnapshotScope(scope: ParsedApiComponentRequest["scope"], draft?: string) {
+    if (scope.kind === "draft") return JSON.stringify([scope.kind, scope.baseline, draft, apiDraftBinding(scope.document)])
+    return JSON.stringify(scope.kind === "saved" ? [scope.kind, scope.id, scope.revision] : [scope, draft])
+}
 
 export function assertReadEnabled(catalog: ReadActionCatalog, related = false) {
     if (!catalog.has("data.query") || (related && !catalog.has("data.relatedRows"))) {
@@ -18,7 +24,6 @@ function bindingOf(component: DataComponent) {
     const { title: _title, ...binding } = component
     if ("sections" in binding) delete binding.sections
     if ("kpi" in binding) delete binding.kpi
-    if ("panel" in binding) delete binding.panel
     if ("layout" in binding) delete binding.layout
     if (binding.type === "count") {
         const { display: _display, ...data } = binding

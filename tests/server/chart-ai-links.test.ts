@@ -5,7 +5,7 @@ import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { mergeInsertion } from "../../server/workspaces/editing/insertion.js"
-import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
+import { modelOperations } from "../../server/ai/schemas/proposal-parameters.js"
 import { fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { planningCapabilities } from "../../shared/schemas/workspace-blocks/capabilities.js"
@@ -43,7 +43,7 @@ const chart = { id: "sales", title: "地区销售", type: "chart", chartType: "b
 const table = { id: "list", type: "table", title: "明细", queryId: "rows" }
 const peer = { ...chart, id: "peer", chartType: "line", title: "走势" }
 const original = workspaceDocumentSchema.parse({
-    version: 2, title: "销售", queries: [grouped, rows], components: [chart, table, peer],
+    version: 3, title: "销售", queries: [grouped, rows], components: [chart, table, peer],
 })
 const task = { datasourceIds: [id], current: original, instruction: "把地区销售改名为销售额" }
 const patch = (links: unknown, componentId = "sales") => ({
@@ -63,8 +63,8 @@ test("the model cannot add chart targets through creation or an incremental plan
     assert.equal(workspaceDocumentSchema.safeParse(rejected).success, false)
     assertClarification(await scriptedTurn(source, { datasourceIds: [id], instruction: "按地区显示销售额，点击联动明细和走势" },
         "create", () => rejected, "data"))
-    for (const actions of [[action], [{ kind: "addRowDetail", targetId: table.id, linkFromId: chart.id }]]) {
-        assert.equal(editPlanSchema.safeParse({ actions }).success, false)
+    for (const actions of [[action], [{ type: "component.update", componentId: table.id, changes: { rowDetail: { linkFromId: chart.id } } }]]) {
+        assert.equal(modelOperations.safeParse({ operations: actions }).success, false)
     }
     for (const links of [null, [], [table.id], ["peer", "peer"], ["sales"], ["missing"]]) {
         assert.equal(prepareWorkspaceEdit(original, patch(links)), undefined)
@@ -78,11 +78,10 @@ test("row details are confined to their parent without changing either chart", a
         tables: [{ name: "data", columns: [{ name: "city", type: "TEXT", nullable:false, primaryKeyPosition: 1 }, { name: "amount", type: "INTEGER" }] }],
     }) }
     const assistant = new WorkspaceAssistant(keyed, () => ({
-        async planEdit(input) {
+        async request(input) {
             assert.doesNotMatch(JSON.stringify(input), /private-caption|linkTargets/)
-            return toolCall("plan_workspace", { actions: [{ kind: "addRowDetail", targetId: table.id }] })
+            return toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: table.id, changes: { rowDetail: {  } } }] })
         },
-        async request() { throw Error("No independent query or second model decision is needed") },
     }))
     const current = workspaceDocumentSchema.parse({...original,queries:[grouped,{...rows,identity:"city"}]})
     const [block] = await assistant.turn(assistantInput({ ...task,current, instruction: "查看所选行详情" }), turnOptions)
@@ -95,14 +94,12 @@ test("row details are confined to their parent without changing either chart", a
 })
 
 test("removing components never rewrites surviving bindings", async () => {
-    const remove = (targetId: string) => ({ kind: "remove", targetId } as const)
+    const remove = (targetId: string) => ({ type: "component.remove", componentId: targetId } as const)
     for (const targets of [["peer"], ["peer", "list"], ["sales"]]) {
-        const actions = targets.map(remove)
+        const operations = targets.map(remove)
         const assistant = new WorkspaceAssistant(source, () => ({
-            async planEdit() { return toolCall("plan_workspace", { actions }) },
             async request() {
-                const operations = targets.map((componentId) => ({ type: "component.remove", componentId }))
-                return toolCall("propose_workspace", { mode: "operations", candidate: { operations } })
+                return toolCall("propose_workspace", { operations })
             },
         }))
         const [block] = await assistant.turn(assistantInput({ ...task, instruction: "删除指定组件" }), turnOptions)
@@ -121,8 +118,7 @@ test("removing components never rewrites surviving bindings", async () => {
 
 test("copies and renames preserve local chart settings, insertion remaps local collisions", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "copy", targetId: "sales" }] }) },
-        async request() { throw Error("Copy is compiled locally") },
+        async request() { return toolCall("propose_workspace", { operations: [{ type: "component.copy", componentId: "sales" }] }) },
     }))
     const [copy] = await assistant.turn(assistantInput({ ...task, instruction: "复制地区销售" }), turnOptions)
     assert.ok(copy?.kind === "draft")
@@ -138,11 +134,24 @@ test("copies and renames preserve local chart settings, insertion remaps local c
     })
     assert.deepEqual(renamed.components[0], { ...chart, title: "销售额" })
     const merged = mergeInsertion(original, original, "end")
-    assert.ok(merged?.version === 2)
+    assert.ok(merged?.version === 3)
     assert.deepEqual(merged.components.slice(0, 3), original.components)
     const added = merged.components[3]
     assert.ok(added?.type === "chart")
     assert.notEqual(added.id, chart.id)
     assert.notEqual(added.queryId, chart.queryId)
     assert.deepEqual(added, { ...chart, id: added.id, queryId: added.queryId })
+})
+
+test("a compiled chart copy retains the same shared page filter and its protected default", async () => {
+    const pageFilters = [{ id: "area", field: "city", label: "地区", valueType: "text", operator: "eq", defaultValue: "private-area" }]
+    const current = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, pageFilters }, table, peer] })
+    const assistant = new WorkspaceAssistant(source, () => ({
+        async request() { return toolCall("propose_workspace", { operations: [{ type: "component.copy", componentId: "sales" }] }) },
+    }))
+    const [copy] = await assistant.turn(assistantInput({ ...task, current, instruction: "复制这张图并保留筛选" }), turnOptions)
+    assert.ok(copy?.kind === "draft")
+    const chartCopy = copy.document.components[1]
+    assert.ok(chartCopy?.type === "chart")
+    assert.deepEqual(chartCopy.pageFilters, pageFilters)
 })

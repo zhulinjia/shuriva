@@ -78,7 +78,7 @@ function OperationTest({ source, operation, revision, id, update, pending, saved
                 <p role="status">返回 {result.count} 条，识别到 {result.fields.length} 个字段。</p>
                 {result.partial && <p role="alert" className="text-warning">仅部分字段返回，结果不完整。</p>}
                 {result.fields.length > 0 && <>
-                    <p className="wrap-anywhere text-xs">{result.fields.map(f => f.key).join("、")}</p>
+                    <p className="wrap-anywhere text-xs">{result.fields.map(f => f.key + (f.format === "date" ? "（建议日期）" : f.format === "datetime" ? "（建议日期时间）" : "")).join("、")}</p>
                     {additions && (!additions.change ? <p className="text-xs text-muted-foreground">{additions.message}</p> : <>
                         <p className="text-xs text-muted-foreground">{additions.message}</p>
                         <Button type="button" variant="outline" size="sm" onClick={() => update(additions.change!)}>

@@ -35,7 +35,7 @@ type Props = {
 function useCreation(inputs: WorkspaceInputs) {
     const location = useLocation()
     const { id: draftId } = useDraftLog()
-    const [start] = useState(() => inputs.readCreation(location.state?.request))
+    const [start] = useState(() => inputs.readCreation(location.key, location.state?.request))
     const aiModel = useAiModelSelection(undefined, true, start.choice)
     const modelRef = useRef<HTMLSelectElement>(null)
     const sources = useSourceSelection(start.sourceIds)
@@ -54,8 +54,8 @@ function useCreation(inputs: WorkspaceInputs) {
         setSubject(undefined)
     }
     useLayoutEffect(() => {
-        inputs.rememberCreation({ draftId, prompt: typed, sourceIds: sources.selectedIds, choice: aiModel.choice, context: context.resume, subject, limited, thread: turn.thread })
-    }, [inputs, draftId, typed, sources.selectedIds, aiModel.choice, context.resume, subject, limited, turn.thread])
+        inputs.rememberCreation(location.key, { draftId, prompt: typed, sourceIds: sources.selectedIds, choice: aiModel.choice, context: context.resume, subject, limited, thread: turn.thread })
+    }, [inputs, location.key, draftId, typed, sources.selectedIds, aiModel.choice, context.resume, subject, limited, turn.thread])
     const inputRef = useRef<HTMLTextAreaElement>(null)
     useLayoutEffect(() => {
         if (start.subject) inputRef.current?.focus()
@@ -96,7 +96,7 @@ function useCreation(inputs: WorkspaceInputs) {
         (!!turn.thread && (sources.changed || !sources.selectedIds.length))
     return {
         consultation, sources, aiModel, modelRef, modelKey, turn, context, prompt, subject, setSubject, limited, setLimited, inputRef,
-        updatePrompt, setup, setSetup, openSources, feedback, setFeedback, issue, turnError,
+        updatePrompt, setup, setSetup, openSources, feedback, setFeedback, issue, turnError, entryKey: location.key,
     }
 }
 
@@ -149,9 +149,14 @@ function submitCreation(prompt: string, creation: Creation, { inputs, onCreated 
         void turn.submit({ surface: "create", aiModel: model, instruction, ...input }, (response) => {
             const draft = response.blocks.find((block) => block.kind === "draft")
             if (draft) {
-                inputs.rememberCreation({ prompt: "", sourceIds: [] })
                 const selected = limited && subject ? selectedTable(subject, sources.selectedIds[0]) :
                     context.selected?.limited ? { ...context.selected, fromChoice: false } : undefined
+                // Keep the latest reference available for reload while the editor chunk loads.
+                const { conversationId, dialogueRef, sourceIds, sealedTable } = response
+                inputs.rememberCreation(creation.entryKey, {
+                    prompt: "", sourceIds: sources.selectedIds, choice: aiModel.choice, subject, limited,
+                    thread: { conversationId, dialogueRef, sourceIds, sealedTable }, context: context.resume,
+                })
                 onCreated(draft, { reply: response, history: restoredHistory(context.history, response.transcript), selected }, sources.selectedIds, model)
             } else {
                 if (!limited && !consultation) creation.setSubject(undefined)

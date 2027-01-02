@@ -1,7 +1,8 @@
+import { chartAppearanceIssues } from "./chart-config.js"
 import { isDeepStrictEqual } from "node:util"
+import { modelLayout } from "./layout-context.js"
 import { respectsOwnership } from "./subview-plan.js"
-import { updateProperties } from "../../shared/schemas/workspace-blocks/capabilities.js"
-import { recordLayoutFields } from "../../shared/schemas/workspace-blocks/record-view.js"
+import { recordViewBindings, viewLabels } from "../../shared/schemas/workspace-blocks/record-view.js"
 import type { WorkspaceOperation } from "../workspaces/editing/schemas/operations.js"
 import { mergeInsertion } from "../workspaces/editing/insertion.js"
 import { validateRetainedValues } from "./chart-config.js"
@@ -16,7 +17,7 @@ import type { WorkspaceDraftIssue } from "./tools/types.js"
 import { draftIssue } from "./validation-feedback.js"
 import { applyCountEdit } from "./workspace-count-edit.js"
 import { reviewWorkspaceEdit } from "../workspaces/editing/workspace-edit.js"
-import type { EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
+import type { ConcreteEdits } from "../workspaces/editing/schemas/edit-commands.js"
 import { redactFilters } from "./workspace-filter-values.js"
 import type { EditTarget } from "../workspaces/editing/operations.js"
 import { bindProposal, invalidTarget, losesParentConstraint, restoreBindings } from "./candidate-bindings.js"
@@ -32,33 +33,9 @@ type Context = {
     scope: GenerationScope
     evidence: BindingEvidence
     request: DraftRequest
-    plan?: EditPlan
+    plan?: ConcreteEdits
     staged?: boolean
     submittedPositions?: Map<number, number>
-}
-
-// An unrelated repeated setting cannot satisfy a pending action on another component or property.
-function coversPlan(plan: EditPlan, current: WorkspaceDocument, operations: WorkspaceOperation[]) {
-    const covered = new Set()
-    for (const op of operations) {
-        if (op.type === "workspace.rename") {
-            const title = plan.actions.find(action => action.kind === "workspace" && action.aspect === "title")
-            if (!title) return false
-            covered.add(title)
-            continue
-        }
-        if (op.type !== "component.update" && op.type !== "table.columns" && op.type !== "component.rename") return false
-        const component = current.components.find(item => item.id === op.componentId)
-        if (!component) return false
-        const keys = op.type === "component.update" ? Object.keys(op.changes) : [op.type === "table.columns" ? "columns" : "title"]
-        for (const key of keys) {
-            const action = plan.actions.find(item => item.kind === "update" && item.targetId === component.id &&
-                updateProperties(component, item.aspect).includes(key))
-            if (!action) return false
-            covered.add(action)
-        }
-    }
-    return covered.size === plan.actions.length
 }
 
 // Only a scoped replay or a verified proposal may supply the inputs to checkDraft.
@@ -67,7 +44,11 @@ function prepareCandidate(context: Context, proposal: Proposal) {
     const { mode, candidate, presentation } = proposal
     const { count, remainder } = editor
     if (count && (mode !== "count" || presentation)) return invalidTarget()
-    const base = editor.protectedDraft
+    // Replay against the same distinct tab labels the model addressed. In particular,
+    // a move into a redacted tab must not create a second group with the marker as its name.
+    const original = editor.protectedDraft
+    const base = mode === "operations" && original.current?.layout
+        ? { ...original, current: { ...original.current, layout: modelLayout(original.current) } } : original
     const edit = mode === "operations"
         ? reviewWorkspaceEdit(base.current, candidate, !!remainder, plan, context.staged) : undefined
     if (edit && "issue" in edit) {
@@ -76,7 +57,10 @@ function prepareCandidate(context: Context, proposal: Proposal) {
             const position = context.submittedPositions.get(path[1])
             path = position === undefined ? ["operations"] : ["operations", position, ...path.slice(2)]
         }
-        return [draftIssue("invalid_document", path, edit.issue.reason)]
+        const issue = draftIssue("invalid_document", path, edit.issue.reason)
+        if (typeof path[1] === "number" && "layout" in edit.issue && edit.issue.layout && issue.diagnostic)
+            issue.diagnostic.constraint = { layout: edit.issue.layout }
+        return [issue]
     }
     const insertion = edit?.insertion
     let protectedDraft = insertion ? redactFilters(insertion.base) : base
@@ -99,11 +83,7 @@ function prepareCandidate(context: Context, proposal: Proposal) {
     } else if (mode === "operations") {
         if (!edit) return invalidTarget()
         if (edit.unchanged) {
-            if (plan && !coversPlan(plan, current, edit.target.operations)) {
-                return [draftIssue("invalid_document", ["editPlan"],
-                    "操作重复了当前设置，未改变计划所指的目标或属性。请核对现状，可改用其他合法操作。", "edit_constraint")]
-            }
-            return [draftIssue("invalid_document", ["editPlan", "unchanged"], "当前配置没有变化。", "unchanged")]
+            return [draftIssue("invalid_document", ["operations", "unchanged"], "当前配置没有变化。", "unchanged")]
         }
         const bound = bindTableView(editor, plan, edit.target, edit.document, protectedDraft)
         if (Array.isArray(bound)) return bound
@@ -126,7 +106,7 @@ function clarify(question: WorkspaceDraftIssue, target: EditTarget | undefined) 
     // State what the pending filter would affect. Only send counts and
     // known component kinds, never rejected expressions or titles.
     if (question.code === "unconfirmed_query_value" && target?.type === "structure" &&
-        target.operations.every((op) => op.type === "query.add" || op.type === "component.add" || op.type === "layout.update")) {
+        target.operations.every((op) => op.type === "query.add" || op.type === "component.add" || "nodeId" in op)) {
         const added = target.operations.flatMap((op) => op.type === "component.add" ? [op.component.type] : [])
         const metrics = added.filter((type) => type === "metric" || type === "count").length
         const charts = added.filter((type) => type === "chart").length
@@ -140,20 +120,22 @@ function clarify(question: WorkspaceDraftIssue, target: EditTarget | undefined) 
 
 // A saved layout can temporarily lose a column. Leave that state recoverable
 // while rejecting proposals that introduce or change an unusable layout.
-export function hiddenLayoutIssue(document: WorkspaceDocument, before?: WorkspaceDocument) {
+export function hiddenLayoutIssues(document: WorkspaceDocument, before?: WorkspaceDocument) {
+    const issues: WorkspaceDraftIssue[] = []
     for (const [index, component] of document.components.entries()) {
-        if (component.type !== "table") continue
+        if (component.type !== "table" || !component.recordView || !component.columns) continue
         const view = component.recordView
-        if (view?.kind !== "cards" && view?.kind !== "list") continue
-        const fields = new Set(recordLayoutFields(view))
-        const hidden = component.columns?.filter(c => c.hidden && fields.has(c.field))
-        if (!hidden?.length) continue
         const prior = before?.components.find(c => c.id === component.id)
-        if (prior?.type === "table" && prior.queryId === component.queryId && isDeepStrictEqual(prior.recordView, view) &&
-            hidden.every(c => prior.columns?.some(p => p.field === c.field && p.hidden))) continue
-        return draftIssue("invalid_binding", ["components", index, "recordView"],
-            "卡片和列表的标题、副标题、状态、重点及分组只能使用可见列。请保留隐藏设置并选择其他字段，或按用户要求同时显示所需列。")
+        const retained = prior?.type === "table" && prior.queryId === component.queryId && isDeepStrictEqual(prior.recordView, view)
+        for (const { field, path } of recordViewBindings(view)) {
+            const column = component.columns.findIndex(c => c.hidden && c.field === field)
+            if (column < 0 || retained && prior.columns?.some(p => p.hidden && p.field === field)) continue
+            const reason = viewLabels[view.kind] + "的 " + path[0] + " 依赖已隐藏的列。请选择可见字段，或按用户要求显示所需列。"
+            issues.push(draftIssue("invalid_binding", ["components", index, "recordView", ...path], reason),
+                draftIssue("invalid_binding", ["components", index, "columns", column, "hidden"], reason))
+        }
     }
+    return issues
 }
 
 // This pipeline has no authority to accept a draft or change a retry budget.
@@ -164,7 +146,7 @@ export function validateCandidate(context: Context, proposal: Proposal, input: P
     const { current } = protectedDraft
     const { editor, scope, request } = context
     const { count, remainder } = editor
-    const { mode, presentation } = proposal
+    const { mode } = proposal
     const failure = (issues: WorkspaceDraftIssue[]) => candidateIssues(input, prepared.document, operations, issues)
     const create = mode === "create"
     // A scoped filter approval follows the actual replayed owner, even when
@@ -187,14 +169,15 @@ export function validateCandidate(context: Context, proposal: Proposal, input: P
         if (!validation.pending) return failure(validation.issues)
         checked = validation.pending
     } else checked = validation
-    const document = restoreBindings(checked.document, mode, current, references, scope)
+    const owner = mode === "operations" && !insertion ? editor.protectedDraft.current : current
+    const document = restoreBindings(checked.document, mode, owner, references, scope, target)
     if (Array.isArray(document)) return failure(document)
     if (!insertion && (mode === "replace" || target?.type === "structure") && editor.original && losesParentConstraint(editor.original, document)) {
         return failure([draftIssue("invalid_binding", ["components"], "移除联动时不能把子表同时改为独立查询。")])
     }
     const retained = create || insertion ? undefined : editor.original
-    const hidden = hiddenLayoutIssue(document, retained)
-    if (hidden) return failure([hidden])
+    const presentationIssues = [...hiddenLayoutIssues(document, retained), ...chartAppearanceIssues(document, retained ?? null, context.plan)]
+    if (presentationIssues.length) return failure(presentationIssues)
     const issues = verifyEvidence(context, document, create ? null : current, proposal, previous, retained)
     if (issues) return failure(issues)
     const question = validateRetainedValues(document, retained ?? null)
@@ -206,5 +189,5 @@ export function validateCandidate(context: Context, proposal: Proposal, input: P
     if (!respectsOwnership(create ? undefined : remainder ?? editor.original, result)) {
         return failure([draftIssue("invalid_document", ["components"], "各业务块相互独立。请使用所属组件的明细入口，不能操作其他业务块。")])
     }
-    return { kind: "draft", mode: create ? "create" : "edit", document: result, ...(presentation && { presentation }) }
+    return { kind: "draft", mode: create ? "create" : "edit", document: result, ...(create ? {} : { presentation: "live" }) }
 }

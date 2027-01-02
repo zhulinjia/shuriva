@@ -83,7 +83,7 @@ export default function Manager({ sources, document, workspaceId, disabled, clos
             return entry ? { ...b, revision: entry.revision } : b
         })
         const parsed = workspaceDocumentSchema.safeParse({
-            ...document ?? { version: 2, title: title.trim(), components: [] }, queries,
+            ...document ?? { version: 3, title: title.trim(), components: [] }, queries,
             apiActions: actions.length ? actions : undefined,
         })
         if (!parsed.success) return fail("请检查工作台名称和操作选择。")

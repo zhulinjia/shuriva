@@ -22,8 +22,7 @@ export const assistantDiagnosticsSchema = z.strictObject({
     reason: blockedReasonSchema.optional(),
     adjustingFilters: z.literal(true).optional(),
     elapsedMs: duration,
-    stages: z.array(z.strictObject({ stage: assistantErrorSchema.shape.stage, elapsedMs: duration })).min(1).max(64),
-    toolsOmitted: duration.optional(),
-    tools: z.array(assistantToolEventSchema).max(16),
+    stages: z.array(z.strictObject({ stage: assistantErrorSchema.shape.stage, elapsedMs: duration })).min(1),
+    tools: z.array(assistantToolEventSchema),
 })
 export type AssistantDiagnostics = z.infer<typeof assistantDiagnosticsSchema>

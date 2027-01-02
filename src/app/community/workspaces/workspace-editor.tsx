@@ -4,10 +4,13 @@ import { sessionQuery } from "../auth/session-query"
 import { labelSources } from "@shared/datasource-labels"
 import { workspaceSourceIds } from "@shared/workspace-sources"
 import { ApiActionLauncher } from "./api-actions/launcher"
+import { ApiRepairContext } from "./api-actions/review-bindings"
 import type { WorkspaceInputs } from "./workspace-inputs"
 import { useReportDirty, useReportPending } from "../use-report-dirty"
 import { datasourceListQuery } from "../queries"
 import { useRef, useState } from "react"
+import { useLocation } from "react-router"
+import { workspaceEditorKey } from "../navigation"
 import { useQuery } from "@tanstack/react-query"
 import { ConfirmDialog } from "@/components/common/confirm-dialog"
 import { WorkspaceSplitView } from "@/components/layout/workspace-split-view"
@@ -64,11 +67,11 @@ function useEditor(props: WorkspaceEditorProps) {
     const [using, setUsing] = useState(false)
     const sidebarCollapsed = using || sidebarView === "hidden"
     const toggleRef = useRef<HTMLButtonElement>(null)
+    const entryKey = workspaceEditorKey(useLocation())
     const [resumed] = useState(() => {
-        if (saved) return props.inputs.readEditor(saved.id)
+        if (saved) return props.inputs.readEditor(saved.id, entryKey)
         if (props.initialAnswer) return
-        const { thread, context, choice, sourceIds } = props.inputs.readCreation()
-        return thread && { thread, history: context?.history ?? [], choice, sourceIds }
+        return props.inputs.readDraft(entryKey)
     })
     const aiModel = useAiModelSelection(initialAiModel, !sidebarCollapsed, resumed?.choice)
     const sources = useQuery(datasourceListQuery)
@@ -87,7 +90,7 @@ function useEditor(props: WorkspaceEditorProps) {
     const sourceNames = new Map(entries.map(source => [source.id, source.name]))
 
     const assistant = useWorkspaceAssistant({
-        inputs: props.inputs,
+        inputs: props.inputs, entryKey,
         workspaceId: session.savedId,
         revision: session.revision,
         localRevision: session.localRevision,
@@ -95,7 +98,7 @@ function useEditor(props: WorkspaceEditorProps) {
         initialAnswer: props.initialAnswer,
         draft,
         sourceNames,
-        initialSourceIds: initialSourceIds ?? resumed?.sourceIds,
+        initialSourceIds: resumed?.sourceIds ?? initialSourceIds,
         resumed, choice: aiModel.choice, onForgetHistory: props.onForgetHistory,
         aiModel: aiModel.issue ? undefined : aiModel.current?.value,
         modelScope: aiModel.modelScope,
@@ -139,7 +142,14 @@ function EditorCanvas({ editor, saved, onBack, onToggleSidebar }: {
         toggleRef, titleInput, setTitleInput, setDiscardOpen, setOverwriteOpen,
     } = editor
     const { draft, dirty, requiresOverwrite, saveDraft } = session
+    const [repair, setRepair] = useState(false)
+    const [pendingTitle, setPendingTitle] = useState<string>()
     const { busy } = assistant
+    function applyTitle(title: string) {
+        if (!draft || draft.title === title) return
+        assistant.documentEdited()
+        session.rename(title)
+    }
     const discard = () => {
         if (!saved) {
             setDiscardOpen(true)
@@ -152,8 +162,8 @@ function EditorCanvas({ editor, saved, onBack, onToggleSidebar }: {
         <div className="@container mx-auto w-full max-w-(--spacing-page) px-4 pb-3 max-[880px]:px-3">
             <WorkspaceEditorToolbar
                 session={{ ...session, rename(title) {
-                    if (draft && draft.title !== title) assistant.documentEdited()
-                    session.rename(title)
+                    if (session.renameDropsProgress && draft?.title !== title) setPendingTitle(title)
+                    else applyTitle(title)
                 } }}
                 using={editor.using}
                 onToggleMode={() => editor.setUsing(!editor.using)}
@@ -163,7 +173,7 @@ function EditorCanvas({ editor, saved, onBack, onToggleSidebar }: {
                 editTarget={assistant.editTarget}
                 titleEdit={{ value: titleInput, setValue: setTitleInput }}
                 apiEditor={draft && <ApiActionLauncher sources={entries} document={draft} workspaceId={saved?.id}
-                    disabled={controls.apiEditorDisabled} apply={controls.apply} />}
+                    repair={repair} onClose={() => setRepair(false)} disabled={controls.apiEditorDisabled} apply={controls.apply} />}
                 hasSavedVersion={!!saved}
                 busy={busy}
                 editBlocked={!!editBlocked}
@@ -176,6 +186,18 @@ function EditorCanvas({ editor, saved, onBack, onToggleSidebar }: {
                 onSave={() => (requiresOverwrite ? setOverwriteOpen(true) : saveDraft())}
                 onRestored={assistant.historyApplied}
             />
+            {pendingTitle && <ConfirmDialog
+                open
+                onOpenChange={open => { if (!open) setPendingTitle(undefined) }}
+                title="改名后仅保存工作台？"
+                description="制作进度只适用于原草稿。现在改名将保存工作台，但不会保存本次制作进度。要保留进度，请先保存原草稿，再修改标题。"
+                cancelLabel="保留原草稿"
+                confirmLabel="改名并仅保存工作台"
+                onConfirm={() => {
+                    setPendingTitle(undefined)
+                    applyTitle(pendingTitle)
+                }}
+            />}
             {saved && draft && dirty && !session.saving && (
                 <WorkspaceDraftChanges previous={saved.document} draft={draft} sourceNames={sourceNames} />
             )}
@@ -186,6 +208,8 @@ function EditorCanvas({ editor, saved, onBack, onToggleSidebar }: {
                     proposalRef: assistant.proposal.current?.value.ref, note: assistant.proposal.current?.note,
                     dismiss: (applied) => assistant.scriptFinished(!!applied),
                     locked: controls.scriptsLocked }}>
+                <ApiRepairContext value={draft === session.previewDocument && !editor.using && titleInput === null && !controls.apiEditorDisabled
+                    ? () => setRepair(true) : undefined}>
                 <WorkspacePreview
                     document={session.previewDocument}
                     displayTitle={draft?.title}
@@ -200,6 +224,7 @@ function EditorCanvas({ editor, saved, onBack, onToggleSidebar }: {
                     editTarget={editor.using ? undefined : assistant.editTarget}
                     commitBlock={controls.commitBlock}
                 />
+                </ApiRepairContext>
                 </ScriptProvider>
             ) : (
                 <p className="py-8 text-label text-muted-foreground">工作台草稿不可用，请返回创建入口。</p>
@@ -256,7 +281,7 @@ export default function WorkspaceEditor(props: WorkspaceEditorProps) {
             {assistant.separate && (
                 <SeparatePreview
                     document={assistant.separate.document}
-                    taskReceipt={assistant.separate.taskReceipt}
+                    feedback={assistant.separate.feedback}
                     sourceNames={sourceNames}
                     onClose={assistant.dismissSeparate}
                     onPendingChange={setDialogPending}

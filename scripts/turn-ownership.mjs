@@ -6,10 +6,11 @@ import { localPath, moduleId } from "./source-review.mjs"
 const owners = new Map()
 for (const [file, fields] of Object.entries({
     "turn-privacy": ["privateContext"],
-    "task-delivery": ["taskProgress", "publicTaskProgress", "checkpoint", "targetCoverage"],
-    "delivery-goal": ["delivery", "deliveryRequired", "dictionaryTargets", "targets"],
-    "delivery-review": ["review", "reviewedDraft", "reviewedEffects", "reviewRevision"],
-})) for (const field of fields) owners.set(field, "server/ai/" + file + ".ts")
+    "task-delivery": ["taskProgress", "publicTaskProgress", "checkpoint"],
+    "delivery-goal": ["delivery"],
+    "turn-proposals": ["pendingTransforms"],
+    "turn-loop": ["pendingTransforms"],
+})) for (const field of fields) owners.set(field, [...(owners.get(field) ?? []), "server/ai/" + file + ".ts"])
 
 function unwrap(node) {
     while (types.isTSAsExpression(node) || types.isTSNonNullExpression(node) || types.isTSTypeAssertion(node)) node = node.expression
@@ -64,8 +65,8 @@ export function checkTurnWrites(file, ast, report) {
 
     function check(path, object, field) {
         const owner = owners.get(field)
-        if (!owner || owner === file || !isTurn(path, object, file, field)) return
-        report(path.node, "Turn." + field + " 只能由 " + owner + " 修改")
+        if (!owner || owner.includes(file) || !isTurn(path, object, file, field)) return
+        report(path.node, "Turn." + field + " 只能由 " + owner.join(" 或 ") + " 修改")
     }
 
     traverse(ast, {

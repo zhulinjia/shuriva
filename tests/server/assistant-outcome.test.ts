@@ -7,7 +7,7 @@ import { modelDecision } from "../../server/ai/model-decision.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { defaultAssistantLimits } from "../../server/ai/assistant-limits.js"
 import { TurnDiagnostics } from "../../server/ai/turn-diagnostics.js"
-import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
+import { modelOperations } from "../../server/ai/schemas/proposal-parameters.js"
 import { ServiceError } from "../../server/errors.js"
 import { assistantInput, fixturePrepareRead, fixtureSchema, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
@@ -17,7 +17,7 @@ const denied = randomUUID()
 const tableTarget = { sourceId, tableName: "payments" }
 const describe = toolCall("describe_dataset", tableTarget)
 const sql = "SELECT id FROM payments"
-const submit = toolCall("propose_sql", { sourceId, sql, destination: "create", title: "充值订单" })
+const submit = toolCall("propose_workspace", { create: { title: "充值订单", queries: [{ id: "sql", datasourceId: sourceId, sql }], components: [{ type: "table", id: "result", title: "充值订单", queryId: "sql" }] } })
 const goal = "我想知道每天的充值订单数"
 const answer = (text: string) => ({ kind: "finish", blocks: [{ kind: "text", text }] })
 const question = (text: string) => ({ kind: "finish", blocks: [{ kind: "question", text }] })
@@ -64,7 +64,7 @@ function fixture() {
 
 test("a prose finish cannot replace a rejected draft, a rejected SQL query or a successful preflight", async () => {
     for (const attempt of [
-        toolCall("propose_workspace", { mode: "create", candidate: { version: 2, title: "", queries: [], components: [] } }),
+        toolCall("propose_workspace", { create: { title: "", queries: [], components: [] } }),
         toolCall("propose_sql", { sourceId, sql: "SELECT hidden FROM payments", destination: "query" }),
         toolCall("validate_query", { sourceId, sql }),
         toolCall("validate_query", { sourceId, sql: "DELETE FROM payments WHERE id=1" }),
@@ -182,15 +182,15 @@ test("changing the subject retains history until the user starts a separate conv
 })
 
 test("a clarification or refusal cannot follow another action in a batch and bypass the question checks", () => {
-    const action = { kind: "rename", targetId: "list", title: "付款明细" }
+    const action = { type: "component.update", componentId: "list", changes: { title: "付款明细" } }
     for (const step of [
         { kind: "clarify", question: "按哪个日期统计？" },
         { kind: "unsupported", reason: "已保存" },
         { kind: "other" },
     ]) {
-        assert.ok(editPlanSchema.safeParse({ actions: [step] }).success)
+        assert.equal(modelOperations.safeParse({ operations: [step] }).success, false)
         for (const actions of [[action, step], [step, action]]) {
-            assert.equal(editPlanSchema.safeParse({ actions }).success, false)
+            assert.equal(modelOperations.safeParse({ operations: actions }).success, false)
         }
     }
 })
@@ -202,9 +202,7 @@ test("similar questions remain visible in the same editing conversation", async 
     assert.ok(draft?.kind === "draft")
     const edit = { ...assistantInput({ instruction: goal, datasourceIds: [sourceId], current: draft.document }),
         conversationId: randomUUID() }
-    const step = toolCall("plan_workspace", { actions: [
-        { kind: "clarify", question: "按哪个日期统计？" },
-    ] })
+    const step = question("按哪个日期统计？")
     const first = await run(edit, step)
     const second = await run({ ...edit, instruction: "改查每天的退款", dialogueRef: first.dialogueRef }, step)
     assert.equal(taskBlocker(second.blocks), undefined)
@@ -222,9 +220,11 @@ test("malformed private operations cannot become a resumable task even before th
     const input = { ...assistantInput({ instruction: "private-condition", datasourceIds: [sourceId], current: draft.document }),
         conversationId: randomUUID() }
     for (const step of [
-        toolCall("plan_workspace", { actions: [{ kind: "displayRule", field: "missing" }] }),
-        toolCall("plan_workspace", { actions: { kind: "displayRule", result: "private-condition" } }),
-        toolCall("plan_workspace", { actions: [null] }),
+        toolCall("plan_transform", { field: "missing" }),
+        toolCall("plan_workspace", { actions:[{ kind:"displayRule", result:"private-condition" }] }),
+        toolCall("replan", {}),
+        toolCall("apply_field_dictionary", { result:"private-condition" }),
+        toolCall("inspect_field", { correction:null }),
         { kind: "metadata", calls: [describe, toolCall("propose_sql", { destination: "mutation" })] },
     ]) {
         const result = await run(input, step, step, step)
@@ -242,7 +242,8 @@ test("a retry that needs a business choice still requires review on the eventual
     assert.ok(draft?.kind === "draft")
     const edit = { ...assistantInput({ instruction: "修改标题", datasourceIds: [sourceId], current: draft.document }),
         conversationId: randomUUID() }
-    const stopped = await run(edit, describe, describe, describe)
+    const stopped = await run(edit, describe, describe, describe, describe)
+    assert.ok(taskBlocker(stopped.blocks))
     assert.ok(stopped.dialogueRef)
     const clarify = await run({ ...edit, instruction: "继续", dialogueRef: stopped.dialogueRef },
         question("新标题用什么名称？"))
@@ -250,8 +251,8 @@ test("a retry that needs a business choice still requires review on the eventual
     assert.ok(ask?.kind === "question" && !ask.choicesRef)
     const next = { ...edit, instruction: "付款明细", dialogueRef: clarify.dialogueRef }
     assert.equal(assistantTurnSchema.safeParse({ ...next, taskAction: "new" }).success, false)
-    const result = await run(next, toolCall("plan_workspace", { actions: [
-        { kind: "rename", targetId: draft.document.components[0]!.id, title: "付款明细" },
+    const result = await run(next, toolCall("propose_workspace", { operations: [
+        { type: "component.update", componentId: draft.document.components[0]!.id, changes: { title: "付款明细" } },
     ] }))
     assert.equal(result.blocks[0]?.kind, "draft")
     assert.equal(result.feedback?.reviewEdit, true)
@@ -285,7 +286,8 @@ test("delivery, follow-ups and degraded scope have separate outcomes and only ap
     for (let i = 0; i < 20; i++) live.tool({ tool: "describe_dataset", code: "ok", elapsedMs: i })
     live.finish("blocked", "repeat_read")
     const report = diagnostics.read("session", input.requestId, text.traceId)
-    assert.equal(report?.toolsOmitted, 4)
+    assert.equal(report?.tools.length, 20)
+    assert.equal(report?.tools[0]?.elapsedMs, 0)
     assert.equal(report?.reason, "repeat_read")
     assert.equal(report?.tools.at(-1)?.elapsedMs, 19)
     const timeline = diagnostics.track(input, text.traceId)
@@ -293,9 +295,15 @@ test("delivery, follow-ups and degraded scope have separate outcomes and only ap
     assert.equal(timeline.complete(text), "answer")
     assert.equal(diagnostics.track(input, draft.traceId).complete(followUp), "succeeded")
     assert.equal(diagnostics.track(input, draft.traceId).complete({ ...followUp,
-        feedback: { action: "none", partial: true, notices: ["private-source"] } }), "partial")
+        feedback: { action: "none", partial: true, notices: ["private-source"] } }), "succeeded")
+    for (const status of ["in_progress", "skipped", "paused", "cancelled"] as const) {
+        const taskProgress = { items: [{ id: "s", requirement: "核对", status }] }
+        assert.equal(diagnostics.track(input, randomUUID()).complete({ ...followUp,
+            feedback: { action: "none", notices: [], taskProgress } }), "partial")
+    }
     assert.partialDeepStrictEqual(reports[1], { outcome: "draft", delivery: "draft", followUp: true })
-    assert.partialDeepStrictEqual(reports[2], { outcome: "partial", delivery: "draft", followUp: true, notices: 1 })
+    assert.partialDeepStrictEqual(reports[2], { outcome: "draft", delivery: "draft", followUp: true, notices: 1 })
+    assert.partialDeepStrictEqual(reports[3], { outcome: "partial", delivery: "draft", followUp: true })
     assert.doesNotMatch(JSON.stringify(reports), /private-sql|private-source|普通解释|充值订单/)
     assert.partialDeepStrictEqual(reports[0]?.events[0]?.event, { tool: "validate_query", stage: "analysis" })
 })

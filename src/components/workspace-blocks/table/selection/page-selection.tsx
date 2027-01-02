@@ -1,6 +1,7 @@
 import { useCallback, useState } from "react"
 import { useEventCallback } from "@/components/ui/use-event-callback"
 import { Button } from "@/components/ui/button"
+import { SelectedRow } from "./selected-row"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import { RowCheckbox, SelectionCheckbox } from "./row-checkbox"
 import { CopySelection } from "./copy-selection"
@@ -56,6 +57,7 @@ export function usePageSelection(copy: CopyOptions, ready: boolean, linear = tru
             <div className="flex flex-wrap items-center gap-2 border-t bg-muted/40 px-3 py-1 text-xs">
                 <span role="status">本页已选 {selected.length} / {rows.length} 行</span>
                 <CopySelection options={copy} selected={selected} />
+                {selected.length === 1 && <SelectedRow key={selected[0]} page={copy} initial={selected[0]!} linear={linear} />}
                 <Button size="xs" variant="ghost" onClick={() => setPicked({ scope, page: rows, indexes: all.filter((n) => !checked.has(n)) })}>
                     反选
                 </Button>

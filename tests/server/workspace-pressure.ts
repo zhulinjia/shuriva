@@ -51,7 +51,7 @@ function scenario(load: Load, tickets: TransformTickets) {
     const components = Array.from({ length: load.components }, (_, i) => ({
         id: "list" + i, type: "table", title: "清单" + i, queryId: queries[i % queries.length]!.id,
     }))
-    const current = workspaceDocumentSchema.parse({ version: 2, title: "工作台", queries, components })
+    const current = workspaceDocumentSchema.parse({ version: 3, title: "工作台", queries, components })
     const assistant = new WorkspaceAssistant({
         getPublic: id => datasourceIds.includes(id) ? { id, name: "目录" + datasourceIds.indexOf(id), engine: "sqlite" } : null,
         isScopeCurrent: id => datasourceIds.includes(id),
@@ -109,25 +109,23 @@ async function intercept(url: Parameters<typeof fetch>[0], init?: RequestInit) {
         }
         assert.equal(prompt.instruction, run.input.instruction)
         if (run.requests === 1) run.available = names.includes("plan_transform") && names.includes("inspect_field")
-        const delivery = { goal: "edit", requirements: [{ id: "t1", requirement: run.input.instruction }] }
         if (run.comment && run.requests === 1) {
             assert.ok(names.includes("describe_dataset"))
-            return Response.json(chatToolReply({ delivery, sourceId: run.input.datasourceIds[0], tableName: "items" }, "describe_dataset"))
+            return Response.json(chatToolReply({ sourceId: run.input.datasourceIds[0], tableName: "items" }, "describe_dataset"))
         }
         const step = run.requests - Number(!!run.comment)
         if (run.comment && step === 1) assert.ok(JSON.stringify(prompt.results).includes(run.comment))
         if (replan) {
-            if (step === 1) return Response.json(chatToolReply({ ...(!run.comment && { delivery }),
-                actions: [{ kind: "add", outputs: ["count"] }] }, "plan_workspace"))
+            if (step === 1) return Response.json(chatToolReply({}, "describe_workspace"))
             assert.ok(names.includes("propose_workspace") && step === 2)
-            return Response.json(chatToolReply({ mode: "operations", candidate: { operations: [
-                { type: "component.rename", componentId: run.targetId, title: run.marker },
-            ] } }, "propose_workspace"))
+            return Response.json(chatToolReply({ operations: [
+                { type: "component.update", componentId: run.targetId, changes: { title: run.marker } },
+            ] }, "propose_workspace"))
         }
-        assert.ok(names.includes("plan_workspace") && content.includes(JSON.stringify(run.targetId)))
+        assert.ok(names.includes("propose_workspace") && content.includes(JSON.stringify(run.targetId)))
         return Response.json(chatToolReply({
-            ...(!run.comment && { delivery }), actions: [{ kind: "rename", targetId: run.targetId, title: run.marker }],
-        }, "plan_workspace"))
+            operations: [{ type: "component.update", componentId: run.targetId, changes: { title: run.marker } }],
+        }, "propose_workspace"))
     } catch (error) {
         run.failure ??= error
         throw error

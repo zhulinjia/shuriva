@@ -28,7 +28,7 @@ export const describeDataset = {
                 name: column.name,
                 type: column.type,
                 valueType: capability?.valueType,
-                ...(!compact && !api && { controlOperators: capability?.operators ?? [] }),
+                ...(!compact && { controlOperators: capability?.operators ?? [] }),
                 ...inspection,
                 nullable: compact ? undefined : column.nullable,
                 description: compact ? undefined : column.description?.slice(0, 350),
@@ -51,6 +51,7 @@ export const describeDataset = {
                 // Project capabilities explicitly. Binding revisions and raw input choices stay server-side.
                 ...(api && { api: {
                     inspection: apiInspection,
+                    dialect: "sqlite",
                     inputs: api.inputs.map(({ key, label, type, required, list }) => ({
                         key, label: label?.slice(0, 48), type, required: !!required, ...(list && { list }),
                     })),

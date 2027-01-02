@@ -26,7 +26,7 @@ export default async function workspaceForm(page, origin) {
         { field: "status", input: "date", label: "可选日期" }] }
     const created = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
-            version: 2, title: "记录操作",
+            version: 3, title: "记录操作",
             queries: [{ id: "q", ...target, fields: ["id", "name", "status"], operation: { id: "data.query", version: 2 }, identity: "id",
                 sql: "SELECT id, name, status FROM records ORDER BY id" }],
             components: [{ id: "table", type: "table", title: "原始记录", queryId: "q", form,
@@ -192,7 +192,7 @@ export default async function workspaceForm(page, origin) {
     // field blocks a single prefill, but a blank, explicitly selected batch is safe.
     const partial = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
-            version: 2, title: "部分视图记录操作",
+            version: 3, title: "部分视图记录操作",
             queries: [{ id: "q", ...target, fields: ["id", "name", "status"], operation: { id: "data.query", version: 2 }, identity: "id",
                 sql: "SELECT id, name, status FROM records ORDER BY id" }],
             components: [{ id: "table", type: "table", title: "原始记录", queryId: "q", form,
@@ -238,7 +238,7 @@ export default async function workspaceForm(page, origin) {
     for (const kind of ["cards", "list"]) {
         const view = await page.request.post(origin + "/api/workspaces", {
             headers, data: {
-                version: 2, title: "逐条编辑 " + kind, queries: saved.document.queries,
+                version: 3, title: "逐条编辑 " + kind, queries: saved.document.queries,
                 components: [{ ...saved.document.components[0], recordView: { kind, titleField: "name" },
                     form: { ...form, operations: ["update"], updateEntry: "row" } }],
             },
@@ -286,7 +286,7 @@ export default async function workspaceForm(page, origin) {
     // prefilled in a row editor, nor disable normal editing on an independent table.
     const protectedViews = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
-            version: 2, title: "记录操作范围", queries: saved.document.queries,
+            version: 3, title: "记录操作范围", queries: saved.document.queries,
             components: [
                 { ...saved.document.components[0], recordView: { kind: "cards", titleField: "status", sections: [] } },
                 { ...saved.document.components[0], id: "independent", title: "工具栏编辑", form: { ...form, updateEntry: "toolbar" } },

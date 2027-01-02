@@ -10,7 +10,7 @@ export default async function tablePagination(page, origin) {
     const saved = await page.request.post(origin + "/api/workspaces", {
         headers: { origin, "x-shuriva-request": "1" },
         data: {
-            version: 2, title: "分页验收",
+            version: 3, title: "分页验收",
             queries: [{
                 id: "q",
                 datasourceId: source.id,
@@ -89,10 +89,9 @@ export default async function tablePagination(page, origin) {
     await size.selectOption("10")
     await cell("SO-10").waitFor()
     await pager.getByText("· 2 页", { exact: true }).waitFor()
-    // The first click applies an explicit runtime sort over the SQL dataset.
-    await button("id").click()
+    // The header already reflects the SQL default before the first click.
     await page.locator('th[aria-label="id"][aria-sort="ascending"]').waitFor()
-    assert.deepEqual(pages.at(-1).orderBy, { field: "id", direction: "asc" })
+    assert.equal(pages.at(-1).orderBy, undefined)
     await cell("SO-01").waitFor()
     await button("id").click()
     await cell("SO-12").waitFor()
@@ -157,7 +156,7 @@ export default async function tablePagination(page, origin) {
         operation: { id: "data.query", version: 2 }, sql: "SELECT id, reference FROM orders ORDER BY id ASC",
     }
     const document = {
-        version: 2, title: "起始位置", queries: [query],
+        version: 3, title: "起始位置", queries: [query],
         components: [{ id: "orders", type: "table", title: "订单", queryId: "q" }],
     }
     const invalid = await page.request.post(origin + "/api/workspaces", {

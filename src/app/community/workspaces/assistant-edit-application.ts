@@ -1,4 +1,5 @@
 import type { Dispatch, SetStateAction } from "react"
+import { layoutRoot } from "@shared/workspace-layout"
 import { subviewOf } from "@shared/workspace-subviews"
 import { recordEdit } from "@shared/recent-edits"
 import type { AssistantBlock } from "@shared/schemas/assistant-turn"
@@ -65,6 +66,11 @@ function applyEdit(edit: Edit, recentView: ReturnType<typeof changedSubview>) {
     if (!changed) setMessages(current => [...current, { role: "assistant", text: "工作台配置没有变化。" }])
 }
 
+function layoutSignature(document: WorkspaceDocument) {
+    return JSON.stringify([layoutRoot(document), document.components.flatMap(c =>
+        c.layout?.hidden ? [[c.id, "hidden"]] : "pageFilters" in c && c.pageFilters?.length ? [[c.id, "filters"]] : [])])
+}
+
 export function reviewAssistantEdit(edit: Edit) {
     const { candidate, draft, context, sourceNames, setReview } = edit
     const { document } = candidate
@@ -85,6 +91,7 @@ export function reviewAssistantEdit(edit: Edit) {
         const description = leaving
             ? "上次调整的是组件内的明细表。本次将修改明细表以外的内容，请确认修改范围。"
             : edit.reviewRequired ? "请核对本次修改范围和内容，确认后再保存。" : undefined
-        setReview({ changes, apply, description, progress: edit.answer.feedback?.taskProgress })
+        const layoutPreview = layoutSignature(draft) !== layoutSignature(document) ? document : undefined
+        setReview({ changes, apply, description, layoutPreview, progress: edit.answer.feedback?.taskProgress })
     } else apply()
 }

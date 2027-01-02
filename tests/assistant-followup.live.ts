@@ -65,7 +65,7 @@ async function main() {
     const { id } = await app.sources.create({ engine: "sqlite", name: "测试数据", config: { path } })
     let saved = await app.workspaces.create(
         workspaceDocumentSchema.parse({
-            version: 2,
+            version: 3,
             title: "测试工作台",
             queries: [
                 {
@@ -103,7 +103,6 @@ async function main() {
             }
             const targetRef = prompt.transformTargets[0]!.fields.find(f => f.name === "created_at")!.ref
             return toolCall("plan_transform", {
-                delivery: { goal: "edit", requirements: [{ id: "t1", requirement: "格式化创建时间" }] },
                 targetRef, scope: "value", output: "text", requirement: "创建时间保留到分钟",
             })
         }
@@ -126,7 +125,7 @@ async function main() {
             },
         })
     }
-    const assistant = new WorkspaceAssistant(app.sources, () => ({ request, planEdit: request, modelId: live.modelId }), {
+    const assistant = new WorkspaceAssistant(app.sources, () => ({ request, modelId: live.modelId }), {
         limits: { ...defaultAssistantLimits, modelRequests: 5 },
         dialogues: new DialogueReferences(), transformTickets: tickets,
         assertSavedEditor(editor) {

@@ -16,8 +16,8 @@ export function analyticsStep(context: Input) {
             { type: "calendar", unit: "day" }, { type: "calendar", unit: "day", offset: -1 },
             { type: "rolling", unit: "day", count: 7 }, { type: "rolling", unit: "day", count: 30 },
         ]
-        return toolCall("propose_workspace", { mode: "create", presentation: "live", candidate: {
-            version: 2, title: "成功支付订单统计",
+        return toolCall("propose_workspace", { create: {
+            title: "成功支付订单统计",
             queries: [{ datasourceId: source.id, id: "paid", sql: "SELECT paid_at FROM payments WHERE state = :state", parameters: { state: "PAID" } }],
             components: ranges.map((range, i) => ({ id: "count" + i, title: ["今天", "昨天", "最近7天", "最近30天"][i],
                 type: "count", queryId: "paid", period: { field: "paid_at", range } })),
@@ -34,7 +34,6 @@ export function analyticsStep(context: Input) {
     if (source && context.insertion && (instruction === "核对统计方式" || instruction === "所有记录")) {
         if (!results.length) return toolCall("describe_dataset", {
             sourceId: source.id, tableName: "payments",
-            delivery: { goal: "answer", requirements: [{ requirement: instruction }] },
         })
         if (instruction === "所有记录") return { kind: "finish", blocks: [{ kind: "evidence", ref: results[0]!.ref }] }
         return { kind: "finish", blocks: [{ kind: "text", refs: [results[0]!.ref], text: "金额按什么单位显示？" }] }
@@ -70,16 +69,14 @@ export function analyticsStep(context: Input) {
     const daily = { ...base, id: "daily", limit: 100,
         sql: "SELECT DATE(paid_at) AS paid_day, SUM(amount) AS daily_total FROM payments" + condition + " GROUP BY DATE(paid_at) ORDER BY paid_day",
         timeAxis: { field: "paid_at", as: "paid_day", unit: "day" } }
-    if (!edit) return toolCall("propose_workspace", { mode: "create", presentation: "live",
-        ...(instruction === "有哪些等待充值的人" && { independent: true }),
-        candidate: { title: "充值分析", version: 2, queries: [members],
+    if (!edit) return toolCall("propose_workspace", {
+        create: { title: "充值分析", queries: [members],
             components: [{ type: "table", id: "people", title: "充值用户", queryId: "members" }] },
     })
     const current = results[0]?.data as WorkspaceDocument
-    if (current.version !== 2) throw new Error("Expected active v2 result")
-    const propose = (operations: object[]) => toolCall("propose_workspace", { mode: "operations", presentation: "live",
-        candidate: { operations, ...(context.insertion ? { placement: "start" } : {}) },
-    })
+    if (current.version !== 3) throw new Error("Expected active v3 result")
+    const propose = (operations: object[]) =>
+        toolCall("propose_workspace", { operations, ...(context.insertion ? { placement: "start" } : {}) })
     if (statistics) {
         const beforeId = current.components[0]?.id
         if (context.insertion && beforeId) throw new Error("Unexpected access to original workspace")
@@ -94,8 +91,12 @@ export function analyticsStep(context: Input) {
                 sql: "SELECT SUM(amount) AS total, COUNT(user_id) AS times FROM payments" + condition } },
             { type: "query.add", query: daily },
             ...components.map((component) => ({ type: "component.add", component, beforeId })),
-            { type: "layout.update", componentId: "amount", width: "half" },
-            { type: "layout.update", componentId: "payments", width: "half" },
+            { type: "layout.replace", nodeId: "root", layout: { type: "container", id: "root", direction: "vertical", children: [
+                { type: "container", id: "cards", direction: "horizontal", wrap: true,
+                    children: ["amount", "payments"].map(componentId => ({ type: "component", componentId, weight: 1, basis: 280 })) },
+                { type: "component", componentId: "trend" },
+                ...current.components.map(c => ({ type: "component", componentId: c.id })),
+            ] } },
         ]
         return propose(operations)
     }

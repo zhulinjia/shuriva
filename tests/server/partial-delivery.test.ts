@@ -8,23 +8,21 @@ import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { defaultAssistantLimits } from "../../server/ai/assistant-limits.js"
 import { aiFailure } from "../../server/ai/failure.js"
 import { ServiceError } from "../../server/errors.js"
-import { assistantInput, fixturePrepareRead, fixtureSchema, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assistantInput, fixturePrepareRead, fixtureSchema, toolCall, turnOptions, proposalDocument } from "../fixtures/assistant-input.js"
 import { assertRecoveryTools } from "../fixtures/repeated-repair-assistant.js"
 
 const sourceId = randomUUID()
 const read = toolCall("describe_dataset", { sourceId, tableName: "example" })
 const done = { id: "a", requirement: "明细", status: "completed", componentIds: ["list"] }
 const todo = { id: "b", requirement: "分组", status: "needs_input", reason: "分组规则未知", suggestion: "请指定分组字段" }
-const progress = { items: [done, todo] }
+const progress = { items: [todo] }
 const component = { type: "table", queryId: "q", id: "list", title: "明细" }
 const base = { id: "q", datasourceId: sourceId, sql: "SELECT id FROM example" }
-const candidate = { version: 2, title: "核对", queries: [base], components: [component] }
+const candidate = { version: 3, title: "核对", queries: [base], components: [component] }
 function propose(extra: object = {}, changes: object = {}) {
-    return toolCall("propose_workspace", { mode: "create", candidate: { ...candidate, ...changes }, ...extra })
+    return toolCall("propose_workspace", { create: { ...proposalDocument(candidate), ...changes }, ...extra })
 }
-const targets = [{ taskId: "t1", kind: "component", componentId: "list" },
-    { taskId: "t2", kind: "column", componentId: "list", field: "id" }]
-const staged = propose({ checkpoint: true, taskProgress: progress })
+const staged = propose({ continue: true, taskProgress: progress })
 const invalid = propose({}, { queries: [{ ...base, sql: "SELECT absent FROM example" }] })
 const explain = { kind: "finish", blocks: [{ kind: "explanation", text: "分组仍需确认。" }] }
 const withheld = { kind: "finish", blocks: [{ kind: "explanation", text: "部分必要条件尚未核实，已按要求暂缓整体交付。" }] }
@@ -80,197 +78,40 @@ function assertWithheld(trial: ReturnType<typeof fixture>) {
     assert.doesNotMatch(JSON.stringify(prompt), /never_public|SELECT|example|"candidate"|"document"|"results"|"checkpoint"/)
 }
 
-const goal = { review: true, goal: "create", requirements: [{ requirement: "明细" }, { requirement: "字段" }] }
-const declared = toolCall("describe_dataset", { ...read.args, delivery: goal })
-const independent = toolCall("propose_sql", { sourceId, sql: base.sql, destination: "query" })
-const checked = toolCall("review_delivery", { decision: "deliver", items: [
-    { taskId: "t1", status: "completed", refs: ["f1"] }, { taskId: "t2", status: "completed", refs: ["f3"] },
-] })
-
-test("C35–36 concrete bindings need no second opinion, incomplete proofs stay pending", async () => {
-    const declaration = toolCall("describe_dataset", { ...read.args, delivery: { goal: "create", requirements: goal.requirements } })
-    for (const bound of [targets, targets.slice(0, 1)]) {
-        const trial = fixture([declaration, propose({ targets: bound })])
-        const { draft, report } = await trial.run()
-        assert.ok(draft)
-        assert.equal(trial.offered.length, 2)
-        assert.ok(!trial.offered.some(tools => tools.includes("review_delivery")))
-        assert.equal(report?.items[0]?.evidence?.[0]?.componentId, "list")
-        if (bound.length === 2) {
-            assert.equal(report?.items[1]?.evidence?.[0]?.field, "id")
-            assert.deepEqual(report?.items.map(i => i.status), ["completed", "completed"])
-        } else {
-            assert.equal(report?.items[1]?.status, "in_progress")
-            assert.equal(report?.interrupted, true)
-        }
+test("a checked draft may be held for explicit pending work, with no implicit review or execution", async () => {
+    for (const allOrNothing of [true, false]) {
+        const run = fixture([read, propose({ ...(allOrNothing && { allOrNothing }), taskProgress: progress }), withheld])
+        const result = await run.run()
+        assert.equal(!!result.draft, !allOrNothing)
+        assert.ok(run.offered.every(tools => !tools.includes("review_delivery")))
+        if (allOrNothing) assertWithheld(run)
+        else assert.deepEqual(result.report, progress)
     }
 })
 
-test("B14 a single control target must be present even without a progress report", async () => {
-    const declaration = toolCall("describe_dataset", { ...read.args, delivery: { goal: "create", requirements: [{ id: "x", requirement: "筛选" }] } })
-    const selected = { targets: [{ taskId: "x", kind: "control", field: "id", componentId: "list", operator: "eq", scope: "component" }] }
-    const valid = propose(selected, { components: [{ ...component, controls: [{ field: "id", operator: "eq" }] }] })
-    for (const first of [true, false]) {
-        const trial = fixture([declaration, ...first ? [propose(selected)] : [], valid])
-        const { draft } = await trial.run()
-        assert.ok(draft)
-        assert.equal(trial.prompts.length, first ? 3 : 2)
-        if (first) assert.partialDeepStrictEqual(trial.prompts.at(-1), { validation: [{ code: "review_incomplete" }] })
-    }
-})
-
-test("target repair identifies the static property and array position, never the submitted role", async () => {
-    const invalid = propose({ targets: [targets[0], { ...targets[1], role: "do-not-record" }] })
-    const trial = fixture([declared, invalid, propose({ targets }), checked])
+test("old declarations on metadata cannot commit a partial batch or establish an execution goal", async () => {
+    const bad = toolCall("list_datasets", { delivery: { goal: "answer", requirements: [{ requirement: "private-text" }] } })
+    const trial = fixture([{ kind: "metadata", calls: [read, bad] }, read, propose()])
     assert.ok((await trial.run()).draft)
-    const correction = trial.events.find(e => e.kind === "decision" && e.reason === "correction")
-    assert.partialDeepStrictEqual(correction, { stage: "contract", issue: "invalid_value", targetIndex: 1, targetProperty: "role" })
-    assert.doesNotMatch(JSON.stringify(trial.events), /do-not-record/)
+    assert.partialDeepStrictEqual(trial.prompts[1], { results: [], validation: [{ path: ["delivery"] }] })
+    assert.doesNotMatch(JSON.stringify(trial.prompts), /private-text/)
 })
 
-test("a declared workspace cannot terminate with a standalone SQL proposal and the review cites actual outputs", async () => {
-    const trial = fixture([declared, independent, propose({ targets }), checked])
-    const { draft, report } = await trial.run()
-    assert.ok(draft)
-    assert.ok(trial.offered[1]!.includes("propose_sql"), "SQL list creation stays available, standalone SQL cannot complete a workspace")
-    assert.deepEqual(trial.offered[3], ["review_delivery"])
-    assert.equal(report?.items[1]?.evidence?.[0]?.field, "id")
-    assert.equal(report?.items[1]?.evidence?.[0]?.kind, "column")
-})
-
-test("C12 rejected metadata never commits a declaration or a partial read", async () => {
-    const batch = { kind: "metadata", calls: [
-        toolCall("describe_dataset", { ...read.args, delivery: { goal: "answer", requirements: [{ requirement: "先了解" }] } }),
-        toolCall("describe_dataset", { ...read.args, unknown: true }),
-    ] }
-    const trial = fixture([batch, declared, propose({ targets }), checked])
-    const { draft } = await trial.run()
-    assert.ok(draft)
-    assert.ok(trial.prompts[1]?.validation?.length)
-    assert.ok(!Object.hasOwn(trial.prompts[1]!, "delivery"))
-    assert.equal(trial.events.filter(e => e.kind === "decision" && e.reason === "destination" && e.goal === "answer").length, 0)
-})
-
-test("C15 a SQL-created list is a draft, never proof of two requirements on its own", async () => {
-    const list = toolCall("propose_sql", { ...independent.args, destination: "create" })
-    const trial = fixture([declared, list, checked, checked])
-    const { draft, report } = await trial.run()
-    assert.equal(draft?.document.components[0]?.type, "table")
-    assert.ok(report?.items.some(item => item.status !== "completed"))
-    const atomic = fixture([toolCall("describe_dataset", { ...read.args, delivery: { ...goal, allOrNothing: true } }), list, checked, checked, withheld])
-    assert.ok(!(await atomic.run()).draft)
-})
-
-test("a component alone cannot substantiate a requested column, and no fabricated proof survives", async () => {
-    const wrong = toolCall("review_delivery", { decision: "deliver", items: [
-        { taskId: "t1", status: "completed", refs: ["f1"] }, { taskId: "t2", status: "completed", refs: ["f1"] },
-    ] })
-    const trial = fixture([declared, propose({ targets }), wrong, wrong])
-    const { draft, report } = await trial.run()
-    assert.ok(draft && report?.interrupted)
-    assert.deepEqual(report.items.map(i => i.status), ["completed", "in_progress"])
-    assert.partialDeepStrictEqual(trial.prompts.at(-1), { expected: [{ taskId: "t2" }],
-        correction: [{ taskId: "t2", issue: "review_kind_mismatch" }] })
-})
-
-test("review can request another cumulative proposal and a later failure retains the last checked draft", async () => {
-    const revise = toolCall("review_delivery", { decision: "revise", items: [
-        { taskId: "t1", status: "completed", refs: ["f1"] }, { taskId: "t2", status: "blocked", reason: "未配置", suggestion: "补充配置" },
-    ] })
-    const trial = fixture([declared, propose({ targets }), revise, propose({}, { title: "修订" }), checked])
-    const { draft, report } = await trial.run()
-    assert.equal(draft?.document.title, "修订")
-    assert.ok(trial.prompts[3]?.checkpoint)
-    assert.equal(report?.items[1]?.status, "completed")
-    const failure = await fixture([declared, propose({ targets }), revise, aiFailure("ai_timeout")]).run()
-    assert.equal(failure.draft?.document.title, "核对")
-    assert.equal(failure.report?.items[1]?.status, "blocked")
-    assert.equal(failure.report?.interrupted, true)
-    const limited = fixture([declared, propose({ targets }), revise], 4)
-    const retained = await limited.run()
-    assert.equal(limited.prompts.length, 3)
-    assert.equal(retained.draft?.document.title, "核对")
-    assert.deepEqual(retained.report?.items.map(item => item.status), ["completed", "blocked"])
-    assert.equal(retained.report?.interrupted, true)
-    const lookup = fixture([declared, propose({ targets }), revise, read], 5)
-    const afterLookup = await lookup.run()
-    assert.equal(lookup.prompts.length, 4)
-    assert.equal(afterLookup.draft?.document.title, "核对")
-    assert.deepEqual(afterLookup.report?.items.map(item => item.status), ["completed", "blocked"])
-    assert.equal(afterLookup.report?.interrupted, true)
-})
-
-test("simple declared standalone reads keep the SQL delivery path", async () => {
-    const trial = fixture([toolCall("describe_dataset", {
-        ...read.args, delivery: { goal: "query", requirements: [{ requirement: "查询" }] },
-    }), independent])
-    const { blocks } = await trial.run()
-    assert.equal(blocks[0]?.kind, "sql")
-    assert.ok(trial.offered[1]!.includes("propose_workspace"), "an explicit revised goal can still use a workspace")
-})
-
-for (const failTwice of [false, true]) test("one bad proof out of ten is isolated, second failure=" + failTwice, async () => {
-    const requirements = Array.from({ length: 10 }, (_, i) => "面板" + i)
-    const delivery = { goal: "create", review: true, requirements: requirements.map(requirement => ({ requirement })) }
-    const components = requirements.map((title, i) => ({ ...component, title, id: "c" + i }))
-    const binding = components.map(({ id }, i) => ({ taskId: "t" + (i + 1), kind: "component", componentId: id }))
-    const items = binding.map(({ taskId }, i) => ({ taskId, status: "completed", refs: ["f" + (3 * i + 1)] }))
-    const review = (items: unknown[]) => toolCall("review_delivery", { decision: "deliver", items })
-    const wrong = { ...items[6], refs: ["f1"] }
-    const trial = fixture([toolCall("describe_dataset", { ...read.args, delivery }),
-        propose({ targets: binding }, { components }), review(items.map((v, i) => i === 6 ? wrong : v).reverse()),
-        review([failTwice ? wrong : items[6]])])
-    const { draft, report } = await trial.run()
-    assert.equal(draft?.document.components.length, 10)
-    assert.equal(report?.items.filter(i => i.status === "completed").length, failTwice ? 9 : 10)
-    assert.equal(!!report?.interrupted, failTwice)
-    assert.equal(trial.prompts.length, 4)
-    const retry = trial.prompts[3] as { expected: { taskId: string }[]; facts: { componentId: string }[] }
-    assert.deepEqual(retry.expected.map(t => t.taskId), ["t7"])
-    assert.deepEqual(retry.facts.map(f => f.componentId), ["c6"])
-    assert.ok(!("delivery" in retry) && !("proposed" in retry))
-})
-
-test("checkpoint, follow-up and final review respect the draft revision and the all-or-nothing declaration", async () => {
-    const incomplete = toolCall("review_delivery", { decision: "deliver", items: [
-        { taskId: "t1", status: "completed", refs: ["f1"] },
-        { taskId: "t2", status: "needs_input", reason: "缺少条件", suggestion: "请指定约束" },
-    ] })
-    const strict = toolCall("describe_dataset", { ...read.args, delivery: { ...goal, allOrNothing: true } })
-    const atomic = fixture([strict, propose({ targets }), incomplete, withheld])
-    const refused = await atomic.run()
-    assertWithheld(atomic)
-    assert.partialDeepStrictEqual(refused.blocks, [{ kind: "text", modelText: true, text: withheld.blocks[0]!.text }])
-    assert.equal(refused.draft, undefined)
-    assert.equal(refused.report?.items[1]?.suggestion, "请指定约束")
-    assert.ok(refused.report?.items.every(i => !i.componentIds && !i.evidence && i.status !== "completed"))
-    for (const checkpoint of [false, true]) {
-        const trial = fixture([declared, propose({ targets, ...checkpoint ? { checkpoint } : { followUp: true } }),
-            ...checkpoint ? [explain, checked] : [checked, explain]])
+test("a standalone query and a SQL-created table use distinct actual destinations", async () => {
+    for (const destination of ["query", "create"]) {
+        const trial = fixture([read,destination==="create"?propose(): toolCall("propose_sql", { sourceId, sql: base.sql, destination })])
         const result = await trial.run()
-        assert.ok(result.draft && result.report?.items.every(i => i.status === "completed"))
-        assert.equal(trial.offered.filter(tools => tools.includes("review_delivery")).length, 1)
+        assert.equal(result.blocks[0]?.kind, destination === "query" ? "sql" : "draft")
+        assert.equal(result.report, undefined)
+        assert.equal(trial.prompts.length, 2)
     }
 })
 
-test("a review cannot outlive its permission or cancellation, even during local correction", async () => {
-    const wrong = toolCall("review_delivery", { decision: "deliver", items: [{ taskId: "t1", status: "completed", refs: ["f1"] }] })
-    for (const mode of ["stale", "cancel"]) {
-        await assert.rejects(fixture([declared, propose({ targets }), wrong, mode]).run(),
+test("a held checkpoint rechecks cancellation and current scope before any fallback", async () => {
+    for (const mode of ["cancel", "stale"]) {
+        await assert.rejects(fixture([read, propose({ continue: true, allOrNothing: true }), mode]).run(),
             { reason: mode === "stale" ? "ai_source_scope_changed" : "ai_cancelled" })
     }
-})
-
-test("a rejected standalone goal cannot silently switch to a draft and replan can correct an earlier interpretation", async () => {
-    const other = toolCall("describe_dataset", { ...read.args, delivery: { goal: "answer", requirements: [{ requirement: "查询" }] } })
-    const trial = fixture([other, propose(), toolCall("replan", {}), propose({ delivery: goal, targets }), checked])
-    const { draft, report } = await trial.run()
-    assert.ok(trial.prompts[2]?.validation?.length)
-    assert.ok(trial.offered[1]?.includes("propose_workspace") && trial.offered[2]?.includes("replan"))
-    const direct = await fixture([other, propose({ delivery: goal, targets }), checked]).run()
-    assert.deepEqual(direct.draft?.document, draft?.document)
-    assert.ok(draft)
-    assert.equal(report?.items[1]?.status, "completed")
 })
 
 test("B23 a repeated failed binding allows direct correction and an optional task breakdown", async () => {
@@ -284,9 +125,47 @@ test("B23 a repeated failed binding allows direct correction and an optional tas
     assert.deepEqual(report, progress)
     assertRecoveryTools(trial.offered.at(-2)!, "update_task_progress")
     assertRecoveryTools(trial.offered.at(-1)!, "propose_workspace")
-    assert.partialDeepStrictEqual(trial.prompts.at(-2), { recovery: { phase: "plan" }, validation: [{ code: "control_field" }] })
-    assert.partialDeepStrictEqual(trial.prompts.at(-1), { recovery: { phase: "deliver" }, taskProgress: splitPlan.args })
-    assert.doesNotMatch(JSON.stringify(trial.prompts.slice(-2)), /never_public|editable|revision":|repair_proposal/)
+    assert.partialDeepStrictEqual(trial.prompts.at(-2), { recovery: { tool: "propose_workspace", cause: "same_failure" }, validation: [{ code: "control_field" }] })
+    assert.partialDeepStrictEqual(trial.prompts.at(-1), { recovery: { tool: "propose_workspace" }, taskProgress: splitPlan.args })
+    assert.doesNotMatch(JSON.stringify(trial.prompts.slice(-2)), /never_public|SELECT id FROM example/)
+    assert.ok(trial.offered.at(-2)?.includes("repair_proposal"))
+    assert.partialDeepStrictEqual(trial.prompts.at(-2), { revision: 3, editable: [["candidate", "components", 0, "controls", 0, "field"]] })
+})
+
+const patchField = (revision: number, value: string) => toolCall("repair_proposal", { revision, edits: [
+    { op: "set", path: ["candidate", "components", 0, "controls", 0, "field"], value },
+] })
+
+test("local corrections to a stalled proposal keep only repair paths across revisions and replanning", async () => {
+    for (const changes of [
+        [patchField(3, "id")],
+        [patchField(3, "other_private"), patchField(4, "id")],
+        [patchField(3, "other_private"), propose()],
+    ]) {
+        const trial = fixture([read, incorrect, incorrect, incorrect, ...changes])
+        const { draft } = await trial.run()
+        assert.ok(draft)
+        if (changes.at(-1)?.tool === "repair_proposal") {
+            assert.partialDeepStrictEqual(draft.document.components[0], { controls: [{ field: "id", operator: "eq" }] })
+        }
+        assert.equal(trial.prompts.length, 4 + changes.length)
+        assert.doesNotMatch(JSON.stringify(trial.prompts.slice(4)), /never_public|other_private|SELECT id FROM example/)
+    }
+})
+
+test("a stalled auxiliary preflight does not displace an editable workspace proposal", async () => {
+    const bad = toolCall("validate_query", { sourceId, sql: "SELECT COUNT(*) FROM example" })
+    const trial = fixture([read, incorrect, bad, bad, bad, patchField(1, "id")])
+    const { draft } = await trial.run()
+    assert.ok(draft)
+    assert.partialDeepStrictEqual(draft.document.components[0], { controls: [{ field: "id", operator: "eq" }] })
+    assert.partialDeepStrictEqual(trial.prompts.at(-1), { revision: 1, recovery: { tool: "validate_query" } })
+    const mutation = toolCall("propose_sql", { sourceId, sql: "DELETE FROM example WHERE id = 1", destination: "mutation" })
+    const denied = fixture([read, incorrect, bad, bad, bad, mutation, explain])
+    const { blocks } = await denied.run()
+    assert.partialDeepStrictEqual(blocks[0], { kind: "text" })
+    assert.ok(denied.prompts.at(-1)?.validation?.length)
+    assert.ok(!denied.events.some(e => e.kind === "tool" && e.tool === "propose_sql"))
 })
 
 test("changing presentation alone cannot prevent recovery, and an inseparable request may end with an explanation", async () => {
@@ -318,7 +197,7 @@ test("the final available request can submit a checked subset directly without e
     const trial = fixture([read, incorrect, incorrect, incorrect, splitDraft], 5)
     assert.ok((await trial.run()).draft)
     assertRecoveryTools(trial.offered.at(-1)!, "propose_workspace")
-    assert.partialDeepStrictEqual(trial.prompts.at(-1), { recovery: { phase: "deliver" } })
+    assert.partialDeepStrictEqual(trial.prompts.at(-1), { recovery: { tool: "propose_workspace", nearLimit: true } })
     const limited = fixture([read, incorrect, incorrect, incorrect], 4)
     assert.equal((await limited.run()).draft, undefined)
     assert.equal(limited.prompts.length, 4)
@@ -332,7 +211,7 @@ test("a split may obtain missing structural evidence without reopening the turn 
         assert.deepEqual(report, progress)
         assertRecoveryTools(trial.offered[4]!, "propose_workspace")
         assert.ok(trial.events.some(e => e.kind === "tool" && e.tool === "describe_dataset" && e.code === "ok"))
-        assert.equal(trial.events.filter(e => e.kind === "decision" && e.reason === "split").length, 1)
+        assert.equal(trial.events.filter(e => e.kind === "decision" && e.reason === "retry" && e.tool === "propose_workspace").length, 1)
     }
 })
 
@@ -343,19 +222,19 @@ test("a missing table may be verified in recovery before retrying the same query
     assert.deepEqual(report, progress)
     assert.equal(draft?.document.queries[0]?.sql, base.sql)
     assert.equal(trial.events.filter(e => e.kind === "tool" && e.tool === "describe_dataset").length, 1)
-    assert.equal(trial.events.filter(e => e.kind === "decision" && e.reason === "split").length, 1)
+    assert.equal(trial.events.filter(e => e.kind === "decision" && e.reason === "retry" && e.tool === "propose_workspace").length, 1)
 })
 
-test("unrelated titles cannot restart a failed version or query reference correction", async () => {
-    for (const failure of ["version", "queryId"]) {
+test("unrelated titles cannot restart a failed query reference correction", async () => {
+    {
         const attempts = ["一", "二", "三"].map(title => propose({}, {
-            title, version: failure === "version" ? 30 : 2,
-            components: [{ ...component, title, queryId: failure === "queryId" ? "missing" : "q" }],
+            title,
+            components: [{ ...component, title, queryId: "missing" }],
         }))
         const trial = fixture([read, ...attempts, splitPlan, splitDraft])
         const { draft, report } = await trial.run()
-        assert.partialDeepStrictEqual(trial.prompts[4], { recovery: { phase: "plan" } })
-        assert.equal(trial.events.filter(e => e.kind === "decision" && e.reason === "split").length, 1)
+        assert.partialDeepStrictEqual(trial.prompts[4], { recovery: { tool: "propose_workspace", cause: "same_failure" } })
+        assert.equal(trial.events.filter(e => e.kind === "decision" && e.reason === "retry" && e.tool === "propose_workspace").length, 1)
         assert.ok(draft)
         assert.deepEqual(report, progress)
     }
@@ -367,7 +246,7 @@ test("distinct proposals with identical public shape diagnostics can still be co
     const { draft } = await trial.run()
     assert.ok(draft)
     assert.ok(trial.prompts.slice(2).every(prompt => prompt.validation?.length))
-    assert.ok(trial.events.every(e => e.kind !== "decision" || e.reason !== "split"))
+    assert.ok(trial.events.every(e => e.kind !== "decision" || e.reason !== "retry" || e.tool !== "propose_workspace"))
 })
 
 test("independent corrections in the same split share the original budget and reject cycles", async () => {
@@ -380,61 +259,45 @@ test("independent corrections in the same split share the original budget and re
     const limited = fixture([...steps], steps.length)
     assert.equal((await limited.run()).draft, undefined)
     assert.equal(limited.prompts.length, steps.length)
-    const looping = fixture([...steps, first, second])
-    assert.ok((await looping.run()).blocks.some(block => block.kind === "question" && block.blocked === "no_progress"))
-    assert.equal(looping.events.filter(e => e.kind === "decision" && e.reason === "split").length, 1)
+    const looping = fixture([...steps, first, second, explain])
+    assert.ok((await looping.run()).blocks.some(block => block.kind === "text" && block.blocked === "no_progress"))
+    assert.partialDeepStrictEqual(looping.prompts.at(-1), { purpose: "explain_failure" })
+    assert.equal(looping.events.filter(e => e.kind === "decision" && e.reason === "retry" && e.tool === "propose_workspace").length, 1)
 })
 
-test("recovery cannot pass an atomic task by omitting a required filter or citing its column instead", async () => {
-    const strict = { goal: "create", allOrNothing: true, requirements: [
-        { id: "a", requirement: done.requirement }, { id: "b", requirement: "按编号筛选" },
-    ] }
-    const first = toolCall("describe_dataset", { ...read.args, delivery: strict })
-    const required = { ...todo, requirement: "按编号筛选", reason: "缺少筛选", suggestion: "核实字段" }
-    const plan = toolCall("update_task_progress", { items: [{ ...done, status: "in_progress", componentIds: undefined }, required] })
-    const subset = propose({ taskProgress: { items: [done, required] }, targets: [
-        { taskId: "a", kind: "component", componentId: "list" },
-        { taskId: "b", kind: "control", componentId: "list", field: "id", operator: "eq" },
-    ] })
-    const wrong = { taskId: "b", status: "completed", refs: ["f3"] }
-    const review = (items: object[]) => toolCall("review_delivery", { decision: "deliver", items })
-    const trial = fixture([first, incorrect, incorrect, incorrect, plan, subset,
-        review([{ taskId: "a", status: "completed", refs: ["f1"] }, wrong]), review([wrong]), withheld])
-    const { draft, report } = await trial.run()
-    assertWithheld(trial)
-    assert.equal(draft, undefined)
-    assert.ok(report?.interrupted && report.items.every(item => item.status !== "completed" && !item.evidence))
-    assert.equal(trial.offered.filter(tools => tools.includes("review_delivery")).length, 2)
+test("an atomic interruption never publishes an earlier checkpoint as the full proposal", async () => {
+    const trial = fixture([read, propose({ continue: true, allOrNothing: true }), incorrect, explain, withheld])
+    const result = await trial.run()
+    assert.equal(result.draft, undefined)
+    assert.ok(!JSON.stringify(result).includes("never_public"))
 })
 
-test("A18 a declared workspace can return to authorized planning after repeated failure without resetting the goal", async () => {
-    const again = toolCall("replan", {})
-    const first = [declared, incorrect, incorrect, incorrect, again]
-    const trial = fixture([...first, propose({ targets }), checked])
+test("A18 a workspace can return to authorized planning after repeated failure", async () => {
+    const first = [read, incorrect, incorrect, incorrect]
+    const trial = fixture([...first, propose()])
     const result = await trial.run()
     assert.ok(result.draft)
-    assert.ok(trial.offered[4]?.includes("replan"))
-    assert.ok(trial.offered[5]?.includes("validate_query") && trial.offered[5]?.includes("propose_workspace"))
-    assert.partialDeepStrictEqual(trial.prompts[5], { delivery: { goal: "create" }, originalValidation: [{ code: "control_field" }] })
-    assert.doesNotMatch(JSON.stringify(trial.prompts[5]), /never_public/)
+    assert.ok(!trial.offered[4]?.includes("replan"))
+    assert.ok(trial.offered[4]?.includes("validate_query") && trial.offered[4]?.includes("propose_workspace"))
+    assert.partialDeepStrictEqual(trial.prompts[4], { validation: [{ code: "control_field" }] })
+    assert.doesNotMatch(JSON.stringify(trial.prompts[4]), /never_public/)
     const items = [
         { id: "t1", requirement: "明细", status: "in_progress" }, { id: "t2", requirement: "字段", status: "in_progress" },
     ]
     const breakdown = toolCall("update_task_progress", { items })
-    const completed = { items: items.map(item => ({ ...item, status: "completed", componentIds: ["list"] })) }
-    const afterPlan = fixture([declared, incorrect, incorrect, incorrect, breakdown, again, propose({ targets, taskProgress: completed }), checked])
+    const afterPlan = fixture([read, incorrect, incorrect, incorrect, breakdown, propose({ taskProgress: { items: [] } })])
     const resumed = await afterPlan.run()
     assert.ok(resumed.draft)
-    assert.ok(afterPlan.offered[5]?.includes("replan"))
-    assert.partialDeepStrictEqual(afterPlan.prompts[6], { taskProgress: breakdown.args, delivery: { goal: "create" } })
-    assert.deepEqual(resumed.report?.items.map(item => item.status), ["completed", "completed"])
-    const sql = fixture([declared, invalid, invalid, invalid, again, propose({ targets }), checked])
+    assert.ok(afterPlan.offered[5]?.includes("propose_workspace"))
+    assert.partialDeepStrictEqual(afterPlan.prompts[5], { taskProgress: breakdown.args })
+    assert.equal(resumed.report?.items.length ?? 0, 0)
+    const sql = fixture([read, invalid, invalid, invalid, propose()])
     assert.ok((await sql.run()).draft)
-    assert.ok(sql.offered[4]?.includes("replan"))
-    assert.doesNotMatch(JSON.stringify(sql.prompts[5]), /SELECT absent/)
+    assert.ok(sql.offered[4]?.includes("propose_workspace"))
+    assert.match(JSON.stringify(sql.prompts[4]), /validation/)
     const duplicate = fixture([...first, incorrect, explain])
     assert.equal((await duplicate.run()).draft, undefined)
-    assert.equal(duplicate.prompts.length, 7)
+    assert.equal(duplicate.prompts.length, 6)
     for (const mode of ["cancel", "stale"]) {
         const cancelled = fixture([...first, mode])
         await assert.rejects(cancelled.run(), { reason: mode === "stale" ? "ai_source_scope_changed" : "ai_cancelled" })
@@ -443,27 +306,27 @@ test("A18 a declared workspace can return to authorized planning after repeated 
 
 test("B20/B24 unrelated help and replanning cannot reset repeated failures of an unchanged binding", async () => {
     const help = toolCall("list_workspace_capabilities", { contract: "component.count" })
-    const repeat = toolCall("replan", {})
-    const trial = fixture([declared, incorrect, help, incorrect, incorrect, repeat, incorrect, explain])
+    const trial = fixture([read, incorrect, help, incorrect, incorrect, incorrect, explain])
     const result = await trial.run()
     assert.equal(result.draft, undefined)
     assert.equal(trial.events.filter(e => e.kind === "tool" && e.tool === "propose_workspace").length, 1)
     assert.equal(trial.events.filter(e => e.kind === "decision" && e.detail === "same_failure" && e.cached).length, 3)
-    assert.equal(trial.events.filter(e => e.kind === "decision" && e.reason === "split").length, 1)
+    assert.equal(trial.events.filter(e => e.kind === "decision" && e.reason === "retry" && e.tool === "propose_workspace").length, 1)
     assert.partialDeepStrictEqual(trial.prompts.at(-1), { purpose: "explain_failure", stopped: "no_progress" })
 })
 
 test("recovery cannot switch deliverables, replay failed evidence or outlive cancellation or changed scope", async () => {
-    const revised = await fixture([read, incorrect, incorrect, incorrect, splitPlan, toolCall("replan", {}), splitDraft]).run()
+    const revised = await fixture([read, incorrect, incorrect, incorrect, splitPlan, splitDraft]).run()
     assert.ok(revised.draft)
     assert.deepEqual(revised.report, progress)
     for (const next of [incorrect, read]) {
         const trial = fixture([read, incorrect, incorrect, incorrect, splitPlan, next, ...(next === read ? [incorrect] : []), explain])
         const { draft, blocks } = await trial.run()
         assert.equal(draft, undefined)
-        assert.ok(blocks.some(block => block.kind === "question" && block.blocked === "no_progress"))
-        assert.equal(trial.prompts.length, next === read ? 7 : 6)
-        assert.equal(trial.events.filter(e => e.kind === "decision" && e.reason === "split").length, 1)
+        assert.ok(blocks.some(block => block.kind === "text" && block.blocked === "no_progress"))
+        assert.partialDeepStrictEqual(trial.prompts.at(-1), { purpose: "explain_failure" })
+        assert.equal(trial.prompts.length, next === read ? 8 : 7)
+        assert.equal(trial.events.filter(e => e.kind === "decision" && e.reason === "retry" && e.tool === "propose_workspace").length, 1)
     }
     for (const mode of ["stale", "cancel"]) {
         const trial = fixture([read, incorrect, incorrect, incorrect, splitPlan, mode])
@@ -472,7 +335,7 @@ test("recovery cannot switch deliverables, replay failed evidence or outlive can
 })
 
 test("C23 a warning neither forces a progress update nor fixes requirement order", async () => {
-    const alternate = { items: [...progress.items].reverse() }
+    const alternate = { items: [todo, { id: "a", requirement: "明细", status: "pending" }] }
     const steps = [read, incorrect, incorrect, incorrect, splitPlan]
     const trial = fixture([...steps, propose({ taskProgress: alternate })])
     const result = await trial.run()
@@ -485,11 +348,11 @@ test("C23 a warning neither forces a progress update nor fixes requirement order
 
 test("a revised subset still needs authorized fields and an accurate task report", async () => {
     const forbidden = propose({ taskProgress: progress }, { queries: [{ ...base, sql: "SELECT secret FROM example" }] })
-    assert.equal((await fixture([read, incorrect, incorrect, incorrect, splitPlan, forbidden, forbidden, forbidden]).run()).draft, undefined)
+    assert.equal((await fixture([read, incorrect, incorrect, incorrect, splitPlan, forbidden, forbidden, forbidden, explain]).run()).draft, undefined)
     const incomplete = propose({ taskProgress: { items: [done] } })
     const trial = fixture([read, incorrect, incorrect, incorrect, splitPlan, incomplete, splitDraft])
     assert.deepEqual((await trial.run()).report, progress)
-    assert.partialDeepStrictEqual(trial.prompts.at(-1), { validation: [{ path: ["taskProgress", "items"] }] })
+    assert.ok(trial.prompts.at(-1)?.validation?.length)
 })
 
 test("alternating two previously rejected proposals also switches to a bounded recovery", async () => {
@@ -506,15 +369,14 @@ test("a rejected breakdown leaves the final request available to submit and repo
     assertRecoveryTools(trial.offered.at(-1)!, "propose_workspace")
 })
 
-test("an optional final reply cannot silently remove or skip unresolved tasks from a recovered draft", async () => {
-    const omitted = { items: [done] }
-    for (const taskProgress of [omitted, { items: [done, { ...todo, status: "skipped" }] }, undefined]) {
-        const trial = fixture([read, incorrect, incorrect, incorrect, splitPlan, propose({ taskProgress: omitted }),
-            { ...explain, taskProgress }])
-        const { draft, report } = await trial.run()
-        assert.ok(draft)
-        assert.deepEqual(report, { ...splitPlan.args, interrupted: true })
-    }
+test("a private or invalid report cannot certify an unresolved task on a recovered draft", async () => {
+    const bad = { items: [done] }
+    const trial = fixture([read, incorrect, incorrect, incorrect, splitPlan,
+        propose({ taskProgress: bad }), splitDraft])
+    const result = await trial.run()
+    assert.ok(result.draft)
+    assert.deepEqual(result.report, progress)
+    assert.doesNotMatch(JSON.stringify(result.report), /completed|componentIds|evidence/)
 })
 
 test("a simple proposal does not require a checklist, planning or a summary call", async () => {
@@ -531,27 +393,31 @@ test("partial delivery retains a verified draft, explanation and question with n
         { ...explain, blocks: [...explain.blocks, question] }])
     const { blocks, report } = await run()
     assert.deepEqual(blocks.map(b => b.kind), ["draft", "text", "question"])
-    assert.deepEqual(report, progress)
+    assert.deepEqual(report, { ...progress, interrupted: true })
 })
 
 test("temporary versions stay in this turn, and an invalid follow-up never displaces the latest verified draft", async () => {
     const early = toolCall("update_task_progress", { items: [{ ...todo, status: "pending" }] })
-    const second = propose({ checkpoint: true, taskProgress: progress }, { title: "修订版" })
+    const second = propose({ continue: true, taskProgress: progress }, { title: "修订版" })
     const { run, prompts } = fixture([early, read, staged, second, invalid, explain])
     const { blocks, draft, report } = await run()
     assert.deepEqual(blocks.map(b => b.kind), ["draft", "text"])
     assert.equal(draft?.document.title, "修订版")
-    assert.deepEqual(prompts[3]?.checkpoint?.proposal, { mode: "create", candidate })
+    assert.partialDeepStrictEqual(prompts[3]?.checkpoint,{mode:"create",queryIds:[base.id]})
     assert.ok(prompts.at(-1)?.validation?.length)
-    assert.deepEqual(report, progress)
+    assert.deepEqual(report, { ...progress, interrupted: true })
 })
 
-test("a final proposal supersedes its checkpoint and references only existing components", async () => {
+test("a valid final proposal supersedes its checkpoint while obsolete completion claims preserve it", async () => {
     const wrong = { items: [{ ...done, componentIds: ["missing"] }] }
-    const final = { items: [done, { ...todo, status: "skipped" }] }
-    const { run, prompts } = fixture([read, staged, propose({ taskProgress: wrong }), propose({ taskProgress: final }, { title: "最新版" })])
-    const { report, draft } = await run()
-    assert.deepEqual(prompts[3]?.validation?.[0]?.path, ["taskProgress", "items", 0, "componentIds"])
+    const final = { items: [{ ...todo, status: "skipped" }] }
+    const bad = fixture([read, staged, propose({ taskProgress: wrong }, { title: "不得替换" })], 3)
+    const replaced = await bad.run()
+    assert.equal(replaced.draft?.document.title, candidate.title)
+    assert.ok(replaced.report?.interrupted)
+    assert.doesNotMatch(JSON.stringify(replaced.report), /missing|completed|componentIds/)
+    assert.equal(bad.prompts.length, 3)
+    const { report, draft } = await fixture([read, staged, propose({ taskProgress: final }, { title: "最新版" })]).run()
     assert.deepEqual(report, final)
     assert.equal(draft?.document.title, "最新版")
 })
@@ -568,12 +434,23 @@ test("recovery on budget or provider failure rechecks authorization, cancellatio
     }
 })
 
-test("invalid reporting cannot discard a validated document on the final decision", async () => {
+test("a retired completion claim cannot be attached to an otherwise valid final submission", async () => {
     const taskProgress = { items: [{ ...done, componentIds: ["missing"] }] }
     const { run } = fixture([read, propose({ taskProgress })], 2)
     const { report, draft } = await run()
-    assert.equal(report, undefined)
+    assert.doesNotMatch(JSON.stringify(report ?? {}), /completed|componentIds|missing/)
+    assert.equal(draft, undefined)
+})
+
+test("an independent SQL proposal cannot replace an already checked workspace checkpoint", async () => {
+    const sql = toolCall("propose_sql", { sourceId, sql: base.sql, destination: "query" })
+    const trial = fixture([read, staged, sql, explain])
+    const { blocks, draft } = await trial.run()
     assert.equal(draft?.document.title, candidate.title)
+    assert.ok(!blocks.some(block => block.kind === "sql"))
+    assert.ok(!trial.offered[2]?.includes("propose_sql"))
+    assert.ok(!trial.events.some(event => event.kind === "tool" && event.tool === "propose_sql"))
+    assert.ok(trial.prompts.at(-1)?.validation?.length)
 })
 
 test("a checkpoint restricts a failed SQL preflight repair to the workspace destination", async () => {
@@ -606,11 +483,11 @@ test("independent rejected SQL preparations are returned together and never crea
 })
 
 test("unverified task references, duplicate ids and model-owned flags are rejected", async () => {
-    for (const raw of [{ items: [done, done] }, { items: [{ ...done, componentIds: [] }] }, { items: [{ ...todo, suggestion: "" }] },
+    for (const raw of [{ items: [todo, todo] }, { items: [done] }, { items: [{ ...todo, suggestion: "" }] },
         { ...progress, interrupted: true }, { ...progress, privateContext: true }]) {
         assert.equal(taskReportSchema.safeParse(raw).success, false)
     }
-    const { run } = fixture([{ ...explain, taskProgress: progress }, { ...explain, taskProgress: { items: [todo] } }])
+    const { run } = fixture([{ ...explain, taskProgress: { items: [done] } }, { ...explain, taskProgress: progress }])
     const { draft, report } = await run()
     assert.equal(draft, undefined)
     assert.deepEqual(report, { items: [todo] })

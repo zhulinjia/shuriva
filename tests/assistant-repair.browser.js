@@ -42,11 +42,12 @@ export default async function assistantRepair(page, origin) {
         return data
     }
 
-    // The last request is a single isolated explanation, never a fourth read.
-    const repeated = await submit("重复读取记录结构", 4)
+    // One lookup, three cache hits including the recovery decision, then an isolated explanation.
+    const repeated = await submit("重复读取记录结构", 5)
     assert.deepEqual(repeated.blocks.map(({ kind }) => kind), ["evidence", "text"])
     assert.equal(repeated.blocks.at(-1).modelText, true)
     assert.equal(repeated.activity.filter(step => step.kind === "tool" && step.tool === "describe_dataset").length, 1)
+    assert.equal(repeated.activity.filter(step => step.kind === "system" && step.tool === "retry").length, 1)
     assert.equal(repeated.blocks[0].ref, "r1")
     assert.equal(repeated.blocks.at(-1).blocked, "repeat_read")
     await page.getByText(repeated.blocks.at(-1).text, { exact: true }).first().waitFor()
@@ -54,7 +55,7 @@ export default async function assistantRepair(page, origin) {
     assert.equal(await button("补充原任务").count(), 0)
     assert.equal(await button("重试本次请求").count(), 0)
     assert.equal(await button("保存工作台").count(), 0)
-    // Discovery, invalid candidate, scoped correction, replan, rejection and one explanation.
+    // Discovery, invalid proposal, scoped correction attempts and one isolated explanation.
     const clarification = await submit("连续缺少记录标题", 6)
     assert.equal(turns[1].dialogueRef, repeated.dialogueRef)
     assert.equal(turns[1].taskAction, undefined)
@@ -89,7 +90,7 @@ export default async function assistantRepair(page, origin) {
     await page.reload()
     await button("新对话").waitFor()
     await page.getByLabel("生成模型", { exact: true }).waitFor()
-    const corrected = await submit("用半页展示记录明细", 3)
+    const corrected = await submit("记录明细的布局权重设为 2", 3)
     assert.equal(turns.at(-1).conversationId, turns[2].conversationId)
     assert.equal(turns.at(-1).dialogueRef, fixed.dialogueRef)
     assert.equal(turns.at(-1).continuation, undefined)
@@ -97,7 +98,7 @@ export default async function assistantRepair(page, origin) {
     const { queries, components } = corrected.blocks[0].document
     assert.equal(queries[0].datasourceId, turns.at(-1).datasourceIds[0])
     assert.equal(components[0].queryId, queries[0].id)
-    assert.equal(components[0].layout.width, "half")
+    assert.equal(corrected.blocks[0].document.layout.children[0].weight, 2)
     await page.getByRole("heading", { name: "记录明细", exact: true }).first().waitFor()
     await button("保存工作台").waitFor()
     await page.getByRole("cell", { name: "Alpha" }).waitFor()

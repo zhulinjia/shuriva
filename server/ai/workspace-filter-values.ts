@@ -1,3 +1,4 @@
+import { resolveBindingTable, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
 import { isDeepStrictEqual } from "node:util"
 import { createHash, randomUUID } from "node:crypto"
 import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
@@ -82,6 +83,36 @@ export function redactFilters(document: WorkspaceDocument | undefined) {
         return token
     })
     return { current, values }
+}
+
+// The same output name can refer to a different SQL column after query.replace.
+// Only recompile changed bindings that are about to reuse a protected default.
+export function verifyControlDefaults(current: WorkspaceDocument | null, candidate: WorkspaceDocument, sources?: WorkspaceBindingSources, restoredOwner?: string) {
+    if (!current) return
+    const projections = new Map<WorkspaceQuery, ReturnType<typeof resolveBindingTable>>()
+    function origin(query: WorkspaceQuery, field: string) {
+        if (query.inputs?.includes(field)) return { input: field }
+        const source = sources?.get(query.datasourceId)
+        if (!source) return
+        if (!projections.has(query)) projections.set(query, resolveBindingTable(query, source))
+        return projections.get(query)?.dataset.origins.get(field)
+    }
+    for (const item of candidate.components) {
+        if (item.type === "placeholder" || restoredOwner && item.id !== restoredOwner) continue
+        // A selected component gets its original page filters back after validation.
+        // Those are already unredacted and never appeared in the proposal.
+        const local = !restoredOwner && item.type === "table" ? item.controls : undefined
+        const controls = [...item.pageFilters ?? [], ...local ?? []]
+        for (const control of controls) {
+            if (control.defaultValue === undefined || !restoredOwner && !protectedFilterToken(control.defaultValue)) continue
+            const before = current.queries.find(q => q.id === item.queryId)
+            const after = candidate.queries.find(q => q.id === item.queryId)
+            if (!before || !after || before.api?.revision !== after.api?.revision) throw new Error("Changed default binding")
+            if (before.sql === after.sql && !!before.inputs?.includes(control.field) === !!after.inputs?.includes(control.field)) continue
+            const prior = origin(before, control.field)
+            if (!prior || !isDeepStrictEqual(prior, origin(after, control.field))) throw new Error("Changed default field")
+        }
+    }
 }
 
 // Recompute recipient identities from the authorized baseline, never from a proposed field mapping.

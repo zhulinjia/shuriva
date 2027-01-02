@@ -16,10 +16,10 @@ const query = {
 }
 const table = { type: "table", id: "t", queryId: "q", title: "明细" }
 const plain = { field: "email", label: "邮箱", width: 160 }
-const raw = (column: object) => ({ version: 2, title: "记录", queries: [query], components: [{ ...table, columns: [column] }] })
+const raw = (column: object) => ({ version: 3, title: "记录", queries: [query], components: [{ ...table, columns: [column] }] })
 
 test("only column structure can enter proposals, edits, storage or rendering", () => {
-    const edit = (column: object) => ({ operations: [{ type: "table.columns", componentId: table.id, columns: [column] }] })
+    const edit = (column: object) => ({ operations: [{ type: "component.update", componentId: table.id, changes: { columns: [column] } }] })
     assert.ok(workspaceOperationsSchema.safeParse(edit(plain)).success)
     for (const patch of [
         { format: "plain" }, { format: "datetimeMinute", timeZone: "Asia/Shanghai" }, { showTimeZone: false },

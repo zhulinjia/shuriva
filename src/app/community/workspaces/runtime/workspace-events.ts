@@ -16,7 +16,8 @@ export type TableState<Scope> = {
     query?: TableQueryState
     selection?: { scope: Scope; params: RowSelection }
 }
-export type TableStates<Scope> = Map<string, TableState<Scope> & { key: string }>
+type Views = Extract<WorkspaceDocument["components"][number], { type: "table" }>["views"]
+export type TableStates<Scope> = Map<string, TableState<Scope> & { key: string; views?: Views }>
 export type WorkspaceState<Scope> = {
     tables: TableStates<Scope>
     filters?: AppliedFilters
@@ -33,7 +34,16 @@ export type WorkspaceEvent<Scope> =
 export function currentTableState<Scope>(defaults: TableStates<Scope>, states: TableStates<Scope>, id: string) {
     const initial = defaults.get(id)
     const stored = states.get(id)
-    return stored && stored.key === initial?.key ? stored : initial
+    if (!stored || stored.key !== initial?.key) return initial
+    const name = stored.query?.viewName
+    if (name && (stored.views || initial.views)) {
+        const before = stored.views?.find(view => view.name === name)
+        const after = initial.views?.find(view => view.name === name)
+        if (!after || JSON.stringify(before?.options) !== JSON.stringify(after.options)) {
+            return { ...initial, offset: 0, query: { local: stored.query?.local, viewName: after?.name, options: after?.options } }
+        }
+    }
+    return stored
 }
 
 function changeTable<Scope>(bindings: Bindings<Scope>, tables: TableStates<Scope>, id: string, change: Partial<TableState<Scope>>) {
@@ -45,7 +55,7 @@ function changeTable<Scope>(bindings: Bindings<Scope>, tables: TableStates<Scope
     const selection = change.selection
     if (offset === current.offset && selection === current.selection &&
         (query === current.query || JSON.stringify(query) === JSON.stringify(current.query))) return tables
-    const next = new Map(tables).set(id, { key: current.key, offset, selection, query })
+    const next = new Map(tables).set(id, { key: current.key, views: bindings.tables.get(id)?.views, offset, selection, query })
     for (const childId of bindings.linkedTables.get(id)?.children ?? []) {
         const child = currentTableState(bindings.tables, tables, childId)
         if (child) next.set(childId, { ...child, offset: 0, selection: undefined })

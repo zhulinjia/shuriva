@@ -42,7 +42,7 @@ const chart = {
     time: custom, fieldLabels: [{ field: "total", label: "人数" }],
 }
 const original = workspaceDocumentSchema.parse({
-    version: 2, title: "统计", queries: [{ ...query, sql:query.sql.replace(" GROUP BY", " WHERE state = :state GROUP BY"),parameters:{state:"private-value"} }],
+    version: 3, title: "统计", queries: [{ ...query, sql:query.sql.replace(" GROUP BY", " WHERE state = :state GROUP BY"),parameters:{state:"private-value"} }],
     components: [chart, { ...chart, id: "bars", chartType: "bar", time: { range: { type: "rolling", unit: "day", count: 7 } } }],
 })
 test("previous instructions and goals cannot echo saved unit or alternate date spellings", () => {
@@ -56,7 +56,6 @@ test("previous instructions and goals cannot echo saved unit or alternate date s
 
 const task = { datasourceIds: [id], instruction: "按月统计", current: original }
 const change = (time: object) => ({ type: "component.update", componentId: chart.id, changes: { time } })
-const action = { kind: "update", targetId: chart.id, aspect: "time" } as const
 const privateDates = /2025-02-01|2025-02-28/
 
 function assertProjection(value: unknown) {
@@ -104,7 +103,7 @@ test("restoring date captions never rewrites a SQL binding called title", async 
 
 test("saved periods and their captions are private on both planning and replacement", async () => {
     const current = workspaceDocumentSchema.parse({
-        version: 2, title: "2025-02-01 报表", description: "截至2025年2月28日",
+        version: 3, title: "2025-02-01 报表", description: "截至2025年2月28日",
         queries: [{
             id: "list",
             datasourceId: id,
@@ -114,8 +113,12 @@ test("saved periods and their captions are private on both planning and replacem
             sql: "SELECT \"user\", created FROM data",
         },
             { ...query,sql:query.sql.replace(" FROM",', COUNT("user") AS events FROM'), fields: [...query.fields, "events"], annotations: { ...query.annotations, measures: [...query.annotations.measures, { field: "user", fn: "count", as: "events" }] } }],
+        layout: { type: "container", id: "root", direction: "vertical", children: [
+            { type: "panel", id: "p", mode: "group", title: "2025-02-01 报表", text: "截至2025年2月28日",
+                children: [{ type: "component", componentId: "events", tab: "2025/02/01" }] },
+            { type: "component", componentId: chart.id },
+        ] },
         components: [{ type: "table", id: "events", queryId: "list", title: "2025年2月1日明细",
-            panel: { id: "p", mode: "group", title: "2025-02-01 报表", tab: "2025/02/01", text: "截至2025年2月28日" },
             columns: [{ field: "user", label: "2025-02-28 用户" }], period: { field: "created", range: custom.range } },
             { ...chart, series: [{ field: "events", label: "2025-02-01 事件" }] }],
     })
@@ -133,16 +136,12 @@ test("saved periods and their captions are private on both planning and replacem
 
 test("a time-only edit hides private dates and keeps the original query, labels and other chart intact", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit(input) {
-            assertProjection(input)
-            return toolCall("plan_workspace", { actions: [action] })
-        },
         async request(input) {
             assertProjection(input)
             const { results } = input as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
             assert.match(JSON.stringify(results), /"range":\{"type":"fixed"\}/)
-            return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [change({ unit: "month" })] } })
+            return toolCall("propose_workspace", { operations: [change({ unit: "month" })] })
         },
     }))
     const [block] = await assistant.turn(assistantInput(task), turnOptions)
@@ -181,9 +180,8 @@ test("custom dates follow the structured plan for both new and existing queries"
                 const { results } = input as MockContext
                 if (!results.length) return toolCall("describe_dataset", { sourceId: id, tableName: "data" })
                 if (results.length > 1) return finishDraft(results[1]!.ref)
-                return toolCall("propose_workspace", { mode: "create",
-                    candidate: {
-                    version: 2, title: "统计", queries: [{id:query.id, datasourceId:id,sql:query.sql,timeAxis:query.timeAxis}], components: [chart],
+                return toolCall("propose_workspace", { create: {
+                    title: "统计", queries: [{id:query.id, datasourceId:id,sql:query.sql,timeAxis:query.timeAxis}], components: [chart],
                 } })
             },
         }))
@@ -199,8 +197,7 @@ test("custom dates follow the structured plan for both new and existing queries"
     const assistant = new WorkspaceAssistant(source, () => ({
         async request() {
             const component = { ...chart, id: "another" }
-            return toolCall("propose_workspace", { mode: "operations", presentation: "live",
-                candidate: { operations: [{ type: "component.add", component }] } })
+            return toolCall("propose_workspace", { operations: [{ type: "component.add", component }] })
         },
     }))
     const [added] = await assistant.turn(assistantInput(task), turnOptions)
@@ -211,12 +208,11 @@ test("custom dates follow the structured plan for both new and existing queries"
 test("a different time scope is not a duplicate view, and a planned copy can reuse the original custom interval", async () => {
     for (const kind of ["addView", "copy", "changeView"]) {
         const assistant = new WorkspaceAssistant(source, () => ({
-            async planEdit(input) {
+            async request(input) {
                 assertProjection(input)
-                const plan = { kind, targetId: chart.id, ...(kind !== "copy" && { chartType: "bar" }) }
-                return toolCall("plan_workspace", { actions: [plan] })
+                const plan = kind==="copy"? { type:"component.copy", componentId:chart.id }:kind==="addView"?{type:"component.derive", componentId:chart.id, chartType:"bar"}:{type:"component.update", componentId:chart.id,changes:{chartType:"bar"}}
+                return toolCall("propose_workspace", { operations: [plan] })
             },
-            async request() { throw Error("A view operation should compile locally") },
         }))
         const [block] = await assistant.turn(assistantInput(task), turnOptions)
         assert.ok(block?.kind === "draft")
@@ -230,21 +226,15 @@ test("a different time scope is not a duplicate view, and a planned copy can reu
 
 test("a mixed metric and chart addition can reuse a custom range without exposing the dates", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit(input) {
-            assertProjection(input)
-            return toolCall("plan_workspace", { actions: [
-                { kind: "addView", targetId: "trend", chartType: "bar" }, { kind: "add", outputs: ["metric"] },
-            ] })
-        },
         async request(input) {
             assertProjection(input)
             const { results } = input as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
             const source = (results[0]!.data as typeof original).components[0]!
-            return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [
-                { type: "component.add", component: { ...source, id: "extra", chartType: "bar" } },
+            return toolCall("propose_workspace", { operations: [
+                { type: "component.add", deriveFrom:chart.id, component: { ...source, id: "extra", chartType: "bar" } },
                 { type: "component.add", component: { type: "metric", id: "value", title: "人数", queryId: "q", field: "total" } },
-            ] } })
+            ] })
         },
     }))
     const [block] = await assistant.turn(assistantInput({ ...task, instruction: "趋势再加个柱状图和人数卡" }), turnOptions)

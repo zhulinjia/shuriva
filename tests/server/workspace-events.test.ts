@@ -8,7 +8,7 @@ import { appliedPageFilters, componentReadKey, pageFilterBindings, tableInteract
 import { workflowPageParams } from "../../src/app/community/workspaces/runtime/workflow-page.js"
 
 const document: WorkspaceDocument = {
-    version: 2, title: "组件", description: "", queries: [],
+    version: 3, title: "组件", description: "", queries: [],
     components: [{ id: "status", title: "状态", type: "chart", chartType: "bar", xField: "name", yField: "count", queryId: "q" }],
 }
 const tables: TableStates<string> = new Map(["items", "children", "other"].map(key => [key, { key, offset: 0 }]))
@@ -18,6 +18,19 @@ const initial: WorkspaceState<string> = { tables: new Map([
     ["children", { key: "children", offset: 50 }],
     ["other", { key: "other", offset: 25 }],
 ]) }
+
+test("changed named views replace options and offset together without dropping independent controls", () => {
+    const columns = [{ field: "name", order: 0 }]
+    const prior = { name: "open", columns, options: { pageSize: 10 } }
+    const changed = { ...prior, options: { pageSize: 20 } }
+    const local = { state: "ok" }
+    const stored: TableStates<string> = new Map([["items", { key: "items", offset: 10,
+        views: [prior], query: { viewName: "open", local, options: prior.options } }]])
+    const current = currentTableState(new Map([["items", { key: "items", offset: 0, views: [changed] }]]), stored, "items")
+    assert.equal(current?.offset, 0)
+    assert.deepEqual(current?.query, { viewName: "open", local, options: changed.options })
+    assert.equal(currentTableState(tables, stored, "items")?.query?.viewName, undefined)
+})
 
 test("reopening a panel keeps applied table options, offset and parent selection together", () => {
     const apply = (state: WorkspaceState<string>, change: Partial<TableState<string>>) =>
@@ -80,7 +93,7 @@ test("private point parameters do not change peer pagination or selection", () =
 test("a private view binding only changes that view's read identity", () => {
     const base = { datasourceId: randomUUID(), table: "orders", sql: "SELECT name FROM orders", operation: { id: "data.query", version: 2 } }
     const chart = { id: "status", title: "状态", type: "chart", chartType: "bar", xField: "name", yField: "n", queryId: "q" } as const
-    const before = workspaceDocumentSchema.parse({ version: 2, title: "状态", description: "",
+    const before = workspaceDocumentSchema.parse({ version: 3, title: "状态", description: "",
         queries: [{ ...base, id: "q", fields: ["name", "n"], sql: "SELECT name, COUNT(name) AS n FROM orders GROUP BY name", annotations: { dimensions: ["name"], measures: [{ fn: "count", field: "name", as: "n" }] } },
             { ...base, id: "list", fields: ["name"] }],
         components: [chart, { type: "table", title: "列表", queryId: "list", id: "items" }] })
@@ -109,7 +122,7 @@ test("a private count edit invalidates its read without resetting page controls 
     const card = { id: "card", queryId: "orders", type: "count", title: "统计", pageFilters: [control] }
     const table = { id: "table", queryId: "orders", type: "table", title: "订单", pageFilters: [control] }
     const make = (components: object[], source = query) =>
-        workspaceDocumentSchema.parse({ version: 2, title: "订单", queries: [source], components })
+        workspaceDocumentSchema.parse({ version: 3, title: "订单", queries: [source], components })
     const base = make([table, card])
     const revised = make([{ ...card, filters: [{ field: "state", operator: "eq", value: "待付款" }] }, table])
     const key = pageFilterBindings(base).filterKeys.get("shop")
@@ -136,7 +149,7 @@ test("a label edit preserves page state, and each changed receiver resets only i
         sql: "SELECT region, name, state FROM orders",
     }
     const make = (label: string, field: string) => workspaceDocumentSchema.parse({
-        version: 2, title: "订单", queries: [query], components: [
+        version: 3, title: "订单", queries: [query], components: [
             { id: "list", type: "table", title: "列表", queryId: "q", pageFilters: [
                 { id: "shop", field: "region", label, defaultValue: "北", operator: "eq", valueType: "text" },
             ] },

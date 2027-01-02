@@ -95,7 +95,7 @@ export default async function runScenario(page, origin) {
         await button("确认选择").click()
         const generation = await postFromUi("/api/assistant/turns", () => button("发送").click())
         const generated = (await generation.json()).blocks.find((block) => block.kind === "draft").document
-        assert(generated?.version === 2 && generated.title === title, "The fixture must generate the v2 workspace")
+        assert(generated?.version === 3 && generated.title === title, "The fixture must generate the v3 workspace")
         await main.getByRole("heading", { name: title, exact: true }).waitFor()
         await assertRows("Alpha", "Beta")
 
@@ -104,7 +104,7 @@ export default async function runScenario(page, origin) {
         const previewPath = "/api/workspaces/preview"
         await nameFilter.fill("lph")
         const preview = await filterRows(previewPath, "Alpha")
-        assert(preview.request().postDataJSON()?.document?.version === 2, "Expected a v2 draft query")
+        assert(preview.request().postDataJSON()?.document?.version === 3, "Expected a v3 draft query")
 
         await statusFilter.fill("done")
         await filterRows(previewPath)
@@ -124,7 +124,7 @@ export default async function runScenario(page, origin) {
 
         const saved = await postFromUi("/api/workspaces", () => button("保存工作台").click())
         const workspace = await saved.json()
-        assert(workspace.document?.version === 2, "The saved workspace must retain v2 bindings")
+        assert(workspace.document?.version === 3, "The saved workspace must retain v3 bindings")
         await testPage.waitForURL(origin + "/community?workspace=" + workspace.id)
         const workspaceTitle = (name) => main.getByRole("heading", { name, exact: true, level: 1 })
         await workspaceTitle(title).waitFor()
@@ -192,11 +192,11 @@ export default async function runScenario(page, origin) {
         const persisted = await (await testPage.request.get(workspaceUrl)).json()
         assert(persisted.revision === workspace.revision + 2 && persisted.document.title === modifiedTitle, "Wrong saved revision or title")
         const finalUsage = await (await testPage.request.get(`${origin}/test-info`)).json()
-        assert(generationRequests === 3 && finalUsage.generationRequests === 8,
-            `Expected creation plus plan, describe, propose per edit. Received ${generationRequests} turns and ${finalUsage.generationRequests} calls`)
+        assert(generationRequests === 3 && finalUsage.generationRequests === 6,
+            `Expected creation plus describe and propose per edit. Received ${generationRequests} turns and ${finalUsage.generationRequests} calls`)
         assert(errors.length === 0, `Browser errors: ${errors.join("; ")}`)
         return {
-            version: 2,
+            version: 3,
             draftFilters: true,
             draftDetail: true,
             savedAndReopened: true,

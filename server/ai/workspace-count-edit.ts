@@ -1,3 +1,4 @@
+import { layoutRoot, applyLayout } from "../../shared/workspace-layout.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { containingSubview } from "../../shared/workspace-subviews.js"
 import { ServiceError } from "../errors.js"
@@ -23,7 +24,7 @@ export function applyCountEdit(
 ): { document: WorkspaceDocument } | { issues: WorkspaceDraftIssue[] } {
     const parsed = countEditSchema.safeParse(candidate)
     if (!parsed.success) return { issues: draftSchemaIssues(parsed.error) }
-    const { display, kpi, period, ...changes } = parsed.data
+    const { display, kpi, period, layout, ...changes } = parsed.data
     const { current, component } = target
     const updated = { ...component, ...changes }
     if (period === null) delete updated.period
@@ -32,5 +33,6 @@ export function applyCountEdit(
     else if (kpi) updated.kpi = { ...component.kpi, ...kpi }
     if (display === null) delete updated.display
     else if (display !== undefined) updated.display = display
-    return { document: { ...current, components: current.components.map((item) => item.id === component.id ? updated : item) } }
+    const resized = layout && applyLayout(layoutRoot(current), { type: "layout.patch", nodeId: component.id, changes: layout })
+    return { document: { ...current, ...(resized && { layout: resized }), components: current.components.map((item) => item.id === component.id ? updated : item) } }
 }

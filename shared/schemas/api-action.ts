@@ -15,7 +15,7 @@ const location = { workspaceId: uuidSchema, revision: z.int().positive(), action
 const field = z.string().min(1).max(255).refine(key => !Object.hasOwn(Object.prototype, key) && key !== "prototype")
 const recordSource = z.strictObject({ componentId: field, params: apiReadParamsSchema.optional() })
 const rowRef = z.string().min(32).max(256)
-export const apiRecordRequestSchema = recordSource.extend(location)
+export const apiRecordRequestSchema = recordSource.extend({ ...location, checkOnly: z.literal(true).optional() })
 export const apiRecordsSchema = z.strictObject({
     sourceName: z.string(), fields: z.array(field).max(100),
     types: z.record(field, z.enum(["string", "integer", "number", "boolean"])),

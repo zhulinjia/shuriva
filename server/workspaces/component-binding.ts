@@ -1,6 +1,6 @@
 import { subviewIssue, subviewOf } from "../../shared/workspace-subviews.js"
 import { isDeepStrictEqual } from "node:util"
-import { chartLinkBudget, hasRowIdentity, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
+import { inheritedConditions, hasRowIdentity, WORKSPACE_QUERY_FILTER_LIMIT } from "../../shared/schemas/workspace.js"
 import { reservedConditions } from "../../shared/schemas/workspace-blocks/table-views.js"
 import type { WorkspaceControl, WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { ServiceError } from "../errors.js"
@@ -20,6 +20,7 @@ export type ComponentBinding = {
     opensPointDetail?: boolean
     period?: Period
     scopeOwner?: WorkspaceQuery
+    scopeFields?: { field: string; localOutput: boolean }[]
 }
 
 export function getFixedRowFilters(query: WorkspaceQuery, row: RowBinding): WorkspaceQuery["filters"] {
@@ -61,9 +62,11 @@ function bindCardDetail(document: WorkspaceDocument, component: DataComponent, q
     const local = component.type === "table" ? component.controls ?? [] : []
     const controls = [...(card.pageFilters ?? []), ...local]
     if (new Set(controls.map(c => c.id)).size !== controls.length) invalidParams("明细控件和卡片筛选不能重名。")
-    const inputs = [...new Set([...(query.inputs ?? []), ...(card.pageFilters ?? []).map(c => c.field),
-        ...(card.type === "count" ? card.filters ?? [] : []).map(f => f.field)])]
-    return { ...bindFilteredQuery(component, { ...query, filters, inputs }, 0, controls, card.period), scopeOwner: base }
+    const scopeFields = [...(card.pageFilters ?? []), ...(card.type === "count" ? card.filters ?? [] : [])].map(({ field }) => ({
+        field, localOutput: !query.inputs?.includes(field) && local.some(control => control.field === field),
+    }))
+    const inputs = [...new Set([...(query.inputs ?? []), ...scopeFields.map(item => item.field)])]
+    return { ...bindFilteredQuery(component, { ...query, filters, inputs }, 0, controls, card.period), scopeOwner: base, scopeFields }
 }
 
 export function getWorkspaceComponentBinding(document: WorkspaceDocument, componentId: string): ComponentBinding {
@@ -77,7 +80,7 @@ export function getWorkspaceComponentBinding(document: WorkspaceDocument, compon
     const shared = document.components.some((item) => item.type !== "placeholder" && item.id !== componentId &&
         item.queryId === query.id && (related || (item.type === "table" && item.rowsFrom)))
     if (shared) invalidRowsBinding()
-    const linkFilters = chartLinkBudget(document, component.type === "detail" && component.rowFrom ? component.rowFrom.componentId : component.id)
+    const linkFilters = inheritedConditions(document, component.type === "detail" && component.rowFrom ? component.rowFrom.componentId : component.id)
     if (component.type === "table") {
         const { rowsFrom } = component
         const binding = bindFilteredQuery(component, query, rowsFrom ? 0 : linkFilters, component.controls)
@@ -86,7 +89,7 @@ export function getWorkspaceComponentBinding(document: WorkspaceDocument, compon
         if (table?.type !== "table" || table.rowsFrom) invalidRowsBinding()
         const parent = boundQuery(document, table.queryId)
         if (parent.datasourceId !== query.datasourceId || parent.table === query.table || !parent.fields.includes(rowsFrom.keyField) ||
-            !hasRowIdentity(parent) || !query.sql) {
+            !hasRowIdentity(parent)) {
             invalidRowsBinding()
         }
         // The parent key and controls are applied inside the EXISTS subquery.

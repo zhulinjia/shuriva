@@ -26,13 +26,14 @@ export function CountBlock({
                 <WorkspaceComponentTitle title={component.title} source={source} />
                 {!missingDisplay && <WorkspaceQueryActions id={component.id} title={component.title} result={result} leading={result.transformControl} count />}
             </div>
+            {!missingDisplay && result.queryControls}
             {missingDisplay ? (
                 <p className="p-5 text-sm text-muted-foreground" role="status">
                     <BlockIssue status="failed" />
                     请在当前实例中注册展示组件 {component.display?.type} 并重新构建。
                 </p>
             ) : (
-                <WorkspaceQueryContent result={result} emptyMessage="未收到计数结果。">
+                <WorkspaceQueryContent result={result} emptyMessage={result.emptyMessage ?? "未收到计数结果。"}>
                     {(rows) => {
                         const count = rows[0]?.count
                         if (rows.length !== 1 || !isCount(count)) {

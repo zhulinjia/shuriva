@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { asSchema, type ToolSet } from "ai"
 import { z } from "zod"
-import { checkDestination, replanDelivery } from "../../server/ai/delivery-goal.js"
+import { checkDestination, prepareOperation } from "../../server/ai/delivery-goal.js"
+import { materializeRequest } from "../../server/ai/schemas/workspace-request.js"
 import { modelDecision } from "../../server/ai/model-decision.js"
 import type { Delivery } from "../../server/ai/schemas/delivery.js"
 import { filterByGoal } from "../../server/ai/tool-policy.js"
@@ -16,13 +17,12 @@ import { WorkspaceTools } from "../../server/ai/workspace-tools.js"
 
 const tool = { inputSchema: z.strictObject({}) }
 
-test("B05 B07 B08 all adapters expose serial recall without relaxing declaration or tool scope", async () => {
-    const tools = { ...recallTools, describe_workspace: tool, plan_workspace: tool }
-    const delivery = { goal: "edit", requirements: [{ requirement: "调整" }] }
+test("B05 B07 B08 all adapters expose serial recall without widening tool scope", async () => {
+    const tools = { ...recallTools, describe_workspace: tool, inspect_field: tool }
     const refs = { refs: ["r2"] }
     for (const protocol of ["native", "catalog", "structured"] as const) {
         const decision = await modelDecision({}, {
-            tools, declareDelivery: true, finishMode: "normal", allowBatch: true,
+            tools, finishMode: "normal", allowBatch: true,
         }, protocol)
         const submit = (name: string, args: object) => {
             if (protocol === "native") return decision.calls([{ toolName: name, input: args }])
@@ -35,14 +35,12 @@ test("B05 B07 B08 all adapters expose serial recall without relaxing declaration
             const schema = catalog ? catalog.find(t => t.name === name)?.parameters
                 : await asSchema(decision.tools[name]!.inputSchema).jsonSchema
             assert.ok(schema)
-            assert.equal(!!schema.required?.includes("delivery"), name === "plan_workspace")
+            assert.ok(!schema.required?.includes("delivery"))
         }
         assert.deepEqual(submit("recall_results", refs), { kind: "call", tool: "recall_results", args: refs })
-        assert.deepEqual(submit("recall_results", { ...refs, delivery }), { kind: "call", tool: "recall_results", args: { ...refs, delivery } })
-        assert.throws(() => submit("plan_workspace", {}))
-        assert.equal(submit("plan_workspace", { delivery }).kind, "call")
-        for (const name of ["unknown_tool", "apply_field_dictionary", "plan_transform"]) {
-            assert.throws(() => submit(name, { delivery }), error => rejectionFeedback(error)?.[0]?.code === "unavailable_tool")
+        assert.equal(submit("inspect_field", {}).kind, "call")
+        for (const name of ["unknown_tool", "apply_field_dictionary", "plan_transform", "plan_workspace", "replan"]) {
+            assert.throws(() => submit(name, {}), error => rejectionFeedback(error)?.[0]?.code === "unavailable_tool")
         }
         if (protocol === "native") {
             assert.match(String(decision.tools.recall_results!.description), /单独调用/)
@@ -55,7 +53,7 @@ test("B05 B07 B08 all adapters expose serial recall without relaxing declaration
 test("a serial step preserves task paging, deferred recall and cache reuse", async () => {
     const name = "read_task_progress"
     const tools = { [name]: tool, describe_workspace: tool }
-    const options = { tools, declareDelivery: true, finishMode: "normal" as const }
+    const options = { tools, finishMode: "normal" as const }
     const serial = await modelDecision({}, { ...options, allowBatch: false }, "native")
     assert.match(String(serial.tools[name]?.description), /单独调用/)
     const page = { toolName: name, input: { cursor: 1 } }
@@ -91,25 +89,21 @@ async function destination(options: ToolSet) {
 }
 
 test("goal projection only narrows tools and matches server checks for each destination", async () => {
-    const available: ToolSet = { ...registry("sqlite").forStep(), plan_workspace: tool, inspect_field: tool }
+    const available: ToolSet = { ...registry("sqlite").forStep(), plan_transform: tool, inspect_field: tool, check_workspace: tool }
     const before = await destination(available)
-    assert.deepEqual(before.enum, ["query", "create", "mutation"])
-    for (const [goal, count, allowedSql, workspace, source] of [
-        ["create", 1, "create", true, false],
-        ["create", 2, "create", true, false],
-        ["edit", 1, undefined, true, false],
-        ["query", 1, "query", false, false],
-        ["mutation", 1, "mutation", false, false],
-        ["dictionary", 1, undefined, false, true],
-        ["answer", 1, undefined, false, false],
+    assert.deepEqual(before.enum, ["query", "mutation"])
+    for (const [goal, allowedSql, workspace, source] of [
+        ["create", undefined, true, false], ["edit", undefined, true, false],
+        ["query", "query", false, false], ["mutation", "mutation", false, false],
+        ["dictionary", undefined, false, true],
     ] as const) {
-        const delivery: Delivery = { goal, requirements: Array.from({ length: count }, (_, i) =>
-            ({ requirement: String(i) })) }
+        const delivery: Delivery = { goal }
         const offered = { ...available }
         const excluded = filterByGoal(offered, delivery)
         assert.equal(!!offered.propose_sql, !!allowedSql)
         if (allowedSql) assert.deepEqual((await destination(offered)).enum, [allowedSql])
-        assert.equal(!!offered.plan_workspace, workspace)
+        assert.equal(!!offered.plan_transform, workspace)
+        assert.equal(!!offered.check_workspace, workspace)
         assert.equal(!!offered.inspect_field, workspace || source)
         assert.ok(offered.validate_query)
         assert.deepEqual([...excluded].sort(), Object.keys(available).filter(key => !Object.hasOwn(offered, key)).sort())
@@ -120,21 +114,21 @@ test("goal projection only narrows tools and matches server checks for each dest
             else assert.throws(submit, error => rejectionFeedback(error)?.[0]?.code === "destination")
         }
         for (const destination of ["create", "query", "mutation"]) check("propose_sql", { destination }, destination === allowedSql)
-        check("plan_workspace", {}, workspace)
+        check("plan_transform", {}, workspace)
         check("inspect_field", {}, workspace)
         check("inspect_field", { correction: { scope: "source" } }, source)
     }
-    assert.deepEqual((await destination(available)).enum, ["query", "create", "mutation"])
+    assert.deepEqual((await destination(available)).enum, ["query", "mutation"])
 })
 
 test("SQL goal filtering preserves the file and editing restrictions even with a known goal", async () => {
     for (const [engine, target, goal, visible] of [
-        ["file", "new", "mutation", false], ["file", "new", "query", true], ["file", "new", "create", true],
+        ["file", "new", "mutation", false], ["file", "new", "query", true], ["file", "new", "create", false],
         ["sqlite", "edit", "create", false], ["file", "edit", "query", true],
     ] as const) {
         const tools = registry(engine, target)
         const offered = tools.forStep()
-        const excludedByGoal = filterByGoal(offered, { goal, requirements: [{ requirement: "one" }] })
+        const excludedByGoal = filterByGoal(offered, { goal })
         assert.equal(!!offered.propose_sql, visible)
         assert.equal(excludedByGoal.has("propose_sql"), !visible)
         if (visible) {
@@ -151,33 +145,31 @@ test("SQL goal filtering preserves the file and editing restrictions even with a
     }
 })
 
-test("C13–14 exploration exposes authorized alternatives, execution still needs a revised goal", async () => {
-    for (const goal of ["answer", "query"] as const) {
-        for (const target of ["new", "edit"] as const) {
-            const offered = { ...registry("sqlite", target).forStep(), plan_workspace: tool, inspect_field: tool }
-            const delivery = { goal, requirements: [{ requirement: "one" }] }
-            const excluded = filterByGoal(offered, delivery, true)
-            assert.ok(offered.plan_workspace && offered.inspect_field)
-            assert.deepEqual((await destination(offered)).enum, target === "new" ? ["query", "create"] : ["query"])
-            assert.ok(!excluded.has("propose_sql"))
-            for (const [tool, args] of [["propose_workspace", { mode: "operations" }], ["propose_sql", { destination: "mutation" }]] as const)
-                assert.throws(() => checkDestination({ delivery } as Turn, { kind: "call", tool, args }),
-                    error => rejectionFeedback(error)?.[0]?.code === "destination")
+test("read-only discovery sets no goal and stale declarations cannot change authorization", () => {
+    const turn = { context: {}, options: {} } as Turn
+    for (const tool of ["list_datasets", "describe_dataset", "check_workspace", "validate_query"]) {
+        prepareOperation(turn, { kind: "call", tool, args: {} })
+        assert.equal(turn.delivery, undefined)
+        for (const key of ["delivery", "targets", "allOrNothing"]) {
+            assert.throws(() => prepareOperation(turn, { kind: "call", tool, args: { [key]: "private-value" } }), error => {
+                const feedback = rejectionFeedback(error)
+                assert.deepEqual(feedback?.[0]?.path, [key])
+                assert.doesNotMatch(JSON.stringify(feedback), /private-value/)
+                return true
+            })
+            assert.equal(turn.delivery, undefined)
         }
     }
 })
 
-test("replanning discards unverified targets without turning an earlier read into write authority", () => {
-    for (const [goal, checkpoint, privateContext] of [
-        ["edit", false, false], ["create", false, false], ["query", false, true],
-        ["query", true, false], ["query", false, false], ["answer", false, false],
-    ] as const) {
-        const delivery = { goal, requirements: [{ requirement: "one" }] }
-        const turn = { delivery, checkpoint: checkpoint ? { targets: [] } : undefined, privateContext,
-            targets: [], deliveryRequired: true } as unknown as Turn
-        replanDelivery(turn)
-        assert.equal(turn.delivery, delivery)
-        assert.equal(turn.deliveryRequired, true)
-        assert.deepEqual(turn.targets, checkpoint ? [] : undefined)
-    }
+test("atomic submission follows the actual operation and cannot be relaxed by omission", () => {
+    const turn = { context: {}, options: {} } as Turn
+    const request = materializeRequest({ create: {} })
+    assert.ok(request.args)
+    const submit = (args: object) => prepareOperation(turn, { kind: "call", tool: "propose_workspace", args: { ...request.args, ...args } })
+    assert.throws(() => submit({ allOrNothing: false }))
+    assert.equal(turn.delivery, undefined)
+    assert.deepEqual(submit({ allOrNothing: true }).args, request.args)
+    submit({})
+    assert.deepEqual(turn.delivery, { goal: "create", allOrNothing: true })
 })

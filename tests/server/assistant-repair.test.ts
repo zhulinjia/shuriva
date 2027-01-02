@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { WorkspaceAssistant, type TurnOptions } from "../../server/ai/service.js"
-import { fixturePrepareRead, fixtureSchema, assertClarification, assertDraft, assistantInput, finishDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { fixturePrepareRead, fixtureSchema, assertClarification, assertDraft, assistantInput, finishDraft, toolCall, turnOptions, proposalDocument } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const table = "表_" + randomUUID()
@@ -15,9 +15,9 @@ const input = assistantInput({ instruction: "让我查看列表", datasourceIds:
 const describe = toolCall("describe_dataset", { sourceId: id, tableName: table })
 const query = { id: "q", datasourceId: id, sql: `SELECT "${field}" FROM "${table}"` }
 const component = { id: "c", type: "table", title: "明细", queryId: "q" }
-const incomplete = { version: 2, title: "", queries: [query], components: [component], description: marker }
+const incomplete = { version: 3, title: "", queries: [query], components: [component], description: marker }
 const complete = { ...incomplete, title: "列表", description: "" }
-const propose = (candidate: object, mode = "create") => toolCall("propose_workspace", { mode, candidate })
+const propose = (candidate: object, mode = "create") => toolCall("propose_workspace", mode === "operations" ? candidate : { [mode]: proposalDocument(candidate) })
 
 const fix = (path:(string|number)[],value:unknown) => toolCall("repair_proposal",{revision:1,edits:[{op:"set",path:["candidate",...path],value}]})
 function fixture(steps: unknown[], options: { limits?: Partial<typeof defaultAssistantLimits>; catalog?: boolean; otherTable?: string; drift?: boolean; size?: number; task?: typeof input } = {}) {
@@ -37,7 +37,7 @@ function fixture(steps: unknown[], options: { limits?: Partial<typeof defaultAss
     }, () => ({
         async request(context, { beforeSend, tools }) {
             if (context && typeof context === "object" && "revision" in context && Object.keys(tools).length) {
-                assert.ok("correction" in context && tools.replan && tools.describe_dataset)
+                assert.ok("correction" in context && !tools.replan && tools.describe_dataset)
             }
             const wire = JSON.stringify(context)
             beforeSend(options.size ?? Buffer.byteLength(wire))
@@ -56,6 +56,23 @@ function fixture(steps: unknown[], options: { limits?: Partial<typeof defaultAss
     }
     return { sent, log, run }
 }
+
+test("a static workspace check charges the resolved input and keeps the rejected proposal revision intact", async () => {
+    const inspect = toolCall("check_workspace", { create: proposalDocument(complete) })
+    const retained = fixture([describe, propose(incomplete), inspect, fix(["title"], complete.title)])
+    assert.equal(assertDraft(await retained.run()).title, complete.title)
+    assert.deepEqual(JSON.parse(retained.sent[3]!).workspaceCheck, { consistent: true })
+    assert.ok(!retained.sent[3]!.includes(marker))
+
+    const short = toolCall("check_workspace", { create: {
+        queries: [{ sql: query.sql }], components: [{ type: "table" }],
+    } })
+    const size = Buffer.byteLength(JSON.stringify(short.args))
+    const limited = fixture([describe, short, propose(complete)], { limits: { toolInputBytes: size } })
+    assert.ok(!(await limited.run()).some(block => block.kind === "draft"))
+    assert.equal(limited.sent.filter(wire => JSON.parse(wire).workspaceCheck).length, 0)
+    assert.ok(limited.sent.length >= 2)
+})
 
 test("a single checked correction keeps verified facts and never replays failed input or raw errors", async () => {
     const { run, sent, log } = fixture([describe, propose(incomplete), fix(["title"],complete.title)])
@@ -90,35 +107,36 @@ test("a constrained correction may ask a single business question but cannot ret
         const invalid = fixture([describe, propose(incomplete), { kind: "finish", blocks }], {limits:{repairs:1}})
         const answer = assertClarification(await invalid.run())
         assert.ok(!answer.text.includes(marker) && !answer.text.includes("queryId"))
-        assert.equal(invalid.sent.length, 3)
+        assert.equal(invalid.sent.length, 4)
+        assert.equal(JSON.parse(invalid.sent[3]!).purpose, "explain_failure")
     }
 })
 
 test("unsupported versions are rejected without coercion and a fresh valid submission may pass", async () => {
-    for (const version of [1, 3, "2", null]) {
-        const { run, sent } = fixture([describe, propose({ ...complete, version }), propose(complete)],{limits:{repairs:1}})
+    for (const version of [1, 2, 4, "3", null]) {
+        const { run, sent } = fixture([describe, toolCall("propose_workspace", {create:{ ...complete, version }}), propose(complete)],{limits:{repairs:1}})
         assert.equal(assertDraft(await run()).version, complete.version)
         assert.equal(sent.length, 3)
-        assert.equal(JSON.parse(sent[2]!).validation[0].path.at(-1), "version")
-        assert.deepEqual(JSON.parse(sent[2]!).editable, [])
+        assert.match(JSON.stringify(JSON.parse(sent[2]!).validation),/version/)
+        assert.deepEqual(JSON.parse(sent[2]!).editable??[], [])
     }
 })
 
-test("a missing version needs a fresh proposal with the current version", async () => {
+test("the server supplies the document version without another submission", async () => {
     const { version, ...unversioned } = complete
     const { run, sent } = fixture([describe, propose(unversioned), fix(["version"],version), finishDraft("r3")])
     const [draft] = await run()
     assert.ok(draft?.kind === "draft" && draft.document.version === version)
-    assert.deepEqual(JSON.parse(sent[2]!).editable,[["candidate","version"]])
+    assert.equal(sent.length,2)
 })
 
 test("a forbidden binding cannot use presentation correction or disclose the rejected field", async () => {
     for (const doc of [complete, incomplete]) {
-        const { run, sent } = fixture([describe, propose({ ...doc, queries: [{ ...query, fields: ["unknown"] }] })],{limits:{modelRequests:3}})
+        const { run, sent } = fixture([describe, propose({ ...doc, queries: [{ ...query, fields: ["unknown_private_column"] }] })],{limits:{modelRequests:3}})
         assertClarification(await run())
         assert.equal(sent.length, 3)
         assert.ok(JSON.parse(sent[2]!).validation.length)
-        assert.doesNotMatch(sent[2]!, /unknown/)
+        assert.doesNotMatch(sent[2]!, /unknown_private_column/)
     }
 })
 
@@ -127,7 +145,7 @@ test("a schema change, cancellation or cumulative transport budget can prevent a
     const altered = fixture(steps, { drift: true })
     await assert.rejects(altered.run(), { reason: "ai_source_scope_changed" })
     assert.equal(altered.sent.length, 2)
-    const expensive = fixture(steps, { size: 500_000 })
+    const expensive = fixture(steps, { size: 500_000, limits: { requestKiB: 1024 } })
     assertClarification(await expensive.run())
     assert.equal(expensive.sent.length, 2)
     const stop = new AbortController()
@@ -142,20 +160,22 @@ test("a schema change, cancellation or cumulative transport budget can prevent a
 
 test("equivalent reads reuse a verified page, clarify on a stall and never replay tool arguments in diagnostics", async () => {
     const again = toolCall("describe_dataset", { tableName: table, sourceId: id, cursor: 0, relationCursor: 0 })
-    const { run, sent, log } = fixture([describe, again, describe])
+    const { run, sent, log } = fixture([describe, again, describe, again])
     const [evidence, question] = await run()
     assert.ok(evidence?.kind === "evidence" && evidence.ref === "r1" && evidence.rows[0]?.cells[0] === field)
     assert.ok(question?.kind === "question" && question.blocked === "repeat_read")
     assert.match(question.text, /结构|字段/)
     assert.match(question.text, /没有生成可运行的查询/)
-    assert.equal(sent.length, 4)
-    assert.partialDeepStrictEqual(JSON.parse(sent[3]!), { purpose: "explain_failure",
-        readSummary: { executed: 1, cached: 2, stalled: [{ tool: "describe_dataset", detail: "same_request" }] } })
+    assert.equal(sent.length, 5)
+    assert.partialDeepStrictEqual(JSON.parse(sent[3]!), { progress: { lookupStalled: true } })
+    assert.partialDeepStrictEqual(JSON.parse(sent[4]!), { purpose: "explain_failure",
+        readSummary: { executed: 1, cached: 3, stalled: [{ tool: "describe_dataset", detail: "same_request" }] } })
     assert.deepEqual(JSON.parse(sent[2]!).reuse, { tool: "describe_dataset", ref: "r1" })
     assert.equal(log.length, 2)
     assert.deepEqual(log.at(-1), {
-        requests: 4, bytes: sent.reduce((sum, item) => sum + Buffer.byteLength(item), 0), repair: "none",
+        requests: 5, bytes: sent.reduce((sum, item) => sum + Buffer.byteLength(item), 0), repair: "attempted",
         readDecisions: [
+            { tool: "describe_dataset", ref: "r1", action: "reuse", cached: true, detail: "same_request" },
             { tool: "describe_dataset", ref: "r1", action: "reuse", cached: true, detail: "same_request" },
             { tool: "describe_dataset", ref: "r1", action: "stalled", cached: true, detail: "same_request" },
         ],
@@ -180,10 +200,7 @@ test("independent repeats and fresh evidence can lead to one atomic edit without
     const current = workspaceDocumentSchema.parse({ ...complete, queries: [{ operation: queryOperation, ...query, table, fields: [field] }] })
     const task = assistantInput({ instruction: "把工作台改名为季度统计", datasourceIds: [id], current })
     const edit = toolCall("describe_workspace", {})
-    const submit = toolCall("propose_workspace", {
-        mode: "operations", presentation: "live",
-        candidate: { operations: [{ type: "workspace.rename", title: "季度统计" }] },
-    })
+    const submit = toolCall("propose_workspace", { operations: [{ type: "workspace.rename", title: "季度统计" }] })
     const { sent, log, run } = fixture([edit, edit, describe, describe, edit, submit], { task, limits: { stallLimit: 3 } })
     const [draft] = await run()
     assert.ok(draft?.kind === "draft" && draft.document.title === "季度统计")
@@ -193,10 +210,9 @@ test("independent repeats and fresh evidence can lead to one atomic edit without
     assert.ok(Number.isInteger(context.progress.remainingMs) && context.progress.remainingMs > 0 &&
         context.progress.remainingMs <= defaultAssistantLimits.timeoutSeconds * 1000)
     assert.deepEqual(context.progress, {
-        completed: [{ tool: "describe_workspace", ref: "r1" }, { tool: "describe_dataset", ref: "r3" }],
         remainingBytes: defaultAssistantLimits.requestKiB * 1024 - sent.slice(0, 5).reduce((sum, wire) => sum + Buffer.byteLength(wire), 0),
         remainingMs: context.progress.remainingMs,
-        next: "use_results", repeatWouldStop: true,
+        next: "use_results", repeatRisk: true,
     })
     assert.deepEqual(context.reuse, { tool: "describe_workspace", ref: "r1" })
     assert.equal(context.results.length, 2)
@@ -205,11 +221,15 @@ test("independent repeats and fresh evidence can lead to one atomic edit without
 test("equivalent catalog searches and alternating duplicates do not consume the rest of the turn", async () => {
     const catalog = toolCall("list_datasets", { sourceId: id, search: table })
     const same = toolCall("list_datasets", { cursor: 0, search: " " + table.toUpperCase() + " " })
-    const { run, sent, log } = fixture([catalog, describe, same, describe, catalog, propose(complete)], { limits: { stallLimit: 3 } })
+    // Include room for the system and tool envelope so neither small page is
+    // folded. This case tests identical lookups, not restoring a deferred page.
+    const { run, sent, log } = fixture([catalog, describe, same, describe, catalog, same, propose(complete)],
+        { size: 40 * 1024, limits: { stallLimit: 3 } })
     const [evidence, question] = await run()
     assert.ok(evidence?.kind === "evidence" && evidence.ref === "r1" && evidence.rows[0]?.objectRef)
+    assert.equal(JSON.parse(sent[5]!).progress.lookupStalled, true)
     assert.equal(question?.kind, "question")
-    assert.equal(sent.length, 6)
+    assert.equal(sent.length, 7)
     assert.equal(JSON.parse(sent.at(-1)!).purpose, "explain_failure")
     assert.equal(log.length, 3)
     const miss = toolCall("list_datasets", { search: "nonexistent" })
@@ -223,17 +243,17 @@ test("equivalent catalog searches and alternating duplicates do not consume the 
 })
 
 test("reusing a read never carries observations or reminder state into another turn", async () => {
-    const steps = [describe, describe, describe, { kind: "finish", blocks: [] }]
+    const steps = [describe, describe, describe, describe, { kind: "finish", blocks: [] }]
     const { run, sent, log } = fixture([...steps, ...steps])
     const [first] = await run()
     const [second] = await run({ session: "other-session" })
     assert.ok(first?.kind === "evidence" && second?.kind === "evidence")
     assert.notEqual(first.objectRef, second.objectRef)
-    assert.deepEqual(JSON.parse(sent[4]!).results, [])
-    assert.equal(JSON.parse(sent[4]!).progress, undefined)
-    assert.equal(JSON.parse(sent[6]!).reuse.ref, "r1")
-    for (const index of [3, 7]) assert.partialDeepStrictEqual(JSON.parse(sent[index]!), { purpose: "explain_failure",
-        readSummary: { executed: 1, cached: 2 } })
+    assert.deepEqual(JSON.parse(sent[5]!).results, [])
+    assert.equal(JSON.parse(sent[5]!).progress, undefined)
+    assert.equal(JSON.parse(sent[7]!).reuse.ref, "r1")
+    for (const index of [4, 9]) assert.partialDeepStrictEqual(JSON.parse(sent[index]!), { purpose: "explain_failure",
+        readSummary: { executed: 1, cached: 3 } })
     assert.equal(log.length, 4)
 })
 
@@ -248,9 +268,9 @@ test("reuse never broadens scope, bypasses invalid input, merges distinct pages,
     assert.equal(JSON.parse(pages.sent[4]!).results.length, 2)
     assert.equal(JSON.parse(pages.sent[3]!).reuse.ref, "r1")
     const repeated = fixture([describe, next(0, 1), next(0, 2), propose(complete)])
-    assert.equal((await repeated.run()).at(-1)?.kind, "question")
+    assertDraft(await repeated.run())
     assert.equal(repeated.sent.length, 4)
-    assert.equal(JSON.parse(repeated.sent.at(-1)!).purpose, "explain_failure")
+    assert.partialDeepStrictEqual(JSON.parse(repeated.sent.at(-1)!), { progress: { lookupStalled: true } })
     const stop = new AbortController()
     const cancelled = fixture([describe, describe, propose(complete)])
     await assert.rejects(cancelled.run({
@@ -260,7 +280,7 @@ test("reuse never broadens scope, bypasses invalid input, merges distinct pages,
     assert.equal(cancelled.sent.length, 2)
     const accepted = fixture([describe, propose(complete), describe, describe])
     assertDraft(await accepted.run())
-    const expensive = fixture([describe, describe, propose(complete)], { size: 500_000 })
+    const expensive = fixture([describe, describe, propose(complete)], { size: 500_000, limits: { requestKiB: 1024 } })
     assertClarification(await expensive.run())
     assert.equal(expensive.sent.length, 2)
 })
@@ -274,7 +294,7 @@ test("a configured eight-tool budget is independent of the model request count",
     const late = fixture([describe, ...lookups.slice(0, 6), propose(incomplete)], { limits, catalog: true })
     assertClarification(await late.run())
     assert.equal(late.sent.length, 9)
-    assert.equal(JSON.parse(late.sent[8]!).progress.next, "finish")
+    assert.partialDeepStrictEqual(JSON.parse(late.sent[8]!), { purpose: "explain_failure", stopped: "tools" })
 })
 
 test("automatic calls can exceed eight tools and nine sends, batches use one request and local delivery costs none", async () => {
@@ -319,11 +339,12 @@ test("disabled AI repair explains the rejected property without replaying payloa
     const reply = assertClarification(await task.run())
     assert.match(reply.text, /标题.*字符数/)
     assert.ok(!reply.text.includes(marker))
-    assert.equal(task.sent.length, 2)
+    assert.equal(task.sent.length, 3)
+    assert.equal(JSON.parse(task.sent[2]!).purpose, "explain_failure")
 })
 
 test("a missing control label is derived locally without another model correction", async () => {
-    const controls = [{ id: "x", field, operator: "eq", valueType: "text" }]
+    const controls = [{ id: "x", field, operator: "eq" }]
     const unlabeled = { ...complete, components: [{ ...component, controls }] }
     const { run, sent } = fixture([describe, propose(unlabeled), finishDraft("r2")])
     const [table] = assertDraft(await run()).components
@@ -334,11 +355,11 @@ test("a missing control label is derived locally without another model correctio
 
 test("a validated layout-only draft does not wait for a second model action or change its presentation", async () => {
     const task = assistantInput({ ...input, current: workspaceDocumentSchema.parse({ ...complete, queries: [{ operation: queryOperation, ...query, table, fields: [field] }] }) })
-    const layout = propose({ operations: [{ type: "layout.update", componentId: "c", width: "half" }] }, "operations")
+    const layout = propose({ operations: [{ type: "layout.patch", nodeId: "c", changes: { weight: 2 } }] }, "operations")
     const initial = fixture([toolCall("describe_workspace", {}), layout, propose(complete)], { task })
     const [draft] = await initial.run()
-    assert.ok(draft?.kind === "draft" && draft.mode === "edit" && !draft.presentation && draft.document.version === 2)
-    assert.equal(draft.document.components[0]?.layout?.width, "half")
+    assert.ok(draft?.kind === "draft" && draft.mode === "edit" && draft.presentation==="live" && draft.document.version === 3)
+    assert.equal(draft.document.layout?.children[0]?.weight, 2)
     assert.equal(initial.sent.length, 2)
 })
 
@@ -352,16 +373,14 @@ test("a stalled capability read does not offer selection links from a different 
 
 test("the submitted destination owns delivery even after workspace inspection", async () => {
     const task = assistantInput({ ...input, current: workspaceDocumentSchema.parse({ ...complete, queries: [{ operation: queryOperation, ...query, table, fields: [field] }] }) })
-    const create = toolCall("propose_sql", { sourceId: id, sql: query.sql, destination: "create" })
+    const create = toolCall("propose_workspace", { create: { queries: [{ datasourceId: id, sql: query.sql }], components: [{ type: "table" }] } })
     const steps = [toolCall("describe_workspace", {}), describe]
-    const edit = toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: {
-        operations: [{ type: "component.add", beforeId: "c", component: { id: "num", type: "count", title: "笔数", queryId: "q" } }],
-    } })
-    const fixed = fixture([...steps, create, toolCall("replan",{}), edit], { task })
+    const edit = toolCall("propose_workspace", { operations: [{ type: "component.add", beforeId: "c", component: { id: "num", type: "count", title: "笔数", queryId: "q" } }] })
+    const fixed = fixture([...steps, edit], { task })
     const [draft] = await fixed.run()
     assert.ok(draft?.kind === "draft" && draft.mode === "edit" && draft.document.components.length === 2)
-    assert.deepEqual(JSON.parse(fixed.sent[3]!).validation[0].path, ["destination"])
-    assert.equal((await fixture([...steps, create, create], { task }).run())[0]?.kind, "question")
+    const [fresh] = await fixture([...steps, create], { task }).run()
+    assert.ok(fresh?.kind === "draft" && fresh.mode === "create")
     const [independent] = await fixture([...steps, toolCall("propose_sql", { sourceId: id, sql: query.sql, destination: "query" })], { task }).run()
     assert.ok(independent?.kind === "sql" && independent.sql === query.sql)
 })
@@ -399,7 +418,7 @@ test("partial correction preserves the remaining properties and a full submissio
     const [draft] = await valid.run()
     assert.ok(draft?.kind === "draft" && draft.document.components[0]?.title === component.title)
     const changed = { ...complete, components: [{ ...component, controls: [
-        { id: "search", field, valueType: "text", operator: "eq", label: "检索" },
+        { id: "search", field, operator: "eq", label: "检索" },
     ] }] }
     const fresh = fixture([describe, propose(initial), propose(changed)])
     assert.partialDeepStrictEqual(assertDraft(await fresh.run()).components[0], { controls: [{ field, operator: "eq" }] })

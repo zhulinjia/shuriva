@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util"
 import { reservedConditions, validateViewReferences } from "../../shared/schemas/workspace-blocks/table-views.js"
 import type { RecordView } from "../../shared/schemas/workspace-blocks/record-view.js"
-import type { WorkspaceDocument, WorkspaceTableColumn } from "../../shared/schemas/workspace.js"
+import { inheritedConditions, type WorkspaceDocument, type WorkspaceTableColumn } from "../../shared/schemas/workspace.js"
 import { editedLayoutSchema, type Proposal } from "./schemas/workspace-tool-input.js"
 
 const publicProperties = new Set(["field", "label",
@@ -74,7 +74,8 @@ export function retainPrivateColumns(before: WorkspaceDocument, next: WorkspaceD
         const previous = before.queries.find(({ id }) => id === table.queryId)
         if (!query || !previous || query.datasourceId !== previous.datasourceId || query.table !== previous.table ||
             query.sql !== previous.sql) continue
-        const fixed = reservedConditions(query.filters.length, component.controls)
+        const fixed = reservedConditions(reservedConditions(query.filters.length + (component.period ? 2 : 0)
+            + inheritedConditions(next, component.id), component.pageFilters), component.controls)
         const views = table.views?.map((view) => ({
             ...view, columns: view.columns.filter(({ field }) => query.fields.includes(field)),
         })).filter((view) => view.columns.some((column) => !column.hidden) && validateViewReferences([view], query.fields, fixed))

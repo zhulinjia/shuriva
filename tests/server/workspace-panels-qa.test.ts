@@ -1,16 +1,12 @@
-import { compilePresentation } from "../../server/workspaces/editing/presentation-plan.js"
-import { moveCell, panelOrder } from "../../shared/workspace-layout.js"
-import { preflightEdit } from "../../server/workspaces/editing/edit-preflight.js"
+import { applyLayout, componentOrder, layoutRoot } from "../../shared/workspace-layout.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import type { EditPlan } from "../../server/workspaces/editing/schemas/edit-plan.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { changedBindingQueries } from "../../server/workspaces/bindings.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { workspaceCells } from "../../src/app/community/workspaces/workspace-grid.js"
 
 const query = {
     id: "orders",
@@ -29,69 +25,82 @@ const list = {
 }
 const card = (id: string) => ({ id, type: "count", title: "计数" + id, queryId: query.id })
 const workspace = (components: object[]) => workspaceDocumentSchema.parse({
-    version: 2, title: "订单统计", queries: [query], components,
+    version: 3, title: "订单统计", queries: [query], components,
 })
-const panel = { id: "billing", mode: "group", title: "支付", text: "仅限已付款", tab: "概览" }
-const update = (componentId: string, panel: object | null) => ({ type: "component.update", componentId, changes: { panel } })
-
+const panel = { type: "panel", id: "billing", mode: "group", title: "支付", text: "仅限已付款" }
+const leaf = (componentId: string, tab?: string) => ({ type: "component", componentId, ...(tab && { tab }) })
+const layout = (...children: object[]) => ({ type: "container", id: "root", direction: "vertical", children })
+const update = (root: object) => ({ type: "layout.replace", nodeId: "root", layout: root })
 
 test("panel membership and removal are replayable presentation edits with stable bindings and visible history", () => {
     const before = workspace([list, card("total"), card("other")])
-    const result = prepareWorkspaceEdit(before, { operations: [update("list", panel), update("total", { ...panel, tab: "总数" })] })
+    const group = { ...panel, children: [leaf("list", "概览"), leaf("total", "总数")] }
+    const result = prepareWorkspaceEdit(before, { operations: [update(layout(group, leaf("other")))] })
     assert.ok(result?.target.type === "structure")
     const grouped = workspaceDocumentSchema.parse(result.document)
     assert.ok(matchesEdit(before, grouped, result.target))
     assert.deepEqual(grouped.queries, before.queries)
     assert.deepEqual(changedBindingQueries(grouped, before), new Set())
-    assert.match(describeVersionChanges(before, grouped).join(" "), /分组/)
+    assert.match(describeVersionChanges(before, grouped).join(" "), /分组|布局/)
     const forged = structuredClone(grouped)
     forged.queries[0]!.parameters = { p0: "cancelled" }
     assert.ok(!matchesEdit(before, forged, result.target))
     assert.deepEqual(changedBindingQueries(forged, before), new Set([query.id]))
 
-    const move = prepareWorkspaceEdit(grouped, { operations: [update("list", null)] })
+    const move = prepareWorkspaceEdit(grouped, { operations: [
+        { type: "layout.move", nodeId: "list", parentId: "root", beforeId: "billing" },
+    ] })
     assert.ok(move)
     const moved = workspaceDocumentSchema.parse(move.document)
     assert.ok(matchesEdit(grouped, moved, move.target))
-    assert.deepEqual(moved.components[0], before.components[0])
-    assert.deepEqual(moved.components[1], grouped.components[1])
+    assert.deepEqual(moved.components, before.components)
+    assert.deepEqual(moved.layout?.children[0], leaf("list"))
     assert.deepEqual(changedBindingQueries(moved, grouped), new Set())
-    assert.match(describeVersionChanges(grouped, moved).join(" "), /分组/)
-    assert.deepEqual(prepareWorkspaceEdit(moved, { operations: [update("total", null)] })?.document, before)
+    assert.match(describeVersionChanges(grouped, moved).join(" "), /分组|布局/)
+    const flat = prepareWorkspaceEdit(moved, { operations: [update(layoutRoot(before))] })
+    assert.ok(flat)
+    assert.deepEqual(layoutRoot(flat.document), layoutRoot(before))
+    assert.deepEqual(flat.document.components, before.components)
 })
 
-test("panels reject inconsistent definitions, mixed tab membership, arbitrary markup options and a row-bound detail", () => {
-    for (const patch of [{ title: "另一个标题" }, { mode: "drawer" }, { text: undefined }, { tab: undefined }, { tab: " " }, { html: "<b>" }]) {
-        assert.throws(() => workspace([{ ...list, panel }, { ...card("total"), panel: { ...panel, ...patch } }]))
-    }
+test("panels reject duplicate definitions, mixed tab membership, arbitrary markup options and a row-bound detail", () => {
+    const before = workspace([list, card("total")])
+    const valid = { ...panel, children: [leaf("list", "概览"), leaf("total", "总数")] }
+    for (const children of [
+        [{ ...panel, children: [leaf("list")] }, { ...panel, title: "另一个标题", children: [leaf("total")] }],
+        [{ ...panel, children: [leaf("list", "概览"), leaf("total")] }],
+        [{ ...panel, children: [leaf("list", "概览"), leaf("total", " ")] }],
+        [{ ...valid, html: "<b>" }], [{ ...valid, mode: "overlay" }],
+    ]) assert.throws(() => workspaceDocumentSchema.parse({ ...before, layout: layout(...children) }))
     const detail = { id: "row", type: "detail", title: "详情", queryId: query.id, rowFrom: { componentId: list.id, keyField: "id" } }
     assert.doesNotThrow(() => workspace([list, detail]))
-    assert.throws(() => workspace([list, { ...detail, panel }]))
+    assert.throws(() => workspaceDocumentSchema.parse({
+        ...workspace([list, detail]), layout: layout({ ...panel, children: [leaf("list"), leaf("row")] }),
+    }))
 })
 
-test("automatic half widths only pair cards inside the same visible panel and tab", () => {
-    const cells = workspaceCells(workspace([
-        { ...card("first"), panel },
-        { ...card("second"), panel: { ...panel, tab: "单页" } },
-        card("outside"),
-        { ...card("third"), panel },
-        { ...card("fourth"), panel: { ...panel, id: "other" } },
-    ]))
-    const paired = cells.filter(cell => cell.span.includes("col-span-6")).map(cell => cell.component.id)
-    assert.deepEqual(paired, ["first", "third"])
+test("neither consecutive cards nor panel membership force a particular width or pairing", () => {
+    const base = workspace([card("first"), card("second"), card("outside"), card("third"), card("fourth")])
+    const root = layoutRoot(base)
+    assert.deepEqual(root.children, base.components.map(c => leaf(c.id)))
+    const grouped = workspaceDocumentSchema.parse({ ...base, layout: layout(
+        { ...panel, children: [
+            { type: "container", id: "summary", direction: "horizontal", tab: "汇总", children: [
+                { ...leaf("first"), weight: 73 }, { ...leaf("third"), weight: 27 },
+            ] }, leaf("second", "单页"),
+        ] },
+        leaf("outside"), { ...panel, id: "other", children: [leaf("fourth")] },
+    ) })
+    assert.deepEqual(componentOrder(layoutRoot(grouped)), ["first", "third", "second", "outside", "fourth"])
 })
 
 test("one edit can change record presentation, form and page filter together, without changing query or accepting missing effects", () => {
     const before = workspace([list])
-    const targetId = "list"
-    const actions: EditPlan = { actions: (["recordView", "pageFilters", "form"] as const).map(aspect => ({ kind: "update", targetId, aspect })) }
     const changes = {
         recordView: { kind: "kanban", groupField: "state", titleField: "id" },
         pageFilters: [{ ...list.controls[0], id: "page" }],
         form: { keyField: "id", operations: ["update"], updateEntry: "toolbar", fields: [{ field: "state" }] },
     }
-    assert.equal(preflightEdit(before, actions), undefined)
-    assert.ok(preflightEdit(before, { actions: [...actions.actions, actions.actions[0]!] }))
     const updated = prepareWorkspaceEdit(before, { operations: [{ type: "component.update", componentId: "list", changes }] })
     assert.ok(updated)
     const result = workspaceDocumentSchema.parse(updated.document)
@@ -102,22 +111,30 @@ test("one edit can change record presentation, form and page filter together, wi
     assert.ok(!matchesEdit(before, result, updated.target))
 })
 
-test("layout moves whole panels and tabs at boundaries and never interleaves groups", () => {
-    const rows = panelOrder(workspace([
-        { ...card("a"), panel }, card("outside"), { ...card("otherTab"), panel: { ...panel, tab: "其他" } },
-        { ...card("b"), panel },
-    ]).components)
-    const ids = (items: typeof rows) => items.map(c => c.id)
-    assert.deepEqual(ids(rows), ["a", "b", "otherTab", "outside"])
-    assert.deepEqual(ids(moveCell(rows, 0, 1)), ["b", "a", "otherTab", "outside"])
-    assert.deepEqual(ids(moveCell(rows, 1, 2)), ["otherTab", "a", "b", "outside"])
-    assert.deepEqual(ids(moveCell(rows, 3, 2)), ["outside", "a", "b", "otherTab"])
-    assert.deepEqual(ids(moveCell(rows, 2, 3)), ["outside", "a", "b", "otherTab"])
+test("layout can reposition whole panels, nested tab contents, or individual siblings without interleaving groups", () => {
+    const rows = layoutRoot(workspaceDocumentSchema.parse({
+        ...workspace([card("a"), card("outside"), card("otherTab"), card("b")]),
+        layout: layout({ ...panel, children: [
+            { type: "container", id: "summary", direction: "vertical", tab: "概览", children: [leaf("a"), leaf("b")] },
+            leaf("otherTab", "其他"),
+        ] }, leaf("outside")),
+    }))
+    const move = (nodeId: string, parentId: string, beforeId?: string) =>
+        componentOrder(applyLayout(rows, { type: "layout.move", nodeId, parentId, beforeId }))
+    assert.deepEqual(componentOrder(rows), ["a", "b", "otherTab", "outside"])
+    assert.deepEqual(move("a", "summary"), ["b", "a", "otherTab", "outside"])
+    assert.deepEqual(move("summary", "billing"), ["otherTab", "a", "b", "outside"])
+    assert.deepEqual(move("outside", "root", "billing"), ["outside", "a", "b", "otherTab"])
+    assert.deepEqual(move("billing", "root"), ["outside", "a", "b", "otherTab"])
 })
 
 test("assistant placement cannot silently split a panel without a visible change", () => {
-    const before = workspace([{ ...list, panel }, { ...card("a"), panel }, card("b")])
-    const after = workspace([{ ...list, panel }, card("b"), { ...card("a"), panel }])
-    assert.equal(compilePresentation(before, { actions: [{ kind: "place", targetId: "a", position: "end" }] })?.kind, "question")
-    assert.deepEqual(panelOrder(after.components), panelOrder(before.components))
+    const before = workspaceDocumentSchema.parse({ ...workspace([list, card("a"), card("b")]),
+        layout: layout({ ...panel, children: [leaf("list"), leaf("a")] }, leaf("b")),
+    })
+    const move = prepareWorkspaceEdit(before, { operations: [{ type: "layout.move", nodeId: "a", parentId: "root" }] })
+    assert.ok(move)
+    assert.deepEqual(componentOrder(layoutRoot(move.document)), ["list", "b", "a"])
+    assert.deepEqual(move.document.components, before.components)
+    assert.deepEqual(changedBindingQueries(move.document, before), new Set())
 })

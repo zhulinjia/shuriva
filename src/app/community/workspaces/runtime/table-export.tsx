@@ -16,6 +16,8 @@ type Props = {
     query: ExportQuery
     page: Page
     ready: boolean
+    prepareAll?: () => void
+    onExpired?: () => void
     updatedAt?: number
 }
 
@@ -45,7 +47,8 @@ function selectedRows(page: Page, fields: string[]) {
     })
 }
 
-function ExportForm({ options, page, columns, submit, close }: {
+function ExportForm({ options, page, columns, submit, close, prepareAll }: {
+    prepareAll?: () => void
     options: TableExportOptions
     page: Page
     columns: Props["component"]["columns"]
@@ -80,7 +83,7 @@ function ExportForm({ options, page, columns, submit, close }: {
                     <NativeSelect className="w-full" value={scope} onChange={e => setScope(e.target.value as TableExportRequest["scope"])}>
                         <option value="page">当前页（{page.rows.length} 行）</option>
                         <option value="selected" disabled={!page.selected.length}>勾选行（{page.selected.length} 行）</option>
-                        <option value="all">全部筛选结果</option>
+                        <option value="all" disabled={options.snapshotComplete === false}>全部筛选结果</option>
                     </NativeSelect>
                 </label>
                 <label className="grid grow gap-1.5">文件格式
@@ -90,6 +93,12 @@ function ExportForm({ options, page, columns, submit, close }: {
                     </NativeSelect>
                 </label>
             </div>
+            {options.snapshotComplete === false && <div className="text-xs text-muted-foreground">
+                接口数据尚未完整加载，可导出当前页或勾选行。
+                {prepareAll && <Button type="button" size="xs" variant="link" onClick={() => { close(); prepareAll() }}>
+                    从接口加载全部数据后再导出
+                </Button>}
+            </div>}
             {scope === "all" && <p className="text-xs text-muted-foreground">保留当前筛选，跨页导出最多 {options.limit} 行。超过上限请缩小范围。</p>}
             {scope === "selected" && <p className="text-xs text-muted-foreground">下载前会核对勾选行的原始值，数据变化时将停止导出。</p>}
             <FieldSelection fields={order} columns={columns} selected={selected} update={setSelected} />
@@ -126,7 +135,7 @@ function FieldSelection({ fields, columns, selected, update }: {
     </div>
 }
 
-export function TableExport({ page, workspaceId, query, component, updatedAt, ready }: Props) {
+export function TableExport({ page, workspaceId, query, component, updatedAt, ready, onExpired, prepareAll }: Props) {
     const [review, setReview] = useState<Review>()
     const signature = JSON.stringify([workspaceId, query, updatedAt, page.selected, page.visibleFields])
     const request = review?.request
@@ -148,7 +157,10 @@ export function TableExport({ page, workspaceId, query, component, updatedAt, re
             const options = await tableExportOptions(workspaceId, query, request.signal)
             if (!request.signal.aborted) setReview({ ...start, options })
         } catch (error) {
-            if (!request.signal.aborted) setReview({ ...start, error: failure(error) })
+            if (!request.signal.aborted) {
+                if (error instanceof ApiError && error.code === "api_snapshot_expired") onExpired?.()
+                setReview({ ...start, error: failure(error) })
+            }
         }
     }
     async function submit(input: Pick<TableExportRequest, "scope" | "format" | "fields">) {
@@ -157,7 +169,10 @@ export function TableExport({ page, workspaceId, query, component, updatedAt, re
         const file = await downloadTable(workspaceId, {
             ...query, ...input, token: review.options.token,
             selected: input.scope === "selected" ? selectedRows(page, input.fields) : undefined,
-        }, signal)
+        }, signal).catch(error => {
+            if (!signal.aborted && error instanceof ApiError && error.code === "api_snapshot_expired") onExpired?.()
+            throw error
+        })
         signal.throwIfAborted()
         saveDownload(file, component.title + "." + input.format)
         close()
@@ -174,7 +189,7 @@ export function TableExport({ page, workspaceId, query, component, updatedAt, re
             </DialogHeader>
             {stale ? <p role="alert">当前页已变化，请关闭窗口后重新导出。</p> :
                 review.error ? <p role="alert" className="text-destructive">{review.error}</p> :
-                review.options ? <ExportForm page={page} columns={component.columns} options={review.options} close={close} submit={submit} /> :
+                review.options ? <ExportForm prepareAll={prepareAll} page={page} columns={component.columns} options={review.options} close={close} submit={submit} /> :
                     <p role="status">正在核对导出权限…</p>}
         </DialogContent>}
     </Dialog>

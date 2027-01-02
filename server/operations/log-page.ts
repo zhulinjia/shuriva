@@ -1,10 +1,12 @@
 import type Database from "better-sqlite3"
 import { LOG_PAGE_SIZE, logEntrySchema, type LogFilter, type LogPage } from "../../shared/schemas/log-center.js"
+import { finalizedTrace } from "./agent-log.js"
+import { readStoredTrace } from "./schemas/agent-log.js"
 
 type IndexRow = { id: string; kind: string; workspace: string | null }
 const index = `WITH entries AS (
     SELECT seq, trace AS id, request, started, 'ai' AS kind, json_extract(summary, '$.workspaceId') AS workspace,
-        conversation, provider, model, outcome FROM traces WHERE json_extract(summary, '$.workspaceId') IS ?
+        conversation, provider, model, outcome FROM traces t WHERE json_extract(summary, '$.workspaceId') IS ? AND ${finalizedTrace}
     UNION ALL
     SELECT seq, id, id, started, kind, workspace, NULL, NULL, NULL, outcome FROM log_events WHERE workspace IS ?
 )`
@@ -39,7 +41,7 @@ function pageKeys(db: Database.Database, scope: string | null, filter: LogFilter
         ORDER BY started DESC, seq DESC, id DESC LIMIT ?`).all(...bindings, LOG_PAGE_SIZE + 1)
 }
 
-// Sort only index columns. Load at most one page of bounded reports in the same read transaction.
+// Sort only index columns. Load at most one page of reports in the same read transaction.
 export function readLogPage(db: Database.Database, scope: string | null, filter: LogFilter, cutoff: number) {
     const keys = pageKeys(db, scope, filter, cutoff)
     const next = keys.length > LOG_PAGE_SIZE ? keys[LOG_PAGE_SIZE - 1]!.id : null
@@ -49,13 +51,14 @@ export function readLogPage(db: Database.Database, scope: string | null, filter:
         const row = (kind === "ai" ? ai : event).get(id)
         if (!row) throw Error("Missing log entry")
         const data = JSON.parse(row.report)
-        const entry = logEntrySchema.parse(kind === "ai" ? { ...data, kind } : data)
+        const entry = logEntrySchema.parse(kind === "ai" ? { ...readStoredTrace(data), kind } : data)
         const key = entry.kind === "ai" ? entry.traceId : entry.requestId
         if (workspace !== scope || key !== id || entry.kind !== kind || (entry.workspaceId ?? null) !== workspace) throw Error("Invalid log index")
         return entry
     })
     const models = db.prepare<unknown[], LogPage["models"][number]>(
-        "SELECT DISTINCT provider, model FROM traces WHERE started > ? AND json_extract(summary, '$.workspaceId') IS ? ORDER BY provider, model LIMIT 2000",
+        `SELECT DISTINCT provider, model FROM traces t WHERE started > ? AND json_extract(summary, '$.workspaceId') IS ?
+            AND ${finalizedTrace} ORDER BY provider, model`,
     ).all(cutoff, scope)
     return { items, next, models }
 }

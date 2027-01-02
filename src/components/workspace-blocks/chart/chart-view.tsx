@@ -1,4 +1,5 @@
 import { lazy, Suspense, useState, type CSSProperties } from "react"
+import { usesSeriesPlot } from "@shared/schemas/workspace-blocks/chart"
 import { explainTrend } from "./trend"
 import { describeChart } from "../shared/query-description"
 import { BlockIssue } from "../shared/block-status"
@@ -47,7 +48,7 @@ function Visual({ component, plot, partial, select }: { component: Chart; plot: 
         </div>}
         {slots.every((p) => visible.every((m) => p.values[m.index] == null)) ?
             <p role="status" className="text-label text-muted-foreground">纵轴数据均为空，暂无可绘制的数值。</p> :
-            ["pie", "donut", "scatter", "heatmap", "funnel"].includes(component.chartType) ?
+            !usesSeriesPlot(component.chartType) ?
             <Suspense fallback={<p role="status">加载图形…</p>}>
                 <SpecialPlot selectPoint={select} component={component} slots={slots} metrics={visible} partial={partial} />
             </Suspense> :
@@ -74,7 +75,7 @@ export default function WorkspaceChart({ component, time, window, today, partial
             </details>}
             {plot.summary && <p data-analysis-summary="" className="text-label tabular-nums wrap-anywhere">{plot.summary}</p>}
             {plot.note && <p role="status" className="text-caption text-muted-foreground">{plot.note}</p>}
-            {component.appearance?.labels && plot.slots.length > 50 &&
+            {usesSeriesPlot(component.chartType) && component.appearance?.labels && plot.slots.length > 50 &&
                 <p className="text-caption text-muted-foreground">数据点较多，已省略常驻标签。悬停或使用方向键查看数值。</p>}
             {plot.warning && <p role="status" className="text-caption text-warning">{plot.warning}</p>}
             {plot.missing > 0 && <p className="text-caption text-muted-foreground">缺少 {plot.missing} 个时段，{partial ? "结果不完整，未返回时段保留为空" : time?.fill === "zero" ? "按设置补零" : "按空值显示"}。</p>}

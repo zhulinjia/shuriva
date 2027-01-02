@@ -58,7 +58,7 @@ export const querySchema = z.strictObject({
     operation: z.strictObject({ id: z.literal(queryOperation.id), version: z.literal(queryOperation.version) }),
     table: identifier,
     fields: z.array(identifier).min(1).max(WORKSPACE_QUERY_FIELD_LIMIT),
-    sql: z.string().trim().min(1).max(SQL_TEXT_LIMIT).optional(),
+    sql: z.string({ error: "请提交目标来源的只读 SQL。" }).trim().min(1).max(SQL_TEXT_LIMIT),
     inputs: z.array(identifier).max(WORKSPACE_QUERY_FIELD_LIMIT).optional(),
     parameters: sqlParameterSchema.optional(),
     identity: identifier.optional(),
@@ -70,13 +70,8 @@ export const querySchema = z.strictObject({
     limit: z.number().int().min(1).max(WORKSPACE_QUERY_ROW_LIMIT).default(50),
     offset: offsetSchema.default(0),
 }).superRefine((query, context) => {
-    if (query.api) {
-        if (query.sql || query.identity || query.inputs || query.parameters || query.annotations || query.timeAxis ||
-            query.filters.length || query.orderBy || query.offset) {
-            context.addIssue({ code: "custom", message: "接口查询仅允许已声明的输入和输出。" })
-        }
-    } else if (!query.sql) {
-        context.addIssue({ code: "custom", path: ["sql"], message: "请提交目标数据库的只读 SQL。" })
+    if (query.api && query.identity) {
+        context.addIssue({ code: "custom", message: "接口快照不能声明数据库主键。" })
     }
     if (query.identity && !query.fields.includes(query.identity)) {
         context.addIssue({ code: "custom", path: ["identity"], message: "主键需要绑定到查询输出。" })
@@ -84,9 +79,8 @@ export const querySchema = z.strictObject({
 })
 export type WorkspaceQuery = z.infer<typeof querySchema>
 export type ApiQuery = WorkspaceQuery & { api: NonNullable<WorkspaceQuery["api"]> }
-export type SqlQuery = WorkspaceQuery & { sql: string }
 export function hasRowIdentity(query: WorkspaceQuery) {
-    return !!query.sql && !!query.identity && query.fields.includes(query.identity)
+    return !!query.identity && query.fields.includes(query.identity)
 }
 
 export const WORKSPACE_ROW_KEY_MAX_LENGTH = 65_536

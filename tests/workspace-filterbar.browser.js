@@ -43,7 +43,7 @@ export default async function workspaceFilterbar(page, origin) {
         parameters: {"p0":120},
     }
     const saved = await post("/api/workspaces", {
-        version: 2, title: "跨来源页面筛选", queries: [rows, total, other],
+        version: 3, title: "跨来源页面筛选", queries: [rows, total, other],
         components: [
             { type: "table", id: "list", title: "支付列表", queryId: rows.id, pageFilters },
             { type: "metric", id: "amount", title: "支付合计", queryId: total.id, field: "total", pageFilters },

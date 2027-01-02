@@ -1,12 +1,11 @@
 import { isDeepStrictEqual } from "node:util"
 import { fieldPolicy, tablePolicy } from "../../shared/schemas/source-access.js"
-import { isApiEngine } from "../../shared/schemas/datasource.js"
-import { queryOperation, type WorkspaceQuery } from "../../shared/schemas/workspace-query.js"
+import type { WorkspaceQuery } from "../../shared/schemas/workspace-query.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { bindNativeRead } from "../datasources/query-binding.js"
 import { ServiceError } from "../errors.js"
 import type { WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
-import { apiReadInputSchema, sqlReadInputSchema, type Proposal } from "./schemas/workspace-tool-input.js"
+import { sqlReadInputSchema, type Proposal } from "./schemas/workspace-tool-input.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 
 type Path = (string | number)[]
@@ -33,17 +32,22 @@ export function sqlIssue(error: unknown, path: Path, stage: "analysis" | "prepar
 }
 
 export function compileReadInput(value: unknown, known: WorkspaceBindingSources, path: Path): WorkspaceQuery | Issue {
+    const result = compileReadBinding(value, known, path)
+    return "diagnostic" in result ? result : result.query
+}
+
+export function compileReadBinding(value: unknown, known: WorkspaceBindingSources, path: Path): ReturnType<typeof bindNativeRead> | Issue {
     const parsed = sqlReadInputSchema.safeParse(value)
     if (!parsed.success) {
         const key = parsed.error.issues[0]?.path[0]
         return readIssue([...path, typeof key === "string" && Object.hasOwn(sqlReadInputSchema.shape, key) ? key : "sql"],
-            "sql_contract", "数据库查询须填写 id、datasourceId、sql。值参数用 :name 和 parameters，勿提交 table、fields 或其他旧查询属性。")
+            "sql_contract", "工作台查询须填写 id、datasourceId、sql。值参数用 :name 和 parameters，勿提交 table、fields 或其他旧查询属性。")
     }
     const input = parsed.data
     const source = known.get(input.datasourceId)
-    if (!source || isApiEngine(source.engine)) return readIssue([...path, "datasourceId"], "source", "请选用已核实的数据库或文件来源。")
+    if (!source) return readIssue([...path, "datasourceId"], "source", "请选用本轮已核实的数据源。")
     try {
-        return bindNativeRead(input, source.tables, source.engine, source.relations, source.access).query
+        return bindNativeRead(input, source.tables, source.engine, source.relations, source.access)
     } catch (error) {
         return sqlIssue(error, [...path, "sql"], "analysis")
     }
@@ -89,20 +93,6 @@ export function bindReadInputs(proposal: Proposal, known: WorkspaceBindingSource
             if (prior) return prior
             issues.push(readIssue([...path, "id"], "unknown_query", "只能按 id 复用当前可见的查询。"))
             return
-        }
-        const api = apiReadInputSchema.safeParse(value).data
-        if (api) {
-            const source = known.get(api.datasourceId)
-            const table = source?.tables.find(t => t.name === api.table)
-            if (!source || !isApiEngine(source.engine)) {
-                issues.push(readIssue([...path, "datasourceId"], "source", "接口查询须指定可用的 API 来源。数据库或文件来源请提交原生 SQL。"))
-                return
-            }
-            if (!table?.api) {
-                issues.push(readIssue([...path, "table"], "dataset", "请用 describe_dataset 核实该接口来源的表名、字段及可用参数。"))
-                return
-            }
-            return { ...api, operation: queryOperation, api: { revision: table.api.revision } }
         }
         const query = compileReadInput(value, known, path)
         if ("diagnostic" in query) issues.push(query)

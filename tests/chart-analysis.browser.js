@@ -43,7 +43,7 @@ export default async function chartAnalysis(page, origin) {
         { ...trend, id: "gap", title: "缺口之后", time: { ...day, range: { ...day.range, from: "2026-04-30" }, fill: "gap" } },
         { ...ranked, id: "limited", title: "截断结果", queryId: "limited" },
     ]
-    const initial = { version: 2, title: "金额分析", queries, components }
+    const initial = { version: 3, title: "金额分析", queries, components }
     const saved = await post("/api/workspaces", initial)
     const workspace = origin + "/api/workspaces/" + saved.id
     const endpoint = workspace + "/query"
@@ -258,7 +258,7 @@ export default async function chartAnalysis(page, origin) {
 async function checkAdaptive(page, origin, post, datasourceId) {
     const range = { type: "rolling", unit: "minute", count: 30 }
     const workspace = await post("/api/workspaces", {
-        version: 2, title: "自适应趋势",
+        version: 3, title: "自适应趋势",
         queries: [{
             id: "recent",
             datasourceId,

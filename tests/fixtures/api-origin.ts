@@ -44,5 +44,5 @@ export async function apiFixture(t: TestContext, respond: (url: string, body: st
         const settings = (await app.inject({ method: "GET", headers, url })).json<{ revisions: Record<string, string> }>()
         return { id, url, revisions: settings.revisions }
     }
-    return { app, headers, storage, calls, source, save, createSqliteFile, createSource }
+    return { app, headers, storage, calls, source, save, login, createSqliteFile, createSource }
 }

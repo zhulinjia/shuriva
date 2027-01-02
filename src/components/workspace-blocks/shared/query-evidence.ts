@@ -30,8 +30,7 @@ function countScope(query: WorkspaceQuery) {
     if (query.annotations?.unique) return "统计所有输出列组合去重后的行数。"
     if (query.annotations?.dimensions?.length) return "统计分组后的组数，组内记录不重复计入组数。"
     if (query.annotations?.measures?.length) return "统计聚合后的输出行数，原表为空也可能返回一行。"
-    if (query.sql) return "统计查询的输出行数。"
-    return "统计符合条件的记录数。"
+    return "统计查询的输出行数。"
 }
 
 // Only explain a freshly authorized primary read. Never serialize row contents, predicate values or script results.
@@ -46,7 +45,7 @@ export function queryEvidence(detail: QueryDetails, query: WorkspaceQuery | unde
     const notes = [rows.length ? "本次返回 " + rows.length + " 行。" : "当前范围未返回记录，不能视为统计值为零。"]
     if (hasMore) notes.push("还有数据未展示，不能按当前结果推断全部记录。")
     else if (detail.page?.offset) notes.push("前面还有页面，本页不代表全部结果。")
-    if (query.sql && !query.annotations) return [...notes, "统计范围请核对下方 SQL。"]
+    if (!query.annotations) return [...notes, "统计范围请核对下方 SQL。"]
     if (query.annotations?.unique) notes.push("按所有输出列组合去重。")
     if (query.annotations?.dimensions?.length) notes.push("按 " + query.annotations?.dimensions.join("、") + " 分组。")
     return [...notes, ...aggregateNotes(query, rows, scripted)]

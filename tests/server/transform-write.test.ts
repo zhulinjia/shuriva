@@ -28,7 +28,7 @@ async function fixture(t: TestContext) {
     const { app, storage, createSqliteFile, createSource, login } = await createFixture(t)
     const cookie = await login()
     const sourceId = await createSource(cookie, "Local", createSqliteFile("Test", ["a", "b"]))
-    const document = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
+    const document = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 3 })
     const store = new WorkspaceStore(storage)
     const scripts = new TransformStore(storage)
     const { id } = store.create(document)

@@ -1,50 +1,59 @@
-import type { TaskProgress } from "../../shared/schemas/task-progress.js"
+import { modelToolSchema, traceIssueSchema } from "../../shared/schemas/assistant-trace.js"
 import { privateDecision } from "./turn-privacy.js"
-import { reviewPolicy } from "./delivery-checklist.js"
-import type { Call, Progress, Turn } from "./turn-state.js"
-import type { Feedback } from "./validation-feedback.js"
+import { isSqlTool } from "./tools/propose-sql.js"
+import type { Call, Turn } from "./turn-state.js"
+import { withoutBinding, type Feedback } from "./validation-feedback.js"
 
 export type WorkspaceRecovery = { validation: Feedback[] }
 
-// First stalled workspace attempt gets one warning within the existing budget.
-// Neither the tool catalog nor authorization changes as a result.
-export function beginWorkspaceRecovery(turn: Turn, progress: Progress, step: Call, validation: Feedback[]) {
+// Only an already available action can get another decision. Never reset a
+// counter, replay an operation, or add a tool as part of recovery.
+function allowRecovery(turn: Turn, tool: string, issue?: Feedback) {
     const { budget, tools } = turn
-    if (step.tool !== "propose_workspace" || turn.recovery || turn.checkpoint || privateDecision(turn) ||
-        !tools.remainingCalls || !tools.tools.propose_workspace || !budget.canCorrect || !budget.correct()) return false
-    turn.recovery = { validation }
-    progress.proposals.clear()
-    turn.failures.consumeCorrection()
-    turn.options.record?.({ kind: "decision", reason: "split", tool: "propose_workspace",
-        stage: validation[0]?.stage, issue: validation[0]?.code })
+    if (turn.checkpoint || turn.candidates.accepted || privateDecision(turn) || !tools.remainingCalls ||
+        !budget.remainingInputBytes || budget.remainingOutputTokens === 0 || !budget.canCorrect || !budget.correct()) return false
+    turn.options.record?.({ kind: "decision", reason: "retry", tool: modelToolSchema.parse(tool),
+        ...(issue && { stage: issue.stage, issue: traceIssueSchema.safeParse(issue.code).data }) })
     return true
 }
 
-// Phase is advice for spending the remaining requests, never a required step.
-export function recoveryContext(turn: Turn, validation: Feedback[]) {
-    if (!turn.recovery || turn.checkpoint || privateDecision(turn)) return
-    const nearLimit = turn.budget.remainingRequests <= (reviewPolicy(turn).reserve ? 2 : 1) ||
-        turn.tools.remainingCalls <= 1
-    const phase = nearLimit || turn.taskProgress ? "deliver" : "plan"
-    const original = turn.recovery.validation.map(({ allowedProperties: _properties, unknownCount: _count, ...issue }) => issue)
-    return {
-        originalValidation: original,
-        ...(!validation.length && { validation: original }),
-        recovery: { phase, instruction: "方案反复校验失败。按真实错误换方案、直接修正、补查或调整分组。阶段仅供参考。保留必要条件和已核实进度。没有新依据时请勿重复原提案。" +
-            (nearLimit ? "剩余额度有限，请优先提交已验证的成果。" : "") +
-            "没有可交付的独立成果时用 explanation 说明原因和下一步。" },
-    }
+export function continueLookup(turn: Turn, advanced: boolean, tool?: string) {
+    const { progress } = turn.budget
+    return progress.read(advanced, tool) || !!tool && progress.atReadLimit && allowRecovery(turn, tool)
 }
 
-// Task order is presentational. An update cannot silently drop items, skip
-// work or revive a paused or cancelled requirement.
-export function recoveryReportIssues(turn: Turn, report?: TaskProgress): Feedback[] {
-    if (!report || !turn.taskProgress) return []
-    const items = new Map(report.items.map(item => [item.id, item.status]))
-    const lost = turn.taskProgress.items.some(({ id, status }) => {
-        const next = items.get(id)
-        return !next || next !== status && (next === "skipped" || status === "skipped" || status === "paused" || status === "cancelled")
-    })
-    return lost ? [{ code: "invalid_input", path: ["taskProgress", "items"],
-        reason: "保留已登记事项及其 ID 和用户要求，不得擅自跳过、恢复或删除事项。可调整顺序或补充工作。" }] : []
+export function beginProposalRecovery(turn: Turn, step: Call, validation: Feedback[]) {
+    const { tool } = step
+    if (!turn.budget.progress.atFailureLimit) return false
+    // SQL repairs keep the existing revision, binding evidence and operation
+    // restrictions. A failed auxiliary check must not replace the main draft.
+    if (isSqlTool(tool)) return allowRecovery(turn, tool, validation[0])
+    if (tool !== "propose_workspace" || turn.recovery || !turn.tools.tools.propose_workspace ||
+        !allowRecovery(turn, tool, validation[0])) return false
+    turn.recovery = { validation }
+    return true
+}
+
+// A lookup or SQL warning follows the current obstacle. Only a rejected
+// workspace needs a separate record across a revised task breakdown.
+export function recoveryContext(turn: Turn, validation: Feedback[]) {
+    if (turn.checkpoint || privateDecision(turn)) return
+    const { budget } = turn
+    const { progress } = budget
+    const lookup = progress.atReadLimit && progress.repeatedRead
+    const failed = validation[0]?.tool
+    const sql = progress.repeatedFailure && failed && isSqlTool(failed) ? failed : undefined
+    if (!lookup && !sql && !turn.recovery) return
+    const original = turn.recovery?.validation.map(({ allowedProperties: _properties, unknownCount: _count, ...issue }) =>
+        turn.privateContext ? withoutBinding(issue) : issue)
+    const nearLimit = budget.shouldDeliver() || turn.tools.remainingCalls <= 1
+    const reason = lookup ? "连续查阅未增加有效依据。可利用已核实资料、整理要点或补查具体缺口。"
+        : sql ? "查询相关校验重复失败。对照 validation 的位置和原因修正提案，或按需核对字段、关联和方言。可改用其他可行查询或直接提交修正后的方案，预检本身不交付结果。"
+        : "工作台方案曾反复校验失败。按实际问题修正、补查、调整分组或换方案。"
+    return {
+        ...(original && { originalValidation: original, ...(!validation.length && { validation: original }) }),
+        recovery: { tool: lookup || sql || "propose_workspace", cause: lookup ? "repeat_read" : "same_failure",
+            ...(nearLimit && { nearLimit: true }),
+            instruction: reason + "保留用户约束和已核实进度。自主选择可用操作，不原样重复。无可行路径时用 explanation 如实说明。" },
+    }
 }

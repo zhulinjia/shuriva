@@ -7,7 +7,7 @@ import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-
 import { componentReadKey } from "../../src/app/community/workspaces/runtime/workspace-filter-state.js"
 
 const original = workspaceDocumentSchema.parse({
-    version: 2, title: "记录",
+    version: 3, title: "记录",
     queries: [{
         id: "q",
         datasourceId: randomUUID(),
@@ -19,7 +19,7 @@ const original = workspaceDocumentSchema.parse({
     components: [{ id: "t", type: "table", queryId: "q", title: "列表", columns: [{ field: "name", label: "姓名" }] }],
 })
 function appearance(columns: unknown[]) {
-    return prepareWorkspaceEdit(original, { operations: [{ type: "table.columns", componentId: "t", columns }] })?.document
+    return prepareWorkspaceEdit(original, { operations: [{ type: "component.update", componentId: "t", changes: { columns } }] })?.document
 }
 
 test("column settings merge without changing the query identity, input document or hidden field binding", () => {

@@ -17,7 +17,7 @@ export default async function databaseEngine(page, origin) {
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const created = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
-            version: 2, title: "数据库编辑",
+            version: 3, title: "数据库编辑",
             queries: [{
                 id: "q",
                 datasourceId: source.id,

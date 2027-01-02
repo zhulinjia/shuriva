@@ -13,5 +13,6 @@ export function storagePaths(directory: string) {
         tracePath: resolve(dataDir, "assistant-traces.sqlite"),
         keyPath: resolve(dataDir, "master.key"),
         snapshotsDir: resolve(dataDir, "file-sources"),
+        apiCacheDir: resolve(dataDir, "api-cache"),
     }
 }

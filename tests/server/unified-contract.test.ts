@@ -12,7 +12,7 @@ const query = {
     sql: "SELECT DATE(event_time) AS day, SUM(charge) AS total FROM ledger GROUP BY DATE(event_time) HAVING SUM(charge) > :minimum", parameters: { minimum: 1000 },
 }
 const chart = { id: "trend", type: "chart", title: "按日汇总", chartType: "line", xField: "day", yField: "total", queryId: query.id }
-const document = { version: 2, title: "趋势", queries: [query], components: [chart] }
+const document = { version: 3, title: "趋势", queries: [query], components: [chart] }
 
 test("a live response carries a reusable SQL definition without rows or a separate executable command", () => {
     const draft = { kind: "draft", presentation: "live", mode: "create", document }

@@ -23,7 +23,7 @@ export default async function workspaceIncrement(page, origin) {
     } })
     assert.ok(metadata.ok())
     const initial = await post("/api/workspaces", {
-        version: 2, title: "用户列表",
+        version: 3, title: "用户列表",
         queries: [{
             id: "users",
             datasourceId: source.id,
@@ -93,7 +93,14 @@ export default async function workspaceIncrement(page, origin) {
     assert.equal(await editor.inputValue(), answer)
     assert.equal(writes.length, 0)
     const request = page.waitForRequest(origin + "/api/assistant/turns")
-    const result = await save("发送")
+    const confirmEdit = async () => {
+        const before = writes.length
+        await button("发送").click()
+        await page.getByRole("dialog", { name: "确认工作台变更" }).waitFor()
+        assert.equal(writes.length, before)
+        return save("确认并保存")
+    }
+    const result = await confirmEdit()
     const continuation = (await request).postDataJSON().continuation
     assert.ok(continuation.objectRef && continuation.choicesRef)
     assert.equal(continuation.optionIndex, 0)
@@ -136,17 +143,19 @@ export default async function workspaceIncrement(page, origin) {
 
     const dialog = page.getByRole("dialog", { name: "调整布局" })
     await button("调整布局").click()
-    await dialog.getByLabel("累计充值金额宽度").selectOption("third")
+    await dialog.getByLabel("累计充值金额权重").fill("3")
     await dialog.getByRole("button", { name: "取消" }).click()
     assert.equal(writes.length, 3)
     await button("调整布局").click()
-    assert.equal(await dialog.getByLabel("累计充值金额宽度").inputValue(), "half")
-    await dialog.getByLabel("累计充值金额宽度").selectOption("twoThirds")
-    await dialog.getByLabel("充值笔数宽度").selectOption("third")
+    assert.equal(await dialog.getByLabel("累计充值金额权重").inputValue(), "1")
+    await dialog.getByLabel("累计充值金额权重").fill("2")
+    await dialog.getByLabel("充值笔数权重").fill("1")
     await button("上移充值笔数").press("Enter")
     const arranged = await save("应用布局", true)
     await dialog.waitFor({ state: "hidden" })
-    assert.deepEqual(arranged.document.components.map((x) => x.id), ["payments", "amount", "trend", "people"])
+    const order = node => node.type === "component" ? [node.componentId] : node.children.flatMap(order)
+    assert.deepEqual(order(arranged.document.layout), ["payments", "amount", "trend", "people"])
+    assert.deepEqual(arranged.document.components, result.document.components)
     assert.deepEqual(arranged.document.queries, result.document.queries)
     assert.equal(writes.length, 4)
     await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "调整布局", null, { timeout: 4000 })
@@ -163,7 +172,7 @@ export default async function workspaceIncrement(page, origin) {
     assert.equal(historyResult.request().postDataJSON().targetRevision, arranged.revision)
     await history.getByRole("region", { name: "充值笔数" }).getByText("5", { exact: true }).waitFor()
     await history.getByRole("tab", { name: "修改详情" }).click()
-    await history.getByText(/宽度改为三分之一/).first().waitFor()
+    await history.getByText(/权重|布局/).first().waitFor()
     await page.keyboard.press("Escape")
     await history.waitFor({ state: "hidden" })
     await page.setViewportSize({ width: 375, height: 740 })
@@ -178,7 +187,7 @@ export default async function workspaceIncrement(page, origin) {
     await page.setViewportSize({ width: 1440, height: 900 })
     await button("展开 AI").click()
     await editor.fill("同一个趋势再放个柱状图")
-    const more = await save("发送")
+    const more = await confirmEdit()
     const original = arranged.document.components.find((item) => item.id === "trend")
     const added = more.document.components.find((item) => item.chartType === "bar")
     assert.equal(added.queryId, original.queryId)
@@ -197,7 +206,7 @@ export default async function workspaceIncrement(page, origin) {
     await checkCharts()
     await button("展开 AI").click()
     await editor.fill("统计里面的字段使用中文")
-    const labeled = await save("发送")
+    const labeled = await confirmEdit()
     assert.deepEqual(labeled.document.queries, more.document.queries)
     assert.deepEqual(labeled.document.components.map(({ fieldLabels: _labels, ...item }) => item), more.document.components)
     assert.equal(labeled.document.components.filter((item) => item.fieldLabels).length, 4)
@@ -224,12 +233,15 @@ export default async function workspaceIncrement(page, origin) {
     await checkLabels()
     await table.getByText("member-only-101", { exact: true }).waitFor()
     await button("展开 AI").click()
-    await checkEditDialogue(restored, async (message, kind) => {
+    await checkEditDialogue(restored, async (message, kind, needsReview) => {
         const response = page.waitForResponse(origin + "/api/assistant/turns")
         await editor.fill(message)
         if (kind === "draft") {
-            const saved = await save("发送")
+            const before = writes.length
+            const saved = await (needsReview ? confirmEdit() : save("发送"))
             const answer = await (await response).json()
+            assert.equal(!!answer.feedback?.reviewEdit, needsReview)
+            assert.equal(writes.length, before + 1)
             return { block: answer.blocks.find((item) => item.kind === "draft")?.kind, saved }
         }
         await button("发送").click()

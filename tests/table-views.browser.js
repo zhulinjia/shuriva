@@ -10,7 +10,7 @@ export default async function tableViews(page, origin) {
     const saved = await page.request.post(endpoint, {
         headers,
         data: {
-            version: 2, title: "视图验收",
+            version: 3, title: "视图验收",
             queries: [{
                 id: "records",
                 datasourceId: source.id,

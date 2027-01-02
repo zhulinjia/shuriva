@@ -6,6 +6,7 @@ import Database from "better-sqlite3"
 import { randomUUID } from "node:crypto"
 import { createApplication } from "../dist-server/server/application.js"
 import { createStorage } from "../dist-server/server/storage.js"
+import { ApiSnapshots, prepareEmpty } from "../dist-server/server/datasources/api/snapshot.js"
 import { workspaceDocumentSchema } from "../dist-server/shared/schemas/workspace.js"
 
 async function grantRead(sources, id) {
@@ -54,11 +55,21 @@ try {
             })
             await grantRead(app.sources, id)
             const saved = await workspaces.create(workspaceDocumentSchema.parse({
-                version: 2, title: "Orders",
+                version: 3, title: "Orders",
                 queries: [{ id: "orders", datasourceId: id, operation: { id: "data.query", version: 2 }, table: "orders", fields: ["id"], sql: "SELECT id FROM orders" }],
                 components: [{ type: "count", id: "counter", title: "Total", queryId: "orders" }],
             }))
             assert.deepEqual(await workspaces.query(saved.id, saved.revision, "counter"), [{ count: 2 }])
+            const snapshots = new ApiSnapshots(storage)
+            try {
+                const fields = [{ key: "id", type: "string", path: ["id"] }]
+                const query = { sql: "SELECT c0 AS id FROM records", parameters: [] }
+                const empty = await prepareEmpty(fields, query)
+                const snapshot = snapshots.create(fields)
+                assert.deepEqual(empty.columns.map(column => column.name), ["id"])
+                await snapshot.append(0, [{ id: "001" }])
+                assert.deepEqual(await snapshot.execute(query), [{ id: "001" }])
+            } finally { await snapshots.close() }
             await verifyWrite(app, directory)
             console.log("Compiled server imported a CSV, counted both records and verified an approved temporary SQLite update.")
         } finally {

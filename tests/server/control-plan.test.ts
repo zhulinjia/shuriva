@@ -7,7 +7,7 @@ import { defaultAssistantLimits } from "../../server/ai/assistant-limits.js"
 import { redactFilters, restoreFilters } from "../../server/ai/workspace-filter-values.js"
 import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { assertClarification, assertDraft, assistantInput, fixturePrepareRead, fixtureSchema, readProposal, scriptedReads, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, assistantInput, fixturePrepareRead, fixtureSchema, readProposal, scriptedDraft, scriptedReads, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const sourceId = randomUUID()
 const target = { sourceId, tableName: "orders" }
@@ -19,20 +19,19 @@ const columns = [
 const fields = columns.map(c => c.name)
 const table = { id: "orders", type: "table", queryId: "q", title: "订单" }
 const query = { id: "q", datasourceId: sourceId, sql: `SELECT ${fields.join(", ")} FROM orders` }
-const base = { version: 2, title: "订单管理", queries: [{ ...query, operation: queryOperation, table: "orders", fields }] }
+const base = { version: 3, title: "订单管理", queries: [{ ...query, operation: queryOperation, table: "orders", fields }] }
 const instruction = "创建一个订单管理工作台，可以搜索订单号，按订单状态筛选。"
 const describe = toolCall("describe_dataset", target)
 
-function create(controls: object[], extra?: object, live = false) {
-    return toolCall("propose_workspace", { mode: "create", ...(live && { presentation: "live" }), candidate: {
-        ...base, queries: [query], components: [{ ...table, controls, ...extra }],
+function create(controls: object[], extra?: object) {
+    return toolCall("propose_workspace", {create:{ title:base.title, queries: [query], components: [{ ...table, controls, ...extra }],
     } })
 }
 
 function edit(controls: object[]) {
-    return toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: {
+    return toolCall("propose_workspace", {
         operations: [{ type: "component.update", componentId: "orders", changes: { controls } }],
-    } })
+    })
 }
 
 async function turn(step: object, current?: WorkspaceDocument, message = instruction, approve = false, repairs: number | null = null) {
@@ -44,10 +43,6 @@ async function turn(step: object, current?: WorkspaceDocument, message = instruc
         prepareRead: fixturePrepareRead,
         describe: async () => fixtureSchema({ tables: [{ name: "orders", columns }], warnings: [] }),
     }, () => ({
-        async planEdit(context) {
-            contexts.push(JSON.stringify(context))
-            return toolCall("plan_workspace", { actions: [{ kind: "update", targetId: "orders", aspect: "controls" }] })
-        },
         async request(context) {
             contexts.push(JSON.stringify(context))
             return steps.shift() ?? step
@@ -174,8 +169,7 @@ test("create, incremental edit and direct query resolve the same verified column
         { field: "token", operator: "eq" }, { field: "received", operator: "range" },
     ]
     const current = workspaceDocumentSchema.parse({ ...base, components: [table] })
-    const live = create(controls, undefined, true)
-    for (const response of [await turn(create(controls)), await turn(edit(controls), current, "增加编号、订单号、状态、标识和时间筛选"), await turn(live)]) {
+    for (const response of [await turn(create(controls)), await turn(edit(controls), current, "增加编号、订单号、状态、标识和时间筛选")]) {
         const bound = local(assertDraft(response))
         assert.equal(new Set(bound.map(c => c.id)).size, controls.length)
         assert.deepEqual(bound.map(c => [c.field, c.valueType, c.operator]), [
@@ -219,7 +213,7 @@ test("same SQL and query id on a different source never reuse control types, ide
     ] }] })
     const steps = [toolCall("describe_workspace", {}), describe,
         toolCall("describe_dataset", { ...target, sourceId: other }),
-        toolCall("propose_workspace", { mode: "replace", candidate: { ...base,
+        toolCall("propose_workspace", { replace: { title:base.title,
             queries: [{ id: before.id, datasourceId: other, sql: before.sql }], components: [{ ...table, controls }] } })]
     const assistant = new WorkspaceAssistant({
         getPublic: id => ({ id, name: table.id, engine: "sqlite" }),
@@ -238,7 +232,10 @@ test("same SQL and query id on a different source never reuse control types, ide
 })
 
 test("only omitted local IDs are allocated, while explicit invalid IDs need correction", async () => {
-    const controls = [{ field: "order_no", operator: "eq", valueType: "text" }, { field: "stage", operator: "eq", id: "filter0" }]
+    const controls = [{ field: "order_no", operator: "eq" }, { field: "stage", operator: "eq", id: "filter0" }]
+    for (const key of ["controls", "pageFilters"]) {
+        assertClarification(await turn(create([], { [key]: [{ ...controls[0], valueType: "integer" }] })))
+    }
     const bound = local(assertDraft(await turn(create(controls))))
     assert.equal(bound[0]?.id, "filter1")
     assert.equal(bound[0]?.valueType, "integer")
@@ -248,6 +245,28 @@ test("only omitted local IDs are allocated, while explicit invalid IDs need corr
     }
     const invalid = await turn(create([{ field: "id", operator: "eq" }], { pageFilters: [{ id: 0, field: "stage", operator: "eq" }] }))
     assert.ok(!invalid.some(block => block.kind === "draft"))
+})
+
+test("a workspace description can re-submit stored controls without supplying types or duplicate page definitions", async () => {
+    const shared = { id: "common", label: "检索", field: "stage", operator: "eq", valueType: "text", defaultValue: "private-stage" }
+    const localInput = { id: "search", label: "编号", field: "id", operator: "contains", valueType: "text" }
+    const saved = workspaceDocumentSchema.parse({ ...base, components: [
+        { ...table, pageFilters: [shared], controls: [localInput] },
+        { ...table, id: "second", pageFilters: [{ ...shared, field: "id" }] },
+    ] })
+    const result = await scriptedDraft({
+        getPublic: () => ({ id: sourceId, name: "orders", engine: "postgresql" }),
+        isScopeCurrent: () => true,
+        prepareRead: fixturePrepareRead,
+        describe: async () => fixtureSchema({ tables: [{ name: "orders", columns }], warnings: [] }),
+    }, { instruction: "只把标题改为调整标题", current: saved, datasourceIds: [sourceId] }, "replace", raw => {
+        const visible = raw as { components: object[] }
+        assert.doesNotMatch(JSON.stringify(visible), /private-stage|valueType/)
+        assert.partialDeepStrictEqual(visible.components[1], { pageFilters: [{ ref: "common", field: "id" }] })
+        return { ...visible, title: "调整标题", queries: [{ id: query.id }] }
+    })
+    assert.deepEqual(result.components, saved.components)
+    assert.equal(result.title, "调整标题")
 })
 
 test("renaming an existing input retains its protected default unless removal is explicit", async () => {

@@ -1,5 +1,7 @@
 import { readableField } from "../fixtures/native-query.js"
-import { assertClarification, assertDraft, fixturePrepareRead, scriptedTurn, assistantInput, scriptedDraft, turnOptions, toolCall } from "../fixtures/assistant-input.js"
+import {
+    assertClarification, assertDraft, fixturePrepareRead, scriptedTurn, assistantInput, scriptedDraft, turnOptions,
+    toolCall, unavailableExplanation, proposalDocument, } from "../fixtures/assistant-input.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -24,7 +26,7 @@ const sources = {
     prepareRead: fixturePrepareRead,
 }
 const original = workspaceDocumentSchema.parse({
-    version: 2,
+    version: 3,
     title: "Overview",
     queries: [{
         id: "orders",
@@ -49,7 +51,7 @@ const inspect = toolCall("describe_dataset", { sourceId: id, tableName: "orders"
 const input = { current: original, datasourceIds: [id], instruction: "Only change the title to Sales." }
 
 async function submitRead(task: Parameters<typeof assistantInput>[0], proposal: object, mode = "operations", initial: object[] = [inspect]) {
-    const submit = toolCall("propose_workspace", { mode, presentation: "live", candidate: proposal })
+    const submit = toolCall("propose_workspace", mode === "operations" ? proposal : { [mode]: proposalDocument(proposal) })
     const steps = [...initial, submit]
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(context) {
@@ -67,9 +69,9 @@ function edit(instruction: string, output: unknown, targetComponentId?: string) 
 
 test("table appearance edits reuse an authorized workspace, merge by output field and never change read semantics", async () => {
     const columns = [{ field: "status", label: "订单状态", pin: "left" }, { field: "id", label: "编号" }]
-    const operation = { type: "table.columns", componentId: "list", columns }
+    const operation = { type: "component.update", componentId: "list", changes: { columns } }
     const inspect = toolCall("describe_workspace", {})
-    const submit = toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: { operations: [operation] } })
+    const submit = toolCall("propose_workspace", { operations: [operation] })
     const steps = [inspect, toolCall("list_workspace_capabilities", { category: "component" }), inspect, submit]
     const sent: string[] = []
     const assistant = new WorkspaceAssistant(sources, () => ({
@@ -86,7 +88,7 @@ test("table appearance edits reuse an authorized workspace, merge by output fiel
     assert.deepEqual(draft.document.queries, original.queries)
     assert.deepEqual(draft.document.components, [{ ...original.components[0], columns }, original.components[1]])
     const renamed = await scriptedDraft(sources, { ...input, instruction: "状态改名为进度", current: draft.document }, "operations",
-        () => ({ operations: [{ ...operation, columns: [{ field: "status", label: "进度" }] }] }))
+        () => ({ operations: [{ ...operation, changes: { columns: [{ field: "status", label: "进度" }] } }] }))
     assert.deepEqual(renamed.components[0], { ...original.components[0], columns: [{ ...columns[0], label: "进度" }, columns[1]] })
     assert.deepEqual(renamed.queries, original.queries)
     assert.equal("columns" in original.components[0]!, false)
@@ -95,7 +97,7 @@ test("table appearance edits reuse an authorized workspace, merge by output fiel
         { columns: [{ field: "unknown", label: "名称" }] }, { columns: [{ field: "status", format: "html" }] },
         { columns: [{ field: "status", format: "badge", style: "color:red" }] }, { columns: [{ field: "id" }] },
         { queryId: "orders" }, { filters: [] },
-    ]) assertClarification(await edit("修改表格显示", { operations: [{ ...operation, ...change }] }))
+    ]) assertClarification(await edit("修改表格显示", { operations: [{ ...operation, ...("columns" in change ? { changes: change } : change) }] }))
     const combined = assertDraft(await edit("修改表格显示", { operations: [operation, replaceQuery] }))
     assert.equal(combined.queries[0]?.sql, read.sql)
     assert.deepEqual(combined.queries[0]?.parameters, read.parameters)
@@ -122,7 +124,7 @@ test("a live SQL rewrite adds only the verified output and its submitted display
     assert.deepEqual(current.queries[0]!.fields, ["id"])
 })
 
-test("table.columns never appends a physical field or modifies an existing SQL scope", () => {
+test("a columns patch never appends a physical field or modifies an existing SQL scope", () => {
     const current = structuredClone(original)
     const query = current.queries[0]!
     query.fields = ["id"]
@@ -130,7 +132,7 @@ test("table.columns never appends a physical field or modifies an existing SQL s
     const before = structuredClone(current)
     const columns = [{ field: "status", label: "状态" }]
     for (const appendFields of [["status"], ["id"], ["absent"], ["status", "status"]]) {
-        assert.equal(prepareWorkspaceEdit(current, { operations: [{ type: "table.columns", componentId: "list", appendFields, columns }] }), undefined)
+        assert.equal(prepareWorkspaceEdit(current, { operations: [{ type: "component.update", componentId: "list", changes: { appendFields, columns } }] }), undefined)
     }
     assert.deepEqual(current, before)
 })
@@ -146,7 +148,7 @@ test("title edits enforce operation shape and component scope without interpreti
     assertClarification(await edit(title, { operations: [{ type: "workspace.remove" }] }))
     const expected = structuredClone(original)
     expected.components[0]!.title = "销售清单"
-    const renameComponent = (componentId: string) => ({ operations: [{ type: "component.rename", componentId, title: "销售清单" }] })
+    const renameComponent = (componentId: string) => ({ operations: [{ type: "component.update", componentId, changes: { title: "销售清单" } }] })
     assert.deepEqual(assertDraft(await edit("把列表标题改为销售清单", renameComponent("list"))), expected)
     assertClarification(await edit("把列表标题改为销售清单", renameComponent("total"), "total"))
     const submitted = { title: "订单", filters: [filter] }
@@ -173,7 +175,7 @@ test("a model can submit one or both title edits or explicitly ask without gener
         ["把计数卡标题改为销售总数", "total", "销售总数"],
         ["把工作台中订单明细的标题改为销售明细", "list", "销售明细"],
     ] as const) {
-        const operations = [{ type: "component.rename", componentId, title }]
+        const operations = [{ type: "component.update", componentId, changes: { title } }]
         const expected = structuredClone(current)
         expected.components.find((component) => component.id === componentId)!.title = title
         assert.deepEqual(assertDraft(await run(instruction, { operations })), expected)
@@ -222,12 +224,13 @@ test("a selected table can edit its exclusive query, never a shared one or an ow
     assert.deepEqual(changed.queries[0]?.parameters, read.parameters)
     const run = (operations: object[]) => {
         const assistant = new WorkspaceAssistant({ ...sources, async prepareRead() { throw Error("Blocked query reached preflight") } }, () => ({
-            async request(context) {
+            async request(context, options) {
                 assert.doesNotMatch(JSON.stringify(context), /Overview|总数/)
+                if (options.finishMode === "explanation") return unavailableExplanation(context, options)
                 const { results } = context as { results: object[] }
                 if (!results.length) return toolCall("describe_workspace", {})
                 if (results.length === 1 && operations.includes(replaceQuery)) return inspect
-                return toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: { operations } })
+                return toolCall("propose_workspace", { operations })
             },
         }))
         return assistant.turn(assistantInput(task), turnOptions)
@@ -236,7 +239,7 @@ test("a selected table can edit its exclusive query, never a shared one or an ow
     assert.ok(shared?.kind === "question" && shared.text.includes("共享查询"), JSON.stringify(shared))
     const [page] = await run(rename.operations)
     assert.ok(page?.kind === "question" && page.text.includes("选中"))
-    const [sibling] = await run([{ type: "component.rename", componentId: "total", title: "另一组件" }])
+    const [sibling] = await run([{ type: "component.update", componentId: "total", changes: { title: "另一组件" } }])
     assert.ok(sibling?.kind === "question" && sibling.text.includes("选中"))
     assert.deepEqual(original.queries[0]?.parameters, { p0: "private-value" })
 })
@@ -251,7 +254,7 @@ test("chart, metric and row-detail targets keep protected fields, ownership and 
         const task = { ...input, current, targetComponentId, instruction: "把这块标题改为我的数据" }
         const edited = await scriptedDraft(sources, task, "operations", observation => {
             assert.doesNotMatch(JSON.stringify(observation), /Overview|列表|总数|rowFrom/)
-            return { operations: [{ type: "component.rename", componentId: targetComponentId, title: "我的数据" }] }
+            return { operations: [{ type: "component.update", componentId: targetComponentId, changes: { title: "我的数据" } }] }
         })
         assert.deepEqual(edited, { ...current, components: current.components.map(c =>
             c.id === targetComponentId ? { ...c, title: "我的数据" } : c) })
@@ -275,13 +278,8 @@ test("SQL replacement preserves the original until saved and rejects unknown col
 test("a complete native tool edit is terminal before a second proposal can override it", async (t) => {
     const events: string[] = []
     const calls = [rename, { operations: [replaceQuery] }]
-    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
-        const body = JSON.parse(String(init.body))
-        if (JSON.parse(body.messages[1].content).purpose === "edit_plan") {
-            return Response.json(chatToolReply({ delivery: { goal: "edit", requirements: [{ requirement: "修改工作台标题" }] },
-                actions: [{ kind: "workspace", aspect: "title" }] }, "plan_workspace"))
-        }
-        return Response.json(chatToolReply({ mode: "operations", candidate: calls.shift() }, "propose_workspace"))
+    t.mock.method(globalThis, "fetch", async () => {
+        return Response.json(chatToolReply(calls.shift(), "propose_workspace"))
     })
     const preset = AI_PROVIDER_PRESETS.openai
     const assistant = new WorkspaceAssistant(sources, () => new ConfiguredWorkspaceModel({
@@ -295,24 +293,16 @@ test("a complete native tool edit is terminal before a second proposal can overr
 })
 
 test("custom services choose an operation or inspect the authorized workspace before a complete edit", async (t) => {
-    const replies = [toolCall("propose_workspace", { mode: "operations", candidate: rename }),
+    const replies = [toolCall("propose_workspace", rename),
         toolCall("describe_workspace", {}), null]
     t.mock.method(globalThis, "fetch", async (_input: RequestInfo | URL, init?: RequestInit) => {
         const text = String(init?.body)
         assert.ok(text.includes("private-value"))
         const request = JSON.parse(text)
         assert.equal(request.tools[0].function.name, "assistant_step")
-        const { purpose, results, editPlan, components } = JSON.parse(request.messages[1].content)
-        const plan = { actions: [{ kind: "workspace", aspect: "title" }] }
-        if (purpose === "edit_plan") {
-            assert.ok(components.length && !("columns" in components[0]))
-            return Response.json(chatToolReply(toolCall("plan_workspace",
-                { ...plan, delivery: { goal: "edit", requirements: [{ requirement: "调整工作台" }] } }), "assistant_step"))
-        }
-        assert.deepEqual(editPlan, plan)
-        const reply = replies.shift() ?? toolCall("propose_workspace", {
-            mode: "replace", candidate: { ...results[0].data, title: "Sales", queries: [{ id: "orders" }] },
-        })
+        const { results, components } = JSON.parse(request.messages[1].content)
+        assert.ok(components.length && !("columns" in components[0]))
+        const reply = replies.shift() ?? toolCall("propose_workspace", { replace: proposalDocument({ ...results[0].data, title: "Sales", queries: [{ id: "orders" }] }) })
         return Response.json(chatToolReply(reply, "assistant_step"))
     })
     const assistant = new WorkspaceAssistant(sources, () => new ConfiguredWorkspaceModel({
@@ -320,7 +310,7 @@ test("custom services choose an operation or inspect the authorized workspace be
     }))
     for (let i = 0; i < 2; i++) {
         const blocks = await assistant.turn(assistantInput(input), turnOptions)
-        assert.deepEqual(blocks, [{ kind: "draft", mode: "edit", document: { ...original, title: "Sales" } }])
+        assert.deepEqual(blocks, [{ kind: "draft", mode: "edit", presentation:"live",document: { ...original, title: "Sales" } }])
     }
     assert.equal(replies.length, 0)
 })

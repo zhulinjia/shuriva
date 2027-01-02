@@ -17,7 +17,7 @@ const candidate: TransformCandidate = { componentId: "table", source: "opaque by
 const fixed = { ...candidate, source: "different opaque bytes" }
 const actor = { session: "session", assertCurrent() {} }
 const editor = { kind: "saved" as const, workspaceId: randomUUID(), revision: 1, localRevision: 1,
-    document: workspaceDocumentSchema.parse({ ...documentFor(randomUUID()), version: 2 }) }
+    document: workspaceDocumentSchema.parse({ ...documentFor(randomUUID()), version: 3 }) }
 const read = { scope: { kind: "saved" as const, baseline: { id: editor.workspaceId, revision: editor.revision } },
     documentKey: transformKey(editor.document) }
 const trial = { ...candidate, read: "a".repeat(43), confirmed: true as const }
@@ -183,7 +183,7 @@ test("real Community routes share trial authority, reject extra data and support
     const cookie = await login()
     const other = await login()
     const datasourceId = await createSource(cookie, "local", createSqliteFile("fixture", ["private record"]))
-    const document = workspaceDocumentSchema.parse({ ...documentFor(datasourceId), version: 2 })
+    const document = workspaceDocumentSchema.parse({ ...documentFor(datasourceId), version: 3 })
     const saved = new WorkspaceStore(storage).create(document)
     const headers = { ...WRITE_HEADERS, cookie, [TRANSFORM_HEADER]: TRANSFORM_PROTOCOL, [TRANSFORM_READ_HEADER]: "1" }
     const post = (path: string, payload: object, patch: Record<string, string> = {}) =>

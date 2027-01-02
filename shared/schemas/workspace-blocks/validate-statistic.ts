@@ -5,6 +5,7 @@ import type { WorkspaceQuery } from "../workspace-query.js"
 import { isAdditiveAggregate, WORKSPACE_QUERY_FILTER_LIMIT } from "../workspace-query.js"
 import { chartTypeIssue } from "./chart.js"
 import { statisticFields } from "./statistic-labels.js"
+import { bindingIssue } from "./validate-record.js"
 
 type Statistic = Extract<z.infer<typeof interactiveDocument>["components"][number], { type: "chart" | "metric" }>
 
@@ -20,11 +21,21 @@ export function validateStatistic(component: Statistic, query: WorkspaceQuery, p
         const issue = chartTypeIssue(component)
         if (issue) context.addIssue({ code: "custom", path: [...path, "chartType"], ...publicRule(issue) })
         const { series = [], splitBy, xField, yField } = component
-        const keys = [xField, yField, ...series.map((s) => s.field)]
-        if (new Set(keys).size !== keys.length || series.some((s) => !query.fields.includes(s.field))) {
-            context.addIssue({ code: "custom", path: [...path, "series"], ...publicRule("图表系列需要互不重复的查询输出。") })
+        const axisReason = "图表需要绑定查询输出中的两个不同字段。"
+        for (const axis of ["xField", "yField"] as const) {
+            if (!query.fields.includes(component[axis])) context.addIssue(bindingIssue([...path, axis], "output_field", axisReason))
         }
-        if (splitBy && (series.length || keys.includes(splitBy) || !query.fields.includes(splitBy) ||
+        if (xField === yField) context.addIssue(bindingIssue(path, "chart_fields", axisReason))
+        const keys = new Set([xField, yField])
+        for (const [index, { field }] of series.entries()) {
+            const missing = !query.fields.includes(field)
+            if (missing || keys.has(field)) {
+                context.addIssue(bindingIssue([...path, "series", index, "field"], missing ? "output_field" : "chart_fields",
+                    "图表系列需要互不重复的查询输出。"))
+            }
+            keys.add(field)
+        }
+        if (splitBy && (series.length || keys.has(splitBy) || !query.fields.includes(splitBy) ||
             !query.annotations?.dimensions?.includes(splitBy) || !(query.annotations?.dimensions.includes(xField) || query.timeAxis?.as === xField))) {
             context.addIssue({ code: "custom", path: [...path, "splitBy"], ...publicRule("系列拆分需要另一个已输出的分组维度，且只支持一个数值指标。") })
         }
@@ -42,10 +53,6 @@ export function validateStatistic(component: Statistic, query: WorkspaceQuery, p
         }
     }
     if (component.type === "metric" && !query.fields.includes(component.field)) {
-        context.addIssue({ code: "custom", path: [...path, "field"], message: `Metric field is not in its query: ${component.field}`, params: { publicReason: "指标字段必须是该查询的输出列。" } })
-    }
-    if (component.type === "chart" && (component.xField === component.yField ||
-        !query.fields.includes(component.xField) || !query.fields.includes(component.yField))) {
-        context.addIssue({ code: "custom", path, ...publicRule("图表需要绑定查询输出中的两个不同字段。") })
+        context.addIssue(bindingIssue([...path, "field"], "output_field", "指标字段必须是该查询的输出列。"))
     }
 }

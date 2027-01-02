@@ -1,12 +1,16 @@
 import { publicRule } from "../protocol-fields.js"
 import type { z } from "zod"
-import type { interactiveDocument } from "../workspace.js"
+import type { BindingKind, interactiveDocument } from "../workspace.js"
 import { hasRowIdentity, type WorkspaceQuery } from "../workspace-query.js"
 import { validRecordView } from "./record-view.js"
 
 type RecordBlock = Extract<z.infer<typeof interactiveDocument>["components"][number], { type: "table" | "detail" }>
 
 type Document = z.infer<typeof interactiveDocument>
+
+export function bindingIssue(path: (string | number)[], bindingKind: BindingKind, publicReason: string) {
+    return { code: "custom" as const, path, message: publicReason, params: { publicReason, bindingKind } }
+}
 
 function isInsertOnly(document: Document, component: Extract<RecordBlock, { type: "table" }>, query: WorkspaceQuery) {
     const ops = component.form?.operations
@@ -22,11 +26,16 @@ function isInsertOnly(document: Document, component: Extract<RecordBlock, { type
 export function validateRecordFields(document: Document, component: RecordBlock, query: WorkspaceQuery, path: (number | string)[], context: z.RefinementCtx) {
     if (component.type === "detail" && component.sections) {
         const seen = new Set<string>()
-        for (const { field } of component.sections.flatMap(section => section.fields)) {
-            if (seen.has(field) || !query.fields.includes(field)) {
-                context.addIssue({ code: "custom", path: [...path, "sections"], ...publicRule("详情字段必须唯一，且应与当前查询输出匹配。") })
+        const reason = "详情字段必须唯一，且应与当前查询输出匹配。"
+        for (const [sectionIndex, section] of component.sections.entries()) {
+            for (const [fieldIndex, { field }] of section.fields.entries()) {
+                if (!query.fields.includes(field)) {
+                    context.addIssue(bindingIssue([...path, "sections", sectionIndex, "fields", fieldIndex, "field"], "output_field", reason))
+                } else if (seen.has(field)) {
+                    context.addIssue({ code: "custom", path: [...path, "sections"], ...publicRule(reason) })
+                }
+                seen.add(field)
             }
-            seen.add(field)
         }
     }
     if (component.type === "table" && component.recordView && !validRecordView(component.recordView, query)) {

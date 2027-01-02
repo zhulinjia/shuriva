@@ -1,12 +1,15 @@
+import { layoutPatchSchema } from "../../../shared/schemas/workspace-blocks/layout.js"
 import { kpiSchema } from "../../../shared/schemas/workspace-blocks/statistics.js"
 import { z } from "zod"
-import { MAX_TASK_ITEMS, taskSubmissionSchema } from "../../../shared/schemas/task-progress.js"
+import { taskSubmissionSchema } from "../../../shared/schemas/task-progress.js"
 import { installedCountDisplaySchema } from "../../../shared/schemas/count-display.js"
 import { countSchema } from "../../../shared/schemas/workspace.js"
 
 export const connectionReplySchema = z.object({ ok: z.literal(true) }).strict()
 
 export const countEditSchema = countSchema.pick({ title: true, filters: true }).partial().extend({
+    layout: z.strictObject({ weight: layoutPatchSchema.shape.weight, basis: layoutPatchSchema.shape.basis,
+        height: layoutPatchSchema.shape.height }).refine(patch => Object.keys(patch).length > 0).optional().describe("仅改变当前计数卡的布局尺寸。"),
     kpi: kpiSchema.nullish(),
     period: countSchema.shape.period.nullable(),
     display: installedCountDisplaySchema.nullable().optional().describe("指定展示类型和属性，传 null 恢复普通计数展示。"),
@@ -74,33 +77,31 @@ export const structuredCallSchema = requiredCallSchema.omit({ args: true }).exte
 export const structuredStepSchema = structuredCallSchema.extend({
     kind: z.enum(["call", "finish"]), tool: tool.optional(), argsJson: argsJson.optional(), blocks: blocks.optional(), taskProgress,
 })
-const stepEnvelopeSchema = structuredStepSchema.omit({ argsJson: true }).extend({ args: args.optional() })
 
 // The structured adapter's optional-property budget includes nested fields.
-// Send empty arrays for absent prerequisites and text references on that wire.
+// Only require empty arrays where omission already means []. Dependencies
+// must remain optional: omission inherits them and [] explicitly clears them.
 const structuredText = textBlock.extend({ refs: textBlock.shape.refs.removeDefault() })
 const structuredExplanation = structuredText.extend({ kind: z.literal("explanation") })
+const structuredQuestion = questionBlock.extend({ options: questionBlock.shape.options.removeDefault() })
 const structuredBlocks = blocksOf(z.discriminatedUnion("kind", [
-    structuredText, evidenceBlock, questionBlock, draftBlock, structuredExplanation,
+    structuredText, evidenceBlock, structuredQuestion, draftBlock, structuredExplanation,
 ]))
 const structuredReply = blocksOf(z.discriminatedUnion("kind", [
-    structuredText, evidenceBlock, questionBlock, structuredExplanation,
+    structuredText, evidenceBlock, structuredQuestion, structuredExplanation,
 ]))
-const structuredProgress = taskSubmissionSchema.safeExtend({
-    items: z.array(taskSubmissionSchema.shape.items.element.required({ dependsOn: true })).min(1).max(MAX_TASK_ITEMS),
-}).optional()
 
-export function decisionEnvelope(structured: boolean, finish: "normal" | "summary" | "explanation" | undefined, canCall: boolean) {
+export function decisionEnvelope(structured: boolean, finish: "normal" | "summary" | "explanation" | undefined,
+    canCall: boolean, allowProgress = true) {
     if (finish === "explanation") return failureStepSchema
     if (!finish) return structured ? structuredCallSchema : requiredCallSchema
-    if (structured) {
-        const content = finish === "summary" ? structuredBlocks : structuredReply
-        return canCall
-            ? structuredStepSchema.extend({ blocks: content.optional(), taskProgress: structuredProgress })
-            : finishOnly.extend({ blocks: content, taskProgress: structuredProgress })
-    }
-    if (!canCall) {
-        return finish === "summary" ? finishOnly : replyOnly
-    }
-    return finish === "summary" ? stepEnvelopeSchema : stepEnvelopeSchema.extend({ blocks: replyBlocks.optional() })
+    const content = structured ? finish === "summary" ? structuredBlocks : structuredReply :
+        finish === "summary" ? blocks : replyBlocks
+    const progress = allowProgress ? { taskProgress } : {}
+    if (!canCall) return z.strictObject({ kind: z.literal("finish"), blocks: content, ...progress })
+    return z.strictObject({
+        kind: structuredStepSchema.shape.kind, tool: tool.optional(),
+        ...(structured ? { argsJson: argsJson.optional() } : { args: args.optional() }),
+        blocks: content.optional(), ...progress,
+    })
 }

@@ -72,7 +72,7 @@ test("field descriptions never rewrite typed conditions or grant capabilities", 
     function check(field: string, value: string | number, card = false) {
         const filters = [{ field, operator: "eq", value }]
         const doc = workspaceDocumentSchema.parse({
-            version: 2, title: "检查", queries: [nativeQuery(sourceId, "SELECT id, status, amount FROM records" + (card ? "" : " WHERE " + field + " = :value"),
+            version: 3, title: "检查", queries: [nativeQuery(sourceId, "SELECT id, status, amount FROM records" + (card ? "" : " WHERE " + field + " = :value"),
                 "records", ["id", "status", "amount"], card ? {} : { parameters: { value } })],
             components: [{ type: "count", id: "c", title: "计数", queryId: "q", filters: card ? filters : [] }],
         })
@@ -155,7 +155,7 @@ test("AI rejects restricted SQL, writes and draft filters before any database op
     const { bindings } = await prepare()
     const validate = (options: object) => {
         const base = documentFor(sourceId)
-        const document = workspaceDocumentSchema.parse({ ...base, version: 2, queries: [{ ...base.queries[0], sql: "SELECT id FROM records", fields: ["id"], ...options }] })
+        const document = workspaceDocumentSchema.parse({ ...base, version: 3, queries: [{ ...base.queries[0], sql: "SELECT id FROM records", fields: ["id"], ...options }] })
         validateWorkspaceBindings(document, bindings)
     }
     validate({})

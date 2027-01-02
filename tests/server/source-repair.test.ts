@@ -116,7 +116,7 @@ test("API impact reads the declared binding locally and never offers a database 
     const { id, revisions } = await save()
     const document = documentFor(id)
     const saved = new WorkspaceStore(storage).create(workspaceDocumentSchema.parse({
-        ...document, queries: [{ ...document.queries[0], sql: undefined, identity: undefined, table: "directory", fields: ["name"], api: { revision: revisions.directory } }],
+        ...document, queries: [{ ...document.queries[0], sql: "SELECT name FROM directory", identity: undefined, table: "directory", fields: ["name"], api: { revision: revisions.directory } }],
     }))
     const root = "/api/datasources/" + id
     const impact = await app.inject({ url: root + "/impact", headers })

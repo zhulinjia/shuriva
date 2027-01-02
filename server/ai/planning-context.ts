@@ -3,7 +3,6 @@ import type { AssistantTurn } from "../../shared/schemas/assistant-turn.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { planningCapabilities } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { canInspect, containingSubview } from "../../shared/workspace-subviews.js"
-import { publicPanel } from "./candidate-editor.js"
 import { publicRecordView } from "./table-presentation.js"
 import { publicAnalysis } from "./chart-config.js"
 import { publicChartTime, publicPeriod, publicTimeCaptions } from "./time-projection.js"
@@ -30,13 +29,13 @@ export function planningContext(visible: WorkspaceDocument, editor?: AssistantTu
         capabilities: planningCapabilities(roots, visible),
         ...(fields ? { fields } : { fieldsUnavailable: "字段目录过大，未在此列出。请按 queryId 调用 describe_workspace 核对目标字段。" }),
         actionBindings: visible.actions?.map(({ id, operation, trigger }) => ({
-            actionId: id, targetId: trigger.componentId, operation,
+            actionId: id, componentId: trigger.componentId, operation,
         })),
         components: roots.map((item) => ({
             id: item.id, type: item.type, title: item.title, ...(item.type === "chart" && { chartType: item.chartType }),
             ...(item.type === "table" && item.recordView && { recordView: publicRecordView(item.recordView) }),
             ...(item.type === "detail" && item.rowFrom && { rowDetailOf: item.rowFrom.componentId }),
-            ...publicPanel(item),
+            ...(item.layout?.hidden && { hidden: true }),
             ...(item.type !== "placeholder" && item.period && { period: publicPeriod(item.period) }),
             ...(item.type === "chart" && item.time && { time: publicChartTime(item.time) }),
             ...(item.type === "chart" && item.splitBy && { splitBy: item.splitBy }),

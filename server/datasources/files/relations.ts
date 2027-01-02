@@ -25,7 +25,7 @@ function validateKeys(db: Database.Database, relation: FileRelationMapping, sche
         const right = to.get(mapping.to)
         if (left === undefined || right === undefined) throw new ServiceError("invalid_input", "关联字段不存在，请核对导入表头。")
         if (!left || !right) throw new ServiceError("invalid_input", "关联字段尚无可确定类型的值，请填入编号后重试。")
-        if ((left === "TEXT") !== (right === "TEXT")) {
+        if (left !== right && ![left, right].every(type => type === "INTEGER" || type === "REAL")) {
             throw new ServiceError("invalid_input", "关联字段类型不一致，请统一两端编号的格式后重试。")
         }
     }

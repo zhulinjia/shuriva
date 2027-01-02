@@ -49,7 +49,8 @@ async function dispatch(transport: ApiTransport, datasourceId: string, plan: Api
 
 // Only application assembly supplies this capability to the approval workflow.
 // Keep the wire request, credentials and protocol-specific response handling private.
-export function createApiWriter(store: ApiStore, transport: ApiTransport, storage: Pick<Storage, "fingerprint">) {
+export function createApiWriter(store: ApiStore, transport: ApiTransport, storage: Pick<Storage, "fingerprint">,
+    invalidate?: (id: string) => void) {
     const hash = apiActionHash(storage)
     return (binding: ApiActionBinding, inputs: ApiValues, proof?: string) => {
         const plan = planApiWrite(store, binding, inputs)
@@ -59,7 +60,8 @@ export function createApiWriter(store: ApiStore, transport: ApiTransport, storag
         return {
             targetHash, approval,
             review: { sourceName: source.name, operationName: op.name, method: op.root ? "Mutation" : op.method, target, values },
-            dispatch: (id: string) => dispatch(transport, binding.datasourceId, plan, id),
+            dispatch: (id: string) => dispatch(transport, binding.datasourceId, plan, id)
+                .finally(() => invalidate?.(binding.datasourceId)),
         }
     }
 }

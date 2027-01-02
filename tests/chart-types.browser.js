@@ -49,10 +49,12 @@ export default async function chartTypes(page, origin) {
         heatmap: { ...split, title: "热力图" },
     }
     const components = Object.entries(plots).map(([chartType, props]) => ({
-        id: chartType, type: "chart", chartType, layout: { width: "half" }, ...props,
+        id: chartType, type: "chart", chartType, ...props,
     }))
     components.push({ ...components.find((item) => item.id === "pie"), id: "partial", queryId: "limited", title: "范围不完整" })
-    const initial = { version: 2, title: "支付图表", queries, components }
+    const initial = { version: 3, title: "支付图表", queries, components,
+        layout: { id: "root", type: "container", direction: "horizontal", wrap: true,
+            children: components.map(item => ({ type: "component", componentId: item.id, basis: 480 })) } }
     const saved = await post("/api/workspaces", initial)
     const workspace = origin + "/api/workspaces/" + saved.id
     for (const [id, invalid] of [

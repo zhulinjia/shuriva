@@ -1,6 +1,7 @@
 import { readableField } from "./native-query.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import type { GenerationSources } from "../../server/ai/generation-sources.js"
+import { aiFailure } from "../../server/ai/failure.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { randomUUID } from "node:crypto"
 import assert from "node:assert/strict"
@@ -20,12 +21,27 @@ export function assistantInput(
 }
 export const turnOptions = { session: "test-session", assertCurrent() {} }
 
+// Exercise the local diagnostic when a dedicated failure explanation is unavailable.
+// A scoped proposal must never silently become a second unrestricted workspace request.
+export async function unavailableExplanation(context: unknown, options: { finishMode?: string; tools: object }): Promise<never> {
+    assert.equal(options.finishMode, "explanation")
+    assert.partialDeepStrictEqual(context, { purpose: "explain_failure" })
+    assert.deepEqual(Object.keys(options.tools), [])
+    assert.doesNotMatch(JSON.stringify(context), /private-|SELECT |"results":|"queries":/)
+    throw aiFailure("ai_provider_unavailable")
+}
+
 export function assertClarification(blocks: AssistantBlock[]) {
     assert.equal(blocks.length, 1)
     const [question] = blocks
     assert.ok(question?.kind === "question" && (question.options.length ? question.choicesRef : !question.choicesRef) && question.text.trim())
     assert.doesNotMatch(question.text, /ai_invalid_|ai_query_|ai_tool_/)
     return question
+}
+
+export function proposalDocument<T extends object>(document: T) {
+    const { version: _version, ...input } = document as T & { version?: number }
+    return input
 }
 
 export function toolCall(tool: string, args: object) {
@@ -45,13 +61,17 @@ export async function scriptedTurn(
     tableName?: string,
 ) {
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async request(context) {
+        async request(context, options) {
+            if (options.finishMode === "explanation") return unavailableExplanation(context, options)
             const { results } = context as MockContext
             if (!results.length && task.current) return toolCall("describe_workspace", {})
             if (!results.length && tableName) return toolCall("describe_dataset", { sourceId: task.datasourceIds[0], tableName })
             const last = results.at(-1)
             if (last?.tool === "propose_workspace") return finishDraft(last.ref)
-            return toolCall("propose_workspace", { mode, candidate: output(last?.data) })
+            const content = output(last?.data)
+            if (mode === "operations") return toolCall("propose_workspace", content as object)
+            if (mode === "count") return toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: task.targetComponentId, changes: content }] })
+            return toolCall("propose_workspace", { [mode]: proposalDocument(content as object) })
         },
     }))
     return assistant.turn(assistantInput(task), turnOptions)
@@ -64,7 +84,7 @@ export async function scriptedDraft(...params: Parameters<typeof scriptedTurn>) 
 export function assertDraft(blocks: AssistantBlock[]) {
     const draft = blocks.find((block) => block.kind === "draft")
     assert.ok(draft, "Expected a validated draft")
-    assert.equal(draft.document.version, 2)
+    assert.equal(draft.document.version, 3)
     return draft.document
 }
 
@@ -85,7 +105,6 @@ export const fixturePrepareRead: NonNullable<GenerationSources["prepareRead"]> =
 
 // Deliberately scripted provider and metadata double. Real prepares are covered by assistant-native-read.
 export function scriptedReads(datasourceId: string, steps: object[], options: {
-    actions?: object[]
     engine?: "mysql" | "postgresql" | "sqlite"
     reject?: (query: WorkspaceDocument["queries"][number]) => void
 } = {}) {
@@ -109,7 +128,6 @@ export function scriptedReads(datasourceId: string, steps: object[], options: {
             return fixturePrepareRead(query)
         },
     }, () => ({
-        ...(options.actions && { planEdit: async () => toolCall("plan_workspace", { actions: options.actions }) }),
         async request(context, tools) {
             requests.push(context)
             contracts.push(Object.keys(tools.tools))
@@ -124,7 +142,7 @@ export function scriptedReads(datasourceId: string, steps: object[], options: {
 }
 
 export function readProposal(datasourceId: string, sql: string, components: object[], options: object = {}) {
-    return toolCall("propose_workspace", { mode: "create", candidate: {
-        version: 2, title: "分析", queries: [{ id: "q", datasourceId, sql, ...options }], components,
+    return toolCall("propose_workspace", { create: {
+        title: "分析", queries: [{ id: "q", datasourceId, sql, ...options }], components,
     } })
 }

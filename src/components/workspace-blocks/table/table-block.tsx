@@ -1,4 +1,4 @@
-import { recordLayoutFields, recordVisibleFields } from "@shared/schemas/workspace-blocks/record-view"
+import { recordPresentation } from "@shared/schemas/workspace-blocks/record-view"
 import { lazy, Suspense } from "react"
 import { recordPage } from "../records/record-page"
 import { useMemo, useRef, useState, type ReactNode } from "react"
@@ -7,7 +7,7 @@ import { Sheet, SheetClose, SheetContent, SheetHeader, SheetTitle } from "@/comp
 import type { WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
 import { WorkspaceFilterControls } from "../shared/filter-controls"
-import { tableControlLabels } from "../shared/control-values"
+import { fieldLabels, outputFilterOptions, tableControlLabels } from "../shared/control-values"
 import { CloseOnEdit } from "../shared/edit-target"
 import { TableQueryContent, type TableResult } from "./table-query-content"
 import { WorkspaceComponentTitle, WorkspaceQueryDescription, WorkspaceReadError } from "../shared/query-content"
@@ -36,7 +36,7 @@ export type TableBlockProps = QueryBlockProps<"table"> & {
     result: TableResult
     displayed: WorkspaceRuntimeParams
     state: ReturnType<typeof useTableState>
-    pagination: { total?: number; totalFailed: boolean; onRetryTotal: () => void; failed: boolean }
+    pagination?: { total?: number; totalFailed?: boolean; onRetryTotal?: () => void; failed: boolean; loaded?: number; continuous?: number }
     detail?: Detail
     relatedRows?: RelatedRows
     parent?: WorkspaceRuntimeParams["parent"]
@@ -93,24 +93,27 @@ function useTablePresentation(props: TableBlockProps) {
     const history = !!result.history
     const decisions = component.transforms?.length ? tableDecisions(component, result) : rawPage
     const copyReady = !history && result.status === "ready" && !result.pending && !result.retained
-    const custom = recordView?.kind === "cards" || recordView?.kind === "list"
-    const displayedColumns = useMemo(() => {
-        if (!custom) return layout.visible
+    // Resolve against the user's current columns. Switching back restores the independent table layout.
+    const { displayedColumns, fullPage, allowPageOrder, allowRowEdit } = useMemo(() => {
         const byField = new Map(layout.visible.map(column => [column.field, column]))
-        return recordVisibleFields(recordView, [...byField.keys()]).map(field => byField.get(field)!)
-    }, [custom, recordView, layout.visible])
+        const page = recordPresentation(recordView, [...byField.keys()])
+        return { ...page, displayedColumns: recordView ? page.fields.map(field => byField.get(field)!) : layout.visible }
+    }, [recordView, layout.visible])
     // Raw values behind display scripts never prefill an editor or an export.
     const visibleFields = displayedColumns.filter(column => !decisions.has(column.field)).map(column => column.field)
     // Subsets and collapsed branches must never submit a hidden selection or export unrelated rows.
-    const fullPage = !recordView || (["list", "cards", "timeline", "kanban"].includes(recordView.kind) &&
-        recordLayoutFields(recordView).every(field => displayedColumns.some(c => c.field === field)))
-    const allowPageOrder = !recordView || recordView.kind !== "kanban"
     const selection = usePageSelection({
         columns: displayedColumns, fields: query.fields, rows: result.rows, decisions,
     }, copyReady && fullPage, allowPageOrder, fullPage ? props.selectionScope : undefined)
-    const orderedPage = fullPage && allowPageOrder
-    return { asTable, setAsTable, recordView, pageKey, keepViewport, layout, history, decisions,
-        copyReady, fullPage, selection, orderedPage, displayedColumns, visibleFields, custom }
+    const openFilter = useRef<(field: string) => void>(null)
+    const hints = outputFilterOptions(query, result.filterOptions)
+    const search = {
+        fields: displayedColumns.map(c => c.field).filter(field => !result.disabledFields?.filter.includes(field)),
+        columns: layout.columns.map(c => ({ ...c, filter: hints.get(c.field), labels: fieldLabels(c.field, rows, decisions) })),
+        fixedCount: state.applied, value: state.options, onChange: state.apply, openFilter,
+    }
+    return { asTable, setAsTable, recordView, pageKey, keepViewport, layout, history, decisions, search,
+        copyReady, fullPage, selection, orderedPage: allowPageOrder, displayedColumns, visibleFields, allowRowEdit }
 }
 
 function useRowDetail({ detail, displayed, result }: TableBlockProps, orderedPage: boolean) {
@@ -202,6 +205,8 @@ function TablePage({ block, presentation, button, editRow, onDetail }: {
             ) : (
                 <WorkspaceTable
                     fields={query.fields}
+                    scripts={result.columnScripts}
+                    search={presentation.search}
                     disabledSorts={result.disabledFields?.sort}
                     columns={component.columns}
                     layout={layout}
@@ -217,8 +222,8 @@ function TablePage({ block, presentation, button, editRow, onDetail }: {
                     pageKey={presentation.pageKey}
                     copyReady={copyReady}
                     orderBy={orderBy ?? query.orderBy}
-                    sortOrders={table?.sorts}
-                    onSort={state.onSort}
+                    sortOrders={table?.sorts ?? (orderBy ? undefined : result.defaultSorts)}
+                    onSort={(order, additive) => state.onSort(order, additive, result.defaultSorts)}
                     rowKeyField={keyField}
                     selectedKey={relatedRows?.selected}
                     rowAction={rowAction}
@@ -250,10 +255,10 @@ export function TableBlock(props: TableBlockProps) {
         )
     }
 
-    const { recordView, history, displayedColumns, visibleFields, custom } = presentation
+    const { history, visibleFields, allowRowEdit } = presentation
     const page = {
         fullPage, rows: fullPage ? result.rows : [], selected: selection.selected, visibleFields,
-        allowRowEdit: fullPage && (!recordView || custom),
+        allowRowEdit,
     }
     function renderTable(tools?: ReactNode, editRow?: RowButton) {
         function renderRows(button?: RowButton) {
@@ -261,19 +266,20 @@ export function TableBlock(props: TableBlockProps) {
         }
         return <BlockViewport kind="表格" title={component.title}>
             {(fullscreen) => <>
-                <TableHeaderTools {...props} page={page} formTools={tools} layout={layout} visible={displayedColumns} decisions={decisions} fullscreen={<>
+                <TableHeaderTools {...props} page={page} formTools={tools} layout={layout} search={presentation.search} fullscreen={<>
                     {component.recordView && <Button size="sm" variant="outline" onClick={() => setAsTable(!asTable)}>
                         {asTable ? "返回业务视图" : "切换为表格"}
                     </Button>}
                     {fullscreen}
                 </>} />
+                {result.queryControls}
                 {state.localControls.length > 0 && (
                     <WorkspaceFilterControls controls={state.localControls} applied={state.local} onApply={state.onApply}
                         filterOptions={result.filterOptions} controlLabels={tableControlLabels(component.controls, query, result.filterOptions, result.rows, decisions)} />
                 )}
                 {rowActions ? rowActions.render(renderRows, !!rowActions.keyField && !visibleFields.includes(rowActions.keyField)) : renderRows()}
                 {copyReady && selection.bar}
-                {(!parent || result.retained || (!result.pending && (result.status === "ready" || result.status === "error"))) && (
+                {props.pagination && (!parent || result.retained || (!result.pending && (result.status === "ready" || result.status === "error"))) && (
                     <WorkspacePagination
                         {...props.pagination}
                         offset={offset}

@@ -6,7 +6,7 @@ const shapes = new WeakMap<z.ZodType, JSONSchema7>()
 
 // Keep the original Zod validator. The outline can omit prose already available
 // in parameter help, but never relax an embedded object's key or value rules.
-function concise(schema: z.ZodType) {
+export function concise(schema: z.ZodType) {
     const current = shapes.get(schema)
     if (current) return current
     const json = asSchema(schema).jsonSchema
@@ -68,15 +68,23 @@ export function requestedFields(step: ToolStep, contracts: readonly z.ZodObject[
     }
     for (const contract of contracts) {
         const type = contract.shape.type
-        if (!(type instanceof z.ZodLiteral) || typeof type.value !== "string" || !step.evidence.has(`contract:${group}.${type.value}`)) continue
+        if (!(type instanceof z.ZodLiteral) || typeof type.value !== "string") continue
+        const key = `contract:${group}.${type.value}` as const
+        const all = step.evidence.has(key)
+        const sections = [...step.evidence].filter(item => item.startsWith(key + ":")).map(item => item.slice(key.length + 1))
+        const requested = (path: string) => all || sections.some(section =>
+            section === path || section.startsWith(path + ".") || path.startsWith(section + "."))
+        if (!all && !sections.length) continue
         for (const [name, schema] of Object.entries(contract.shape)) {
-            if (!(schema instanceof z.ZodType)) continue
+            if (!requested(name) || !(schema instanceof z.ZodType)) continue
             if (contracts.some(other => other.shape[name] && other.shape[name] !== schema)) continue
             const prior = result[name]
             const container = prior instanceof z.ZodOptional && prior.unwrap()
             if (container instanceof z.ZodObject && schema instanceof z.ZodObject) {
                 const additions = { ...container.shape }
-                for (const [key, value] of Object.entries(schema.shape)) addNested(additions, key, value)
+                for (const [child, value] of Object.entries(schema.shape)) {
+                    if (requested(name + "." + child)) addNested(additions, child, value)
+                }
                 result[name] = z.looseObject(additions).optional()
             } else addNested(result, name, schema)
         }

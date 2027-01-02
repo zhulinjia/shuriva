@@ -69,7 +69,7 @@ export default async function apiAssistant(page, origin) {
         assert.equal(query.datasourceId, source.id)
         assert.equal(query.api.revision, source.revision)
         assert.deepEqual(query.fields, ["name", "quantity"])
-        assert.equal(query.sql, undefined)
+        assert.match(query.sql, /^SELECT\b/i)
     }
     async function load(kind) {
         await page.getByLabel(/类别（必填）/).fill("private-value")
@@ -87,6 +87,7 @@ export default async function apiAssistant(page, origin) {
     const workspaces = origin + "/api/workspaces"
     const creating = page.waitForResponse(r => r.url() === workspaces && r.request().method() === "POST")
     binding(await turn("给接口表添加中文列名"), rest)
+    await page.getByRole("dialog", { name: "确认工作台变更" }).getByRole("button", { name: "确认并保存" }).click()
     const saved = await (await creating).json()
     binding(saved.document, rest)
     await page.waitForURL(origin + "/community?workspace=" + saved.id)

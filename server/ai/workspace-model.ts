@@ -6,10 +6,10 @@ export type WorkspaceModelOptions = {
     tools: ToolSet
     /** Transport may deliver parallel calls. The turn checks every item before execution. */
     allowBatch?: boolean
+    allowStage?: boolean
     allowFinish?: boolean
-    declareDelivery?: boolean
-    /** An existing declaration may be revised with the next authorized submission. */
-    reviseDelivery?: boolean
+    /** The original turn may allow progress even when a summary has no callable tools. */
+    allowProgress?: boolean
     /** Only tools removed from the current step by its committed delivery goal. */
     excludedByGoal?: ReadonlySet<string>
     systemPrompt?: string
@@ -17,6 +17,8 @@ export type WorkspaceModelOptions = {
     maxOutputTokens?: number
     /** Only after policy authorization, immediately before the outbound HTTP call. */
     onDispatch?(bytes: number, sizes?: RequestSizes): void
+    /** Only the final application messages and published SDK tool definitions, never HTTP options. */
+    onPresentation?(view: { protocol: string; system: string; prompt: string; tools: unknown }): void
     onTokens?(usage: TokenUsage): void
     /** Inspect only the attempted operation when an adapter rejects the envelope before dispatch. */
     onRejectedSubmission?(raw: unknown): void
@@ -27,6 +29,5 @@ export type WorkspaceModelOptions = {
 export type WorkspaceModel = {
     readonly modelId?: string
     /** Optional editor and structured helper transport. The same turn can submit directly. */
-    planEdit?(context: unknown, options: WorkspaceModelOptions): Promise<unknown>
     request(context: unknown, options: WorkspaceModelOptions): Promise<unknown>
 }

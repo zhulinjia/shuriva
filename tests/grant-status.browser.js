@@ -31,7 +31,7 @@ async function verify(page, origin) {
     const database = origin + "/api/database/"
     const created = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
-            version: 2, title: "写入权限核对",
+            version: 3, title: "写入权限核对",
             queries: [{ id: "q", ...target, operation: { id: "data.query", version: 2 },
                 sql: "SELECT id, name, status FROM records ORDER BY id", identity: "id", fields: ["id", "name", "status"] }],
             components: [{ id: "table", type: "table", title: "原始记录", queryId: "q" }],

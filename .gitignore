@@ -12,6 +12,7 @@ dist
 dist-ssr
 dist-server
 .shuriva
+api-cache/
 *.local
 
 # Credentials, local configuration, databases and backups

@@ -12,6 +12,11 @@ import { transformActor } from "./transform-actor.js"
 type ReadPage = (options: { signal: AbortSignal; pageInfo: boolean; tableTotal: boolean; capture?: (value: TransformProjection) => void }) =>
     Promise<{ rows: WorkspaceQueryRow[]; hasMore?: boolean }>
 
+export function setWorkspaceCalendar(reply: FastifyReply) {
+    reply.header(TIME_ZONE_HEADER, Intl.DateTimeFormat().resolvedOptions().timeZone)
+    reply.header("Date", new Date().toUTCString())
+}
+
 export async function readWorkspacePage(request: FastifyRequest, reply: FastifyReply, sessions: SessionService, read: ReadPage,
     transforms: TransformAccess, scope?: TransformReadScope) {
     const mode = request.headers["x-shuriva-page-info"]
@@ -20,8 +25,7 @@ export async function readWorkspacePage(request: FastifyRequest, reply: FastifyR
         ? transforms.reader(scope, transformActor(request, sessions)) : undefined
     const result = await withRequestSignal(reply, (signal) => read({ signal, pageInfo: mode === "1", tableTotal, capture: reader?.capture }))
     assertSessionCurrent(request, sessions)
-    reply.header(TIME_ZONE_HEADER, Intl.DateTimeFormat().resolvedOptions().timeZone)
-    reply.header("Date", new Date().toUTCString())
+    setWorkspaceCalendar(reply)
     if (!tableTotal) {
         const authorization = reader?.issue(result.rows)
         return authorization ? { ...result, ...authorization } : result

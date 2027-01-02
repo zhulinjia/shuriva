@@ -21,15 +21,20 @@ export default async function panels(page, origin) {
         operation: { id: "data.query", version: 2 },
         sql: "SELECT state, amount FROM payments",
     }
-    const item = (id, mode, title, tab) => ({
-        id, type: "count", queryId: "q", title: "记录数" + id,
-        panel: { id: mode, mode, title, tab, text: "<b>仅统计当前来源</b>" },
-    })
-    const components = [item("first", "group", "支付", "汇总"), item("second", "group", "支付", "另一组"),
-        item("side", "drawer", "打开侧栏"), item("popup", "dialog", "打开弹窗"), item("fold", "collapse", "其他统计")]
-    const document = { version: 2, title: "页面布局", queries: [query], components }
+    const item = id => ({ id, type: "count", queryId: "q", title: "记录数" + id })
+    const leaf = (componentId, tab) => ({ type: "component", componentId, tab })
+    const panels = [
+        { id: "group", mode: "group", title: "支付", children: [leaf("first", "汇总"), leaf("second", "另一组")] },
+        { id: "drawer", mode: "drawer", title: "打开侧栏", children: [leaf("side")] },
+        { id: "dialog", mode: "dialog", title: "打开弹窗", children: [leaf("popup")] },
+        { id: "collapse", mode: "collapse", title: "其他统计", children: [leaf("fold")] },
+    ].map(p => ({ ...p, type: "panel", text: "<b>仅统计当前来源</b>" }))
+    const components = panels.flatMap(p => p.children.map(child => item(child.componentId)))
+    const layout = { type: "container", id: "root", direction: "vertical", children: panels }
+    const document = { version: 3, title: "页面布局", queries: [query], components, layout }
     const rejected = await page.request.post(origin + "/api/workspaces", { headers, data: {
-        ...document, components: [...components, item("bad", "group", "不一致")],
+        ...document, components: [...components, item("bad")],
+        layout: { ...layout, children: [...panels, { ...panels[0], title: "不一致", children: [leaf("bad")] }] },
     } })
     assert.equal(rejected.status(), 400)
     const retired = await page.request.post(origin + "/api/workspaces", { headers, data: {
@@ -51,22 +56,24 @@ export default async function panels(page, origin) {
     assert.deepEqual([...reads], ["first"])
     await page.getByRole("tab", { name: "另一组" }).click()
     await check("second")
-    for (const item of components.slice(2)) {
-        assert.ok(!reads.has(item.id))
-        await page.getByRole("button", { name: item.panel.title, exact: true }).click()
-        await check(item.id)
-        if (item.panel.mode !== "collapse") await page.keyboard.press("Escape")
+    for (const panel of panels.slice(1)) {
+        const id = panel.children[0].componentId
+        assert.ok(!reads.has(id))
+        await page.getByRole("button", { name: panel.title, exact: true }).click()
+        await check(id)
+        if (panel.mode !== "collapse") await page.keyboard.press("Escape")
     }
     // A closed drawer or inactive tab unmounts its table. On return, page two must
     // still belong to the filtered result, not to the original five records.
-    const panel = { id: "drawer", mode: "drawer", title: "查看流水" }
     const grouped = await post("/api/workspaces", {
-        version: 2, title: "分组查询保留",
+        version: 3, title: "分组查询保留",
+        layout: { ...layout, children: [{ type: "panel", id: "drawer", mode: "drawer", title: "查看流水",
+            children: [leaf("records", "明细"), leaf("count", "数量")] }] },
         queries: [{ ...query, fields: ["payment_id", "user_id", "state"], limit: 2,
             sql: "SELECT payment_id, user_id, state FROM payments ORDER BY payment_id", identity: "payment_id" }],
         components: [
-            { type: "table", id: "records", title: "流水明细", queryId: "q", panel: { ...panel, tab: "明细" } },
-            { type: "count", id: "count", title: "支付记录数", queryId: "q", panel: { ...panel, tab: "数量" } },
+            { type: "table", id: "records", title: "流水明细", queryId: "q" },
+            { type: "count", id: "count", title: "支付记录数", queryId: "q" },
         ],
     })
     await page.goto(origin + "/community?workspace=" + grouped.id)

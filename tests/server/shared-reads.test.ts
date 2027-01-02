@@ -17,7 +17,7 @@ test("36 simultaneous saved counts share one full document read, schema read and
     const store = new WorkspaceStore(storage)
     const reads = new SavedQueries(store, sources)
     const document = workspaceDocumentSchema.parse({
-        ...documentFor(id), version: 2,
+        ...documentFor(id), version: 3,
         components: Array.from({ length: 36 }, (_, i) => ({ id: "c" + i, queryId: "records", type: "count", title: "Total" })),
     })
     const saved = store.write(() => store.create(document))

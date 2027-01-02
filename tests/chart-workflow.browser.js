@@ -10,7 +10,7 @@ export default async function chartWorkflow(page, origin) {
     const saved = await page.request.post(origin + "/api/workspaces", {
         headers,
         data: {
-            version: 2, title: "访问趋势",
+            version: 3, title: "访问趋势",
             queries: [{
                 id: "visitors",
                 datasourceId: source.id,

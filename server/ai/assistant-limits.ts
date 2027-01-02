@@ -21,7 +21,7 @@ export type AssistantLimits = {
 export const defaultAssistantLimits: AssistantLimits = Object.freeze({
     toolCalls: null,
     modelRequests: null,
-    timeoutSeconds: 90,
+    timeoutSeconds: 180,
     explanationSeconds: 8,
     explanationTokens: 512,
     repairs: null,
@@ -29,11 +29,14 @@ export const defaultAssistantLimits: AssistantLimits = Object.freeze({
     outputTokens: null,
     stallLimit: 2,
     promptKiB: 128,
-    requestKiB: 1024,
+    requestKiB: 4096,
     toolInputBytes: 100_000,
     toolOutputBytes: 64_000,
     totalToolOutputBytes: 192_000,
 })
+
+// Background source annotation has no interactive proposal or review to reserve.
+export const defaultDescriptionLimits = Object.freeze({ ...defaultAssistantLimits, timeoutSeconds: 90, requestKiB: 1024 })
 
 export const assistantLimitEnvironment = {
     toolCalls: "SHURIVA_AI_TOOL_CALLS",
@@ -52,8 +55,8 @@ export const assistantLimitEnvironment = {
     totalToolOutputBytes: "SHURIVA_AI_TOTAL_TOOL_OUTPUT_BYTES",
 } as const satisfies Record<keyof AssistantLimits, string>
 
-export function readAssistantLimits(env: NodeJS.ProcessEnv = process.env): AssistantLimits {
-    const limits = { ...defaultAssistantLimits }
+export function readAssistantLimits(env: NodeJS.ProcessEnv = process.env, defaults = defaultAssistantLimits): AssistantLimits {
+    const limits = { ...defaults }
     for (const key of Object.keys(assistantLimitEnvironment) as (keyof AssistantLimits)[]) {
         const name = assistantLimitEnvironment[key]
         const value = env[name]

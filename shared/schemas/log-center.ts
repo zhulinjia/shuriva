@@ -50,7 +50,7 @@ export type LogFilter = z.infer<typeof logFilterSchema>
 export const logPageSchema = z.strictObject({
     components: z.record(reference, z.string()),
     items: z.array(logEntrySchema).max(LOG_PAGE_SIZE), next: uuidSchema.nullable(),
-    models: z.array(traceSummarySchema.pick({ provider: true, model: true })).max(2000),
-    days: z.int().positive(), capacity: z.int().positive(), eventCapacity: z.int().positive(), writeFailed: z.boolean(),
+    models: z.array(traceSummarySchema.pick({ provider: true, model: true })),
+    days: z.int().positive(), writeFailed: z.boolean(),
 })
 export type LogPage = z.infer<typeof logPageSchema>

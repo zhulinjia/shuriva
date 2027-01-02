@@ -8,11 +8,10 @@ import { assistantInput, fixturePrepareRead, fixtureSchema, turnOptions } from "
 
 const sourceId = randomUUID()
 const task = assistantInput({ instruction: "private-instruction", datasourceIds: [sourceId] })
-const goalRead = (goal: "answer" | "create") => ({
+const goalRead = () => ({
     toolName: "list_workspace_capabilities",
-    input: { delivery: { goal, requirements: [{ id: "t1", requirement: "检查当前能力" }] } },
+    input: {},
 })
-const restart = { toolName: "replan", input: {} }
 
 async function run(request: WorkspaceModel["request"]) {
     const traces: unknown[] = []
@@ -30,30 +29,25 @@ async function run(request: WorkspaceModel["request"]) {
     return blocks
 }
 
-for (const goal of ["answer", "create"] as const) {
-    test(`explicit replan after a public read preserves the ${goal} declaration and allows revision on submission`, async () => {
-        let step = 0
-        const blocks = await run(async (context, options) => {
-            const decision = await modelDecision(context, options, "native")
-            if (++step === 1) return decision.calls([goalRead(goal)])
-            if (step === 2) return decision.calls([restart])
-            assert.equal(step, 3)
-            assert.equal(options.declareDelivery, false)
-            assert.equal(options.reviseDelivery, true)
-            assert.partialDeepStrictEqual(context, goalRead(goal).input)
-            assert.ok(decision.tools.propose_workspace)
-            return decision.calls([{ toolName: "finish_turn", input: { blocks: [{ kind: "question", text: "需要哪些信息？" }] } }])
-        })
-        assert.equal(step, 3)
-        assert.partialDeepStrictEqual(blocks, [{ kind: "question", modelText: true }])
-    })
-}
-
-test("replan after a rejected private batch keeps the goal and reports the newer conflict without payloads", async () => {
+test("a public read retains authorized capabilities", async () => {
     let step = 0
     const blocks = await run(async (context, options) => {
         const decision = await modelDecision(context, options, "native")
-        if (++step === 1) return decision.calls([goalRead("answer")])
+        if (++step === 1) return decision.calls([goalRead()])
+        assert.equal(step, 2)
+        assert.ok(!("delivery" in (context as object)))
+        assert.ok(decision.tools.propose_workspace)
+        return decision.calls([{ toolName: "finish_turn", input: { blocks: [{ kind: "question", text: "需要哪些信息？" }] } }])
+    })
+    assert.equal(step, 2)
+    assert.partialDeepStrictEqual(blocks, [{ kind: "question", modelText: true }])
+})
+
+test("a rejected private batch retains authorized tools without exposing payloads", async () => {
+    let step = 0
+    const blocks = await run(async (context, options) => {
+        const decision = await modelDecision(context, options, "native")
+        if (++step === 1) return decision.calls([goalRead()])
         if (step === 2) return decision.calls([
             { toolName: "list_datasets", input: {} },
             { toolName: "inspect_field", input: { correction: { current: "private-value" } } },
@@ -62,19 +56,12 @@ test("replan after a rejected private batch keeps the goal and reports the newer
         assert.doesNotMatch(decision.prompt, /private-value|private-proposal/)
         if (step === 3) {
             assert.partialDeepStrictEqual(context, { validation: [{ code: "metadata_only", batch: { executed: false } }] })
-            return decision.calls([restart])
+            assert.ok(!decision.tools.replan)
         }
-        if (options.finishMode === "explanation") {
-            assert.partialDeepStrictEqual(context, {
-                completedChecks: ["list_workspace_capabilities"], failedCheck: { code: "destination", goal: "answer", tool: "propose_workspace" },
-            })
-            assert.doesNotMatch(decision.prompt, /private-|metadata_only|instruction|batch/)
-            return decision.calls([{ toolName: "finish_turn", input: { blocks: [{ kind: "explanation", text: "已选答疑，提交未生效。" }] } }])
-        }
-        assert.partialDeepStrictEqual(context, goalRead("answer").input)
-        assert.ok(!options.declareDelivery && !decision.tools.propose_workspace)
-        return decision.calls([{ toolName: "propose_workspace", input: { mode: "create", candidate: { title: "private-proposal" } } }])
+        assert.equal(step, 3)
+        assert.ok(decision.tools.propose_workspace)
+        return decision.calls([{ toolName: "finish_turn", input: { blocks: [{ kind: "explanation", text: "提交未生效。" }] } }])
     })
     assert.equal(blocks.length, 1)
-    assert.partialDeepStrictEqual(blocks[0], { kind: "text", modelText: true, privateContext: true, text: "已选答疑，提交未生效。" })
+    assert.partialDeepStrictEqual(blocks[0], { kind: "text", modelText: true, privateContext: true, text: "提交未生效。" })
 })

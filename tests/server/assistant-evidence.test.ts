@@ -3,6 +3,7 @@ import { strict as assert } from "node:assert"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
+import { MAX_ASSISTANT_DATASOURCES } from "../../shared/assistant-limits.js"
 import { assistantResponseSchema } from "../../shared/schemas/assistant-turn.js"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import { AssistantEvidence } from "../../server/ai/evidence.js"
@@ -101,7 +102,7 @@ test("a literal search miss suggests only authorized table names and still requi
     const target = { sourceId: id, tableName }
     const miss = toolCall("list_datasets", { sourceId: id, search: "没有字面匹配" })
     const inspect = toolCall("describe_dataset", target)
-    const list = toolCall("propose_sql", { destination: "create", sourceId: id, sql: "SELECT id FROM " + tableName })
+    const list = toolCall("propose_workspace", { create: { queries: [{ datasourceId: id, sql: "SELECT id FROM " + tableName }], components: [{ type: "table" }] } })
     const input = assistantInput({ instruction: "显示用户列表", datasourceIds: [id, other] })
     const seen: MockContext[] = []
     const steps: unknown[] = [miss, inspect, list]
@@ -112,7 +113,7 @@ test("a literal search miss suggests only authorized table names and still requi
         },
     }))
     const [draft] = await assistant.turn(input, turnOptions)
-    assert.ok(draft?.kind === "draft" && draft.presentation === "live")
+    assert.ok(draft?.kind === "draft" && draft.mode==="create" && draft.presentation===undefined && draft.document.version===3)
     assert.equal(draft.document.queries[0]?.table, tableName)
     assert.deepEqual(seen[0]?.results, [])
     assert.deepEqual(seen[1]?.results[0]?.data, {
@@ -127,9 +128,11 @@ test("a literal search miss suggests only authorized table names and still requi
     ])
     assert.doesNotMatch(JSON.stringify(seen), /hidden/)
     assert.doesNotMatch(JSON.stringify(seen.slice(1)), /other_scope/)
-    steps.push(miss, { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] })
+    steps.push(miss, miss, { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] })
     const [empty] = await assistant.turn(input, turnOptions)
     assert.ok(empty?.kind === "evidence" && !empty.rows.length && !empty.pageRef)
+    assert.doesNotMatch(JSON.stringify(seen.at(-1)), /other_scope|hidden/)
+    assert.partialDeepStrictEqual(seen.at(-1), { reusedReads: [{ noMatch: true, ref: "r1" }] })
     steps.push(miss, toolCall("list_datasets", { sourceId: id }), { kind: "finish", blocks: [{ kind: "evidence", ref: "r2" }] })
     const [catalog] = await assistant.turn(input, turnOptions)
     assert.ok(catalog?.kind === "evidence" && catalog.pageRef)
@@ -213,6 +216,49 @@ test("empty AI scope and partial schema never provide draft bindings, while a he
     assert.equal(none.bindings.size, 0)
     await assert.rejects(prepareSources(sources, new Set([offlineId]), signal), { code: "unavailable" })
     await assert.rejects(prepareSources(sources, new Set([other]), signal, { sourceId: id, tableName: "valid" }), stale)
+})
+
+test("independent descriptions overlap within one selection, preserve order and repeat on a fresh scope check", async () => {
+    const ids = Array.from({ length: MAX_ASSISTANT_DATASOURCES + 1 }, () => randomUUID())
+    const { sources, reads } = fixture(new Map(ids.map(key => [key, schemaFor("records")])))
+    const describe = sources.describe
+    let active = 0
+    let maximum = 0
+    const finished: string[] = []
+    sources.describe = async sourceId => {
+        maximum = Math.max(maximum, ++active)
+        const result = await describe(sourceId)
+        if (sourceId === ids[0]) await new Promise<void>(resolve => setImmediate(resolve))
+        finished.push(sourceId)
+        active--
+        return result
+    }
+    const scope = await prepareSources(sources, new Set(ids), signal)
+    assert.ok(maximum > 1 && maximum <= MAX_ASSISTANT_DATASOURCES)
+    assert.notEqual(finished[0], ids[0])
+    assert.deepEqual(scope.sourceIds(), ids)
+    await scope.assertStructureCurrent(signal)
+    assert.deepEqual(reads, [...ids, ...ids])
+})
+
+test("scope checks reject revocation during another source's read and cancellation interrupts every pending read", async () => {
+    const entries = new Map([[id, schemaFor("events")], [other, schemaFor("other")]])
+    const { sources } = fixture(entries)
+    const describe = sources.describe
+    sources.describe = async sourceId => {
+        const result = await describe(sourceId)
+        if (sourceId === other) entries.get(id)!.preferences.revision++
+        return result
+    }
+    await assert.rejects(prepareSources(sources, new Set(entries.keys()), signal), stale)
+    const controller = new AbortController()
+    const stopped = new Set<string>()
+    sources.describe = (sourceId, current) => new Promise((_resolve, reject) => {
+        current!.addEventListener("abort", () => { stopped.add(sourceId); reject(current!.reason) }, { once: true })
+        if (sourceId === id) queueMicrotask(() => controller.abort())
+    })
+    await assert.rejects(prepareSources(sources, new Set(entries.keys()), controller.signal), { name: "AbortError" })
+    assert.deepEqual(stopped, new Set(entries.keys()))
 })
 
 test("version and physical schema are both checked on evidence reuse", async () => {

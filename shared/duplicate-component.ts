@@ -1,3 +1,4 @@
+import { placeAfter } from "./workspace-layout.js"
 import { createClientId } from "./client-id.js"
 import { blockOwner } from "./workspace-subviews.js"
 import type { WorkspaceDocument } from "./schemas/workspace.js"
@@ -44,5 +45,6 @@ export function duplicateComponent(document: WorkspaceDocument, target: Componen
         item.queryId = queryId
     }
     document.components.splice(document.components.indexOf(target) + 1, 0, ...copies)
+    placeAfter(document, target.id, ids.get(target.id)!)
     return { copies, targetId: ids.get(target.id)! }
 }

@@ -5,6 +5,7 @@ import { join } from "node:path"
 import Database from "better-sqlite3"
 import { LogCenter } from "../../server/operations/log-center.js"
 import { DRAFT_LOG_HEADER } from "../../shared/log-headers.js"
+import { agentLogDetailSchema, agentLogPageSchema } from "../../shared/schemas/agent-log.js"
 import { logPageSchema } from "../../shared/schemas/log-center.js"
 import { assistantInput } from "../fixtures/assistant-input.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
@@ -29,6 +30,24 @@ test("only a fresh workspace creation can claim its session's earlier turns and 
     const included = [await turn(first, draft), await turn(first, draft)]
     const otherTab = await turn(first, alternate)
     const otherSession = await turn(second, draft)
+    const base = "/api/assistant/executions"
+    const get = (query = "") => app.inject({ method: "GET", url: base + query, headers: { cookie: first } })
+    const pending = agentLogPageSchema.parse((await get("?scope=unassigned&conversationId=" + thread)).json())
+    assert.equal(pending.items.length, 4)
+    assert.ok(pending.items.every(row => !row.workspaceId && row.outcome === "failed" && row.state === "finished" && row.detailed))
+    const before = pending.items.find(row => row.requestId === included[0])!
+    const detail = await get("/" + before.traceId)
+    assert.equal(detail.headers["cache-control"], "no-store")
+    const original = agentLogDetailSchema.parse(detail.json())
+    assert.deepEqual(original.summary, before)
+    assert.ok(original.entries.length)
+    const remaining = agentLogDetailSchema.parse((await get("/" + before.traceId + "?after=1")).json())
+    assert.ok(remaining.entries.every(entry => entry.seq > 1))
+    for (const invalid of ["?from=5&until=5", "?scope=other", "?workspaceId=" + randomUUID() + "&scope=unassigned",
+        "?unknown=1", "/bad", "/" + before.traceId + "?after=-1", "/" + before.traceId + "?id=1"]) {
+        assert.equal((await get(invalid)).statusCode, 400)
+    }
+    assert.equal((await get("/" + randomUUID())).statusCode, 404)
     const preview = await post("/api/workspaces/preview", first, draft, { document, componentId: "table" })
     assert.equal(preview.statusCode, 200, preview.body)
     async function create(cookie: string, key: string, operation = randomUUID()) {
@@ -42,6 +61,19 @@ test("only a fresh workspace creation can claim its session's earlier turns and 
     const b = await create(first, alternate)
     const c = await create(second, draft)
     const repeated = await create(first, draft)
+    assert.deepEqual((await get("?scope=unassigned")).json().items, [])
+    const all = await get("?scope=all")
+    assert.equal(all.headers["cache-control"], "no-store")
+    assert.equal(agentLogPageSchema.parse(all.json()).items.length, 4)
+    assert.doesNotMatch(all.body, /private-|draft_entries|draft_claims|encrypted_payload/)
+    for (const id of [before.traceId, before.requestId]) {
+        const found = agentLogPageSchema.parse((await get("?id=" + id + "&workspaceId=" + a)).json())
+        assert.deepEqual(found.items, [{ ...before, workspaceId: a }])
+        assert.deepEqual((await get("?id=" + id + "&workspaceId=" + b)).json().items, [])
+    }
+    const claimed = agentLogDetailSchema.parse((await get("/" + before.traceId)).json())
+    assert.equal(claimed.summary.workspaceId, a)
+    assert.deepEqual(claimed.entries, original.entries)
     for (const [id, ids] of [[a, included], [b, [otherTab]], [c, [otherSession]], [repeated, []]] as const) {
         const response = await app.inject({ method: "GET", url: "/api/workspaces/" + id + "/logs", headers: { cookie: first } })
         const { items } = logPageSchema.parse(response.json())

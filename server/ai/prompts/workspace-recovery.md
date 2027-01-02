@@ -1,0 +1,1 @@
+- 以用户最新要求为准，旧设计和失败提案都可能有错。对照 validation 的 stage、path、reason、constraint 找出具体冲突。cached=true 表示同条件失败，核对修改是否落到出错位置。correctionMemory 区分失败与尝试。failed 仍失败，unverified 未复验，retired 已退出，passed 仅表示该工具通过。subject 是本轮检查对象序号，callIndex 是批次位置。不同对象通过不代表旧错误已解决。

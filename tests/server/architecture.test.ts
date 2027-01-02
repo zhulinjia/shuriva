@@ -69,22 +69,22 @@ test("typed Turn writes follow the owner, including aliases, without reserving p
         }`)
     const valid = check()
     assert.equal(valid.status, 0, valid.stderr)
-    write("server/ai/turn-loop.ts", header + `
+    write("server/ai/turn-unauthorized.ts", header + `
         function update(ctx: State) {
             const alias = ctx
             alias.privateContext = true
             delete ctx["publicTaskProgress"]
-            ;(ctx as State).deliveryRequired ??= true
-            ++ctx.reviewRevision
-            ;({ targets: ctx.targets } = data)
-            Object.assign(ctx, { reviewedDraft: undefined })
-            Reflect.set(ctx, "checkpoint", value)
+            ;(ctx as State).delivery ??= value
+            ++ctx.taskProgress
+            ;({ checkpoint: ctx.checkpoint } = data)
+            Object.assign(ctx, { delivery: undefined })
+            Reflect.set(ctx, "pendingTransforms", value)
         }
         function restricted(ctx: Pick<State, "taskProgress" | "context">) { ctx.taskProgress = undefined }`)
     const result = check()
     assert.equal(result.status, 1)
     assert.match(result.stderr, /Turn\.taskProgress /)
-    for (const field of ["privateContext", "publicTaskProgress", "deliveryRequired", "reviewRevision", "targets", "reviewedDraft", "checkpoint"])
+    for (const field of ["privateContext", "publicTaskProgress", "delivery", "checkpoint", "pendingTransforms"])
         assert.ok(result.stderr.includes("Turn." + field + " "), result.stderr)
 })
 

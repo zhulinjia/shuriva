@@ -183,7 +183,10 @@ export function AssistantResults({ blocks, controls, delivered, activity, conver
                     )
                 }
                 return <div key={index} className={block.modelText ? "space-y-1 border-l-2 pl-3" : undefined}>
-                    {note && <p className="text-caption text-muted-foreground">{note}</p>}
+                    {block.systemFacts ? <>
+                        <p className="text-label font-medium">{block.systemFacts}</p>
+                        <p className="text-caption text-muted-foreground">{block.modelText ? "模型说明" : "系统诊断"}</p>
+                    </> : note && <p className="text-caption text-muted-foreground">{note}</p>}
                     <AssistantText conversation={conversation} text={block.text} withTable={visible.some((item) => item.kind === "evidence")} />
                 </div>
             })}

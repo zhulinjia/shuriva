@@ -15,7 +15,8 @@ type Adapter = {
     connection: "native" | "structured"
     connectionTokens: number
     chat(settings: Settings, model: string): LanguageModel
-    generation?(purpose: Purpose): GenerationOptions
+    generation?(purpose: Purpose, parallel: boolean): GenerationOptions
+    parallelToolCalls?: boolean
     fillsMissingUsageWithZero?: boolean
 }
 
@@ -29,13 +30,15 @@ export const providerAdapters: Readonly<Record<AiProvider, Readonly<Adapter>>> =
             providerOptions: { deepseek: { thinking: { type: "disabled" } } },
             ...(purpose !== "connection" && { temperature: 0 }),
         }),
+        parallelToolCalls: true,
         fillsMissingUsageWithZero: true,
     },
     openai: {
+        parallelToolCalls: true,
         workspace: "native", connection: "structured", connectionTokens: 2_048,
         chat: (settings, model) => createOpenAI(settings).chat(model),
-        generation: purpose => purpose === "connection" ? {} : {
-            providerOptions: { openai: { parallelToolCalls: false, strictJsonSchema: false } },
+        generation: (purpose, parallel) => purpose === "connection" ? {} : {
+            providerOptions: { openai: { parallelToolCalls: parallel, strictJsonSchema: false } },
         },
     },
     anthropic: {
@@ -48,14 +51,15 @@ export const providerAdapters: Readonly<Record<AiProvider, Readonly<Adapter>>> =
     },
 }
 
-export function providerRequest(provider: AiProvider, purpose: Purpose, remaining?: number) {
+export function providerRequest(provider: AiProvider, purpose: Purpose, remaining?: number, parallel = false) {
     const adapter = providerAdapters[provider]
     const protocol = purpose === "connection" || purpose === "workspace" ? adapter[purpose] : "native"
+    const allowBatch = parallel && purpose === "workspace" && protocol === "native" && !!adapter.parallelToolCalls
     const maxOutputTokens = purpose === "workspace" ? remaining : purpose === "connection" ? adapter.connectionTokens
         : Math.min(sourceLimits[purpose], remaining ?? Infinity)
     return {
-        protocol, maxOutputTokens,
+        protocol, maxOutputTokens, allowBatch,
         // Subsequent decisions, corrections and validated metadata batches belong to the turn.
-        generation: { ...adapter.generation?.(purpose), maxRetries: 0, stopWhen: stepCountIs(1) },
+        generation: { ...adapter.generation?.(purpose, allowBatch), maxRetries: 0, stopWhen: stepCountIs(1) },
     }
 }

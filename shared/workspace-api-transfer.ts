@@ -8,5 +8,6 @@ export function canTransferFrom(document: WorkspaceDocument, componentId: string
         blockOwner(component) || component.transforms?.length || component.type === "table" && component.form?.standalone) return false
     if (document.components.some(other => blockOwner(other) === component.id)) return false
     const query = document.queries.find(q => q.id === component.queryId)
-    return !!query && (query.api !== undefined || hasRowIdentity(query))
+    // The live API candidate read cannot replay a snapshot's local period.
+    return !!query && (query.api ? !component.period : hasRowIdentity(query))
 }

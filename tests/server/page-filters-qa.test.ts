@@ -28,7 +28,7 @@ test("page filters reject unknown controls and enforce current filter rights on 
     const id = await createSource(cookie, "地区", createSqliteFile("enabled", ["east", "west"]))
     const headers = { ...WRITE_HEADERS, cookie }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "地区", queries: [data(id)],
+        version: 3, title: "地区", queries: [data(id)],
         components: [{ ...table, pageFilters: [page] }, { ...table, id: "other" }],
     })
     const saved = await app.inject({ method: "POST", headers, url: "/api/workspaces", payload: document })
@@ -64,7 +64,7 @@ test("page filters reject unknown controls and enforce current filter rights on 
 test("shared page defaults survive unrelated AI edits without exposing values or allowing field rebinding", () => {
     const id = randomUUID()
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "地区", queries: [{ ...data(id), inputs: ["status"] }],
+        version: 3, title: "地区", queries: [{ ...data(id), inputs: ["status"] }],
         components: [{ ...table, pageFilters: [filter] }, { ...table, id: "other", pageFilters: [{ ...filter, field: "status" }] }],
     })
     const redacted = redactFilters(document)
@@ -84,7 +84,7 @@ test("shared page defaults survive unrelated AI edits without exposing values or
     assert.ok("issues" in replaced && replaced.issues[0]?.filterApproval)
     assert.doesNotMatch(JSON.stringify(replaced.issues), /private-default/)
     const moved = structuredClone(redacted.current)!
-    assert.equal(moved.version, 2)
+    assert.equal(moved.version, 3)
     const first = moved.components[0]!
     assert.equal(first.type, "table")
     first.pageFilters![0]!.field = "status"
@@ -94,7 +94,7 @@ test("shared page defaults survive unrelated AI edits without exposing values or
 test("historical custom chart ranges still apply the protected shared default on the server", () => {
     const time = { range: { type: "fixed", from: "2026-01-01", to: "2026-01-31" } }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "地区",
+        version: 3, title: "地区",
         queries: [{ ...data(randomUUID()), fields: ["day", "total"], identity: undefined, inputs: ["name"], sql: "SELECT DATE(created) AS day, COUNT(DISTINCT id) AS total FROM records GROUP BY DATE(created)",
             timeAxis: { field: "created", as: "day", unit: "day" }, annotations: { dimensions: ["day"], measures: [{ field: "id", fn: "countDistinct", as: "total" }] } }],
         components: [{ id: "line", type: "chart", title: "趋势", chartType: "line", queryId: "q",
@@ -112,7 +112,7 @@ test("only page filter recipients and their descendants lose selection and pagin
     const chart = { id: "distribution", type: "chart", chartType: "bar", title: "分布", queryId: "q",
         xField: "name", yField: "id", pageFilters: [page] }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "范围", queries: [data(randomUUID())],
+        version: 3, title: "范围", queries: [data(randomUUID())],
         components: [chart, { ...table, pageFilters: [page] }, { ...table, id: "target" }, { ...table, id: "other" }],
     })
     const tables: TableStates<string> = new Map(["list", "target", "child", "other"].map(key =>

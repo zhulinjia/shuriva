@@ -1,5 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
+import { join } from "node:path"
+import Database from "better-sqlite3"
 import test from "node:test"
 import Fastify from "fastify"
 import { SessionService } from "../../server/auth/session.js"
@@ -175,6 +177,32 @@ test("mixed logs page across identical timestamps, restrict models, reject extra
     assert.equal(history.list(workspaceId, {}).writeFailed, false)
     now += 14 * 86_400_000
     assert.deepEqual(history.list(workspaceId, {}).items, [])
+})
+
+test("a busy workspace retains more than 5000 recent events through their full retention period", async t => {
+    let history: LogCenter
+    t.after(() => history?.close())
+    const { directory } = await createFixture(t)
+    let now = Date.now()
+    history = new LogCenter(directory, () => now)
+    const workspaceId = randomUUID()
+    const id = randomUUID()
+    history.record({ workspaceId, requestId: id, kind: "query", code: "rows", outcome: "succeeded", startedAt: now, elapsedMs: 1 })
+    const db = new Database(join(directory, "assistant-traces.sqlite"))
+    try {
+        const insert = db.prepare(`INSERT INTO log_events (id, workspace, started, kind, outcome, report)
+            SELECT @next, workspace, started, kind, outcome, json_set(report, '$.requestId', @next) FROM log_events WHERE id = @id`)
+        db.transaction(() => {
+            for (let i = 0; i < 5000; i++) insert.run({ id, next: randomUUID() })
+        })()
+        history.runtime(workspaceId, "render_failure")
+        assert.equal(history.list(workspaceId, { id }).items[0]?.requestId, id)
+        now += 14 * 86_400_000
+        history.start()
+        assert.deepEqual(db.prepare("SELECT count(*) AS n FROM log_events").get(), { n: 0 })
+    } finally {
+        db.close()
+    }
 })
 
 test("a denied receipt after dispatch cannot report a definitive failure or leak the error", async t => {

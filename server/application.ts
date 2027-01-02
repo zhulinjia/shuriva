@@ -18,7 +18,7 @@ import { CreateOperations } from "./create-operation.js"
 import { AiSettingsStore } from "./ai/config-store.js"
 import { SourceDescriptions } from "./ai/source-descriptions.js"
 import { ConfiguredWorkspaceModel, descriptionGenerator, dictionaryGenerator, testAiConnection } from "./ai/provider.js"
-import { readAssistantLimits } from "./ai/assistant-limits.js"
+import { defaultDescriptionLimits, readAssistantLimits } from "./ai/assistant-limits.js"
 import { WorkspaceAssistant } from "./ai/service.js"
 import { DialogueReferences } from "./ai/dialogue-references.js"
 import { LogCenter } from "./operations/log-center.js"
@@ -99,11 +99,13 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
     const recover = () => {
         database.recover()
         apiActions.recover()
+        sources.api.pages.recover()
         ledger?.recoverPending()
         refundLedger?.recoverPending()
         function sweep() {
             const now = Date.now()
             auth.expire(now)
+            sources.api.pages.prune(session => (auth.expiresAt(session) ?? 0) > now)
             transforms.pruneSessions(session => (auth.expiresAt(session) ?? 0) > now)
         }
         sweep()
@@ -112,8 +114,8 @@ export function createApplication(storage: Storage, options?: PilotOptions, work
             try { sweep() } catch { /* next sweep */ }
         }, 5 * 60_000).unref()
     }
-    const logs = new LogCenter(storage.dataDir)
-    const diagnostics = new TurnDiagnostics(undefined, logs.save)
+    const logs = new LogCenter(storage.dataDir, Date.now, storage)
+    const diagnostics = new TurnDiagnostics(undefined, logs.save, logs)
     const close = async () => {
         clearInterval(sessionCleanup)
         diagnostics.dispose()
@@ -140,7 +142,7 @@ function createAssistant(storage: Storage, modelPolicy: ModelPolicy, sources: Re
     const descriptions = new SourceDescriptions(sources, () => {
         const { version, config } = settings.activeModel()
         return { version, generate: descriptionGenerator(config, modelPolicy), dictionary: dictionaryGenerator(config, modelPolicy) }
-    }, limits)
+    }, readAssistantLimits(process.env, defaultDescriptionLimits))
     const assistant = new WorkspaceAssistant(sources, (selection) => new ConfiguredWorkspaceModel(settings.select(selection), undefined, undefined, modelPolicy), {
         memory, catalog, transformTickets, limits, dialogues: new DialogueReferences(storage),
         assertTransformRevision(workspace) { if (workspace) workspaces.assertRevision(workspace.id, workspace.revision) },

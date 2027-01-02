@@ -15,7 +15,7 @@ export default async function tableLayout(page, origin) {
     const saved = await page.request.post(origin + "/api/workspaces", {
         headers,
         data: {
-            version: 2, title: "布局验收",
+            version: 3, title: "布局验收",
             queries: [{ id: "records", datasourceId: source.id, table: "records", fields, operation: { id: "data.query", version: 2 }, identity: "id",
                 sql: "SELECT id, name, status FROM records ORDER BY id" }],
             components: [{ id: "list", type: "table", title: "记录表", queryId: "records", columns }],

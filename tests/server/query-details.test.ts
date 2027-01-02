@@ -46,7 +46,7 @@ async function fixture(t: TestContext) {
     })
     const base = { datasourceId, table: "records", parameters: { minimum: 7260000 }, operation: queryOperation }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "private-label",
+        version: 3, title: "private-label",
         queries: [
             { ...base, id: "list", fields: ["id", "name", "status", "amount"], limit: 3,
                 sql: "SELECT id, name, status, amount FROM records WHERE id >= :minimum", identity: "id" },
@@ -141,7 +141,7 @@ test("drafts use their own queries and SQL datasets expose compiled placeholders
     await compare("list", "page", params, { document, baseline: draft.baseline })
     const sql = "SELECT id, name FROM records WHERE status = 'private-literal'"
     const dataset = workspaceDocumentSchema.parse({
-        version: 2, title: "SQL", queries: [nativeQuery(datasourceId, sql, "records", ["id", "name"], { id: "list" })],
+        version: 3, title: "SQL", queries: [nativeQuery(datasourceId, sql, "records", ["id", "name"], { id: "list" })],
         components: [table],
     })
     const result = await compare("list", "rows", {}, { document: dataset })

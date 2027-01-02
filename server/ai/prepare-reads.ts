@@ -13,7 +13,7 @@ export async function prepareCandidateReads(scope: GenerationScope, draft: Candi
     const issues: WorkspaceDraftIssue[] = []
     const changed = changedBindingQueries(draft.document, draft.mode === "edit" ? original : undefined)
     for (const [i, query] of draft.document.queries.entries()) {
-        if (!query.sql || !changed.has(query.id)) continue
+        if (!changed.has(query.id)) continue
         if (!scope.bindings.has(query.datasourceId)) throw aiFailure("ai_source_scope_changed")
         const path = paths?.get(query.id) ?? ["queries", i, "sql"]
         try {

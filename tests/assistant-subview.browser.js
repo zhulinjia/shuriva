@@ -11,7 +11,7 @@ export default async function assistantSubview(page, origin) {
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const base = { operation: { id: "data.query", version: 2 }, datasourceId: source.id, table: "orders" }
     const saved = await post("/api/workspaces", {
-        version: 2, title: "编辑明细",
+        version: 3, title: "编辑明细",
         queries: [
             { ...base, id: "days", fields: ["day", "n"], timeAxis: { field: "placed_day", as: "day", unit: "day" },
                 sql: "SELECT DATE(placed_day) AS day, COUNT(id) AS n FROM orders GROUP BY DATE(placed_day) ORDER BY day",
@@ -51,6 +51,13 @@ export default async function assistantSubview(page, origin) {
                 assert.ok(result.ok(), answer.code)
                 assert.ok(answer.blocks.some(block => block.kind === "draft" && block.mode === "edit"),
                     text + "：" + answer.blocks.map(block => block.text ?? block.kind).join(" "))
+                if (answer.feedback?.reviewEdit) {
+                    const draft = answer.blocks.find(block => block.kind === "draft")
+                    assert.deepEqual(draft.document.components.slice(0, 2), saved.document.components)
+                    assert.equal(draft.document.components[2]?.subview?.ownerId, "daysChart")
+                    const review = page.getByRole("dialog", { name: "确认工作台变更" })
+                    await review.getByRole("button", { name: "确认并保存" }).click()
+                }
             }),
             button("发送").click(),
         ])
@@ -91,4 +98,18 @@ export default async function assistantSubview(page, origin) {
     await page.keyboard.press("Escape")
     assert.equal(writes.length, 3)
     assert.ok(await selected.isChecked())
+
+    // Renaming the details and switching their opening mode must both be visible before saving.
+    const review = page.getByRole("dialog", { name: "确认工作台变更" })
+    await review.waitFor({ state: "hidden" })
+    await editor.fill("每日订单明细改用弹窗，标题改成订单详情，单号列改为订单编号")
+    await button("发送").click()
+    await review.getByText("「每日订单」的下钻明细从抽屉「每日订单明细」改为弹窗「订单详情」", { exact: true }).waitFor()
+    await review.getByText(/订单编号/).waitFor()
+    assert.equal(writes.length, 3)
+    await page.keyboard.press("Escape")
+    await review.waitFor({ state: "hidden" })
+    const unchanged = await (await page.request.get(url)).json()
+    assert.deepEqual(unchanged.document.components[2], detail)
+    assert.equal(writes.length, 3)
 }

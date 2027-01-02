@@ -15,7 +15,7 @@ export function seedStoreOrders(db: Database.Database) {
 export function storeOrderWorkspace(datasourceId: string): WorkspaceDocument {
     const pageFilters = [{ id: "store", label: "门店", field: "store", operator: "eq", valueType: "text", defaultValue: "江北" } as const]
     return {
-        version: 2,
+        version: 3,
         title: "门店订单看板",
         description: "",
         queries: [{

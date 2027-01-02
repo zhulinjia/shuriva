@@ -17,9 +17,13 @@ export default async function orderPeriods(page, origin) {
     assert.ok((await page.request.put(path + "/metadata", { headers, data: { ...preferences, tables } })).ok())
     const errors = []
     const turns = []
+    const writes = []
     page.on("pageerror", error => errors.push(error.message))
     page.on("request", request => {
         if (request.url() === assistant) turns.push(request.postDataJSON())
+        if (request.url() === workspace && request.method() === "POST" || request.url().startsWith(workspace + "/") && request.method() === "PUT") {
+            writes.push(request.method())
+        }
     })
     let calls = 0
     async function send(name, instruction) {
@@ -36,7 +40,16 @@ export default async function orderPeriods(page, origin) {
         assert.ok(response.ok(), body.code)
         const draft = body.blocks.find(item => item.kind === "draft")
         assert.ok(draft, body.blocks.map(b => b.text ?? b.kind).join(" "))
-        assert.equal(draft.presentation, "live")
+        const creating = turns.length === 1
+        assert.equal(draft.mode, creating ? "create" : "edit")
+        assert.equal(draft.presentation, creating ? undefined : "live")
+        if (!creating) {
+            // Added cards change the layout. A draft alone cannot authorize saving it.
+            const review = page.getByRole("dialog", { name: "确认工作台变更" })
+            await review.waitFor()
+            assert.deepEqual(writes, turns.length === 2 ? [] : ["POST"])
+            await review.getByRole("button", { name: "确认并保存" }).click()
+        }
         assert.ok(body.dialogueRef)
         return { document: draft.document, ref: body.dialogueRef }
     }
@@ -109,5 +122,6 @@ export default async function orderPeriods(page, origin) {
     const finished = await info()
     assert.equal(finished.generationRequests, calls)
     assert.equal(finished.unexpectedRequests, 0)
+    assert.deepEqual(writes, ["POST", "PUT"])
     assert.deepEqual(errors, [])
 }

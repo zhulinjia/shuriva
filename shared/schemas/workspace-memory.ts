@@ -40,10 +40,8 @@ export const savedTaskSchema = z.strictObject({
     workspaceRevision: revision,
     goal: z.enum(["create", "edit"]),
     allOrNothing: z.boolean(),
-    status: z.enum(["active", "paused", "cancelled", "completed"]),
+    status: z.enum(["active", "paused", "cancelled", "closed"]),
     progress: taskProgressSchema,
-    needsReview: z.array(z.string()),
-    missingComponents: z.array(z.string()),
 })
 const base = { workspaceRevision: revision, memoryRevision }
 export const workspaceMemorySchema = z.strictObject({

@@ -1,13 +1,15 @@
 import { useState } from "react"
 import { Copy, MessagesSquare } from "lucide-react"
+import { Link } from "react-router"
+import { executionLocation } from "../navigation"
 import type { LogEntry } from "@shared/schemas/log-center"
 import { eventSummary, kindLabels } from "./event-labels"
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
 import { cn } from "@/lib/utils"
-import { localTime, providers, reviewPhaseLabel, surfaceLabel, tokenDetails } from "./log-labels"
+import { localTime, providers, surfaceLabel, tokenDetails } from "./log-labels"
 import type { LogLine } from "./log-lines"
 
-function CopyId({ name, value }: { name: string; value: string }) {
+export function CopyId({ name, value }: { name: string; value: string }) {
     const [feedback, setFeedback] = useState("")
     async function copy() {
         try {
@@ -37,7 +39,6 @@ function RequestInfo({ report, workspace, thread }: RequestProps) {
     </PopoverContent>
     const context = report.events.find(({ event }) => event.kind === "context")?.event
     const details = tokenDetails(report)
-    const review = report.reviewUsage
     return <PopoverContent className="max-h-[min(90dvh,var(--available-height))] w-[min(24rem,calc(100vw-2rem))] gap-2 overflow-y-auto p-4 text-label wrap-anywhere">
         <PopoverTitle className="text-sm font-semibold">{surfaceLabel(report)} · {workspace}</PopoverTitle>
         <span>{localTime(report.startedAt)} · {report.elapsedMs} ms</span>
@@ -51,15 +52,13 @@ function RequestInfo({ report, workspace, thread }: RequestProps) {
             {report.correctionUsage && <p>局部修复 {report.correctionUsage.local} 次 · 完整重提 {report.correctionUsage.resubmit} 次
                 · 修复期间调用 {report.correctionUsage.calls} 次 · 输入 {report.correctionUsage.inputTokens ?? "未知"}
                 {" / 输出 "}{report.correctionUsage.outputTokens ?? "未知"} Token</p>}
-            {review && (["initial", "local"] as const).map(phase => {
-                const usage = review[phase]
-                return usage.calls > 0 && <p key={phase}>{reviewPhaseLabel[phase]} {usage.calls} 次 · 共 {usage.items} 项 · {usage.elapsedMs} ms
-                    {" · 输入 "}{usage.inputTokens ?? "未知"} / 输出 {usage.outputTokens ?? "未知"} Token</p>
-            })}
             {details && <p>{details}</p>}
             <p>程序 {report.release} · 提示词 {report.promptVersion} · 工具 {context?.kind === "context" ? context.toolsVersion : "未记录"}
                 {report.instance && " · 服务启动标识 " + report.instance}</p>
         </div>
+        <Link to={executionLocation(report.traceId)} className="self-start text-nav font-medium text-primary hover:underline">
+            查看 AI 执行明细
+        </Link>
         {thread && <button type="button" onClick={() => thread(report.conversationId)}
             className="inline-flex items-center gap-1 self-start text-nav text-primary hover:underline">
             <MessagesSquare aria-hidden className="size-3.5" />查看同一对话

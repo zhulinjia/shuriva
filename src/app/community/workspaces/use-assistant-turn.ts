@@ -1,3 +1,4 @@
+import { observeCanvas } from "./layout-observation"
 import { useDraftLog } from "./draft-log"
 import { MAX_ASSISTANT_INSTRUCTION } from "@shared/assistant-limits"
 import type { TransformProposal } from "@shared/schemas/transform-access"
@@ -59,6 +60,7 @@ export function useAssistantTurn(scope: string, initial?: AssistantThread) {
         try {
             const { blocks, traceId, proposal, dialogueRef, feedback, activity, transcript } = await submitAssistantTurn({
                 requestId, conversationId, dialogueRef: thread?.dialogueRef, events: thread?.events, restoreHistory: thread?.restoreHistory, ...input,
+                canvas: input.consultation || standaloneOnly ? undefined : observeCanvas(input.editor),
             }, request.signal, draft.id)
             if (pending.current !== request) return
             if (input.consultation && (proposal || feedback?.dictionaryProposal || blocks.some(block => block.kind !== "text" && block.kind !== "question"))) {

@@ -10,9 +10,8 @@ const tables = ["alpha", "beta"].map(name => ({ name, kind: "table" as const,
     columns: Array.from({ length: 40 }, (_, i) => ({ name: name + "_field_" + i, type: "INTEGER", comment: "注释".repeat(30) })),
 }))
 const query = { sourceId: id, sql: "SELECT alpha_field_0 FROM alpha", destination: "query" }
-const delivery = { goal: "query", requirements: [{ requirement: "查询" }] }
-const batch = { kind: "metadata", calls: tables.map(({ name }, index) =>
-    toolCall("describe_dataset", { sourceId: id, tableName: name, ...(!index && { delivery }) })) }
+const batch = { kind: "metadata", calls: tables.map(({ name }) =>
+    toolCall("describe_dataset", { sourceId: id, tableName: name })) }
 
 for (const mode of ["mixed", "handles", "long"]) test("D19: fit the actual " + mode + " metadata window before committing evidence", async () => {
     const schema = fixtureSchema({ tables, warnings: [] })

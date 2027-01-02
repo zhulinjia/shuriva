@@ -2,7 +2,6 @@ import type { ReadAction } from "../../actions/read-catalog.js"
 import type { ApiActionDefinition } from "../../../shared/schemas/api-action.js"
 import type { Tool } from "ai"
 import type { ToolContract } from "./declarations.js"
-import type { EditPlan } from "../../workspaces/editing/schemas/edit-plan.js"
 import type { z } from "zod"
 import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
 import type { DatasourceColumn, DatasourceTable } from "../../../shared/schemas/datasource-metadata.js"
@@ -30,14 +29,12 @@ export type ToolEvidence = "apiAction" | `contract:${string}`
 
 export type ToolStep = {
     target: "new" | "edit" | "insert" | "count"
+    checkpoint?: boolean
     evidence: ReadonlySet<ToolEvidence>
-    editPlan?: EditPlan
     componentOnly: boolean
     partialEdit: boolean
     standaloneOnly: boolean
-    append: boolean
     sqlSources: readonly WorkspaceToolSource[]
-    apiSources: readonly WorkspaceToolSource[]
     defaults?: { sourceId?: string; tableName?: string }
 }
 
@@ -96,12 +93,11 @@ export type InspectionReference = {
 
 export type WorkspaceToolContext = {
     target?: ToolStep["target"]
+    countTargetId?: string
     componentOnly?: boolean
     workspaceTargets?: Pick<import("../workspace-targets.js").WorkspaceTargets, "page">
     remainingBytes?: number
     standaloneOnly?: boolean
-    /** Server-selected destination. The model cannot set or redirect an append target. */
-    appendTo?(): import("../../../shared/schemas/workspace.js").WorkspaceDocument | undefined
     selectedSourceId?: string
     apiActions?: readonly (ApiActionDefinition & { datasourceId: string })[]
     recordApiAction?(datasourceId: string, operationId: string, revision: string): void
@@ -110,9 +106,8 @@ export type WorkspaceToolContext = {
     inspectionTarget?(sourceId: string, tableName: string, field: string, preview: boolean): InspectionReference | undefined
     recordAction?(action: ReadAction): void
     recordPage?(id: string, table: string, columns: string[], relations: WorkspaceToolDataset["relations"]): void
-    observedColumns?(id: string, table: string): ReadonlySet<string> | undefined
     describeSql?(id: string, sql: string, parameters?: import("../../../shared/schemas/workspace.js").WorkspaceQuery["parameters"]): WorkspaceToolResult<import("./propose-sql.js").SqlDescription>
-    describeWorkspace?(queryId?: string, remainingBytes?: number): unknown
+    describeWorkspace?(queryId?: string, remainingBytes?: number, layoutNodeId?: string, cursor?: number): unknown
     propose?(input: import("../schemas/workspace-tool-input.js").Proposal, staged?: boolean): readonly WorkspaceDraftIssue[]
 }
 

@@ -1,5 +1,5 @@
 import type { TransformExample } from "@shared/schemas/transform-preview"
-import type { ApiPageResult } from "@shared/schemas/api-workspace"
+import type { ApiPageData } from "../api-page"
 import { ApiError } from "@/services/api/http"
 import { reportRuntime } from "@/services/api/log-center"
 import { readWorkspaceRows } from "@/services/api/workspaces"
@@ -14,7 +14,10 @@ import { projectTransform, type ScriptComponent } from "./project"
 import { foreground, privateKey, runtimeVersion, transformScheduler } from "./runtime"
 
 export type Editable = Exclude<ScriptComponent, { type: "placeholder" }>
-export type TrialTarget = { context: QueryContext; params: WorkspaceRuntimeParams; component: Editable; apiPage?: ApiPageResult }
+export type TrialTarget = {
+    context: QueryContext; params: WorkspaceRuntimeParams; component: Editable
+    readSnapshot?: (signal: AbortSignal) => Promise<ApiPageData>
+}
 
 export function targetFields({ context, component }: Pick<TrialTarget, "context" | "component">) {
     const doc = context.document
@@ -77,7 +80,7 @@ export type TrialReads = Map<string, { snapshot: TrialTarget; data: TrialRows }>
 
 export async function tryTransform(target: TrialTarget, candidate: TransformCandidate, signal: AbortSignal,
     proposalRef?: string, reads?: TrialReads) {
-    const { context, params, component, apiPage } = target
+    const { context, params, component, readSnapshot } = target
     const generation = runtimeVersion()
     const check = () => {
         if (!foreground() || generation !== runtimeVersion() || signal.aborted) throw new Error("试运行已失效，请重试。")
@@ -96,7 +99,7 @@ export async function tryTransform(target: TrialTarget, candidate: TransformCand
         const cached = reads?.get(component.id)
         if (cached && (cached.snapshot.context.document !== document || cached.snapshot.component !== component ||
             JSON.stringify(cached.snapshot.params) !== JSON.stringify(params))) throw new Error("读取范围已变化，请重新试运行。")
-        const request = query.api ? apiPage : cached?.data ?? await readWorkspaceRows(context, component.id, params,
+        const request = query.api ? await readSnapshot?.(current) : cached?.data ?? await readWorkspaceRows(context, component.id, params,
             current, component.type === "table" || component.type === "chart", true)
         check()
         current.throwIfAborted()
@@ -110,7 +113,7 @@ export async function tryTransform(target: TrialTarget, candidate: TransformCand
         current.throwIfAborted()
         const deadline = start + grant.ttlMs
         if (performance.now() >= deadline) throw new Error("试运行授权已过期，请重试。")
-        const projected = projectTransform(component, query, spec, grant.fields, request.rows, "partial" in request ? undefined : chartFrame(params, request))
+        const projected = projectTransform(component, query, spec, grant.fields, request.rows, chartFrame(params, request))
         if (!projected) throw new Error("输入字段不可用或超出处理上限，请检查字段或缩小范围。")
         if (!projected.inputs.length) throw new Error("当前没有匹配的记录，无法验证。")
         const key = privateKey(workspace, component.id, grant.digest)

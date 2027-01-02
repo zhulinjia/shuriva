@@ -63,7 +63,7 @@ export type AssistantActivity = z.infer<typeof activitySchema>
 
 // A proposal or preflight can reach the checker without ever being delivered.
 // Planning, evidence lookups and completion messages are separate events.
-const submissionTools = new Set(["propose_workspace", "apply_field_dictionary", "query_dataset", "propose_sql", "validate_query"])
+const submissionTools = new Set(["propose_workspace", "apply_field_dictionary", "propose_sql", "validate_query"])
 export function isSubmissionTool(tool: string) {
     return submissionTools.has(tool)
 }

@@ -21,7 +21,7 @@ const spec: TransformSpec = {
 const root = "/api/workspaces"
 
 function documents(sourceId: string) {
-    const base = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
+    const base = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 3 })
     const table = base.components[0]!
     assert.ok(table.type === "table")
     const query = base.queries[0]!

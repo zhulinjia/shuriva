@@ -37,7 +37,7 @@ test("workspace counts use shared filters and fixed conditions across all pages 
     }
     const stock = { id: "stock", type: "count", title: "库存记录数", queryId: "inventory" }
     const document = {
-        version: 2,
+        version: 3,
         title: "计数验收",
         queries: [
             {
@@ -138,7 +138,7 @@ test("a count card intersects its own conditions with the query and shared contr
     const total = { id: "all", type: "count", title: "全部", queryId: query.id, pageFilters: table.pageFilters }
     const filter = { field: "payment", operator: "eq", value: "pending" }
     const pending = { ...total, id: "pending", title: "待付款", filters: [filter], display: { type: "threshold-alert", props: { threshold: 20 } } }
-    const document = { version: 2, title: "门店订单", queries: [query], components: [table, total, pending] }
+    const document = { version: 3, title: "门店订单", queries: [query], components: [table, total, pending] }
     const post = (url: string, payload: object) => app.inject({ method: "POST", url, headers: { cookie, ...WRITE_HEADERS }, payload })
     const preview = (payload: object, params = {}) => post("/api/workspaces/preview", { document: payload, componentId: pending.id, params })
     const storeA = { controls: { store: "A" } }

@@ -29,7 +29,7 @@ export class FileImportService {
 
     async preview(files: FileUpload[]): Promise<FileImportPreview> {
         const result = await this.#parser.parse(files, true)
-        const labels = { TEXT: "text", INTEGER: "integer", REAL: "number", "": "unknown" } as const
+        const labels = { TEXT: "text", INTEGER: "integer", REAL: "number", DATE: "date", DATETIME: "datetime", "": "unknown" } as const
         return {
             tables: result.tables.map(({ types, ...table }) => ({ ...table, columnTypes: types.map((type) => labels[type]) })),
             warnings: result.warnings,

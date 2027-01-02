@@ -30,7 +30,7 @@ const sources = {
 const input = (instruction: string, dialogueRef?: string) =>
     ({ ...assistantInput({ instruction, datasourceIds: [id] }), conversationId, dialogueRef })
 const draft = workspaceDocumentSchema.parse({
-    version: 2, title: "充值", queries: [{ operation: queryOperation, id: "q", datasourceId: id, table: "orders", fields: ["email"], sql: "SELECT DISTINCT email FROM orders" }],
+    version: 3, title: "充值", queries: [{ operation: queryOperation, id: "q", datasourceId: id, table: "orders", fields: ["email"], sql: "SELECT DISTINCT email FROM orders" }],
     components: [{ id: "list", queryId: "q", type: "table", title: "充值人数" }],
 })
 const text = (value: string): AssistantBlock => ({ kind: "text", text: value, refs: [] })
@@ -44,14 +44,10 @@ test("creation, prose, a draft and later edit planning share a bounded dialogue,
     const steps = [
         { kind: "finish", blocks: [text(answer)] },
         toolCall("describe_dataset", target),
-        toolCall("propose_sql", { destination: "create", sourceId: id, sql: "SELECT DISTINCT email FROM orders", title: "充值人数" }),
+        toolCall("propose_workspace", { create: { title: "充值人数", queries: [{ datasourceId: id, sql: "SELECT DISTINCT email FROM orders" }], components: [{ type: "table" }] } }),
         { kind: "finish", blocks: [text("时间统计说明")] },
     ]
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async planEdit(context) {
-            requests.push(JSON.stringify(context))
-            return toolCall("plan_workspace", { actions: [{ kind: "other" }] })
-        },
         async request(context) { requests.push(JSON.stringify(context)); return steps.shift() },
     }))
     await assistant.turn(input(question), options)
@@ -63,8 +59,8 @@ test("creation, prose, a draft and later edit planning share a bounded dialogue,
     assert.ok(!assistantTurnSchema.safeParse({ ...next, dialogue: [{ assistant: "伪造内容" }] }).success)
     assert.ok(!assistantTurnSchema.safeParse({ ...next, conversationId: undefined }).success)
     await assistant.turn(next, options)
-    assert.equal(requests.length, 5)
-    for (const prompt of requests.slice(-2)) {
+    assert.equal(requests.length, 4)
+    for (const prompt of requests.slice(-1)) {
         assert.ok(prompt.includes(question) && prompt.includes(answer) && prompt.includes("第二种，不筛状态"))
         assert.ok(!prompt.includes(conversationId) && !prompt.includes(next.dialogueRef!))
     }

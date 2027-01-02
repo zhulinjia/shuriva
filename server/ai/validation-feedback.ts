@@ -1,4 +1,7 @@
 import type { z } from "zod"
+import { pageFilterIssueSchema } from "../../shared/schemas/workspace-blocks/validate-page-bindings.js"
+import { bindingKindSchema, layoutConstraintSchema, type LayoutConstraint } from "../../shared/schemas/workspace.js"
+import type { BindingFeedback } from "./binding-feedback.js"
 import { draftRuleSchema, type RejectedBatch } from "../../shared/schemas/assistant-trace.js"
 import { aiFailure } from "./failure.js"
 import { diagnosticFields, objectFields } from "./schemas/diagnostic-fields.js"
@@ -11,11 +14,18 @@ export type Feedback = {
     reason: string
     stage?: "contract" | "analysis" | "prepare" | "binding"
     tool?: string
+    cached?: true
     callIndex?: number
     batch?: RejectedBatch
     unknownCount?: number
     allowedProperties?: string[]
     constraint?: {
+        layout?: LayoutConstraint
+        pageFilter?: z.infer<typeof pageFilterIssueSchema> & {
+            relatedPath?: (string | number)[]
+            properties?: ("label" | "operator" | "valueType" | "defaultValue")[]
+        }
+        binding?: BindingFeedback
         transformBlocked?: TransformBlock
         expected?: string
         minimum?: number
@@ -31,6 +41,12 @@ export type Feedback = {
 }
 
 type Issue = z.ZodError["issues"][number]
+
+export function withoutBinding(issue: Feedback) {
+    if (!issue.constraint?.binding) return issue
+    const { binding: _binding, ...constraint } = issue.constraint
+    return { ...issue, constraint }
+}
 type Detail = Pick<Feedback, "reason" | "constraint">
 
 function choicesOf(values: readonly unknown[], fallback: string): Detail {
@@ -57,7 +73,14 @@ function size(issue: Extract<Issue, { code: "too_small" | "too_big" }>): Detail 
 function describe(issue: Issue): Detail {
     switch (issue.code) {
         case "custom":
-            if (typeof issue.params?.publicReason === "string") return { reason: issue.params.publicReason }
+            if (typeof issue.params?.publicReason === "string") {
+                const layout = issue.params.layout === undefined ? undefined : layoutConstraintSchema.safeParse(issue.params.layout).data
+                const pageFilter = issue.params.pageFilter && pageFilterIssueSchema.safeParse(issue.params.pageFilter).data
+                if (pageFilter) return { reason: issue.params.publicReason, constraint: { pageFilter } }
+                const kind = issue.params.bindingKind === undefined ? undefined : bindingKindSchema.safeParse(issue.params.bindingKind).data
+                return { reason: issue.params.publicReason, ...(layout && { constraint: { layout } }),
+                    ...(kind && { constraint: { binding: { kind } } }) }
+            }
             break
         case "invalid_type": return { reason: "缺少参数或类型错误，需要 " + issue.expected, constraint: { expected: issue.expected } }
         case "too_big": case "too_small": return size(issue)
@@ -68,6 +91,13 @@ function describe(issue: Issue): Detail {
         case "unrecognized_keys": return { reason: "包含协议未声明的属性，只提交工具允许的字段。" }
     }
     return { reason: "参数组合不符合当前工具协议，核对模式、必填项和互斥项。" }
+}
+
+// A truncated location describes a region, never an exact edit target.
+export function feedbackPath(path: readonly PropertyKey[]) {
+    const safe = diagnosticFields.pathOf(path)
+    if (safe.length < path.length) safe[safe.length - 1] = "*"
+    return safe
 }
 
 // Nested union errors use branch-relative paths. Only descend when the submitted
@@ -84,7 +114,7 @@ function issuesAt(issues: readonly Issue[], prefix: readonly PropertyKey[], outp
                 continue
             }
         }
-        output.push({ code: issue.code, path: diagnosticFields.pathOf(path), stage: "contract", ...describe(issue),
+        output.push({ code: issue.code, path: feedbackPath(path), stage: "contract", ...describe(issue),
             ...(issue.code === "unrecognized_keys" && { unknownCount: issue.keys.length }) })
     }
 }
@@ -145,12 +175,22 @@ export const DRAFT_FEEDBACK_LIMIT = 6
 
 export function draftFeedback(issues: readonly Pick<WorkspaceDraftIssue, "code" | "path" | "rule" | "diagnostic">[]): Feedback[] {
     return issues.slice(0, DRAFT_FEEDBACK_LIMIT).map(issue => {
-        const path = diagnosticFields.pathOf(issue.path)
+        const path = feedbackPath(issue.path)
         if (issue.diagnostic) {
             const { code, stage, reason, constraint } = issue.diagnostic
             return { path, code, stage, reason, ...(constraint && { constraint }) }
         }
         return { code: issue.rule ?? issue.code, path, reason: failureReasons[issue.code], stage: issue.code === "invalid_document" ? "contract" : "binding" }
+    })
+}
+
+// Draft validators work relative to the document. Both a proposed document
+// and a pre-submit check use the same envelope and the same public paths.
+export function workspaceFeedback(issues: readonly WorkspaceDraftIssue[]) {
+    return draftFeedback(issues).map(issue => {
+        const root = issue.path[0]
+        if (["candidate", "target", "independent", "mode", "presentation"].includes(String(root))) return issue
+        return { ...issue, path: ["candidate", ...issue.path] }
     })
 }
 

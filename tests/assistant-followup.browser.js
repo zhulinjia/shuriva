@@ -17,7 +17,7 @@ export default async function assistantFollowup(page, origin) {
     const source = await post("/api/datasources", { name: "支付验收库", engine: "sqlite", config: { path: paymentPath } })
     await grantFixture(page, origin, source.id)
     const saved = await post("/api/workspaces", {
-        version: 2, title: "金额精度",
+        version: 3, title: "金额精度",
         queries: [{
             id: "payments", datasourceId: source.id, table: "payments", fields: ["payment_id", "user_id", "amount"],
             operation: { id: "data.query", version: 2 }, sql: "SELECT payment_id, user_id, amount FROM payments ORDER BY payment_id", limit: 5,

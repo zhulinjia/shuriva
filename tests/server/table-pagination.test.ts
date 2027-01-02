@@ -22,7 +22,7 @@ async function setup(t: TestContext) {
     const control = { id: "person", field: "name", label: "姓名", valueType: "text", operator: "eq" }
     const table = { ...documentFor(source).components[0], controls: [control] }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "记录", queries: [query],
+        version: 3, title: "记录", queries: [query],
         components: [table, { id: "card", title: "指标", type: "count", queryId: "records" }],
     })
     const initialDocument = {
@@ -62,9 +62,12 @@ test("table totals use fixed, live and historical filters without counting only 
     await total(versions, { ...body, targetRevision: revision, params }, 2)
     await total(preview, { componentId, document: documentFor(source), params: { table: { search: { fields: ["name"], value: "Ana" } } } }, 3)
     const [page, size] = await Promise.all([post(url, body, "1"), post(url, body)])
-    assert.deepEqual(page.json(), { rows: [{ id: 2, name: "Ana" }], hasMore: true })
+    assert.deepEqual(page.json(), { rows: [{ id: 2, name: "Ana" }], hasMore: true, defaultSorts: [{ field: "id", direction: "asc" }] })
     assert.deepEqual(size.json(), { total: 4 })
     const projected = (change: object) => ({ ...document, queries: [{ ...query, ...change }], components: [table] })
+    // A temporary sort overrides the SQL order without changing the default restored by the table.
+    const explicit = await post(url, { ...body, params: { orderBy: { field: "id", direction: "desc" } } }, "1")
+    assert.deepEqual(explicit.json(), { rows: [{ id: 5, name: "Ben" }], hasMore: true, defaultSorts: page.json().defaultSorts })
     await total(preview, { componentId, document: projected({ sql: "SELECT DISTINCT name FROM records WHERE id > 1", identity: undefined, fields: ["name"] }) }, 3)
     const groups = projected({
         fields: ["name", "times"], identity: undefined,

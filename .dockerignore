@@ -35,4 +35,5 @@
 **/.backup
 **/dumps
 **/file-sources
+**/api-cache
 **/.git

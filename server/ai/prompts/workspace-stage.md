@@ -1,0 +1,1 @@
+- 按需以 continue=true 暂存有效版本。仅增量提交携带 baseRef=最新 checkpoint.ref，创建增量包含新增 queries、components 以及可选的完整 layout，编辑增量只填新增 operations。完整重提省略 baseRef。最后一组省略 continue。分组与 followUp 不能同时使用。

@@ -1,3 +1,4 @@
+import { unavailableExplanation, proposalDocument } from "../fixtures/assistant-input.js"
 import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
@@ -25,13 +26,11 @@ const sources = {
 const inspect = toolCall("describe_dataset", target)
 const marker = "rejected-" + randomUUID()
 const people = {
-    version: 2, title: "下单人数",
+    version: 3, title: "下单人数",
     queries: [{ id: "q", datasourceId: id, operation: queryOperation, table: "orders", fields: ["people"], sql: "SELECT COUNT(DISTINCT buyer_id) AS people FROM orders" }],
     components: [{ type: "metric", id: "card", queryId: "q", field: "people", title: "下单人数" }],
 }
-const propose = (title: string) => toolCall("propose_workspace", {
-    mode: "create", presentation: "live", candidate: { ...people, title, queries: people.queries.map(({ id, datasourceId, sql }) => ({ id, datasourceId, sql })) },
-})
+const propose = (title: string) => toolCall("propose_workspace", { create: proposalDocument({ ...people, title, queries: people.queries.map(({ id, datasourceId, sql }) => ({ id, datasourceId, sql })) }) })
 const mixed = { kind: "metadata", calls: [toolCall("describe_dataset", target), propose(marker)] }
 
 test("a mixed batch runs no calls and one new decision can use the already observed order fields", async () => {
@@ -138,8 +137,9 @@ for (const surface of ["create", "edit"] as const) {
         type Prompt = { dialogue?: { user?: string; blocked?: string }[]; instruction: string; question?: string }
         const sent: Prompt[] = []
         const assistant = new WorkspaceAssistant(sources, () => ({
-            async request(raw, { beforeSend }) {
-                beforeSend(Buffer.byteLength(JSON.stringify(raw)))
+            async request(raw, options) {
+                if (options.finishMode === "explanation") return unavailableExplanation(raw, options)
+                options.beforeSend(Buffer.byteLength(JSON.stringify(raw)))
                 sent.push(raw as Prompt)
                 if (sent.length <= 3) return { kind: "malformed", text: marker }
                 return { kind: "finish", blocks: [{ kind: "text", text: "已收到统计口径。" }] }
@@ -173,7 +173,11 @@ for (const surface of ["create", "edit"] as const) {
         const input = { ...assistantInput({ ...task, current }), conversationId: randomUUID() }
         let requests = 0
         const assistant = new WorkspaceAssistant(sources, () => ({
-            async request() { requests++; return { kind: "malformed" } },
+            async request(context, options) {
+                if (options.finishMode === "explanation") return unavailableExplanation(context, options)
+                requests++
+                return { kind: "malformed" }
+            },
         }))
         let dialogueRef: string | undefined
         const [first] = await assistant.turn(input, { ...turnOptions, onDialogue(value) { dialogueRef = value } })
@@ -191,27 +195,24 @@ for (const surface of ["create", "edit"] as const) {
     })
 }
 
-test("repeated invalid planning stops on stalled progress even with extra repair allowance", async () => {
+test("repeated invalid proposals stop on stalled progress even with extra repair allowance", async () => {
     const current = workspaceDocumentSchema.parse(people)
     for (const [repairs, stallLimit, expected] of [[6, 2, 3], [0, 5, 1], [1, 5, 2]] as const) {
         let calls = 0
         const assistant = new WorkspaceAssistant(sources, () => ({
-            async planEdit() { calls++; return toolCall("plan_workspace", { actions: [] }) },
-            async request() { throw new Error("unexpected extra request") },
+            async request(_input,options) { if(options.finishMode==="explanation") return { kind:"finish",blocks:[] }; calls++; return toolCall("propose_workspace", { operations: [] }) },
         }), { limits: { ...defaultAssistantLimits, repairs, stallLimit } })
         const result = await assistant.turn(assistantInput({ ...task, current }), turnOptions)
-        assert.match(assertClarification(result).text, /编辑计划/)
+        assert.match(assertClarification(result).text, /工作台|修改/)
         assert.equal(calls, expected)
     }
 })
 
 test("reusing an observed single measure binds only the explicit output", async () => {
     const current = workspaceDocumentSchema.parse(people)
-    const steps = [toolCall("describe_workspace", {}), inspect, toolCall("propose_workspace", {
-        mode: "operations", presentation: "live", candidate: { operations: [
+    const steps = [toolCall("describe_workspace", {}), inspect, toolCall("propose_workspace", { operations: [
             { type: "component.add", component: { id: "second", type: "metric", title: "用户总数", queryId: "q", field:"people" } },
-        ] },
-    })]
+        ] })]
     const assistant = new WorkspaceAssistant(sources, () => ({ async request() { return steps.shift() } }))
     const [draft] = await assistant.turn(assistantInput({ ...task, current, instruction: "新增一张相同的统计卡" }), turnOptions)
     assert.ok(draft?.kind === "draft")
@@ -221,22 +222,21 @@ test("reusing an observed single measure binds only the explicit output", async 
 })
 
 test("a claimed edit without a proposal gets one reminder and can still deliver the planned change", async () => {
-    const current = workspaceDocumentSchema.parse({ version: 2, title: "下单记录",
+    const current = workspaceDocumentSchema.parse({ version: 3, title: "下单记录",
         queries: [{ id: "q", datasourceId: id, operation: queryOperation, table: "orders", fields: ["buyer_id"], sql: "SELECT buyer_id FROM orders" }],
         components: [{ id: "list", type: "table", title: "订单列表", queryId: "q" }],
     })
     const input = assistantInput({ ...task, current, instruction: "为订单列表加一个总数卡片" })
     let calls = 0
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async planEdit() { return toolCall("plan_workspace", { actions: [{ kind: "add", outputs: ["count"] }] }) },
         async request(raw) {
             calls++
             if (calls === 1) return toolCall("describe_workspace", {})
-            if (calls === 2) return { kind: "finish", blocks: [{ kind: "text", text: "已复制。" }] }
+            if (calls === 2) return toolCall("propose_workspace",{operations:[{ type:"component.add",component:{ type:"count",id:"total",title:"已复制。",queryId:"unknown" } }] })
             assert.ok("validation" in (raw as object))
             assert.ok(!JSON.stringify(raw).includes("已复制。"))
             const component = { type: "count", id: "total", title: "总数", queryId: "q" }
-            return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [{ type: "component.add", component }] } })
+            return toolCall("propose_workspace", { operations: [{ type: "component.add", component }] })
         },
     }))
     const [block] = await assistant.turn(input, turnOptions)

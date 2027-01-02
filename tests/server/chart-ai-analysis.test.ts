@@ -2,7 +2,6 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { publicAnalysis, validateRetainedValues } from "../../server/ai/chart-config.js"
-import { preflightEdit } from "../../server/workspaces/editing/edit-preflight.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
@@ -40,34 +39,26 @@ const chart = {
 const analysis = { target: 923456.75, warning: 812345.25, summary: true }
 const privateValues = /923,?456|812,?345/
 const original = workspaceDocumentSchema.parse({
-    version: 2, title: "销售", queries: [query], components: [{ ...chart, analysis }],
+    version: 3, title: "销售", queries: [query], components: [{ ...chart, analysis }],
 })
 const task = { datasourceIds: [id], current: original, instruction: "改为近90天，与上年同期对比，加7天移动平均，显示累计和异常标记" }
-const action = { kind: "update", aspect: "analysis", targetId: "trend" } as const
 const patch = (analysis: unknown, time?: object) => ({
     operations: [{ type: "component.update", componentId: "trend", changes: { analysis, ...(time && { time }) } }],
 })
 
-test("one planned aspect can lead to two verified local chart edits", async () => {
-    const changes = { time: { unit: "week" }, appearance: { legend: false } }
-    const time = { ...action, aspect: "time" } as const
-    const style = { ...action, aspect: "appearance" } as const
-    const actions = [style]
+test("one proposal can combine two verified local chart edits", async () => {
+    const changes = { time: { unit: "week" }, appearance: { grid: false } }
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit() { return toolCall("plan_workspace", { actions }) },
         async request() {
-            return toolCall("propose_workspace", { mode: "operations", candidate: {
-                operations: [{ type: "component.update", componentId: "trend", changes }],
-            } })
+            return toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: "trend", changes }] })
         },
     }))
-    const [block] = await assistant.turn(assistantInput({ ...task, instruction: "改为按周显示，隐藏图例" }), turnOptions)
+    const [block] = await assistant.turn(assistantInput({ ...task, instruction: "改为按周显示，隐藏网格" }), turnOptions)
     assert.ok(block?.kind === "draft")
     const updated = { ...chart, time: { ...chart.time, ...changes.time }, appearance: changes.appearance, analysis }
     assert.deepEqual(block.document, { ...original, components: [updated] })
     const edit = prepareWorkspaceEdit(original, { operations: [{ type: "component.update", componentId: "trend", changes }] })
     assert.ok(edit && matchesEdit(original, block.document, edit.target))
-    assert.ok(preflightEdit(original, { actions: [style, style] }))
     for (const extra of [{ title: "其他标题" }, { chartType: "area" },
         { analysis: { ...analysis, movingAverage: 7 } }, { appearance: undefined }]) {
         const next = workspaceDocumentSchema.parse({ ...original, components: [{ ...updated, ...extra }] })
@@ -79,9 +70,6 @@ test("one planned aspect can lead to two verified local chart edits", async () =
         ...updated, chartType: "bar", analysis: { ...analysis, movingAverage: 7 },
     }, { ...chart, id: "peer" }] })
     const paired = workspaceDocumentSchema.parse({ ...original, components: [...original.components, { ...chart, id: "peer" }] })
-    const combined = [...actions, time, action,
-        { kind: "changeView", targetId: "trend", chartType: "bar" } as const]
-    assert.equal(preflightEdit(paired, { actions: combined }), undefined)
     const expanded = prepareWorkspaceEdit(paired, { operations: [{ type: "component.update", componentId: "trend",
         changes: { ...changes, chartType: "bar", analysis: { movingAverage: 7 } } }] })
     assert.ok(expanded && matchesEdit(paired, full, expanded.target))
@@ -98,16 +86,12 @@ test("analysis uses the submitted raw values without a second currency or langua
 test("comparison and date edits compose without disclosing saved thresholds or changing query scope", async () => {
     const changes = { comparison: "year", movingAverage: 7, cumulative: true, anomaly: true }
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), privateValues)
-            return toolCall("plan_workspace", { actions: [action, { ...action, aspect: "time" }] })
-        },
         async request(input) {
             assert.doesNotMatch(JSON.stringify(input), privateValues)
             const { results } = input as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
             assert.match(JSON.stringify(results), /"summary":true/)
-            return toolCall("propose_workspace", { mode: "operations", candidate: patch(changes, { range: { type: "rolling", unit: "day", count: 90 } }) })
+            return toolCall("propose_workspace", patch(changes, { range: { type: "rolling", unit: "day", count: 90 } }))
         },
     }))
     const [block] = await assistant.turn(assistantInput(task), turnOptions)
@@ -134,11 +118,10 @@ test("replacements and copied views retain private values, partial and full clea
     assert.deepEqual(replaced.components[0], { ...chart, analysis: { ...analysis, comparison: "previous" } })
     assert.match(describeVersionChanges(original, replaced).join(" "), /上一周期/)
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit(input) {
+        async request(input) {
             assert.doesNotMatch(JSON.stringify(input), privateValues)
-            return toolCall("plan_workspace", { actions: [{ kind: "addView", targetId: "trend", chartType: "bar" }] })
+            return toolCall("propose_workspace", { operations: [{ type: "component.derive", componentId: "trend", chartType: "bar" }] })
         },
-        async request() { throw Error("Expected a local view edit") },
     }))
     const [block] = await assistant.turn(assistantInput({ ...task, instruction: "另外增加柱状图" }), turnOptions)
     assert.ok(block?.kind === "draft")
@@ -157,7 +140,7 @@ test("replacements and copied views retain private values, partial and full clea
 test("new and edited thresholds follow the candidate while saved values stay bound to the original measure", async () => {
     const settings = { target: 1234.5, warning: -10.25, top: 10, share: true }
     const instruction = "显示销售前 10 天及占比，目标线设为 1,234.5，预警值为 -10.25"
-    const document = { version: 2, title: "销售", queries: [query], components: [{ ...chart, analysis: settings }] }
+    const document = { version: 3, title: "销售", queries: [query], components: [{ ...chart, analysis: settings }] }
     const created = await scriptedDraft(source, { datasourceIds: [id], instruction }, "create", () => ({...document,queries:[{id:query.id,datasourceId:id,sql:query.sql,timeAxis:query.timeAxis}]}), "data")
     assert.deepEqual(created, workspaceDocumentSchema.parse(document))
     const zero = await scriptedDraft(source, { ...task, instruction: "预警线改为 0" }, "operations", () => patch({ warning: 0 }))

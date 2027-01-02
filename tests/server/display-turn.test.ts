@@ -10,7 +10,7 @@ const parameters = { p0: "defined-filter" }
 const table = { id: "people", type: "table", queryId: "q", title: "人员" }
 const email = { field: "email", label: "邮箱", width: 190, hint: "private-hint" }
 const original = workspaceDocumentSchema.parse({
-    version: 2, title: "列表",
+    version: 3, title: "列表",
     queries: [{
         id: "q",
         datasourceId,
@@ -39,52 +39,23 @@ const source = {
     }),
 }
 test("a record copy mixed with a setting can be replanned as a reviewed independent step", async () => {
-    const copy = { kind: "copy", targetId: table.id }
-    const setting = { kind: "update", targetId: table.id, aspect: "form" }
-    for (const allOrNothing of [false, true]) {
-        let plans = 0
-        let reviews = 0
-        const assistant = new WorkspaceAssistant(source, () => ({
-            async planEdit(context) {
-                if (++plans === 1) return toolCall("plan_workspace", { actions: [copy, setting],
-                    delivery: { goal: "edit", review: true, allOrNothing, requirements: [
-                        { requirement: "复制表格" }, { requirement: "修改副本设置" },
-                    ] } })
-                assert.partialDeepStrictEqual(context, { validation: [{ tool: "plan_workspace", code: "edit_constraint",
-                    path: ["actions"] }], delivery: { goal: "edit", allOrNothing } })
-                return toolCall("plan_workspace", { actions: [copy],
-                    targets: [{ taskId: "t1", kind: "copy", componentId: table.id, sourceId: table.id }] })
-            },
-            async request(context, options) {
-                if (options.finishMode === "explanation") {
-                    assert.ok(allOrNothing)
-                    assert.partialDeepStrictEqual(context, { withheld: { allOrNothing, unverified: 1 } })
-                    assert.doesNotMatch(JSON.stringify(context), /private-|defined-filter|新标题/)
-                    return { kind: "finish", blocks: [{ kind: "explanation", text: "尚有一项未通过核实，按要求没有交付部分结果。" }] }
-                }
-                const { expected } = context as { expected: { possibleRefs: string[] }[] }
-                reviews++
-                assert.equal(expected[0]?.possibleRefs.length, 1)
-                assert.equal(expected[1]?.possibleRefs.length, 0)
-                return toolCall("review_delivery", { decision: "deliver", items: [
-                    { taskId: "t1", status: "completed", refs: expected[0]?.possibleRefs },
-                    { taskId: "t2", status: "blocked", reason: "副本没有编辑入口", suggestion: "核实可编辑字段后配置入口" },
-                ] })
-            },
-        }))
-        const blocks = await assistant.turn(assistantInput({ current: original, instruction: "复制表格并调整编辑设置",
-            datasourceIds: [datasourceId] }), turnOptions)
-        assert.equal(plans, 2)
-        assert.equal(reviews, 1)
-        const result = blocks.find(b => b.kind === "draft")
-        if (allOrNothing) {
-            assert.equal(result, undefined)
-            assert.partialDeepStrictEqual(blocks, [{ kind: "text", modelText: true, blocked: "validation" }])
-        } else {
-            assert.ok(result?.reuse?.kind === "copy")
-            const cloned = result.document.components.find(c => c.id === result.reuse?.targetId)
-            assert.ok(cloned?.type === "table" && !cloned.form && cloned.queryId !== table.queryId)
-            assert.deepEqual(result.document.components[0], original.components[0])
-        }
-    }
+    const copy = { type: "component.copy", componentId: table.id }
+    const setting = { type:"component.update",componentId:table.id,changes:{form:null} }
+    let plans = 0
+    const assistant = new WorkspaceAssistant(source, () => ({
+        async request(context) {
+            if (++plans === 1) return toolCall("propose_workspace", { operations: [copy, setting] })
+            assert.partialDeepStrictEqual(context, { validation: [{ tool: "propose_workspace", code: "invalid_input",
+                path: ["operations"] }] })
+            return toolCall("propose_workspace", { operations: [copy] })
+        },
+    }))
+    const blocks = await assistant.turn(assistantInput({ current: original, instruction: "复制表格并调整编辑设置",
+        datasourceIds: [datasourceId] }), turnOptions)
+    assert.equal(plans, 2)
+    const result = blocks.find(b => b.kind === "draft")
+    assert.ok(result?.reuse?.kind === "copy")
+    const cloned = result.document.components.find(c => c.id === result.reuse?.targetId)
+    assert.ok(cloned?.type === "table" && !cloned.form && cloned.queryId !== table.queryId)
+    assert.deepEqual(result.document.components[0], original.components[0])
 })

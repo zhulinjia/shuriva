@@ -1,5 +1,5 @@
 import { assertClarification, assertDraft, assistantInput, scriptedDraft, toolCall, turnOptions, fixtureAccess,
-    fixturePrepareRead, finishDraft, type MockContext } from "../fixtures/assistant-input.js"
+    fixturePrepareRead, finishDraft, type MockContext, proposalDocument } from "../fixtures/assistant-input.js"
 import type { GenerationSources } from "../../server/ai/generation-sources.js"
 import { strict as assert } from "node:assert"
 import { randomUUID } from "node:crypto"
@@ -35,18 +35,19 @@ const query = {
     sql: "SELECT store FROM shops",
 }
 const card = { type: "count", id: "first", title: "门店", queryId: "q" }
-const doc = workspaceDocumentSchema.parse({ version: 2, title: "门店", queries: [query], components: [card] })
+const doc = workspaceDocumentSchema.parse({ version: 3, title: "门店", queries: [query], components: [card] })
 const source = { getPublic: (id: string) => ({ id, engine: "sqlite" as const, name: "样例" }),
     describe: async () => schema, isScopeCurrent: () => true, prepareRead: fixturePrepareRead }
 
 const read = { id: query.id, datasourceId: id, sql: query.sql }
 type Task = Parameters<typeof assistantInput>[0]
 
-async function propose(task: Task, candidate: unknown, mode: "create" | "replace" | "operations" = "create",
+async function propose(task: Task, candidate: object, mode: "create" | "replace" | "operations" = "create",
     sources: GenerationSources = source) {
     const input = assistantInput(task)
     const steps = [...(task.current ? [toolCall("describe_workspace", {})] : []),
-        toolCall("describe_dataset", { sourceId: id, tableName: "shops" }), toolCall("propose_workspace", { mode, candidate })]
+        toolCall("describe_dataset", { sourceId: id, tableName: "shops" }),
+        toolCall("propose_workspace", mode === "operations" ? candidate : { [mode]: candidate })]
     const prompts: MockContext[] = []
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(context) {
@@ -105,7 +106,7 @@ test("typed query, count and HAVING predicates survive different wording with no
         { type: "metric", id: "revenue", title: "销售额", queryId: "summary", field: "total" },
     ]
     for (const instruction of ["只统计金额超过一百、门店不为空的二级记录", "Tier two with known stores", "rank=20, state=2"]) {
-        const turn = await propose({ instruction, datasourceIds: [id] }, { ...doc, queries: reads, components }, "create", catalog)
+        const turn = await propose({ instruction, datasourceIds: [id] }, { ...proposalDocument(doc), queries: reads, components }, "create", catalog)
         const actual = assertDraft(turn.blocks)
         assert.deepEqual(actual.queries.map(({ sql, parameters }) => ({ sql, parameters })), reads.map(({ sql, parameters }) => ({ sql, parameters })))
         assert.deepEqual(actual.components, components)
@@ -113,11 +114,11 @@ test("typed query, count and HAVING predicates survive different wording with no
 })
 
 test("stored values and predicates are not inferred from a new request or component title", async () => {
-    const controls = [{ id: "s", field: "store", valueType: "text", operator: "eq", label: "门店", defaultValue: "west" }]
+    const controls = [{ id: "s", field: "store", operator: "eq", label: "门店", defaultValue: "west" }]
     const components = [{ id: "table", type: "table", queryId: "q", title: "东区", controls }]
     const task = { instruction: "先选西边的店", datasourceIds: [id] }
-    const actual = assertDraft((await propose(task, { ...doc, queries: [read], components })).blocks)
-    assert.deepEqual(actual.components, components)
+    const actual = assertDraft((await propose(task, { ...proposalDocument(doc), queries: [read], components })).blocks)
+    assert.deepEqual(actual.components, [{ ...components[0], controls: [{ ...controls[0], valueType: "text" }] }])
     assert.deepEqual(actual.queries, doc.queries)
 })
 
@@ -131,13 +132,13 @@ test("retained filters survive caption edits and unused queries are rejected", a
         const sql = 'SELECT "' + field + '" FROM shops'
         const current = workspaceDocumentSchema.parse({ ...doc, queries: [{ ...query, fields: [field],
             sql: sql + ' WHERE "' + field + '" = :p', parameters: { p: "stored_value" } }] })
-        const caption = { ...doc, title: "新标题", queries: [{ id: query.id }] }
+        const caption = { ...proposalDocument(doc), title: "新标题", queries: [{ id: query.id }] }
         const rename = await propose({ current, instruction: "只改标题", datasourceIds: [id] }, caption, "replace", context)
         assert.deepEqual(assertDraft(rename.blocks).queries, current.queries)
         assert.match(JSON.stringify(rename.prompts), /stored_value/)
         for (const instruction of ["只改标题", "把" + field + "的标题改为门店状态", "不要清除所有固定条件", "移除" + field + "的固定条件"]) {
             const turn = await propose({ current, instruction, datasourceIds: [id] },
-                { ...doc, queries: [{ ...read, sql }] }, "replace", context)
+                { ...proposalDocument(doc), queries: [{ ...read, sql }] }, "replace", context)
             const result = assertDraft(turn.blocks)
             assert.equal(result.queries[0]?.sql, sql)
             assert.equal(result.queries[0]?.parameters, undefined)
@@ -151,7 +152,7 @@ test("retained filters survive caption edits and unused queries are rejected", a
 
 test("template-like TEXT literals remain bound values throughout generation and execution", async t => {
     const literal = "{{store}}"
-    const candidate = { ...doc, queries: [{ ...read, sql: read.sql + " WHERE store = :value", parameters: { value: literal } }] }
+    const candidate = { ...proposalDocument(doc), queries: [{ ...read, sql: read.sql + " WHERE store = :value", parameters: { value: literal } }] }
     const turn = await propose({ instruction: "按门店标识筛选", datasourceIds: [id] }, candidate)
     const result = assertDraft(turn.blocks)
     const { sql, parameters } = compileQuery({ ...source.getPublic(id), config: { path: ":memory:" } }, result.queries[0]!, schema.tables)
@@ -171,7 +172,7 @@ test("fixed predicates survive preflight and obsolete outer filters cannot disap
         const table = { type: "table", id: "new", title: "门店清单", queryId: "stores" }
         const candidate = (query: object) => mode === "operations" ? { operations: [
             { type: "query.add", query }, { type: "component.add", component: table },
-        ] } : { version: 2, title: "门店", queries: mode === "replace" ? [{ id: read.id }, query] : [query],
+        ] } : { title: "门店", queries: mode === "replace" ? [{ id: read.id }, query] : [query],
             components: mode === "replace" ? [card, table] : [table] }
         const task = { instruction: "显示门店清单", datasourceIds: [id], current: mode === "create" ? undefined : doc }
         const item = { ...read, id: "stores", sql: simple }
@@ -187,14 +188,16 @@ test("fixed predicates survive preflight and obsolete outer filters cannot disap
     }
 })
 
-test("assistant creation and replacement reject an unsupported document version before accepting the draft", async () => {
+test("assistant creation and replacement reject any model-supplied document version before accepting the draft", async () => {
     for (const mode of ["create", "replace"] as const) {
         const task = { instruction: "使用新标题", datasourceIds: [id], current: mode === "replace" ? doc : undefined }
-        const candidate = { ...doc, title: "新标题", queries: [mode === "replace" ? { id: "q" } : read] }
+        const candidate = { ...proposalDocument(doc), title: "新标题", queries: [mode === "replace" ? { id: "q" } : read] }
         assert.deepEqual(assertDraft((await propose(task, candidate, mode)).blocks), { ...doc, title: candidate.title })
-        const invalid = await propose(task, { ...candidate, version: 1 }, mode)
-        assertClarification(invalid.blocks)
-        assert.ok(!invalid.blocks.some(b => b.kind === "draft"))
+        for (const version of [1, doc.version]) {
+            const invalid = await propose(task, { ...candidate, version }, mode)
+            assertClarification(invalid.blocks)
+            assert.ok(!invalid.blocks.some(b => b.kind === "draft"))
+        }
     }
 })
 
@@ -251,7 +254,7 @@ test("provider updates use the revision that was actually edited and preserve lo
 test("typed NULL and string values are distinct regardless of language or punctuation", async () => {
     for (const value of [null, "null", "阳光", "阳光店", "07"]) {
         const item = { ...read, sql: read.sql + " WHERE store = :value", parameters: { value } }
-        const turn = await propose({ instruction: "按刚才选中的门店查看", datasourceIds: [id] }, { ...doc, queries: [item] })
+        const turn = await propose({ instruction: "按刚才选中的门店查看", datasourceIds: [id] }, { ...proposalDocument(doc), queries: [item] })
         const actual = assertDraft(turn.blocks)
         assert.equal(actual.queries[0]?.parameters?.value, value)
     }
@@ -301,7 +304,7 @@ test("targeted join edits see only the authorized target columns projected by th
             assert.match(serialized, /"state"/)
             assert.doesNotMatch(JSON.stringify(results), /private_note/)
             if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
-            return toolCall("propose_workspace", { mode: "count", candidate: { filters: [{ field: "state", operator: "eq", value: "P" }] } })
+            return toolCall("propose_workspace", { operations:[{ type: "component.update", componentId: "first", changes: { filters: [{ field: "state", operator: "eq", value: "P" }] } }] })
         },
     }), { assertSavedEditor: () => current })
     const initial = assertDraft(await assistant.turn(input, turnOptions))

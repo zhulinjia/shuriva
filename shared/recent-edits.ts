@@ -1,7 +1,8 @@
 import { containingSubview, ownedTable, subviewOf } from "./workspace-subviews.js"
 import type { RecentEdits } from "./schemas/assistant-turn.js"
 import type { WorkspaceDocument } from "./schemas/workspace.js"
-import { occupiesCell } from "./workspace-layout.js"
+import { layoutPaths } from "./layout-changes.js"
+import { componentOrder, layoutRoot } from "./workspace-layout.js"
 
 type Saved = { id: string; revision: number; document: WorkspaceDocument }
 type Turn = RecentEdits["turns"][number]
@@ -23,8 +24,10 @@ export function recordEdit(before: WorkspaceDocument, saved: Saved, previous?: R
         JSON.stringify(queries.get(query.id)) !== JSON.stringify(query)).map((query) => query.id))
     const current = saved.document.components
     const visible = new Set(current.map((item) => item.id))
-    const priorOrder = before.components.filter((item) => visible.has(item.id) && occupiesCell(item)).map((item) => item.id)
-    const order = current.filter((item) => old.has(item.id) && occupiesCell(item)).map((item) => item.id)
+    const priorOrder = componentOrder(layoutRoot(before)).filter(id => visible.has(id))
+    const order = componentOrder(layoutRoot(saved.document)).filter(id => old.has(id))
+    const priorPaths = layoutPaths(before)
+    const currentPaths = layoutPaths(saved.document)
     // Moving one chart to the front also shifts every preceding card. Only the chart was targeted.
     const shifted = order.filter((id, index) => priorOrder[index] !== id)
     const candidates = shifted.filter((id) => {
@@ -40,6 +43,10 @@ export function recordEdit(before: WorkspaceDocument, saved: Saved, previous?: R
             changed.push({ id: item.id, change: "updated" })
         }
         else if (moved.has(item.id)) changed.push({ id: item.id, change: "moved" })
+        else {
+            const withoutIndex = (path: ReturnType<typeof priorPaths.get>) => JSON.stringify(path, (key, value) => key === "index" ? undefined : value)
+            if (withoutIndex(priorPaths.get(item.id)) !== withoutIndex(currentPaths.get(item.id))) changed.push({ id: item.id, change: "updated" })
+        }
     }
     const targets = new Map<string, Turn[number]>()
     for (const entry of changed) {

@@ -60,7 +60,7 @@ async function seed(app: Application, path: string, scenario: Scenario) {
 }
 
 function adapter(scenario: Scenario, source: string, target: ReturnType<typeof selectModel>) {
-    const stats = { injected: 0, rejected: 0, live: 0, plans: 0, deliveries: 0 }
+    const stats = { injected: 0, rejected: 0, live: 0, recoveryRequests: 0 }
     const bad = readProposal(source, "SELECT order_day, status, amount FROM commerce_orders", [{
         id: "list", title: "订单列表", type: "table", queryId: "q",
         controls: [{ field: "order_no", operator: "contains" }, { field: "status", operator: "eq" }],
@@ -68,15 +68,14 @@ function adapter(scenario: Scenario, source: string, target: ReturnType<typeof s
     const model: WorkspaceModel = {
         modelId: target.aiModel.modelId,
         async request(raw, options) {
-            const context = raw as { results: unknown[]; recovery?: { phase: string }; validation?: { code: string }[] }
-            if (context.recovery?.phase === "plan") {
-                if (scenario === "fault") assert.ok(stats.injected >= 2 && stats.rejected === stats.injected)
-                assert.ok(options.tools.update_task_progress)
-                stats.plans++
-            } else if (context.recovery?.phase === "deliver") {
-                assert.ok(stats.plans && options.tools.propose_workspace)
-                stats.deliveries++
-            } else if (scenario === "fault" && !stats.plans) {
+            const context = raw as { results: unknown[]; recovery?: { tool: string }; validation?: { code: string }[] }
+            if (context.recovery?.tool === "propose_workspace") {
+                if (!stats.recoveryRequests) {
+                    if (scenario === "fault") assert.ok(stats.injected >= 2 && stats.rejected === stats.injected)
+                    assert.ok(options.tools.update_task_progress && options.tools.propose_workspace)
+                }
+                stats.recoveryRequests++
+            } else if (scenario === "fault" && !stats.recoveryRequests) {
                 // Only emulate the failing prefix. All checks, recovery decisions and final proposals run normally.
                 if (!context.results.length) return toolCall("describe_dataset", { sourceId: source, tableName: "commerce_orders" })
                 if (stats.injected) assert.equal(context.validation?.[0]?.code, "control_field")
@@ -178,8 +177,8 @@ export async function checkPreview(app: Application, reply: AssistantResponse, s
     assert.ok(filtered.every(row => Object.values(row).includes("pending")))
     stage = scenario + " search"
     assert.ok(!search && gap)
-    assert.ok(items.some(i => i.status === "completed" && i.componentIds?.includes(table.id)))
-    assert.ok(!items.some(i => i.status === "completed" && /搜索订单号|订单号搜索/.test(i.requirement)))
+    assert.ok(gap)
+    assert.ok(!table.controls?.some(control => control.field === "reference" && control.operator === "contains"))
 }
 
 async function exercise(app: Application, source: string, scenario: Scenario, target: ReturnType<typeof selectModel>) {
@@ -201,7 +200,7 @@ async function exercise(app: Application, source: string, scenario: Scenario, ta
     })
     const reply = assistantResponseSchema.parse({ blocks, requestId, feedback, traceId: randomUUID() })
     console.log(JSON.stringify({ scenario, model: target.aiModel.modelId, ...stats, blocks: reply.blocks.map(b => b.kind) }))
-    assert.ok(stats.live > 0 && (scenario === "natural" || stats.plans > 0 && stats.deliveries > 0))
+    assert.ok(stats.live > 0 && (scenario === "natural" || stats.recoveryRequests > 0))
     const generationCalls = stats.live
     stage = scenario + " preview"
     await checkPreview(app, reply, scenario)

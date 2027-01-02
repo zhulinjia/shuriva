@@ -9,7 +9,8 @@ import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { triggerQuery } from "../../server/actions/bindings.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
-import { fixturePrepareRead, assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import {
+    fixturePrepareRead, assertClarification, assistantInput, finishDraft, toolCall, turnOptions, unavailableExplanation, type MockContext, proposalDocument, } from "../fixtures/assistant-input.js"
 
 const sourceId = randomUUID()
 const resourceId = randomUUID()
@@ -18,7 +19,7 @@ const config = { host: "127.0.0.1", port: 5432, schema: "public", ssl: false,
     database: "shuriva_note_" + resourceId.replaceAll("-", ""), user: "reader", password: "fixture-reader" }
 const query = { id: "ticket", datasourceId: sourceId, sql: "SELECT pk, memo FROM tickets" }
 const candidate = {
-    version: 2, title: "售后", queries: [query],
+    version: 3, title: "售后", queries: [query],
     components: [{ type: "table", id: "items", queryId: "ticket", title: "查询" }],
     actions: [{ id: "update", operation: "support.note.update", version: 1, trigger: { componentId: "items", event: "rowSubmit" } }],
 }
@@ -43,15 +44,20 @@ async function propose(mode: "ok" | "revoke" | "hidden" | "noFields" | "noCatalo
         ] }] }),
     }
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async request(context, { tools }) {
+        async request(context, options) {
+            const { tools } = options
             const { results } = context as MockContext
             assert.doesNotMatch(JSON.stringify(context), /bindingFingerprint|fixture-writer|fixture-verifier|allowed-state|fixture-reader/)
+            if (options.finishMode === "explanation") {
+                assert.doesNotMatch(JSON.stringify(context), /support\.note\.update|memo|tickets|fixture-|SELECT/)
+                return unavailableExplanation(context, options)
+            }
             if (mode === "disabled") {
                 assert.doesNotMatch(JSON.stringify(context), /support\.note\.update|bindingFingerprint/)
                 assert.partialDeepStrictEqual(context, { standaloneOnly: true })
                 assert.equal(tools.propose_workspace, undefined)
                 assert.equal(tools.describe_workspace, undefined)
-                return toolCall("propose_workspace", { mode: "replace", candidate })
+                return toolCall("propose_workspace", { replace: proposalDocument(candidate) })
             }
             if (current) {
                 assert.deepEqual((context as { rebind?: string[] }).rebind, ["items"])
@@ -70,7 +76,7 @@ async function propose(mode: "ok" | "revoke" | "hidden" | "noFields" | "noCatalo
             }
             const draft = mode === "forged" ? { ...candidate, actions: [{ ...candidate.actions[0], keyField: "pk" }] } : candidate
             return toolCall("propose_workspace", {
-                mode: current ? "replace" : "create", candidate: draft, ...(mode === "revoke" && { followUp: true }),
+                [current ? "replace" : "create"]: proposalDocument(draft), ...(mode === "revoke" && { followUp: true }),
             })
         },
     }), { catalog: new ReadActionCatalog(undefined, policy) })
@@ -79,7 +85,7 @@ async function propose(mode: "ok" | "revoke" | "hidden" | "noFields" | "noCatalo
 
 test("a new note action requires both observed capability and field evidence, without exposing execution details", async () => {
     const [draft] = await propose("ok")
-    assert.ok(draft?.kind === "draft" && draft.document.version === 2)
+    assert.ok(draft?.kind === "draft" && draft.document.version === 3)
     const binding = draft.document.actions?.[0]
     assert.ok(binding?.operation === "support.note.update" && binding.keyField === "pk")
     const scoped = structuredClone(draft.document)
@@ -100,13 +106,13 @@ test("revoking the grant at the last model step prevents stale action delivery",
 
 test("renewed permission needs a new reviewed binding, with fresh capabilities and fields", async () => {
     const [old] = await propose("ok")
-    assert.ok(old?.kind === "draft" && old.document.version === 2)
+    assert.ok(old?.kind === "draft" && old.document.version === 3)
     const fingerprint = old.document.actions![0]!.bindingFingerprint
     assert.ok(assertClarification(await propose("disabled", old.document)).blocked)
     assertClarification(await propose("noCatalog", old.document))
     assertClarification(await propose("noFields", old.document))
     const [edit] = await propose("ok", old.document)
-    assert.ok(edit?.kind === "draft" && edit.mode === "edit" && edit.document.version === 2)
+    assert.ok(edit?.kind === "draft" && edit.mode === "edit" && edit.document.version === 3)
     assert.notEqual(edit.document.actions![0]!.bindingFingerprint, fingerprint)
     assert.equal(old.document.actions![0]!.bindingFingerprint, fingerprint)
 })

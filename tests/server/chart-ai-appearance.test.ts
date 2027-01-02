@@ -2,6 +2,8 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
+import { describeForModel } from "../../server/ai/candidate-editor.js"
+import { chartAppearanceIssues } from "../../server/ai/chart-config.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
@@ -25,7 +27,7 @@ const appearance = {
 }
 const chart = { id: "trend", title: "分析", type: "chart", chartType: "line", queryId: "q", xField: "step", yField: "users" }
 const original = workspaceDocumentSchema.parse({
-    version: 2, title: "图表", queries: [{
+    version: 3, title: "图表", queries: [{
         id: "q",
         datasourceId: id,
         table: "data",
@@ -36,23 +38,60 @@ const original = workspaceDocumentSchema.parse({
     components: [{ ...chart, appearance }, { type: "table", title: "详情", queryId: "q", id: "table" }],
 })
 const task = { datasourceIds: [id], current: original, instruction: "改暖色，关闭网格，清除横轴标题" }
-const action = { kind: "update", aspect: "appearance", targetId: "trend" } as const
 const patch = (appearance: unknown, componentId = "trend") => ({
     operations: [{ type: "component.update", componentId, changes: { appearance } }],
 })
 
+test("a chart exposes only applicable styles and keeps saved, dormant choices on unrelated edits", async () => {
+    const current = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, chartType: "pie", appearance }] })
+    const visible = describeForModel(current).components[0]!
+    assert.ok(visible.type === "chart")
+    assert.deepEqual(visible.appearance, { palette: "ocean" })
+    const changed = await scriptedDraft(source, { ...task, current }, "replace", copy => ({
+        ...(copy as object), queries: [{ id: "q" }], title: "分类",
+    }))
+    assert.deepEqual(changed, { ...current, title: "分类" })
+})
+
+test("inactive styles are rejected together on new charts, not on restored documents or resets", () => {
+    const pie = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, chartType: "pie", appearance }] })
+    const issues = chartAppearanceIssues(pie, null)
+    assert.deepEqual(issues.map(issue => issue.path), ["grid", "labels", "height", "smooth", "legend"].map(key =>
+        ["components", 0, "appearance", key]))
+    assert.doesNotMatch(JSON.stringify(issues), /private-/)
+    assert.deepEqual(chartAppearanceIssues(pie, pie), [])
+    const reset = prepareWorkspaceEdit(pie, patch({ grid: null }))!
+    assert.deepEqual(chartAppearanceIssues(reset.document, pie), [])
+    const changed = prepareWorkspaceEdit(pie, patch({ grid: false }))!
+    assert.deepEqual(chartAppearanceIssues(changed.document, pie).map(issue => issue.path), [["components", 0, "appearance", "grid"]])
+})
+
+test("an unsupported bar style gives actionable field feedback and a corrected patch can finish", async () => {
+    const current = workspaceDocumentSchema.parse({ ...original, components: [{ ...chart, chartType: "bar" }] })
+    let attempts = 0
+    const assistant = new WorkspaceAssistant(source, () => ({
+        async request(input) {
+            if (!attempts++) return toolCall("propose_workspace", patch({ smooth: true, labels: true }))
+            const { validation } = input as { validation: { path: unknown[]; reason: string }[] }
+            assert.deepEqual(validation[0]?.path, ["candidate", "operations", 0, "changes", "appearance", "smooth"])
+            assert.match(validation[0]!.reason, /柱状图.*平滑曲线/)
+            return toolCall("propose_workspace", patch({ labels: true }))
+        },
+    }))
+    const [block] = await assistant.turn(assistantInput({ ...task, current, instruction: "显示柱状图的数值标签" }), turnOptions)
+    assert.ok(block?.kind === "draft")
+    assert.equal(attempts, 2)
+    assert.deepEqual(block.document.components[0], { ...chart, chartType: "bar", appearance: { labels: true } })
+})
+
 test("partial appearance patches keep other styling, queries and hidden captions", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), /private-/)
-            return toolCall("plan_workspace", { actions: [action] })
-        },
         async request(input) {
             assert.doesNotMatch(JSON.stringify(input), /private-/)
             const { results } = input as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
             assert.match(JSON.stringify(results), /"palette":"ocean"/)
-            return toolCall("propose_workspace", { mode: "operations", candidate: patch({ palette: "warm", grid: false, xTitle: null }) })
+            return toolCall("propose_workspace", patch({ palette: "warm", grid: false, xTitle: null }))
         },
     }))
     const [block] = await assistant.turn(assistantInput(task), turnOptions)
@@ -76,21 +115,15 @@ test("whole-document replacements and a second view retain saved captions withou
     })
     assert.deepEqual(replaced.components[0], { ...chart, appearance: { ...appearance, labels: false, height: 600 } })
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), /private-/)
-            return toolCall("plan_workspace", { actions: [
-                { kind: "addView", targetId: "trend", chartType: "area" }, { kind: "remove", targetId: "table" },
-            ] })
-        },
         async request(input) {
             assert.doesNotMatch(JSON.stringify(input), /private-/)
             const { results } = input as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
             const component = (results[0]!.data as typeof original).components[0]!
-            return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [
-                { type: "component.add", component: { ...component, id: "second", chartType: "area" } },
+            return toolCall("propose_workspace", { operations: [
+                { type: "component.add", deriveFrom:component.id, component: { ...component, id: "second", chartType: "area" } },
                 { type: "component.remove", componentId: "table" },
-            ] } })
+            ] })
         },
     }))
     const [block] = await assistant.turn(assistantInput({ ...task, instruction: "加面积图，删除表格" }), turnOptions)

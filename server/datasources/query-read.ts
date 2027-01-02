@@ -23,6 +23,8 @@ export type ReadOptions = QueryExecutionOptions & ExportRead & ProbeRead & {
     evaluatedAt?: number
     link?: ChartLinkConstraint
     scopeOwner?: WorkspaceQuery
+    /** Server-resolved reads sharing an API operation with its private detail tables. */
+    snapshotQueries?: readonly WorkspaceQuery[]
 }
 
 // Executing a query and inspecting its SQL must compile the same authorized projection.

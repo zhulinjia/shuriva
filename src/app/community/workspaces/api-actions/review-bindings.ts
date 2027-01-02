@@ -1,8 +1,11 @@
+import { createContext } from "react"
 import { aiFieldSelection } from "@shared/datasource-metadata"
 import type { ApiActionBinding } from "@shared/schemas/api-action"
 import type { DatasourceSchema } from "@shared/schemas/datasource-metadata"
 import type { WorkspaceQuery } from "@shared/schemas/workspace"
 import type { ActionEditor } from "./launcher"
+
+export const ApiRepairContext = createContext<(() => void) | undefined>(undefined)
 
 type Change = {
     id: string; key: string; title: string; note: string; revision?: string
@@ -19,16 +22,17 @@ export function reviewBindings(document: ActionEditor["document"], actions: ApiA
         const metadata = schema(id)
         const table = metadata?.tables.find(t => t.name === query.table)
         if (table?.api?.revision === query.api.revision) continue
-        const missing = query.fields.filter(f => !table?.columns.some(c => c.name === f))
+        // Output aliases cannot identify the source fields. Save recompiles the SQL with current permissions.
         const allowed = metadata && aiFieldSelection(metadata.preferences.access, metadata.tables)
-        const restricted = !!allowed && query.fields.some(f => !allowed(query.table, f))
-        const revision = missing.length || restricted ? undefined : table?.api?.revision
+        const restricted = !!allowed && !table?.columns.some(c => allowed(query.table, c.name))
+        const revision = restricted ? undefined : table?.api?.revision
         const titles = document?.components.flatMap(c => c.type !== "placeholder" && c.queryId === query.id ? [c.title] : [])
         changes.push({ id, query, key: JSON.stringify(["read", id, query.id, revision]), revision,
             title: "查询 " + query.table + " · " + titles?.join("、"),
-            note: !table?.api ? "查询暂不可用，请检查接口是否启用。" : missing.length ? "缺少字段 " + missing.join("、") :
-                restricted ? "部分字段不在 AI 授权范围内，无法按原字段重新绑定。" :
-                (table.api.automatic ? "允许自动读取" : "手动读取") + " · " + query.fields.join("、") })
+            note: !table?.api ? "查询暂不可用，请检查接口是否启用。" :
+                restricted ? "接口不在 AI 授权范围内，无法重新绑定。" :
+                (table.api.automatic ? "允许自动读取" : "手动读取") + " · 查询输出 " + query.fields.join("、") +
+                "。保存时将核对 SQL 依赖的接口字段和权限。" })
     }
     for (const action of actions) {
         const id = action.datasourceId

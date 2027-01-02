@@ -16,7 +16,7 @@ async function setup(page, origin) {
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const response = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
-            version: 2, title: "核对字段变更",
+            version: 3, title: "核对字段变更",
             queries: [{
                 id: "records",
                 datasourceId: source.id,

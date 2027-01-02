@@ -4,7 +4,7 @@ import { useWarnBeforeUnload } from "@/hooks/use-warn-before-unload"
 import { ApiError } from "@/services/api/http"
 import { workspaceEditorKey } from "./navigation"
 
-export function useCommunityLeave(onLogout: () => Promise<void>, safeDestination: RefObject<string | null>) {
+export function useCommunityLeave(onLogout: () => Promise<void>, safeDestination: RefObject<string | null>, onDiscard: () => void) {
     const [dirty, setDirty] = useState(false)
     const [saving, setSaving] = useState(false)
     const [confirmLogout, setConfirmLogout] = useState(false)
@@ -69,7 +69,10 @@ export function useCommunityLeave(onLogout: () => Promise<void>, safeDestination
             onConfirm() {
                 if (pending) return
                 if (confirmLogout) void logout()
-                else blocker.proceed?.()
+                else if (blocker.state === "blocked") {
+                    onDiscard()
+                    blocker.proceed()
+                }
             },
         },
     }

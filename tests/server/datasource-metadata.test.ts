@@ -15,7 +15,7 @@ import type { DatasourcePreferences, DatasourceSchema } from "../../shared/schem
 import type { Storage } from "../../server/storage.js"
 import { assistantResponseSchema, evidenceResponseSchema } from "../../shared/schemas/assistant-turn.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assistantInput } from "../fixtures/assistant-input.js"
+import { assistantInput, proposalDocument } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
@@ -260,7 +260,7 @@ test("SQLite table limit permits partial evidence but never a draft bound to an 
     assert.equal(schema.json().tables.length, 500)
     assert.ok(schema.json().warnings.some((warning: { code: string }) => warning.code === "tables_truncated"))
     const document = workspaceDocumentSchema.parse({
-        ...documentFor(id), version: 2,
+        ...documentFor(id), version: 3,
         queries: [{ ...documentFor(id).queries[0], table: "table_0", fields: ["id"], sql: "SELECT id FROM table_0" }],
     })
     let attemptDraft = false
@@ -268,10 +268,9 @@ test("SQLite table limit permits partial evidence but never a draft bound to an 
     await serveSteps(t, storage, (_, results) => {
         calls++
         if (results === undefined) return explanation
-        if (!results) return { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "table_0",
-            delivery: { goal: attemptDraft ? "create" : "answer", requirements: [{ requirement: "查看记录" }] } } }
+        if (!results) return { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "table_0" } }
         return attemptDraft
-            ? { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate: document } }
+            ? { kind: "call", tool: "propose_workspace", args: { create: proposalDocument(document) } }
             : { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }
     })
     const submit = (current?: typeof document) => app.inject({
@@ -328,19 +327,18 @@ test("AI receives selected metadata and descriptions only; current and generated
     const captures: string[] = []
     let invalidResponse = false
     const deniedQuery = { id: "records", datasourceId: id, limit: 2, sql: "SELECT secret_field FROM records" }
-    const document = workspaceDocumentSchema.parse({ ...documentFor(id), version: 2 })
+    const document = workspaceDocumentSchema.parse({ ...documentFor(id), version: 3 })
     document.queries[0]!.fields = ["id", "name"]
     document.queries[0]!.sql = "SELECT id, name FROM records"
     await serveSteps(t, storage, (context, results) => {
         captures.push(context)
         if (results === undefined) return explanation
-        if (!results) return { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "records",
-            delivery: { goal: "create", requirements: [{ requirement: "创建记录列表" }] } } }
+        if (!results) return { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "records" } }
         if (results === 1) return { kind: "call", tool: "list_workspace_capabilities", args: { category: "component" } }
         if (results > 2) return { kind: "finish", blocks: [{ kind: "draft", ref: "r3" }] }
         const query = invalidResponse ? deniedQuery : { ...deniedQuery, sql: document.queries[0]!.sql }
         const candidate = { ...document, queries: [query] }
-        return { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate } }
+        return { kind: "call", tool: "propose_workspace", args: { create: proposalDocument(candidate) } }
     })
     const generate = (current?: typeof document) =>
         app.inject({
@@ -359,7 +357,7 @@ test("AI receives selected metadata and descriptions only; current and generated
     assert.ok(!Object.hasOwn(JSON.parse(captures[1]!), "directory"))
     assert.ok(captures[1]!.includes("用户提供的表说明"))
     assert.ok(captures[1]!.includes("用户提供的字段说明"))
-    const excludedCurrent = workspaceDocumentSchema.parse({ ...documentFor(id), version: 2 })
+    const excludedCurrent = workspaceDocumentSchema.parse({ ...documentFor(id), version: 3 })
     const standalone = await generate(excludedCurrent)
     assert.equal(standalone.statusCode, 200)
     assert.ok(!standalone.json().blocks.some((block: { kind: string }) => block.kind === "draft"))
@@ -404,8 +402,7 @@ test("SQLite evidence pages use the signed cursor without model calls and stop a
         const { page } = JSON.parse(context) as { page?: { args: object } }
         return results
             ? { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }
-            : { kind: "call", tool: "list_datasets", args: { ...page?.args ?? { search: "demo" },
-                delivery: { goal: "answer", requirements: [{ requirement: "查看目录" }] } } }
+            : { kind: "call", tool: "list_datasets", args: { ...page?.args ?? { search: "demo" } } }
     })
     const submit = (instruction: string, ref?: string) => app.inject({
         method: "POST", url: "/api/assistant/turns", headers,

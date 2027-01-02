@@ -17,8 +17,8 @@ export const apiInputSchema = z.strictObject({
 })
 export const apiFieldSchema = z.strictObject({
     key: apiKeySchema, label: label.optional(), path: apiPathSchema, type: valueType, ai: z.boolean().optional(),
-    nullable: z.boolean().optional(),
-})
+    nullable: z.boolean().optional(), format: z.enum(["date", "datetime"]).optional(),
+}).refine(field => !field.format || field.type === "string", "只可为字符串返回字段指定日期或日期时间。")
 export const apiPageSchema = z.strictObject({
     kind: z.enum(["none", "page", "offset", "cursor"]),
     position: apiKeySchema.optional(), size: apiKeySchema.optional(), start: z.int().min(0).max(1).optional(),

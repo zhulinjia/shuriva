@@ -38,8 +38,8 @@ test("saved targeted edits keep sibling sources, private settings and shared que
     const messages: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
         messages.push(String(init.body))
-        return Response.json(chatToolReply(toolCall("plan_workspace", { delivery: { goal: "edit", requirements: [{ requirement: input.instruction }] }, actions: [
-            { kind: "rename", targetId: "table", title: "订单" },
+        return Response.json(chatToolReply(toolCall("propose_workspace", { operations: [
+            { type: "component.update", componentId: "table", changes: { title: "订单" } },
         ] }), "assistant_step"))
     })
     const editor = { ...input.editor, kind: "saved", workspaceId, revision }
@@ -82,10 +82,9 @@ test("HTTP evidence pages do not rerun the model, while a natural-language conti
             assert.doesNotMatch(body, /private-business-value|temporary failure|示例库/)
             return Response.json(chatToolReply({ kind: "finish", blocks: [{ kind: "text", text: "当前连接不可用，可以重新选择来源。" }] }, "assistant_step"))
         }
-        const delivery = { goal: "answer", requirements: [{ requirement: context.instruction }] }
-        const step = context.results.length
+                const step = context.results.length
             ? { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }
-            : context.page ? toolCall(context.page.tool, { ...context.page.args, delivery }) : toolCall("list_datasets", { delivery })
+            : context.page ? toolCall(context.page.tool, { ...context.page.args }) : toolCall("list_datasets", {})
         return Response.json(chatToolReply(step, "assistant_step"))
     })
     const missingSource = await post("turns", { ...input, datasourceIds: [] })
@@ -188,7 +187,7 @@ for (const change of ["logout", "profile", "revision"] as const) {
             } else {
                 await workspaces.update(saved.id, saved.revision, { ...saved.document, title: "已修改" })
             }
-            return Response.json(chatToolReply(toolCall("describe_workspace", { delivery: { goal: "answer", requirements: [{ requirement: input.instruction }] } }), "assistant_step"))
+            return Response.json(chatToolReply(toolCall("describe_workspace", {}), "assistant_step"))
         })
         const payload = { ...input, editor: { ...input.editor, kind: "saved", workspaceId: saved.id, revision: saved.revision } }
         const reply = await app.inject({ method: "POST", url: "/api/assistant/turns", headers, payload })

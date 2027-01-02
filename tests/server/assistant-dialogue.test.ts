@@ -1,3 +1,4 @@
+import { unavailableExplanation, proposalDocument } from "../fixtures/assistant-input.js"
 import { assistantTurnSchema, assistantResponseSchema } from "../../shared/schemas/assistant-turn.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
@@ -56,10 +57,10 @@ test("a model question retains context while the model specifies the NULL predic
                 return toolCall("describe_dataset", { sourceId: id, tableName: "shared" })
             }
             const candidate = {
-                version: 2, title: "人数", queries: [{ id: "q", datasourceId: id, sql: "SELECT COUNT(DISTINCT alpha) AS people FROM shared WHERE alpha IS NOT NULL" }],
+                version: 3, title: "人数", queries: [{ id: "q", datasourceId: id, sql: "SELECT COUNT(DISTINCT alpha) AS people FROM shared WHERE alpha IS NOT NULL" }],
                 components: [{ id: "card", type: "metric", title: "人数", field: "people", queryId: "q" }],
             }
-            return toolCall("propose_workspace", { mode: "create", presentation: "live", candidate })
+            return toolCall("propose_workspace", { create: proposalDocument(candidate) })
         },
     }))
     let dialogueRef: string | undefined
@@ -115,6 +116,7 @@ test("new registered capabilities can be selected and cited without a business i
     const advertised: boolean[] = []
     const model: WorkspaceModel = {
         async request(context, options) {
+            if (options.finishMode === "explanation") return unavailableExplanation(context, options)
             const { results } = context as MockContext
             advertised.push(Object.hasOwn(options.tools, name))
             if (!results.length) return toolCall(name, {})

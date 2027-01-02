@@ -38,7 +38,7 @@ async function workspace(page, origin) {
         sql: "SELECT " + fields.join(", ") + " FROM " + table + " ORDER BY id", limit: 2,
     })
     const members = {
-        type: "table", id: "members", queryId: "members", title: "会员续费", layout: { width: "full" },
+        type: "table", id: "members", queryId: "members", title: "会员续费",
         recordView: {
             kind: "cards", titleField: "name", subtitleField: "tier", statusField: "state", emphasis: ["days", "spent"],
             sections: [{ title: "续费安排", columns: 2, fields: ["progress", "expires"] },
@@ -53,7 +53,7 @@ async function workspace(page, origin) {
         ],
     }
     const inventory = {
-        type: "table", id: "inventory", queryId: "inventory", title: "库存风险", layout: { width: "full" },
+        type: "table", id: "inventory", queryId: "inventory", title: "库存风险",
         recordView: { kind: "list", titleField: "item", subtitleField: "sku", statusField: "state", emphasis: ["available", "minimum", "incoming"] },
         columns: [
             { field: "id", hidden: true },
@@ -64,7 +64,7 @@ async function workspace(page, origin) {
         ],
     }
     return post("workspaces", {
-        version: 2, title: "业务视图验收", components: [members, inventory], queries: [
+        version: 3, title: "业务视图验收", components: [members, inventory], queries: [
             query("members", ["id", "name", "tier", "state", "days", "spent", "progress", "expires", "contact", "internal"]),
             query("inventory", ["id", "item", "sku", "state", "available", "minimum", "incoming", "warehouse", "shelf"]),
         ],

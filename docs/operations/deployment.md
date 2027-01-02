@@ -44,20 +44,24 @@ Compose 只向应用传递列出的设置。未设置 `SHURIVA_AI_ALLOWED_ORIGIN
 | --- | ---: | --- |
 | `SHURIVA_AI_TOOL_CALLS` | 自动 | 每轮工具调用次数上限 |
 | `SHURIVA_AI_MODEL_REQUESTS` | 自动 | 每轮模型请求次数上限 |
-| `SHURIVA_AI_TIMEOUT_SECONDS` | 90 | 单轮超时秒数 |
+| `SHURIVA_AI_TIMEOUT_SECONDS` | 180 | 单轮超时秒数 |
 | `SHURIVA_AI_EXPLANATION_SECONDS` | 8 | 失败后最后一次简短说明的最长等待秒数，受单轮剩余时间和交付预留时间约束 |
 | `SHURIVA_AI_EXPLANATION_TOKENS` | 512 | 最后一次失败说明的输出 Token 上限，仍受单轮剩余额度限制 |
 | `SHURIVA_AI_REPAIRS` | 不单独限制 | 省略或留空使用默认值。正整数限制每轮模型纠错次数，0 关闭模型纠错。程序仍执行绑定与校验 |
 | `SHURIVA_AI_INPUT_TOKENS` | 不单独限制 | 每轮模型累计输入 Token 上限 |
 | `SHURIVA_AI_OUTPUT_TOKENS` | 不单独限制 | 每轮模型累计输出 Token 上限，单次请求最多使用剩余额度 |
-| `SHURIVA_AI_STALL_LIMIT` | 2 | 连续无进展的次数上限。修改 SQL 或绑定后仍命中同一规则，不会仅因错误码相同被判为重复 |
+| `SHURIVA_AI_STALL_LIMIT` | 2 | 连续无进展的阈值。公开资料查阅、只读 SQL 或工作台提案重复失败时可在原预算内换一次策略。修改 SQL 或绑定后仍命中同一规则，不会仅因错误码相同被判为重复 |
 | `SHURIVA_AI_PROMPT_KIB` | 128 | 单次动态上下文上限，单位 KiB |
-| `SHURIVA_AI_REQUEST_KIB` | 1024 | 每轮累计完整请求体上限，含提示词和工具定义，单位 KiB |
+| `SHURIVA_AI_REQUEST_KIB` | 4096 | 每轮累计完整请求体上限，含提示词和工具定义，单位 KiB |
 | `SHURIVA_AI_TOOL_INPUT_BYTES` | 100000 | 单次工具参数字节数上限 |
 | `SHURIVA_AI_TOOL_OUTPUT_BYTES` | 64000 | 单次工具返回字节数上限 |
 | `SHURIVA_AI_TOTAL_TOOL_OUTPUT_BYTES` | 192000 | 每轮工具返回的累计字节数上限 |
 
 单次限制和累计限制分别检查，先达到的限制先起作用。1 KiB 等于 1024 字节。设置 Token 限额后，发送前用完整请求字节数保守预留输入额度，并预留剩余输出额度。收到供应商的有效用量后，按输入和输出分别结算一次。缺少哪项回执，就保留哪项预留，因此可能提前停止。预留量不能作为实际计费量。实例当日用量另由 `SHURIVA_AI_DAILY_REQUESTS` 和 `SHURIVA_AI_DAILY_TOKENS` 控制。
+
+数据源说明补全仍默认使用 90 秒和 1024 KiB。显式设置超时或累计请求体上限会同时覆盖交互助手与说明补全的对应默认值。增加上限可能增加单轮等待时间和模型费用。
+
+交互助手根据本轮请求的实际大小和耗时估算剩余额度，调整可选资料并提示模型为交付、必要复核和纠错留出空间。停滞后的换策略机会占用一次纠错，仍受请求、时间、工具和 Token 限制。继续无效查阅或原样重复已失败的提案会停止，不会重置额度。复用失败结果不重新执行工具，模型请求仍按实际用量计入预算。
 
 ## 健康检查
 

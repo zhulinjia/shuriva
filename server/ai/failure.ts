@@ -20,11 +20,11 @@ const FAILURES = {
     ai_provider_unavailable: ["upstream_failure", "模型服务暂时不可用，请稍后重试。"],
     ai_connection_failed: ["upstream_failure", "无法连接模型服务，请检查服务地址和服务器网络后重试。"],
     ai_endpoint_redirect: ["upstream_failure", "模型服务地址发生重定向，请填写最终接口地址后重试。"],
-    ai_context_too_large: ["invalid_input", "本次任务的资料超出上下文上限，请减少所选范围或分步处理。"],
-    ai_response_too_large: ["upstream_failure", "模型返回的内容过大，请缩小需求后重试。"],
+    ai_context_too_large: ["invalid_input", "本次任务的资料超出可处理的上下文上限。"],
+    ai_response_too_large: ["upstream_failure", "模型本次返回的内容超过大小上限。"],
     ai_invalid_response: ["upstream_failure", "模型返回的内容不符合请求的结构，请确认模型支持结构化输出或指定工具调用。"],
     ai_invalid_table_columns: ["upstream_failure", "表格列配置与查询结果不匹配，未应用修改。只能设置当前结果列的表头和布局。"],
-    ai_query_fields_unavailable: ["upstream_failure", "模型选用了重复或尚未核实的字段，查询未执行。可以先查看表结构，再指定要显示的列。"],
+    ai_query_fields_unavailable: ["upstream_failure", "模型选用了重复或尚未核实的字段，查询未执行。助手需要重新核对表结构和显示列。"],
     ai_invalid_query_plan: ["upstream_failure", "接口投影与已授权的输出字段不一致，未执行查询。"],
     ai_invalid_workspace: ["upstream_failure", "候选工作台未通过校验，无法预览。请重试或更换模型。"],
     ai_source_scope_changed: ["conflict", "所选数据源或提供给 AI 的范围已变更，请确认数据源后重新生成。"],
@@ -33,12 +33,20 @@ const FAILURES = {
     ai_no_progress: ["upstream_failure", "助手重复读取了已有信息，仍未完成本次任务。已有结果保留，可重新尝试。"],
     ai_duplicate_turn: ["conflict", "相同请求正在处理，请稍候。"],
     ai_invalid_tool_call: ["upstream_failure", "模型选择的工具或参数不可用，本次操作已停止。请重试或更换模型。"],
-    ai_tool_budget_exhausted: ["upstream_failure", "本次任务已达到模型请求或工具调用上限，请缩小范围后重试。"],
+    ai_tool_budget_exhausted: ["upstream_failure", "本次任务已达到模型请求或工具调用上限。"],
 } as const satisfies Record<string, readonly [ServiceErrorCode, string]>
 
 export function aiFailure(reason: keyof typeof FAILURES): ServiceError {
     const [category, message] = FAILURES[reason]
     return new ServiceError(category, message, reason)
+}
+
+// Diagnostics may retain the registered explanation, never the exception text,
+// provider response, stack, cause or arbitrary service reason.
+export function modelFailureDetail(error: unknown) {
+    const code = error instanceof ServiceError ? error.reason : undefined
+    if (!code || !Object.hasOwn(FAILURES, code)) return
+    return { code, reason: FAILURES[code as keyof typeof FAILURES][1] }
 }
 
 export function cancellationFailure(signal: AbortSignal): ServiceError {

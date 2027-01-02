@@ -10,7 +10,7 @@ import { automaticTransformInputs, projectedFingerprint, transformProjection } f
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { testAccess } from "../fixtures/native-query.js"
 import { exportRequestSchema, refundRequestSchema } from "../../shared/schemas/workflow.js"
-import { chartLinkBudget, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { inheritedConditions, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { workflowPageParams } from "../../src/app/community/workspaces/runtime/workflow-page.js"
 import { recordPage } from "../../src/components/workspace-blocks/records/record-page.js"
 import { tableDecisions } from "../../src/components/workspace-blocks/table/cells/display-page.js"
@@ -29,7 +29,7 @@ const sources = {
 }
 const rows = { id: "rows", datasourceId: id, table: table.name, fields: columns.map(c => c.name), operation: { id: "data.query", version: 2 }, sql: "SELECT id, zone, channel, amount FROM orders" }
 const list = { id: "list", title: "订单", queryId: rows.id, type: "table" }
-const current = workspaceDocumentSchema.parse({ version: 2, title: "日报", queries: [rows], components: [list] })
+const current = workspaceDocumentSchema.parse({ version: 3, title: "日报", queries: [rows], components: [list] })
 const chart = { id: "extra", type: "chart", title: "金额", queryId: rows.id, chartType: "bar", xField: "zone", yField: "amount" }
 
 const byZone = { ...rows, id: "zones", fields: ["zone", "total"], inputs: ["amount"],
@@ -101,8 +101,8 @@ test("saved pivot searches reserve only their own predicates unless opened as pr
         components:[summaryChart,{ ...summaryChart, id:"second",pageFilters:undefined },{ ...pivot,views:[view],
             ...(privateTable && { subview:{ownerId:summaryChart.id,event:"point",mode:"drawer",title:"指标详情"} }) }],
     })
-    assert.equal(chartLinkBudget(page(),list.id),0)
-    assert.equal(chartLinkBudget(page(true),list.id),3)
+    assert.equal(inheritedConditions(page(),list.id),0)
+    assert.equal(inheritedConditions(page(true),list.id),3)
     assert.equal(workspaceDocumentSchema.safeParse({...page(),queries:[byZone,{...matrix,filters:[{field:"amount",operator:"gte",value:3}]}]}).success,false)
 })
 
@@ -123,17 +123,10 @@ test("workflow parameters emitted after clearing a filter pass both wire schemas
 test("adding a chart to a table cannot silently drop an explicit rename from the same plan", async () => {
     const title = "原始订单"
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async planEdit() {
-            return toolCall("plan_workspace", { actions: [
-                { kind: "rename", targetId: list.id, title },
-                { kind: "addView", targetId: list.id, chartType: "bar", position: "after" },
-            ] })
-        },
         async request(context) {
             const last = (context as MockContext).results.at(-1)
             if (last?.tool === "propose_workspace") return finishDraft(last.ref)
-            return toolCall("propose_workspace", { mode: "operations", presentation: "live",
-                candidate: { operations: [{ type: "component.add", component: chart }] } })
+            return toolCall("propose_workspace", { operations: [{ type:"component.update",componentId:list.id,changes:{title} },{ type: "component.add", component: chart }] })
         },
     }))
     const [block] = await assistant.turn(assistantInput({

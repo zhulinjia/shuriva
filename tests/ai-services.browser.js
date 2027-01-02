@@ -200,6 +200,7 @@ export default async function aiServices(page, origin) {
     await chooser.selectOption(JSON.stringify({ provider: "custom", serviceId: original.serviceId, modelId: "test-model" }))
     await field("描述工作台需求").fill("增加图表")
     await button("发送").click()
+    await page.getByRole("dialog", { name: "确认工作台变更" }).getByRole("button", { name: "确认并保存" }).click()
     await page.getByText("已自动保存", { exact: true }).waitFor()
     await page.getByText("各状态记录数", { exact: true }).waitFor()
     assert.deepEqual(seen[1], { serviceRevision: original.revision, provider: "custom", serviceId: original.serviceId, modelId: "test-model" })

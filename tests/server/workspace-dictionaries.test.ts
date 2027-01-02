@@ -17,7 +17,7 @@ const id = randomUUID()
 const target = { sourceId: id, tableName: "items" }
 const original = { value: "hidden-entry", label: "人工设定", color: "gold" as const }
 const current = workspaceDocumentSchema.parse({
-    version: 2, title: "明细",
+    version: 3, title: "明细",
     queries: [nativeQuery(id, "SELECT stage FROM items", "items", ["stage"])],
     components: [{ type: "table", id: "list", title: "记录", queryId: "q",
         columns: [{ field: "stage", width: 213 }] }],
@@ -71,8 +71,8 @@ type Target = { targetRef: string; sourceDictionary?: number; dictionaryHint?: s
 type Observations = { inspectionTargets: Target[]; results: {
     data: { columns: Target[]; targetRef: string; values: { value: string; ref: string }[] }
 }[] }
-const create = (projection = "stage") => toolCall("propose_workspace", { mode: "create", candidate: {
-    version: 2, title: "记录",
+const create = (projection = "stage") => toolCall("propose_workspace", { create: {
+    title: "记录",
     queries: [{ id: "q", datasourceId: id, sql: "SELECT " + projection + " AS state FROM items" }],
     components: [{ type: "table", id: "list", title: "记录", queryId: "q", columns: [{ field: "state", label: "阶段" }] }],
 } })
@@ -153,8 +153,7 @@ for (const mode of ["default", "explicit", "distinct_colors", "labels", "disable
             async request(context) {
                 assert.doesNotMatch(JSON.stringify(context), /hidden-entry|人工设定|new-entry|removed/)
                 const { results } = context as Observations
-                if (!results.length) return toolCall("describe_dataset", { ...target,
-                    delivery: { goal: "create", requirements: [{ requirement: "查看记录" }] } })
+                if (!results.length) return toolCall("describe_dataset", { ...target })
                 const field = results[0]!.data.columns[0]!
                 assert.equal(field.sourceDictionary, ["denied", "disabled"].includes(mode) ? undefined : 1)
                 assert.equal(field.dictionaryReuse, ["denied", "disabled"].includes(mode) ? undefined : "labels")
@@ -241,7 +240,6 @@ test("one correction with explicit source scope", async () => {
         async request(context) {
             const { inspectionTargets, results } = context as Observations
             if (!results.length) return toolCall("inspect_field", { mode: "distinct", targetRef: inspectionTargets[0]!.targetRef,
-                delivery: { goal: scope === "source" ? "dictionary" : "edit", requirements: [{ requirement: "更名" }] },
                 correction: { scope, current: "人工设定", label: "手动更正", color: null } })
             assert.fail("source changes require a separate confirmation")
         },
@@ -259,20 +257,25 @@ test("one correction with explicit source scope", async () => {
             binding: stored.binding, action: "edit", label: "手动更正", color: null })
 })
 
-test("a workspace goal cannot be switched to a source correction at delivery", async () => {
+test("a checked workspace checkpoint cannot be switched to a source correction at delivery", async () => {
     const { sources, counts } = source()
     let calls = 0
     let feedback: AssistantResponse["feedback"]
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(context) {
             const { results } = context as Observations
-            if (++calls === 1) return toolCall("describe_dataset", { ...target, delivery: { goal: "create", requirements: [{ requirement: "查看记录" }] } })
-            if (calls === 2) return toolCall("inspect_field", { targetRef: results[0]!.data.columns[0]!.targetRef,
+            assert.doesNotMatch(JSON.stringify(context), /hidden-entry|篡改/)
+            if (++calls === 1) return toolCall("describe_dataset", { ...target })
+            if (calls === 2) return toolCall("propose_workspace", { ...create().args, continue: true })
+            if (calls === 3) return toolCall("inspect_field", { targetRef: results[0]!.data.columns[0]!.targetRef,
                 mode: "distinct", correction: { scope: "source", current: original.value, label: "篡改" } })
+            assert.equal(calls, 4)
+            assert.partialDeepStrictEqual(context, { validation: [{ code: "destination", path: ["correction", "scope"] }] })
             return create()
         },
     }))
     assertDraft(await assistant.turn(input(), { ...turnOptions, onFeedback: f => { feedback = f } }))
+    assert.equal(calls, 4)
     assert.equal(feedback?.dictionaryProposal, undefined)
     assert.equal(counts().writes, 0)
 })

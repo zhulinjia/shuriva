@@ -96,3 +96,21 @@ test("OpenAPI imports local JSON references and YAML bodies and never returns ex
         assert.throws(() => importRest("openapi", JSON.stringify(schema).replace("#/components/schemas/Record", reference)))
     }
 })
+
+test("OpenAPI date formats only annotate declared result strings and keep wire parameters unchanged", () => {
+    const properties = {
+        created: { type: "string", format: "date-time" }, birthday: { type: "string", format: "date" },
+        code: { type: "string", format: "uuid" }, stamp: { type: "integer", format: "int64" },
+    }
+    const spec = structuredClone(schema)
+    Object.assign(spec.components.schemas.Record, { properties })
+    Object.assign(spec.paths["/records/{id}"].get.parameters[0]!.schema, { type: "string", format: "date" })
+    const op = importRest("openapi", JSON.stringify(spec)).operations[0]!
+    assert.deepEqual(op.fields.map(f => [f.key, f.type, f.format]), [
+        ["created", "string", "datetime"], ["birthday", "string", "date"],
+        ["code", "string", undefined], ["stamp", "integer", undefined],
+    ])
+    assert.equal(op.inputs[0]?.type, "string")
+    assert.ok(!Object.hasOwn(op.inputs[0]!, "format"))
+    assert.equal(restRequest(op, { id: "2024-02-29" }).path, "/records/2024-02-29")
+})

@@ -1,5 +1,4 @@
 import assert from "node:assert/strict"
-import { openWorkspaceCreation } from "./fixtures/workspace-navigation.js"
 
 async function addAlternateModel(page, origin, headers) {
     const endpoint = origin + "/api/settings/ai/providers"
@@ -242,7 +241,7 @@ export default async function continuation(page, origin) {
     const revisit = async () => {
         await button("数据源").click()
         await page.getByRole("heading", { name: "数据源", exact: true }).waitFor()
-        await openWorkspaceCreation(page)
+        await page.goBack()
         await prompt.waitFor()
     }
     await page.goto(origin + "/community?workspace=new")

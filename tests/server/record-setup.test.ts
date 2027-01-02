@@ -10,7 +10,7 @@ import { nativeQuery, testAccess } from "../fixtures/native-query.js"
 
 function base() {
     return workspaceDocumentSchema.parse({
-        version: 2, title: "编辑", queries: [nativeQuery(randomUUID(), "SELECT id, name FROM records",
+        version: 3, title: "编辑", queries: [nativeQuery(randomUUID(), "SELECT id, name FROM records",
             "records", ["id", "name"], { identity: "id" })],
         components: [{ id: "t", type: "table", title: "客户", queryId: "q" }],
     })

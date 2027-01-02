@@ -1,14 +1,18 @@
 import { memo, useMemo, useRef, type CSSProperties, type ReactNode } from "react"
-import { ArrowDown, ArrowUp } from "lucide-react"
+import { ArrowDown, ArrowUp, Braces, Maximize2 } from "lucide-react"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { useEventCallback } from "@/components/ui/use-event-callback"
 import type { WorkspaceQuery, WorkspaceTableColumn as Column } from "@shared/schemas/workspace"
 import type { WorkspaceQueryRow } from "@shared/schemas/workspace-results"
-import type { BlockConfig } from "../shared/types"
+import type { BlockConfig, BlockResult } from "../shared/types"
 import { useTableViewport } from "./use-table-viewport"
 import { largePageCells, useInitialRows } from "./use-initial-rows"
 import { recordKey } from "./record-key"
 import { renderTableValue } from "./cells/table-value"
+import { CellActions } from "./cells/cell-actions"
+import { autoFoldAt } from "./cells/text-preview"
+import { ColumnMenu } from "./columns/column-menu"
+import type { SearchProps } from "./filters/rules"
 import { cellContent, decisionAt, type DisplayPage } from "./cells/display-page"
 import { groupHeaders, selectionWidth, tableGeometry, type ColumnPosition } from "./columns/geometry"
 import { cellStyles, position } from "./columns/cell-styles"
@@ -18,6 +22,8 @@ import { handleCellKey, useClipboard } from "./selection/clipboard"
 
 type Sort = NonNullable<WorkspaceQuery["orderBy"]>
 type TableProps = {
+    scripts?: BlockResult["columnScripts"]
+    search: SearchProps
     fields: readonly string[]
     disabledSorts?: readonly string[]
     columns?: readonly Column[]
@@ -42,7 +48,7 @@ type TableProps = {
     retained?: boolean
 }
 
-function ColumnHeaders({ slots, layout, onSort, orders, sortable, rowLayout }: {
+function ColumnHeaders({ slots, layout, onSort, orders, sortable, rowLayout, scripts, search }: Pick<TableProps, "scripts" | "search"> & {
     rowLayout: boolean
     sortable: readonly string[]
     slots: ColumnPosition[]
@@ -63,7 +69,7 @@ function ColumnHeaders({ slots, layout, onSort, orders, sortable, rowLayout }: {
                 key={field}
                 scope="col"
                 title={title}
-                className="relative h-9 bg-muted pr-3 pl-3 max-[880px]:pl-2"
+                className="group/header relative h-9 bg-muted pr-8 pl-3 max-[880px]:pl-2"
                 style={{ textAlign: column.align, width: rowLayout ? width : undefined, ...position(offsets) }}
                 aria-label={label}
                 aria-sort={ariaSort}
@@ -99,6 +105,8 @@ function ColumnHeaders({ slots, layout, onSort, orders, sortable, rowLayout }: {
                         {priority >= 0 && orders.length > 1 && <span aria-hidden className="text-xs">{priority + 1}</span>}
                     </button>
                 ) : <span className="block truncate">{label}</span>}
+                {layout && <ColumnMenu column={column} layout={layout} scripts={scripts} search={search}
+                    onSort={sortable.includes(field) ? onSort : undefined} />}
                 {layout && <ResizeHandle label={label} width={width} change={(value) => layout.change(field, { width: value })} />}
             </TableHead>
         )
@@ -157,11 +165,12 @@ const RowCells = memo(function RowCells({ row, transforms, index, visible, decis
         const value = content.kind === "error" ? (
             <span className="text-muted-foreground">{content.message ?? (history ? "不可预览" : "处理失败")}</span>
         ) : renderTableValue(content.value, content.appearance)
-        return { kind: content.kind, value, title: content.kind === "text" ? content.value : undefined }
+        const json = !decision && row[field] !== null && typeof row[field] === "object"
+        return { kind: content.kind, value, json, title: content.kind === "text" ? content.value : undefined }
     }), [row, transforms, index, visible, decisions, history])
 
     return visible.map(({ field }, colIndex) => {
-        const { kind, value, title } = values[colIndex]!
+        const { kind, value, title, json } = values[colIndex]!
         const copyable = copy && kind !== "error"
         return (
             <td
@@ -173,6 +182,13 @@ const RowCells = memo(function RowCells({ row, transforms, index, visible, decis
                 className={styles[colIndex]!.className}
                 style={styles[colIndex]!.style}
             >
+                {copyable && title && (json || title.length > autoFoldAt) && (
+                    <button type="button" data-view-content aria-label={json ? "查看 JSON" : "查看完整内容"}
+                        title={json ? "查看 JSON" : "查看完整内容"}
+                        className="float-right ml-1 inline-flex size-6 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:ring-2">
+                        {json ? <Braces className="size-4" /> : <Maximize2 className="size-3.5" />}
+                    </button>
+                )}
                 {value}
             </td>
         )
@@ -213,8 +229,9 @@ const WorkspaceRow = memo(function WorkspaceRow({
 
 const WorkspaceRows = memo(function WorkspaceRows({
     rows, rowKeyField, selectedKey, rowAction, leadingCell, checked, decisions, history, retained, transforms,
-    visible, slots, rowLayout, actions, density, copyColumns, write,
-}: RowOptions & {
+    visible, slots, rowLayout, actions, density, copyColumns, write, scripts, search, feedback, fields,
+}: RowOptions & Pick<TableProps, "scripts" | "search" | "fields"> & {
+    feedback: ReactNode
     density: TableLayout["density"]
     visible: readonly Column[]
     slots?: ColumnPosition[]
@@ -227,19 +244,22 @@ const WorkspaceRows = memo(function WorkspaceRows({
     const { body, mounted } = useInitialRows(rows.length, visible.length, rowLayout)
     const cells = useMemo(() => cellStyles(visible, slots, padding, rowLayout), [visible, slots, padding, rowLayout])
     return (
-        <TableBody ref={body} aria-busy={mounted ? true : undefined} inert={retained}
-            className={rows.length ? undefined : "after:table-row after:h-(--last-body-height)"} onKeyDown={copyColumns ? (event) =>
-            handleCellKey(event, rows, copyColumns, write, decisions) : undefined}>
-            {rows.map((row, index) => {
-                const id = recordKey(row, rowKeyField)
-                const key = id !== undefined ? `record:${typeof id}:${id}` : `index:${index}`
-                if (mounted && !mounted.has(index)) return <tr key={key} aria-hidden data-pending-row className={placeholder} />
-                return <WorkspaceRow key={key} row={row} index={index} highlighted={selectedKey !== undefined && id === selectedKey}
-                    checked={!!checked?.has(index)} leadingCell={leadingCell} rowAction={rowAction} actions={actions}
-                    transforms={transforms} visible={visible} cells={cells}
-                    decisions={decisions} history={history} copy={!!copyColumns} />
-            })}
-        </TableBody>
+        <CellActions scripts={scripts} search={search} write={write} feedback={feedback}
+            page={copyColumns && { rows, fields, columns: copyColumns, decisions }}>
+            <TableBody ref={body} aria-busy={mounted ? true : undefined} inert={retained}
+                className={rows.length ? undefined : "after:table-row after:h-(--last-body-height)"} onKeyDown={copyColumns ? (event) =>
+                handleCellKey(event, rows, copyColumns, write, decisions) : undefined}>
+                {rows.map((row, index) => {
+                    const id = recordKey(row, rowKeyField)
+                    const key = id !== undefined ? `record:${typeof id}:${id}` : `index:${index}`
+                    if (mounted && !mounted.has(index)) return <tr key={key} aria-hidden data-pending-row className={placeholder} />
+                    return <WorkspaceRow key={key} row={row} index={index} highlighted={selectedKey !== undefined && id === selectedKey}
+                        checked={!!checked?.has(index)} leadingCell={leadingCell} rowAction={rowAction} actions={actions}
+                        transforms={transforms} visible={visible} cells={cells}
+                        decisions={decisions} history={history} copy={!!copyColumns} />
+                })}
+            </TableBody>
+        </CellActions>
     )
 })
 
@@ -271,11 +291,14 @@ export function WorkspaceTable(props: TableProps) {
                     <GroupRow slots={geometry.slots} leading={leading} actions={actionable} rowLayout={rowLayout} />
                     <TableRow>
                         {leadingCell && <TableHead scope="col" className="sticky left-0 z-1 bg-muted px-0 text-center">{leadingHeader}</TableHead>}
-                        <ColumnHeaders rowLayout={rowLayout} sortable={fields.filter(field => !disabledSorts?.includes(field))} slots={geometry.slots} layout={layout} orders={sortOrders ?? (orderBy ? [orderBy] : [])} onSort={onSort} />
+                        <ColumnHeaders scripts={props.scripts} search={props.search} rowLayout={rowLayout}
+                            sortable={fields.filter(field => !disabledSorts?.includes(field))} slots={geometry.slots}
+                            layout={layout} orders={sortOrders ?? (orderBy ? [orderBy] : [])} onSort={onSort} />
                         {rowAction && <TableHead scope="col" style={actions} className="border-l bg-muted px-3">操作</TableHead>}
                     </TableRow>
                 </TableHeader>
                 <WorkspaceRows rows={props.rows} rowKeyField={props.rowKeyField} selectedKey={props.selectedKey}
+                    fields={fields} scripts={props.scripts} search={props.search} feedback={clipboard.feedback}
                     rowAction={rowAction} leadingCell={leadingCell} checked={props.checked} decisions={props.decisions}
                     history={history} retained={retained}
                     transforms={props.transforms} visible={visible} slots={slots} rowLayout={rowLayout} actions={actions}

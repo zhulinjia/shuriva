@@ -1,8 +1,16 @@
-import { type ApiOperation, type ApiInput, type ApiValues, type ApiReadParams, apiCapabilitySchema } from "../../../shared/schemas/api-source.js"
+import { type ApiOperation, type ApiInput, type ApiValues, type ApiReadParams, apiCapabilitySchema, apiReadParamsSchema } from "../../../shared/schemas/api-source.js"
 import { ServiceError } from "../../errors.js"
 
 export function invalid(message: string): never {
     throw new ServiceError("invalid_input", message)
+}
+
+export function batchSize(op: ApiOperation, fallback = 50) {
+    const choices = op.inputs.find(input => input.key === op.page.size)?.choices
+    if (!choices) return fallback
+    const supported = choices.map(Number).filter(n => choices.includes(String(n)) && apiReadParamsSchema.shape.size.safeParse(n).success)
+    if (!supported.length) invalid("请核对接口允许的分页大小。")
+    return Math.max(...supported)
 }
 
 function scalar(input: ApiInput, value: unknown) {
@@ -53,7 +61,7 @@ export function capabilities(op: ApiOperation, revision: string) {
 }
 
 export function parameters(op: ApiOperation, params: ApiReadParams, cursor?: string): ApiValues {
-    const { inputs, sort, page = 1, size = 50 } = params
+    const { inputs, sort, page = 1, size = batchSize(op) } = params
     const reserved = managed(op)
     if (Object.keys(inputs).some(key => reserved.includes(key) || !op.inputs.some(i => i.key === key))) invalid("参数未声明或不可覆盖。")
     const values: ApiValues = { ...op.constants, ...inputs }

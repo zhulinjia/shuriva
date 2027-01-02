@@ -10,12 +10,15 @@ import type { CreateOperation } from "../../create-operation.js"
 import { ServiceError } from "../../errors.js"
 import type { ApiStore } from "./store.js"
 import { capabilities, invalid, parameters, validateInputs } from "./parameters.js"
-import { checkResponse, graphqlData, inferStructure, upstream } from "./result.js"
+import { checkResponse, graphqlData, inferStructure, projectResponse, upstream } from "./result.js"
 import { fromIntrospection, graphqlRequest, importGraphql, introspectionRequest, validateGraphql } from "./graphql.js"
 import { importRest, restRequest, validateRest } from "./rest.js"
 import { ApiTransport } from "./transport.js"
 import { ApiReads } from "./reads.js"
+import { ApiPageLoader } from "./page-loader.js"
 import { isDeepStrictEqual } from "node:util"
+
+const sqlTypes = { string: "TEXT", boolean: "BOOLEAN", integer: "INTEGER", number: "DOUBLE", date: "DATE", datetime: "DATETIME" } as const
 
 function validate(source: ApiSource) {
     if (source.engine === "rest" && source.schema) invalid("REST 来源不接受 GraphQL Schema。")
@@ -28,7 +31,10 @@ function validate(source: ApiSource) {
 
 export class ApiService {
     readonly #reads = new ApiReads()
-    constructor(private readonly store: ApiStore, private readonly transport = new ApiTransport()) {}
+    readonly pages: ApiPageLoader
+    constructor(private readonly store: ApiStore, private readonly transport = new ApiTransport()) {
+        this.pages = new ApiPageLoader(store, this.send.bind(this))
+    }
 
     settings(id: string) {
         return this.store.settings(id)
@@ -45,6 +51,7 @@ export class ApiService {
     close() {
         this.transport.close()
         this.#reads.clear()
+        return this.pages.close()
     }
 
     read(query: WorkspaceQuery, params: ApiReadParams, automatic: boolean, scope: string, signal: AbortSignal): Promise<ApiPageResult> {
@@ -52,7 +59,9 @@ export class ApiService {
     }
 
     save(edit: ApiEdit, id?: string, receipt?: CreateOperation) {
-        return this.store.save(edit, validate, id, receipt)
+        const saved = this.store.save(edit, validate, id, receipt)
+        if (id) this.pages.prune(() => true, id)
+        return saved
     }
 
     import(format: "curl" | "openapi", text: string) {
@@ -70,7 +79,7 @@ export class ApiService {
             name: op.id, description: [op.name, op.description].filter(Boolean).join(" · ").slice(0, 1500),
             api: capabilities(op, revisions[op.id]!), apiAiFields: op.ai ? op.fields.filter(f => f.ai !== false).map(f => f.key) : [],
             columns: op.fields.map(f => ({ name: f.key, description: f.label, nullable: !!f.nullable,
-                type: f.type === "string" ? "TEXT" : f.type === "boolean" ? "BOOLEAN" : f.type === "integer" ? "INTEGER" : "DOUBLE" })),
+                type: sqlTypes[f.format ?? f.type] })),
         }))
         const apiActions = source.operations.filter(op => op.kind === "write" && op.enabled).map(op => ({
             operationId: op.id, name: op.name, description: op.description, revision: revisions[op.id]!,
@@ -131,6 +140,8 @@ export class ApiService {
         }
         const { data, partial } = await this.send(id ?? "test", resolved.source, op, parameters(op, { inputs: values }), signal)
         if (id && this.store.load(id).revision !== revision) throw new ServiceError("conflict", "接口已变更，请重试。")
-        return apiTestResultSchema.parse({ ...inferStructure(data, op.result), partial })
+        const temporal = op.fields.filter(field => field.format).map(field => field.key)
+        if (temporal.length) projectResponse(op, data, temporal)
+        return apiTestResultSchema.parse({ ...inferStructure(data, op.result, resolved.source.engine === "rest"), partial })
     }
 }

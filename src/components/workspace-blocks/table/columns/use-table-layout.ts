@@ -25,6 +25,7 @@ export function useTableLayout(fields: readonly string[], config?: readonly Colu
     if (changed) setState({ key, viewId, prefs, failed: false })
     const columns = useMemo(() => layoutColumns(originals, prefs), [originals, prefs])
     const visible = useMemo(() => columns.filter((item) => !item.hidden), [columns])
+    const [settings, showSettings] = useState<string | boolean>(false)
 
     function save(next: Preferences) {
         let failed = false
@@ -42,7 +43,7 @@ export function useTableLayout(fields: readonly string[], config?: readonly Colu
     }
 
     return {
-        columns,
+        columns, settings, showSettings,
         visible,
         hasChanges: hasLayoutChanges(prefs, defaults),
         density: prefs.density,

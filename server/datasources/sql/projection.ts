@@ -48,12 +48,13 @@ export function describeOutput(fields: Output[], grouped: Set<string>, unique: b
 
 // A sort can be replayed for pagination only if it names an actual result column.
 // Group-by aliases are resolved by the caller after checking physical column precedence.
-export function outputReference(item: Node, fields: Output[], engine: DatasourceEngine) {
+export function outputReference(item: Node, fields: Output[], engine: DatasourceEngine, sortIndex?: number) {
     if (item.type === "number") {
         const position = literal(item)
         // A decimal constant (including 1.0) is not an ordinal in SQL.
         if (typeof item.value !== "number" || typeof position !== "number" || !Number.isInteger(position) ||
             position < 1 || position > fields.length) {
+            if (sortIndex !== undefined) reject(orderMismatch(sortIndex, fields.length))
             reject("排序或分组的列序号超出 SELECT 输出范围。")
         }
         return fields[position - 1]!
@@ -66,17 +67,23 @@ export function outputReference(item: Node, fields: Output[], engine: Datasource
     return fields.find(field => isDeepStrictEqual(field.raw, item))
 }
 
+function orderMismatch(index: number, columns: number) {
+    return "ORDER BY 第 " + (index + 1) + " 项未匹配 SELECT 的 " + columns + " 列。" +
+        (index ? "前 " + index + " 项已匹配。" : "") +
+        "请按 SELECT 中的输出字段、表达式别名或列序号排序，确保分页顺序一致。保留业务要求的顺序，可去掉多余排序项。"
+}
+
 export function sortOutputs(input: unknown, fields: Output[], engine: DatasourceEngine, resolve: (item: Node) => Expression) {
     const order: Order[] = []
     for (const part of input ? list(input, sqlLimits.orderBy) : []) {
         const sort = node(part, "expr type")
         const item = node(sort.expr)
-        let output = outputReference(item, fields, engine)
+        let output = outputReference(item, fields, engine, order.length)
         if (!output && item.type === "column_ref") {
             const source = resolve(item)
             output = fields.find(field => field.sql === source.sql)
         }
-        if (!output) reject("请按 SELECT 中的输出字段、表达式别名或列序号排序，确保分页顺序一致。")
+        if (!output) reject(orderMismatch(order.length, fields.length))
         order.push({ field: output.name, direction: direction(sort.type) === "DESC" ? "desc" : "asc" })
     }
     return order

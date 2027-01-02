@@ -1,3 +1,4 @@
+import type { Feedback } from "./validation-feedback.js"
 import type { Turn, Progress, Call } from "./turn-state.js"
 import { createHash } from "node:crypto"
 import type { WorkspaceToolResult } from "./tools/types.js"
@@ -36,6 +37,30 @@ export function attemptKey(input: unknown) {
     return fingerprint(input)!
 }
 
+export function exactAttemptKey(input: unknown) {
+    return fingerprint(input, true)
+}
+
+export function rejectedField(args: Call["args"], { path, code, allowedProperties }: Feedback) {
+    let value: unknown = args
+    for (const key of path) {
+        if (key === "*" || !value || typeof value !== "object" || !Object.hasOwn(value, key)) return
+        value = Reflect.get(value, key)
+    }
+    if (!value || typeof value !== "object") return value
+    if (code === "unrecognized_keys") return Object.keys(value).filter(key => !allowedProperties?.includes(key)).sort()
+    if (Array.isArray(value) && (code === "too_small" || code === "too_big")) return value.length
+    if (!path.length) return
+    if (path[0] === "candidate" && path.length === 1 && code === "custom") {
+        // A document-level rule has no rejected leaf. Ignore cosmetic edits.
+        return ["queries", "components"].map(key => {
+            const items: unknown = Reflect.get(value, key)
+            return Array.isArray(items) && items.map(item => item?.id)
+        })
+    }
+    return value
+}
+
 // The public batch diagnostic truncates long catalogs. Compare the full
 // combination locally, ignoring order, arguments and provider call IDs.
 export function batchAttempt(names: readonly string[]) {
@@ -45,10 +70,17 @@ export function batchAttempt(names: readonly string[]) {
 // The same submission is only equivalent under the same validation inputs.
 // Exact reuse includes the call. Trend detection uses only the rejected fields.
 export function failureContext(turn: Turn, progress: Progress, step: Call) {
-    const bindings = progress.reads.dependencies(step)
-    if (step.tool !== "propose_workspace") return [progress.editPlan, bindings]
-    return [progress.editPlan, bindings, turn.delivery, turn.targets, step.stage,
-        turn.checkpoint?.ref, turn.checkpoint?.stage, turn.targetId, turn.candidates.remainingPlan]
+    const evidence = progress.reads.dependencies(step)
+    const bindings = evidence && turn.workingMemory?.presentedFields(step.args.sourceId) ? [...evidence, "knownDatasets"] : evidence
+    if (step.tool !== "propose_workspace") return [bindings]
+    return [bindings, turn.delivery, step.stage,
+        turn.checkpoint?.ref, turn.checkpoint?.stage, turn.targetId]
+}
+
+// Changing sibling reads or the order of the same failures is not progress.
+// A new fact from any affected source can change the result of a retry.
+export function failedBatch(turn: Turn, progress: Progress, calls: Call[]) {
+    return { failedChecks: calls.map(call => attemptKey([call, failureContext(turn, progress, call)])).sort() }
 }
 
 // A failed preflight, an interrupted probe or an unclassified upstream failure
@@ -66,36 +98,67 @@ function reusable(failure: Rejection) {
 // An unrelated lookup can advance exploration without repairing a known
 // failure. Callers key those failures by the evidence they actually depend on.
 export class TurnProgress {
-    readonly #attempts = new Map<string, number>()
+    readonly #attempts = new Map<string, number | "stalled">()
     readonly #rejections = new Map<string, Rejection>()
     #repeats = 0
+    #lastRead?: string
+    #failureRepeats = 0
     readonly #limit: number
 
     constructor(limit: number) { this.#limit = limit }
 
     #stalled(repeats: number) { return repeats >= this.#limit }
 
-    get lastChanceToAdvance() { return this.#stalled(this.#repeats + 1) }
+    get lastChanceToAdvance() { return this.#stalled(Math.max(this.#repeats, this.#failureRepeats) + 1) }
+    get repeatedFailure() { return this.#failureRepeats > 0 }
+    get repeatedRead() { return this.#lastRead }
+
+    // Reaching the threshold can prompt a change of strategy. Keep the
+    // counter intact so the next duplicate cannot renew that opportunity.
+    get atReadLimit() { return !!this.#lastRead && this.#repeats === this.#limit }
+    get atFailureLimit() { return this.repeatedFailure && Math.max(this.#repeats, this.#failureRepeats) === this.#limit }
 
     attempt(input: unknown, outcome: unknown, evidence?: unknown) {
         const key = attemptKey([input, outcome, evidence])
         const previous = this.#attempts.get(key) ?? 0
-        this.#attempts.set(key, previous + 1)
-        if (previous) return this.duplicate() && !this.#stalled(previous)
+        if (previous) {
+            const advancing = this.duplicate()
+            // Alternating already failed actions can reach the consecutive
+            // threshold before this individual failure reaches its own limit.
+            // A later, unrelated lookup cannot grant the same recovery twice.
+            if (previous === "stalled") return false
+            this.#failureRepeats = previous
+            const allowed = advancing && !this.#stalled(previous)
+            this.#attempts.set(key, allowed ? previous + 1 : "stalled")
+            return allowed
+        }
+        this.#attempts.set(key, 1)
         this.advanced()
         return true
     }
 
     // Both explicit recall and an implicit cache hit advance once per restored page.
-    read(advanced: boolean) {
-        if (!advanced) return this.duplicate()
+    read(advanced: boolean, tool?: string) {
+        if (!advanced) {
+            const advancing = this.duplicate()
+            this.#lastRead = tool
+            return advancing
+        }
         this.advanced()
         return true
     }
 
-    duplicate() { return !this.#stalled(++this.#repeats) }
+    duplicate() {
+        this.#lastRead = undefined
+        this.#failureRepeats = 0
+        return !this.#stalled(++this.#repeats)
+    }
 
-    advanced() { this.#repeats = 0 }
+    advanced() {
+        this.#repeats = 0
+        this.#lastRead = undefined
+        this.#failureRepeats = 0
+    }
 
     observed() {
         this.advanced()

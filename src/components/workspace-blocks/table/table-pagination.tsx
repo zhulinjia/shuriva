@@ -14,6 +14,8 @@ type PaginationProps = {
     pending: boolean
     failed?: boolean
     total?: number
+    loaded?: number
+    continuous?: number
     totalFailed?: boolean
     onRetryTotal?: () => void
     onPage: (offset: number) => void
@@ -139,6 +141,9 @@ export function WorkspacePagination(props: PaginationProps) {
                             {onRetryTotal && <Button type="button" size="xs" variant="link" className="px-0"
                                 disabled={pending} onClick={onRetryTotal}>重新统计</Button>}
                         </>
+                    ) : props.loaded !== undefined ? (
+                        <span>已读取 {props.loaded.toLocaleString("zh-CN")} 条源记录
+                            {props.continuous !== undefined && props.continuous < props.loaded && `（从首行连续 ${props.continuous} 条）`}</span>
                     ) : "正在统计…"}
                     {!failed && count > 0 && <span className="sr-only">第 {current} 页 · 第 {range} 条</span>}
                 </span>

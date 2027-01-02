@@ -21,7 +21,7 @@ function LogInfo({ data }: { data?: LogPage }) {
             <p>记录 AI、查询、操作和浏览器运行异常，仅保留脱敏摘要。实际写入结果以操作记录为准。</p>
             <p>本页事件按本地时间排列，最新事件在底部。点击请求编号可复制完整编号。AI 请求还可查看用量和同一对话。</p>
             <p>组件显示当前名称，无法读取时显示短编号。Token 用量依次为输入和输出。</p>
-            {data && <p>保留 {data.days} 天，最多 {data.capacity.toLocaleString()} 次 AI 请求和 {data.eventCapacity.toLocaleString()} 条其他事件。</p>}
+            {data && <p>日志保留 {data.days} 天。打开 AI 请求信息可查看该轮执行明细。</p>}
         </PopoverContent>
     </Popover>
 }

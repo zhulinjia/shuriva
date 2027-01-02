@@ -9,7 +9,7 @@ export default async function detailSetup(page, origin) {
     }
     await post("/api/auth/login", { username: "admin", password: "shuriva" })
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
-    const workspace = await post("/api/workspaces", { version: 2, title: "详情设置",
+    const workspace = await post("/api/workspaces", { version: 3, title: "详情设置",
         queries: [{
             id: "q",
             datasourceId: source.id,

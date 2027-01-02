@@ -39,7 +39,7 @@ test("SQLite precise filters preserve timestamps, scalars and the saved SQL pred
         sql: "SELECT id, stamp, active, amount, code FROM events WHERE scope = :scope ORDER BY id", parameters: { scope: "visible" },
     }
     const component = { id: "rows", title: "Events", type: "table", queryId: "base" }
-    const document = { version: 2, title: "Events", queries: [query], components: [component] }
+    const document = { version: 3, title: "Events", queries: [query], components: [component] }
     const headers = { ...WRITE_HEADERS, cookie, "x-shuriva-page-info": "1" }
     const read = (table: object) => app.inject({
         method: "POST", url: "/api/workspaces/preview", headers,

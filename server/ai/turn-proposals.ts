@@ -1,14 +1,12 @@
-import { recoveryReportIssues } from "./workspace-recovery.js"
-import { stageIssues, stageProgressIssues } from "./workspace-stage.js"
-import { recordProgress, reportIssues, stageCandidate } from "./task-delivery.js"
-import { taskReportSchema } from "../../shared/schemas/task-progress.js"
+import { stageIssues } from "./workspace-stage.js"
+import { recordProgress } from "./task-delivery.js"
+import { submitProgress } from "./progress-submission.js"
 import type { AssistantBlock } from "../../shared/schemas/assistant-turn.js"
-import { WORKSPACE_DOCUMENT_VERSION } from "../../shared/schemas/workspace.js"
 import { aiFailure } from "./failure.js"
 import { isDeepStrictEqual } from "node:util"
 import { draftFeedback } from "./validation-feedback.js"
 import { compileReadInput, sqlIssue } from "./proposal-queries.js"
-import { proposeSqlSchema, validateSqlSchema } from "./schemas/workspace-tool-input.js"
+import { proposalSchema, proposeSqlSchema, validateSqlSchema } from "./schemas/workspace-tool-input.js"
 import { isReadStatement, parseStatement } from "../datasources/sql/syntax.js"
 import type { SqlDescription } from "./tools/propose-sql.js"
 import type { WorkspaceToolResult } from "./tools/types.js"
@@ -34,10 +32,6 @@ export class SqlChecks {
     #operation?: string
     #sourceId?: string
 
-    replan() {
-        if (!this.#operation || this.#operation === "select") this.#sourceId = undefined
-        // Discarding a plan never upgrades a failed read into a write.
-    }
 
     permitted({ args }: Call) {
         if (!this.#operation) return true
@@ -55,7 +49,6 @@ export class SqlChecks {
 
     verified(step: Call, ref?: string) {
         if (ref && step.tool === "validate_query") this.#verified.push({ args: step.args, ref })
-        // A subsequent preflight does not change a failed proposal’s operation boundary.
     }
 
     restrict(turn: Turn, step: Call) {
@@ -69,11 +62,9 @@ export class SqlChecks {
 export async function prepareToolResult(turn: Turn, { tool, args, stage }: Call, result: WorkspaceToolResult<unknown>): Promise<WorkspaceToolResult<unknown>> {
     if (!result.ok) return result
     if (tool === "update_task_progress") {
-        const report = taskReportSchema.parse(args)
-        const validation = reportIssues(turn, report, turn.checkpoint?.draft, true)
-        if (turn.recovery) validation.push(...recoveryReportIssues(turn, report))
-        if (turn.checkpoint?.stage) validation.push(...stageProgressIssues(turn, turn.checkpoint.stage, report, true))
-        if (validation.length) return { ok: false, code: "invalid_input", message: "请核对进度引用。", validation }
+        const update = submitProgress(turn, args, true)
+        if (update.validation) return { ok: false, code: "invalid_input", message: "请核对进度。", validation: update.validation }
+        const { report } = update
         recordProgress(turn, report, "update")
         return result
     }
@@ -85,46 +76,27 @@ export async function prepareToolResult(turn: Turn, { tool, args, stage }: Call,
         if (turn.inspections.active) return mapSourceField(turn, turn.inspections, inspected)
         return inspected
     }
-    if (tool === "propose_workspace" || tool === "query_dataset") {
+    if (tool === "propose_workspace") {
         const issues = await turn.candidates.prepare(turn.signal)
         if (issues.length) return { ok: false, code: "invalid_draft", message: "候选未通过查询预检。", issues }
-        if (tool === "propose_workspace") {
-            if (turn.checkpoint && (stage || args.checkpoint) &&
-                isDeepStrictEqual(turn.checkpoint.draft.document, turn.candidates.accepted?.document)) {
-                turn.candidates.accepted = undefined
-                throw aiFailure("ai_no_progress")
-            }
-            const report = args.taskProgress ? taskReportSchema.parse(args.taskProgress) :
-                turn.review ? undefined : turn.taskProgress
-            const validation = reportIssues(turn, report, turn.candidates.accepted)
-            if (stage) validation.push(...stageProgressIssues(turn, stage, report), ...stageIssues(turn, stage))
-            if (turn.recovery && !stage && !turn.review) validation.push(...recoveryReportIssues(turn, report))
-            if (validation.length) {
-                if (!turn.checkpoint && !stage) stageCandidate(turn, "validated", args)
-                else turn.candidates.accepted = undefined
-                return { ok: false, code: "invalid_input", message: "请核对进度引用。", validation }
-            }
-            recordProgress(turn, report, "draft")
+        if (turn.checkpoint && (stage || args.checkpoint) &&
+            isDeepStrictEqual(turn.checkpoint.draft.document, turn.candidates.accepted?.document)) {
+            turn.candidates.accepted = undefined
+            throw aiFailure("ai_no_progress")
         }
+        const update = args.taskProgress ? submitProgress(turn, args.taskProgress) : undefined
+        const validation = [...update?.validation ?? [], ...(stage ? stageIssues(turn) : [])]
+        if (validation.length) {
+            turn.candidates.accepted = undefined
+            return { ok: false, code: "invalid_input", message: "请核对本次增量或待办。", validation }
+        }
+        turn.pendingTransforms = proposalSchema.shape.pendingTransforms.parse(args.pendingTransforms)
+        const report = update ? update.report : turn.taskProgress
+        recordProgress(turn, report, "draft")
     }
     if ((tool === "propose_sql" || tool === "validate_query") && (result.data as SqlDescription).operation === "select") {
         const input = tool === "propose_sql" ? proposeSqlSchema.parse(args) : validateSqlSchema.parse(args)
         const { sourceId: datasourceId, sql, parameters } = input
-        if ("destination" in input && input.destination === "create") {
-            const label = ("title" in input && typeof input.title === "string" ? input.title : undefined) ?? (result.data as SqlDescription).table
-            const candidate = {
-                version: WORKSPACE_DOCUMENT_VERSION, title: label,
-                queries: [{ id: "sql", datasourceId, sql, ...(parameters && { parameters }) }],
-                components: [{ type: "table", id: "result", queryId: "sql", title: label }],
-            }
-            let issues = turn.candidates.propose({ mode: "create", presentation: "live", candidate })
-            if (!issues.length) issues = await turn.candidates.prepare(turn.signal)
-            if (issues.length) {
-                return { ok: false, code: "invalid_input", message: draftFeedback(issues)[0]!.reason, validation: draftFeedback(issues) }
-            }
-            turn.check()
-            return result
-        }
         const query = compileReadInput({ id: "sql", datasourceId, sql, parameters }, turn.candidates.evidence.project(turn.scope.bindings), [])
         let issue = "diagnostic" in query ? query : undefined
         if (!("diagnostic" in query)) {
@@ -142,19 +114,15 @@ export async function prepareToolResult(turn: Turn, { tool, args, stage }: Call,
 }
 
 export async function reviewSqlProposal(
-    turn: Pick<Turn, "scope" | "candidates" | "signal" | "check" | "options">,
+    turn: Pick<Turn, "scope" | "signal" | "check" | "options">,
     args: Call["args"],
     result: Extract<WorkspaceToolResult<unknown>, { ok: true }>,
 ): Promise<AssistantBlock> {
-    const { scope, candidates, signal, check, options: { onStage } } = turn
+    const { scope, signal, check, options: { onStage } } = turn
     onStage?.("validation")
     await scope.assertStructureCurrent(signal)
     check()
-    const { sourceId, sql, parameters, destination } = proposeSqlSchema.parse(args)
-    if (destination === "create") {
-        if (!candidates.accepted || candidates.accepted.mode !== "create") throw aiFailure("ai_invalid_reference")
-        return candidates.accepted
-    }
+    const { sourceId, sql, parameters } = proposeSqlSchema.parse(args)
     const { table, operation } = result.data as SqlDescription
     return { kind: "sql", sourceId, sql, parameters, table, operation, text: operation === "select"
         ? "查询已生成，请核对条件后预览。" : "已生成写入提案。请核对影响范围，确认前不会修改数据。" }

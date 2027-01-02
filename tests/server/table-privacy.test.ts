@@ -9,7 +9,7 @@ import { versionLayout } from "../../server/workspaces/version-preview.js"
 import { losesTableSettings } from "../../src/app/community/workspaces/table-edit-review.js"
 
 const original = workspaceDocumentSchema.parse({
-    version: 2, title: "记录",
+    version: 3, title: "记录",
     queries: [{
         id: "q",
         datasourceId: randomUUID(),

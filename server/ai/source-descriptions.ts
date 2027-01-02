@@ -8,7 +8,7 @@ import { missingDescriptions } from "../datasources/ai-metadata.js"
 import type { DatasourceService } from "../datasources/service.js"
 import { ServiceError } from "../errors.js"
 import { aiFailure, cancellationFailure } from "./failure.js"
-import { defaultAssistantLimits, type AssistantLimits } from "./assistant-limits.js"
+import { defaultDescriptionLimits, type AssistantLimits } from "./assistant-limits.js"
 import { checkedSlotValues, generatePrivate } from "./private-generation.js"
 import { rejectedInput, rejectionFeedback, parseToolInput } from "./validation-feedback.js"
 import { TurnBudget } from "./model-budget.js"
@@ -125,7 +125,7 @@ export class SourceDescriptions {
     readonly #cursorKey = randomBytes(32)
     readonly #dictionaries = new DictionaryBatches()
     constructor(private readonly sources: Sources, private readonly model: () => Model,
-        private readonly limits: AssistantLimits = defaultAssistantLimits) {}
+        private readonly limits: AssistantLimits = defaultDescriptionLimits) {}
 
     async fill(id: string, cursor: string | undefined, assertSession: () => void, request: AbortSignal,
         table?: DescriptionTable, options: Options = {}): Promise<DescriptionBatchResult> {

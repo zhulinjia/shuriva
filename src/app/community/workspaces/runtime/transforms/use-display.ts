@@ -17,7 +17,7 @@ export function useRuntimeGeneration(active: boolean) {
 type Snapshot = { read: string; epoch: string; fields: ReadonlyMap<string, TransformDisplay> }
 export function useTransformDisplay(
     { document, scope }: QueryContext, componentId: string, epoch: string,
-    rows?: WorkspaceQueryRow[], read?: string, frame?: ReturnType<typeof chartFrame>,
+    rows?: WorkspaceQueryRow[], read?: string, frame?: ReturnType<typeof chartFrame>, previewConfirmed = false,
 ) {
     const [snapshot, setSnapshot] = useState<Snapshot>()
     const [permission, setPermission] = useState<string>()
@@ -28,7 +28,7 @@ export function useTransformDisplay(
     const component = document.components.find((item) => item.id === componentId)
     const bindings = component && "transforms" in component ? component.transforms : undefined
     const query = bindings && component && "queryId" in component ? document.queries.find((item) => item.id === component.queryId) : undefined
-    const confirmed = history && !!read && permission === read
+    const confirmed = history && !!read && (previewConfirmed || permission === read)
     const current = read && snapshot?.read === read && epoch === snapshot.epoch ? snapshot.fields : undefined
     if (snapshot && !current) setSnapshot(undefined)
     if (permission && permission !== read && read) setPermission(undefined)

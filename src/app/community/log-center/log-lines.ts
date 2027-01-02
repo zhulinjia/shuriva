@@ -15,14 +15,13 @@ export type LogLine = {
     report: LogEntry
 }
 
-const category = {
+export const eventCategory = {
     stage: "阶段", timing: "耗时", context: "上下文", dialogue: "对话", model: "模型", tool: "工具", decision: "决策", rejection: "校验",
 }
 
-function level(event: TraceEvent): Level {
+export function eventLevel(event: TraceEvent): Level {
     if (event.kind === "timing" && !event.ok) return "WARN"
     if (event.kind === "model" && event.action === "error") return "ERROR"
-    if (event.kind === "decision" && event.tool === "review_delivery" && event.reason === "validation") return "WARN"
     if (event.kind === "dialogue" && event.status !== "restored" && event.status !== "restarted") return "WARN"
     if (event.kind === "model" && event.action === "invalid" || event.kind === "rejection"
         || event.kind === "tool" && event.code !== "ok") return "WARN"
@@ -50,7 +49,7 @@ function linesFor(report: AssistantTrace): LogLine[] {
     }]
     for (const [index, { at, event }] of events.entries()) {
         const [message, extra] = describeEvent(event)
-        lines.push({ report, time: startedAt + at, level: level(event), category: category[event.kind],
+        lines.push({ report, time: startedAt + at, level: eventLevel(event), category: eventCategory[event.kind],
             key: traceId + "/" + index, message, extra })
     }
     lines.push(endLine(report))

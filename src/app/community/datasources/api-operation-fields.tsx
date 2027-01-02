@@ -9,6 +9,7 @@ import { Textarea } from "@/components/ui/textarea"
 type Props = { op: Operation; update: (patch: Partial<Operation>) => void }
 type ReplacementProps = { op: Operation; replace: (value: Operation) => void }
 const valueTypes = { string: "文本", integer: "整数", number: "数值", boolean: "布尔值" }
+const fieldTypes = { ...valueTypes, date: "日期", datetime: "日期时间" }
 const pathOf = (path: string) => path ? path.split(".") : []
 const inputClasses = "grid min-w-0 gap-1 text-sm"
 
@@ -35,14 +36,20 @@ function ApiFields({ op, update }: Props) {
                             const key = event.target.value
                             patch({ key, ...(field.path.join(".") === field.key && { path: key ? [key] : [] }) })
                         }} />
-                    <NativeSelect aria-label={`字段类型 ${i+1}`} className="w-full" value={field.type}
-                        onChange={event => patch({ type: event.target.value as typeof field.type })}>
-                        {Object.entries(valueTypes).map(([type, title]) => <option key={type} value={type}>{title}</option>)}
+                    <NativeSelect aria-label={`字段类型 ${i+1}`} className="w-full" value={field.format ?? field.type}
+                        onChange={event => {
+                            const value = event.target.value as keyof typeof fieldTypes
+                            patch(value === "date" || value === "datetime" ? { type: "string", format: value } : { type: value, format: undefined })
+                        }}>
+                        {Object.entries(fieldTypes).map(([type, title]) => <option key={type} value={type}>{title}</option>)}
                     </NativeSelect>
                     <Button type="button" variant="ghost" size="icon-sm" aria-label={"移除字段 " + (field.key || i+1)}
                         onClick={() => update({ fields: fields.filter((_, j) => j !== i),
                             identity: op.identity === field.key ? undefined : op.identity })}><X /></Button>
                 </div>
+                {field.format && <p className="text-xs text-muted-foreground">
+                    {field.format === "date" ? "日期格式为 YYYY-MM-DD。" : "日期时间示例为 2026-01-01T09:30:00+08:00，也可使用无时区的本地时间。"}
+                </p>}
                 <div className="grid grid-cols-2 gap-1.5">
                     <Input aria-label={`字段路径 ${i+1}`} placeholder="相对路径，留空取原值" value={field.path.join(".")}
                         onChange={event => patch({ path: pathOf(event.target.value) })} />

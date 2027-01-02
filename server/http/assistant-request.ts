@@ -42,7 +42,7 @@ function proposalFailure(path: DraftPath, attempted: boolean) {
         : path.includes("queryId") ? "组件与查询的关联"
         : path.includes("queries") ? "查询配置"
         : path.includes("components") ? "组件配置"
-        : path.includes("operations") || path.includes("editPlan") ? "修改范围" : "工作台配置"
+        : path.includes("operations") ? "修改范围" : "工作台配置"
     return part + (attempted ? "自动修正后仍未通过校验" : "未通过校验") + "，未应用修改。可以重试。"
 }
 

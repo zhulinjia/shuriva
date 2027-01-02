@@ -6,7 +6,7 @@ import { WorkspaceTools } from "../../server/ai/workspace-tools.js"
 import { modelReadSchema } from "../../server/ai/schemas/workspace-tool-input.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { schemaFeedback } from "../../server/ai/validation-feedback.js"
-import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
+import { concreteEdits } from "../../server/workspaces/editing/schemas/edit-commands.js"
 import { workspaceDescription } from "../../server/ai/candidate-editor.js"
 import { planningContext } from "../../server/ai/planning-context.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
@@ -18,8 +18,8 @@ const tableName = "measurements"
 const columns = [{ name: "name", type: "TEXT" }, { name: "number", type: "INTEGER" }]
 const query = { id: "q", datasourceId: sourceId, sql: "SELECT name, number FROM measurements" }
 const component = { id: "visible", type: "table", title: "记录", queryId: query.id }
-const candidate = { version: 2, title: "看板", queries: [query], components: [component] }
-const original = workspaceDocumentSchema.parse({ ...candidate,
+const candidate = { title: "看板", queries: [query], components: [component] }
+const original = workspaceDocumentSchema.parse({ version: 3, ...candidate,
     queries: [{ ...query, table: tableName, operation: queryOperation, fields: ["name", "number"] }] })
 const source = { id: sourceId, engine: "sqlite" as const, tables: [{ name: tableName }] }
 const options = {
@@ -28,21 +28,21 @@ const options = {
     describeSql: () => ({ ok: true as const, data: { operation: "select" as const, table: tableName } }),
 }
 const describeWorkspace = (queryId?: string) => workspaceDescription(original, false, 64000, queryId)
-const operations = (...items: object[]) => ({ mode: "operations", candidate: { operations: items } })
-const rename = { type: "component.rename", componentId: "visible", title: "新名称" }
+const operations = (...items: object[]) => ({ operations: items })
+const rename = { type: "component.update", componentId: "visible", changes: { title: "新名称" } }
 
 test("a turn is never classified by a new/resume/supplement flag, and a custom name requires a scoped requirement", () => {
     const registry = new WorkspaceTools(options)
-    assert.equal(registry.run("propose_workspace", { mode: "create", candidate }).ok, true)
+    assert.equal(registry.run("propose_workspace", { create: candidate }).ok, true)
     for (const continuation of ["new", "resume", "supplement"]) {
-        assert.equal(editPlanSchema.safeParse({ continuation, actions: [{ kind: "other" }] }).success, false)
-        assert.equal(registry.run("propose_workspace", { mode: "create", candidate, continuation }).ok, false)
+        assert.equal(concreteEdits.safeParse({ continuation, actions: [{ kind: "other" }] }).success, false)
+        assert.equal(registry.run("propose_workspace", { create: candidate, continuation }).ok, false)
     }
     const custom = { kind: "labelFields", scope: "metrics", language: "custom" }
-    assert.equal(editPlanSchema.safeParse({ actions: [custom] }).success, false)
-    assert.ok(editPlanSchema.safeParse({ actions: [{ ...custom, requirement: "指标使用人数" }] }).success)
+    assert.equal(concreteEdits.safeParse({ actions: [custom] }).success, false)
+    assert.ok(concreteEdits.safeParse({ actions: [{ ...custom, requirement: "指标使用人数" }] }).success)
     const controls = [{ field: "name", intent: "search" }]
-    assert.equal(registry.run("propose_workspace", { mode: "create", candidate: {
+    assert.equal(registry.run("propose_workspace", { create: {
         ...candidate, components: [{ ...component, controls }],
     } }).ok, false)
 })
@@ -63,9 +63,9 @@ test("large field directories say what was omitted and how to retrieve the query
 
 test("published SQL destinations and actual execution use identical source and surface constraints", async () => {
     for (const [context, expected] of [
-        [{}, ["query", "create", "mutation"]],
+        [{}, ["query", "mutation"]],
         [{ describeWorkspace }, ["query", "mutation"]],
-        [{ sources: [{ ...source, engine: "file" as const }] }, ["query", "create"]],
+        [{ sources: [{ ...source, engine: "file" as const }] }, ["query"]],
         [{ standaloneOnly: true }, ["query"]],
     ] as const) {
         const registry = new WorkspaceTools({ ...options, ...context, describeSql(_id, sql) {
@@ -100,12 +100,12 @@ test("retired tools and stored metric input are rejected, including mixed SQL in
     assert.equal(modelReadSchema.safeParse({ ...query, metricId }).success, false)
 })
 
-test("API-only tools never advertise relational operations and unavailable references do not create evidence", () => {
+test("API-only workspaces use the common query contract without standalone SQL tools", () => {
     for (const engine of ["graphql", "rest"] as const) {
-        const registry = new WorkspaceTools({ ...options, sources: [{ ...source, engine }], observedColumns: () => undefined })
+        const registry = new WorkspaceTools({ ...options, sources: [{ ...source, engine }] })
         const tools = registry.forStep()
-        assert.ok(tools.query_dataset)
-        for (const tool of ["propose_sql", "validate_query"]) {
+        assert.ok(tools.propose_workspace)
+        for (const tool of ["query_dataset", "propose_sql", "validate_query"]) {
             assert.equal(tools[tool], undefined)
             assert.equal(registry.run(tool, {}).ok, false)
         }
@@ -128,13 +128,13 @@ test("scope selects proposal modes, schemas and independent creation without tou
     const partial = new WorkspaceTools({ ...options, target: "insert", partialEdit: true, describeWorkspace })
     const focus = new WorkspaceTools({ ...options, componentOnly: true, describeWorkspace })
     const full = new WorkspaceTools({ ...options, describeWorkspace })
-    const create = { mode: "create", candidate }
+    const create = { create: candidate }
     const send = (registry: WorkspaceTools, value: object) => registry.run("propose_workspace", value)
     for (const registry of [insert, partial, focus, full]) {
-        assert.equal(send(registry, create).ok, false)
-        assert.equal(send(registry, { ...create, independent: true }).ok, registry !== focus)
+        assert.equal(send(registry, create).ok, registry !== focus)
+        assert.equal(send(registry, { ...create, independent: true }).ok, false)
         assert.equal(send(registry, { ...create, mode: "operations" }).ok, false)
-        assert.equal(send(registry, { mode: "replace", candidate }).ok, registry === full)
+        assert.equal(send(registry, { replace: candidate }).ok, registry === full)
         assert.equal(send(registry, operations(rename)).ok, registry !== insert)
         assert.equal(send(registry, operations({ type: "component.remove", componentId: "visible" })).ok, registry === full)
         assert.equal(send(registry, operations({ type: "component.add", component: { ...component, type: "placeholder" } })).ok, false)
@@ -143,12 +143,11 @@ test("scope selects proposal modes, schemas and independent creation without tou
     }
 })
 
-test("invalid composite plans identify the offending public field and include the cross-field rule", () => {
+test("invalid naming commands identify the offending public field and include the cross-field rule", () => {
     for (const [actions, expected, text] of [
         [[{ kind: "tableColumns", targetId: "visible" }], ["actions", 0, "columns"], /columns.*language/],
-        [[{ kind: "remove", targetId: "visible" }, { kind: "other" }], ["actions", 1, "kind"], /other.*单独/],
     ] as const) {
-        const plan = editPlanSchema.safeParse({ actions })
+        const plan = concreteEdits.safeParse({ actions })
         assert.ok(!plan.success)
         const [issue] = schemaFeedback(plan.error)
         assert.deepEqual(issue?.path, expected)
@@ -161,7 +160,7 @@ test("a repair changes the invalid width only, preserving public controls before
     const proposal = { ...candidate, components: [{ ...component, controls: [{ field: "name", operator: "contains" }],
         columns: [{ field: "name", width: 12 }] }] }
     const steps = [toolCall("describe_dataset", { sourceId, tableName }),
-        toolCall("propose_workspace", { mode: "create", candidate: proposal })]
+        toolCall("propose_workspace", { create: proposal })]
     let repairs = 0
     const assistant = new WorkspaceAssistant({
         getPublic: () => ({ id: sourceId, engine: "sqlite", name: tableName }), prepareRead: fixturePrepareRead,

@@ -9,6 +9,7 @@ import { isSelectableRowKey, type WorkspaceQuery } from "../../shared/schemas/wo
 import type { StoredWorkspace } from "../../shared/schemas/workspace-response.js"
 import { canTransferFrom } from "../../shared/workspace-api-transfer.js"
 import { singleResultIssue } from "../../shared/api-result.js"
+import { resolveQueryTable } from "../datasources/query-binding.js"
 import { isRowsMetadataComplete, type ReadActionCatalog } from "../actions/read-catalog.js"
 import { effectiveAccess } from "../datasources/access-policy.js"
 import type { QueryRow, TableInfo } from "../datasources/contracts.js"
@@ -71,6 +72,9 @@ export class ApiTransfers {
         const types = new Map<string, FieldType>()
         let identity: string | undefined
         if (isApiEngine(engine)) {
+            const { dataset } = resolveQueryTable(query, [table], engine, [], "", access)
+            if (!dataset.streamable || dataset.inspection?.predicate || query.offset || query.filters.length ||
+                dataset.order.length || query.orderBy || query.fields.some(name => dataset.origins.get(name)?.field !== name)) deny()
             const read = this.sources.api.transferFields(query.datasourceId, query.table)
             if (!read) deny()
             identity = read.identity
@@ -114,6 +118,7 @@ export class ApiTransfers {
         const id = query.datasourceId
         const source = this.sources.getPublic(id)
         if (!source || source.engine === "file" || !query.api && params !== undefined) deny()
+        if (request.checkOnly && (!query.api || params !== undefined || ref)) deny()
         const schema = await this.sources.describe(id, signal)
         const table = schema.tables.find(t => t.name === query.table)
         if (!table || !isRowsMetadataComplete(schema.warnings.map(w => w.code))) deny()
@@ -137,6 +142,11 @@ export class ApiTransfers {
                 !this.sources.isScopeCurrent(binding.datasourceId, destination)) changed()
         }
         assertCurrent()
+        // The picker can check the saved SQL and permissions without submitting any inputs or reading records.
+        if (request.checkOnly) return {
+            records: apiRecordsSchema.parse({ sourceName: source.name, fields: [], types: {}, rows: [] }),
+            types, action, assertCurrent, expiresAt: expires,
+        }
         let rows: QueryRow[]
         if (query.api) {
             const page = await this.sources.api.read({ ...query, fields: [...types.keys()] }, params ?? { inputs: {} },
@@ -145,14 +155,16 @@ export class ApiTransfers {
             if (item.type === "detail" && (!table.api || singleResultIssue(page, table.api))) deny()
             rows = page.rows
         } else {
-            rows = await this.sources.execute(query, "rows", { signal, prepared: { id, schema } })
+            rows = await this.sources.execute(query, "rows", { signal, prepared: { id, schema }, period: component.period })
         }
         signal.throwIfAborted()
         assertCurrent()
+        // Check uniqueness across the full upstream batch before exposing only the requested candidates.
         const fields = eligibleFields(rows, types, identity)
+        const limit = item.type === "detail" ? 1 : Math.min(query.limit, params?.size ?? query.limit)
         const records = apiRecordsSchema.parse({
             sourceName: source.name, fields, types: Object.fromEntries(fields.map(name => [name, types.get(name)])),
-            rows: (item.type === "detail" ? rows.slice(0, 1) : rows).map(row => {
+            rows: rows.slice(0, limit).map(row => {
                 const values = Object.fromEntries(fields.map(name => [name, row[name]]))
                 const key = this.sign("row", scope, values)
                 return { rowRef: [expires, key, this.sign("ref", scope, expires, key)].join("."), values }

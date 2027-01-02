@@ -106,7 +106,7 @@ async function confirmFromWorkspace(page, origin, calls, button) {
     const sources = await (await page.request.get(origin + "/api/datasources")).json()
     const source = sources.find(source => source.name === "取值测试库")
     const response = await page.request.post(origin + "/api/workspaces", { headers, data: {
-        version: 2, title: "收款记录",
+        version: 3, title: "收款记录",
         queries: [{ id: "q", operation: { id: "data.query", version: 2 }, datasourceId: source.id, table: "payments",
             fields: ["payment_id", "state"], sql: "SELECT payment_id, state FROM payments", identity: "payment_id" }],
         components: [{ type: "table", id: "list", title: "收款列表", queryId: "q",

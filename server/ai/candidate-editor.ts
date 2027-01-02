@@ -1,6 +1,9 @@
+import { controlIntent, pageFilterIntents } from "./control-plan.js"
+import { modelLayout, layoutPage } from "./layout-context.js"
 import { triggerQuery } from "../actions/bindings.js"
 import { publicColumns, publicRecordView } from "./table-presentation.js"
 import { publicAnalysis, publicAppearance } from "./chart-config.js"
+import { chartModelNames } from "../workspaces/editing/chart-series.js"
 import { publicChartTime, publicPeriod, publicTimeCaptions } from "./time-projection.js"
 import { resolveRowsRelation } from "../datasources/related-rows.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
@@ -13,25 +16,24 @@ import { prepareCountEdit } from "./workspace-count-edit.js"
 import { redactFilters } from "./workspace-filter-values.js"
 import { projectTarget } from "./targeted-edit.js"
 
-export function publicPanel(component: WorkspaceDocument["components"][number]) {
-    if (component.type === "placeholder" || !component.panel) return {}
-    const { id, title, mode, tab } = component.panel
-    return { panel: { id, title, mode, ...(tab !== undefined && { tab }) } }
-}
-
 /** Expose references, never the server's mapping snapshot. */
 export function describeForModel(document: WorkspaceDocument) {
     const { version, title, description } = document
     const { components, queries: bindings } = rootBindings(document)
     const queries = bindings.map(({ api: _api, ...query }) => query)
     const actions = document.actions?.map(({ id, operation, version, trigger }) => ({ id, operation, version, trigger }))
-    const visible = { version, title, description, ...(actions && { actions }), components: components.map((component) => {
-        const scope = { ...publicPanel(component), ...(component.type !== "placeholder" && component.period && { period: publicPeriod(component.period) }) }
+    const pageIds = new Set<string>()
+    const visible = { version, title, description, layout: modelLayout(document), ...(actions && { actions }), components: components.map((component) => {
+        const scope = component.type === "placeholder" ? {} : {
+            ...(component.period && { period: publicPeriod(component.period) }),
+            ...(component.pageFilters && { pageFilters: pageFilterIntents(component.pageFilters, pageIds) }),
+        }
         if (component.type === "chart") {
-            const { transforms: _private, time, appearance, analysis, ...visible } = component
-            const style = publicAppearance(appearance)
+            const { transforms: _private, time, appearance: _style, analysis, ...visible } = component
+            const style = publicAppearance(component)
             const stats = publicAnalysis(analysis)
             return { ...visible, ...scope, ...(time && { time: publicChartTime(time) }), ...(style && { appearance: style }),
+                ...chartModelNames(component),
                 ...(stats && { analysis: stats }) }
         }
         if (component.type !== "table") {
@@ -44,6 +46,7 @@ export function describeForModel(document: WorkspaceDocument) {
         const projected = publicColumns(columns)
         return {
             ...base, ...scope,
+            ...(component.controls && { controls: component.controls.map(controlIntent) }),
             ...(recordView && { recordView: publicRecordView(recordView) }),
             ...(projected?.length && { columns: projected }),
             ...(rowsFrom && { rowsFrom: { componentId: rowsFrom.componentId, relationId: rowsFrom.relationId } }),
@@ -60,7 +63,8 @@ export function queryDefinitions(document: WorkspaceDocument) {
             ...(timeAxis && { timeAxis }) }] : [])
 }
 
-export function workspaceDescription(document: WorkspaceDocument, count: boolean, outputBytes: number, queryId?: string) {
+export function workspaceDescription(document: WorkspaceDocument, count: boolean, outputBytes: number, queryId?: string, layoutNodeId?: string, cursor = 0) {
+    if (layoutNodeId !== undefined) return layoutPage(document, layoutNodeId, cursor, outputBytes)
     const fits = (data: unknown) => Buffer.byteLength(JSON.stringify({ ok: true, data })) <= outputBytes
     const visible = describeForModel(document)
     if (queryId) {
@@ -71,7 +75,7 @@ export function workspaceDescription(document: WorkspaceDocument, count: boolean
         if (selected.queries.length && fits(selected)) return selected
         return { queries: [], message: "该查询定义超过单次工具输出上限，无法完整读取。请保留原查询或说明所需信息。" }
     }
-    const full = count ? { component: visible.components[0], query: visible.queries[0] } : visible
+    const full = count ? { component: visible.components[0], query: visible.queries[0], layout: visible.layout } : visible
     if (fits(full)) return full
     const queries = visible.queries.map(({ id, datasourceId }) => ({ id, datasourceId }))
     const compact = {
@@ -79,9 +83,9 @@ export function workspaceDescription(document: WorkspaceDocument, count: boolean
         components: visible.components.map(c => ({
             id: c.id, type: c.type, title: c.title, ...(c.type !== "placeholder" && { queryId: c.queryId }),
         })),
-        message: "当前返回组件和查询目录。使用 describe_workspace 并传入 queryId 读取完整查询定义。",
+        layoutRootId: visible.layout.id, message: "传 queryId 读完整查询或传 layoutNodeId 读取布局。",
     }
-    return fits(compact) ? compact : { queries, message: compact.message }
+    return fits(compact) ? compact : { queries, layoutRootId: visible.layout.id, message: compact.message }
 }
 
 export function prepareEditor(editor: AssistantTurn["editor"], selection?: GenerationTarget) {

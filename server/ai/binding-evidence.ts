@@ -2,9 +2,10 @@ import type { ActionReference } from "../../shared/schemas/action-binding.js"
 import { actionOperations } from "../../shared/action-operations.js"
 import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { actionFieldEvidence, type ReadAction } from "../actions/read-catalog.js"
-import { getWorkspaceComponentBinding, resolveBindingTable, type WorkspaceBindingSource, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
+import { resolveBindingTable, type WorkspaceBindingSource, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
 import type { WorkspaceToolDataset } from "./tools/types.js"
 import { containingSubview } from "../../shared/workspace-subviews.js"
+import { isReadStatement } from "../datasources/sql/syntax.js"
 
 // The public workspace description and reusable binding evidence must cover the same surface.
 export function rootBindings(document: WorkspaceDocument) {
@@ -27,6 +28,7 @@ export class BindingEvidence {
     }
 
     readonly #columns = new Map<string, Set<string>>()
+    readonly #remembered = new Map<string, Set<string>>()
     // New or changed actions need a fresh field description in this turn.
     // A visible SQL definition can support a query, but cannot supply that evidence.
     readonly #describedColumns = new Map<string, Set<string>>()
@@ -58,6 +60,10 @@ export class BindingEvidence {
         index.set(key, known)
     }
 
+    recordReadFields(id: string, table: string, columns: string[]) {
+        this.add(id, table, columns, this.#remembered)
+    }
+
     recordPage(id: string, table: string, columns: string[], relations: WorkspaceToolDataset["relations"]) {
         this.add(id, table, columns)
         this.add(id, table, columns, this.#describedColumns)
@@ -70,15 +76,10 @@ export class BindingEvidence {
     // An output name or an unexpanded directory entry is not field evidence.
     recordDefinition(query: WorkspaceQuery, sources: WorkspaceBindingSources) {
         const source = sources.get(query.datasourceId)
-        if (!source || !query.sql) return
+        if (!source) return
         const { dataset } = resolveBindingTable(query, source)
-        if (!dataset) return
         for (const [table, columns] of dataset.dependencies) this.add(query.datasourceId, table, [...columns])
         for (const relation of dataset.relations) this.#relations.add(JSON.stringify([query.datasourceId, relation]))
-    }
-
-    observedColumns(id: string, table: string): ReadonlySet<string> | undefined {
-        return this.#columns.get(JSON.stringify([id, table]))
     }
 
     observedMapping(id: string, parent: string, child: string, mapping: { keyField: string; childField: string; relationId: string }) {
@@ -87,61 +88,38 @@ export class BindingEvidence {
             this.#columns.get(JSON.stringify([id, child]))?.has(mapping.childField)
     }
 
-    private retainQuery(query: WorkspaceQuery, fields: string[]) {
-        // Saved SQL and its output aliases never authorize a new physical dependency.
-        if (query.api) this.add(query.datasourceId, query.table, fields)
-    }
-
-    private retain(current: WorkspaceDocument, sources: WorkspaceBindingSources, targetId?: string) {
-        if (targetId) {
-            const { query, controls, period } = getWorkspaceComponentBinding(current, targetId)
-            const source = sources.get(query.datasourceId)
-            if (!source) return
-            const fields = [...query.fields, ...query.filters.map(({ field }) => field), ...(controls ?? []).map(({ field }) => field)]
-            if (period) fields.push(period.field)
-            if (query.orderBy) fields.push(query.orderBy.field)
-            this.retainQuery(query, fields)
-            return
-        }
-        for (const query of current.queries) {
-            const source = sources.get(query.datasourceId)
-            if (!source) continue
-            const fields = [...query.fields, ...query.filters.map(({ field }) => field)]
-            if (query.orderBy) fields.push(query.orderBy.field)
-            for (const component of current.components) {
-                if (component.type === "placeholder" || component.queryId !== query.id) continue
-                for (const control of component.pageFilters ?? []) fields.push(control.field)
-                if (component.period) fields.push(component.period.field)
-                if (component.type === "count") {
-                    for (const filter of component.filters ?? []) fields.push(filter.field)
-                }
-                if (component.type === "table") {
-                    if (component.rowsFrom) {
-                        this.#relations.add(JSON.stringify([query.datasourceId, component.rowsFrom.relationId]))
-                        fields.push(component.rowsFrom.childField)
-                    }
-                    for (const control of component.controls ?? []) fields.push(control.field)
-                }
-            }
-            this.retainQuery(query, fields)
-        }
+    forStatement(sources: WorkspaceBindingSources, sql: string) {
+        return this.projectFields(sources, isReadStatement(sql))
     }
 
     project(sources: WorkspaceBindingSources, current?: WorkspaceDocument, targetId?: string) {
-        // Failed attempts and presentation probes must not grant evidence to later proposals.
-        const retained = new BindingEvidence()
-        if (current) retained.retain({ ...current, ...rootBindings(current) }, sources, targetId)
+        return this.projectFields(sources, true, current, targetId)
+    }
+
+    private projectFields(sources: WorkspaceBindingSources, read: boolean, current?: WorkspaceDocument, targetId?: string) {
+        // Only recordDefinition can turn a visible query into field evidence. In
+        // particular, an API's SQL alias is not evidence of a same-named input.
+        const retained = new Set<string>()
+        if (current && !targetId) {
+            const { components, queries } = rootBindings(current)
+            for (const component of components) {
+                if (component.type !== "table" || !component.rowsFrom) continue
+                const query = queries.find(q => q.id === component.queryId)
+                if (query) retained.add(JSON.stringify([query.datasourceId, component.rowsFrom.relationId]))
+            }
+        }
         const result = new Map<string, WorkspaceBindingSource>()
         for (const [id, source] of sources) {
             const tables = source.tables.flatMap((table) => {
                 const key = JSON.stringify([id, table.name])
                 const seen = this.#columns.get(key)
-                const existing = retained.#columns.get(key)
-                return seen || existing ? [{ ...table, columns: table.columns.filter(({ name }) => seen?.has(name) || existing?.has(name)) }] : []
+                const remembered = read ? this.#remembered.get(key) : undefined
+                if (!seen && !remembered) return []
+                return [{ ...table, columns: table.columns.filter(({ name }) => seen?.has(name) || remembered?.has(name)) }]
             })
             const relations = source.relations?.filter((relation) => {
                 const key = JSON.stringify([id, relation.id])
-                return this.#relations.has(key) || retained.#relations.has(key)
+                return this.#relations.has(key) || retained.has(key)
             })
             result.set(id, { ...source, tables, relations })
         }

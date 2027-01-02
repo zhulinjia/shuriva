@@ -1,10 +1,10 @@
-import { useState } from "react"
+import { useImperativeHandle, useState } from "react"
 import { ListFilter, Plus, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { NativeSelect } from "@/components/ui/native-select"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
 import { WORKSPACE_QUERY_FILTER_LIMIT, type TableFilterGroup, type TableFilterRule } from "@shared/schemas/table-query"
-import { makeRule, operations, selectOperator, updateQuery, type Join, type Operator, type SearchProps, type Where } from "./rules"
+import { appendRule, makeRule, operations, selectOperator, updateQuery, type Join, type Operator, type SearchProps, type Where } from "./rules"
 import { RuleValues } from "./rule-values"
 
 function JoinControl({ label, join, change }: { label: string; join: Join; change: (join: Join) => void }) {
@@ -117,6 +117,12 @@ export function FilterDialog(props: SearchProps) {
         setProblem(undefined)
         setDraft(next)
     }
+    useImperativeHandle(props.openFilter, () => field => {
+        const next = appendRule(value?.where, makeRule(field))
+        update(next && applied < limit ? next : value?.where ?? { join: "and", groups: [] })
+        if (!next) setProblem("现有条件组之间为任一满足，请手动选择要添加条件的组。")
+        setOpen(true)
+    })
     function changeGroup(index: number, next: TableFilterGroup) {
         update({ ...draft, groups: draft.groups.map((group, i) => i === index ? next : group) })
     }

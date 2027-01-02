@@ -10,11 +10,11 @@ import { validationAccess } from "../datasources/access-policy.js"
 import { ReadActionCatalog, type ReadAction } from "../actions/read-catalog.js"
 import { labelSources } from "../../shared/datasource-labels.js"
 import { createHash } from "node:crypto"
-import { MAX_DIALOGUE_REF } from "../../shared/assistant-limits.js"
+import { MAX_ASSISTANT_DATASOURCES, MAX_DIALOGUE_REF } from "../../shared/assistant-limits.js"
 import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { bindingTables, buildAiMetadata, completeKeyTables } from "../datasources/ai-metadata.js"
-import type { DatasourceService } from "../datasources/service.js"
+import { preflightApi, type DatasourceService } from "../datasources/service.js"
 import type { ReadOptions } from "../datasources/query-read.js"
 import type { QueryResultMode } from "../datasources/contracts.js"
 import { ServiceError } from "../errors.js"
@@ -68,11 +68,10 @@ function restrictTables(metadata: ReturnType<typeof buildAiMetadata>, target: Ge
     const base = metadata.tables.find(({ name }) => name === target.tableName)
     if (!base) throw aiFailure("ai_source_scope_changed")
     const query = target.componentQuery
-    if (!query?.sql) return { tables: [base], relations: [] }
+    if (!query) return { tables: [base], relations: [] }
     try {
         if (query.table !== base.name || query.datasourceId !== target.sourceId) throw aiFailure("ai_source_scope_changed")
         const { dataset } = resolveQueryTable(query, metadata.tables, engine, metadata.relations, "", access)
-        if (!dataset) throw aiFailure("ai_source_scope_changed")
         const dependencies = metadata.tables.flatMap(table => {
             const used = dataset.dependencies.get(table.name)
             if (!used || table.name === base.name) return []
@@ -112,6 +111,35 @@ function objectDependencies(tables: WorkspaceBindingSource["tables"], relations:
     }))
 }
 
+// A turn already bounds the selected sources. Saved-workspace checks may
+// cover more, so keep at most one selection in flight. Each adapter still
+// owns its own queue. Consume results in selection order, not completion order.
+async function* describeSources<T extends { id: string }>(sources: GenerationSources, requested: T[], signal: AbortSignal) {
+    for (let i = 0; i < requested.length; i += MAX_ASSISTANT_DATASOURCES) {
+        const batch = requested.slice(i, i + MAX_ASSISTANT_DATASOURCES)
+        const stop = new AbortController()
+        const readSignal = AbortSignal.any([signal, stop.signal])
+        try {
+            const results = await waitForGeneration(() => Promise.all(batch.map(async source => {
+                let schema: DatasourceSchema
+                try {
+                    schema = await sources.describe(source.id, readSignal)
+                } catch (error) {
+                    readSignal.throwIfAborted()
+                    const denied = error instanceof ServiceError && error.code === "forbidden" && requested.length > 1
+                    if (!denied && error instanceof ServiceError && error.code !== "unavailable") throw error
+                    return { source, denied }
+                }
+                return { source, schema, connectionStamp: sources.connectionStamp?.(source.id) }
+            })), signal)
+            yield* results
+        } catch (error) {
+            stop.abort()
+            throw error
+        }
+    }
+}
+
 export async function prepareSources(
     sources: GenerationSources,
     selectedIds: ReadonlySet<string>,
@@ -129,23 +157,16 @@ export async function prepareSources(
         if (!source) throw new ServiceError("invalid_input", "所选数据源不存在，请重新选择。", "ai_source_scope_changed")
         return { id, name: source.name, engine: source.engine }
     })
-    for (const source of labelSources(requested)) {
+    for await (const result of describeSources(sources, labelSources(requested), signal)) {
         signal.throwIfAborted()
-        const { id } = source
-        let schema: DatasourceSchema
-        try {
-            schema = await waitForGeneration(() => sources.describe(id, signal), signal)
-        } catch (error) {
-            if (signal.aborted) throw error
-            if (error instanceof ServiceError && error.code === "forbidden" && !target && selectedIds.size > 1) {
-                denied++
-                warnings.push({ name: source.name, message: "无法访问，已跳过该来源，请核对数据源权限。" })
-                continue
-            }
-            if (error instanceof ServiceError && error.code !== "unavailable") throw error
-            warnings.push({ name: source.name, message: "暂时无法读取结构，请检查连接。" })
+        const { source, schema } = result
+        if (!schema) {
+            if (result.denied) denied++
+            warnings.push({ name: source.name, message: result.denied
+                ? "无法访问，已跳过该来源，请核对数据源权限。" : "暂时无法读取结构，请检查连接。" })
             continue
         }
+        const { id } = source
         let allowed
         try {
             allowed = buildAiMetadata(schema, schema.preferences, source.engine, source.id)
@@ -196,7 +217,7 @@ export async function prepareSources(
             name: source.name,
             engine: source.engine,
             metadataRevision: schema.preferences.revision,
-            connectionStamp: sources.connectionStamp?.(id),
+            connectionStamp: result.connectionStamp,
             objectDependencies: objectDependencies(validationTables, allowed.relations),
             dialogueStamp: digest([schema.preferences, schema.tables, schema.warnings, schema.fileRevision, schema.apiActions]),
             fileRevision: schema.fileRevision,
@@ -214,6 +235,7 @@ export async function prepareSources(
             : "部分数据源权限不足，其余来源暂时无法读取结构。请分别检查权限和连接。", "ai_sources_restricted")
         throw new ServiceError("unavailable", "无法读取所选数据源的结构，请检查连接后重试。")
     }
+    signal.throwIfAborted()
     const scope = new GenerationScope(metadata, sources, warnings, catalog, target)
     scope.assertScopeCurrent()
     return scope
@@ -262,6 +284,23 @@ export class GenerationScope {
 
     get canInspect() {
         return !!this.#sources.execute && [...this.bindings.values()].some(source => !isApiEngine(source.engine))
+    }
+
+    // Only advertise discovery when some visible field could receive a reference.
+    // This is not a grant. FieldInspections still verifies the exact target at use.
+    get hasInspectionFields() {
+        if (!this.#sources.execute) return false
+        for (const [id, source] of this.#metadata) {
+            if (!this.bindings.has(id) || isApiEngine(source.engine) || isTruncated(source.warnings)) continue
+            for (const table of source.tables) {
+                if (this.target && (this.target.sourceId !== id || this.target.tableName !== table.name)) continue
+                const granted = tablePolicy(source.access, table.name)?.columns.filter(c => c.allowAiValues)
+                if (!granted?.length) continue
+                const fields = new Set(granted.map(c => c.name))
+                if (table.columns.some(c => fields.has(c.name))) return true
+            }
+        }
+        return false
     }
 
     readonly #usedDictionaries = new Map<string, { target: InspectionTarget; snapshot: SourceDictionary }>()
@@ -478,10 +517,13 @@ export class GenerationScope {
     async prepareRead(query: WorkspaceQuery, signal: AbortSignal, options?: ReadOptions, mode?: QueryResultMode) {
         signal.throwIfAborted()
         this.assertScopeCurrent()
-        if (!query.sql || !this.bindings.has(query.datasourceId)) throw aiFailure("ai_source_scope_changed")
-        if (!this.#sources.prepareRead) throw new ServiceError("unavailable", "该来源无法预检 SQL。")
-        const read = () => waitForGeneration(() => this.#sources.prepareRead!(query, signal, options, mode), signal)
-        await this.traceRead("preflight", read)
+        const source = this.bindings.get(query.datasourceId)
+        if (!source || isApiEngine(source.engine) !== !!query.api) throw aiFailure("ai_source_scope_changed")
+        await this.traceRead("preflight", () => waitForGeneration(async () => {
+            if (query.api) return preflightApi(query, source.tables, source.access, signal, mode, options)
+            if (!this.#sources.prepareRead) throw new ServiceError("unavailable", "该来源无法预检 SQL。")
+            await this.#sources.prepareRead(query, signal, options, mode)
+        }, signal))
         this.assertScopeCurrent()
     }
 }

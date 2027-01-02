@@ -9,12 +9,14 @@ import { TransformHost } from "./host"
 import { targetFields, type Trial } from "./trial"
 import { useScriptEditor, type EditorProps, type FieldEditorProps } from "./use-script-editor"
 
-export default function TransformEditor({ finalFocus, ...props }: EditorProps & { finalFocus?: RefObject<HTMLButtonElement | null> }) {
+export default function TransformEditor({ finalFocus, initialField, ...props }: EditorProps & {
+    finalFocus?: RefObject<HTMLButtonElement | null>; initialField?: string
+}) {
     const { component, close } = props
     const host = useContext(TransformHost)!
     const candidate = host.candidate?.componentId === component.id ? host.candidate : undefined
     const fields = targetFields(props)
-    const [selectedField, setField] = useState(component.transforms?.[0]?.target ?? fields[0])
+    const [selectedField, setField] = useState(initialField ?? component.transforms?.[0]?.target ?? fields[0])
     const field = candidate?.spec.target ?? selectedField
     const [saving, setSaving] = useState(false)
     const saved = props.context.scope.kind === "saved" ? props.context.scope.version
@@ -121,7 +123,7 @@ function FieldEditor(props: FieldEditorProps) {
                         <Button type="button" size="sm" variant="outline" disabled={!!busy} onClick={reload}>重新加载</Button>
                     </div>}
                     {!trial && <p className="text-caption text-muted-foreground">
-                        {props.apiPage ? "试运行使用当前接口结果，不重复请求。" : "试运行会刷新当前数据。"}脚本在浏览器中执行，不修改数据库。
+                        {props.readSnapshot ? "试运行使用当前快照，不重复请求业务接口。" : "试运行会刷新当前数据。"}脚本在浏览器中执行，不修改数据库。
                     </p>}
                 </>}
                 {host.enabled && spec && !props.ready && <p className="text-label text-muted-foreground">请先加载当前数据。有关联时，请在上级表格选择一条记录。</p>}

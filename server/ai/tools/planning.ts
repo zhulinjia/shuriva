@@ -1,79 +1,58 @@
-import { EDIT_PLAN_PROMPT, STATISTIC_LABELS_PROMPT, TRANSFORM_PLAN_PROMPT, TRANSFORM_SOURCE_PROMPT } from "../prompt.js"
+import { STATISTIC_LABELS_PROMPT, TRANSFORM_PLAN_PROMPT, TRANSFORM_SOURCE_PROMPT } from "../prompt.js"
 import { nameFieldsSchema } from "../schemas/statistic-labels.js"
 import { planTransformSchema, repairTransformSchema, writeTransformSchema } from "../schemas/transform-plan.js"
 import { asSchema, jsonSchema, type JSONSchema7, type ToolSet } from "ai"
-import { declarations, publicParameters } from "./declarations.js"
-import { deliveryTargetsSchema } from "../schemas/delivery.js"
-import { planOutlineSchema } from "../schemas/tool-outline.js"
-import { creationOverview } from "../schemas/proposal-parameters.js"
-import { firstStageSchema, nextStageSchema, stageCreationDeltaSchema } from "../schemas/workspace-stage.js"
+import { declarations } from "./declarations.js"
 import { resultRecallSchema } from "../schemas/result-recall.js"
-
-const planWorkspace = { name: "plan_workspace",
-    description: EDIT_PLAN_PROMPT,
-    inputSchema: planOutlineSchema, rawInput: true as const }
+import { organizeContextSchema } from "../schemas/working-memory.js"
 
 export const recallTools = declarations([{
     name: "recall_results", inputSchema: resultRecallSchema, rawInput: true,
-    description: "按 refs 取回本轮 results 中 deferred 的已核实资料，仅在确需细节时单独调用。不会重新查询数据源。",
+    description: "按 refs 取回本轮 results 中 deferred 的资料。需对照的页可一起取回，已显示的页直接用。不会重新查询数据源。",
+}])
+
+export const memoryTools = declarations([{
+    name: "organize_context", inputSchema: organizeContextSchema, rawInput: true,
+    description: "分别更新，省略的部分不变。focus 选择本轮优先保留的公开资料 ref。notes 摘录可见对话或当前请求的连续原文。goal、decision 仅用用户原话，proposal 为建议，open 为待核实事项。空数组清除。",
 }])
 
 type ProposalScope = {
     goal?: string
     groups?: boolean
     continuing?: boolean
-    brief?: boolean
 }
 
-// Only narrow the projected contract. The executable schema and delivery
-// checks remain authoritative, including a declaration on the very first call.
-function scopeProposal(schema: JSONSchema7, scope: ProposalScope) {
-    const properties = { ...schema.properties }
-    const mode = properties.mode
-    if (mode && typeof mode === "object" && mode.enum && (scope.goal === "create" || scope.goal === "edit")) {
-        const choices = mode.enum.filter(item => (item === "create") === (scope.goal === "create"))
-        if (choices.length) properties.mode = { ...mode, enum: choices }
-    }
-    if (scope.groups) properties.stage = publicParameters(scope.continuing ? nextStageSchema : firstStageSchema, true)
-    if (scope.continuing && scope.goal === "create" && properties.candidate) {
-        properties.candidate = { anyOf: [properties.candidate, publicParameters(stageCreationDeltaSchema, true)] }
-        // The full document's version and title do not belong to a delta.
-        if (schema.allOf) schema = { ...schema, allOf: schema.allOf.slice(1) }
-    }
-    if (scope.brief && !scope.continuing && properties.candidate) {
-        // Preserve the mode, targets and the ability to submit. The detailed
-        // contracts are available on demand via list_workspace_capabilities.
-        properties.candidate = { type: "object", description: "按 mode 提交。增量编辑填 operations 数组，整页提交完整文档。按需查 contract。" }
-        const { definitions, ...overview } = schema
-        if (definitions && !JSON.stringify({ ...overview, properties }).includes("#/definitions/")) return { ...overview, properties }
-    }
-    return { ...schema, properties }
-}
-
-// Task metadata belongs to the current workspace decision, never the shared
-// tool registry or a provider. Preserve the effective step's projected schema.
-export async function withDeliveryTargets(tools: ToolSet, discovering = false, scope: ProposalScope = {}) {
+// Transport adapters and the static checker use the same authorized operation names.
+export async function proposalTools(tools: ToolSet, scope: ProposalScope = {}) {
+    const tool = tools.propose_workspace
+    if (!tool) return tools
     const offered = { ...tools }
-    if (!tools.propose_workspace && !tools.plan_workspace) return offered
-    const targets = publicParameters(deliveryTargetsSchema, true)
-    for (const name of ["propose_workspace", "plan_workspace"]) {
-        const tool = tools[name]
-        if (!tool) continue
-        let schema = discovering && name === "propose_workspace"
-            ? publicParameters(creationOverview, "compact") : await asSchema(tool.inputSchema).jsonSchema
-        if (name === "propose_workspace") schema = scopeProposal(schema, scope)
-        // The same catalog carries both tools. Keep one full target definition,
-        // including all display properties, in the executable proposal contract.
-        const targetList = name === "plan_workspace" && tools.propose_workspace
-            ? { ...targets, items: { type: "object" as const, description: "同本步 propose_workspace.targets 每项，使用实际 taskId、componentId 和 kind。" } }
-            : targets
-        const inputSchema = jsonSchema({ ...schema, properties: { ...schema.properties, targets: targetList } })
-        const multiple = name === "propose_workspace" && schema.properties?.independent &&
-            typeof schema.properties.mode === "object" && schema.properties.mode.enum
-        const description = multiple && scope.goal === "create" ? "新建独立工作台，mode=create，independent=true。"
-            : multiple && scope.goal === "edit" ? "按本步的 mode 选项修改当前工作台，增量使用 operations，省略 independent。"
-            : undefined
-        offered[name] = description ? { description, inputSchema } : { ...tool, inputSchema }
+    const schema = await asSchema(tool.inputSchema).jsonSchema
+    const properties = { ...schema.properties }
+    if (!scope.groups) delete properties.continue
+    if (!scope.continuing) delete properties.baseRef
+    if (scope.goal === "edit") delete properties.create
+    if (scope.goal === "create") {
+        delete properties.operations
+        delete properties.placement
+        delete properties.replace
+    }
+    const keys = ["create", "operations", "replace"].filter(key => properties[key])
+    if (!keys.length) {
+        delete offered.propose_workspace
+        delete offered.check_workspace
+        return offered
+    }
+    const contract: JSONSchema7 = { ...schema, properties, required: keys.length === 1 ? keys : [],
+        ...(keys.length > 1 && { oneOf: keys.map(key => ({ required: [key] })) }) }
+    offered.propose_workspace = { ...tool, inputSchema: jsonSchema(contract) }
+    if (tools.check_workspace) {
+        const check: JSONSchema7 = { type: "object", additionalProperties: false, required: contract.required,
+            oneOf: contract.oneOf, properties: Object.fromEntries([...keys, ...(properties.placement ? ["placement"] : [])]
+                .map(key => [key, key === "operations" ? { type: "array", items: { type: "object" } } :
+                    key === "placement" ? properties.placement! : { type: "object" }])) }
+        offered.check_workspace = { inputSchema: jsonSchema(check),
+            description: "可选静态核对，使用 propose_workspace 相同的完整内容。仅普通操作，不提交、不访问数据库。" }
     }
     return offered
 }
@@ -86,5 +65,5 @@ export function planningTools(task: "plan" | "labels" | "source" | "repairSource
     if (task === "labels") return declarations([nameFields])
     if (task === "repairSource") return declarations([{ ...writeTransform, inputSchema: repairTransformSchema }])
     if (task === "source") return declarations([writeTransform])
-    return declarations(transforms ? [planWorkspace, planTransform] : [planWorkspace])
+    return declarations(transforms ? [planTransform] : [])
 }

@@ -37,7 +37,7 @@ async function seed(directory, sources, name) {
 
 function documentFor(sources) {
     return workspaceDocumentSchema.parse({
-        version: 2,
+        version: 3,
         title: "SQLite load check",
         queries: sources.map(({ id, name }) => ({
             id: name, datasourceId: id, table: "records", fields: ["id", "origin", "state"], limit: pageSize,

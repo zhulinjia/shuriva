@@ -1,16 +1,18 @@
+import { applyLayout, layoutRoot, findNode } from "../../shared/workspace-layout.js"
 import { isDeepStrictEqual } from "node:util"
 import { blockOwner, containingSubview } from "../../shared/workspace-subviews.js"
 import type { AssistantBlock } from "../../shared/schemas/assistant-turn.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { planningCapabilities, recordEntryVisibility } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { ServiceError } from "../errors.js"
-import { getWorkspaceComponentBinding } from "../workspaces/runtime-validation.js"
+import { verifyControlDefaults } from "./workspace-filter-values.js"
+import { getWorkspaceComponentBinding, validateWorkspaceComponentBinding, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
 import { assertOrdinaryTransformWrite } from "../workspaces/transform-policy.js"
-import type { EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
+import type { ConcreteEdits } from "../workspaces/editing/schemas/edit-commands.js"
 
 type Component = Exclude<WorkspaceDocument["components"][number], { type: "placeholder" }>
 type Draft = Extract<AssistantBlock, { kind: "draft" }>
-const links = ["rowFrom", "rowsFrom", "subview", "pageFilters", "panel", "form"] as const
+const links = ["rowFrom", "rowsFrom", "subview", "pageFilters", "form"] as const
 const outside = new Set(["copy", "borrowLayout", "add", "addView", "addRowDetail", "subview", "remove", "removeAction", "place", "move", "workspace", ...links])
 
 export function targetQuestion(shared = false): AssistantBlock {
@@ -38,6 +40,11 @@ export function projectTarget(full: WorkspaceDocument, id: string) {
     const document: WorkspaceDocument = {
         version: full.version, title: "当前组件", description: "", queries: [query], components: [visible],
     }
+    const leaf = full.layout && findNode(full.layout, component.id)
+    if (leaf?.type === "component") {
+        const { tab: _tab, ...size } = leaf
+        document.layout = { ...layoutRoot(document), children: [size] }
+    }
     const context = {
         // A form's query also fixes the scope of its writes. Do not let a
         // selected edit replace that scope while the binding is hidden.
@@ -59,19 +66,18 @@ export function targetCapabilities(projection: EditProjection, available: Record
     const actual = projection.component.type === "table" && projection.component.form
         ? planningCapabilities([projection.component], projection.full) : available
     const edits = actual[targetComponentId] ?? []
-    const allowed = edits.filter(op => !outside.has(op) && !(queryReadOnly && op === "query"))
+    const allowed = edits.filter(op => !outside.has(op) && (!blockOwner(projection.component) || op !== "resize") && !(queryReadOnly && op === "query"))
     if (projection.context.rowEdit !== undefined) allowed.push("rowEdit")
     return { [targetComponentId]: allowed }
 }
 
-export function outsideTarget(plan: EditPlan) {
+export function outsideTarget(plan: ConcreteEdits) {
     return plan.actions.some(action =>
-        outside.has(action.kind) || action.kind === "update" && outside.has(action.aspect) ||
-        action.kind === "recordEdit" && action.edit.kind === "borrow" ||
+        outside.has(action.kind) ||
         action.kind === "tableColumns" && action.part === "subview")
 }
 
-export function wrongTarget(plan: EditPlan, id: string) {
+export function wrongTarget(plan: ConcreteEdits, id: string) {
     return plan.actions.findIndex(action =>
         "targetId" in action && action.targetId !== id ||
         "targetIds" in action && action.targetIds?.some(target => target !== id))
@@ -83,7 +89,7 @@ function preservesBinding(before: Component, after: Component) {
 }
 
 /** One merge gate covers planned edits, direct tool calls, display rules and validation repairs. */
-export function restoreTarget(target: EditProjection, draft: Draft, plan?: EditPlan): AssistantBlock {
+export function restoreTarget(target: EditProjection, draft: Draft, plan?: ConcreteEdits, sources?: WorkspaceBindingSources): AssistantBlock {
     const { full, document, query, component, binding, shared } = target
     const after = draft.document
     const [updated] = after.components
@@ -106,15 +112,32 @@ export function restoreTarget(target: EditProjection, draft: Draft, plan?: EditP
             component.type !== "table" || !component.form || !isDeepStrictEqual(after, document)) return targetQuestion()
         Object.assign(restored, { form: { ...component.form, updateEntry: action.enabled ? "both" : "toolbar" } })
     }
+    let layout = full.layout
+    if (!isDeepStrictEqual(document.layout, after.layout)) {
+        const [leaf] = after.layout?.children ?? []
+        const baseline = layoutRoot(document)
+        if (leaf?.type !== "component" || leaf.componentId !== component.id || leaf.tab ||
+            !isDeepStrictEqual(after.layout, { ...baseline, children: [leaf] }) ||
+            !findNode(layoutRoot(full), component.id)) return targetQuestion()
+        layout = applyLayout(layoutRoot(full), { type: "layout.patch", nodeId: component.id,
+            changes: { weight: leaf.weight ?? null, basis: leaf.basis ?? null, height: leaf.height ?? null } })
+    }
     const merged = workspaceDocumentSchema.safeParse({
-        ...full, components: full.components.map(c => c.id === component.id ? restored : c),
+        ...full, ...(layout && { layout }), components: full.components.map(c => c.id === component.id ? restored : c),
         queries: full.queries.map(q => q.id === query.id ? next : q),
     })
     if (!merged.success) return targetQuestion()
     try {
+        verifyControlDefaults(full, merged.data, sources, component.id)
         assertOrdinaryTransformWrite(full, merged.data, true)
+        const changed = !isDeepStrictEqual(query, next)
         for (const item of merged.data.components) {
-            if (item.id === component.id || blockOwner(item) === component.id) getWorkspaceComponentBinding(merged.data, item.id)
+            if (item.id !== component.id && blockOwner(item) !== component.id) continue
+            const restoredBinding = getWorkspaceComponentBinding(merged.data, item.id)
+            if (changed) {
+                if (!sources) return targetQuestion()
+                validateWorkspaceComponentBinding(restoredBinding, sources)
+            }
         }
     } catch { return targetQuestion() }
     return { ...draft, document: merged.data }

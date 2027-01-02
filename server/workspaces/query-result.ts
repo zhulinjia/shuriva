@@ -1,5 +1,6 @@
 import type { WorkspaceDocument, WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
 import type { QueryRow } from "../datasources/contracts.js"
+import type { CalendarBounds } from "../../shared/schemas/time-range.js"
 import { executeWorkspaceComponent, type ComponentOrigin, type ComponentReadOptions, type WorkspaceSources } from "./runtime.js"
 
 function pageResult(rows: QueryRow[], limit?: number) {
@@ -18,6 +19,11 @@ export function componentPageLimit(document: WorkspaceDocument, componentId: str
     return limit
 }
 
+// Historical filters and boundary labels are private. Release only the resolved grain.
+export function chartResult(calendar: CalendarBounds | undefined, history: boolean) {
+    return calendar && (history ? { grain: calendar.unit } : { calendar })
+}
+
 export async function readComponentResult(
     sources: WorkspaceSources, document: WorkspaceDocument, componentId: string,
     params: WorkspaceRuntimeParams | undefined, options: ComponentReadOptions,
@@ -30,8 +36,5 @@ export async function readComponentResult(
         ...options, pageInfo: limit !== undefined, defaults: fields => { defaults = fields }, calendar: value => { calendar = value },
     }
     const rows = await executeWorkspaceComponent(sources, document, componentId, params, execution, origin)
-    // Historical filters and boundary labels are private. Only release the
-    // resolved grain needed to render the already authorized output.
-    const axis = origin.kind === "preview" && origin.snapshot ? { grain: calendar?.unit } : { calendar }
-    return { ...pageResult(rows, limit), ...defaults, ...(calendar && axis) }
+    return { ...pageResult(rows, limit), ...defaults, ...chartResult(calendar, origin.kind === "preview" && !!origin.snapshot) }
 }

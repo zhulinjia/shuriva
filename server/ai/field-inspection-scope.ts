@@ -43,7 +43,7 @@ function project(scope: GenerationScope, query: WorkspaceQuery, component: Inspe
     bindings?: Map<WorkspaceQuery, ReturnType<typeof resolveQueryTable>>, script = false) {
     const source = scope.bindings.get(query.datasourceId)
     if (source && isApiEngine(source.engine)) return { blockedReason: apiInspection.blockedReason }
-    if (!source || !query.sql) return unavailable("source")
+    if (!source) return unavailable("source")
     if (!scope.canInspect) return unavailable("unavailable")
     if (query.timeAxis || !script && (component.type !== "table" || query.offset || component.period) ||
         component.type === "table" && (component.rowsFrom || component.form?.standalone) ||

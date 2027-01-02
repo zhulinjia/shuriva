@@ -1,3 +1,4 @@
+import { unavailableExplanation, proposalDocument } from "../fixtures/assistant-input.js"
 import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
@@ -20,7 +21,7 @@ const sources = {
 const query = { operation: queryOperation, id: "q", datasourceId: id, table: "items", fields: ["id"], sql: "SELECT id FROM items", inputs: ["unused"] }
 const table = { id: "main", type: "table", title: "明细", queryId: "q" }
 const count = { id: "num", type: "count", title: "数量", queryId: "q" }
-const current = workspaceDocumentSchema.parse({ version: 2, title: "核对", queries: [query], components: [table, count] })
+const current = workspaceDocumentSchema.parse({ version: 3, title: "核对", queries: [query], components: [table, count] })
 const task = { current, instruction: "添加 unused 等于 open 的筛选", datasourceIds: [id] }
 const filter = { field: "unused", operator: "eq", value: "open" }
 
@@ -37,7 +38,7 @@ test("projection, sort, fixed filters, controls and card filters need actual fie
         { queries: [{ ...query, fields: ["unused"] }] },
         { queries: [{ ...query, orderBy: { field: "unused", direction: "asc" } }] },
         { queries: [{ ...query, filters: [filter] }] },
-        { components: [{ ...table, controls: [{ id: "u", field: "unused", label: "Search", operator: "eq", valueType: "text" }] }, count] },
+        { components: [{ ...table, controls: [{ id: "u", field: "unused", label: "Search", operator: "eq" }] }, count] },
         { components: [table, { ...count, filters: [filter] }] },
     ]) {
         assertClarification(await scriptedTurn(sources, task, "replace", () => ({ ...current, ...patch })))
@@ -50,7 +51,7 @@ test("projection, sort, fixed filters, controls and card filters need actual fie
         async request(context) {
             const { results } = context as MockContext
             if (!results.length) return toolCall("describe_dataset", { sourceId: id, tableName: "items" })
-            if (results.length === 1) return toolCall("propose_workspace", { mode: "operations", candidate: { operations } })
+            if (results.length === 1) return toolCall("propose_workspace", { operations })
             return finishDraft("r2")
         },
     }))
@@ -72,8 +73,7 @@ test("an explicit table selection in a multi-source editor keeps unrelated bindi
                 : { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }
             assert.ok(!JSON.stringify(context).includes(other) && !JSON.stringify(context).includes("unrelated"))
             if (!results.length) return toolCall("describe_workspace", {})
-            if (results.length === 1) return toolCall("propose_workspace", { mode: "operations",
-                candidate: { operations: [{ type: "component.rename", componentId: "main", title: "已核对" }] } })
+            if (results.length === 1) return toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: "main", changes: { title: "已核对" } }] })
             return finishDraft("r2")
         },
     }))
@@ -95,7 +95,7 @@ test("a typed label cannot authorize removal of a protected filter without the s
         async request(context) {
             const { results } = context as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
-            if (results.length === 1) return toolCall("propose_workspace", { mode: "count", candidate: { title: "更新", filters: [] } })
+            if (results.length === 1) return toolCall("propose_workspace", { operations:[{ type: "component.update", componentId: count.id, changes: { title: "更新", filters: [] } }] })
             return finishDraft("r2")
         },
     }))
@@ -135,12 +135,13 @@ test("a confirmed table limits evidence without replacing the workspace across c
     const description = toolCall("describe_dataset", { sourceId: id, tableName: "items" })
     const queryOp = { type: "query.add", query: { id: query.id, datasourceId: id, sql: query.sql } }
     const tableOp = { type: "component.add", component: { ...table,
-        pageFilters: [{ id: "byId", field: "id", label: "标识", operator: "eq", valueType: "text" }] } }
-    const cardOp = { type: "component.add", component: { ...count, pageFilters: tableOp.component.pageFilters } }
+        pageFilters: [{ id: "byId", field: "id", label: "标识", operator: "eq" }] } }
+    const cardOp = { type: "component.add", component: { ...count, pageFilters: [{ ref: "byId", field: "id" }] } }
     let operations: object[] = [queryOp, tableOp, cardOp]
     let observed = true
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async request(raw) {
+        async request(raw, options) {
+            if (options.finishMode === "explanation") return unavailableExplanation(raw, options)
             const ctx = raw as MockContext & { instruction: string; current: boolean; dialogue?: { user: string }[] }
             const last = ctx.results.at(-1)
             if (ctx.instruction === input.instruction) {
@@ -164,9 +165,12 @@ test("a confirmed table limits evidence without replacing the workspace across c
             if (ctx.instruction === goal || ctx.instruction === "全部记录") {
                 return { kind: "finish", blocks: [{ kind: "question", text: "请补充统计口径" }] }
             }
-            assert.ok(ctx.dialogue?.some(turn => turn.user === goal))
-            assert.ok(ctx.dialogue?.some(turn => turn.user === "全部记录"))
-            return toolCall("propose_workspace", { mode: "operations", presentation: "live", candidate: { placement: "start", operations } })
+            if (ctx.dialogue) {
+                assert.ok(ctx.dialogue.some(turn => turn.user === goal))
+                assert.ok(ctx.dialogue.some(turn => turn.user === "全部记录"))
+                if (!observed) assert.partialDeepStrictEqual(ctx, { knownDatasets: [{ sourceId: id, tableName: "items" }] })
+            } else assert.ok(!observed && !("knownDatasets" in ctx))
+            return toolCall("propose_workspace", { placement: "start", operations })
         },
     }))
     const [schema] = await assistant.turn(input, turnOptions)
@@ -182,7 +186,7 @@ test("a confirmed table limits evidence without replacing the workspace across c
     assert.equal((await run("全部记录"))[0]?.kind, "question")
     const complete = () => run("按原值展示")
     const [draft] = await complete()
-    assert.ok(draft?.kind === "draft" && draft.mode === "edit" && draft.document.version === 2)
+    assert.ok(draft?.kind === "draft" && draft.mode === "edit" && draft.document.version === 3)
     const [list, card, untouched] = draft.document.components
     assert.deepEqual(untouched, original.components[0])
     assert.deepEqual(draft.document.queries[0], original.queries[0])
@@ -193,12 +197,18 @@ test("a confirmed table limits evidence without replacing the workspace across c
     assert.equal(list.queryId, card.queryId)
     assert.equal(draft.document.queries.find((q) => q.id === card.queryId)?.datasourceId, id)
     observed = false
-    assertClarification(await complete())
+    // The same dialogue may reuse the projected fields. The selected table
+    // alone cannot supply that evidence in a fresh conversation.
+    const reused = assertDraft(await complete())
+    assert.deepEqual(reused.queries[0], original.queries[0])
+    assert.equal(reused.queries[1]?.datasourceId, id)
+    assertClarification(await assistant.turn({ ...input, requestId: randomUUID(), instruction: "按原值展示",
+        conversationId: randomUUID(), continuation: { objectRef } }, turnOptions))
     observed = true
     for (const attempt of [
         [tableOp], [{ ...queryOp, query: { ...query, datasourceId: other } }, tableOp],
         [queryOp, { ...tableOp, beforeId: "main" }], [queryOp, tableOp, { type: "component.remove", componentId: "main" }],
-        [queryOp, tableOp, { type: "layout.update", componentId: "hidden", width: "half" }],
+        [queryOp, tableOp, { type: "layout.patch", nodeId: "hidden", changes: { weight: 2 } }],
     ]) {
         operations = attempt
         const refused = await complete()
@@ -212,8 +222,7 @@ test("a new count filter preserves the submitted code across different continuat
         async request(context) {
             const { results } = context as MockContext
             if (!results.length) return toolCall("describe_dataset", { sourceId: id, tableName: "items" })
-            if (results.length === 1) return toolCall("propose_workspace", { mode: "create",
-                candidate: { ...current, queries: [{ id: query.id, datasourceId: id, sql: query.sql, inputs: query.inputs }], components: [table, { ...count, filters: [{ ...filter, value: "PAID" }] }] } })
+            if (results.length === 1) return toolCall("propose_workspace", { create: proposalDocument({ ...current, queries: [{ id: query.id, datasourceId: id, sql: query.sql, inputs: query.inputs }], components: [table, { ...count, filters: [{ ...filter, value: "PAID" }] }] }) })
             return finishDraft("r2")
         },
     }))

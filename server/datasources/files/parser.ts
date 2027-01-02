@@ -3,10 +3,11 @@ import { parse } from "csv-parse/sync"
 import { workbookErrors } from "./workbook-errors.js"
 import readWorkbook from "read-excel-file/universal-single-thread"
 import { ServiceError } from "../../errors.js"
+import { temporalFormat } from "../temporal.js"
 import { validFileIdentifier } from "../../../shared/file-identifiers.js"
 import type { FileUpload, FileCell, ImportTablePreview } from "../../../shared/schemas/file-import.js"
 
-export type ImportTable = ImportTablePreview & { types: ("TEXT" | "INTEGER" | "REAL" | "")[] }
+export type ImportTable = ImportTablePreview & { types: ("TEXT" | "INTEGER" | "REAL" | "DATE" | "DATETIME" | "")[] }
 const MAX_ROWS = 25000
 const MAX_COLUMNS = 128
 const MAX_CELLS = 250000
@@ -23,6 +24,26 @@ function numericCsv(value: string): boolean {
 }
 
 type InputRows = (string | number | Date | boolean | null)[][]
+
+function columnType(rows: FileCell[][], i: number, csv: boolean): ImportTable["types"][number] {
+    let type: ImportTable["types"][number] = ""
+    for (const row of rows) {
+        const cell = row[i]
+        if (cell === null || cell === undefined) continue
+        if (typeof cell === "string" && !(csv && numericCsv(cell))) {
+            const format = temporalFormat(cell)
+            if (!format) return "TEXT"
+            const temporal = format === "date" ? "DATE" : "DATETIME"
+            if (type && type !== temporal) return "TEXT"
+            type = temporal
+        } else {
+            if (type === "DATE" || type === "DATETIME") return "TEXT"
+            type = type === "REAL" || !Number.isSafeInteger(Number(cell)) ? "REAL" : "INTEGER"
+        }
+    }
+    return type
+}
+
 function parseTable(data: InputRows, name: string, fileIndex: number, csv: boolean, budget: { text: number }): ImportTable {
     const [header, ...body] = data
     if (!header?.length || header.length > MAX_COLUMNS || body.length > MAX_ROWS || data.length * header.length > MAX_CELLS)
@@ -30,6 +51,12 @@ function parseTable(data: InputRows, name: string, fileIndex: number, csv: boole
     const columns = header.map((cell) => typeof cell === "string" ? cell.trim() : "")
     if (!columns.every(validFileIdentifier) || new Set(columns.map((column) => column.toLowerCase())).size !== columns.length)
         invalid("首行需要填写互不重复的文本列名，请整理表头后重试。", "invalid_file_header")
+    // The XLSX reader encodes spreadsheet wall times in UTC components. Keep midnight
+    // as a timestamp when another native date in the same column includes a clock.
+    const withTime = new Set<number>()
+    if (!csv) for (const row of body) row.forEach((cell, i) => {
+        if (cell instanceof Date && cell.getTime() % 86_400_000 !== 0) withTime.add(i)
+    })
     const rows: FileCell[][] = []
     for (const row of body) {
         if (row.length > columns.length) invalid("存在超出表头的单元格，请检查文件列数。")
@@ -44,27 +71,16 @@ function parseTable(data: InputRows, name: string, fileIndex: number, csv: boole
                 if (budget.text > 8 * 1024 * 1024) invalid("本批单元格文本总长度超过限制，请分批导入。")
                 return value
             }
-            if (value instanceof Date) return value.toISOString()
+            if (value instanceof Date) return value.toISOString().slice(0, withTime.has(i) ? -1 : 10)
             if (typeof value === "boolean") return value ? "TRUE" : "FALSE"
             return value
         }))
     }
-    const types: ImportTable["types"] = columns.map((_, i) => {
-        let sawNumber = false
-        let integer = true
-        for (const row of rows) {
-            const cell = row[i]
-            if (cell === null || cell === undefined) continue
-            if (typeof cell === "string" && !(csv && numericCsv(cell))) return "TEXT"
-            sawNumber = true
-            if (!Number.isSafeInteger(Number(cell))) integer = false
-        }
-        return sawNumber ? (integer ? "INTEGER" : "REAL") : ""
-    })
+    const types = columns.map((_, i) => columnType(rows, i, csv))
     for (const row of rows) {
         types.forEach((type, i) => {
             const value = row[i]
-            if (value !== null && value !== undefined) row[i] = type === "TEXT" ? String(value) : Number(value)
+            if (value !== null && value !== undefined) row[i] = type === "INTEGER" || type === "REAL" ? Number(value) : String(value)
         })
     }
     return { fileIndex, sheet: name, table: name, columns, types, rows, rowCount: rows.length }

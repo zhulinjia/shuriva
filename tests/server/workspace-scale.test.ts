@@ -34,7 +34,7 @@ for (const count of [2, 3, 14, 15, 16, 17, 18, 19, 30]) for (const focused of [f
         const components = Array.from({ length: count }, (_, i) => ({
             id: "list" + i, type: "table", title: "清单" + i, queryId: query.id,
         }))
-        const current = workspaceDocumentSchema.parse({ version: 2, title: "工作台", queries: [query], components })
+        const current = workspaceDocumentSchema.parse({ version: 3, title: "工作台", queries: [query], components })
         const targetId = components.at(-1)!.id
         const instruction = "将" + components.at(-1)!.title + "改名为明细"
         const input = assistantInput({ current, instruction, datasourceIds: [id], targetComponentId: focused ? targetId : undefined })
@@ -51,9 +51,8 @@ for (const count of [2, 3, 14, 15, 16, 17, 18, 19, 30]) for (const focused of [f
             if (sends.length > 1) throw new Error("unexpected additional request")
             assert.equal(prompt.instruction, instruction)
             return Response.json(chatToolReply({
-                delivery: { goal: "edit", requirements: [{ id: "t1", requirement: instruction }] },
-                actions: [{ kind: "rename", targetId, title: "明细" }],
-            }, "plan_workspace"))
+                operations: [{ type: "component.update", componentId: targetId, changes: { title: "明细" } }],
+            }, "propose_workspace"))
         })
         const assistant = new WorkspaceAssistant(sources, () => new ConfiguredWorkspaceModel({
             provider: "deepseek", model: "deepseek-flash", baseUrl: "https://mock.invalid", apiKey: "fixture",

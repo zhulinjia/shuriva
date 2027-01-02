@@ -7,14 +7,15 @@ import { countDisplayDefinitions } from "../../shared/count-displays/registry.js
 import { workspaceBlockCapabilities } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { interactiveDocument, workspaceDocumentSchema, workspaceProposalSchema } from "../../shared/schemas/workspace.js"
 
-test("component discovery describes exactly the block types supported by proposals and interactive workspaces", () => {
+test("component discovery recommends data blocks while explicit placeholders remain supported", () => {
     const context = { sources: [], getDataset: () => undefined }
     const result = listWorkspaceCapabilities.execute({ category: "component" }, context)
     assert.ok(result.ok && "capabilities" in result.data)
     assert.deepEqual(result.data.capabilities, { component: workspaceBlockCapabilities })
     for (const schema of [workspaceProposalSchema, interactiveDocument]) {
         const types = schema.shape.components.element.options.map((block) => block.shape.type.value)
-        assert.deepEqual(types.sort(), Object.keys(workspaceBlockCapabilities).sort())
+        assert.ok(types.includes("placeholder"))
+        assert.deepEqual(types.filter(type => type !== "placeholder").sort(), Object.keys(workspaceBlockCapabilities).sort())
     }
     assert.ok(workspaceBlockCapabilities.table.includes("plan_transform"))
     assert.deepEqual(
@@ -40,7 +41,7 @@ test("only the current workspace format can be submitted or read from storage", 
     }
     const components = [{ ...table, columns: [{ field: "id", label: "编号" }] }]
     assert.equal(workspaceDocumentSchema.safeParse({ ...legacy, components }).success, false)
-    const current = { ...legacy, version: 2, components }
+    const current = { ...legacy, version: 3, components }
     assert.deepEqual(workspaceProposalSchema.parse(current), workspaceDocumentSchema.parse(current))
     const unbound = [{ ...table, columns: [{ field: "absent", width: 150 }] }]
     assert.equal(workspaceDocumentSchema.safeParse({ ...current, components: unbound }).success, false)
@@ -53,7 +54,7 @@ test("AI proposals accept relation references only and persisted tables require 
     const binding = { ...reference, keyField: "id", childField: "parent_id", keyType: "integer", mappingFingerprint: "a".repeat(43) }
     const document = (rowsFrom: typeof reference) => ({
         title: "关联列表",
-        version: 2,
+        version: 3,
         queries: ["parent", "child"].map(id => ({ id, datasourceId, table: id, fields: ["id"], identity: "id",
             operation: { id: "data.query", version: 2 }, sql: "SELECT id FROM " + id })),
         components: [parent, { type: "table", title: "子表", id: "c", queryId: "child", rowsFrom }],

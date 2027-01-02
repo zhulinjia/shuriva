@@ -1,25 +1,22 @@
 import { useLayoutEffect, useRef, useState, type ComponentProps } from "react"
-import { ArrowDown, ArrowUp, PanelsTopLeft } from "lucide-react"
+import { PanelsTopLeft } from "lucide-react"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import { viewLabels } from "@shared/schemas/workspace-blocks/record-view"
 import { blockOwner, subviewOf } from "@shared/workspace-subviews"
-import {
-    moveCell, panelOrder, occupiesCell, orderVisibleComponents, setComponentWidth, workspaceWidthLabels, type WorkspaceWidth,
-} from "@shared/workspace-layout"
+import { applyLayout, layoutNodes, layoutRoot, nodeId } from "@shared/workspace-layout"
+import { workspaceDocumentSchema } from "@shared/schemas/workspace"
+import type { LayoutContainer, LayoutNode, LayoutPanel } from "@shared/schemas/workspace-blocks/layout"
+import { layoutOperationSchema } from "@shared/schemas/workspace-blocks/layout"
+import { FlowControls, NodeActions, NodeSettings, type LayoutControls } from "./layout-node-controls"
 import type { EditTarget } from "@/components/workspace-blocks/container/panel-context"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
-import { NativeSelect } from "@/components/ui/native-select"
 import { ComponentMenu } from "./component-menu"
 import { hiddenComponentIds, manageComponent } from "./component-management"
 
 type Component = WorkspaceDocument["components"][number]
 type Props = {
     document: WorkspaceDocument; onApply?: (document: WorkspaceDocument) => void; target: EditTarget
-}
-
-function isWidth(value: string): value is WorkspaceWidth {
-    return Object.hasOwn(workspaceWidthLabels, value)
 }
 
 export function WorkspaceLayoutEditor({ document, onApply, target }: Props) {
@@ -49,29 +46,35 @@ function useLayoutDraft({ document, onApply, close, target }: Props & { close: (
         movedButton.current = null
         if (trigger?.isConnected && trigger.ownerDocument.activeElement === trigger.ownerDocument.body) trigger.focus()
     }, [draft])
-    const rows = panelOrder(draft.components.filter(occupiesCell))
+    const root = layoutRoot(draft)
     const hidden = hiddenComponentIds(draft)
     const changed = JSON.stringify(document) !== JSON.stringify(draft)
-    function reorder(ordered: Component[]) {
-        if (!onApply) return
-        setDraft({ ...draft, components: orderVisibleComponents(draft.components, ordered) })
-        setError("")
-    }
-    function move(index: number, to: number, trigger: HTMLButtonElement) {
-        if (!onApply || !rows[to]) return
-        movedButton.current = trigger.ownerDocument.activeElement === trigger ? trigger : null
-        const next = moveCell(rows, index, to)
-        reorder(next)
-        const row = rows[index]!
-        setNotice(row.title + "已移到第 " + (next.indexOf(row) + 1) + " 位")
-    }
-    function resize(index: number, value: string) {
-        if (value !== "auto" && !isWidth(value)) return
-        const next = rows.slice()
-        const item = { ...next[index]! }
-        setComponentWidth(item, value)
-        next[index] = item
-        reorder(next)
+    const components = new Map(draft.components.map(item => [item.id, item]))
+    const sections = layoutNodes(root).filter(node => node.type === "container")
+    const settings: LayoutControls = {
+        root,
+        disabled: !onApply || !!renaming,
+        showFilters: draft.components.some(item => item.type !== "placeholder" && item.pageFilters?.length),
+        label(node) {
+            if (node.type === "panel") return node.title
+            if (node.type === "component") return components.get(node.componentId)!.title
+            return node === root ? "页面" : "分区 " + sections.indexOf(node)
+        },
+        change(action, message = "", trigger) {
+            if (!onApply || renaming) return
+            try {
+                const parsed = layoutOperationSchema.safeParse(action)
+                if (!parsed.success) throw new Error("权重和尺寸须为正数，间距可以为零。请核对布局设置。")
+                const result = workspaceDocumentSchema.safeParse({ ...draft, layout: applyLayout(root, parsed.data) })
+                if (!result.success) throw new Error(result.error.issues[0]?.message ?? "请检查布局。")
+                movedButton.current = trigger?.ownerDocument.activeElement === trigger ? trigger ?? null : null
+                setDraft(result.data)
+                setError("")
+                setNotice(message)
+            } catch (reason) {
+                setError(reason instanceof Error ? reason.message : "无法应用布局，请检查分组和位置。")
+            }
+        },
     }
     function apply(id?: string) {
         if (!onApply || renaming) return
@@ -99,66 +102,81 @@ function useLayoutDraft({ document, onApply, close, target }: Props & { close: (
             }
         },
     }
-    return { draft, rows, hidden, resize, move, controls, notice, error, apply }
+    return { draft, settings, components, hidden, controls, notice, error, apply }
 }
 
-function ComponentRow({ item, layout, index, depth = 0 }: {
-    item: Component; layout: ReturnType<typeof useLayoutDraft>; index: number; depth?: number
-}) {
-    const { title, id } = item
-    const { hidden, controls, move, resize, rows } = layout
-    const children = layout.draft.components.filter(child => blockOwner(child) === id)
-    const panel = "panel" in item && item.panel
+type LayoutDraft = ReturnType<typeof useLayoutDraft>
+
+function ComponentLabel({ item, layout, nested }: { item: Component; layout: LayoutDraft; nested: boolean }) {
     const form = item.type === "table" && !item.form?.standalone ? item.form : undefined
     const operations = form?.operations.map(operation => {
         if (operation !== "update") return operation === "insert" ? "新增" : "删除"
         return form.updateEntry === "row" ? "单条编辑" : form.updateEntry === "both" ? "行内及工具栏编辑" : "工具栏编辑"
     })
     const childType = subviewOf(item) ? "组件明细" : item.type === "detail" ? "行详情" : "关联记录"
+    return <>
+        {item.title}
+        {layout.hidden.has(item.id) &&
+            <span className="ml-1 text-xs text-muted-foreground">{item.layout?.hidden ? "已隐藏" : "随上级隐藏"}</span>}
+        {nested && <span className="ml-1 text-xs text-muted-foreground">{childType}</span>}
+        {"recordView" in item && item.recordView && <span className="text-caption text-muted-foreground"> {viewLabels[item.recordView.kind]}</span>}
+        {operations && <span className="block text-caption text-muted-foreground">{operations.join(" · ")}</span>}
+    </>
+}
+
+function LayoutRow({ layout, entry, owned, index }: {
+    layout: LayoutDraft
+    entry?: { parent: LayoutContainer | LayoutPanel; node: LayoutNode }
+    owned?: Component
+    index: number
+}) {
+    const [expanded, setExpanded] = useState(false)
+    const { settings, draft, controls } = layout
+    const node = entry?.node
+    const item = node?.type === "component" ? layout.components.get(node.componentId) : owned
+    const children = item ? draft.components.filter(child => blockOwner(child) === item.id) : []
     return <li>
-        <div className="flex min-w-0 flex-wrap items-center gap-1 py-2" style={{ paddingLeft: depth * 16 }}>
-            <span className="w-5 shrink-0 text-caption text-muted-foreground tabular-nums">{depth ? "↳" : index + 1}</span>
-            <span className="min-w-0 flex-1 pr-1 text-label wrap-anywhere">
-                {title}
-                {hidden.has(id) && <span className="ml-1 text-xs text-muted-foreground">{item.layout?.hidden ? "已隐藏" : "随上级隐藏"}</span>}
-                {!!depth && <span className="ml-1 text-xs text-muted-foreground">{childType}</span>}
-                {panel && <span className="block text-caption text-muted-foreground">{[panel.title, panel.tab].filter(Boolean).join(" · ")}</span>}
-                {"recordView" in item && item.recordView && <span className="text-caption text-muted-foreground"> {viewLabels[item.recordView.kind]}</span>}
-                {operations && <span className="block text-caption text-muted-foreground">{operations.join(" · ")}</span>}
+        <div className="flex min-w-0 flex-wrap items-center gap-1 py-2">
+            <span className="w-5 shrink-0 text-caption text-muted-foreground tabular-nums">{owned ? "↳" : index + 1}</span>
+            <span className="min-w-12 flex-1 text-label wrap-anywhere">
+                {node?.tab && <span className="mr-1 text-caption text-muted-foreground">{node.tab} ·</span>}
+                {item ? <ComponentLabel item={item} layout={layout} nested={!!owned} /> : node && <strong>{settings.label(node)}</strong>}
+                {node?.type === "container" &&
+                    <span className="ml-1 text-caption text-muted-foreground">{node.direction === "horizontal" ? "横排" : "纵排"}</span>}
             </span>
-            {!depth && <>
-                <NativeSelect size="sm" aria-label={title + "宽度"} value={item.layout?.width ?? "auto"} disabled={controls.disabled}
-                    onChange={event => resize(index, event.target.value)}>
-                    <option value="auto">自动</option>
-                    {Object.entries(workspaceWidthLabels).map(([width, label]) => <option key={width} value={width}>{label}</option>)}
-                </NativeSelect>
-                <Button type="button" variant="ghost" size="icon-sm" className="aria-disabled:opacity-40"
-                    aria-label={"上移" + title} title="上移" disabled={controls.disabled || index === 0} focusableWhenDisabled
-                    onClick={event => move(index, index - 1, event.currentTarget)}><ArrowUp aria-hidden /></Button>
-                <Button type="button" variant="ghost" size="icon-sm" className="aria-disabled:opacity-40"
-                    aria-label={"下移" + title} title="下移" disabled={controls.disabled || index === rows.length - 1} focusableWhenDisabled
-                    onClick={event => move(index, index + 1, event.currentTarget)}><ArrowDown aria-hidden /></Button>
-            </>}
-            <ComponentMenu item={item} document={layout.draft} controls={controls} nested={!!depth}
+            {entry && <NodeActions {...entry} controls={settings} expanded={expanded} toggle={() => setExpanded(!expanded)} />}
+            {item && <ComponentMenu item={item} document={draft} controls={controls} nested={!!owned}
                 hasDetail={children.some(child => child.type === "detail" && child.rowFrom)}
-                query={item.type !== "placeholder" ? layout.draft.queries.find(q => q.id === item.queryId) : undefined} />
+                query={item.type !== "placeholder" ? draft.queries.find(q => q.id === item.queryId) : undefined} />}
         </div>
-        {!!children.length && <ol>{children.map(child => <ComponentRow key={child.id} item={child} layout={layout}
-            index={index} depth={depth + 1} />)}</ol>}
+        {entry && expanded && <NodeSettings {...entry} controls={settings} />}
+        {node && node.type !== "component" && <ol className="ml-1 border-l pl-2">
+            {node.children.map((child, position) => <LayoutRow key={nodeId(child)} layout={layout}
+                entry={{ parent: node, node: child }} index={position} />)}
+        </ol>}
+        {!!children.length && <ol className="ml-1 border-l pl-2">
+            {children.map((child, position) => <LayoutRow key={child.id} layout={layout} owned={child} index={position} />)}
+        </ol>}
     </li>
 }
 
 function LayoutDialog(props: Props & { close: () => void }) {
     const layout = useLayoutDraft(props)
-    return <DialogContent className="max-h-[90dvh] grid-rows-[auto_minmax(0,1fr)_auto] gap-3 sm:max-w-xl">
+    const { root } = layout.settings
+    return <DialogContent className="max-h-[90dvh] grid-rows-[auto_minmax(0,1fr)_auto] gap-3 sm:max-w-2xl">
         <DialogHeader className="gap-1 pr-8">
             <DialogTitle>调整布局与管理组件</DialogTitle>
             <DialogDescription>应用后自动保存。复制或删除主组件会包含其子组件。
-                {layout.rows.some(item => "panel" in item && item.panel) && "跨分组或标签页移动时，将一起移动整组或整页。"}</DialogDescription>
+                横排时按权重分配空间，期望宽度决定换行。尺寸和间距以像素计。</DialogDescription>
         </DialogHeader>
-        <ol className="min-h-0 divide-y overflow-y-auto overscroll-contain">
-            {layout.rows.map((item, index) => <ComponentRow key={item.id} item={item} layout={layout} index={index} />)}
-        </ol>
+        <div className="min-h-0 min-w-0 overflow-y-auto overscroll-contain">
+            <fieldset disabled={layout.settings.disabled} className="flex min-w-0 flex-wrap items-center gap-3 border-b pb-3">
+                <FlowControls node={root} controls={layout.settings} />
+            </fieldset>
+            <ol className="divide-y">
+                {root.children.map((node, index) => <LayoutRow key={nodeId(node)} layout={layout} entry={{ node, parent: root }} index={index} />)}
+            </ol>
+        </div>
         <DialogFooter className="flex-row flex-wrap items-center justify-end">
             {layout.error ? <p role="alert" className="basis-full text-xs wrap-anywhere text-destructive">{layout.error}</p> :
                 layout.notice && <p role="status" className="basis-full text-xs wrap-anywhere text-muted-foreground">{layout.notice}</p>}

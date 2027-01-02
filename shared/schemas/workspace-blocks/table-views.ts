@@ -2,8 +2,17 @@ import { z } from "zod"
 import { identifier, tableQueryParamsSchema, WORKSPACE_QUERY_FILTER_LIMIT } from "../table-query.js"
 
 export const MAX_TABLE_VIEWS = 20
-export function reservedConditions(count: number, controls?: readonly { operator: string }[]) {
-    return controls?.reduce((sum, item) => sum + (item.operator === "range" ? 2 : 1), count) ?? count
+// Saved views must leave room for all controls. A live query only uses
+// submitted values, including either bound of an open-ended range.
+export function reservedConditions(count: number, controls?: readonly { id: string; operator: string }[],
+    applied?: Readonly<Record<string, unknown>>) {
+    return controls?.reduce((sum, item) => {
+        if (!applied) return sum + (item.operator === "range" ? 2 : 1)
+        const value = applied[item.id]
+        if (value === undefined || !Object.hasOwn(applied, item.id)) return sum
+        if (item.operator !== "range" || !value || typeof value !== "object") return sum + 1
+        return sum + Number("from" in value && value.from !== undefined) + Number("to" in value && value.to !== undefined)
+    }, count) ?? count
 }
 
 export const DEFAULT_TABLE_VIEW = "默认视图"

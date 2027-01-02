@@ -84,7 +84,7 @@ async function verifyRotation(connections, source, server) {
 function documentFor(sources) {
     const pageFilters = [{ id: "label", label: "Label", field: "label", valueType: "text", operator: "contains" }]
     return workspaceDocumentSchema.parse({
-        version: 2,
+        version: 3,
         title: "Live databases",
         queries: sources.map(({ id, engine }) => readFixture({
             id: engine, datasourceId: id, table: "records", fields, limit: 2,
@@ -231,7 +231,7 @@ async function verifyTableRuntime(sources, workspaces, source, admin, signal) {
         : "GRANT SELECT ON acceptance.precise_events TO 'reader'@'127.0.0.1'")
     await grantFixture(sources, id, ["records", "precise_events"])
     const saved = await workspaces.create(workspaceDocumentSchema.parse({
-        version: 2, title: "Table runtime",
+        version: 3, title: "Table runtime",
         queries: [readFixture({ id: "q", datasourceId: id, table: "precise_events", fields: ["id", "stamp", "amount", "code", "label"],
             sql: "SELECT id, stamp, amount, code, label FROM precise_events WHERE id < 5", identity: "id", limit: 1 })],
         components: [{ id: "t", title: "Events", type: "table", queryId: "q" }],

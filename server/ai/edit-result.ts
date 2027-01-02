@@ -1,13 +1,13 @@
 import { isDeepStrictEqual as equal } from "node:util"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import type { EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
+import type { ConcreteEdits } from "../workspaces/editing/schemas/edit-commands.js"
 import type { WorkspaceOperation } from "../workspaces/editing/schemas/operations.js"
 import { matchesTableView } from "./table-chart-view.js"
 import { validateRetainedValues } from "./chart-config.js"
 
 // A view may inherit settings omitted from the public projection. Check the
 // binding of those values, never the number, type, order or title of outputs.
-export function validViewInheritance(before: WorkspaceDocument, result: WorkspaceDocument, plan: EditPlan,
+export function validViewInheritance(before: WorkspaceDocument, result: WorkspaceDocument, plan: ConcreteEdits,
     operations: WorkspaceOperation[]) {
     const added = new Map(operations.flatMap(op => op.type === "component.add" && op.component.type === "chart"
         ? [[op.component.id, op.component] as const] : []))
@@ -19,7 +19,7 @@ export function validViewInheritance(before: WorkspaceDocument, result: Workspac
         const query = before.queries.find(q => q.id === source.queryId)
         const fixed = source.period?.range ?? (source.type === "chart" ? source.time?.range : undefined)
         for (const item of result.components) {
-            if (item.type !== "chart" || before.components.some(c => c.id === item.id)) continue
+            if (item.type !== "chart" || action.outputId && action.outputId !== item.id || before.components.some(c => c.id === item.id)) continue
             const inheritedRange = fixed?.type === "fixed" && equal(fixed, item.period?.range ?? item.time?.range)
             if (source.type === "table") {
                 if (inheritedRange && (!query || !equal(query, result.queries.find(q => q.id === query.id)) ||

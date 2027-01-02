@@ -29,7 +29,7 @@ export type FileCell = z.infer<typeof fileCellSchema>
 const tablePreviewSchema = z.object({
     fileIndex: z.number().int().nonnegative(),
     sheet: z.string(), table: z.string(), columns: z.array(z.string()),
-    columnTypes: z.array(z.enum(["text", "integer", "number", "unknown"])).optional(),
+    columnTypes: z.array(z.enum(["text", "integer", "number", "date", "datetime", "unknown"])).optional(),
     rows: z.array(z.array(fileCellSchema)), rowCount: z.number().int().nonnegative(),
 })
 export const fileImportPreviewSchema = z.object({ tables: z.array(tablePreviewSchema), warnings: z.array(z.string()) })

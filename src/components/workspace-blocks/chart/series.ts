@@ -1,4 +1,5 @@
 import type { ChartSeries, ChartTime } from "../../../../shared/schemas/workspace-blocks/chart.js"
+import { chartFieldLabels } from "../../../../shared/schemas/workspace-blocks/statistic-labels.js"
 import type { WorkspaceQueryRow } from "../../../../shared/schemas/workspace-results.js"
 import { transformColumn, transformText } from "../shared/transform-display.js"
 import { displayValue } from "../shared/display-value.js"
@@ -42,11 +43,12 @@ export function axisLabel(component: Chart, slots: Slot[], metric: Metric | unde
 
 function definitions(component: Chart, groups: string[]) {
     const { yField: field } = component
+    const names = chartFieldLabels(component)
     const list: ChartSeries[] = groups.length ? groups.map((label) => ({ field, label }))
         : [{ field }, ...(component.series ?? [])]
     return list.map((item, index) => ({
         ...item, index, color: colorAt(index),
-        name: item.label ?? component.fieldLabels?.find((f) => f.field === item.field)?.label ?? item.field,
+        name: groups[index] ?? names?.find((f) => f.field === item.field)?.label ?? item.field,
     }))
 }
 

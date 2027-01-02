@@ -51,7 +51,7 @@ async function verifyAssistantControls(sources, workspaces, sourceId, postgres, 
         { field: "amount", intent: "filter" }, { field: "typed_key", intent: "search" }, { field: "ordered_at", operator: "range" }]
     const fields = ["id", ...extended.map(c => c.field)]
     const query = { id: "orders", datasourceId: sourceId, sql: "SELECT " + fields.join(", ") + " FROM order_filters ORDER BY id" }
-    const create = { version: 2, title: "Orders", queries: [query],
+    const create = { version: 3, title: "Orders", queries: [query],
         components: [{ id: "list", type: "table", queryId: query.id, title: "Orders", controls: initial }] }
     const update = { operations: [{ type: "component.update", componentId: "list", changes: { controls: extended } }] }
     const call = (tool, args) => ({ kind: "call", tool, args })
@@ -144,7 +144,7 @@ export async function verifyFieldControls(sources, workspaces, { id, engine }, a
     if (postgres) assert.equal(column("typed_key").type, "uuid")
     else assert.equal(column("typed_key").unsigned, true)
     const create = (controls, pageFilters, fields = ["id", "stage", "ordered_at"]) => workspaces.create(workspaceDocumentSchema.parse({
-        version: 2, title: "Order filters",
+        version: 3, title: "Order filters",
         queries: [readFixture({ id: "orders", datasourceId: id, table: "order_filters", fields, identity: "id",
             inputs: [...new Set([...controls, ...pageFilters ?? []].map(c => c.field).filter(name => !fields.includes(name)))],
             sql: "SELECT " + fields.join(", ") + " FROM order_filters WHERE id > 0 ORDER BY id" })],

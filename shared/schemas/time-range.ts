@@ -4,6 +4,7 @@ import { identifier } from "./table-query.js"
 
 export { MAX_TIME_BUCKETS }
 const day = z.iso.date().refine(value => !value.startsWith("0000-"))
+export { day as calendarDaySchema }
 const calendarUnits = ["day", "week", "month", "quarter", "year"] as const
 export const rollingLimits = { second: 3_155_760_000, minute: 52_596_000, hour: 876_600, day: 36_525, week: 5_218, month: 1200, quarter: 400, year: 100 }
 

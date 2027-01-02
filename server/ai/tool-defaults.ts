@@ -28,12 +28,6 @@ function bindDataset(args: Args, context: WorkspaceToolContext, sourceKey: strin
     }
 }
 
-function columnFields(columns: unknown) {
-    if (Array.isArray(columns) && columns.length && columns.every(c => object(c) && typeof c.field === "string")) {
-        return columns.map(c => c.field)
-    }
-}
-
 const titles = new Map([["table", "记录列表"], ["count", "记录总数"], ["chart", "统计图表"], ["metric", "统计指标"], ["detail", "记录详情"]])
 
 // Resolve only omissions on a new, read-only proposal. Never edit a saved binding,
@@ -51,7 +45,7 @@ function creationDefaults(doc: Args) {
     for (const component of components) {
         const title = typeof component.type === "string" && titles.get(component.type)
         if (!title) continue
-        if (!("id" in component)) {
+        if (!("id" in component) && !("layout" in doc)) {
             while (ids.has("block_" + next)) next++
             component.id = "block_" + next++
         }
@@ -66,7 +60,8 @@ function creationDefaults(doc: Args) {
 
 export function resolveToolDefaults(call: Call, context: WorkspaceToolContext): Call {
     const { tool } = call
-    if (tool === "propose_workspace" && (call.args.mode === "create" || call.args.mode === "operations") && object(call.args.candidate)) {
+    if ((tool === "propose_workspace" || tool === "check_workspace") &&
+        (call.args.mode === "create" || call.args.mode === "operations") && object(call.args.candidate)) {
         const candidate = structuredClone(call.args.candidate)
         if (call.args.mode === "create") creationDefaults(candidate)
         const queries = call.args.mode === "create" ? candidate.queries : Array.isArray(candidate.operations)
@@ -82,12 +77,8 @@ export function resolveToolDefaults(call: Call, context: WorkspaceToolContext): 
         const { sourceId } = datasetDefaults(context)
         return !("sourceId" in call.args) && sourceId ? { ...call, args: { ...call.args, sourceId } } : call
     }
-    if (tool !== "describe_dataset" && tool !== "query_dataset") return call
+    if (tool !== "describe_dataset") return call
     const args = structuredClone(call.args)
     bindDataset(args, context, "sourceId", "tableName")
-    if (tool === "query_dataset" && !("fields" in args)) {
-        const fields = columnFields(args.columns)
-        if (fields) args.fields = fields
-    }
     return { ...call, args }
 }

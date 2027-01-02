@@ -31,11 +31,11 @@ export default async function chartLinks(page, origin) {
         identity: "payment_id", sql: "SELECT payment_id, user_id, state, amount FROM payments" }
     const states = {
         id: "status", title: "状态分布", type: "chart", chartType: "bar", queryId: "states",
-        xField: "state", yField: "attempts", layout: { width: "half" },
+        xField: "state", yField: "attempts",
     }
     const trend = {
         id: "trend", title: "申请趋势", type: "chart", chartType: "bar", queryId: "amounts",
-        xField: "period", yField: "total", time: { unit: "month" }, layout: { width: "half" },
+        xField: "period", yField: "total", time: { unit: "month" },
     }
     const table = { id: "list", title: "申请列表", type: "table", queryId: "payments" }
     const detail = {
@@ -47,11 +47,30 @@ export default async function chartLinks(page, origin) {
         subview: { ownerId: states.id, title: "状态明细", event: "point", mode: "drawer" } }
     const childDetail = { ...detail, id: "stateDetail", queryId: subset.id, rowFrom: { ...detail.rowFrom, componentId: child.id } }
     const initial = {
-        version: 2, title: "状态明细", queries: [groups, amounts, rows, details, subset], components: [states, trend, table, detail, child, childDetail],
+        version: 3, title: "状态明细", queries: [groups, amounts, rows, details, subset], components: [states, trend, table, detail, child, childDetail],
+        layout: { type: "container", id: "root", direction: "vertical", children: [
+            { id: "charts", type: "container", direction: "horizontal", wrap: true,
+                children: [states, trend].map(item => ({ type: "component", componentId: item.id, basis: 300 })) },
+            { type: "component", componentId: table.id },
+        ] },
     }
+    const preview = await post("/api/workspaces/preview", { document: initial, componentId: child.id,
+        params: { link: { componentId: states.id, value: "FAILED" } } })
+    assert.deepEqual(preview.rows, [{ payment_id: 3, state: "FAILED", amount: 9000 }])
     const saved = await post("/api/workspaces", initial)
     const workspace = origin + "/api/workspaces/" + saved.id
     const endpoint = workspace + "/query"
+
+    const guest = await page.context().browser().newContext()
+    try {
+        const denied = await guest.request.post(endpoint, { headers, data: {
+            revision: saved.revision, componentId: child.id, params: { link: { componentId: states.id, value: "PAID" } },
+        } })
+        assert.equal(denied.status(), 401)
+        assert.equal((await denied.json()).rows, undefined)
+    } finally {
+        await guest.close()
+    }
 
     // Both isolated databases contain payments(state, amount). Identical column names never grant a cross-source link.
     for (const invalid of [
@@ -106,33 +125,56 @@ export default async function chartLinks(page, origin) {
     const cell = (value) => list.getByRole("cell", { name: String(value), exact: true })
     const count = (n) => pager.getByText("共 " + n + " 条", { exact: true }).waitFor()
     const bars = (chart) => chart.locator(".recharts-bar-rectangle path")
-    const clear = sourceChart.getByRole("button", { name: "清除联动", exact: true })
-    await page.setViewportSize({ width: 1440, height: 900 })
-    await page.goto(origin + "/community?workspace=" + saved.id)
-    await count(4)
-    await cell(600).waitFor()
-    await bars(targetChart).first().waitFor()
-    await pager.getByRole("button", { name: "末页" }).click()
-    await cell(9000).waitFor()
     // The owned drawer reads its own group without changing the public list or trend.
     const drawer = page.getByRole("dialog", { name: /状态明细/ })
-    for (const [index, state, first] of [[0, "PAID", 600], [1, "FAILED", 9000]]) {
-        const before = reads.length
-        await bars(sourceChart).nth(index).click()
-        await drawer.getByRole("cell", { name: String(first), exact: true }).waitFor()
-        await page.keyboard.press("Escape")
-        await drawer.waitFor({ state: "hidden" })
-        await cell(9000).waitFor()
+    async function checkGroups(chart, revision) {
         await count(4)
-        assert.equal(await clear.count(), 0)
-        const requests = reads.slice(before)
-        assert.ok(requests.length > 0)
-        for (const request of requests) {
-            assert.equal(request.componentId, child.id)
-            assert.deepEqual(request.params.link, { componentId: states.id, value: state })
+        await cell(600).waitFor()
+        await bars(targetChart).first().waitFor()
+        await pager.getByRole("button", { name: "末页" }).click()
+        await cell(9000).waitFor()
+        for (const [index, state, first] of [[0, "PAID", 600], [1, "FAILED", 9000]]) {
+            const before = reads.length
+            await bars(chart).nth(index).click()
+            await drawer.getByRole("cell", { name: state, exact: true }).waitFor()
+            await drawer.getByRole("cell", { name: String(first), exact: true }).waitFor()
+            await page.keyboard.press("Escape")
+            await drawer.waitFor({ state: "hidden" })
+            await cell(9000).waitFor()
+            await count(4)
+            assert.equal(await chart.getByRole("button", { name: "清除联动", exact: true }).count(), 0)
+            const requests = reads.slice(before)
+            assert.ok(requests.length > 0)
+            for (const request of requests) {
+                assert.equal(request.revision, revision)
+                assert.equal(request.componentId, child.id)
+                assert.deepEqual(request.params.link, { componentId: states.id, value: state })
+            }
         }
     }
-    assert.deepEqual(errors, [])
+    await page.setViewportSize({ width: 1440, height: 900 })
+    await page.goto(origin + "/community?workspace=" + saved.id)
+    await checkGroups(sourceChart, saved.revision)
     assert.deepEqual(writes, [])
     assert.deepEqual((await (await page.request.get(workspace)).json()).document, saved.document)
+
+    await sourceChart.getByRole("button", { name: "更多图表操作" }).click()
+    await page.getByRole("button", { name: "图表设置", exact: true }).click()
+    const settings = page.getByRole("dialog", { name: "图表设置", exact: true })
+    const title = "支付状态分布"
+    await settings.getByLabel("图表标题", { exact: true }).fill(title)
+    const [response] = await Promise.all([
+        page.waitForResponse(r => r.url() === workspace && r.request().method() === "PUT"),
+        settings.getByRole("button", { name: "应用设置", exact: true }).click(),
+    ])
+    assert.ok(response.ok(), await response.text())
+    const edited = await response.json()
+    const expected = structuredClone(saved.document)
+    expected.components.find(c => c.id === states.id).title = title
+    assert.deepEqual(edited.document, expected)
+    await page.reload()
+    await checkGroups(region(title), edited.revision)
+    assert.deepEqual((await (await page.request.get(workspace)).json()).document, expected)
+    assert.deepEqual(writes, [workspace])
+    assert.deepEqual(errors, [])
 }

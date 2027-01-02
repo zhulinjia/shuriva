@@ -115,8 +115,8 @@ test("F07 a local planner can request its dialect after rejection and resubmit a
     }, () => ({
         async request(prompt) {
             const { results } = prompt as MockContext
-            const submit = (fn: string) => toolCall("propose_sql", { sourceId, destination: "create", title: "读数",
-                sql: "SELECT " + fn + "(n, 0) AS value_n FROM hidden_catalog" })
+            const submit = (fn: string) => toolCall("propose_workspace", { create: { title: "读数",
+                queries:[{ datasourceId:sourceId, sql: "SELECT " + fn + "(n, 0) AS value_n FROM hidden_catalog" }], components: [{ type: "table" }] } })
             if (++calls === 1) return toolCall("describe_dataset", { sourceId, tableName: tables[0]!.name })
             if (calls === 2) return submit("UNAVAILABLE_FN")
             if (calls === 3) {

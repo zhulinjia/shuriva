@@ -79,6 +79,8 @@ const endpoints: [string, HTTPMethods[]][] = [
     ["/workspaces/:id/logs", ["GET"]],
     ["/workspaces/:id/logs/runtime", ["POST"]],
     ["/assistant/traces/:id", ["GET"]],
+    ["/assistant/executions", ["GET"]],
+    ["/assistant/executions/:id", ["GET"]],
     ["/assistant/turns/:id/diagnostics", ["GET"]],
     ["/assistant/transform-repair", ["POST"]],
     ["/assistant/transform-cancel", ["POST"]],

@@ -11,11 +11,9 @@ import { AssistantEvidence } from "../../server/ai/evidence.js"
 import { prepareSources, type GenerationSources } from "../../server/ai/generation-sources.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { storedMemorySchema } from "../../server/ai/schemas/workspace-memory.js"
-import { taskChecks } from "../../server/ai/memory-projection.js"
 import { memoryTools } from "../../server/ai/tools/workspace-memory.js"
 import { prepareScope } from "../../server/ai/turn-scope.js"
-import { mergeProgress, WorkspaceMemoryService } from "../../server/ai/workspace-memory.js"
-import { stageProgressIssues } from "../../server/ai/workspace-stage.js"
+import { WorkspaceMemoryService } from "../../server/ai/workspace-memory.js"
 import { createStorage } from "../../server/storage.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { assistantResponseSchema, assistantTurnSchema, type AssistantTurn } from "../../shared/schemas/assistant-turn.js"
@@ -27,7 +25,7 @@ import { assistantInput, fixturePrepareRead, fixtureSchema, turnOptions } from "
 
 const id = randomUUID()
 const doc = workspaceDocumentSchema.parse({
-    version: 2,
+    version: 3,
     title: "采购分析",
     queries: [
         {
@@ -43,14 +41,8 @@ const doc = workspaceDocumentSchema.parse({
 })
 const progress = taskProgressSchema.parse({
     items: [
-        {
-            id: "a",
-            requirement: "采购清单",
-            status: "completed",
-            componentIds: ["first"],
-            evidence: [{ componentId: "first", kind: "component" }],
-        },
-        { id: "b", requirement: "关联清单", status: "completed", dependsOn: ["a"], componentIds: ["second"] },
+        { id: "a", requirement: "采购清单", status: "in_progress" },
+        { id: "b", requirement: "关联清单", status: "pending", dependsOn: ["a"] },
         { id: "c", requirement: "汇总", status: "pending" },
         { id: "d", requirement: "产品对比", status: "cancelled" },
     ],
@@ -147,30 +139,13 @@ function environment(t: TestContext) {
     }
 }
 
-test("staging a subset preserves verified prerequisites and refuses unresolved dependencies", async (t) => {
-    const env = environment(t)
-    const task = (await env.start()).tasks[0]!
-    const report = taskProgressSchema.parse({
-        items: [
-            { id: "b", requirement: "关联清单", status: "pending" },
-            { id: "c", requirement: "汇总", status: "pending", dependsOn: ["b"] },
-        ],
-    })
-    const turn = { context: { instruction: "继续", surface: "edit" as const }, priorTaskProgress: task.progress, resumed: task }
-    const stage = { groups: [["b"], ["c"]], index: 0 }
-    assert.deepEqual(stageProgressIssues(turn, stage, report), [])
-    assert.deepEqual(mergeProgress(task, report).progress.items[1]!.dependsOn, ["a"])
-    assert.ok(stageProgressIssues({ ...turn, resumed: { ...task, needsReview: ["a"] } }, stage, report).length)
-    assert.ok(stageProgressIssues({ ...turn, resumed: undefined }, stage, report).length)
-})
-
 test("only an explicit, current request can resume one paused item", async (t) => {
     const env = environment(t)
     const receipt = (await env.open()).issue(
         session,
         "edit",
         doc,
-        { items: [progress.items[0]!, { id: "held", requirement: "待定", status: "paused" }, progress.items[3]!] },
+        { items: [{ id: "held", requirement: "待定", status: "paused" }, progress.items[3]!] },
         false,
     )
     assert.ok(receipt)
@@ -188,7 +163,7 @@ test("only an explicit, current request can resume one paused item", async (t) =
     const opened = await env.open(env.input(reference(current.tasks[0]!, current)))
     assert.deepEqual(
         opened.task?.progress.items.map((i) => i.status),
-        ["completed", "pending", "cancelled"],
+        ["pending", "cancelled"],
     )
 })
 
@@ -257,15 +232,14 @@ test("a full encrypted directory preserves all groups but loads only the selecte
     const state = storedMemorySchema.parse(env.storage.open(row.encrypted_payload))
     const tasks = Array.from({ length: 32 }, (_, group) => {
         const progress = taskProgressSchema.parse({
-            items: document.components.map(({ id }, i) => ({
+            items: document.components.map((_, i) => ({
                 id: "item" + i,
                 requirement: "第" + group + "组事项" + i + "内容".repeat(90),
-                status: i === 39 ? "pending" : "completed",
-                ...(i !== 39 && { componentIds: [id], evidence: [{ componentId: id, kind: "component" }] }),
+                status: i === 39 ? "pending" : "in_progress",
                 ...(i && { dependsOn: ["item" + (i - 1)] }),
             })),
         })
-        return { ...state.tasks[0]!, id: randomUUID(), progress, checks: taskChecks(document, progress) }
+        return { ...state.tasks[0]!, id: randomUUID(), progress }
     })
     const rules = Array.from({ length: 128 }, (_, i) => ({
         ...state.rules[0]!,
@@ -310,62 +284,6 @@ test("a full encrypted directory preserves all groups but loads only the selecte
         { reason: "workspace_progress_full" })
     assert.equal(env.store.requireWorkspace(current.id).revision, current.revision)
     assert.deepEqual(await env.get(), view)
-})
-
-test("A22 A23 verified column evidence survives a table caption change but rechecks bindings, formats, grants and dependants", async t => {
-    const env = environment(t)
-    const original = structuredClone(doc)
-    const table = original.components[0]!
-    assert.ok(table.type === "table")
-    table.columns = [{ field: "amount", label: "单位" }]
-    // Stored documents go back through Zod, which may reorder object keys.
-    const report = structuredClone(progress)
-    report.items[0]!.requirement = "金额列显示四位小数"
-    report.items[0]!.evidence = [{ kind: "column", componentId: table.id, field: "amount" }]
-    const receipt = (await env.open()).issue(session, "edit", original, report, false)
-    assert.ok(receipt)
-    const apply = await env.memory.bind(receipt, session, original, env.saved)
-    env.store.write(() => apply(env.store.update(env.saved.id, env.saved.revision, original)))()
-    const renamed = structuredClone(original)
-    renamed.components[0]!.title = "新标题"
-    const extra = workspaceDocumentSchema.parse({ ...renamed, queries: [{ ...renamed.queries[0],
-        fields: ["amount", "another"], sql: "SELECT amount, amount AS another FROM invoices" }] })
-    const unrelated = structuredClone(extra)
-    const other = unrelated.components[0]!
-    assert.equal(other.type, "table")
-    other.columns!.push({ field: "another", label: "分组" })
-    assert.deepEqual(taskChecks(extra, report), taskChecks(unrelated, report))
-    const mixed = structuredClone(report)
-    mixed.items[0]!.evidence!.push({ kind: "component", componentId: table.id })
-    assert.notDeepEqual(taskChecks(original, mixed), taskChecks(renamed, mixed))
-    let saved = env.store.update(env.saved.id, 2, renamed)
-    const view = await env.get()
-    const task = view.tasks[0]!
-    assert.deepEqual(task.needsReview, [])
-    assert.equal(task.progress.items[0]?.status, "completed")
-    const continued = await env.open(env.input(reference(task, view)))
-    assert.deepEqual(continued.task?.needsReview, [])
-    for (const kind of ["format", "query", "binding", "transform"]) {
-        const after = structuredClone(renamed)
-        const updated = after.components[0]!
-        assert.ok(updated.type === "table")
-        if (kind === "format") updated.columns![0]!.label = "新单位"
-        if (kind === "query") after.queries[0]!.sql = "SELECT amount / 100 AS amount FROM invoices"
-        if (kind === "binding") after.queries[0]!.datasourceId = randomUUID()
-        if (kind === "transform") updated.transforms = [{ id: randomUUID(), target: "amount", version: 1, kind: "browser-js",
-            scope: "value", output: "text", digest: "x".repeat(43), bindingFingerprint: "y".repeat(43) }]
-        const result = mergeProgress(task, { items: [report.items[2]!] }, renamed, after)
-        assert.deepEqual(result.needsReview, ["a", "b"], kind)
-        if (kind === "format") {
-            saved = env.store.update(saved.id, saved.revision, after)
-            assert.deepEqual((await env.get()).tasks[0]?.needsReview, ["a", "b"])
-            saved = env.store.update(saved.id, saved.revision, renamed)
-            assert.deepEqual((await env.get()).tasks[0]?.needsReview, [])
-        }
-    }
-    env.revoke()
-    assert.deepEqual((await env.get()).tasks, [])
-    await assert.rejects(() => env.open(env.input(reference(task, view))))
 })
 
 test("independent quoted rule proposals require their own confirmation and reject duplicate, unavailable and private inputs", async t => {
@@ -421,51 +339,30 @@ test("durable task is independent of expired sessions, encrypted, revalidated af
     assert.equal(env.db.prepare("SELECT * FROM workspace_assistant_memory").get(), undefined)
 })
 
-test("manual change, deletion, dependencies, undo and resumed edits recheck omitted evidence before saving", async (t) => {
+test("manual changes and undo retain reminders, only a saved draft receipt closes the open list", async (t) => {
     const env = environment(t)
     const started = await env.start()
     const task = started.tasks[0]!
     const changed = structuredClone(doc)
     changed.components[0]!.title = "手动改名"
-    const late = mergeProgress(
-        task,
-        { items: [{ id: "b", requirement: "关联清单", status: "completed", componentIds: ["second"] }] },
-        doc,
-        changed,
-    )
-    assert.deepEqual(late.needsReview, ["a", "b"])
-    assert.equal(late.progress.items[1]?.status, "in_progress")
-    const verified = mergeProgress(task, { items: progress.items.slice(0, 2) }, doc, changed)
-    assert.deepEqual(verified.needsReview, [])
-    assert.equal(verified.progress.items[1]?.status, "completed")
     const current = env.store.update(env.saved.id, started.workspaceRevision, changed)
     const updated = (await env.get()).tasks[0]!
-    assert.deepEqual(updated.needsReview, ["a", "b"])
-    assert.equal(updated.progress.items[0]?.evidence, undefined)
+    assert.deepEqual(updated.progress, progress)
     assert.equal(updated.progress.items[3]?.status, "cancelled")
     const deleted = env.store.update(current.id, current.revision, { ...doc, components: doc.components.slice(1) })
-    assert.deepEqual((await env.get()).tasks[0]?.missingComponents, ["a"])
+    assert.deepEqual((await env.get()).tasks[0]?.progress, progress)
     const restored = env.store.update(deleted.id, deleted.revision, doc)
     assert.deepEqual((await env.get()).tasks[0]?.progress, progress)
-    const report = taskProgressSchema.parse({ items: [{ id: "c", requirement: "汇总", status: "completed", componentIds: ["second"] }] })
-    const merged = mergeProgress(task, report, doc, changed)
-    assert.deepEqual(
-        merged.progress.items.map((i) => i.status),
-        ["in_progress", "in_progress", "completed", "cancelled"],
-    )
-    assert.deepEqual(merged.needsReview, ["a", "b"])
-    assert.throws(() =>
-        mergeProgress(task, { items: [{ id: "c", requirement: "替换内容", status: "completed", componentIds: ["second"] }] }),
-    )
     const request = env.input(reference(task, started))
-    const receipt = (await env.open(request)).issue(session, "edit", changed, merged.progress, false, merged)
+    const receipt = (await env.open(request)).issue(session, "edit", changed, { items: [progress.items[3]!] }, false)
     assert.ok(receipt)
     const apply = await env.memory.bind(receipt, session, changed, restored)
     env.store.write(() => apply(env.store.update(restored.id, restored.revision, changed)))()
     const result = await env.get()
     assert.equal(result.tasks.length, 1)
     assert.equal(result.tasks[0]?.revision, 2)
-    assert.deepEqual(result.tasks[0]?.needsReview, ["a", "b"])
+    assert.equal(result.tasks[0]?.status, "closed")
+    assert.deepEqual(result.tasks[0]?.progress.items, [progress.items[3]])
 })
 
 test("pause, cancel, stale receipts and wrong document or session fail before any overwrite", async (t) => {

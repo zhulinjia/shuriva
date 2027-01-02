@@ -35,7 +35,7 @@ async function createDashboard(page, origin, headers) {
     const base = { operation: { id: "data.query", version: 2 }, datasourceId: source.id, table: "records" }
     const chart = { type: "chart", queryId: "groups", xField: "status", yField: "n" }
     const saved = await page.request.post(origin + "/api/workspaces", { headers, data: {
-        version: 2, title: "光标验收",
+        version: 3, title: "光标验收",
         queries: [
             { ...base, id: "groups", fields: ["status", "n"], sql: "SELECT status, COUNT(id) AS n FROM records GROUP BY status",
                 annotations: { dimensions: ["status"], measures: [{ fn: "count", field: "id", as: "n" }] } },

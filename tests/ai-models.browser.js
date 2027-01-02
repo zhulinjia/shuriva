@@ -250,6 +250,7 @@ export default async function aiModelsRegression(page, origin) {
             (response) => response.url() === origin + "/api/workspaces" && response.request().method() === "POST",
         )
         await view.getByRole("button", { name: "发送", exact: true }).click()
+        await view.getByRole("dialog", { name: "确认工作台变更" }).getByRole("button", { name: "确认并保存" }).click()
         await view.getByText("已自动保存", { exact: true }).waitFor()
         await view.getByText("各状态记录数", { exact: true }).waitFor()
         assert(

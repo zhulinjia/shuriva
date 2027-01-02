@@ -6,6 +6,10 @@ export default async function communityNavigation(page, origin) {
     const prompt = page.getByRole("textbox", { name: "描述你想完成的业务任务" })
     const instruction = page.getByLabel("描述工作台需求", { exact: true })
     const dialog = page.getByRole("dialog")
+    const turns = []
+    page.on("request", request => {
+        if (request.url() === origin + "/api/assistant/turns") turns.push(request.postDataJSON())
+    })
     const native = []
     page.on("dialog", async (popup) => {
         native.push(popup.message())
@@ -29,7 +33,7 @@ export default async function communityNavigation(page, origin) {
         await page.getByRole("heading", { name: "数据源", exact: true }).waitFor()
         assert.equal(await dialog.count(), 0)
         assert.deepEqual(await checkMainNavigation(page, "数据源"), positions)
-        await openWorkspaceCreation(page)
+        await page.goBack()
         assert.equal(await prompt.inputValue(), text)
     }
     async function build(resumed = false) {
@@ -85,8 +89,20 @@ export default async function communityNavigation(page, origin) {
         await route.abort("failed")
     }, { times: 1 })
     try {
+        const response = page.waitForResponse(origin + "/api/assistant/turns")
         await build(true)
+        const generated = await (await response).json()
         await page.getByText("正在加载工作台编辑器…", { exact: true }).waitFor()
+        const reload = await page.evaluate(() => {
+            window.dispatchEvent(new PageTransitionEvent("pagehide"))
+            const stored = sessionStorage.getItem("shuriva.tab-dialogues")
+            window.dispatchEvent(new PageTransitionEvent("pageshow"))
+            return JSON.parse(stored)
+        })
+        assert.ok(generated.dialogueRef)
+        assert.equal(reload[0].thread.conversationId, turns.at(-1).conversationId)
+        assert.equal(reload[0].thread.dialogueRef, generated.dialogueRef)
+        assert.doesNotMatch(JSON.stringify(reload), /查看记录|记录工作台/)
         await checkUnload(true)
         await button("数据源").click()
         await dialog.getByRole("button", { name: "继续编辑" }).click()
@@ -143,6 +159,14 @@ export default async function communityNavigation(page, origin) {
     assert.ok(createdLogs.items.some(item => item.code === "create"))
     assert.deepEqual(await checkMainNavigation(page, "我的工作台"), positions)
     const originalEntry = await page.evaluate(() => history.length)
+    const creation = turns.at(-1)
+    await page.route(origin + "/api/assistant/turns", route => route.fulfill({ status: 422, json: {
+        requestId: route.request().postDataJSON().requestId, traceId: crypto.randomUUID(),
+        code: "ai_sources_restricted", stage: "sources", error: "访问受限", action: "reselect", retryable: false,
+    } }), { times: 1 })
+    await button("发送").click()
+    await button("核对数据源").waitFor()
+    assert.equal(turns.at(-1).conversationId, creation.conversationId)
     await openWorkspaceCreation(page)
     assert.equal(await prompt.inputValue(), "")
     await prompt.fill("退出后清空的文字")
@@ -150,6 +174,11 @@ export default async function communityNavigation(page, origin) {
     await page.locator("#main-content").getByRole("button", { name: "记录工作台", exact: true }).click()
     await button("展开 AI").click()
     assert.equal(await instruction.inputValue(), "保留未发送的指令")
+    const sidebar = page.getByRole("complementary", { name: "AI 工作台助手" })
+    assert.equal(await sidebar.getByText(creation.instruction, { exact: true }).count(), 0)
+    await sidebar.getByText(/当前仅可对话/).waitFor()
+    await button("核对数据源").click()
+    await button("确认选择").click()
     await instruction.fill("修改标题")
     await checkUnload(false)
     // Failed autosaves leave a local draft subject to the same navigation protections.
@@ -157,6 +186,8 @@ export default async function communityNavigation(page, origin) {
     await page.route(origin + "/api/workspaces/" + workspaceId, (route) => route.abort("failed"), { times: 1 })
     await button("发送").click()
     await page.getByRole("alert").filter({ hasText: "保存失败" }).waitFor()
+    assert.notEqual(turns.at(-1).conversationId, creation.conversationId)
+    assert.equal(turns.at(-1).dialogueRef, undefined)
     await button("保存修改").waitFor()
     await checkUnload(true)
     // The first save and reopening from the list have the same URL but different editors.
@@ -166,7 +197,8 @@ export default async function communityNavigation(page, origin) {
     await button("我的工作台").click()
     await dialog.getByRole("button", { name: "放弃并离开" }).click()
     await page.locator("#main-content").getByRole("button", { name: "创建工作台", exact: true }).click()
-    assert.equal(await prompt.inputValue(), "退出后清空的文字")
+    assert.equal(await prompt.inputValue(), "", "Explicit creation must not resume another task's draft text")
+    await prompt.fill("退出后清空的文字")
     await checkUnload(false)
     await button("退出登录").click()
     await login()

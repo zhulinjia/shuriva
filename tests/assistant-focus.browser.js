@@ -136,5 +136,31 @@ export default async function focus(page, origin) {
     assert.equal(declined.request.dialogueRef, "test-pending")
     assert.equal(declined.request.editor.document.title, retried.document.title)
     assert.equal(await button("补充原任务").count(), 0)
+    // An incomplete report needs confirmation even when the edit flag is missing.
+    // Ordinary notifications alone cannot turn a verified edit into a failed task.
+    async function withFeedback(title, feedback) {
+        await page.route(url, route => {
+            const { requestId, editor } = route.request().postDataJSON()
+            return route.fulfill({ json: { requestId, traceId: crypto.randomUUID(),
+                feedback: { action: "none", ...feedback },
+                blocks: [{ kind: "draft", mode: "edit", document: { ...editor.document, title } }] } })
+        }, { times: 1 })
+        await send(editor, title)
+    }
+    await withFeedback("待核对的新标题", { notices: [], taskProgress: {
+        items: [{ id: "status", requirement: "状态筛选", status: "in_progress" }],
+    } })
+    const review = page.getByRole("dialog", { name: "确认工作台变更" })
+    await review.getByText(/待处理 1 项/).waitFor()
+    assert.deepEqual(writes, [])
+    await button("保留当前草稿").click()
+    await review.waitFor({ state: "hidden" })
+    const notice = "本轮未添加新的规则。"
+    const applied = page.waitForResponse(r => r.url() === endpoint && r.request().method() === "PUT")
+    await withFeedback("核对后修改标题", { notices: [notice] })
+    const actual = await (await applied).json()
+    assert.equal(actual.document.title, "核对后修改标题")
+    await page.getByText(notice, { exact: true }).waitFor()
+    assert.equal(writes.length, 1)
     assert.deepEqual(errors, [])
 }

@@ -22,7 +22,7 @@ type Draft = { key: string; title: string; datasourceId: string; sql: string; pa
 function statements(document?: Host["document"]): Draft[] {
     if (!document) return []
     return [
-        ...document.queries.flatMap(q => q.sql ? [{
+        ...document.queries.flatMap(q => !q.api ? [{
             key: "q/" + q.id, datasourceId: q.datasourceId, sql: q.sql, parameters: q.parameters,
             title: document.components.find(c => c.type !== "placeholder" && c.queryId === q.id)?.title ?? q.table,
         }] : []),
@@ -73,9 +73,13 @@ function useStatementDraft({ host, proposal, close }: EditorProps) {
                 components: doc.components.map(c => c === first ? { ...c, title: name } : c) })
             return
         }
-        const base = doc ?? { version: 2, title: name, queries: [], components: [] }
-        apply({ ...base, queries: [...base.queries, query], components: [
-            ...base.components, { id: createClientId(), type: "table", queryId: query.id, title: name },
+        const base = doc ?? { version: 3, title: name, queries: [], components: [] }
+        const componentId = createClientId()
+        const layout = doc?.layout
+        apply({ ...base, queries: [...base.queries, query],
+            ...(layout && { layout: { ...layout, children: [...layout.children, { type: "component", componentId }] } }),
+            components: [
+            ...base.components, { id: componentId, type: "table", queryId: query.id, title: name },
         ] })
     }
     return { blank, saved, draft, setDraft, action, prior, canSave, change, applyQuery, saveAction, result }

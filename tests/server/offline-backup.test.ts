@@ -55,7 +55,7 @@ async function populate(live: string) {
             tables: [{ fileIndex: 0, sheet: "orders", table: "orders", mode: "add" }],
         })
         const document = workspaceDocumentSchema.parse({
-            version: 2, title: "订单", queries: [{ id: "orders", datasourceId: id, table: "orders", fields: ["id"], operation: { id: "data.query", version: 2 } as const, sql: "SELECT id FROM orders" }],
+            version: 3, title: "订单", queries: [{ id: "orders", datasourceId: id, table: "orders", fields: ["id"], operation: { id: "data.query", version: 2 } as const, sql: "SELECT id FROM orders" }],
             components: [{ id: "table", type: "table", title: "订单", queryId: "orders" }],
         })
         const store = new WorkspaceStore(storage)
@@ -74,6 +74,8 @@ test("offline CLI preserves imported snapshots, history and key, revokes session
     const paths = storagePaths(live)
     const file = snapshotFilename(id)
     writeFileSync(join(live, "extra.sqlite"), "unknown")
+    mkdirSync(paths.apiCacheDir, { recursive: true })
+    writeFileSync(join(paths.apiCacheDir, "temporary.sqlite"), "private page cache")
     writeFileSync(join(paths.snapshotsDir, snapshotFilename(randomUUID())), "unregistered")
     const original = readFileSync(paths.dbPath)
     const created = cli("create", live, archive, "--offline")
@@ -89,6 +91,7 @@ test("offline CLI preserves imported snapshots, history and key, revokes session
     assert.deepEqual(readFileSync(storagePaths(archive).dbPath), original)
     assert.deepEqual(readFileSync(storagePaths(archive).keyPath), readFileSync(storagePaths(restored).keyPath))
     assert.equal(existsSync(join(restored, "shuriva-backup.json")), false)
+    assert.equal(existsSync(storagePaths(restored).apiCacheDir), false)
     const storage = createStorage(restored)
     const app = createApplication(storage)
     try {

@@ -2,12 +2,12 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
+import { ownedOperation } from "../../server/ai/schemas/owned-operations.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { chartTypeNames, type ChartType } from "../../shared/schemas/workspace-blocks/chart.js"
 import { editCatalog } from "../../shared/schemas/workspace-blocks/capabilities.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
+import { unavailableExplanation, fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
 import { assistantInput, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
@@ -35,27 +35,25 @@ const query = {
 }
 const chart = { id: "trend", title: "分析", type: "chart", chartType: "line", queryId: "q", xField: "step", yField: "users" }
 const document = (config: object = {}) => workspaceDocumentSchema.parse({
-    version: 2, title: "图表", components: [{ ...chart, ...config }], queries: [query],
+    version: 3, title: "图表", components: [{ ...chart, ...config }], queries: [query],
 })
 const split = workspaceDocumentSchema.parse({
-    version: 2, title: "图表", components: [{ ...chart, splitBy: "region", yField: "total" }],
+    version: 3, title: "图表", components: [{ ...chart, splitBy: "region", yField: "total" }],
     queries: [{ ...query,sql:"SELECT step, region, SUM(users) AS total FROM data WHERE region = :p0 GROUP BY step, region", fields: ["step", "region", "total"],
         annotations:{dimensions:["step","region"],measures:[{ field: "users", fn: "sum", as: "total" }]} }],
 })
 const dual = document({ series: [{ field: "orders" }] })
-const view = (chartType: ChartType, kind: "changeView" | "addView" = "changeView") => ({ kind, targetId: "trend", chartType })
+const view = (chartType: ChartType, kind: "changeView" | "addView" = "changeView") => kind === "addView" ? { type: "component.derive", componentId: "trend", chartType } : { type: "component.update", componentId: "trend", changes: { chartType } }
 
 async function run(current: typeof split, actions: object[], changes?: object) {
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit(input) {
-            assert.match(JSON.stringify(input), /private-region/)
-            return toolCall("plan_workspace", { actions })
-        },
-        async request() {
-            assert.ok(changes, "A view switch without field changes compiles locally")
-            return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [
+        async request(context, options) {
+            if (options.finishMode === "explanation") return unavailableExplanation(context, options)
+            assert.match(JSON.stringify(context), /private-region/)
+            if (!changes) return toolCall("propose_workspace", { operations: actions })
+            return toolCall("propose_workspace", { operations: [
                 { type: "component.update", componentId: "trend", changes },
-            ] } })
+            ] })
         },
     }))
     const [block] = await assistant.turn(assistantInput({ current, datasourceIds: [id], instruction: "按要求切换图形" }), turnOptions)
@@ -65,8 +63,7 @@ async function run(current: typeof split, actions: object[], changes?: object) {
 test("every registered chart shape is available for planned creation, a second view and a switch", async () => {
     assert.deepEqual(editCatalog.chartTypes, Object.keys(chartTypeNames))
     for (const chartType of editCatalog.chartTypes) {
-        const action = { kind: "add", outputs: [chartType] }
-        assert.ok(editPlanSchema.safeParse({ actions: [action] }).success)
+        assert.ok(ownedOperation.safeParse(view(chartType, "addView")).success)
         const current = chartType === "heatmap" ? split : ["stackedBar", "stackedArea", "combo"].includes(chartType)
             ? dual : document({ chartType: chartType === "line" ? "bar" : "line" })
         const added = await run(current, [view(chartType, "addView")])
@@ -79,7 +76,7 @@ test("every registered chart shape is available for planned creation, a second v
         assert.deepEqual(switched.document, { ...current, components: [{ ...current.components[0], chartType }] })
         assert.deepEqual(describeVersionChanges(current, switched.document), ["「分析」改为" + chartTypeNames[chartType]])
     }
-    assert.ok(!editPlanSchema.safeParse({ actions: [{ kind: "add", outputs: ["radar"] }] }).success)
+    assert.ok(!ownedOperation.safeParse({ type: "component.derive", componentId: "trend", chartType: "radar" }).success)
 })
 
 test("incompatible views ask for the missing fields instead of discarding settings", async () => {
@@ -92,21 +89,20 @@ test("incompatible views ask for the missing fields instead of discarding settin
     for (const [current, type] of incompatibilities) {
         for (const kind of ["addView", "changeView"] as const) {
             const result = await run(current, [view(type, kind)])
-            assert.ok(result?.kind === "question", type)
+            assert.ok(result?.kind === "question", type+JSON.stringify(result))
             assert.doesNotMatch(result.text, /private-region/)
         }
     }
 })
 
 test("changing shape and adding or adapting series is one scoped edit", async () => {
-    const series = { kind: "update", targetId: "trend", aspect: "series" } as const
     const changes = { chartType: "combo", series: [{ field: "orders" }] }
     const original = document()
-    const combo = await run(original, [view("combo"), series], changes)
+    const combo = await run(original, [view("combo")], changes)
     assert.ok(combo?.kind === "draft")
     assert.deepEqual(combo.document.components[0], { ...chart, ...changes })
     const marked = document({ series: [{ field: "orders", mark: "area", label: "订单数" }] })
-    const stacked = await run(marked, [series, view("stackedBar")], {
+    const stacked = await run(marked, [view("stackedBar")], {
         chartType: "stackedBar", series: [{ field: "orders", mark: null }],
     })
     assert.ok(stacked?.kind === "draft")

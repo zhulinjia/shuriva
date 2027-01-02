@@ -34,7 +34,7 @@ const measures = [{ fn: "count", field: "id", as: "n" }, { fn: "sum", field: "am
 const grouped = (id: string, ...groupBy: string[]) => ({ ...base, id, inputs: ["state"], fields:[...groupBy,"n","sum"], annotations:{dimensions:groupBy,measures},
     sql:"SELECT "+groupBy.join(", ")+", COUNT(id) AS n, SUM(amount) AS sum FROM members GROUP BY "+groupBy.join(", ") })
 const control = { id: "state", field: "state", label: "状态", valueType: "text", operator: "eq" }
-const shared = { pageFilters: [{ ...control, id: "page" }], panel: { id: "report", title: "分析", mode: "collapse" } }
+const shared = { pageFilters: [{ ...control, id: "page" }] }
 const form = { keyField: "id", fields: [{ field: "state" }], operations: ["insert", "update"], updateEntry: "toolbar" }
 const count = { id: "count", type: "count", title: "人数", queryId: "rows", pageFilters: shared.pageFilters }
 const detail = { id: "detail", type: "detail", title: "资料", queryId: "rows", rowFrom: { componentId: "list", keyField: "id" } }
@@ -62,8 +62,13 @@ function pair(chartType: ChartType, kind: RecordView["kind"]) {
         ...(!pivot && { form, controls: [control] }),
     }
     return {
-        version: 2, title: "组合", queries: [pivot ? grouped("rows", "region", "state") : rows, query],
+        version: 3, title: "组合", queries: [pivot ? grouped("rows", "region", "state") : rows, query],
         components: pivot ? [chart, table] : [chart, table, count, detail],
+        layout: { type: "container", id: "root", direction: "vertical", children: [
+            { type: "panel", id: "report", title: "分析", mode: "collapse",
+                children: [chart, table].map(item => ({ type: "component", componentId: item.id })) },
+            ...pivot ? [] : [{ type: "component", componentId: count.id }],
+        ] },
     }
 }
 

@@ -16,7 +16,7 @@ export const WRITE_HEADERS = { "x-shuriva-request": "1", origin: "http://localho
 
 export function documentFor(datasourceId: string) {
   return {
-    version: 2,
+    version: 3,
     title: "Records",
     description: "",
     queries: [{

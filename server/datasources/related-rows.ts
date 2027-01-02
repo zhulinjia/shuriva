@@ -79,7 +79,7 @@ export function resolveParentConstraint(
     parent: ParentConstraint,
 ) {
     const parsed = querySchema.safeParse(parent?.query)
-    if (!parsed.success || !hasRowIdentity(parsed.data) || !child.sql) invalidParams("关联列表仅支持原始表格查询。")
+    if (!parsed.success || !hasRowIdentity(parsed.data)) invalidParams("关联列表仅支持原始表格查询。")
     const query = parsed.data
     const relation = resolveRowsRelation(source.id, source.engine, tables, relations, parent.relationId)
     if (!relation || relation.mappingFingerprint !== parent.mappingFingerprint || query.datasourceId !== source.id ||

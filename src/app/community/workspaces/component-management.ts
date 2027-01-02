@@ -1,6 +1,7 @@
 import { hasRowIdentity, workspaceDocumentSchema, type WorkspaceDocument } from "../../../../shared/schemas/workspace.js"
 import type { RecordForm } from "../../../../shared/schemas/database.js"
 import { blockOwner } from "../../../../shared/workspace-subviews.js"
+import { placeAfter, syncLayout } from "../../../../shared/workspace-layout.js"
 import { createClientId } from "../../../../shared/client-id.js"
 import { descendants, duplicateComponent } from "../../../../shared/duplicate-component.js"
 import { borrowLayout } from "../../../../shared/record-layout.js"
@@ -50,10 +51,12 @@ function addInsert(document: WorkspaceDocument, target: Component, form: RecordF
     }
     const queryId = createClientId()
     document.queries.push({ ...structuredClone(original), id: queryId, limit: 1, offset: 0 })
+    const id = createClientId()
     document.components.splice(document.components.indexOf(target) + 1, 0, {
-        type: "table", id: createClientId(), queryId, title: "新增 · " + target.title.slice(0, 115),
+        type: "table", id, queryId, title: "新增 · " + target.title.slice(0, 115),
         form: { ...form, operations: ["insert"] },
     })
+    placeAfter(document, target.id, id)
 }
 
 function setRecordActions(document: WorkspaceDocument, target: Component, change: Extract<ComponentChange, { action: "recordActions" }>) {
@@ -78,8 +81,14 @@ export function manageComponent(input: WorkspaceDocument, id: string, change: Co
     const target = document.components.find(item => item.id === id)
     if (!target) throw new Error("组件已变化，请重新选择。")
     switch (change.action) {
-        case "remove": remove(document, target); break
-        case "duplicate": duplicateComponent(document, target); break
+        case "remove":
+            remove(document, target)
+            syncLayout(document)
+            break
+        case "duplicate": {
+            duplicateComponent(document, target)
+            break
+        }
         case "borrowLayout": {
             if (target.type !== "table") throw new Error("请选择普通记录组件。")
             const issue = borrowLayout(document, target, change.input)
@@ -107,8 +116,7 @@ export function manageComponent(input: WorkspaceDocument, id: string, change: Co
             if (!target.title || target.title.length > 120) throw new Error("请填写 1 到 120 个字符的组件名称。")
             break
         case "visibility":
-            if (change.hidden) target.layout = { ...target.layout, hidden: true }
-            else if (target.layout?.width) target.layout = { width: target.layout.width }
+            if (change.hidden) target.layout = { hidden: true }
             else delete target.layout
             break
     }

@@ -7,7 +7,7 @@ import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 const table = { type: "table" as const, id: "one", title: "列表", queryId: "records" }
 const other = { ...table, id: "two" }
 const draft: WorkspaceDocument = {
-    version: 2, title: "工作台", description: "",
+    version: 3, title: "工作台", description: "",
     queries: [{
         id: "records",
         datasourceId: "source",
@@ -71,7 +71,7 @@ test("pending operations and conflicts disable edits and execution, unsaved work
 test("first save retains undo for removed bindings, but skips a superseded API revision", () => {
     const action = { id: "x", operationId: "publish", datasourceId: "source", revision: "a".repeat(64) }
     const next = { ...action, revision: "b".repeat(64) }
-    const before = { ...draft, version: 2 as const, apiActions: [action] }
+    const before = { ...draft, version: 3 as const, apiActions: [action] }
     assert.deepEqual(workspaceCreateBody(before, draft), { document: draft, initialDocument: before })
     assert.deepEqual(workspaceCreateBody(before, draft, true), draft)
     const changed = { ...before, apiActions: [next] }

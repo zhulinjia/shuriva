@@ -1,10 +1,13 @@
+import type { compileViewPlan } from "../workspaces/editing/view-plan.js"
+import { protectedFilterToken } from "./workspace-filter-values.js"
+import { rowDetailKey } from "../workspaces/row-detail.js"
 import { querySchema } from "../../shared/schemas/workspace-query.js"
 import type { WorkspaceControl, WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import { resolveBindingTable, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
 import { controlField } from "../datasources/field-capabilities.js"
 import { comparisonValue } from "../datasources/filter-values.js"
 import { ServiceError } from "../errors.js"
-import { proposalControlSchema } from "./schemas/control-intent.js"
+import { pageFilterReference, proposalControlSchema } from "./schemas/control-intent.js"
 import type { Proposal } from "./schemas/workspace-tool-input.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 import { DRAFT_FEEDBACK_LIMIT, draftIssue } from "./validation-feedback.js"
@@ -12,9 +15,9 @@ import { DRAFT_FEEDBACK_LIMIT, draftIssue } from "./validation-feedback.js"
 type Item = Record<string, unknown>
 type List = "controls" | "pageFilters"
 type Path = (string | number)[]
-type Target = { input: Item; id: unknown; query?: Item; queryPath: Path; path: Path }
+type Target = { input: Item; id: unknown; query?: Item; queryPath: Path; path: Path; row?: { from: Item; parent?: Item } }
 type Inputs = NonNullable<ReturnType<typeof resolveInputs>>
-type Context = { inputs: Inputs; ids: Set<unknown>; prior: WorkspaceControl[]; claimed: Set<unknown> }
+type Context = { inputs: Inputs; protectedDefaults: ReadonlySet<string>; ids: Set<unknown>; prior: WorkspaceControl[]; claimed: Set<unknown> }
 function item(value: unknown): value is Item {
     return !!value && typeof value === "object" && !Array.isArray(value)
 }
@@ -39,12 +42,19 @@ function bindings(proposal: Proposal, current?: WorkspaceDocument) {
     const components: Item[] = editing ? [...(current?.components ?? []),
         ...ops.filter(op => op.type === "component.add").map(op => op.component).filter(item)] : items(candidate.components)
     const targets: Target[] = []
+    function resolve(id: unknown) {
+        const matches = queries.filter(q => q.query.id === id)
+        if (matches.length === 1) return matches[0]
+    }
     function add(component: Item, input: Item, path: Target["path"]) {
-        if (![input.controls, input.pageFilters].some(list => Array.isArray(list) && list.length && list.length <= 8)) return
-        const found = queries.filter(q => q.query.id === component.queryId)
-        const selected = found.length === 1 ? found[0] : undefined
+        const from = component.type === "detail" && item(input.rowFrom) && !("keyField" in input.rowFrom) ? input.rowFrom : undefined
+        if (!from && ![input.controls, input.pageFilters].some(list => Array.isArray(list) && list.length && list.length <= 8)) return
+        const selected = resolve(component.queryId)
         const queryPath = selected?.path ?? (input === component ? [...path, "queryId"] : path)
-        targets.push({ input, id: component.id, query: selected?.query, queryPath, path })
+        const parents = from && components.filter(c => c.id === from.componentId)
+        const parent = parents?.length === 1 ? parents[0] : undefined
+        const row = from && { from, parent: parent?.type === "table" && !parent.rowsFrom ? resolve(parent.queryId)?.query : undefined }
+        targets.push({ input, id: component.id, query: selected?.query, queryPath, path, row })
     }
     if (!editing) for (const [index, component] of components.entries()) add(component, component, ["components", index])
     for (const [index, op] of ops.entries()) {
@@ -102,7 +112,7 @@ function allocate(ids: Set<unknown>) {
     return id
 }
 
-function bindControl(entry: unknown, path: Path, { inputs, prior, ids, claimed }: Context): WorkspaceControl | WorkspaceDraftIssue {
+function bindControl(entry: unknown, path: Path, { inputs, prior, ids, claimed, protectedDefaults }: Context): WorkspaceControl | WorkspaceDraftIssue {
     const request = proposalControlSchema.safeParse(entry).data
     if (!request) return draftIssue("invalid_document", path, "请核对控件的字段、操作符和默认值。")
     const { field, defaultValue } = request
@@ -127,7 +137,7 @@ function bindControl(entry: unknown, path: Path, { inputs, prior, ids, claimed }
     // Only carry over the redacted token. restoreFilters still verifies
     // the complete original binding, including all page recipients.
     const initial = defaultValue === null ? undefined : defaultValue ?? existing?.defaultValue
-    if (initial !== undefined && initial !== existing?.defaultValue) {
+    if (initial !== undefined && initial !== existing?.defaultValue && !protectedDefaults.has(initial)) {
         try {
             if (descriptor.valueType !== "text" || operator !== "eq") {
                 return draftIssue("invalid_binding", [...path, "defaultValue"], "仅文本等值筛选支持预填初始值。")
@@ -144,18 +154,55 @@ function bindControl(entry: unknown, path: Path, { inputs, prior, ids, claimed }
     return { id, field, label, operator, valueType: descriptor.valueType, ...(initial !== undefined && { defaultValue: initial }) }
 }
 
-function compile(target: Target, key: List, context: Omit<Context, "claimed">, issues: WorkspaceDraftIssue[]) {
+type Definition = { control: WorkspaceControl; path: Path }
+type SharedFilters = { definitions: Map<string, Definition>; receivers: (() => void)[] }
+
+// Both positions are from the submitted proposal. Do not expose any labels,
+// default values, stored controls or identifiers during comparison.
+function conflict(source: Definition, current: WorkspaceControl, path: Path, reason: string): WorkspaceDraftIssue {
+    const properties = (["label", "operator", "valueType", "defaultValue"] as const)
+        .filter(key => source.control[key] !== current[key])
+    return { code: "invalid_binding", path, message: reason, diagnostic: {
+        stage: "binding", code: "invalid_binding", reason,
+        constraint: { pageFilter: { kind: "conflict", properties, relatedPath: ["candidate", ...source.path] } },
+    } }
+}
+
+function compile(target: Target, key: List, context: Omit<Context, "claimed">, issues: WorkspaceDraftIssue[], shared: SharedFilters) {
     const raw = target.input[key]
     if (!Array.isArray(raw) || raw.length > 8) return
-    const claimed = new Set(items(raw).map(c => c.id))
-    const result: WorkspaceControl[] = []
+    const claimed = new Set(items(raw).map(c => c.id ?? c.ref))
     for (const [index, entry] of raw.entries()) {
         if (issues.length >= DRAFT_FEEDBACK_LIMIT) return
-        const control = bindControl(entry, [...target.path, key, index], { ...context, claimed })
+        const path = [...target.path, key, index]
+        const reference = key === "pageFilters" && item(entry) && "ref" in entry && pageFilterReference.safeParse(entry).data
+        if (reference) {
+            shared.receivers.push(() => {
+                const source = shared.definitions.get(reference.ref)
+                if (!source) {
+                    issues.push(draftIssue("invalid_binding", [...path, "ref"], "当前提案缺少此页面筛选的定义。请在一个接收组件上声明 id、字段及运算符。"))
+                    return
+                }
+                const { id, label, operator, valueType, defaultValue } = source.control
+                const bound = bindControl({ id, label, operator, field: reference.field, defaultValue: defaultValue ?? null }, path, { ...context, claimed })
+                if ("code" in bound) issues.push(bound)
+                else if (bound.valueType !== valueType)
+                    issues.push(conflict(source, bound, [...path, "field"], "共享筛选的接收字段类型与定义不一致。请核对字段或使用独立筛选。"))
+                else raw[index] = bound
+            })
+            continue
+        }
+        const control = bindControl(entry, path, { ...context, claimed })
         if ("code" in control) issues.push(control)
-        else result.push(control)
+        else {
+            raw[index] = control
+            if (key !== "pageFilters" || !item(entry) || !entry.id) continue
+            const first = shared.definitions.get(control.id)
+            if (first) {
+                issues.push(conflict(first, control, [...path, "id"], "页面筛选只定义一次。其他接收组件用 {ref, field} 指明该 id 和对应字段。"))
+            } else shared.definitions.set(control.id, { control, path })
+        }
     }
-    if (result.length === raw.length) target.input[key] = result
 }
 
 export function bindControls(input: Proposal, current: WorkspaceDocument | undefined, evidence: () => WorkspaceBindingSources) {
@@ -165,9 +212,14 @@ export function bindControls(input: Proposal, current: WorkspaceDocument | undef
     const targets = bindings(proposal, baseline)
     if (!targets.length) return { proposal: input }
     const ids = new Set<unknown>()
+    const protectedDefaults = new Set<string>()
     for (const c of baseline?.components ?? []) {
         if (c.type === "table") for (const control of c.controls ?? []) ids.add(control.id)
-        if (c.type !== "placeholder") for (const control of c.pageFilters ?? []) ids.add(control.id)
+        if (c.type !== "placeholder") for (const control of c.pageFilters ?? []) {
+            ids.add(control.id)
+            const token = control.defaultValue && protectedFilterToken(control.defaultValue)
+            if (token) protectedDefaults.add(token)
+        }
     }
     for (const { input } of targets) {
         for (const control of [...items(input.controls), ...items(input.pageFilters)]) ids.add(control.id)
@@ -175,11 +227,22 @@ export function bindControls(input: Proposal, current: WorkspaceDocument | undef
     const sources = evidence()
     const resolved = new Map<Item, Inputs | undefined>()
     const issues: WorkspaceDraftIssue[] = []
+    const shared: SharedFilters = { definitions: new Map(), receivers: [] }
     for (const target of targets) {
         if (issues.length >= DRAFT_FEEDBACK_LIMIT) break
         // A bad query invalidates all its consumers. Report it once, without
         // blaming each downstream control or guessing a field to correct.
         const { query, queryPath } = target
+        if (target.row) {
+            const parent = querySchema.safeParse(target.row.parent).data
+            const detail = querySchema.safeParse(query).data
+            const key = parent && detail && rowDetailKey(sources, parent, detail)
+            if (key) target.row.from.keyField = key
+            else issues.push(draftIssue("invalid_binding", [...target.path, "rowFrom", "componentId"],
+                !parent ? "行详情需要唯一的普通父表和可核实的查询。" :
+                    "父表和详情查询须来自同源同表并输出同一个已授权单列主键，不能用别名或聚合列替代。"))
+            if (!target.input.pageFilters) continue
+        }
         const cached = query && resolved.has(query)
         if (query && !cached) resolved.set(query, resolveInputs(sources, query))
         const inputs = query && resolved.get(query)
@@ -199,9 +262,39 @@ export function bindControls(input: Proposal, current: WorkspaceDocument | undef
         for (const key of ["pageFilters", "controls"] as const) {
             const prior = same && existing ?
                 key === "pageFilters" ? existing.pageFilters : existing.type === "table" ? existing.controls : undefined : undefined
-            compile(target, key, { inputs, ids, prior: prior ?? [] }, issues)
+            compile(target, key, { inputs, ids, protectedDefaults, prior: prior ?? [] }, issues, shared)
         }
+    }
+    for (const receive of shared.receivers) {
+        if (issues.length >= DRAFT_FEEDBACK_LIMIT) break
+        receive()
     }
     if (issues.length) return { issues }
     return { proposal }
+}
+
+// Project stored controls into the same writable shape used by the proposal.
+// The server re-derives the input type from the authorized binding.
+export function controlIntent({ valueType: _derived, ...control }: WorkspaceControl) {
+    return control
+}
+
+export function pageFilterIntents(filters: WorkspaceControl[], ids: Set<string>) {
+    return filters.map(entry => {
+        if (ids.has(entry.id)) return { ref: entry.id, field: entry.field }
+        ids.add(entry.id)
+        return controlIntent(entry)
+    })
+}
+
+// Locally compiled copies are validated as stored operations first. Only
+// project those trusted operations when entering the public proposal contract.
+export function chartCopyInputs(call: Extract<ReturnType<typeof compileViewPlan>, { kind: "call" }>) {
+    const ids = new Set<string>()
+    const operations = call.args.candidate.operations.map(op => {
+        if (op.type !== "component.add" || op.component.type !== "chart" || !op.component.pageFilters) return op
+        const pageFilters = pageFilterIntents(op.component.pageFilters, ids)
+        return { ...op, component: { ...op.component, pageFilters } }
+    })
+    return { ...call, args: { ...call.args, candidate: { operations } } }
 }

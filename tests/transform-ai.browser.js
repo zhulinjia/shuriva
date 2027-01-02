@@ -13,7 +13,7 @@ export async function setup(page, api, headers) {
     assert.ok(login.ok())
     const [source] = await (await page.request.get(api + "/datasources")).json()
     const created = await page.request.post(api + "/workspaces", { headers, data: {
-        title: "助手脚本验收", version: 2,
+        title: "助手脚本验收", version: 3,
         queries: [
             {
                 id: "q",

@@ -83,6 +83,7 @@ type SidebarProps = InstructionFormProps & {
     dialogueRef?: string
     script?: { checking: boolean; dismiss: () => void }
     messages: readonly AiMessage[]
+    initialPreviewStatus?: string
     creationHistory?: readonly CreationExchange[]
     sourceCount: number
     error: string | null
@@ -92,6 +93,7 @@ type SidebarProps = InstructionFormProps & {
 export function LiveAiSidebar({
     memory,
     messages,
+    initialPreviewStatus,
     dialogueRef,
     creationHistory,
     script,
@@ -152,7 +154,7 @@ export function LiveAiSidebar({
                                         },
                                     } : undefined}
                                 />
-                            ) : message.text}
+                            ) : message.initialPreview && initialPreviewStatus ? initialPreviewStatus : message.text}
                             {"reply" in message && message.reply.feedback?.dictionaryProposal &&
                                 context.reply?.requestId === message.reply.requestId &&
                                 <DictionaryConfirmation key={message.reply.requestId} proposal={message.reply.feedback.dictionaryProposal}
@@ -220,7 +222,7 @@ function InstructionHelp({ targetTitle }: { targetTitle?: string }) {
                         : "按需发送需求、获准的结构和工作台配置。"}
                     模型可看到查询语句及其参数。请勿粘贴密钥或记录。脚本源码请在组件内编辑，试运行结果不会发送给模型。
                 </PopoverDescription>
-                <p>普通修改会自动保存，待确认的草稿需确认后保存。可在标题栏撤销或重做最近 20 步。独立查询不会覆盖当前工作台。</p>
+                <p>首次保存前请确认修改。已保存工作台的普通修改会自动保存。可在标题栏撤销或重做最近 20 步。独立查询不会覆盖当前工作台。</p>
                 <p className="text-caption text-muted-foreground">Enter 发送，Shift + Enter 换行，Esc 收起对话。</p>
             </PopoverContent>
         </Popover>

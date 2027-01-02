@@ -7,17 +7,19 @@ import { fileURLToPath } from "node:url"
 // second instance of the same test. The full CI suite remains independent.
 const groups = {
     delivery: {
-        server: ["assistant-tool-policy", "assistant-replanning", "delivery-replanning", "delivery-effects", "delivery-match",
+        server: ["assistant-tool-policy", "assistant-replanning", "workspace-check", "binding-correction",
+            "delivery-review-trace", "assistant-delivery-statistics",
             "turn-progress", "assistant-request-window", "workspace-stage", "partial-delivery", "assistant-explanation",
-            "assistant-diagnostics", "assistant-batch-recovery", "recovery-window", "field-inspection", "task-progress-page"],
+            "agent-projection", "task-increments", "delivery-wire", "proposal-trace", "assistant-outcome",
+            "assistant-diagnostics", "assistant-batch-recovery", "assistant-query-recovery", "recovery-window", "field-inspection", "task-progress-page"],
         browser: ["assistant-diagnostics", "assistant-followup", "repeated-repair", "field-inspection", "workspace-increment"],
     },
     progress: {
-        server: ["turn-progress"],
+        server: ["turn-progress", "assistant-budget", "assistant-stall-recovery", "assistant-request-window"],
         browser: ["assistant-repair"],
     },
     format: {
-        server: ["display-contract", "value-format", "transform-boundaries", "delivery-match"],
+        server: ["display-contract", "value-format", "transform-boundaries"],
         browser: ["table-format", "table-display", "dictionary-controls", "chart-settings"],
     },
     count: {
@@ -25,7 +27,10 @@ const groups = {
         browser: ["workspace-count", "workspace-card-edit"],
     },
     failure: {
-        server: ["assistant-explanation", "assistant-batch-recovery", "assistant-repair", "recovery-window", "turn-locality-behavior"],
+        server: ["assistant-explanation", "assistant-batch-recovery", "assistant-stall-recovery", "assistant-query-recovery", "assistant-repair", "recovery-window", "turn-locality-behavior",
+            "component-knowledge", "correction-memory", "proposal-inspection", "proposal-object-correction",
+            "layout-diagnosis", "layout-correction", "binding-diagnosis", "binding-correction",
+            "proposal-difference", "context-replay-cost"],
         browser: ["assistant-repair", "assistant-traces"],
     },
     tools: {
@@ -46,7 +51,7 @@ const groups = {
         browser: ["transform-ai", "transform-batch", "transform-bindings", "transform-components", "transform-fields", "transform-views"],
     },
     replay: {
-        server: ["assistant-followup", "assistant-explanation", "assistant-request-window", "assistant-batch-recovery",
+        server: ["assistant-followup", "assistant-explanation", "assistant-request-window", "assistant-working-memory", "assistant-batch-recovery",
             "transform-ai", "turn-locality-behavior", "assistant-task-state", "display-turn"],
         browser: ["assistant-followup", "assistant-repair", "assistant-memory", "transform-ai"],
     },

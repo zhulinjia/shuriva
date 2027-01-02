@@ -1,8 +1,11 @@
+import { renameChartSeries } from "./chart-series.js"
+import { isDeepStrictEqual } from "node:util"
 import { withOwnedViews } from "../../../shared/workspace-subviews.js"
 import { allowsPatch, supportsEdit } from "../../../shared/schemas/workspace-blocks/capabilities.js"
-import type { WorkspaceDocument, WorkspaceTableColumn } from "../../../shared/schemas/workspace.js"
+import type { LayoutConstraint, WorkspaceDocument, WorkspaceTableColumn } from "../../../shared/schemas/workspace.js"
 import { statisticFields } from "../../../shared/schemas/workspace-blocks/statistic-labels.js"
-import { occupiesCell, orderVisibleComponents, setComponentWidth } from "../../../shared/workspace-layout.js"
+import { applyLayout, findNode, findParent, layoutDiagnosis, LayoutOperationError, layoutRoot, nodeId, occupiesCell, syncLayout } from "../../../shared/workspace-layout.js"
+import type { LayoutNode, LayoutOperation } from "../../../shared/schemas/workspace-blocks/layout.js"
 import { patchChart } from "./chart-update.js"
 import { editRecordLayout } from "./record-edit.js"
 import type { StructureOperation } from "./schemas/operations.js"
@@ -14,9 +17,9 @@ function problem(reason: string, ...path: (string | number)[]) {
     return { reason, path }
 }
 
-function rejected(issue: ReturnType<typeof problem>, index?: number) {
+function rejected(issue: ReturnType<typeof problem> & { layout?: LayoutConstraint }, index?: number) {
     const prefix = index === undefined ? ["operations"] : ["operations", index]
-    return { issue: { reason: issue.reason, path: [...prefix, ...issue.path] } }
+    return { issue: { reason: issue.reason, path: [...prefix, ...issue.path], ...(issue.layout && { layout: issue.layout }) } }
 }
 
 function mergeColumns(draft: WorkspaceDocument, component: Component, patches: WorkspaceTableColumn[], replace: boolean) {
@@ -36,10 +39,62 @@ export function patchTableColumns(draft: WorkspaceDocument, component: Component
     return !mergeColumns(draft, component, patches, false)
 }
 
-function insert(components: Component[], component: Component, beforeId?: string) {
-    const index = beforeId === undefined ? components.length : components.findIndex((item) => item.id === beforeId && occupiesCell(item))
-    if (index < 0) return problem("无法定位插入位置，请选择另一个可见组件作为参照。", "beforeId")
-    components.splice(index, 0, component)
+// Replacement changes one node in place. Only a path crossing that exact
+// position belongs to the submission, even when the new node has a new ID.
+function replacementPath(root: LayoutNode, target: string, path: LayoutConstraint["relatedPath"]) {
+    if (path?.[0] !== "layout") return
+    let node: LayoutNode | undefined = root
+    for (let i = 1; node; i += 2) {
+        if (nodeId(node) === target) return ["layout" as const, ...path.slice(i)]
+        const index = path[i + 1]
+        if (node.type === "component" || path[i] !== "children" || typeof index !== "number") return
+        node = node.children[index]
+    }
+}
+
+function editLayout(draft: WorkspaceDocument, operation: LayoutOperation) {
+    const root = layoutRoot(draft)
+    try {
+        const next = applyLayout(root, operation)
+        if (operation.type === "layout.replace") {
+            const issue = layoutDiagnosis({ layout: next, components: draft.components })
+            if (issue) {
+                const { kind, relatedPath } = issue.layout
+                const path = replacementPath(root, operation.nodeId, issue.path)
+                const related = replacementPath(root, operation.nodeId, relatedPath)
+                if (path) return { reason: issue.message, path, layout: { kind, ...(related && { relatedPath: related }) } }
+                if (kind === "id_conflict" && related) return { reason: issue.message, path: related, layout: { kind } }
+                return problem(issue.message)
+            }
+        }
+        if (!isDeepStrictEqual(root, next)) draft.layout = next
+    } catch (error) {
+        if (error instanceof LayoutOperationError) return { reason: error.message, path: error.path, layout: error.layout }
+        return problem("无法应用布局，请核对节点和父容器。")
+    }
+}
+
+function insert(draft: WorkspaceDocument, operation: Extract<StructureOperation, { type: "component.add" }>) {
+    const { component, beforeId, parentId, tab } = operation
+    const { components, layout } = draft
+    if (!layout && !parentId && !tab) {
+        const index = beforeId === undefined ? components.length : components.findIndex(item => item.id === beforeId && occupiesCell(item))
+        if (index < 0) return problem("无法定位插入位置，请选择另一个独立组件作为参照。", "beforeId")
+        components.splice(index, 0, component)
+        return
+    }
+    if (layout && findNode(layout, component.id)) return problem("新组件的标识与布局节点重复。", "component", "id")
+    const root = layoutRoot(draft)
+    const parent = parentId ?? (beforeId ? findParent(root, beforeId)?.id : root.id)
+    if (!parent || beforeId === component.id) return problem("无法定位插入位置，请核对参照节点。", "beforeId")
+    components.push(component)
+    if (!occupiesCell(component)) return
+    // Attach the new leaf once, then apply the same parent, anchor and tab
+    // rules as an ordinary move. Never reorder an explicitly laid-out catalog.
+    root.children.push({ type: "component", componentId: component.id })
+    draft.layout = root
+    return editLayout(draft, { type: "layout.move", nodeId: component.id, parentId: parent, beforeId,
+        tab: tab ?? (beforeId ? findNode(root, beforeId)?.tab : undefined) })
 }
 
 function update(draft: WorkspaceDocument, component: Component, changes: Extract<StructureOperation, { type: "component.update" }>["changes"], replace = false) {
@@ -90,9 +145,7 @@ function update(draft: WorkspaceDocument, component: Component, changes: Extract
         const merged = new Map(component.fieldLabels?.filter((entry) => fields.has(entry.field)).map((entry) => [entry.field, entry]))
         for (const [index, entry] of (fieldLabels ?? []).entries()) {
             if (!fields.has(entry.field)) return problem("要改名的字段不在当前统计结果中，请选择已有字段。", "fieldLabels", index, "field")
-            merged.set(entry.field, entry)
-            const extra = component.type === "chart" && component.series?.find((item) => item.field === entry.field)
-            if (extra && extra.label) extra.label = entry.label
+            if (component.type !== "chart" || !renameChartSeries(component, entry)) merged.set(entry.field, entry)
         }
         if (merged.size) component.fieldLabels = Array.from(merged.values())
         else delete component.fieldLabels
@@ -127,29 +180,15 @@ function addComponent(current: WorkspaceDocument, draft: WorkspaceDocument,
     if (component.type === "detail" && component.rowFrom) {
         const parent = components.find(item => item.id === component.rowFrom!.componentId)
         if (parent?.type !== "table" || parent.rowsFrom || parent.queryId !== component.queryId ||
-            component.panel || component.pageFilters || component.layout || operation.beforeId) {
+            component.pageFilters || component.layout || operation.beforeId || operation.parentId || operation.tab) {
             return problem("行详情必须使用所属表格的查询，不能单独设置位置、布局或筛选。", "component", "rowFrom")
         }
     }
-    return insert(components, component, operation.beforeId)
-}
-
-function editColumn(draft: WorkspaceDocument, component: Component,
-    operation: Extract<StructureOperation, { type: "column.width" }>) {
-    if (component.type !== "table") return problem("请选择表格再修改列设置。", "componentId")
-    const query = draft.queries.find((q) => q.id === component.queryId)
-    if (!query?.fields.includes(operation.field)) {
-        return problem("要修改的列不在表格查询结果中，请选择已有列。", "field")
-    }
-    const columns = component.columns ??= []
-    const index = columns.findIndex((c) => c.field === operation.field)
-    const prior = columns[index] ?? { field: operation.field }
-    if (!supportsEdit(component, "columns")) return problem("当前表格不支持修改列宽。", "width")
-    columns[index < 0 ? columns.length : index] = { ...prior, width: operation.width }
+    return insert(draft, operation)
 }
 
 function editExistingComponent(draft: WorkspaceDocument,
-    operation: Exclude<StructureOperation, { type: "component.add" | "query.add" | "query.replace" }>,
+    operation: Exclude<StructureOperation, { type: "component.add" | "query.add" | "query.replace" } | LayoutOperation>,
     removed: Set<string>, released: Set<string>, replaced: ReadonlySet<string>) {
     const { components } = draft
     const index = components.findIndex((item) => item.id === operation.componentId)
@@ -157,10 +196,6 @@ function editExistingComponent(draft: WorkspaceDocument,
     if (!component) return problem("在本次可编辑范围内找不到目标组件，请重新选择组件。", "componentId")
     const replace = component.type !== "placeholder" && replaced.has(component.queryId)
     switch (operation.type) {
-        case "table.columns":
-            return mergeColumns(draft, component, operation.columns, replace)
-        case "column.width":
-            return editColumn(draft, component, operation)
         case "component.update": {
             const issue = update(draft, component, operation.changes, replace)
             return issue && problem(issue.reason, "changes", ...issue.path)
@@ -168,21 +203,10 @@ function editExistingComponent(draft: WorkspaceDocument,
         case "component.remove":
             if (!supportsEdit(component, "remove")) return problem("当前组件不支持单独移除。", "componentId")
             components.splice(index, 1)
+            syncLayout(draft)
             removed.add(component.id)
             if (component.type !== "placeholder") released.add(component.queryId)
             return
-        case "layout.update":
-            if (!supportsEdit(component, "resize")) return problem("当前组件不支持单独调整宽度。", "componentId")
-            setComponentWidth(component, operation.width)
-            return
-        case "component.move": {
-            if (!supportsEdit(component, "move")) return problem("当前组件不支持单独移动。", "componentId")
-            const visible = components.filter((item) => item !== component && occupiesCell(item))
-            const issue = insert(visible, component, operation.beforeId)
-            if (issue) return issue
-            components.splice(0, components.length, ...orderVisibleComponents(components, visible))
-            return
-        }
     }
 }
 
@@ -200,11 +224,30 @@ function finalizeBatch(current: WorkspaceDocument, draft: WorkspaceDocument, ope
     }
     if (!components.length && !draft.apiActions?.length) return rejected(problem("移除后工作台会变为空白，请至少保留一个组件。"))
     if (hasDanglingReference(draft, removed)) return rejected(problem("其他组件或操作仍引用要移除的组件，请先解除关联。"))
+    const invalid = layoutDiagnosis(draft)
+    if (invalid) {
+        // Patches may temporarily break a tab group that a later operation
+        // repairs. Attribute a final error only to a unique layout change.
+        const edits = operations.filter(op => "nodeId" in op || op.type === "component.add" || op.type === "component.remove")
+        const edit = edits[0]
+        const key = invalid.path.at(-1)
+        if (edits.length === 1 && edit && (key === "filtersBeforeId" || key === "tab")) {
+            const layout = { kind: invalid.layout.kind }
+            if (edit.type === "layout.patch" && Object.hasOwn(edit.changes, key))
+                return rejected({ ...problem(invalid.message, "changes", key), layout }, operations.indexOf(edit))
+            if ((edit.type === "layout.move" || edit.type === "component.add") && key === "tab" && edit.tab !== undefined)
+                return rejected({ ...problem(invalid.message, "tab"), layout }, operations.indexOf(edit))
+        }
+        return rejected(problem(invalid.message))
+    }
     const used = new Set(components.flatMap((item) => item.type === "placeholder" ? [] : [item.queryId]))
     const unused = operations.findIndex(op => (op.type === "query.add" || op.type === "query.replace") && !used.has(op.query.id))
     if (unused >= 0) return rejected(problem("没有组件使用这项查询，请绑定到组件或取消这项查询变更。", "query"), unused)
     draft.queries = queries.filter((item) => used.has(item.id) || !released.has(item.id))
     if (!draft.queries.length && !draft.apiActions?.length) return rejected(problem("移除后没有可用的数据查询，请保留至少一个绑定查询的组件。"))
+    // A batch that cancels its own changes must not create a version only
+    // for materializing the unconfigured document's default layout.
+    if (!current.layout && draft.layout && isDeepStrictEqual(draft.layout, layoutRoot({ components }))) delete draft.layout
     return { document: draft }
 }
 
@@ -215,7 +258,7 @@ export function applyStructure(current: WorkspaceDocument, operations: Structure
     const replaced = new Set<string>()
     const removed = new Set<string>()
     const released = new Set<string>()
-    const existing = placement && new Set(current.components.filter(occupiesCell).map(c => c.id))
+    const existing = placement && layoutRoot(current)
     // Nested controls in the resulting draft must not alias their replay evidence.
     const batch = structuredClone(operations)
     // Projection replacements are atomic with explicitly submitted component bindings.
@@ -239,13 +282,16 @@ export function applyStructure(current: WorkspaceDocument, operations: Structure
             continue
         }
         if (existing && operation.type === "component.add" && occupiesCell(operation.component)) {
-            if (operation.beforeId && existing.has(operation.beforeId)) {
+            if (operation.beforeId && findNode(existing, operation.beforeId) ||
+                operation.parentId && findNode(existing, operation.parentId)) {
                 return rejected(problem("新增位置与参照组件冲突，请只指定一种位置。", "beforeId"), position)
             }
-            // Earlier operations may have moved or removed the original first component.
-            if (!operation.beforeId && placement === "start") operation.beforeId = draft.components.find(c => existing.has(c.id))?.id
+            if (!operation.beforeId && !operation.parentId && placement === "start") {
+                operation.beforeId = layoutRoot(draft).children.map(nodeId).find(id => findNode(existing, id))
+            }
         }
         const issue = operation.type === "component.add" ? addComponent(current, draft, operation, removed)
+            : "nodeId" in operation ? editLayout(draft, operation)
             : editExistingComponent(draft, operation, removed, released, replaced)
         if (issue) return rejected(issue, position)
     }

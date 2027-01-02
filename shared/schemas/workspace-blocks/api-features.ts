@@ -5,14 +5,8 @@ type Block = Exclude<z.infer<typeof interactiveDocument>["components"][number], 
 
 // The same keys restrict both what may be proposed and what may be saved on an API result.
 const unavailable = {
-    pageFilters: (c) => c.pageFilters?.length,
-    controls: (c) => c.type === "table" && c.controls?.length,
-    recordView: (c) => c.type === "table" && c.recordView,
     form: (c) => c.type === "table" && c.form,
     addRowDetail: (c) => c.type === "detail" && c.rowFrom,
-    period: (c) => c.period,
-    time: (c) => c.type === "chart" && c.time,
-    analysis: (c) => c.type === "chart" && c.analysis,
 } satisfies Record<string, (component: Block) => unknown>
 
 export function apiRestrictsEdit(operation: string) {
@@ -20,7 +14,6 @@ export function apiRestrictsEdit(operation: string) {
 }
 
 export function invalidApiBlock(component: Block) {
-    return component.type === "count" || component.subview ||
-        component.type === "table" && (component.rowsFrom || component.views) ||
+    return component.type === "table" && component.rowsFrom ||
         Object.values(unavailable).some(test => test(component))
 }

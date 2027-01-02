@@ -1,13 +1,12 @@
-import { tableExportOptionsSchema, tableExportRequestSchema, type TableExportRequest } from "@shared/schemas/table-export"
-import { queryWorkspaceSchema } from "@shared/schemas/workspace-requests"
+import { tableExportOptionsSchema, tableExportQuerySchema, tableExportRequestSchema, type TableExportRequest } from "@shared/schemas/table-export"
 import { api, apiBlob, ApiError } from "./http"
 
-export type ExportQuery = Pick<TableExportRequest, "revision" | "componentId" | "params">
+export type ExportQuery = Pick<TableExportRequest, "revision" | "componentId" | "params" | "api">
 const path = (workspaceId: string) => `/workspaces/${encodeURIComponent(workspaceId)}/export`
 
 export const tableExportOptions = (workspaceId: string, query: ExportQuery, signal: AbortSignal) =>
     api(path(workspaceId) + "-options", {
-        method: "POST", body: queryWorkspaceSchema.parse(query), signal,
+        method: "POST", body: tableExportQuerySchema.parse(query), signal,
         response: { schema: tableExportOptionsSchema, message: "无法读取可导出字段，请重新打开导出窗口。" },
     })
 

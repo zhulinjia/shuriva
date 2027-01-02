@@ -258,6 +258,12 @@ export function useWorkspaceDraft(
         conflict, review, createUncertain, saveError, correctableDraft, save, refresh, writing,
         bumpRevision, setTitleOverride, replaceDraft,
     } = state
+    // A receipt can be retried only with its unchanged draft. Renaming before
+    // the first save would otherwise silently discard that draft's progress.
+    const retry = save.isError && save.variables && "document" in save.variables && save.variables.document === draft
+        ? save.variables : undefined
+    const taskReceipt = rejectedProgress(save.error) ? undefined : retry ? retry.taskReceipt
+        : !saved && draft === initialDocument ? initialReceipt : undefined
     return {
         draft,
         previewSaved: saved,
@@ -268,6 +274,7 @@ export function useWorkspaceDraft(
             ? saved.document : previewDocument,
         localRevision,
         dirty,
+        renameDropsProgress: !saved && !!taskReceipt,
         requiresOverwrite,
         conflict,
         // Resolve a stale revision or an uncertain create before accepting another document.
@@ -293,13 +300,7 @@ export function useWorkspaceDraft(
         },
         saveDraft() {
             if (!draft || !dirty) return
-            // Retain the original assistant receipt only when retrying the exact
-            // same immutable draft. A manual change or another proposal supersedes it.
-            const pending = save.isError && save.variables && "document" in save.variables ? save.variables : undefined
-            const onEditSaved = pending?.document === draft ? pending.onEditSaved : undefined
-            const taskReceipt = rejectedProgress(save.error) ? undefined : pending?.document === draft ? pending.taskReceipt
-                : !saved && draft === initialDocument ? initialReceipt : undefined
-            persist(state, { document: draft, automatic: false, onEditSaved, taskReceipt })
+            persist(state, { document: draft, automatic: false, onEditSaved: retry?.onEditSaved, taskReceipt })
         },
         restore() {
             if (!saved || conflict) return

@@ -27,11 +27,18 @@ export function replayOperations(current: WorkspaceDocument, operations: Workspa
         (op.changes.recordView !== undefined || op.changes.form !== undefined))) {
         return { issue: { path: ["operations"], reason: "局部展示调整需要保留原展示结构和表单绑定。" } }
     }
+    let description: string | undefined
     let title: string | undefined
     const changes: StructureOperation[] = []
     const positions: number[] = []
     const names = new Map<string, string>()
     for (const [index, operation] of operations.entries()) {
+        if (operation.type === "workspace.describe") {
+            if (description !== undefined && description !== operation.description)
+                return { issue: { path: ["operations", index, "description"], reason: "同一工作台收到冲突的说明。" } }
+            description = operation.description
+            continue
+        }
         if (operation.type === "workspace.rename") {
             if (title !== undefined && title !== operation.title) {
                 return { issue: { path: ["operations", index, "title"], reason: "工作台收到两个不同的标题，请只保留一个标题。" } }
@@ -39,17 +46,14 @@ export function replayOperations(current: WorkspaceDocument, operations: Workspa
             title = operation.title
             continue
         }
-        const op = operation.type === "component.rename" ?
-            { type: "component.update" as const, componentId: operation.componentId, changes: { title: operation.title } } : operation
-        if (op.type === "component.update" && op.changes.title !== undefined) {
-            const previous = names.get(op.componentId)
-            if (previous !== undefined && previous !== op.changes.title) {
-                const field = operation.type === "component.rename" ? ["title"] : ["changes", "title"]
-                return { issue: { path: ["operations", index, ...field], reason: "同一个组件收到两个不同的标题，请只保留一个标题。" } }
+        if (operation.type === "component.update" && operation.changes.title !== undefined) {
+            const previous = names.get(operation.componentId)
+            if (previous !== undefined && previous !== operation.changes.title) {
+                return { issue: { path: ["operations", index, "changes", "title"], reason: "同一个组件收到两个不同的标题，请只保留一个标题。" } }
             }
-            names.set(op.componentId, op.changes.title)
+            names.set(operation.componentId, operation.changes.title)
         }
-        changes.push(op)
+        changes.push(operation)
         positions.push(index)
     }
     const result = applyStructure(current, changes, placement)
@@ -60,6 +64,7 @@ export function replayOperations(current: WorkspaceDocument, operations: Workspa
         return result
     }
     if (title !== undefined) result.document.title = title
+    if (description !== undefined) result.document.description = description
     return { document: result.document, unchanged: isDeepStrictEqual(current, result.document) }
 }
 

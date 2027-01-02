@@ -94,6 +94,12 @@ function matchedLabels(slots: AlignedBucket[], timezone: string) {
     return Array.from(labels, ([key, period]) => ({ key, period }))
 }
 
+export function readCalendar(chart: ChartQueryParams | undefined, now: Date, source: Source) {
+    if (chart?.range && (chart.range.type !== "fixed" || !chart.unit || isClockUnit(chart.unit) || chart.clip || chart.compare)) {
+        return chartCalendar(chart, now, source)
+    }
+}
+
 export function chartCalendar(chart: ChartQueryParams, now: Date, source?: Source): CalendarBounds {
     const resolved = chartWindow(chart, now, source)
     if (!resolved || !chart.range) invalidParams("缺少图表时段。")

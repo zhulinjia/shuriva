@@ -4,7 +4,7 @@ import { TABLE_EXPORT_LIMIT } from "../../shared/schemas/table-export.js"
 import { allowField, policyTable } from "./access-policy.js"
 import type { WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import type { CompiledQuery, Datasource, QueryParameter, QueryResultMode, TableInfo } from "./contracts.js"
-import { probeOutput } from "./contracts.js"
+import { probeOutput, snapshotScan } from "./contracts.js"
 import { compileDataset } from "./sql/select.js"
 import { controlField } from "./field-capabilities.js"
 import { periodBoundary, zonedTimestamp } from "./dialects/sql.js"
@@ -76,14 +76,19 @@ function boundDataset(context: ResolvedQuery, ownerBind?: (value: QueryParameter
     const child = owner ? undefined : related
     const bucket = !owner && query.timeAxis ? query.timeAxis : undefined
     if (!owner && !fixed.length && !point && !bucket && !inspect && !child) return context.dataset
-    const align = bucket && context.alignment?.length ? alignedTimeSql(engine, quote(bucket.field),
+    // Filters, bucket labels and point selections operate on the same physical source columns.
+    const expression = (field: string) => {
+        const index = table.columns.findIndex(c => c.name === field)
+        if (index < 0) invalidParams("查询引用的源字段不可用。")
+        return quote(table[snapshotScan] ? "c" + index : field)
+    }
+    const align = bucket && context.alignment?.length ? alignedTimeSql(engine, expression(bucket.field),
         table.columns.find(column => column.name === bucket.field)?.type ?? invalidParams("时间轴字段不可用。"), context.alignment) : undefined
     const predicate = (bind: (value: QueryParameter) => string) => {
         const condition = boundCondition(context, bind)
         const terms = [...fixed, ...point?.filters ?? []].map(filter => {
             if (access) allowField(policyTable(access, table.name), filter.field)
-            if (!table.columns.some(c => c.name === filter.field)) invalidParams("控件引用的源字段不可用。")
-            return condition(filter, quote(filter.field), table)
+            return condition(filter, expression(filter.field), table)
         })
         if (child) {
             const { keyField, childField } = child.relation
@@ -106,20 +111,20 @@ function boundDataset(context: ResolvedQuery, ownerBind?: (value: QueryParameter
             const { column, range, value } = point
             if (!table.columns.some(c => c.name === column.name)) invalidParams("下钻字段不可用。")
             if (range) {
-                const label = dialect.timeBucket(quote(column.name), range.clock ? "second" : "day")
+                const label = dialect.timeBucket(expression(column.name), range.clock ? "second" : "day")
                 terms.push(`${label} >= ${bind(range.from)} AND ${label} ${range.final ? "<=" : "<"} ${bind(range.until)}`)
             } else {
                 terms.push(ruleSql({ field: column.name, operator: "eq", exact: true, values: [value] }, column,
-                    { dialect, bind, engine, expression: quote }))
+                    { dialect, bind, engine, expression }))
             }
         }
         return terms.join(" AND ")
     }
     if (bucket && access) allowField(policyTable(access, table.name), bucket.field)
-    return compileDataset(query.sql!, tables, engine, relations, dialect.qualifier, access, query.parameters, {
+    return compileDataset(query.sql, tables, engine, relations, dialect.qualifier, access, query.parameters, {
         table: table.name, parentBind: ownerBind,
         ...(fixed.length || point || inspect || child ? { predicate } : {}),
-        ...(bucket && { bucket: { ...bucket, expression: align?.select ?? dialect.timeBucket(quote(bucket.field), context.chart?.unit ?? bucket.unit ?? "day") } }),
+        ...(bucket && { bucket: { ...bucket, expression: align?.select ?? dialect.timeBucket(expression(bucket.field), context.chart?.unit ?? bucket.unit ?? "day") } }),
     })
 }
 
@@ -139,10 +144,19 @@ function readBody(resolved: ResolvedQuery) {
     return { from, parameters, dataset }
 }
 
-function resultOrder({ query, dialect, options }: ResolvedQuery, dataset: ResolvedQuery["dataset"]) {
+function resultOrder({ query, dialect, options, base, engine }: ResolvedQuery, dataset: ResolvedQuery["dataset"]) {
+    // An upstream order can use a different collation. Never reorder just one fetched window.
+    if (dataset.position && base[snapshotScan]?.ordered) return " ORDER BY " + dialect.quote(dataset.position)
     const sorts = options?.sorts ?? (query.orderBy ? [query.orderBy] : dataset.order)
-    const ordering = sorts.map(({ field, direction }) => `${dialect.quote(field)} ${direction.toUpperCase()}`)
-    const tie = query.identity ? [query.identity] : query.fields
+    const snapshot = engine === "file" || base.api || base[snapshotScan]
+    const ordering = sorts.map(({ field, direction }) => {
+        const output = dialect.quote(field)
+        const temporal = snapshot && dataset.origins.get(field) && dataset.table.columns.some(c => c.name === field && c.type === "DATETIME")
+        return `${temporal ? "shuriva_instant(" + output + ")" : output} ${direction.toUpperCase()}`
+    })
+    if (dataset.position) return " ORDER BY " + [...ordering, dialect.quote(dataset.position)].join(", ")
+    // The logical API template omits the private position used to preserve response order.
+    const tie = base.api && dataset.simple ? [] : query.identity ? [query.identity] : query.fields
     for (const name of tie) {
         if (!sorts.some(sort => sort.field === name)) ordering.push(...dialect.tieBreakers(dialect.quote(name)))
     }

@@ -1,3 +1,4 @@
+import { layoutNodes, projectTabs } from "../../shared/workspace-layout.js"
 import { statisticFields } from "../../shared/schemas/workspace-blocks/statistic-labels.js"
 import type { WorkspaceQueryRow } from "../../shared/schemas/workspace-results.js"
 import type { VersionQueryRequest } from "../../shared/schemas/workspace-requests.js"
@@ -71,12 +72,19 @@ export function versionLayout(source: WorkspaceDocument) {
         if (component.type === "chart") sanitizeChart(component)
         if (component.type !== "placeholder" && component.period?.range.type === "fixed") delete component.period
     }
+    if (source.layout && document.layout) projectTabs(source.layout, document.layout, versionLabel)
+    if (document.layout) for (const node of layoutNodes(document.layout)) {
+        if (node.type === "panel") {
+            node.title = versionLabel(node.title)
+            delete node.text
+        }
+    }
     let hasDefaults = false
     const filterCounts = document.queries.map(({ id, filters }) => ({ id, count: filters.length }))
     for (const query of document.queries) {
         query.filters = []
         delete query.parameters
-        if (query.sql) query.sql = "[受保护的查询]"
+        query.sql = "[受保护的查询]"
     }
     sanitizeStatisticLabels(document)
     for (const component of document.components) {
@@ -94,11 +102,6 @@ export function versionLayout(source: WorkspaceDocument) {
             for (const entry of section.fields) if (entry.label) entry.label = versionLabel(entry.label)
         }
         if (component.subview) component.subview.title = versionLabel(component.subview.title)
-        if (component.panel) {
-            component.panel.title = versionLabel(component.panel.title)
-            if (component.panel.tab) component.panel.tab = versionLabel(component.panel.tab)
-            delete component.panel.text
-        }
         if (component.type === "count") delete component.filters
         if (component.type !== "table") continue
         sanitizeTable(component)

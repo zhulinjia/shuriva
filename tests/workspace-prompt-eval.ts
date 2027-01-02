@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url"
 import { parseArgs } from "node:util"
 import { readConfiguration } from "../server/ai/config-store.js"
 import { ConfiguredWorkspaceModel } from "../server/ai/provider.js"
+import { WORKSPACE_SYSTEM_PROMPT, workspaceActions, workspaceGuides } from "../server/ai/prompt.js"
 import type { AiConfig } from "../server/ai/schemas/configuration.js"
 import { WorkspaceAssistant } from "../server/ai/service.js"
 import { selectConfig } from "../server/ai/settings-policy.js"
@@ -82,7 +83,13 @@ function evaluationTarget(directory?: string, serviceId?: string, model?: string
     }
 }
 
-function loadPrompt(variant: string, path: string) {
+function loadPrompt(variant: string, path?: string) {
+    if (path === undefined) {
+        // Use the live tool-dependent projection. An explicit file remains a
+        // complete override, including when comparing two fixed variants.
+        const instructions = JSON.stringify([WORKSPACE_SYSTEM_PROMPT, workspaceGuides, workspaceActions])
+        return { variant, content: undefined, sha256: createHash("sha256").update(instructions).digest("hex"), passed: 0, failed: 0 }
+    }
     let content: string
     try {
         content = readFileSync(path, "utf8").trim()
@@ -191,7 +198,7 @@ async function main() {
     const { values } = parseArgs({
         options: {
             baseline: { type: "string" },
-            candidate: { type: "string", default: fileURLToPath(new URL("../server/ai/prompts/workspace-prompt.md", import.meta.url)) },
+            candidate: { type: "string" },
             model: { type: "string" },
             "config-dir": { type: "string" },
             "service-id": { type: "string" },

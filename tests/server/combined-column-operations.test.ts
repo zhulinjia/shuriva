@@ -29,17 +29,25 @@ const list = {
     ],
 }
 const card = { id: "total", type: "count", queryId: query.id, title: "笔数" }
-const before = workspaceDocumentSchema.parse({ version: 2, title: "订单", queries: [query], components: [list, card] })
+const before = workspaceDocumentSchema.parse({ version: 3, title: "订单", queries: [query], components: [list, card] })
 const columns = [{ field: "state", width: 200 }, { field: "id", label: "编号" }]
 const control = { id: "status", label: "状态", field: "state", valueType: "text", operator: "eq" }
 const recordView = { kind: "cards", titleField: "name" }
-const patch = { type: "table.columns" as const, componentId: list.id, columns }
+const patch = { type: "component.update" as const, componentId: list.id, changes: { columns } }
 const update = (changes: object, componentId = list.id) => ({ type: "component.update", componentId, changes })
 const sources = (filter = true) => new Map([[datasourceId, {
     engine: "sqlite" as const, primaryKeyTables: [],
     tables: [{ name: query.table, columns: query.fields.map(name => ({ name, type: name === "id" ? "INTEGER" : "TEXT" })) }],
     access: { version: 3 as const, tables: [{ name: query.table, columns: query.fields.filter(name => filter || name !== "state").map(readableField) }] },
 }]])
+
+test("component changes have one syntax and report the original position of conflicting titles", () => {
+    for (const type of ["component.rename", "table.columns"]) {
+        const old = { type, componentId: list.id, ...(type === "table.columns" ? { columns } : { title: "新标题" }) }
+        assert.equal(workspaceOperationsSchema.safeParse({ operations: [old] }).success, false)
+    }
+    assert.equal(prepareWorkspaceEdit(before, { operations: [update({ title: "甲" }), update({ title: "乙" })] }), undefined)
+})
 
 test("column edits compose with structural updates and replay exactly, preserving private presentation and hidden fields", () => {
     const changes = { controls: [control], recordView }
@@ -57,7 +65,7 @@ test("column edits compose with structural updates and replay exactly, preservin
         const forged = structuredClone(expected)
         forged.queries[0]!.fields.push("extra")
         assert.equal(matchesEdit(before, forged, edit.target), false)
-        assert.equal(edit.document.version, 2)
+        assert.equal(edit.document.version, 3)
         const edited = edit.document.components[0]!
         assert.equal(edited.type, "table")
         edited.controls![0]!.field = "name"
@@ -67,7 +75,7 @@ test("column edits compose with structural updates and replay exactly, preservin
     assert.deepEqual(before, baseline)
 })
 
-test("single column target survives, private display plans cannot be introduced or replaced in either syntax", () => {
+test("single column target survives, private display plans cannot be introduced or replaced through a column update", () => {
     const single = prepareWorkspaceEdit(before, { operations: [patch] })
     assert.equal(single?.target.type, "structure")
     assert.deepEqual(single?.target.operations, [patch])
@@ -79,15 +87,13 @@ test("single column target survives, private display plans cannot be introduced 
     assert.equal(matchesEdit(before, forged, single.target), false)
     for (const extra of [{ displayPlan }, { style: "color:red" }, { transforms: [] }]) {
         const injected = [{ field: "name", width: 220, ...extra }]
-        for (const operation of [{ ...patch, columns: injected }, update({ columns: injected })]) {
-            assert.equal(workspaceOperationsSchema.safeParse({ operations: [update({ recordView }), operation] }).success, false)
-        }
+        assert.equal(workspaceOperationsSchema.safeParse({ operations: [update({ recordView }), update({ columns: injected })] }).success, false)
     }
 })
 
 test("appending a field requires an explicit replacement of the SQL projection", () => {
     const standalone = workspaceDocumentSchema.parse({ ...before, components: [list] })
-    const append = { ...patch, columns: [{ field: "extra", width: 200 }], appendFields: ["extra"] }
+    const append = { ...patch, changes: { columns: [{ field: "extra", width: 200 }], appendFields: ["extra"] } }
     const combined = [append, update({ recordView })]
     assert.equal(prepareWorkspaceEdit(standalone, { operations: [append] }), undefined)
     const replacement = { ...query, fields: [...query.fields, "extra"], sql: "SELECT id, state, name, extra FROM orders" }
@@ -106,8 +112,8 @@ test("appending a field requires an explicit replacement of the SQL projection",
 test("mixed edits stay on projected table fields and cannot hide the final visible column", () => {
     const missing = [{ field: "extra", label: "扩展列" }]
     for (const invalid of [
-        { ...patch, columns: missing }, update({ columns: missing }), update({ columns }, card.id),
-        update({ controls: [control] }, card.id), { ...patch, columns: [columns[0], columns[0]] },
+        update({ columns: missing }), update({ columns }, card.id),
+        update({ controls: [control] }, card.id), update({ columns: [columns[0], columns[0]] }),
     ]) assert.equal(prepareWorkspaceEdit(before, { operations: [update({ recordView }), invalid] }), undefined)
     const hidden = update({ columns: [{ field: "name", hidden: true }, { field: "state", hidden: true }] })
     const draft = prepareWorkspaceEdit(before, { operations: [patch, hidden] })

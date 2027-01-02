@@ -91,16 +91,16 @@ test("a batch of binding errors never expands the correction list beyond the dia
 })
 
 test("an unresolved binding remains the primary diagnosis if the model keeps reading capability help", async () => {
-    const trial = scriptedReads(sourceId, [inspect, proposal("state"), capabilities, capabilities, capabilities])
+    const trial = scriptedReads(sourceId, [inspect, proposal("state"), capabilities, capabilities, capabilities, capabilities])
     const blocks = await trial.run(instruction)
     const notice = blocks.at(-1)
     assert.ok(notice?.kind === "question" && notice.blocked === "repeat_read")
     assert.match(notice.text, /第 2 个筛选框.*字段.*未生成预览/)
     assert.doesNotMatch(notice.text, /反复核对|选一项操作|原筛选条件|order_status/)
     assert.equal(trial.prepared.length, 0)
-    assert.partialDeepStrictEqual(trial.requests.at(-2), { progress: { repeatWouldStop: true } })
+    assert.partialDeepStrictEqual(trial.requests.at(-2), { progress: { repeatRisk: true } })
     assert.partialDeepStrictEqual(trial.requests.at(-1), { purpose: "explain_failure", stopped: "repeat_read",
-        failedCheck: { code: "control_field" }, readSummary: { executed: 2, cached: 2 } })
+        failedCheck: { code: "control_field" }, readSummary: { executed: 2, cached: 3 } })
 })
 
 test("the model may explain a failure with checked evidence, optionally ask a question, and cannot attach a success claim", async () => {
@@ -124,6 +124,6 @@ test("a preflight explanation is not a delivery and an invented reference cannot
     const trial = scriptedReads(sourceId, [inspect, preflight, { kind: "finish", blocks: [{ ...explanation, refs: ["r99"] }] }, finish])
     const blocks = await trial.run(instruction)
     assert.partialDeepStrictEqual(trial.requests.at(-1), { validation: [{ code: "invalid_reference", path: ["blocks", 0, "refs", 0] }] })
-    assert.partialDeepStrictEqual(blocks, [{ kind: "text", refs: ["r2"], blocked: "missing_step", modelText: true }])
+    assert.partialDeepStrictEqual(blocks, [{ kind: "text", refs: ["r2"], modelText: true,systemFacts:"只读查询已通过预检，未执行查询或保存工作台。" }])
     assert.equal(trial.prepared.length, 1)
 })

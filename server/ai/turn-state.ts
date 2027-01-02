@@ -1,7 +1,5 @@
 import type { WorkspaceRecovery } from "./workspace-recovery.js"
 import type { Delivery } from "./schemas/delivery.js"
-import type { DeliveryTarget } from "./schemas/delivery-target.js"
-import type { DeliveryFact } from "./delivery-facts.js"
 import type { Checkpoint } from "./task-delivery.js"
 import type { TaskProgress } from "../../shared/schemas/task-progress.js"
 import type { AssistantError } from "../../shared/schemas/assistant-turn.js"
@@ -13,7 +11,6 @@ import type { AssistantEvidence } from "./evidence.js"
 import type { GenerationScope } from "./generation-sources.js"
 import type { TurnBudget } from "./model-budget.js"
 import type { TurnFailures } from "./turn-failures.js"
-import type { EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
 import type { ModelStep } from "./schemas/model-output.js"
 import type { WorkspaceToolEvent } from "./tools/types.js"
 import type { TransformPlan } from "./transform-plan.js"
@@ -23,9 +20,12 @@ import type { ProposalStore } from "./proposal-store.js"
 import type { TurnResults } from "./turn-results.js"
 import type { WorkspaceModel } from "./workspace-model.js"
 import type { WorkspaceTools } from "./workspace-tools.js"
+import type { WorkingMemory } from "./working-memory.js"
+import type { CorrectionMemory } from "./correction-memory.js"
 
 export type TurnUsage = { requests: number; bytes: number; repair: "none" | "attempted" | "accepted"; readDecisions?: ReadDecision[] }
 export type TurnOptions = {
+    journal?: import("./execution-journal.js").ExecutionJournal
     onFeedback?(feedback: NonNullable<import("../../shared/schemas/assistant-turn.js").AssistantResponse["feedback"]>): void
     onActivity?(activity: import("../../shared/schemas/assistant-activity.js").AssistantActivity[]): void
     onTranscript?(history: import("../../shared/schemas/assistant-turn.js").AssistantResponse["transcript"]): void
@@ -45,12 +45,13 @@ export type TurnOptions = {
 }
 
 export type Turn = {
+    workingMemory?: WorkingMemory
     model: WorkspaceModel
     tools: WorkspaceTools
     context: {
         inspectionTargets?: FieldInspections["directory"]; instruction: string; surface: "create" | "edit"; dialogue?: { query?: unknown }[]
         taskProgress?: { items: Partial<TaskProgress["items"][number]>[] }
-        taskProgressNeedsReview?: boolean
+        taskConstraints?: { allOrNothing: true; goal: "create" | "edit" }
     }
     // The prompt may contain an index only. Validation uses the full projection for this scope.
     resumed?:import("../../shared/schemas/workspace-memory.js").SavedTask
@@ -67,20 +68,13 @@ export type Turn = {
     budget: TurnBudget
     recovery?: WorkspaceRecovery
     delivery?: Delivery
-    targets?: DeliveryTarget[]
-    targetCoverage?: Map<string, { controls: number; specific: boolean }>
-    singleEffectReview?: Candidates["accepted"]
-    reviewedDraft?: Candidates["accepted"]
-    reviewedEffects?: { fact: DeliveryFact; local?: string }[]
-    reviewRevision?: number
-    review?: { instruction: Pick<TaskProgress["items"][number], "id" | "reason" | "suggestion">[] }
+    pendingTransforms?: import("./schemas/pending-transforms.js").PendingTransforms
     checkpoint?: Checkpoint
     taskProgress?: TaskProgress
     publicTaskProgress?: TaskProgress
     privateContext?: true
     isolatedStep?: "script" | "inspection"
     lastSpecialist?: "script" | "inspection"
-    privateReviewBlocked?: true
     privateTask?: "script" | "labels"
     modelInterruption?: string
     preflight?: "select" | "mutation"
@@ -92,19 +86,22 @@ export type Turn = {
     check(): void
 }
 
-export type WorkspaceStage = { groups: string[][]; index: number; from?: string; continuing?: string[] }
-export type Call = Extract<ModelStep, { kind: "call" }> & { stage?: WorkspaceStage }
+export type WorkspaceStage = { index: number; from?: string }
+export type Call = Extract<ModelStep, { kind: "call" }> & { stage?: WorkspaceStage; edits?: import("../workspaces/editing/schemas/edit-commands.js").ConcreteEdits }
 
 // Scoped to a single run. Queued metadata and repairs share the original budgets and evidence.
 export type Progress = {
     readonly reads: TurnReads
     readonly results: TurnResults
     readonly onlySource?: string
-    editPlan?: EditPlan
-    invalidPlan?: string
+    rejectedOperation?: string
     pending: ModelStep[]
     readonly proposals: ProposalStore
+    readonly corrections: CorrectionMemory
+    inspection?: { revision: number }
+    workspaceCheck?: import("./workspace-check.js").WorkspaceCheck
     batchIndex?: Map<Call, number>
+    batchChecks?: Call[]
     sql: SqlChecks
     decision?: unknown
 }

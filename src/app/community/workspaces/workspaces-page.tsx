@@ -81,7 +81,7 @@ export function LiveWorkspacesPage({
         })
     }, [client, generated, hasHistory])
     const location = useLocation()
-    const [draftId, setDraftId] = useState(() => inputs.readCreation(location.state?.request).draftId ?? createClientId())
+    const [draftId, setDraftId] = useState(() => inputs.readCreation(location.key, location.state?.request).draftId ?? createClientId())
     function restart() { setDraftId(createClientId()) }
     if (!selected) return <WorkspaceCatalog onCreate={() => onSelect("new")} onOpen={onSelect} onPendingChange={onPendingChange} />
     if (selected === "new" && !generated)

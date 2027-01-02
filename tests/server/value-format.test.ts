@@ -7,7 +7,7 @@ import { historyEntrySchema } from "../../server/workspaces/schemas/history.js"
 import { storedWorkspaceDocumentSchema } from "../../shared/schemas/workspace-response.js"
 
 const doc = workspaceDocumentSchema.parse({
-    version: 2, title: "统计",
+    version: 3, title: "统计",
     queries: [{
         id: "q",
         datasourceId: randomUUID(),

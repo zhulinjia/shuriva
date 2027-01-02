@@ -9,7 +9,10 @@ import type { DatasourceSchema } from "../../shared/schemas/datasource-metadata.
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import type { TaskProgress } from "../../shared/schemas/task-progress.js"
 import { allowsPatch, planningCapabilities, recordEntryVisibility } from "../../shared/schemas/workspace-blocks/capabilities.js"
-import { assertClarification, assertDraft, assistantInput, finishDraft, fixturePrepareRead, fixtureSchema, scriptedDraft, scriptedTurn, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import {
+    assertClarification, assertDraft, assistantInput, fixturePrepareRead, fixtureSchema, scriptedDraft, scriptedTurn,
+    toolCall, turnOptions, unavailableExplanation,
+} from "../fixtures/assistant-input.js"
 import { documentFor } from "./fixture.js"
 
 const id = randomUUID()
@@ -47,51 +50,38 @@ function page(updateEntry?: string) {
 }
 const selected = { instruction: "切换所选表的行编辑按钮", datasourceIds: [id], targetComponentId: "table" }
 
-test("selected row-edit shortcut reviews the verified entry and a missing second task without leaking form bindings", async () => {
+test("a selected row-edit shortcut changes only the requested switch with no extra model request", async () => {
     const current = page("toolbar")
     let report: TaskProgress | undefined
     let calls = 0
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit() {
-            return toolCall("plan_workspace", { delivery: { goal: "edit", review: true, requirements: [
-                { requirement: "增加逐行编辑" }, { requirement: "增加独立入口" },
-            ] },
-                targets: [{ taskId: "t1", kind: "rowEdit", componentId: "table" }],
-                actions: [{ kind: "rowEdit", targetId: "table", enabled: true }] })
-        },
         async request(context) {
             calls++
             assert.doesNotMatch(JSON.stringify(context), /private-field-label|private-sibling|"form"|updateEntry/)
-            const { expected } = context as { expected: { possibleRefs: string[] }[] }
-            assert.equal(expected[0]?.possibleRefs.length, 1)
-            assert.deepEqual(expected[1]?.possibleRefs, [])
-            return toolCall("review_delivery", { decision: "deliver", items: [
-                { taskId: "t1", status: "completed", refs: expected[0]?.possibleRefs },
-                { taskId: "t2", status: "blocked", reason: "超出选中范围", suggestion: "请取消选中再配置" },
-            ] })
+            return toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: "table", changes: { rowEdit: true } }] })
         },
     }))
     const blocks = await assistant.turn(assistantInput({ ...selected, current }), { ...turnOptions, onFeedback(f) { report = f.taskProgress } })
     assert.deepEqual(assertDraft(blocks), page("both"))
     assert.equal(calls, 1)
-    assert.deepEqual(report?.items.map(i => i.status), ["completed", "blocked"])
+    assert.equal(report, undefined)
 })
 
 test("selected row editing projects just a toggle and restores the original binding unchanged", async () => {
     const toggle = (current: WorkspaceDocument, enabled: boolean, more: object[] = []) => {
         const assistant = new WorkspaceAssistant(source, () => ({
-            async planEdit(context) {
+            async request(context, options) {
+                if (options.finishMode === "explanation") return unavailableExplanation(context, options)
                 const plan = context as { capabilities: { table: string[] }; componentScope: { rowEdit?: boolean } }
                 const table = current.components[0]
                 assert.ok(table?.type === "table")
                 const mode = table.form?.updateEntry
                 const expected = mode === "toolbar" || mode === "both" ? mode === "both" : undefined
                 assert.equal(plan.componentScope.rowEdit, expected)
-                assert.equal(plan.capabilities.table.includes("rowEdit"), expected !== undefined)
+                assert.equal(plan.capabilities.table.includes("changes.rowEdit"), expected !== undefined)
                 assert.doesNotMatch(JSON.stringify(context), /private-field-label|private-sibling|"form"|updateEntry/)
-                return toolCall("plan_workspace", { actions: [{ kind: "rowEdit", targetId: "table", enabled }, ...more] })
+                return toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: "table", changes: { rowEdit: enabled } }, ...more] })
             },
-            async request() { throw Error("The scoped toggle must complete locally") },
         }))
         return assistant.turn(assistantInput({ ...selected, current }), turnOptions)
     }
@@ -103,7 +93,7 @@ test("selected row editing projects just a toggle and restores the original bind
     assert.equal((await toggle(draft, true))[0]?.kind, "text")
     assertClarification(await toggle(page("row"), false))
     assertClarification(await toggle(page(), true))
-    assertClarification(await toggle(original, true, [{ kind: "rename", targetId: "table", title: "Other" }]))
+    assertClarification(await toggle(original, true, [{ type: "component.update", componentId: "table", changes: { title: "Other" } }]))
 })
 
 test("a direct targeted proposal cannot supply, clear or expand the protected form", async () => {
@@ -173,71 +163,21 @@ test("workspace edits can add or remove a single-row form and cannot omit the up
     assert.deepEqual(edited, page("row"))
 })
 
-test("declared single-entry completions require the actual button on each cited component, even without model review", async () => {
-    const requirement = "Add edit button"
-    const delivery = { goal: "edit", requirements: [{ requirement }] }
-    async function run(add: boolean, componentIds: string[], atFinish = false) {
-        const taskProgress = { items: [{ id: "t1", requirement, status: "completed", componentIds }] }
-        const operation = add
-            ? { type: "component.update", componentId: "table", changes: { form: { ...form, updateEntry: "row" } } }
-            : { type: "component.rename", componentId: "table", title: "Edited" }
-        let report: TaskProgress | undefined
-        let calls = 0
-        const assistant = new WorkspaceAssistant(source, () => ({
-            async request(context) {
-                assert.notEqual((context as { purpose?: string }).purpose, "review_delivery")
-                if (++calls === 1) return toolCall("describe_workspace", { delivery })
-                if (calls === 2) return toolCall("propose_workspace", {
-                    targets: [{ taskId: "t1", kind: "rowEdit", componentId: "table" }],
-                    mode: "operations", candidate: { operations: [operation] }, ...(atFinish ? { followUp: true } : { taskProgress }),
-                })
-                return { ...finishDraft("r2"), ...(atFinish && { taskProgress }) }
-            },
-        }))
-        await assistant.turn(assistantInput({ instruction: requirement, current: page(), datasourceIds: [id] }),
-            { ...turnOptions, onFeedback(value) { report = value.taskProgress } })
-        return report?.items[0]
-    }
-    for (const atFinish of [false, true]) {
-        assert.notEqual((await run(false, ["table"], atFinish))?.status, "completed")
-        assert.notEqual((await run(true, ["sibling"], atFinish))?.status, "completed")
-        assert.notEqual((await run(true, ["table", "sibling"], atFinish))?.status, "completed")
-        const done = await run(true, ["table"], atFinish)
-        assert.equal(done?.status, "completed")
-        assert.deepEqual(done.evidence, [{ componentId: "table", kind: "rowEdit" }])
-    }
-})
-
 test("a combined edit adds an independent button first and proves the two actual entries without exposing form data", async () => {
     const current = page()
-    const delivery = { goal: "edit", review: true, requirements: [
-        { requirement: "增加行编辑" }, { requirement: "顶部新增按钮" },
-    ] }
     const operations = [
         { type: "component.update", componentId: "table", changes: { form: { ...form, operations: ["update"], updateEntry: "row" } } },
         { type: "query.add", query: { id: "new-query", datasourceId: id, sql: template.queries[0]!.sql } },
         { type: "component.add", beforeId: "table", component: { id: "create", type: "table", title: "新增记录", queryId: "new-query",
             form: { keyField: "id", operations: ["insert"], fields, standalone: "button" } } },
     ]
-    let reviews = 0
     let report: TaskProgress | undefined
     const assistant = new WorkspaceAssistant(source, () => ({
         async request(context) {
-            const prompt = context as { purpose?: string; facts: { componentId: string; kind: string; ref: string }[]; results: unknown[] }
-            if (prompt.purpose === "review_delivery") {
-                assert.doesNotMatch(JSON.stringify(prompt.facts), /private-field-label|SELECT|keyField|toolbarEdit/)
-                assert.ok(!prompt.facts.some(f => f.kind === "column" && f.componentId === "create"))
-                const refs = (kind: string) => [prompt.facts.find(f => f.kind === kind)!.ref]
-                return toolCall("review_delivery", { decision: "deliver", items: [
-                    { taskId: "t1", status: "completed", refs: refs(reviews++ ? "rowEdit" : "component") },
-                    ...(reviews === 1 ? [{ taskId: "t2", status: "completed", refs: refs("insertButton") }] : []),
-                ] })
-            }
-            if (!prompt.results.length) return toolCall("describe_dataset", { sourceId: id, tableName: "records", delivery })
-            return toolCall("propose_workspace", { mode: "operations", targets: [
-                { taskId: "t1", kind: "rowEdit", componentId: "table" },
-                { taskId: "t2", kind: "insertButton", componentId: "create" },
-            ], candidate: { operations } })
+            const prompt = context as { results: unknown[] }
+            assert.doesNotMatch(JSON.stringify(context), /private-field-label/)
+            if (!prompt.results.length) return toolCall("describe_dataset", { sourceId: id, tableName: "records" })
+            return toolCall("propose_workspace", { operations })
         },
     }))
     const blocks = await assistant.turn(assistantInput({ instruction: "增加行编辑和顶部新增按钮", current, datasourceIds: [id] }),
@@ -245,10 +185,9 @@ test("a combined edit adds an independent button first and proves the two actual
     const draft = assertDraft(blocks)
     assert.equal(draft.components[0]?.id, "create")
     assert.equal(draft.queries.length, 2)
-    assert.equal(reviews, 2)
-    assert.deepEqual(report?.items.map(i => i.evidence?.[0]), [
-        { componentId: "table", kind: "rowEdit" }, { componentId: "create", kind: "insertButton" },
-    ])
+    assert.equal(report, undefined)
+    assert.partialDeepStrictEqual(draft.components[0], { form: { standalone: "button", operations: ["insert"] } })
+    assert.partialDeepStrictEqual(draft.components[1], { form: { updateEntry: "row", operations: ["update"] } })
 })
 
 test("standalone form and button proposals validate only with an independent insert binding", async () => {
@@ -260,7 +199,7 @@ test("standalone form and button proposals validate only with an independent ins
         const { id: queryId, datasourceId, sql, limit } = document.queries[0]!
         const proposal = { ...document, queries: [{ id: queryId, datasourceId, sql, limit }] }
         const actions = planningCapabilities(document.components, document)
-        assert.deepEqual(actions.table, ["panel", "rename", "move", "resize", "remove", "form"])
+        assert.deepEqual(actions.table, ["rename", "move", "resize", "remove", "form"])
         assert.ok(!allowsPatch(document.components[0]!, { columns: [] }))
         const target = projectTarget(document, "table")
         assert.equal(target.context.standalone, standalone)

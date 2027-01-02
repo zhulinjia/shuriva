@@ -1,8 +1,9 @@
 import { isDeepStrictEqual } from "node:util"
 import type { Period, TimeRange } from "../../shared/schemas/time-range.js"
 import type { ChartTime } from "../../shared/schemas/workspace-blocks/chart.js"
+import { chartFieldLabels } from "../../shared/schemas/workspace-blocks/statistic-labels.js"
 import type { WorkspaceDocument, WorkspaceQuery } from "../../shared/schemas/workspace.js"
-import type { EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
+import type { ConcreteEdits } from "../workspaces/editing/schemas/edit-commands.js"
 import type { Proposal } from "./schemas/workspace-tool-input.js"
 import { privateDates, containsPrivateDate } from "./time-evidence.js"
 
@@ -64,7 +65,7 @@ function restoreCaptions(node: unknown, previous: unknown, dates: Set<string>) {
 
 // A projected marker alone is never executable. Resolve it only for a
 // planned copy or view. The restored bounds remain tied to the source binding.
-export function restoreViewRanges(current: WorkspaceDocument, candidate: Proposal["candidate"], plan: EditPlan) {
+export function restoreViewRanges(current: WorkspaceDocument, candidate: Proposal["candidate"], plan: ConcreteEdits) {
     const views = plan.actions.filter(a => a.kind === "copy" || a.kind === "addView")
     if (!views.length || !Array.isArray(candidate.operations)) return candidate
     const operations: unknown[] = candidate.operations
@@ -74,8 +75,8 @@ export function restoreViewRanges(current: WorkspaceDocument, candidate: Proposa
         const item = op.component
         if (item.type !== "chart") return op
         const sources = current.components.filter(c => views.some(view => {
-            if (view.targetId !== c.id) return false
-            if (c.type === "table") return view.kind === "addView" && item.chartType === view.chartType && views.length === 1
+            if (view.targetId !== c.id || view.outputId && view.outputId !== item.id) return false
+            if (c.type === "table") return view.kind === "addView" && item.chartType === view.chartType && (!!view.outputId || views.length === 1)
             return c.type === "chart" && c.queryId === item.queryId && !local.has(item.queryId) &&
                 c.xField === item.xField && c.yField === item.yField && (view.kind === "copy" ? c.chartType : view.chartType) === item.chartType
         }))
@@ -83,11 +84,19 @@ export function restoreViewRanges(current: WorkspaceDocument, candidate: Proposa
         if (sources.length !== 1 || !source || source.type === "placeholder") return op
         const range = source.period?.range ?? (source.type === "chart" && source.time?.range)
         if (!range || range.type !== "fixed") return op
+        function retainedLabels() {
+            if (source?.type !== "chart" || !Array.isArray(item.fieldLabels) || !Array.isArray(item.series)) return
+            const fields = item.series.map(s => object(s) && s.field)
+            if (!isDeepStrictEqual(fields, source.series?.map(s => s.field))) return
+            const fieldLabels = structuredClone(item.fieldLabels)
+            restoreCaptions(fieldLabels, chartFieldLabels(source), privateDates(current))
+            return { fieldLabels }
+        }
         if (source.period && isDeepStrictEqual(item.period, publicPeriod(source.period))) {
-            return { ...op, component: { ...item, period: source.period } }
+            return { ...op, component: { ...item, ...retainedLabels(), period: source.period } }
         }
         if (object(item.time) && isDeepStrictEqual(item.time.range, publicRange(range))) {
-            return { ...op, component: { ...item, time: { ...item.time, range } } }
+            return { ...op, component: { ...item, ...retainedLabels(), time: { ...item.time, range } } }
         }
         return op
     }) }
@@ -123,7 +132,13 @@ export function restoreProjectedTime(current: WorkspaceDocument, candidate: Prop
     // Keep the complete query array outside the caption restoration pass.
     const { queries: _queries, ...surface } = candidate
     const replacement = dates.size ? structuredClone(surface) : surface
-    if (dates.size) restoreCaptions(replacement, current, dates)
+    // Layout nodes use their own identity and per-panel tab mapping.
+    if (dates.size) {
+        const { layout: _layout, ...captionsOnly } = replacement
+        const components = current.components.map(c => c.type === "chart" ? { ...c, fieldLabels: chartFieldLabels(c) } : c)
+        restoreCaptions(captionsOnly, { ...current, components }, dates)
+        Object.assign(replacement, captionsOnly)
+    }
     const components = (replacement.components as unknown[]).map(raw => restoreTime(raw, current, queries))
     return { ...candidate, ...replacement, components }
 }

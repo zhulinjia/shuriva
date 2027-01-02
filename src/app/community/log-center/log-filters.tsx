@@ -5,18 +5,13 @@ import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
-import { modelLabel, resultLabel } from "./log-labels"
+import { localDate, modelLabel, resultLabel } from "./log-labels"
 import { eventResults, kindLabels } from "./event-labels"
 
 type FilterProps = {
     filter: LogFilter
     models: LogPage["models"]
     apply(filter: LogFilter): void
-}
-
-function localDate(time?: number) {
-    if (time === undefined) return ""
-    return new Date(time - new Date(time).getTimezoneOffset() * 60000).toISOString().slice(0, 16)
 }
 
 function AdvancedFilters({ models, filter, apply }: FilterProps) {

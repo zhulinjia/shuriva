@@ -31,7 +31,7 @@ test("an unknown or omitted metric output yields feedback, never a guessed bindi
 })
 
 test("an explicit replan can rebind a rejected metric without changing either aggregate",async () => {
-    const task = scriptedReads(id,[inspect,read("private_key"),toolCall("replan",{}),read("entries")])
+    const task = scriptedReads(id,[inspect,read("private_key"),read("entries")])
     const doc = assertDraft(await task.run())
     assert.equal(doc.queries[0]?.sql,sql)
     assert.partialDeepStrictEqual(doc.components[0],metric("entries"))

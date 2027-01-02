@@ -1,5 +1,4 @@
-import { registerSqliteCalendar } from "./sqlite-calendar.js"
-import { readResultRows } from "../result-rows.js"
+import { executeStatement, prepareStatement } from "./sqlite-statement.js"
 import { ServiceError } from "../../errors.js"
 import Database from "better-sqlite3"
 import { receiveJob, finishJob } from "../sqlite-ipc.js"
@@ -134,24 +133,11 @@ function readForeignKeys(db: Database.Database, schema: SchemaRead) {
 
 try {
     const db = new Database(job.path, { readonly: true, fileMustExist: true, timeout: 5000 })
-    let result: SchemaRead | ReturnType<typeof readResultRows> | PreparedRead
+    let result: SchemaRead | ReturnType<typeof executeStatement> | PreparedRead
     try {
         if (job.operation === "schema") result = readSchema(db, job.detailed)
-        else if (job.operation === "prepare") {
-            registerSqliteCalendar(db)
-            const statement = db.prepare(job.sql)
-            if (!statement.readonly || !statement.reader) throw new ServiceError("invalid_input", "查询必须返回只读结果。", "sql_invalid")
-            try { statement.bind(...job.parameters) }
-            catch { throw new ServiceError("invalid_input", "请核对占位符数量和参数类型。", "sql_invalid") }
-            result = {
-                columns: statement.columns().map(({ name, type }) => ({ name, type: type ?? undefined })),
-                parameterCount: job.parameters.length,
-            }
-        } else {
-            registerSqliteCalendar(db)
-            const rows = db.prepare(job.sql).safeIntegers().iterate(...job.parameters) as Iterable<Record<string, unknown>>
-            result = readResultRows(rows, job.resultBudget)
-        }
+        else if (job.operation === "prepare") result = prepareStatement(db, job)
+        else result = executeStatement(db, job)
     } finally {
         db.close()
     }

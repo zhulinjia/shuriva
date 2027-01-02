@@ -3,10 +3,7 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { checkDraft } from "../../server/ai/draft-validation.js"
-import { preflightEdit } from "../../server/workspaces/editing/edit-preflight.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
-import { compileComposition } from "../../server/workspaces/editing/presentation-plan.js"
-import { editPlanSchema, type EditPlan } from "../../server/workspaces/editing/schemas/edit-plan.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { redactFilters } from "../../server/ai/workspace-filter-values.js"
 import { validateWorkspaceBindings } from "../../server/workspaces/runtime-validation.js"
@@ -35,7 +32,7 @@ const chart = {
     chartType: "bar", xField: "region", yField: "total",
 }
 const original = workspaceDocumentSchema.parse({
-    version: 2, title: "订单", queries: [rows, grouped], components: [
+    version: 3, title: "订单", queries: [rows, grouped], components: [
         chart,
         { id: "table", type: "table", title: "订单列表", queryId: rows.id },
         { id: "count", type: "count", title: "订单数", queryId: rows.id },
@@ -45,19 +42,19 @@ const original = workspaceDocumentSchema.parse({
 })
 const region = { field: "region", label: "地区", operator: "eq", valueType: "text" } as const
 const pageFilters = { pageFilters: [{ ...region, id: "pageRegion" }] }
-const panel = { panel: { id: "ordersPanel", title: "订单信息", mode: "group" } }
+const heading = { title: "订单信息" }
 const kpi = { kpi: { target: 100 } }
-type Aspect = Extract<EditPlan["actions"][number], { kind: "update" }>["aspect"]
+type Aspect = string
 const matrix: Record<string, Partial<Record<Aspect, object>>> = {
     table: {
-        pageFilters, presentation: panel,
+        pageFilters, presentation: heading,
         recordView: { recordView: { kind: "cards", titleField: "region" } },
         form: { form: { keyField: "id", operations: ["update"], updateEntry: "toolbar", fields: [{ field: "region" }] } },
         controls: { controls: [{ ...region, id: "localRegion" }] },
         columns: { columns: [{ field: "amount", label: "金额" }] },
     },
     chart: {
-        pageFilters, presentation: panel,
+        pageFilters, presentation: heading,
         appearance: { appearance: { labels: true } }, analysis: { analysis: { summary: true } },
         series: { series: [{ field: "orders" }] },
     },
@@ -76,9 +73,9 @@ function candidate(id: string, changes: object) {
     }
 }
 
-function replay(before: typeof original, plan: EditPlan, operations: object[], expected: typeof original) {
+function replay(before: typeof original, operations: object[], expected: typeof original) {
     const protectedDraft = redactFilters(before)
-    const edit = prepareWorkspaceEdit(protectedDraft.current, { operations }, false, plan)
+    const edit = prepareWorkspaceEdit(protectedDraft.current, { operations })
     assert.ok(edit, "Unable to compile " + JSON.stringify(operations))
     const checked = checkDraft(edit.document, protectedDraft, sources, {},
         undefined, edit.target)
@@ -96,10 +93,8 @@ for (const [targetId, changes] of Object.entries(matrix)) {
     for (const [index, first] of aspects.entries()) {
         const single = candidate(targetId, changes[first]!)
         test(`${targetId} supports ${first} alone`, () => {
-            const plan = editPlanSchema.parse({ actions: [{ kind: "update", targetId, aspect: first }] })
             const result = workspaceDocumentSchema.parse(single)
-            assert.equal(preflightEdit(original, plan), undefined)
-            const target = replay(original, plan, [patch(targetId, changes[first]!)], result)
+            const target = replay(original, [patch(targetId, changes[first]!)], result)
             assert.ok(matchesEdit(original, result, target))
             assert.ok(!matchesEdit(original, original, target))
         })
@@ -115,15 +110,16 @@ for (const [targetId, changes] of Object.entries(matrix)) {
             }
             test(`${targetId} supports ${first} and ${second} in either order, only as requested`, () => {
                 const result = workspaceDocumentSchema.parse(candidate(targetId, pair))
-                const extra = workspaceDocumentSchema.parse(candidate(targetId, { ...pair, layout: { width: "half" } }))
+                const extra = workspaceDocumentSchema.parse({ ...candidate(targetId, pair), layout: {
+                    type: "container", id: "root", direction: "horizontal",
+                    children: original.components.map(c => ({ type: "component", componentId: c.id, weight: c.id === targetId ? 2 : 1 })),
+                } })
                 // Presentation already permits chart appearance. Probe a separate setting.
                 const unplanned = aspects.find(aspect => aspect !== first && aspect !== second &&
                     !(aspect === "appearance" && [first, second].includes("presentation")))
                 for (const order of [[first, second], [second, first]]) {
-                    const plan = editPlanSchema.parse({ actions: order.map(aspect => ({ kind: "update", targetId, aspect })) })
-                    assert.equal(preflightEdit(original, plan), undefined)
-                    replay(original, plan, order.map(aspect => patch(targetId, changes[aspect]!)), result)
-                    const target = replay(original, plan, [patch(targetId, pair)], result)
+                    replay(original, order.map(aspect => patch(targetId, changes[aspect]!)), result)
+                    const target = replay(original, [patch(targetId, pair)], result)
                     assert.ok(matchesEdit(original, result, target))
                     assert.ok(!matchesEdit(original, extra, target), "unplanned resize")
                     if (unplanned) {
@@ -149,9 +145,7 @@ test("switching the original bar to a line and adding a separate pie are indepen
     const result = workspaceDocumentSchema.parse({ ...original, components: [line, pie, ...rest] })
     validateWorkspaceBindings(result, sources)
     for (const actions of [[change, add], [add, change]]) {
-        const plan = editPlanSchema.parse({ actions })
-        assert.equal(preflightEdit(original, plan), undefined)
-        const target = replay(original, plan, actions.map(action => action.kind === "changeView"
+        const target = replay(original, actions.map(action => action.kind === "changeView"
             ? patch(chart.id, { chartType: action.chartType })
             : { type: "component.add", component: pie, beforeId: "table" }), result)
         assert.ok(matchesEdit(original, result, target))
@@ -168,9 +162,7 @@ test("an explicit page filter can accompany a view change without authorizing un
     const result = workspaceDocumentSchema.parse(candidate(chart.id, next))
     validateWorkspaceBindings(result, sources)
     for (const actions of [[change, filters], [filters, change]]) {
-        const plan = editPlanSchema.parse({ actions })
-        assert.equal(preflightEdit(original, plan), undefined)
-        const target = replay(original, plan, actions.map(action => patch(chart.id, action.kind === "changeView"
+        const target = replay(original, actions.map(action => patch(chart.id, action.kind === "changeView"
             ? { chartType: change.chartType } : pageFilters)), result)
         assert.ok(matchesEdit(original, result, target))
         const extra = workspaceDocumentSchema.parse(candidate(chart.id, { ...next, yField: "orders" }))
@@ -179,13 +171,9 @@ test("an explicit page filter can accompany a view change without authorizing un
 })
 
 test("an identical card title does not block a valid filter change", () => {
-    const plan = editPlanSchema.parse({ actions: [
-        { kind: "update", targetId: "count", aspect: "presentation" },
-        { kind: "update", targetId: "count", aspect: "pageFilters" },
-    ] })
     const partial = workspaceDocumentSchema.parse(candidate("count", pageFilters))
     const card = original.components.find(c => c.id === "count")!
-    replay(original, plan, [
+    replay(original, [
         { type: "component.update", componentId: card.id, changes: { title: card.title, ...pageFilters } },
     ], partial)
 })
@@ -197,15 +185,11 @@ test("a shared filter already present on the table need not be repeated when add
     })
     validateWorkspaceBindings(before, sources)
     validateWorkspaceBindings(result, sources)
-    const plan = editPlanSchema.parse({
-        actions: ["table", "count"].map(targetId => ({ kind: "update", targetId, aspect: "pageFilters" })),
-    })
     const table = { type: "component.update", componentId: "table", changes: pageFilters } as const
     const card = { type: "component.update", componentId: "count", changes: pageFilters } as const
-    assert.equal(preflightEdit(before, plan), undefined)
-    replay(before, plan, [table, card], result)
-    replay(before, plan, [card, table], result)
-    const target = replay(before, plan, [card], result)
+    replay(before, [table, card], result)
+    replay(before, [card, table], result)
+    const target = replay(before, [card], result)
     assert.ok(matchesEdit(before, result, target))
     assert.ok(!matchesEdit(before, result, { ...target, operations: [{ ...table, componentId: "detail" }, card] }))
     assert.ok(!matchesEdit(before, result, { ...target, operations: [{ ...table, changes: { pageFilters: null } }, card] }))
@@ -213,19 +197,13 @@ test("a shared filter already present on the table need not be repeated when add
 
 test("renaming a count card leaves an incremental path to apply its own filters", () => {
     const title = "正额订单"
-    const plan = editPlanSchema.parse({ actions: [
-        { kind: "rename", targetId: "count", title },
-        { kind: "update", targetId: "count", aspect: "countFilters" },
-    ] })
-    assert.equal(preflightEdit(original, plan), undefined)
-    const prefix = compileComposition(original, plan, sources)
-    assert.equal(prefix?.kind, "partial")
-    const base = prepareWorkspaceEdit(original, { operations: prefix.operations })
-    assert.ok(base?.document.version === 2)
+    const prefix = [patch("count", { title })]
+    const base = prepareWorkspaceEdit(original, { operations: prefix })
+    assert.ok(base?.document.version === 3)
     const changes = matrix.count!.countFilters!
     const pending = [patch("count", changes)]
     const expected = workspaceDocumentSchema.parse(candidate("count", { title, ...changes }))
-    const edit = prepareWorkspaceEdit(original, { operations: [...prefix.operations, ...pending] }, false, prefix.pending)
+    const edit = prepareWorkspaceEdit(original, { operations: [...prefix, ...pending] })
     assert.ok(edit)
     const result = workspaceDocumentSchema.parse(edit.document)
     assert.deepEqual(result, expected)

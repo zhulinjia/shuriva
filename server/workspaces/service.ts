@@ -1,16 +1,17 @@
+import { consumesFirstRow } from "./component-plan.js"
 import { prepareHistoryRestore } from "./history-restore.js"
 import { isDeepStrictEqual } from "node:util"
 import type { ParsedApiComponentRequest } from "../../shared/schemas/api-workspace.js"
-import { resolveApiComponent } from "./runtime.js"
+import { getWorkspaceComponentBinding } from "./component-binding.js"
 import { workspaceSourceIds } from "../../shared/workspace-sources.js"
 import { versionLayout, versionParams, versionResult } from "./version-preview.js"
-import { assertReadEnabled } from "./bindings.js"
+import { apiSnapshotScope, assertReadEnabled } from "./bindings.js"
 import { assertNoTransformCreate, assertOrdinaryTransformWrite, assertTransformProtocol } from "./transform-policy.js"
 import type { TransformChange } from "../../shared/schemas/transform-edit.js"
 import type { TransformAccess, TransformActor } from "./transform-access.js"
 import type { TransformWrite } from "./transform-write.js"
 import { describeVersions } from "./versions.js"
-import { componentPageLimit, readComponentResult } from "./query-result.js"
+import { chartResult, componentPageLimit, readComponentResult } from "./query-result.js"
 import { changedActionBindings, withAvailableActions } from "../actions/bindings.js"
 import { ReadActionCatalog } from "../actions/read-catalog.js"
 import type { CreateOperation } from "../create-operation.js"
@@ -21,7 +22,7 @@ import type { QueryDetailsRequest, ParsedWorkspacePreview, VersionPreviewRequest
 import { hasCountDisplay } from "../../shared/count-displays/registry.js"
 import { ServiceError } from "../errors.js"
 import type { WorkspaceDocument, WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
-import type { DatasourceService } from "../datasources/service.js"
+import { snapshotQuery, type DatasourceService } from "../datasources/service.js"
 import { assertComponentScope, prepareComponentQuery, validateWorkspaceForSave, type ComponentReadOptions, type WorkspaceSources } from "./runtime.js"
 import { assertWorkspaceRevision, SavedQueries, type SavedReadOptions } from "./saved-queries.js"
 import type { HistoryStep } from "./history.js"
@@ -244,29 +245,48 @@ export class WorkspaceService {
         return { preview: document, saved }
     }
 
-    async apiRead({ scope, componentId, params, automatic }: ParsedApiComponentRequest, session: string | undefined,
-        signal: AbortSignal, transforms: boolean, actor?: TransformActor) {
+    async apiRead({ scope, componentId, params, automatic, runtime = {}, refresh, snapshotId, purpose }: ParsedApiComponentRequest, session: string | undefined,
+        signal: AbortSignal, transforms: boolean, actor?: TransformActor, assertSession?: () => void, draft?: string) {
         if (!session || !this.#sources.api || automatic && scope.kind !== "saved") {
             throw new ServiceError("forbidden", "当前上下文不允许此接口请求。")
         }
         assertReadEnabled(this.#catalog, false)
         const version = scope.kind === "draft" ? scope.baseline : scope
-        const check = () => { if (version) this.assertRevision(version.id, version.revision) }
+        const check = () => {
+            assertSession?.()
+            assertReadEnabled(this.#catalog, false)
+            if (version) this.assertRevision(version.id, version.revision)
+        }
         check()
         const document = scope.kind === "saved" ? this.#store.requireWorkspace(scope.id).document :
             scope.kind === "version" ? this.previewSnapshot(scope.id, scope).document :
             this.draftBinding({ ...scope, componentId }, transforms).preview
         assertTransformProtocol(document, transforms)
-        const reader = actor && transforms && actor.session === session ? this.transforms?.reader(scope.kind === "draft"
+        const reader = purpose !== "total" && actor && transforms && actor.session === session ? this.transforms?.reader(scope.kind === "draft"
             ? { kind: "draft", baseline: scope.baseline }
             : scope.kind === "saved" ? { kind: "saved", baseline: scope }
                 : { kind: "version", baseline: scope, targetRevision: scope.targetRevision }, actor) : undefined
-        const query = await resolveApiComponent(this.#sources, document, componentId, scope.kind === "draft", signal, reader?.capture)
+        const binding = getWorkspaceComponentBinding(document, componentId)
+        if (!binding.query.api) throw new ServiceError("invalid_input", "组件未绑定 API 查询。")
+        if (purpose && (binding.component.type !== "table" || purpose === "complete" && binding.component.subview)) {
+            throw new ServiceError("invalid_input", "只能从当前主表格补齐接口数据。")
+        }
+        if (runtime.chart?.compare && (!snapshotId || scope.kind === "version")) {
+            throw new ServiceError("invalid_input", "时间对比需要当前图表已读取的快照。")
+        }
+        if (scope.kind === "version") runtime = versionParams(document, componentId, runtime)
+        let defaults: Parameters<NonNullable<ComponentReadOptions["defaults"]>>[0] = {}
+        const plan = await prepareComponentQuery(this.#sources, document, componentId, runtime,
+            { signal, pageInfo: true, capture: reader?.capture, defaults: value => { defaults = value } }, scope.kind === "saved"
+                ? { kind: "saved", catalog: this.#catalog }
+                : { kind: "preview", catalog: this.#catalog, snapshot: scope.kind === "version" })
+        const { result, current, calendar } = await this.#sources.api.pages.read({
+            ...plan, params, check, session, automatic, refresh, snapshotId, purpose, signal,
+            firstOnly: consumesFirstRow(binding.component), tablePage: binding.component.type === "table",
+            scope: apiSnapshotScope(scope, draft),
+        })
         check()
-        const key = JSON.stringify([session, scope.kind, version, componentId])
-        const result = await this.#sources.api.read(query, params, automatic, key, signal)
-        check()
-        return { ...result, ...reader?.issue(result.rows) }
+        return { ...result, ...defaults, ...chartResult(calendar, scope.kind === "version"), ...reader?.issue(result.rows, current) }
     }
 
     async queryDetails(input: QueryDetailsRequest, signal: AbortSignal, transforms: boolean) {
@@ -289,7 +309,10 @@ export class WorkspaceService {
             { signal, pageInfo, tableTotal: mode === "total" },
             input.kind === "draft" ? { kind: "preview", baseline, catalog: this.#catalog }
                 : { kind: "saved", catalog: this.#catalog })
-        const details = await this.#sources.queryDetails(plan.query, plan.resultMode, plan.options)
+        const { query, bindingSource, resultMode, options } = plan
+        const details = query.api
+            ? snapshotQuery(query, bindingSource.tables, bindingSource.access, resultMode, options).describe(bindingSource.engine)
+            : await this.#sources.queryDetails(query, resultMode, options)
         assertComponentScope(this.#sources, this.#catalog, plan.options)
         if (version) assertWorkspaceRevision(this.#store.revision(version.id), version.revision)
         return details

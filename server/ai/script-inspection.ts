@@ -5,6 +5,7 @@ import { SPECIALIST_PROMPT } from "./prompt.js"
 import { shapeSelectionSchema } from "./schemas/field-inspection.js"
 import { declarations } from "./tools/declarations.js"
 import { nextStep } from "./turn-planning.js"
+import { protectContext } from "./turn-privacy.js"
 import type { Turn } from "./turn-state.js"
 import { generatePrivate } from "./private-generation.js"
 import { rejectedInput } from "./validation-feedback.js"
@@ -21,6 +22,7 @@ export function selectShapes(turn: Turn): SelectShapes {
     return async (values, charge) => {
         const { scope, signal, budget } = turn
         const isolated = { ...turn }
+        protectContext(isolated)
         const samples = values.map((value, index) => ({ index, value }))
         turn.tools.accountPrivateResult({ ok: true, data: samples })
         const check = async () => {

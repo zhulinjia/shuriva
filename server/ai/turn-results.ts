@@ -8,8 +8,23 @@ import { deferredRead, isReadTool } from "./turn-reads.js"
 import { parseToolInput, rejectedInput } from "./validation-feedback.js"
 import type { finishTurnSchema } from "./schemas/model-output.js"
 
-export type Observation = { ref: string; tool: string; data: unknown }
+export type Observation = { ref: string; tool: string; data: unknown; callIndex?: number }
 type RecordOfCall = { observation: Observation; evidence?: EvidenceBlock; draft?: CandidateBlock }
+export type HelpTopic = { contract: string; section?: string }
+type HelpDemand = { topics: HelpTopic[]; bytes: number }
+
+// Scope-aware catalogs can also carry action receipts, source IDs or SQL
+// restrictions. Only independent, static documentation competes for replay.
+function staticHelp({ tool, data }: Observation, topics: HelpTopic[] = []) {
+    if (tool !== "list_workspace_capabilities" || !data || typeof data !== "object") return
+    if ("writePolicy" in data || "capabilities" in data && data.capabilities && typeof data.capabilities === "object" &&
+        Object.keys(data.capabilities).some(key => key !== "component" && key !== "edit" && key !== "display")) return
+    const contract = "contract" in data && data.contract
+    const part = "section" in data && typeof data.section === "string" && data.section
+    const related = topics.some(topic => topic.contract === contract &&
+        (!part || !topic.section || part === topic.section || part.startsWith(topic.section + ".") || topic.section.startsWith(part + ".")))
+    return related ? "related" : "background"
+}
 
 function invalidRef(path: (string | number)[]): never {
     throw rejectedInput([{ tool: "finish_turn", path: ["blocks", ...path], code: "invalid_reference",
@@ -19,15 +34,33 @@ function invalidRef(path: (string | number)[]): never {
 export class TurnResults {
     readonly #items = new Map<string, RecordOfCall>()
     readonly #requested = new Set<string>()
-    readonly #restored = new Set<string>()
+    readonly #usage = new Map<string, { shown: number; recalls: number; restored: boolean }>()
     #deferred = new Set<string>()
+    #focus = new Set<string>()
+
+    // Focus changes replay priority only. It never registers an observation
+    // or makes a private result eligible for history, citations or execution.
+    selection(refs?: string[]) {
+        if (!refs) return
+        if (refs.some(ref => !this.#usage.has(ref))) throw rejectedInput([{
+            tool: "organize_context", path: ["focus"], code: "invalid_reference",
+            reason: "只能选择 results 中本轮公开资料的 ref，不能引用提案、取值或预检。",
+        }])
+        const next = new Set(refs)
+        return () => { this.#focus = next }
+    }
+
+    get focus() { return this.#focus.size ? [...this.#focus] : undefined }
 
     add(entry: RecordOfCall, presentTogether = false) {
         this.#items.set(entry.observation.ref, entry)
         // Presentation and registration are distinct. Workspace and history
         // SQL are registered only from the final authorized wire view.
         const { tool, ref } = entry.observation
-        if (presentTogether && isReadTool(tool)) this.#requested.add(ref)
+        if (isReadTool(tool)) {
+            this.#usage.set(ref, { shown: 0, recalls: 0, restored: false })
+            if (presentTogether) this.#requested.add(ref)
+        }
     }
 
     observations() {
@@ -45,27 +78,69 @@ export class TurnResults {
 
     // Only an already projected, public metadata observation may be recalled.
     // Drafts, evidence, field probes and validation receipts never enter the index.
-    window(maxBytes: number, minimal = false) {
+    window(maxBytes: number, minimal = false, replayBytes = Infinity, demand?: HelpDemand) {
         const items = this.observations()
         const deferred = new Map<string, Observation>()
         const latest = items.at(-1)
+        // A cache hit is not a new observation. It must not evict the
+        // most recent binding and manufacture progress on the next read.
+        const fresh = [...this.#requested].some(ref => !this.#usage.get(ref)?.shown)
         // Reserve mandatory receipts, newly requested pages and compact
         // references first. Only earlier pages compete for the remainder.
-        const optional = []
+        const optional = new Map<string, { extra: number; help?: ReturnType<typeof staticHelp> }>()
+        // System text, tool declarations and earlier receipts can be much
+        // larger than a new lookup. They do not signal demand for old help.
+        let helpBytes = demand?.topics.length ? demand.bytes : 0
+        // The empty array brackets are included in the base prompt.
+        let required = Math.max(0, items.length - 1)
         for (const item of items) {
             const bytes = Buffer.byteLength(JSON.stringify(item))
-            maxBytes -= bytes + 1
-            if (this.#requested.has(item.ref) || (!this.#requested.size && latest === item)) continue
+            required += bytes
+            const help = demand && staticHelp(item, demand.topics)
+            const shown = this.#usage.get(item.ref)?.shown
+            if (this.#requested.has(item.ref)) {
+                if (!shown && !demand?.topics.length) helpBytes += bytes
+                continue
+            }
+            const unrelated = help === "background" && shown
+            if (!this.#requested.size && latest === item && !unrelated && !(shown && this.#deferred.has(item.ref))) continue
             const marker = deferredRead(item, bytes)
             if (marker === item) continue
             const extra = bytes - Buffer.byteLength(JSON.stringify(marker))
             if (extra <= 0) continue
-            maxBytes += extra
-            optional.push({ ref: item.ref, extra })
+            required -= extra
+            optional.set(item.ref, { extra, help })
             deferred.set(item.ref, marker)
         }
-        if (!minimal) for (const { ref, extra } of optional.reverse()) {
-            if (extra > maxBytes) continue
+        // Charge background pages for the copies already sent. Explicit
+        // recalls keep pages available together across subsequent decisions.
+        // Ties use most recent access, independent of evidence order.
+        maxBytes -= required
+        replayBytes -= required
+        const priority = (ref: string) => {
+            const help = optional.get(ref)?.help
+            return help === "background" ? 2 : help === "related" ? 1 : 0
+        }
+        const ranked = minimal ? [] : [...this.#usage].reverse().sort((a, b) =>
+            Number(this.#focus.has(b[0])) - Number(this.#focus.has(a[0])) ||
+            b[1].recalls - a[1].recalls || priority(a[0]) - priority(b[0]))
+        for (const [ref, usage] of ranked) {
+            const page = optional.get(ref)
+            if (!page || page.extra > maxBytes) continue
+            const { extra, help } = page
+            const selected = this.#focus.has(ref) || usage.recalls > 0 || help === "related" ||
+                !fresh && ref === latest?.ref && !help && !this.#deferred.has(ref)
+            const cost = selected ? extra : extra * (usage.shown + 1)
+            if (!selected && usage.shown && cost > replayBytes) continue
+            // A large previous send inflates the historical request average.
+            // Compare the extra bytes already sent with the current question
+            // and requested pages. A recall signals renewed demand.
+            if (help === "background" && !selected && usage.shown) {
+                const replay = extra * usage.shown
+                if (replay > helpBytes) continue
+                helpBytes -= replay
+            }
+            replayBytes -= cost
             maxBytes -= extra
             deferred.delete(ref)
         }
@@ -75,17 +150,26 @@ export class TurnResults {
 
     get deferred() { return this.#deferred.size }
 
-    // A cache hit on a compacted page moves it into the next window. Moving the
-    // same page back and forth is not unbounded new evidence.
-    restore(ref?: string) {
-        if (!ref || !isReadTool(this.#items.get(ref)?.observation.tool ?? "")) return false
+    // Preserve focus on a revisited workspace or dataset. Repeating a static
+    // help lookup needs one full presentation, not a permanent reservation.
+    restore(ref?: string, explicitRecall = false) {
+        const usage = ref && this.#usage.get(ref)
+        const item = ref && this.#items.get(ref)?.observation
+        if (!ref || !usage || !item || !isReadTool(item.tool)) return false
         this.#requested.add(ref)
-        if (!this.#deferred.has(ref) || this.#restored.has(ref)) return false
-        this.#restored.add(ref)
+        if (explicitRecall || !staticHelp(item)) usage.recalls++
+        this.#usage.delete(ref)
+        this.#usage.set(ref, usage)
+        if (!this.#deferred.has(ref) || usage.restored) return false
+        usage.restored = true
         return true
     }
 
-    consumeWindow() { this.#requested.clear() }
+    consumeWindow() {
+        // A local repack may project several views before one is dispatched.
+        for (const [ref, usage] of this.#usage) if (!this.#deferred.has(ref)) usage.shown++
+        this.#requested.clear()
+    }
 
     recall(input: unknown, room = Infinity) {
         const parsed = parseToolInput(resultRecallSchema, input)
@@ -101,7 +185,7 @@ export class TurnResults {
                     : "此页超过当前可用容量。请缩小查询范围或根据现有资料选择下一步。" }])
         }
         let changed = false
-        for (const ref of refs) if (this.restore(ref)) changed = true
+        for (const ref of refs) if (this.restore(ref, true)) changed = true
         return changed
     }
 

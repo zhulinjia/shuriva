@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { TurnTrace } from "../../server/ai/turn-trace.js"
 import { timedRead } from "../../server/ai/trace-events.js"
-import { MAX_TRACE_EVENTS, type AssistantTrace } from "../../shared/schemas/assistant-trace.js"
+import type { AssistantTrace } from "../../shared/schemas/assistant-trace.js"
 
 const input = { requestId: randomUUID(), surface: "create" as const,
     aiModel: { provider: "custom" as const, serviceId: randomUUID(), modelId: "private-id", serviceRevision: 1 } }
@@ -68,21 +68,22 @@ test("cache and reasoning details partition the reported totals and a partial de
     assert.partialDeepStrictEqual(report?.events[0]?.event, { tool: "repair_proposal", toolBytes: 510, reasoningTokens: 1 })
 })
 
-test("turn totals include validated traffic after the event buffer is full", () => {
+test("all events and totals survive a long session", () => {
     const trace = new TurnTrace(input, randomUUID())
-    for (let i = 0; i < MAX_TRACE_EVENTS; i++) trace.record({ kind: "stage", stage: "model" })
+    for (let i = 0; i < 150; i++) trace.record({ kind: "stage", stage: "model" })
     trace.record({ kind: "model", purpose: "step", action: "call", bytes: 123, observations: 0,
         elapsedMs: 1, inputTokens: 19, outputTokens: 6 })
     trace.record({ kind: "tool", tool: "describe_dataset", code: "ok", elapsedMs: 1 })
     let report: AssistantTrace | undefined
     trace.finish(value => { report = value }, "question")
-    assert.equal(report?.events.length, MAX_TRACE_EVENTS)
-    assert.partialDeepStrictEqual(report, { calls: 1, tools: 1, bytes: 123, inputTokens: 19, outputTokens: 6, incomplete: true })
+    assert.equal(report?.events.length, 153)
+    assert.deepEqual(report?.events.at(-1)?.event, { kind: "decision", reason: "other_question" })
+    assert.partialDeepStrictEqual(report, { calls: 1, tools: 1, bytes: 123, inputTokens: 19, outputTokens: 6, incomplete: false })
 })
 
 test("a long turn always retains the final reason, even with detailed usage for every request", () => {
     const run = new TurnTrace(input, randomUUID())
-    for (let i = 0; i <= MAX_TRACE_EVENTS; i++) {
+    for (let i = 0; i < 150; i++) {
         run.record({ kind: "model", purpose: "step", action: "metadata", tool: "list_workspace_capabilities",
             observations: 42, inputTokens: 123456, outputTokens: 654321, cacheReadTokens: 123456, cacheWriteTokens: 123456,
             noCacheTokens: 123456, reasoningTokens: 123456, toolBytes: 123456, systemBytes: 123456, contextBytes: 123456,
@@ -91,19 +92,20 @@ test("a long turn always retains the final reason, even with detailed usage for 
     run.record({ kind: "decision", reason: "validation", tool: "validate_query", stage: "prepare", issue: "sql_invalid" })
     let report: AssistantTrace | undefined
     run.finish(value => { report = value }, "blocked")
-    assert.ok(report?.incomplete)
-    assert.equal(report.calls, MAX_TRACE_EVENTS + 1)
-    assert.ok(Buffer.byteLength(JSON.stringify(report)) <= 32_700)
+    assert.ok(report && !report.incomplete)
+    assert.equal(report.calls, 150)
+    assert.equal(report.events.length, 151)
+    assert.ok(Buffer.byteLength(JSON.stringify(report)) > 32_768)
     assert.partialDeepStrictEqual(report.events.at(-1)?.event, { reason: "validation", stage: "prepare", issue: "sql_invalid" })
 })
 
-test("trace preserves missing usage, caps events and isolates sink failures", () => {
+test("trace preserves missing usage and isolates sink failures", () => {
     const run = new TurnTrace(input, randomUUID())
-    for (let i = 0; i <= MAX_TRACE_EVENTS; i++) run.record({ kind: "stage", stage: "model" })
+    for (let i = 0; i < 103; i++) run.record({ kind: "stage", stage: "model" })
     let report: AssistantTrace | undefined
     run.finish(value => { report = value; throw Error("storage unavailable") }, "cancelled")
     assert.ok(report)
-    assert.equal(report.events.length, MAX_TRACE_EVENTS)
-    assert.equal(report.incomplete, true)
+    assert.equal(report.events.length, 103)
+    assert.equal(report.incomplete, false)
     assert.equal(report.outputTokens, undefined)
 })

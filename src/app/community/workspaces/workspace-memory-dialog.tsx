@@ -148,7 +148,7 @@ function TaskList({ data, apply, remove, setRemove, onContinue, close }: ListPro
                     <div className="grid min-w-0 gap-2 rounded-md border p-3" key={t.id}>
                         <p className="text-caption text-muted-foreground">
                             {t.goal === "create" ? "创建工作台" : "调整工作台"} · 版本 {t.workspaceRevision} ·{" "}
-                            {{ active: "制作中", paused: "已暂停", cancelled: "已取消", completed: "已完成" }[t.status]}
+                            {{ active: "制作中", paused: "已暂停", cancelled: "已取消", closed: "已结束" }[t.status]}
                             {t.allOrNothing && " · 全部完成后交付"}
                         </p>
                         <TaskSummary
@@ -159,15 +159,6 @@ function TaskList({ data, apply, remove, setRemove, onContinue, close }: ListPro
                                     : undefined
                             }
                         />
-                        {t.needsReview.length > 0 && (
-                            <p className="text-warning">
-                                待复核 ·{" "}
-                                {t.progress.items
-                                    .filter((i) => t.needsReview.includes(i.id))
-                                    .map((i) => i.requirement)
-                                    .join("、")}
-                            </p>
-                        )}
                         <div className="flex flex-wrap gap-2">
                             {t.status === "active" && (
                                 <>

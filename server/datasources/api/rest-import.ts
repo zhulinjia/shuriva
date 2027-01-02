@@ -198,7 +198,10 @@ function describe(op: ApiOperation, path: Obj, item: Obj, resolve: ReturnType<ty
             addInput(op, "body", path, typeOf(array ? resolve(schema.items) : schema), required, array)
         } else if (!path.some(key => sensitive.test(key))) {
             if (op.fields.length >= 100) reject()
-            op.fields.push({ key: path.join("_") || "value", path, type: typeOf(schema), nullable: !required || schema.nullable === true })
+            const type = typeOf(schema)
+            const format = schema.format === "date" ? "date" : schema.format === "date-time" ? "datetime" : undefined
+            op.fields.push({ key: path.join("_") || "value", path, type, nullable: !required || schema.nullable === true,
+                ...(type === "string" && format && { format }) })
         }
     }
     // A single collection can be inferred. Never mix its row fields with sibling metadata.

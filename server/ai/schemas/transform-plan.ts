@@ -2,7 +2,7 @@ import { transformExampleSchema } from "../../../shared/schemas/transform-previe
 import { z } from "zod"
 import { MAX_TASK_ITEMS } from "../../../shared/schemas/task-progress.js"
 import { transformSourceSchema, transformSpecSchema } from "../../../shared/schemas/browser-transform.js"
-import { taskRequirementSchema } from "../../workspaces/editing/schemas/edit-plan.js"
+import { taskRequirementSchema } from "../../workspaces/editing/schemas/edit-commands.js"
 
 const reference = z.string().regex(/^[A-Za-z0-9_-]{8}$/)
 const target = z.strictObject({

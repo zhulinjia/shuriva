@@ -23,7 +23,7 @@ const id = randomUUID()
 const signal = new AbortController().signal
 const binding = { id, engine: "sqlite" as const, table: "orders", field: "status", metadataRevision: 0 }
 const current = workspaceDocumentSchema.parse({
-    version: 2, title: "订单",
+    version: 3, title: "订单",
     queries: [nativeQuery(id, "SELECT id, status FROM orders ORDER BY id DESC", "orders", ["id", "status"])],
     components: [{ type: "table", id: "list", title: "订单列表", queryId: "q", columns: [{ field: "id", label: "编号" }] },
         { type: "table", id: "other", title: "原始列表", queryId: "q" }],
@@ -160,13 +160,14 @@ for (const mode of ["sample", "profile", "statistics", "revoked"] as const)
             },
         }, () => ({
             async request(context, options) {
+            if (options.tools.select_sample_shapes || options.tools.apply_field_dictionary) {
                 samples++
                 assert.deepEqual(Object.keys(options.tools), ["select_sample_shapes"])
                 assert.deepEqual((context as { samples: unknown[] }).samples, [{ index: 0, value: secret }])
                 if (mode === "revoked") grant = false
                 return toolCall("select_sample_shapes", { representatives: [0] })
-            },
-            async planEdit(context, options) {
+            }
+
                 publicFacts.push(context)
                 const prompt = context as Prompt & { purpose: string; inputs: { evidence: Record<string, { complete: boolean }> }[]
                     transformTargets: { fields: { name: string; ref: string }[] }[] }
@@ -213,13 +214,14 @@ for (const denied of [false, true]) test("distinct mapping reaches only an expli
     const proposals: TransformProposal[] = []
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(context, options) {
+            if (options.tools.select_sample_shapes || options.tools.apply_field_dictionary) {
             assert.deepEqual(Object.keys(options.tools), ["apply_field_dictionary"])
             const { targetRef, values } = (context as Prompt).results[0]!.data
             assert.deepEqual(values.map(v => v.value), ["fulfilled", "pending"])
             return toolCall("apply_field_dictionary", { targetRef, mappings: values.map(({ ref }, index) =>
                 ({ ref, label: index ? "待处理" : "已办妥", color: index ? "orange" : "green" })) })
-        },
-        async planEdit(context, options) {
+        }
+
             events.push(context)
             assert.equal(options.tools.apply_field_dictionary, undefined)
             const prompt = context as Prompt & { purpose: string; validation?: unknown[]
@@ -296,7 +298,6 @@ for (const variant of ["mock", "native", "no tools left"]) test(`a single edit e
     const { sources, reads } = fixture()
     const exhausted = variant === "no tools left"
     const instruction = "翻译状态值"
-    const delivery = { goal: "edit", requirements: [{ requirement: instruction }] }
     const references: string[] = []
     const reason = "字段核对完成，但没有提交字典映射，工作台未修改。"
     let calls = 0
@@ -310,7 +311,7 @@ for (const variant of ["mock", "native", "no tools left"]) test(`a single edit e
                 assert.ok(targetRef)
                 references.push(targetRef)
                 const input = { targetRef, mode: "distinct" }
-                return decision ? decision.calls([{ toolName: "inspect_field", input: { delivery, ...input } }]) : toolCall("inspect_field", input)
+                return decision ? decision.calls([{ toolName: "inspect_field", input: { ...input } }]) : toolCall("inspect_field", input)
             }
             if (calls === 2 && !exhausted) {
                 assert.deepEqual(Object.keys(options.tools), ["apply_field_dictionary"])
@@ -374,11 +375,11 @@ test("source descriptions provide only authorized opaque references and never in
     assert.equal(reads(), 0)
 })
 
-const submitList = () => toolCall("propose_workspace", { mode: "create", candidate: {
-    version: 2, title: "记录",
+const submitList = () => toolCall("propose_workspace", { create: {
+    title: "记录",
     queries: [{ id: "q", datasourceId: id, sql: "SELECT id, status AS stage FROM orders" }],
     components: [{ type: "table", id: "list", title: "记录", queryId: "q", columns: [{ field: "stage", label: "阶段" }],
-        controls: [{ id: "f", label: "阶段", field: "stage", operator: "eq", valueType: "text" }] }],
+        controls: [{ id: "f", label: "阶段", field: "stage", operator: "eq" }] }],
 } })
 
 test("creation leaves the bound field untouched without exposing values or generated labels to subsequent decisions", async () => {
@@ -736,18 +737,15 @@ for (const scriptFirst of [false, true]) test("D10: a brief follow-up resumes th
             return Array.from({ length: 21 }, (_, i) => ({ status: "private-probe-" + i }))
         },
     }, () => ({
-        async planEdit(context, options) {
-            const prompt = context as { purpose?: string; transformTargets?: { fields: { ref: string }[] }[] }
+        async request(context) {
+            const prompt = context as Prompt & { instruction: string; pendingTask?: unknown; purpose?: string
+                transformTargets?: { fields: { ref: string }[] }[] }
             if (prompt.purpose === "write_transform") return toolCall("write_transform", { blocked: "unsupported" })
             if (script) {
                 script = false
                 return toolCall("plan_transform", { targetRef: prompt.transformTargets![0]!.fields[0]!.ref,
                     scope: "value", output: "text", requirement: "按指定规则显示" })
             }
-            return this.request(context, options)
-        },
-        async request(context) {
-            const prompt = context as Prompt & { instruction: string; pendingTask?: unknown }
             assert.doesNotMatch(JSON.stringify(prompt), /private-probe-/)
             if (prompt.instruction === input.instruction) {
                 if (!prompt.results.length) {

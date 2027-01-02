@@ -41,6 +41,9 @@ test("C41–42 proposal failures, cache hits, successful checks and save acknowl
     assert.deepEqual(log.receipts.submissions, [{ tool, submitted: 6, executed: 4, failed: 4, passed: 0, cached: 2, cachedFailures: 2 }])
     const blocked = { kind: "text" as const, text: "未完成。", refs: [], blocked: "validation" as const, modelText: true as const }
     assert.match(replyNote(blocked, false, log.items)!, /已尝试生成草稿，未交付或保存/)
+    const dictionary = { kind: "tool" as const, tool: "apply_field_dictionary" as const, code: "ok" as const }
+    assert.equal(replyNote(blocked, false, [dictionary]), "本轮未完成 · 模型说明 · 字典草稿通过校验，未交付工作台")
+    assert.match(replyNote(blocked, false, [...log.items, dictionary])!, /已尝试生成草稿，未交付或保存/)
     log.write({ kind: "tool", tool, code: "ok", system: true, elapsedMs: 1 })
     assert.match(activitySummary(log.items), /草稿未通过校验 4 次，草稿通过校验 1 次/)
     assert.match(replyNote(blocked, false, log.items)!, /草稿通过校验，未交付或保存/)
@@ -96,7 +99,7 @@ test("source failures survive alert dismissal and consultation until the selecte
         assert.equal(failed.sourceIssue, reason)
         assert.deepEqual(failed.events, [reason])
         const afterConsultation = { ...failed, events: undefined }
-        const restored = tabDialoguesSchema.parse([{ workspace: "new", sourceIds: thread.sourceIds, thread: reloadThread(afterConsultation) }])
+        const restored = tabDialoguesSchema.parse([{ entryKey: "default", workspace: "new", sourceIds: thread.sourceIds, thread: reloadThread(afterConsultation) }])
         assert.equal(restored[0]?.thread.sourceIssue, reason)
         const confirmed = confirmedSources(afterConsultation)
         assert.equal(confirmed.sourceIssue, undefined)
@@ -169,7 +172,9 @@ test("reload keeps only sealed selections or re-selection flags, never component
     assert.equal(reloadSubject(undefined, undefined, true), "component")
     assert.equal(reloadSubject(undefined, undefined, false, { warning: expiredComponent }), "component")
     const thread = { conversationId: randomUUID(), sourceIds: [randomUUID()], dialogueRef: "sealed" }
-    const item = { workspace: randomUUID(), sourceIds: thread.sourceIds, subject: "component", thread }
+    const item = { entryKey: "visit-a", workspace: randomUUID(), sourceIds: thread.sourceIds, subject: "component", thread }
+    assert.ok(!tabDialoguesSchema.safeParse([{ ...item, entryKey: undefined }]).success)
+    assert.ok(!tabDialoguesSchema.safeParse([{ ...item, entryKey: "" }]).success)
     assert.ok(tabDialoguesSchema.safeParse([item, { ...item, subject: "sealed", thread: { ...thread, events: ["undo"] } }]).success)
     assert.ok(!tabDialoguesSchema.safeParse([{ ...item, resumable: true }]).success)
     assert.ok(!tabDialoguesSchema.safeParse([{ ...item, thread: { ...thread, interrupted: true } }]).success)

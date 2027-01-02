@@ -1,60 +1,18 @@
 import { asSchema, jsonSchema, type ToolSet } from "ai"
-import { deliverySchema } from "./schemas/delivery.js"
-import { isDeepStrictEqual } from "node:util"
 import { modelToolSchema } from "../../shared/schemas/assistant-trace.js"
-import { parseDeclaration } from "./delivery-goal.js"
-import type { Call } from "./turn-state.js"
-import { publicParameters } from "./tools/declarations.js"
+import { toolScope } from "./tool-policy.js"
 import { decisionEnvelope, failureStepSchema, modelStepSchema, replyStepSchema, requiredCallSchema, structuredStepSchema } from "./schemas/model-output.js"
 import { explainFailure, finishTurn, summarizeTurn } from "./tools/finish-turn.js"
 import { attemptKey, batchAttempt } from "./turn-progress.js"
-import { canBatchRead, canDeferDelivery, checkBatch, isDeliveryTool } from "./turn-reads.js"
+import { batchMode, checkBatch } from "./decision-capabilities.js"
 import { rejectedInput, rejectionFeedback, parseToolInput, type Feedback } from "./validation-feedback.js"
 import type { WorkspaceModelOptions } from "./workspace-model.js"
 
 type WireCall = { toolName: string; input: unknown; invalid?: boolean }
-type DecisionOptions = Pick<WorkspaceModelOptions, "tools" | "allowFinish" | "finishMode" | "allowBatch" | "onRejectedSubmission" |
-    "declareDelivery" | "reviseDelivery" | "excludedByGoal">
+type DecisionOptions = Pick<WorkspaceModelOptions, "tools" | "allowFinish" | "allowProgress" | "finishMode" | "allowBatch" | "onRejectedSubmission" |
+    "excludedByGoal">
 
-async function declarationTools(tools: ToolSet, first: boolean) {
-    // Optional declarations on reads or revisions share one full definition
-    // in the current catalog. Never point to a tool unavailable at this step.
-    const names = Object.keys(tools)
-    const primary = names.find(name => isDeliveryTool(name) && !canDeferDelivery(name)) ?? names[0]
-    const full = publicParameters(deliverySchema, true)
-    const brief = first && JSON.parse(JSON.stringify(full, (key, value) =>
-        key === "description" && typeof value === "string" ? undefined : value))
-    const result: ToolSet = {}
-    for (const [name, tool] of Object.entries(tools)) {
-        if (!first && !isDeliveryTool(name)) {
-            result[name] = tool
-            continue
-        }
-        const schema = await asSchema(tool.inputSchema).jsonSchema
-        const delivery = name === primary ? full : first && !canDeferDelivery(name) ? brief :
-            { type: "object", description: "可省略。格式同本步 " + primary + ".delivery。" }
-        result[name] = { ...tool, inputSchema: jsonSchema({ ...schema,
-            properties: { delivery, ...schema.properties },
-            ...(first && !canDeferDelivery(name) && { required: ["delivery", ...schema.required ?? []] }),
-        }) }
-    }
-    return result
-}
-
-// A batch has at most one distinct declaration. Preserve the actual position
-// of a malformed or conflicting declaration, including after undeclared reads.
-export function checkBatchDeclarations(calls: readonly Call[]) {
-    let first: ReturnType<typeof parseDeclaration> | undefined
-    for (const [index, call] of calls.entries()) {
-        if (!("delivery" in call.args)) continue
-        const declaration = parseDeclaration(call, index)
-        first ??= declaration
-        if (!isDeepStrictEqual(first, declaration)) {
-            throw invalid("destination", ["delivery"], "并行读取可省略 delivery，填写时同批声明须一致。",
-                index, modelToolSchema.safeParse(call.tool).data)
-        }
-    }
-}
+type Catalog = Awaited<ReturnType<typeof wireContract>>
 
 // The turn has not yet seen a decision if the transport rejected the envelope.
 // Fingerprint only decoded arguments of declared tools. Ignore SDK errors,
@@ -68,7 +26,7 @@ function decoded<T>(value: unknown, parse: () => T): T {
     try {
         return parse()
     } catch (error) {
-        if (value && typeof value === "object" && error instanceof Error && rejectionFeedback(error)?.some(issue => issue.tool)) {
+        if (value && typeof value === "object" && error instanceof Error && !rejectedAttempts.has(error) && rejectionFeedback(error)?.some(issue => issue.tool)) {
             rejectedAttempts.set(error, attemptKey(value))
         }
         throw error
@@ -82,10 +40,11 @@ async function wireContract(tools: ToolSet) {
         ({ name, description, parameters: await asSchema(inputSchema).jsonSchema })))
 }
 
-async function nativeTools(tools: ToolSet, allowBatch?: boolean): Promise<ToolSet> {
-    const catalog = await wireContract(tools)
+function nativeTools(catalog: Catalog, allowBatch?: boolean): ToolSet {
     return Object.fromEntries(catalog.map(({ name, description, parameters }) => {
-        const rule = allowBatch === undefined ? "" : allowBatch && canBatchRead(name) ? "【可并行读取】" : "【单独调用】"
+        const rule = allowBatch === undefined ? "" : allowBatch && batchMode(name) === "parallel" ? "【可并行读取】" :
+            allowBatch && batchMode(name) === "select" ? "【仅 SELECT/WITH 可并行预检】" :
+            allowBatch && batchMode(name) === "inspection" ? "【仅同修订查看可合并】" : "【单独调用】"
         return [name, { description: rule ? rule + (description ?? "") : description, inputSchema: jsonSchema(parameters) }]
     }))
 }
@@ -98,8 +57,8 @@ function invalid(code: string, path: string[], reason: string, callIndex?: numbe
 function unavailable(options: DecisionOptions, name: string, index?: number) {
     const tool = modelToolSchema.safeParse(name).data
     if (tool && options.excludedByGoal?.has(tool)) return invalid("destination", ["tool"],
-        "本轮已声明的目标不允许这项操作。请使用与目标相符的工具，或说明冲突和未生效的部分。", index, tool)
-    return invalid("unavailable_tool", ["tool"], "请选择本次提供的工具。批量调用只允许元数据读取。", index)
+        "当前操作范围不允许这项操作。请使用与目标相符的工具，或说明冲突和未生效的部分。", index, tool)
+    return invalid("unavailable_tool", ["tool"], "请选择本次提供的工具，按当前调用范围提交。", index)
 }
 
 function malformed(issues: Feedback[], raw: unknown, options: DecisionOptions) {
@@ -126,26 +85,21 @@ function decodeStructured(raw: unknown, options: DecisionOptions) {
 }
 
 export async function modelDecision(context: unknown, options: DecisionOptions, protocol: "native" | "catalog" | "structured") {
-    const { allowFinish, allowBatch } = options
+    const { allowFinish, allowBatch, allowProgress = true } = options
     const mode = allowFinish ? options.finishMode ?? "normal" : undefined
-    const tools = mode === "explanation" ? {} : options.declareDelivery || options.reviseDelivery ?
-        await declarationTools(options.tools, !!options.declareDelivery) : options.tools
-    const finish = mode === "explanation" ? explainFailure : mode === "summary" ? summarizeTurn : mode ? finishTurn : undefined
+    const tools = mode === "explanation" ? {} : options.tools
+    const catalog = await wireContract(tools)
+    const scope = toolScope(catalog)
+    const reply = mode === "summary" ? summarizeTurn : finishTurn
+    const finish = mode === "explanation" ? explainFailure : !mode ? undefined : allowProgress ? reply :
+        { ...reply, inputSchema: reply.inputSchema.omit({ taskProgress: true }) }
     const native = protocol === "native"
-    const toolCatalog = native ? [] : await wireContract(tools)
+    const toolCatalog = native ? [] : catalog
+    if (native && finish) catalog.push(...await wireContract({ finish_turn: finish }))
     const description = !mode ? "从 toolCatalog 选择一个工具并提交参数。"
         : toolCatalog.length ? "从 toolCatalog 选择一个工具并提交参数，或用 finish 结束本轮。" : "用 finish 结束本轮。"
-    const envelope = native ? undefined : decisionEnvelope(protocol === "structured", mode, !!toolCatalog.length)
+    const envelope = native ? undefined : decisionEnvelope(protocol === "structured", mode, !!toolCatalog.length, allowProgress)
     const inputSchema = envelope && jsonSchema(await asSchema<unknown>(envelope).jsonSchema)
-
-    function declared<T extends Call | { kind: "finish" } | { kind: "metadata"; calls: Call[] }>(step: T) {
-        if (!options.declareDelivery && !options.reviseDelivery) return step
-        if (step.kind === "metadata") checkBatchDeclarations(step.calls)
-        if (step.kind === "call" && ("delivery" in step.args || options.declareDelivery && !canDeferDelivery(step.tool))) {
-            parseDeclaration(step)
-        }
-        return step
-    }
 
     function read(call: WireCall, index?: number) {
         const { toolName, input } = call
@@ -168,6 +122,8 @@ export async function modelDecision(context: unknown, options: DecisionOptions, 
         if (!parsed.success) throw malformed(parsed.validation, raw, options)
         const step = parsed.data
         if (step.kind === "finish" && !finish) throw invalid("unavailable_finish", ["kind"], "本次只允许调用所列工具。")
+        if (step.kind === "finish" && !allowProgress && step.taskProgress)
+            throw invalid("unexpected_argument", ["taskProgress"], "本次结束时不可报告任务进度。", undefined, "finish_turn")
         if (step.kind === "call" && !Object.hasOwn(tools, step.tool)) throw unavailable(options, step.tool)
         return step
     }
@@ -182,8 +138,11 @@ export async function modelDecision(context: unknown, options: DecisionOptions, 
     }
 
     function readCalls(calls: readonly WireCall[]) {
-        if (native && calls.length > 1 && (options.finishMode === "normal" || options.declareDelivery || options.reviseDelivery)) {
-            checkBatch(calls.map(call => call.toolName), !allowBatch)
+        if (native && calls.length > 1 && (options.finishMode === "normal" || allowBatch)) {
+            checkBatch(calls.map(call => call.toolName), !allowBatch, calls.map(call => call.input))
+        } else if (native && calls.length > 1 && !allowBatch) {
+            const unknown = calls.findIndex(({ toolName }) => !Object.hasOwn(tools, toolName) && !(finish && toolName === "finish_turn"))
+            if (unknown >= 0) throw unavailable(options, calls[unknown]!.toolName, unknown)
         }
         if (native && mode !== "explanation" && allowBatch && calls.length > 1) return { kind: "metadata" as const, calls: calls.map(read) }
         const [call] = calls
@@ -214,15 +173,22 @@ export async function modelDecision(context: unknown, options: DecisionOptions, 
         Buffer.byteLength(JSON.stringify(JSON.stringify(task))))
     return {
         prompt,
+        scope,
+        toolCatalog,
         catalogBytes,
         description,
         inputSchema,
-        tools: native ? await nativeTools({ ...tools, ...(finish && { finish_turn: finish }) }, options.finishMode === "normal" ? !!allowBatch : undefined)
+        tools: native ? nativeTools(catalog, options.finishMode === "normal" ? !!allowBatch : undefined)
             : { assistant_step: { description, inputSchema: inputSchema! } },
         structured(raw: unknown) {
             if (mode === "explanation") return parse(raw)
-            return rejected(() => options.onRejectedSubmission?.(raw),
-                () => decoded(raw, () => declared(parse(decodeStructured(raw, options)))))
+            // A decoded correction must receive the same history protection
+            // as a native call, even when its envelope is invalid.
+            let attempted = raw
+            return rejected(() => options.onRejectedSubmission?.(attempted), () => decoded(raw, () => {
+                attempted = decodeStructured(raw, options)
+                return parse(attempted)
+            }))
         },
         calls(calls: readonly WireCall[]) {
             return rejected(error => {
@@ -232,7 +198,7 @@ export async function modelDecision(context: unknown, options: DecisionOptions, 
                 for (const { toolName, input } of calls) {
                     options.onRejectedSubmission?.(native ? { tool: toolName, args: input } : input)
                 }
-            }, () => declared(readCalls(calls)))
+            }, () => readCalls(calls))
         },
     }
 }

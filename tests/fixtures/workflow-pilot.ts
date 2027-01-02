@@ -64,7 +64,7 @@ export async function workflowFixture(t: TestContext, sandbox?: Omit<Sandbox, "g
         const access = testAccess(tables)
         await seed.sources.updateMetadata(sourceId, { ...preferences, access })
         const refs = sandbox ? [pageAction, requestAction] : [pageAction]
-        const candidate = { version: 2, title: "结算验收", queries: [query],
+        const candidate = { version: 3, title: "结算验收", queries: [query],
             components: [{ type: "table", id: "list", title: "支付记录", queryId: "records" }], actions: refs }
         const document = workspaceDocumentSchema.parse({ ...candidate, actions: refs.map((ref) => seed.catalog.bind(ref, query, tables, access)) })
         const saved = await seed.workspaces.create(document)

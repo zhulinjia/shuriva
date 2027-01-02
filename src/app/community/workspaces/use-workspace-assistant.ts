@@ -1,5 +1,6 @@
 import { reviewAssistantEdit } from "./assistant-edit-application"
 import { workspaceSourceIds } from "@shared/workspace-sources"
+import { requiresDraftReview } from "@shared/schemas/task-progress"
 import { useTransformProposal } from "./runtime/transforms/use-proposal"
 import { refocusSubview } from "@shared/recent-edits"
 import { useQueryClient } from "@tanstack/react-query"
@@ -19,7 +20,7 @@ import { useAssistantContext } from "./use-assistant-context"
 import { sameSourceSelection, useAssistantTurn, type AssistantReply } from "./use-assistant-turn"
 
 const initialMessages: AiMessage[] = [
-    { role: "assistant", text: "可以查看表结构、查询记录或提出修改。普通修改会自动保存，需要确认时会先显示草稿。" },
+    { role: "assistant", text: "可以查看表结构、查询记录或提出修改。首次保存前请确认修改，已保存工作台的普通修改会自动保存。" },
 ]
 
 type DraftBlock = Extract<AssistantBlock, { kind: "draft" }>
@@ -37,11 +38,14 @@ function replyMessages(reply: AssistantReply, previous: WorkspaceDocument | null
     const candidate = reply.blocks.find((block) => block.kind === "draft")
     const transient = privateEdit || privateExchange(reply)
     const messages: AiMessage[] = [{ role: "user", text, transient, run: { requestId: reply.requestId, traceId: reply.traceId, activity: reply.activity } }]
-    if (blocks.length || reply.feedback?.notices.length || reply.feedback?.partial || reply.feedback?.taskProgress) {
+    if (blocks.length || reply.feedback?.notices.length || reply.feedback?.partial ||
+        reply.feedback?.taskProgress && requiresDraftReview(reply.feedback.taskProgress)) {
         messages.push({ role: "assistant", reply: { ...reply, blocks } })
     }
     if (candidate?.presentation === "live") messages.push({ role: "assistant", text: liveFeedback(candidate, previous) })
-    else if (candidate?.mode === "create") messages.push({ role: "assistant", text: "已生成工作台草稿，尚未保存。" })
+    else if (candidate?.mode === "create") messages.push(previous
+        ? { role: "assistant", text: "已打开独立预览，原工作台保持不变。" }
+        : { role: "assistant", text: "已生成工作台草稿。", initialPreview: true })
     return messages
 }
 
@@ -51,6 +55,7 @@ function boundSources(document: WorkspaceDocument | null) {
 
 type AssistantOptions = {
     inputs: WorkspaceInputs
+    entryKey: string
     workspaceId?: string
     draft: WorkspaceDocument | null
     sourceNames: ReadonlyMap<string, string>
@@ -108,28 +113,28 @@ function editorScope(draft: WorkspaceDocument | null, targetId: string | null, s
 }
 
 function useEditorDialogue(options: AssistantOptions, entry: EditorDialogue & { explicit: boolean; messages: AiMessage[] }) {
-    const { inputs, workspaceId, choice, initialAnswer, modelScope } = options
+    const { inputs, entryKey, workspaceId, choice, initialAnswer, modelScope } = options
     const { thread, history, messages, sourceIds, explicit, context, restriction } = entry
     const beganAsDraft = useRef(!workspaceId)
     useLayoutEffect(() => {
         const transcript = editorHistory(history, messages)
         if (workspaceId) {
             if (beganAsDraft.current) {
-                inputs.rememberCreation({ prompt: "", sourceIds: [] })
+                inputs.endCreation(entryKey)
                 beganAsDraft.current = false
             }
             // An unsent instruction can outlive the mounted editor. Preserve its explicit scope.
             const retain = thread || explicit || restriction || context?.warning || context?.selected || choice
-            inputs.rememberEditor(workspaceId, retain ? {
+            inputs.rememberEditor(workspaceId, entryKey, retain ? {
                 thread, history: transcript, sourceIds, context, choice, restriction,
             } : undefined)
         } else if (beganAsDraft.current && (thread || initialAnswer)) {
             const subject = context?.selected?.limited ? context.selected.subject : undefined
-            inputs.rememberCreation({ prompt: "", sourceIds, choice, thread, subject, limited: !!subject,
+            inputs.rememberCreation(entryKey, { prompt: "", sourceIds, choice, thread, subject, limited: !!subject,
                 context: { scope: JSON.stringify(sourceIds), model: modelScope, history: transcript,
                     warning: restriction ? expiredComponent : subject ? undefined : tableReselection(context) } })
         }
-    }, [inputs, workspaceId, thread, history, messages, sourceIds, explicit, context, choice, initialAnswer, modelScope, restriction])
+    }, [inputs, entryKey, workspaceId, thread, history, messages, sourceIds, explicit, context, choice, initialAnswer, modelScope, restriction])
 }
 
 function useEditReview(turnScope: string, setMessages: React.Dispatch<React.SetStateAction<AiMessage[]>>,
@@ -182,11 +187,12 @@ function useConversation(options: AssistantOptions) {
     const restriction = limited ? targetId : null
     const [instructions, setInstructions] = useInstructions(inputs, workspaceId)
     const instructionRef = useRef<HTMLTextAreaElement>(null)
+    const columnPrompt = useRef<string | undefined>(undefined)
     const [history, setHistory] = useState(() => options.initialAnswer?.history ?? options.resumed?.history ?? [])
     const [messages, setMessages] = useState<AiMessage[]>(() => initialAnswer ? replyMessages(initialAnswer, null) :
         history.length ? [] : options.resumed?.thread?.dialogueRef ?
             [{ role: "assistant", text: resumedMessage }] : initialMessages)
-    const [separate, setSeparate] = useState<(DraftBlock & { taskReceipt?: string }) | null>(null)
+    const [separate, setSeparate] = useState<(Pick<DraftBlock, "document"> & Pick<AssistantReply, "feedback">) | null>(null)
     const [resume, setResume] = useState<{ ref: NonNullable<AssistantTurn["resumeTask"]>; scope: string; submitted?: boolean }>()
     const [ruleProposals, setRuleProposals] = useState<import("@shared/schemas/workspace-memory").RuleProposal[]>()
     useEffect(() => instructions.subscribe(value => {
@@ -221,7 +227,7 @@ function useConversation(options: AssistantOptions) {
         setScopeNotice(undefined)
         setHistory([])
         setMessages(initialMessages)
-        if (!workspaceId) inputs.rememberCreation({ prompt: "", sourceIds: selectedIds, choice: options.choice })
+        if (!workspaceId) inputs.rememberCreation(options.entryKey, { prompt: "", sourceIds: selectedIds, choice: options.choice })
         options.onForgetHistory?.()
     })
     useEditorDialogue(options, {
@@ -258,17 +264,30 @@ function useConversation(options: AssistantOptions) {
     const consultation = !!turn.thread?.sourceIssue || !!editBlocked || editingLocked || revisionConflict || sourceScope.needsSources || !!context.warning?.expiredLabel ||
         (!!targetId && !target) || !!(context.selected?.limited && (restriction || (context.selected.subject && selectedIds.length !== 1)))
 
-    function selectTarget(id: string | null) {
+    function selectTarget(id: string | null, field?: string) {
         if (busy || editingLocked || editBlocked || proposal.current) return
-        if (id && id !== targetId && (restriction || context.selected?.limited || context.warning?.expiredLabel && !context.warning.component)) {
+        const changed = id !== targetId
+        const tableLimited = context.selected?.limited || context.warning?.expiredLabel && !context.warning.component
+        if (id && (changed || field) && (tableLimited || changed && restriction)) {
             setScopeNotice("当前仍有限制。如需选择其他组件，请先解除限制或清除选择。")
-        } else if (id !== targetId) {
-            setTargetId(id)
-            setLimited(!!id && !!context.warning?.component)
+        } else if (changed || field) {
+            if (changed) {
+                setTargetId(id)
+                setLimited(!!id && !!context.warning?.component)
+            }
             setScopeNotice(undefined)
             if (context.warning?.component) context.release()
             else context.clear()
             resetGeneration()
+            if (field) {
+                const current = instructions.getState()
+                if (current && current !== columnPrompt.current) {
+                    setScopeNotice(`已保留未发送的内容。请在输入框中说明「${field}」列的显示要求。`)
+                } else {
+                    columnPrompt.current = `请用显示脚本格式化「${field}」列，要求是`
+                    setInstructions(columnPrompt.current)
+                }
+            }
         }
         onExpand()
         requestAnimationFrame(() => instructionRef.current?.focus())
@@ -280,7 +299,7 @@ function useConversation(options: AssistantOptions) {
         continueTask(ref: NonNullable<AssistantTurn["resumeTask"]>) {
             context.startOver()
             setResume({ ref, scope: turnScope })
-            setInstructions("继续完善所选制作任务，保留已有修改，先核实待复核事项。")
+            setInstructions("继续完善所选制作任务，保留已有修改。")
             requestAnimationFrame(() => instructionRef.current?.focus())
         },
         ruleProposals, setRuleProposals,
@@ -361,7 +380,7 @@ function submitTurn(options: AssistantOptions, conversation: Conversation, instr
         }
         if (candidate.mode === "create") {
             context.remember(answer)
-            setSeparate({ ...candidate, taskReceipt: feedback?.taskReceipt })
+            setSeparate({ document: candidate.document, feedback })
             if (candidate.presentation === "live") clearSubmitted()
             return
         }
@@ -369,7 +388,7 @@ function submitTurn(options: AssistantOptions, conversation: Conversation, instr
         context.clear()
         reviewAssistantEdit({
             candidate, answer: { ...answer, feedback: feedback?.taskProgress ? { ...feedback, notices: [], partial: undefined } : undefined },
-            reviewRequired: !!feedback?.reviewEdit,
+            reviewRequired: !workspaceId || !!feedback?.reviewEdit || !!(feedback?.taskProgress && requiresDraftReview(feedback.taskProgress)),
             context, draft, scope,
             target: restriction ? target : undefined, sourceNames, clearSubmitted, setMessages, setReview,
             onApply: (document, remember) => onApply(document, saved => {
@@ -407,6 +426,9 @@ function instructionForm(options: AssistantOptions, conversation: Conversation) 
         instructions,
         updateInstruction: (value: string) => setInstructions(value),
         messages,
+        // Save status belongs to this editor, never to the stored conversation text.
+        initialPreviewStatus: options.workspaceId ? "已生成草稿并保存为工作台。"
+            : options.saveError || savingOrRefreshing ? undefined : "已生成工作台草稿，尚未保存。",
         hasThread: !!turn.thread,
         dialogueRef: turn.thread?.dialogueRef,
         creationHistory: conversation.history,
@@ -467,6 +489,7 @@ export function useWorkspaceAssistant(options: AssistantOptions) {
         separate,
         dismissSeparate(saved: boolean) {
             if (!saved) turn.recordEvent("discarded")
+            else setMessages(current => [...current, { role: "assistant", text: "已另存为新工作台。" }])
             setSeparate(null)
         },
         dismissReview: conversation.dismissReview,

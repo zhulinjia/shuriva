@@ -42,7 +42,9 @@ export function workspaceDictionaryStep(context: Input) {
     const sourceId = sources[0]!.id
     const schema = results.find(r => r.tool === "describe_dataset")
     if (!schema) return toolCall("describe_dataset", { sourceId, tableName: "orders" })
-    const { columns } = schema.data as { columns: Column[] }
+    const data = schema.data as { deferred: true } | { columns: Column[] }
+    if ("deferred" in data) return toolCall("recall_results", { refs: [schema.ref] })
+    const { columns } = data
     assert.deepEqual(columns.filter(c => c.targetRef).map(c => c.name), ["status"])
     const state = columns.find(c => c.name === "status")!
     if (!results.some(r => r.tool === "inspect_field")) {
@@ -57,8 +59,8 @@ export function workspaceDictionaryStep(context: Input) {
     // Keep the original three creation paths intact. Only the fourth proposal
     // injects undeclared keys, with distinct sentinels for names and values.
     const inject = ++proposals === 4
-    return toolCall("propose_workspace", { mode: "create", presentation: "live", candidate: {
-        version: 2, title: "订单管理",
+    return toolCall("propose_workspace", { create: {
+        title: "订单管理",
         queries: [{ id: "orders", datasourceId: sourceId, sql: "SELECT id, reference, status FROM orders ORDER BY id", limit: 20 }],
         components: [{ type: "table", id: "list", title: "订单列表", queryId: "orders", controls: [
             { field: "reference", operator: "contains", label: "搜索订单号", ...(inject && { privateExtraA: "privatePayloadA" }) },

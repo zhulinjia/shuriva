@@ -26,15 +26,13 @@ test("create, append and standalone reads share the submitted SQL and exact outp
         {type:"query.add",query:{id:"extra",datasourceId:id,sql}},
         ...cards.map(c=>({type:"component.add",component:{...c,queryId:"extra"}})),
     ]
-    const edit = scriptedReads(id,[toolCall("propose_workspace",{mode:"operations",candidate:{operations}})],{
-        actions:[{kind:"add",outputs:cards.map(c=>c.type)}],
-    })
+    const edit = scriptedReads(id,[inspect,toolCall("propose_workspace",{ operations })])
     const doc = assertDraft(await edit.run("追加统计",existing))
     assert.deepEqual(doc.queries[0],existing.queries[0])
     assert.equal(doc.queries[1]?.sql,sql)
     assert.deepEqual(doc.components.slice(1).map(c => c.type === "count" && c.period?.range),ranges)
     assert.deepEqual(edit.prepared.map(query => query.sql), ranges.map(() => sql))
-    assert.match(JSON.stringify(edit.requests[0]), /metadata/)
+    assert.match(JSON.stringify(edit.requests[0]), /bindings/)
     const standalone = scriptedReads(id,[inspect,toolCall("propose_sql",{ sourceId:id,sql,destination:"query" })])
     assert.partialDeepStrictEqual((await standalone.run("单独查",existing))[0],{kind:"sql",sql})
     assert.equal(standalone.prepared[0]?.sql,sql)
@@ -44,8 +42,11 @@ test("create, append and standalone reads share the submitted SQL and exact outp
 test("equivalent catalog searches do not multiply observations or reset progress",async () => {
     const task = scriptedReads(id,["event","even","eve","ev"].map(search=>toolCall("list_datasets",{search})))
     const blocks = await task.run()
-    assert.ok(task.requests.length<=4)
-    assert.equal((task.requests[2] as {results:unknown[]}).results.length,1)
+    const decisions = task.requests.slice(0, -1) as { results: { ref: string }[]; progress?: { lookupStalled?: boolean } }[]
+    assert.equal(decisions.length, 4)
+    for (const step of decisions.slice(1)) assert.deepEqual(step.results.map(r => r.ref), ["r1"])
+    assert.equal(decisions.at(-1)?.progress?.lookupStalled, true)
+    assert.partialDeepStrictEqual(task.requests.at(-1), { purpose: "explain_failure", stopped: "repeat_read" })
     assert.ok(!blocks.some(b=>b.kind==="draft"))
 })
 
@@ -69,10 +70,10 @@ test("different languages and time labels never alter SQL or infer a missing per
     }
 })
 
-test("repairing or replanning a failed append cannot silently create a second workspace",async () => {
+test("only an explicit create may open a separate workspace from an active draft",async () => {
     const current = await before()
     const initial = structuredClone(current)
-    const task = scriptedReads(id,[toolCall("describe_workspace",{}),inspect,readProposal(id,sql,cards)])
+    const task = scriptedReads(id,[toolCall("describe_workspace",{}),inspect,toolCall("propose_workspace",{operations:[{type:"component.add",component:{...cards[0],queryId:"missing"}}]})])
     assert.ok(!(await task.run("追加",current)).some(b=>b.kind==="draft"))
     assert.deepEqual(current,initial)
     assert.equal(task.prepared.length,0)

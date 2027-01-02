@@ -1,10 +1,7 @@
-import { editPlanSchema } from "../workspaces/editing/schemas/edit-plan.js"
 import { isReadStatement } from "../datasources/sql/syntax.js"
 import type { Turn } from "./turn-state.js"
-import { noteSubmission } from "./delivery-goal.js"
 import { isSqlTool } from "./tools/propose-sql.js"
 
-const editKinds = new Set<string>(editPlanSchema.shape.actions.element.options.map(action => action.shape.kind.value))
 
 // Only the specialist that validated a target can create a reminder. Never
 // persist arguments, model explanations, values or this turn's references.
@@ -35,7 +32,7 @@ export function privateDecision(turn: Turn) {
     return true
 }
 
-// History protection is monotonic within this turn, including across a replan.
+// History protection is monotonic within this turn, including after changing approach.
 export function protectContext(turn: Turn, step?: Turn["isolatedStep"]) {
     if (!step) turn.isolatedStep = undefined
     else if (!turn.privateContext) turn.isolatedStep = step
@@ -51,15 +48,13 @@ export function protectSubmission(turn: Turn, raw: unknown) {
         if (!call || typeof call !== "object" || !("tool" in call)) continue
         const { tool } = call
         if (typeof tool !== "string") continue
-        noteSubmission(turn, tool)
         turn.receipts?.submit(tool)
         const args = "args" in call && call.args && typeof call.args === "object" ? call.args : undefined
-        if (tool === "inspect_field" && args && "correction" in args) protectContext(turn)
+        if (tool === "inspect_field" && (!args || "correction" in args)) protectContext(turn)
         if (tool === "inspect_field" && !turn.inspections?.creation) protectContext(turn, args && "targetRef" in args ? "inspection" : undefined)
         if (tool === "apply_field_dictionary" || tool === "plan_transform") protectContext(turn, tool === "plan_transform" ? "script" : undefined)
         if (isSqlTool(tool) && (!args || "destination" in args && args.destination === "mutation" ||
             !("sql" in args) || typeof args.sql !== "string" || !isReadStatement(args.sql))) protectContext(turn)
-        if (tool === "plan_workspace" && (!args || !("actions" in args) || !Array.isArray(args.actions) ||
-            args.actions.some(item => !item || !editKinds.has(item.kind)))) protectContext(turn)
+        if (tool === "plan_workspace" || tool === "replan") protectContext(turn)
     }
 }

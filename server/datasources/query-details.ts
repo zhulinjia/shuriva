@@ -13,8 +13,7 @@ export function describeCompiledQuery(engine: DatasourceEngine, query: Workspace
     const page = mode === "rows" ? {
         limit: table?.pageSize ?? query.limit, offset: query.offset, extraRow: !!options.pageInfo,
     } : undefined
-    const features: QueryDetails["features"] = []
-    if (query.sql) features.push("custom")
+    const features: QueryDetails["features"] = ["custom"]
     if (query.annotations?.measures?.length || query.annotations?.dimensions?.length) features.push("group")
     if (query.annotations?.unique) features.push("distinct")
     if (query.filters.length || table?.search || table?.where || options.chart?.range || options.period) features.push("filters")

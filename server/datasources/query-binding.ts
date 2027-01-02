@@ -8,7 +8,8 @@ import { compileDataset } from "./sql/select.js"
 import { allowField, policyTable } from "./access-policy.js"
 import { invalidParams } from "./filter-values.js"
 import type { QueryRelation } from "./query-relations.js"
-export { isDateTime } from "./field-capabilities.js"
+import { isDateTime } from "./field-capabilities.js"
+export { isDateTime }
 
 function unavailable(): never {
     throw new ServiceError("invalid_input", "查询引用的表或字段不可用，或重复选择了字段。", "workspace_field_unavailable")
@@ -36,17 +37,22 @@ type NativeRead = Pick<WorkspaceQuery, "id" | "datasourceId" | "parameters" | "i
 // The caller supplies only its authorized schema. No client-supplied projection is trusted.
 export function bindNativeRead(input: NativeRead, tables: readonly DatasourceTable[], engine: DatasourceEngine,
     relations: readonly QueryRelation[] = [], access?: SourceAccess) {
-    const dataset = compileDataset(input.sql, tables, engine, relations, "", access, input.parameters)
+    const api = isApiEngine(engine)
+    const dataset = compileDataset(input.sql, tables, api ? "sqlite" : engine, api ? [] : relations, "", access, input.parameters)
     const { table, annotations } = dataset
-    const identity = recordIdentity(dataset)
+    const binding = api && tables.find(t => t.name === table.name)?.api
+    if (api && (!binding || dataset.dependencies.size !== 1)) unavailable()
+    const identity = !api && recordIdentity(dataset)
     const parsed = querySchema.safeParse({
         ...input, operation: queryOperation, table: table.name, fields: table.columns.map(c => c.name),
+        ...(binding && { api: { revision: binding.revision } }),
         ...(identity && { identity }), ...(annotations && { annotations }),
     })
     if (!parsed.success) {
         throw new ServiceError("invalid_input", "SQL 输出列数量、名称或类型不符合工作台契约。请减少列数并使用唯一别名。", "sql_invalid")
     }
-    return { query: parsed.data, columns: table.columns }
+    return { query: parsed.data, columns: table.columns, order: dataset.order, simple: dataset.simple, grouped: dataset.grouped,
+        unprojectedGrouping: dataset.unprojectedGrouping, directSource: dataset.directSource, filtered: dataset.filtered, limited: dataset.limited, rowLimit: dataset.rowLimit }
 }
 
 export function resolveQueryTable(
@@ -61,14 +67,16 @@ export function resolveQueryTable(
     if (isApiEngine(engine) !== !!query.api) unavailable()
     const { table: name, fields, api } = query
     const base = tables.find(t => t.name === name) ?? unavailable()
-    if (api) {
-        if (query.sql || !base.api || base.api.revision !== api.revision || new Set(fields).size !== fields.length) unavailable()
-        const columns = new Map(base.columns.map(column => [column.name, column]))
-        const outputTable = { name, columns: fields.map(field => columns.get(field) ?? unavailable()) }
-        return { table: base, inputTable: base, outputTable, dataset: undefined }
+    if (api && (!base.api || base.api.revision !== api.revision || query.identity)) unavailable()
+    if (api && query.timeAxis) {
+        const { field } = query.timeAxis
+        if (access) allowField(policyTable(access, name), field)
+        if (!base.columns.some(c => c.name === field && isDateTime(c.type))) invalidParams("接口时间轴需要日期或日期时间字段。")
     }
     if (!query.sql) invalidParams("需要提供只读 SQL。")
-    const dataset = compileDataset(query.sql, tables, engine, relations, qualifier, access, query.parameters, input)
+    const dataset = api
+        ? compileDataset(query.sql, [base], "sqlite", [], "", access, query.parameters, input)
+        : compileDataset(query.sql, tables, engine, relations, qualifier, access, query.parameters, input)
     const { table } = dataset
     if (table.name !== name || table.columns.length !== fields.length ||
         table.columns.some((column, index) => fields[index] !== column.name)) {

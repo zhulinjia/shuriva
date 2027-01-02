@@ -41,7 +41,7 @@ export default async function traceHistory(page, origin) {
     const created = await page.request.post(origin + "/api/workspaces", {
         headers: { origin, "x-shuriva-request": "1", "x-shuriva-log-draft": draft },
         data: {
-            version: 2, title: "对话记录",
+            version: 3, title: "对话记录",
             queries: [{
                 id: "q",
                 datasourceId: input.datasourceIds[0],
@@ -170,7 +170,7 @@ export default async function traceHistory(page, origin) {
     await page.keyboard.press("Escape")
     await rows.waitFor({ state: "hidden" })
     const saved = await checkWorkspaceLabels(page, origin, input, rows)
-    await checkReviewDiagnostics(page, endpoint, data, open, rows)
+    await checkRepairDiagnostics(page, endpoint, data, open, rows)
     await checkVirtualConsole(page, endpoint, viewport, data, id, open)
     await checkWorkspaceView(page, origin, saved)
 }
@@ -236,6 +236,15 @@ async function checkWorkspaceView(page, origin, saved) {
     await page.keyboard.press("Escape")
     await scope.waitFor({ state: "hidden" })
     assert.equal(page.url(), origin + "/community")
+
+    await page.getByRole("button", { name: "运行日志 会员统计" }).click()
+    await kindButton("AI").click()
+    await rows.getByRole("button", { name: "请求信息 " + requestId.slice(0, 8) }).first().click()
+    await page.getByRole("link", { name: "查看 AI 执行明细" }).click()
+    const overview = page.getByRole("region", { name: "本轮概况" })
+    await overview.getByText(requestId, { exact: true }).waitFor()
+    await overview.getByText(id, { exact: true }).waitFor()
+    assert.equal(new URL(page.url()).searchParams.get("section"), "ai-logs")
 }
 
 async function checkConsoleLayout(scope) {
@@ -257,7 +266,7 @@ async function checkWorkspaceLabels(page, origin, { datasourceIds, aiModel }, ro
     const conversationId = crypto.randomUUID()
     for (const title of ["订单看板", "会员统计", "订单看板"]) {
         const created = await page.request.post(origin + "/api/workspaces", { headers, data: {
-            version: 2, title,
+            version: 3, title,
             queries: [{
                 id: "q",
                 datasourceId: datasourceIds[0],
@@ -306,36 +315,28 @@ async function checkWorkspaceLabels(page, origin, { datasourceIds, aiModel }, ro
     return saved
 }
 
-async function checkReviewDiagnostics(page, endpoint, data, open, rows) {
+async function checkRepairDiagnostics(page, endpoint, data, open, rows) {
     // Exercise the console independently of provider latency and response wording.
     const sample = data.items.find(row => row.kind === "ai")
-    const initial = { calls: 1, items: 3, elapsedMs: 300, inputTokens: 90, outputTokens: 24 }
-    const local = { calls: 1, items: 1, elapsedMs: 120, inputTokens: 40, outputTokens: 9 }
-    const model = (phase, usage) => ({
-        kind: "model", purpose: "step", tool: "review_delivery", action: "call", observations: 0, bytes: 80,
-        review: { phase, revision: 2, items: usage.items }, elapsedMs: usage.elapsedMs,
-        inputTokens: usage.inputTokens, outputTokens: usage.outputTokens,
-    })
+    const model = { kind: "model", purpose: "step", action: "call", observations: 0, bytes: 80 }
     const trace = {
-        ...sample, outcome: "partial", calls: 2, inputTokens: 130, outputTokens: 33, elapsedMs: 420,
-        repair: "none", correctionUsage: undefined, reviewUsage: { initial, local },
+        ...sample, outcome: "draft", calls: 2, inputTokens: 130, outputTokens: 33, elapsedMs: 420,
+        repair: "accepted", correctionUsage: { local: 1, resubmit: 0, calls: 1, inputTokens: 40, outputTokens: 9 },
         events: [
-            { at: 300, event: model("initial", initial) },
-            { at: 300, event: { kind: "decision", reason: "validation", tool: "review_delivery",
-                itemIndex: 0, issue: "review_kind_mismatch", expectedKind: "control", actualKind: "column" } },
-            { at: 420, event: model("local", local) },
-            { at: 420, event: { kind: "decision", reason: "review", tool: "review_delivery", completed: 2, pending: 1 } },
+            { at: 300, event: { ...model, tool: "propose_workspace", elapsedMs: 300, inputTokens: 90, outputTokens: 24 } },
+            { at: 300, event: { kind: "decision", reason: "validation", tool: "propose_workspace",
+                stage: "binding", issue: "workspace_invalid_chart_binding" } },
+            { at: 420, event: { ...model, tool: "repair_proposal", correction: "local", elapsedMs: 120,
+                inputTokens: 40, outputTokens: 9 } },
         ],
     }
     await page.route(endpoint + "**", route => route.fulfill({ json: { ...data, items: [trace] } }), { times: 1 })
     await open.click()
-    await rows.getByText(/首次复核 3 项 · 版本 2/).waitFor()
-    await rows.getByText(/局部复核 1 项 · 版本 2/).waitFor()
-    await rows.getByText(/第 1 项 · 证据类型不符 · 预期为控件 · 实际为展示列/).waitFor()
-    await rows.getByText(/已完成 2 项 · 待办 1 项/).waitFor()
+    await rows.getByText(/数据绑定 · workspace_invalid_chart_binding/).waitFor()
+    await rows.getByText(/局部修复 · 120 ms/).waitFor()
+    assert.doesNotMatch(await rows.innerText(), /复核交付|需求清单核对结果/)
     await rows.getByRole("button", { name: "请求信息 " + trace.requestId.slice(0, 8) }).first().click()
-    await page.getByText(/首次复核 1 次 · 共 3 项 · 300 ms · 输入 90 \/ 输出 24 Token/).waitFor()
-    await page.getByText(/局部复核 1 次 · 共 1 项 · 120 ms · 输入 40 \/ 输出 9 Token/).waitFor()
+    await page.getByText(/局部修复 1 次 · 完整重提 0 次 · 修复期间调用 1 次 · 输入 40 \/ 输出 9 Token/).waitFor()
     await page.keyboard.press("Escape")
     await page.keyboard.press("Escape")
     await rows.waitFor({ state: "hidden" })

@@ -35,6 +35,10 @@ export default async function assistantColumns(page, origin) {
     assert.equal(draft.mode, "edit")
     assert.equal(draft.presentation, "live")
     assert.deepEqual(draft.document.queries, first.document.queries)
+    const review = page.getByRole("dialog", { name: "确认工作台变更" })
+    await review.waitFor()
+    assert.deepEqual(writes, [])
+    await review.getByRole("button", { name: "确认并保存" }).click()
     const saved = await (await creating).json()
     assert.deepEqual(saved.document, draft.document)
     await page.getByText("已自动保存", { exact: true }).waitFor()
@@ -45,11 +49,13 @@ export default async function assistantColumns(page, origin) {
         await button(label).waitFor()
         await button("订单状态").waitFor()
         await button("下单日期").waitFor()
-        await table.locator("time").first().waitFor()
-        const badges = table.locator('tbody [data-slot="badge"]')
-        assert.equal(await badges.count(), 13)
-        assert.deepEqual(new Set(await badges.allTextContents()), new Set(["open", "paid"]))
-        assert.equal(await table.locator("time").count(), 13)
+        const statuses = table.getByRole("cell", { name: /^(open|paid)$/ })
+        const dates = table.getByRole("cell", { name: /^2026-06-0[12]$/ })
+        await statuses.first().waitFor()
+        assert.equal(await statuses.count(), 13)
+        assert.deepEqual(new Set(await statuses.allTextContents()), new Set(["open", "paid"]))
+        assert.equal(await dates.count(), 13)
+        assert.deepEqual(new Set(await dates.allTextContents()), new Set(["2026-06-01", "2026-06-02"]))
     }
     await verify("单号")
     const sorted = page.waitForRequest((request) => request.url() === url + "/query" &&
@@ -58,6 +64,9 @@ export default async function assistantColumns(page, origin) {
     await sorted
     const saving = page.waitForResponse((r) => r.url() === url && r.request().method() === "PUT")
     const renamed = await send("单号改名")
+    await review.waitFor()
+    assert.deepEqual(writes, ["POST"])
+    await review.getByRole("button", { name: "确认并保存" }).click()
     const updated = await (await saving).json()
     assert.equal(turns[2].editor.kind, "saved")
     assert.equal(turns[2].editor.workspaceId, saved.id)
@@ -99,7 +108,7 @@ export default async function assistantColumns(page, origin) {
     const history = page.getByRole("dialog", { name: "版本历史" })
     await history.getByRole("button", { name: `查看版本 ${latest.revision}（当前）` }).waitFor()
     assert.equal(await button("恢复此版本").isDisabled(), true)
-    const previewColumn = (name) => history.getByRole("columnheader", { name, exact: true })
+    const previewColumn = (name) => history.getByRole("columnheader").filter({ has: page.getByRole("button", { name, exact: true }) })
     await previewColumn("订单编号").waitFor()
     const reading = page.waitForRequest((request) => request.url() === url + "/versions/query" &&
         request.postDataJSON().targetRevision === 0)
@@ -111,7 +120,7 @@ export default async function assistantColumns(page, origin) {
     assert.equal(await previewColumn("订单编号").count(), 0)
     const sort = page.waitForRequest((request) => request.url() === url + "/versions/query" &&
         request.postDataJSON().targetRevision === 0 && request.postDataJSON().params?.orderBy?.field === "reference")
-    await previewColumn("reference").getByRole("button").click()
+    await previewColumn("reference").getByRole("button", { name: "reference", exact: true }).click()
     await sort
     await history.getByRole("tab", { name: "修改详情" }).click()
     await history.getByText("恢复后将改变", { exact: true }).waitFor()

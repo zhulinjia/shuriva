@@ -27,7 +27,7 @@ const insight = { kind: "insight", valueField: "amount" }
 
 function document(recordView?: object, data = query) {
     return workspaceDocumentSchema.parse({
-        version: 2, title: "记录", queries: [data], components: [{ ...table, ...(recordView && { recordView }) }],
+        version: 3, title: "记录", queries: [data], components: [{ ...table, ...(recordView && { recordView }) }],
     })
 }
 
@@ -82,8 +82,11 @@ test("record view checks resolve aggregation and related-table aliases to their 
 test("version previews strip historical alert and KPI literals while preserving panel structure", () => {
     const kpi = { target: 845672, baseline: 712394, warning: { operator: "lt", value: 641259 } }
     const input = workspaceDocumentSchema.parse({
-        ...document(alert), components: [
-            { ...table, recordView: alert, panel: { id: "rows", mode: "dialog", title: "明细" } },
+        ...document(alert), layout: { type: "container", id: "root", direction: "vertical", children: [
+            { type: "panel", id: "rows", mode: "dialog", title: "明细", children: [{ type: "component", componentId: table.id }] },
+            { type: "component", componentId: "metric" }, { type: "component", componentId: "count" },
+        ] }, components: [
+            { ...table, recordView: alert },
             { id: "metric", type: "metric", queryId: query.id, title: "金额", field: "amount", kpi },
             { id: "count", type: "count", queryId: query.id, title: "笔数", kpi },
         ],
@@ -97,7 +100,7 @@ test("version previews strip historical alert and KPI literals while preserving 
     assert.ok(metric?.type === "metric" && !metric.kpi)
     assert.ok(count?.type === "count")
     assert.equal(count.kpi, undefined)
-    assert.equal(list.panel?.id, "rows")
+    assert.deepEqual(projected.layout, input.layout)
     assert.equal(workspaceDocumentSchema.safeParse({
         ...input, components: [list, metric, { ...count, kpi: { ...kpi, openPanel: "rows" } }],
     }).success, false)
@@ -111,8 +114,9 @@ test("AI sees an alert's shape but not its stored threshold and can retain it on
     assert.deepEqual(visible.components[0], { ...table, recordView: { kind: "alert", valueField: "amount", operator: "gt" } })
     assert.equal(displayScope(input).project("预警值 946,753"), undefined)
     const restored = workspaceDocumentSchema.parse(retainChartConfig(input, { ...visible, queries: input.queries }))
-    assert.deepEqual(restored, input)
-    const edit = prepareWorkspaceEdit(input, { operations: [{ type: "component.rename", componentId: table.id, title: "新名称" }] })
+    assert.deepEqual(restored, { ...input, layout: { id: "root", type: "container", direction: "vertical",
+        children: [{ type: "component", componentId: table.id }] } })
+    const edit = prepareWorkspaceEdit(input, { operations: [{ type: "component.update", componentId: table.id, changes: { title: "新名称" } }] })
     assert.ok(edit)
     assert.equal(validateRetainedValues(edit.document, input), undefined)
     const changed = prepareWorkspaceEdit(input, { operations: [{
@@ -126,7 +130,7 @@ test("AI sees an alert's shape but not its stored threshold and can retain it on
 test("an alert cannot silently reuse a private threshold on a different existing query", () => {
     const other = { ...query, id: "other", table: "archive" }
     const original = workspaceDocumentSchema.parse({
-        version: 2, title: "双查询", queries: [query, other],
+        version: 3, title: "双查询", queries: [query, other],
         components: [{ ...table, recordView: alert }, { ...table, id: "a" }, { ...table, id: "b", queryId: other.id }],
     })
     const next = workspaceDocumentSchema.parse({

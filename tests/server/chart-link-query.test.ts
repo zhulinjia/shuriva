@@ -62,7 +62,7 @@ test("only a chart opening its own point detail needs an exactly comparable dime
             { name: "buyer", type }, { name: "amount", type: "integer" }, { name: "id", type: "integer", primaryKeyPosition: 1 },
             { name: "state", type: "text" }, { name: "channel", type: "text" },
         ] }]
-        const document = workspaceDocumentSchema.parse({ version: 2, title: "订单", queries: [customer, list],
+        const document = workspaceDocumentSchema.parse({ version: 3, title: "订单", queries: [customer, list],
             components: [source, inspect ? { ...table, subview: view() } : table] })
         validateWorkspaceBindings(document, new Map([[id, { engine: "sqlite", tables, primaryKeyTables: tables }]]))
     }
@@ -76,7 +76,7 @@ test("only a chart opening its own point detail needs an exactly comparable dime
 test("owner predicates invalidate only the private reads, independent lists keep their state", () => {
     const { customer, totals, list } = queries(randomUUID())
     const document = (state = paid.value) => workspaceDocumentSchema.parse({
-        version: 2, title: "订单", queries: [{ ...customer, parameters: { state } }, totals, list],
+        version: 3, title: "订单", queries: [{ ...customer, parameters: { state } }, totals, list],
         components: [source, { ...trend, subview: view() }, table],
     })
     const previous = document()
@@ -112,7 +112,7 @@ async function setup(t: TestContext, owner = source.id) {
     const headers = { ...WRITE_HEADERS, cookie, "x-shuriva-page-info": "1" }
     const post = (url: string, payload: object, extra = {}) => app.inject({ method: "POST", url, payload, headers: { ...headers, ...extra } })
     const document = {
-        version: 2, title: "订单", queries: [customer, calendar, totals, list, { ...list, id: "public" }],
+        version: 3, title: "订单", queries: [customer, calendar, totals, list, { ...list, id: "public" }],
         components: [source, period, { ...trend, subview: view(owner) }, { ...table, subview: view(owner) },
             { ...table, id: "separate", queryId: "public" }],
     }
@@ -131,7 +131,7 @@ async function setup(t: TestContext, owner = source.id) {
 }
 
 const row = (id: number) => ({ id, amount: id * 10 })
-const page = (...ids: number[]) => ({ rows: ids.map(row), hasMore: false })
+const page = (...ids: number[]) => ({ rows: ids.map(row), hasMore: false, defaultSorts: [{ field: "id", direction: "asc" }] })
 
 test("private table intersects both fixed filters, table controls and OR groups, pages and concurrent totals in saved or preview mode", async (t) => {
     const { read, post, document } = await setup(t)
@@ -146,7 +146,7 @@ test("private table intersects both fixed filters, table controls and OR groups,
         read(buyer, params, table.id, { "x-shuriva-page-info": "total" }),
         read(buyer), read({ ...buyer, value: "B" }), read({ ...buyer, value: "A' OR 1=1 --" }),
     ])
-    assert.deepEqual(first, { rows: [row(7), row(5)], hasMore: true })
+    assert.deepEqual(first, { rows: [row(7), row(5)], hasMore: true, defaultSorts: [{ field: "id", direction: "asc" }] })
     assert.deepEqual(second, page(2))
     assert.deepEqual(total, { total: 3 })
     assert.deepEqual(a, page(1, 2, 4, 5, 7))
@@ -230,7 +230,7 @@ test("saving private views accounts for chart page ranges, target controls and t
     const count = { id: "count", title: "笔数", type: "count", queryId: list.id, subview: view(),
         filters: [minimum, { field: "channel", operator: "eq", value: "web" }] }
     const save = (withCount: boolean) => post(root, {
-        version: 2, title: "预算", components: [chart, withCount ? count : { ...table, subview: view() }],
+        version: 3, title: "预算", components: [chart, withCount ? count : { ...table, subview: view() }],
         queries: [customer, list],
     })
     for (const withCount of [false, true]) {
@@ -248,7 +248,7 @@ test("time targets reserve the configured date window in addition to incoming ch
     const { post, totals, customer } = await setup(t)
     for (const range of [undefined, { type: "rolling", unit: "day", count: 7 }] as const) {
         const accepted = await post(root, {
-            version: 2, title: "日期预算", queries: [customer, totals],
+            version: 3, title: "日期预算", queries: [customer, totals],
             components: [source, { ...trend, subview: view(), time: { range } }],
         })
         assert.equal(accepted.statusCode, 201, accepted.body)
@@ -265,7 +265,7 @@ test("saves, previews and reads enforce column rights on the chart dimension, ph
     const path = "/api/datasources/" + list.datasourceId
     const { preferences } = (await app.inject({ method: "GET", url: path + "/schema", headers })).json()
     const document = {
-        version: 2, title: "图表权限", queries: [customer, calendar, list, { ...list, id: "byDate" }, { ...list, id: "public", inputs: ["amount"] }],
+        version: 3, title: "图表权限", queries: [customer, calendar, list, { ...list, id: "byDate" }, { ...list, id: "public", inputs: ["amount"] }],
         components: [{ ...source, pageFilters: table.controls }, period, { ...table, controls: undefined, subview: view() },
             { ...table, id: "byDate", queryId: "byDate", controls: undefined, subview: view(period.id) },
             { ...table, id: "public", queryId: "public", controls: undefined }],
@@ -428,7 +428,7 @@ test("preview and save revalidate both endpoints against the editing scope and a
 
 test("private tables can own row details without allowing direct, cross-source or chained chart targets", () => {
     const { customer, totals, list } = queries(randomUUID())
-    const draft = { version: 2, title: "订单", queries: [customer, totals, list], components: [source, trend, { ...table, subview: view() }] }
+    const draft = { version: 3, title: "订单", queries: [customer, totals, list], components: [source, trend, { ...table, subview: view() }] }
     const controls = { type: "count", id: "count", queryId: "list", title: "数量", filtersFrom: { tableId: "list", controlIds: ["channel"] } }
     const detail = { type: "detail", id: "detail", queryId: "list", title: "详情", rowFrom: { componentId: "list", keyField: "id" } }
     const child = { type: "table", id: "child", queryId: "child", title: "子表", rowsFrom: {

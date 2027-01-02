@@ -24,7 +24,7 @@ const rowsBindingSchema = rowsReferenceSchema.extend({
     mappingFingerprint: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
 })
 
-const publicColumn = z.strictObject({
+const tableColumnSchema = z.strictObject({
     field: identifier.describe("查询 fields 中的原始输出名，不可改成显示标题。"),
     label: z.string().trim().min(1).max(120).optional().describe("表头显示文字，不改变查询绑定。"),
     width: z.number().int().min(64).max(800).optional(),
@@ -37,9 +37,6 @@ const publicColumn = z.strictObject({
     hint: z.string().trim().max(240).optional(),
 })
     .refine(({ field: _field, ...settings }) => Object.values(settings).some((value) => value !== undefined), publicRule("请提供列展示配置。"))
-const tableColumnSchema = publicColumn
-export const proposalColumnsSchema = z.array(publicColumn).min(1).max(100)
-    .refine((items) => new Set(items.map(({ field }) => field)).size === items.length, publicRule("每个字段只能有一项展示配置。"))
 export type WorkspaceTableColumn = z.infer<typeof tableColumnSchema>
 export const tableColumnsSchema = z.array(tableColumnSchema).min(1).max(100)
     .refine((items) => new Set(items.map(({ field }) => field)).size === items.length, publicRule("每个字段只能有一项展示配置。"))
@@ -56,6 +53,4 @@ export const interactiveTable = tableSchema
     })
     .describe("展示列表，可按字段添加运行时筛选控件。")
 
-export const proposalTable = interactiveTable.omit({ views: true }).extend({
-    columns: proposalColumnsSchema.optional(), rowsFrom: rowsReferenceSchema.optional(),
-})
+export const proposalTable = interactiveTable.omit({ views: true }).extend({ rowsFrom: rowsReferenceSchema.optional() })

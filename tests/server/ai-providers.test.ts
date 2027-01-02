@@ -10,7 +10,7 @@ import { readConfiguration } from "../../server/ai/config-store.js"
 import { selectConfig } from "../../server/ai/settings-policy.js"
 import { providerInput } from "../fixtures/model-service.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
-import { assertClarification, assistantInput } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, proposalDocument } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, documentFor, WRITE_HEADERS } from "./fixture.js"
 
@@ -155,7 +155,7 @@ test("each preset uses its own protocol for connection tests and controlled work
                 if (context.purpose === "connection_test") return reply(response, call, { ok: true })
                 const evidence = context.results?.find(({ tool }) => tool === "describe_dataset")
                 if (!evidence) return reply(response, call, { kind: "call", tool: "describe_dataset",
-                    args: { sourceId, tableName: "records", delivery: { goal: "create", requirements: [{ requirement: "Show records" }] } } })
+                    args: { sourceId, tableName: "records" } })
                 if (!context.results?.some(({ tool }) => tool === "list_workspace_capabilities")) {
                     return reply(response, call, { kind: "call", tool: "list_workspace_capabilities", args: { category: "component" } })
                 }
@@ -167,9 +167,7 @@ test("each preset uses its own protocol for connection tests and controlled work
                 const candidate = mode === "invalid-workspace"
                     ? { ...proposal, components: [{ id: "bad", type: "html", html: "injected-script" }] }
                     : proposal
-                reply(response, call, { kind: "call", tool: "propose_workspace", args: {
-                    mode: "create", followUp: true, candidate,
-                } })
+                reply(response, call, { kind: "call", tool: "propose_workspace", args: { create: proposalDocument(candidate), followUp: true } })
             })
             const settings = {
                 provider, serviceId: ids[provider],

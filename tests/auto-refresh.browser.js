@@ -17,7 +17,7 @@ export default async function autoRefresh(page, origin) {
     ]
     const created = await page.request.post(origin + "/api/workspaces", {
         headers, data: {
-            version: 2, title: "独立刷新",
+            version: 3, title: "独立刷新",
             queries: [{
                 id: "q",
                 datasourceId: source.id,

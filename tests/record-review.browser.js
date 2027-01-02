@@ -7,7 +7,7 @@ export default async function recordReview(page, origin) {
     assert.ok(login.ok())
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const created = await page.request.post(origin + "/api/workspaces", { headers, data: {
-        version: 2, title: "客户名单",
+        version: 3, title: "客户名单",
         queries: [{ id: "q", datasourceId: source.id, table: "records", identity: "id", fields: ["id", "name", "status"],
             operation: { id: "data.query", version: 2 }, sql: "SELECT id, name, status FROM records ORDER BY id" }],
         components: [{ id: "list", queryId: "q", title: "名单", type: "table" }],

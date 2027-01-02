@@ -2,25 +2,16 @@ import { z } from "zod"
 import { isReadStatement } from "../../datasources/sql/syntax.js"
 import type { ToolStep } from "../tools/types.js"
 import { sqlDestinationHelp } from "../tool-policy.js"
-import { datasetParameters, proposeSqlSchema, queryDatasetInputSchema, validateSqlSchema } from "./workspace-tool-input.js"
-
-export function apiContract({ defaults, target, append }: ToolStep) {
-    const inputSchema = target !== "new" && !append
-        ? queryDatasetInputSchema.extend({ independent: queryDatasetInputSchema.shape.independent.unwrap()
-            .describe("当前没有追加计划。独立查询需填 true，追加到原页面请先声明 add 计划。") })
-        : queryDatasetInputSchema
-    return { inputSchema, outline: datasetParameters(inputSchema, defaults) }
-}
+import { proposeSqlSchema, sqlReadInputSchema, validateSqlSchema } from "./workspace-tool-input.js"
 
 // The server can only propose a mutation, never run it. A file or a standalone
 // turn cannot even propose one. The same policy applies to optional validation.
 export function sqlContract(step: ToolStep, propose: boolean) {
-    const { sqlSources, target, defaults, standaloneOnly } = step
+    const { sqlSources, defaults, standaloneOnly } = step
     const mutation = !standaloneOnly && sqlSources.some(source => source.engine !== "file")
-    const creation = !standaloneOnly && target === "new"
     const modes = proposeSqlSchema.shape.destination.options.filter(dest =>
-        dest === "query" || (dest === "create" ? creation : mutation))
-    const sql = mutation ? validateSqlSchema.shape.sql : validateSqlSchema.shape.sql.describe("只读 SELECT 或 WITH。输出列名唯一，参数用 :name。")
+        dest === "query" || mutation)
+    const sql = mutation ? validateSqlSchema.shape.sql : sqlReadInputSchema.shape.sql
     const shape = propose ? proposeSqlSchema.extend({ sql, destination: z.enum(modes).describe(sqlDestinationHelp(modes)) }) : validateSqlSchema.extend({ sql })
     const source = "请从已授权的数据库或文件来源中选择。"
     const readOnly = "该来源或当前操作仅允许只读 SELECT 或 WITH。"

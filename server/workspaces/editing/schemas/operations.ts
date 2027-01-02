@@ -1,6 +1,6 @@
 import { kpiSchema, sectionsSchema } from "../../../../shared/schemas/workspace-blocks/statistics.js"
 import { MAX_TASK_ITEMS } from "../../../../shared/schemas/task-progress.js"
-import { layoutShape, workspaceWidthSchema } from "../../../../shared/schemas/workspace-blocks/layout.js"
+import { layoutOperationSchema, layoutShape } from "../../../../shared/schemas/workspace-blocks/layout.js"
 import { z } from "zod"
 import { recordEditSchema } from "./record-edit.js"
 import { installedCountDisplaySchema } from "../../../../shared/schemas/count-display.js"
@@ -10,14 +10,14 @@ import {
 import { countSchema, makeCountBlockSchema } from "../../../../shared/schemas/workspace-blocks/count.js"
 import { interactiveDetail } from "../../../../shared/schemas/workspace-blocks/detail.js"
 import { metricSchema } from "../../../../shared/schemas/workspace-blocks/metric.js"
-import { proposalTable, proposalColumnsSchema } from "../../../../shared/schemas/workspace-blocks/table.js"
+import { proposalTable, tableColumnsSchema } from "../../../../shared/schemas/workspace-blocks/table.js"
 import {
     querySchema, interactiveDocument,
 } from "../../../../shared/schemas/workspace.js"
 
 const title = interactiveDocument.shape.title
 const id = querySchema.shape.id
-const beforeId = id.optional().describe("插入到该组件之前。省略时放在末尾。")
+const beforeId = id.optional().describe("插入到该布局节点之前。省略时放在目标容器末尾。")
 
 // Row relationships, saved views and action bindings require their own authorization path.
 const addedComponent = z.discriminatedUnion("type", [
@@ -41,7 +41,7 @@ const appearancePatch = z.strictObject({
     xTitle: appearanceOptions.xTitle.nullable(), yTitle: appearanceOptions.yTitle.nullable(),
 }).refine((patch) => Object.values(patch).some((value) => value !== undefined))
 const changes = z.strictObject({
-    columns: proposalColumnsSchema.nullish().describe("同批有 query.replace 时传新输出列的完整展示列表，null 清除原列设置。其余编辑按列合并。"),
+    columns: tableColumnsSchema.nullish().describe("同批有 query.replace 时传新输出列的完整展示列表，null 清除原列设置。其余编辑按列合并。"),
     controls: proposalTable.shape.controls.nullable().describe("表格筛选控件的最终列表，空数组或 null 清除。"),
     filters: countSchema.shape.filters.nullable(),
     period: countSchema.shape.period.nullable(),
@@ -50,7 +50,6 @@ const changes = z.strictObject({
     recordView: proposalTable.shape.recordView.nullable(),
     recordEdit: recordEditSchema.optional(),
     form: proposalTable.shape.form.nullable(),
-    panel: layoutShape.panel.nullable(),
     pageFilters: layoutShape.pageFilters.nullable(),
     title: title.optional(),
     fieldLabels: chartSchema.shape.fieldLabels.describe("按字段合并，未列出的显示名保留。"),
@@ -69,21 +68,17 @@ const changes = z.strictObject({
 const structure = z.discriminatedUnion("type", [
     z.strictObject({ type: z.literal("query.add"), query: querySchema }),
     z.strictObject({ type: z.literal("query.replace"), query: querySchema }),
-    z.strictObject({ type: z.literal("component.add"), component: addedComponent, beforeId }),
-    z.strictObject({ type: z.literal("column.width"), componentId: id, field: id, width: z.int().min(64).max(800) }),
+    z.strictObject({ type: z.literal("component.add"), component: addedComponent, beforeId,
+        parentId: id.optional().describe("目标容器或面板。省略时按参照节点所在位置或根容器追加。"),
+        tab: z.string().trim().min(1).max(120).optional().describe("目标面板的标签名。") }),
     z.strictObject({ type: z.literal("component.update"), componentId: id, changes }),
     z.strictObject({ type: z.literal("component.remove"), componentId: id }),
-    z.strictObject({ type: z.literal("layout.update"), componentId: id, width: workspaceWidthSchema.or(z.literal("auto")) }),
-    z.strictObject({ type: z.literal("component.move"), componentId: id, beforeId }),
+    ...layoutOperationSchema.options,
 ])
 const operation = z.discriminatedUnion("type", [
     ...structure.options,
     z.strictObject({ type: z.literal("workspace.rename"), title }),
-    z.strictObject({ type: z.literal("component.rename"), componentId: id, title }),
-    z.strictObject({
-        type: z.literal("table.columns"), componentId: id, columns: proposalColumnsSchema,
-    }),
-
+    z.strictObject({ type: z.literal("workspace.describe"), description: interactiveDocument.shape.description.removeDefault() }),
 ])
 
 // Bound each independent edit. A server replay may combine validated groups.
@@ -99,10 +94,4 @@ export const replayOperationsSchema = workspaceOperationsSchema.extend({
     operations: z.array(operation).min(1).max(MAX_REPLAY_OPERATIONS),
 })
 export type WorkspaceOperation = z.infer<typeof operation>
-type ColumnEdit = Extract<WorkspaceOperation, { type: "table.columns" }>
-export type StructureOperation = z.infer<typeof structure> | ColumnEdit
-
-export function isStructureOperation(item: WorkspaceOperation): item is StructureOperation {
-    if (item.type === "table.columns") return true
-    return structure.options.some((option) => option.shape.type.value === item.type)
-}
+export type StructureOperation = z.infer<typeof structure>

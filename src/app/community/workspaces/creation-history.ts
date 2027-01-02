@@ -47,7 +47,7 @@ export type AssistantReply = AssistantThread & {
     activity?: AssistantResponse["activity"]; transcript?: AssistantResponse["transcript"]
     blocks: AssistantBlock[]; feedback?: AssistantResponse["feedback"]; delivered: boolean
 }
-export type AiMessage = { role: "user" | "assistant"; text: string; transient?: boolean; run?: { requestId: string; traceId?: string; activity?: AssistantResponse["activity"] } }
+export type AiMessage = { role: "user" | "assistant"; text: string; transient?: boolean; initialPreview?: boolean; run?: { requestId: string; traceId?: string; activity?: AssistantResponse["activity"] } }
     | { role: "assistant"; reply: AssistantReply }
 
 // Only safe text, identifiers and activity can move between creation and the editor.
@@ -59,13 +59,16 @@ export function replyNote(block: Extract<AssistantBlock, { kind: "question" | "t
     const completed = activity?.filter(step => step.kind === "tool" || step.kind === "system")
     const verified = completed?.some(step => step.tool === "validate_query" && step.code === "ok")
     if (block.blocked) {
+        if (block.systemFacts) return block.systemFacts + (block.modelText ? "\n模型说明" : "\n系统诊断")
         const source = block.modelText ? "模型说明" : "系统诊断"
         if (delivered) return "部分交付 · " + source
-        const drafts = completed?.filter(step => step.tool === "propose_workspace" || step.tool === "apply_field_dictionary")
+        const drafts = completed?.filter(step => step.tool === "propose_workspace")
         if (drafts?.length) {
             const result = drafts.some(step => step.code === "ok") ? "草稿通过校验" : "已尝试生成草稿"
             return "本轮未完成 · " + source + " · " + result + "，未交付或保存"
         }
+        if (completed?.some(step => step.tool === "apply_field_dictionary" && step.code === "ok"))
+            return "本轮未完成 · " + source + " · 字典草稿通过校验，未交付工作台"
         if (verified) return "本轮未完成 · " + source + " · 有语句通过预检，未执行语句或保存修改"
         return "本轮未完成 · " + source + (activity?.length ? " · 未交付草稿或查询方案" : "")
     }

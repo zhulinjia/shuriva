@@ -16,7 +16,7 @@ function countDocument(datasourceId: string, type: string, props: Record<string,
     }
     return {
         ...base,
-        version: 2,
+        version: 3,
         queries: [{ ...base.queries[0]!, sql: "SELECT id, name, status FROM records WHERE status <> :excluded", parameters: { excluded: fixedStatus } }],
         components: [table, {
             id: "total", type: "count", title: "记录数", queryId: table.queryId,
@@ -67,7 +67,7 @@ test("workspace writes validate display props and preserve saved configuration w
 test("a shared page default is hidden once and cannot move, while authorized SQL definition parameters stay intact", () => {
     const document = workspaceDocumentSchema.parse(countDocument(randomUUID(), "threshold-alert", { threshold: 10 }))
     const { current, values } = redactFilters(document)
-    assert.ok(current && current.version === 2)
+    assert.ok(current && current.version === 3)
     assert.equal(values.size, 1)
     assert.deepEqual(current.queries[0]?.parameters, { excluded: fixedStatus })
     assert.doesNotMatch(JSON.stringify(current.components), /sample-fixed-status|sample-initial-status/)

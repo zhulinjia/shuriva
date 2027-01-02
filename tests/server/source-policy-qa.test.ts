@@ -58,7 +58,7 @@ async function setup(t: TestContext) {
     })
     const query = nativeQuery(datasourceId, "SELECT id, status FROM records", "records", ["id", "status"], { id: "records" })
     const read = (patch: object = {}) => post(preview, tablePreview({ ...query, ...patch }))
-    const document = workspaceDocumentSchema.parse({ ...documentFor(datasourceId), version: 2, queries: [query] })
+    const document = workspaceDocumentSchema.parse({ ...documentFor(datasourceId), version: 3, queries: [query] })
     return { app, storage, path, headers, url, datasourceId, query, document, read, post, setAccess, metadata }
 }
 

@@ -1,13 +1,46 @@
 import { useEffect, useMemo } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import type { WorkspaceRuntimeParams } from "@shared/schemas/workspace"
+import { inheritedConditions, type WorkspaceRuntimeParams } from "@shared/schemas/workspace"
+import { reservedConditions } from "@shared/schemas/workspace-blocks/table-views"
+import { useTableState, type TableBlockProps, type TableQueryState } from "@/components/workspace-blocks/table"
 import { useBlockStatus } from "@/components/workspace-blocks/shared/block-status"
 import { ApiError } from "@/services/api/http"
 import { browserSession } from "@/services/api/session-lifecycle"
 import { readWorkspaceTotal } from "@/services/api/workspaces"
 import { workspaceResultsKey } from "../../queries"
+import { tableControlIssue } from "./workspace-filter-state"
 import { useDisplayedPage } from "./use-displayed-page"
 import { inspectionReader, scopeRejected, useScopeFailure, useWorkspaceComponent, type QueryContext } from "./use-workspace-component"
+
+export type BoundTableState = Pick<TableBlockProps, "component" | "query"> & {
+    context: QueryContext
+    offset: number
+    link?: WorkspaceRuntimeParams["link"]
+    tableQuery?: TableQueryState
+    onQuery: (next: TableQueryState) => void
+    onPage: (offset: number) => void
+}
+
+export function useBoundTableState({ component, query, context, offset, onPage, tableQuery, onQuery, link }: BoundTableState) {
+    const initialOrder = query.orderBy && query.fields.includes(query.orderBy.field) ? query.orderBy : undefined
+    const fixed = context.scope.kind === "version"
+        ? context.scope.filterCounts.find(({ id }) => id === query.id)?.count : undefined
+    const base = (fixed ?? query.filters.length) + (component.period ? 2 : 0)
+    const saved = reservedConditions(reservedConditions(base, component.pageFilters), component.controls)
+        + inheritedConditions(context.document, component.id)
+    const state = useTableState(component.controls ?? [], context.filters, offset, onPage, tableQuery, onQuery,
+        initialOrder, component.views, saved)
+    const values = context.filters ?? {}
+    const fixedApplied = reservedConditions(base, component.pageFilters, values)
+        + inheritedConditions(context.document, component.id, values, link)
+    return { ...state, applied: reservedConditions(fixedApplied, component.controls, state.local),
+        onApply(next: typeof state.local) {
+            const issue = tableControlIssue(reservedConditions(fixedApplied, component.controls, next), state.options)
+            if (issue) return issue
+            state.onApply(next)
+        },
+    }
+}
 
 // Page size and order change which rows are shown, never which rows match.
 function matchingParams({ controls, parent, link, table }: WorkspaceRuntimeParams): WorkspaceRuntimeParams {
@@ -110,7 +143,7 @@ export function useTablePage(context: QueryContext, componentId: string, params:
             ...(initial && { ...blank, status: "loading" as const, pending: true }),
             retained: Boolean(previous),
             ...(previous && {
-                rows: previous.rows, defaultHidden: previous.defaultHidden, filterOptions: previous.filterOptions, disabledFields: previous.disabledFields,
+                rows: previous.rows, defaultHidden: previous.defaultHidden, defaultSorts: previous.defaultSorts, filterOptions: previous.filterOptions, disabledFields: previous.disabledFields,
                 hasMore: previous.hasMore, updatedAt: previous.updatedAt, history: previous.history, transforms: previous.transforms,
                 pending: result.pending || emptyPage, refreshing: result.refreshing || emptyPage,
                 failure: result.pending ? undefined : result.failure,

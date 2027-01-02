@@ -52,7 +52,7 @@ test("file import uses the authenticated Community boundary and only exposes man
     const source = await app.inject({ method: "POST", url: "/api/datasources", headers, payload: { name: "Other", engine: "file", config: { path } } })
     assert.equal(source.statusCode, 400)
     const query = { id: "q", datasourceId: id, table: "orders", fields: ["value"], operation: { id: "data.query", version: 2 } as const, sql: "SELECT \"value\" FROM orders" }
-    const document = { version: 2, title: "Sales", queries: [query], components: [{ id: "c", type: "table", title: "Orders", queryId: "q" }] }
+    const document = { version: 3, title: "Sales", queries: [query], components: [{ id: "c", type: "table", title: "Orders", queryId: "q" }] }
     const workspace = await app.inject({ method: "POST", url: "/api/workspaces", headers, payload: document })
     assert.equal(workspace.statusCode, 201, workspace.body)
     const remove = () => app.inject({ method: "DELETE", url: `/api/datasources/${id}`, headers })

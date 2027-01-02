@@ -55,7 +55,7 @@ test("development file policy keeps instance and backup files private and retain
     const allowed = (name: string) => isFileLoadingAllowed(config, normalizePath(resolve(config.root, name)))
     assert.equal(allowed("src/main.tsx"), true)
     for (const name of [
-        ".shuriva/record.json", ".shuriva/file-sources/orders.sqlite", "custom/master.key",
+        ".shuriva/record.json", ".shuriva/file-sources/orders.sqlite", "custom/master.key", "custom/api-cache/instance/lease",
         "custom/shuriva.sqlite-wal", "custom/shuriva.sqlite-shm", "orders.db", "orders.sqlite3-journal",
         ".backup/archive.tar", "backups/legacy/admin.json", "dumps/report.csv", "private.sql.gz",
     ]) {

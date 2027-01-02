@@ -1,3 +1,7 @@
+import { isDeepStrictEqual } from "node:util"
+import { componentOrder, layoutNodes, layoutRoot, layoutIssue, syncLayout } from "../../shared/workspace-layout.js"
+import type { EditTarget } from "../workspaces/editing/operations.js"
+import { modelLayout } from "./layout-context.js"
 import { bindApiActions } from "./api-bindings.js"
 import { restoreOwnedViews } from "./subview-plan.js"
 import { triggerQuery } from "../actions/bindings.js"
@@ -86,24 +90,52 @@ export function bindProposal({ mode, candidate }: Proposal, current: WorkspaceDo
 }
 
 export function restoreBindings(document: WorkspaceDocument, mode: Proposal["mode"], current: WorkspaceDocument | null,
-    references: ActionReference[] | undefined, scope: GenerationScope): WorkspaceDocument | WorkspaceDraftIssue[] {
+    references: ActionReference[] | undefined, scope: GenerationScope, target?: EditTarget): WorkspaceDocument | WorkspaceDraftIssue[] {
     if ((mode === "replace" || mode === "create") &&
         document.components.some((component) => component.type === "table" && component.views && !component.subview)) return invalidTarget()
-    // The model only sees the public panel projection. Preserve omitted notes
-    // on the original component and panel, never on independent results or copies.
-    if ((mode === "replace" || mode === "operations") && current) {
-        let restored = false
-        for (const next of document.components) {
-            if (next.type === "placeholder" || !next.panel || next.panel.text !== undefined) continue
-            const prior = current.components.find(item => item.id === next.id && item.type === next.type)
-            if (prior && prior.type !== "placeholder" && prior.panel?.id === next.panel.id && prior.panel.text !== undefined) {
-                next.panel = { ...next.panel, text: prior.panel.text }
-                restored = true
+    const suppliedLayout = document.layout
+    if (mode === "replace" && current?.layout && !document.layout) {
+        document.layout = structuredClone(current.layout)
+        syncLayout(document)
+    }
+    // Restore only a projected tab whose original group still has members in this panel.
+    if ((mode === "replace" || mode === "operations") && current?.layout && suppliedLayout) {
+        // Moving every child out does not change a panel's identity. When a replacement
+        // recreates the panel, require shared members before carrying over private labels.
+        const replaced = target && new Set(target.operations.flatMap(op => op.type === "layout.replace"
+            ? layoutNodes(op.layout).flatMap(n => n.type === "panel" ? [n.id] : []) : []))
+        const panels = new Map(layoutNodes(current.layout).flatMap(node => node.type === "panel" ? [[node.id, node] as const] : []))
+        const projected = new Map(layoutNodes(modelLayout(current)).flatMap(node => node.type === "panel" ? [[node.id, node] as const] : []))
+        for (const next of layoutNodes(suppliedLayout)) {
+            if (next.type !== "panel") continue
+            const prior = panels.get(next.id)
+            const visible = projected.get(next.id)
+            if (!prior || !visible) continue
+            const members = new Set(componentOrder(next))
+            const retainedPanel = replaced && !replaced.has(next.id)
+            if (retainedPanel || componentOrder(prior).some(id => members.has(id))) {
+                if (prior.text && next.text === undefined) next.text = prior.text
+                if (next.title === visible.title) next.title = prior.title
+            }
+            for (const tab of new Set(visible.children.map(c => c.tab))) {
+                if (!tab) continue
+                const original = prior.children.filter((_, i) => visible.children[i]?.tab === tab)
+                const raw = original[0]?.tab
+                if (!raw || tab === raw) continue
+                const group = next.children.filter(c => c.tab === tab)
+                if (!group.length) continue
+                const retained = new Set(group.flatMap(componentOrder))
+                if (!retainedPanel && !original.some(c => componentOrder(c).some(id => retained.has(id)))) return invalidTarget()
+                for (const child of group) child.tab = raw
             }
         }
-        if (restored && mode === "operations" && !workspaceDocumentSchema.safeParse(document).success) return invalidTarget()
+        if (layoutIssue(document)) return invalidTarget()
     }
     if (mode === "replace" && current) {
+        // Echoing the automatic root during a title-only edit must not pin a new layout.
+        if (!current.layout && document.layout && isDeepStrictEqual(document.layout, layoutRoot({ components: document.components }))) {
+            delete document.layout
+        }
         retainPrivateColumns(current, document)
         for (const next of document.components) {
             const prior = current.components.find((item) => item.id === next.id && item.type === next.type)

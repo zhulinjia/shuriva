@@ -14,7 +14,7 @@ export default async function recordReuse(page, origin) {
     const base = { datasourceId: source.id, table: "records", operation: { id: "data.query", version: 2 } }
     const form = { operations: ["update"], updateEntry: "row", keyField: "id", fields: [{ field: "status" }] }
     const saved = await post("/workspaces", {
-        version: 2, title: "客户跟进与工单",
+        version: 3, title: "客户跟进与工单",
         queries: [
             { ...base, id: "a", fields: ["id", "customer", "status"], sql: "SELECT id, name AS customer, status FROM records ORDER BY id" },
             { ...base, id: "b", identity: "id", fields: ["id", "name", "status"], sql: "SELECT id, name, status FROM records ORDER BY id DESC" },

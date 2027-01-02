@@ -90,8 +90,8 @@ test("the assistant receives a component preflight failure and can correct the S
     t.after(() => db.close())
     const { sources } = fixture(db)
     const sql = "SELECT id FROM sales"
-    const candidate = (text: string) => toolCall("propose_workspace", { mode: "create", candidate: {
-        version: WORKSPACE_DOCUMENT_VERSION, title: "Test", queries: [{ id: "q", datasourceId: id, sql: text }],
+    const candidate = (text: string) => toolCall("propose_workspace", { create: {
+        title: "Test", queries: [{ id: "q", datasourceId: id, sql: text }],
         components: [{ ...table, period }],
     } })
     const failed = sql + " UNION ALL " + sql
@@ -128,16 +128,16 @@ test("the daily recharge request resumes from a repeated description and produce
     db.exec("INSERT INTO sales VALUES (1, '2026-01-01'), (2, '2026-01-01'), (3, '2026-01-02')")
     const goal = "我想知道每天的充值订单数"
     const inspect = toolCall("describe_dataset", { sourceId: id, tableName: "sales" })
-    const submit = toolCall("propose_sql", { sourceId: id, destination: "create", title: "每天的充值订单数",
-        sql: "SELECT DATE(created_at) AS day, COUNT(id) AS orders FROM sales GROUP BY DATE(created_at) ORDER BY day" })
-    const steps = [inspect, inspect, inspect, inspect, submit]
+    const submit = toolCall("propose_workspace", { create: { title: "每天的充值订单数",
+        queries:[{ datasourceId:id, sql: "SELECT DATE(created_at) AS day, COUNT(id) AS orders FROM sales GROUP BY DATE(created_at) ORDER BY day" }], components: [{ type: "table" }] } })
+    const steps = [inspect, inspect, inspect, inspect, inspect, submit]
     let explanations = 0
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(context, options) {
             if (options.finishMode === "explanation") {
                 assert.equal(++explanations, 1)
                 assert.deepEqual(options.tools, {})
-                assert.partialDeepStrictEqual(context, { readSummary: { executed: 1, cached: 2 } })
+                assert.partialDeepStrictEqual(context, { readSummary: { executed: 1, cached: 3 } })
                 return { kind: "finish", blocks: [] }
             }
             if (steps.length === 2) assert.partialDeepStrictEqual(context, {
@@ -226,10 +226,9 @@ test("SQL destination and physical constraints are checked without issuing a gra
     assert.equal(proposeSql.inputSchema.safeParse(read).success, false)
     assert.equal(validateQuery.execute(read, context).ok, true)
     assert.equal(proposeSql.execute({ ...read, destination: "mutation" }, context).ok, false)
-    for (const destination of ["query", "create"] as const) {
-        assert.equal(proposeSql.execute({ ...read, destination }, context).ok, true)
-        assert.equal(proposeSql.execute({ ...write, destination }, context).ok, false)
-    }
+    assert.equal(proposeSql.inputSchema.safeParse({ ...read, destination: "create" }).success, false)
+    assert.equal(proposeSql.execute({ ...read, destination: "query" }, context).ok, true)
+    assert.equal(proposeSql.execute({ ...write, destination: "query" }, context).ok, false)
     assert.equal(proposeSql.execute({ ...write, destination: "mutation" }, context).ok, true)
     const unsupported = validateQuery.execute({ ...read, sql: "UPDATE sales SET id=2 WHERE id=1" }, context)
     assert.ok(!unsupported.ok)

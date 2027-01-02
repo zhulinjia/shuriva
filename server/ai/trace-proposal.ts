@@ -1,6 +1,6 @@
 import { asSchema, type JSONSchema7, type ToolSet } from "ai"
 import {
-    draftRuleSchema, draftTracePath, traceComponentSchema, type TraceProposalIssue,
+    draftRuleSchema, draftTracePath, traceComponentSchema, traceProposalIssueSchema, type TraceProposalIssue,
 } from "../../shared/schemas/assistant-trace.js"
 import { contracts } from "./schemas/capability-contracts.js"
 import { objectFields } from "./schemas/diagnostic-fields.js"
@@ -48,18 +48,45 @@ function owner(input: unknown, path: Feedback["path"], read: Set<string>, compon
     if (operation) return { detailRead: read.has(operation) }
 }
 
+// Inspect only fully recognized protocol slots. Never follow or log dynamic
+// keys, unrecognized values, labels, SQL, or private bindings.
+function shapeOf(input: unknown, issue: Feedback, path: TraceProposalIssue["path"]) {
+    if (issue.code !== "invalid_type" || !path.length || path.includes("*") ||
+        path.length !== issue.path.length - Number(issue.path[0] === "candidate")) return
+    let value = input
+    for (const key of issue.path) {
+        if (!value || typeof value !== "object" || !Object.hasOwn(value, key)) {
+            value = undefined
+            break
+        }
+        value = Reflect.get(value, key)
+    }
+    const actual = value === undefined ? "missing" : value === null ? "null" : Array.isArray(value) ? "array" : typeof value
+    return {
+        received: traceProposalIssueSchema.shape.received.safeParse(actual).data,
+        expected: traceProposalIssueSchema.shape.expected.safeParse(issue.constraint?.expected).data,
+    }
+}
+
+function publicPath(input: unknown, path: Feedback["path"]) {
+    if (path[0] !== "candidate" || !input || typeof input !== "object" || !("mode" in input)) return path
+    if (input.mode === "operations") return path.slice(1)
+    if (input.mode === "count") return ["operations", 0, "changes", ...path.slice(1)]
+    return [String(input.mode), ...path.slice(1)]
+}
+
 export function proposalTrace(tool: ToolSet[string] | undefined, input: unknown, read: Set<string>,
     validation?: Feedback[], componentType?: (id: string) => string | undefined) {
     const schema = tool && asSchema(tool.inputSchema).jsonSchema
     const declaration = schema && !("then" in schema) ? schema : undefined
     const proposalVersion = declaration && versionOf(JSON.stringify(declaration))
     const parameterIssues: TraceProposalIssue[] = []
-    for (const issue of validation?.slice(0, 6) ?? []) {
+    for (const issue of validation ?? []) {
         const rule = draftRuleSchema.safeParse(issue.code).data
         if (!rule || issue.stage !== "contract") continue
         const path = draftTracePath(issue.path[0] === "candidate" ? issue.path.slice(1) : issue.path)
-        parameterIssues.push({ rule, path, ...owner(input, issue.path, read, componentType),
-            ...(declaration && { inline: isInline(declaration, issue.path) }),
+        parameterIssues.push({ rule, path, ...owner(input, issue.path, read, componentType), ...shapeOf(input, issue, path),
+            ...(declaration && { inline: isInline(declaration, publicPath(input, issue.path)) }),
             ...(rule === "unrecognized_keys" && issue.unknownCount && { unknownCount: issue.unknownCount }) })
     }
     return { ...(proposalVersion && { proposalVersion }), ...(parameterIssues.length && { parameterIssues }) }

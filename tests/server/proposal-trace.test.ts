@@ -7,7 +7,7 @@ import { defaultAssistantLimits } from "../../server/ai/assistant-limits.js"
 import { toolRecorder } from "../../server/ai/trace-events.js"
 import { TurnTrace } from "../../server/ai/turn-trace.js"
 import { traceEventSchema, type AssistantTrace, type TraceEvent } from "../../shared/schemas/assistant-trace.js"
-import { assertDraft, assistantInput, fixturePrepareRead, fixtureSchema, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assertDraft, assistantInput, fixturePrepareRead, fixtureSchema, toolCall, turnOptions, proposalDocument } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const input = assistantInput({ instruction: "private-goal", datasourceIds: [id] })
@@ -15,7 +15,7 @@ const input = assistantInput({ instruction: "private-goal", datasourceIds: [id] 
 for (const local of [true, false]) test("proposal diagnostics preserve only checked paths and count correction costs: " + local, async () => {
     const run = new TurnTrace(input, randomUUID())
     const controls = [{ field: "reference", operator: "contains" }, { field: "stage", operator: "eq" }]
-    const candidate = { version: 2, title: "private-title",
+    const candidate = { version: 3, title: "private-title",
         queries: [{ id: "q", datasourceId: id, sql: "SELECT reference, stage FROM records" }],
         components: [{ type: "table", id: "list", title: "private-list", queryId: "q", controls }] }
     const invalid = controls.map(c => ({ ...c, "private-key": "private-value", "private-other": { field: "private-data" } }))
@@ -24,14 +24,14 @@ for (const local of [true, false]) test("proposal diagnostics preserve only chec
     // decision left, the model can also resubmit a complete corrected draft.
     const steps = [toolCall("describe_dataset", { sourceId: id, tableName: "records" }),
         ...(!local ? [advice] : []),
-        toolCall("propose_workspace", { mode: "create", candidate: {
-            ...candidate, components: [{ ...candidate.components[0], ...(local && { title: "" }), controls: invalid }] } }),
+        toolCall("propose_workspace", { create: proposalDocument({
+            ...candidate, components: [{ ...candidate.components[0], ...(local && { title: "" }), controls: invalid }] }) }),
         ...(local ? [advice] : []),
         local ? toolCall("repair_proposal", { revision: 1, edits: [
             { op: "set", path: ["candidate", "components", 0, "title"], value: "private-list" },
             ...controls.map((_, i) => ({ op: "keep_declared", path: ["candidate", "components", 0, "controls", i] })),
         ] }) :
-            toolCall("propose_workspace", { mode: "create", candidate }),
+            toolCall("propose_workspace", { create: proposalDocument(candidate) }),
     ]
     const assistant = new WorkspaceAssistant({
         getPublic: () => ({ id, name: "private-source", engine: "sqlite" }),

@@ -27,6 +27,7 @@ const events = z.array(z.enum(["cancelled", "declined", "discarded", "undo", "re
 // A browser reload can resume only a sealed thread. Never persist the
 // transcript, draft, unsubmitted text, tool arguments or interactive controls.
 export const tabDialoguesSchema = z.array(z.strictObject({
+    entryKey: z.string().min(1),
     workspace: z.union([uuidSchema, z.literal("new")]),
     subject: z.enum(["sealed", "reselect", "component"]).optional(),
     thread: z.strictObject({ conversationId: uuidSchema, dialogueRef: dialogueRef.optional(), sourceIds: z.array(uuidSchema), events,
@@ -66,7 +67,20 @@ const editor = {
     localRevision: revision,
     targetComponentId: z.string().min(1).max(255).optional(),
 }
+// Counts, heights and overflow from business content never enter this hint.
+const pixels = z.int().positive()
+const canvasSchema = z.strictObject({
+    width: pixels,
+    height: pixels,
+    assistantExpanded: z.boolean(),
+    localRevision: revision.optional(),
+    containers: z.array(z.strictObject({
+        id: identifier, width: pixels, rows: z.array(z.array(identifier).min(1)),
+    })).optional(),
+})
+
 export const assistantTurnSchema = z.strictObject({
+    canvas: canvasSchema.optional(),
     requestId: uuidSchema,
     conversationId: uuidSchema.optional(),
     dialogueRef: dialogueRef.optional(),
@@ -125,9 +139,9 @@ const resultBlock = z.discriminatedUnion("kind", [
     sqlProposalBlockSchema,
     evidence,
     z.strictObject({ kind: z.literal("text"), text: instruction, refs: z.array(label).max(8), blocked: blockedReasonSchema.optional(),
-        modelText: z.literal(true).optional(), privateContext: z.literal(true).optional(), subviewOwnerId: identifier.optional() }),
+        modelText: z.literal(true).optional(), systemFacts: instruction.optional(), privateContext: z.literal(true).optional(), subviewOwnerId: identifier.optional() }),
     z.strictObject({ kind: z.literal("question"), text: instruction, options: z.array(choice).max(20), blocked: blockedReasonSchema.optional(),
-        modelText: z.literal(true).optional(), choicesRef: reference.optional(), privateContext: z.literal(true).optional() }),
+        modelText: z.literal(true).optional(), systemFacts: instruction.optional(), choicesRef: reference.optional(), privateContext: z.literal(true).optional() }),
     z.strictObject({ kind: z.literal("draft"), mode: z.enum(["create", "edit"]), document: workspaceDocumentSchema,
         presentation: z.literal("live").optional(), reuse: reuseReviewSchema.optional() }),
 ])

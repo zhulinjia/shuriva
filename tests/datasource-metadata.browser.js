@@ -320,6 +320,52 @@ export default async function runScenario(page, origin) {
         assert.equal(turns.at(-1).consultation, true)
         assert.equal(turns.at(-1).resumeTable, undefined)
         assert.deepEqual(turns.at(-1).events, ["failed"])
+        await question.fill("上次对话中未发送的内容")
+        await testPage.setViewportSize({ width: 1280, height: 800 })
+        await testPage.getByRole("button", { name: "数据源", exact: true }).click()
+        await source.getByRole("button", { name: "查看结构" }).click()
+        await search.fill("wide_fields")
+        await testPage.getByRole("button", { name: /^wide_fields/ }).click()
+        await testPage.getByRole("heading", { name: "wide_fields", exact: true }).waitFor()
+        await ask.click()
+        await testPage.getByText("本轮关注 · wide_fields", { exact: true }).waitFor()
+        assert.equal(await question.inputValue(), "")
+        assert.equal(await testPage.getByRole("region", { name: "对话记录" }).count(), 0)
+        await testPage.getByRole("button", { name: "仅限此表", exact: true }).click()
+        await question.fill("查看选定表的字段")
+        await send.click()
+        await testPage.getByRole("cell", { name: "field_39", exact: true }).waitFor()
+        const separate = turns.at(-1)
+        assert.notEqual(separate.conversationId, picked.conversationId)
+        assert.equal(separate.tableTarget?.tableName, "wide_fields")
+        assert.equal(separate.dialogueRef, undefined)
+        assert.equal(separate.resumeTable, undefined)
+        assert.equal(separate.consultation, undefined)
+        // Applying a reviewed query starts a draft within this same limited conversation.
+        await testPage.route(endpoint, route => route.fulfill({ json: {
+            requestId: route.request().postDataJSON().requestId, traceId: crypto.randomUUID(), dialogueRef: "current-table-ref",
+            blocks: [{ kind: "sql", sourceId: separate.tableTarget.sourceId, table: "wide_fields", operation: "select",
+                sql: "SELECT field_0 FROM wide_fields", text: "请核对查询。" }],
+        } }), { times: 1 })
+        await question.fill("预览第一列")
+        await send.click()
+        const click = name => testPage.getByRole("button", { name, exact: true }).first().click()
+        await click("核对 SQL 提案")
+        await click("预览结果或影响")
+        await click("创建工作台")
+        await testPage.getByRole("button", { name: "保存工作台" }).waitFor()
+        const expand = testPage.getByRole("button", { name: "查看 AI 对话与模型" })
+        if (await expand.isVisible()) await expand.click()
+        await testPage.route(endpoint, route => route.fulfill({ json: {
+            requestId: route.request().postDataJSON().requestId, traceId: crypto.randomUUID(),
+            blocks: [{ kind: "text", text: "已核对当前范围。", refs: [] }],
+        } }), { times: 1 })
+        await testPage.getByLabel("描述工作台需求", { exact: true }).fill("继续查看")
+        await send.click()
+        await testPage.getByText("已核对当前范围。", { exact: true }).waitFor()
+        assert.equal(turns.at(-1).conversationId, separate.conversationId)
+        assert.equal(turns.at(-1).dialogueRef, "current-table-ref")
+        assert.deepEqual(turns.at(-1).tableTarget, separate.tableTarget)
         assert(errors.length === 0, `Browser errors: ${errors.join("; ")}`)
         return {
             realSqlite: true,

@@ -105,7 +105,7 @@ export function readCases(sources: DatasourceService, d: ReleaseDataset): Releas
             ? { type: "chart", chartType: chart, xField: fields[0], yField: fields[1] }
             : { type: "table" }
         const reference = workspaceDocumentSchema.parse({
-            version: 2, title: d.label, queries: [binding],
+            version: 3, title: d.label, queries: [binding],
             components: [{ ...component, queryId: "q", id: "view", title: "结果" }],
         })
         const expected = d.expected(projection, spec.tail, relation)

@@ -16,6 +16,7 @@ import { CommunitySidebar, MobileNavigation } from "./layout/community-sidebar"
 
 const SourcePage = lazy(async () => ({ default: (await import("./datasources/source-page")).SourcePage }))
 const AiSettingsPage = lazy(async () => ({ default: (await import("./ai/settings/ai-settings-page")).AiSettingsPage }))
+const ExecutionLogs = lazy(() => import("./log-center/execution-logs"))
 const LiveWorkspacesPage = lazy(async () => ({ default: (await import("./workspaces/workspaces-page")).LiveWorkspacesPage }))
 
 function workspaceLocation(id: string | null) {
@@ -30,7 +31,7 @@ export function CommunityShell({ username, onLogout }: { username: string; onLog
     const location = useLocation()
     const [params] = useSearchParams()
     const tab = params.get("section")
-    const section: CommunitySection = tab === "sources" || tab === "settings" ? tab : "workspaces"
+    const section: CommunitySection = tab === "sources" || tab === "settings" || tab === "ai-logs" ? tab : "workspaces"
     const selection = section === "workspaces" ? params.get("workspace") : null
     const selectedId = selection && selection !== "new" ? selection : null
     const editorKey = workspaceEditorKey(location)
@@ -42,7 +43,9 @@ export function CommunityShell({ username, onLogout }: { username: string; onLog
         if (owner === client) inputs.invalidateSource(id)
     }), [client, inputs])
     const safeDestination = useRef<string | null>(null)
-    const { setDirty, setSaving, logoutError, handleLogout, dialog } = useCommunityLeave(onLogout, safeDestination)
+    const { setDirty, setSaving, logoutError, handleLogout, dialog } = useCommunityLeave(onLogout, safeDestination, () => {
+        if (selection === "new") inputs.endCreation(editorKey)
+    })
     const workspaces = useQuery(workspaceListQuery)
     const detailKey = workspaceDetailKey(selectedId)
     const detail = useQuery({
@@ -54,7 +57,8 @@ export function CommunityShell({ username, onLogout }: { username: string; onLog
 
     const changeSelection = (next: string | null) => { if (selection !== next || section !== "workspaces") void navigate(workspaceLocation(next)) }
     const changeSection = (next: CommunitySection) => {
-        if (next !== section) void navigate(next === "workspaces" ? "/community" : `/community?section=${next}`)
+        if (next !== section || next === "ai-logs" && params.has("trace"))
+            void navigate(next === "workspaces" ? "/community" : `/community?section=${next}`)
     }
     const saved = (workspace: StoredWorkspace) => {
         client.setQueryData(workspaceDetailKey(workspace.id), workspace)
@@ -78,6 +82,7 @@ export function CommunityShell({ username, onLogout }: { username: string; onLog
                     <SourceDescriptionJobs>
                         <Suspense fallback={<div className="flex items-center gap-2 p-6"><MobileNavigation /><p role="status">正在加载页面…</p></div>}>
                             {section === "settings" ? <AiSettingsPage onDirtyChange={setDirty} onPendingChange={setSaving} />
+                                : section === "ai-logs" ? <ExecutionLogs workspaces={workspaces.data ?? []} />
                                 : section === "sources" ? <SourcePage onDirtyChange={setDirty} onPendingChange={setSaving}
                                 onAskTable={(sourceId, table) => {
                                     const request = inputs.prepareTable(sourceId, table)

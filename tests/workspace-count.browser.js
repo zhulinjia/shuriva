@@ -49,7 +49,9 @@ export default async function runScenario(page, origin) {
         ])
         assert(generated.ok(), "Fixture generation failed: HTTP " + generated.status())
         const initialCalls = (await (await view.request.get(origin + "/test-info")).json()).generationRequests
-        assert(initialCalls === 3, `Expected describe_dataset, propose_workspace and review_delivery, got ${initialCalls} model calls`)
+        const reply = await generated.json()
+        assert(initialCalls > 0 && reply.blocks.some(block => block.kind === "draft" && block.document.components.some(item => item.type === "count")),
+            "Expected a generated count workspace from the local model fixture")
         await expectCount(10)
         assert(await status.inputValue() === "open", "Generated default filter must be visible")
         await button(main, "清空页面筛选").click()

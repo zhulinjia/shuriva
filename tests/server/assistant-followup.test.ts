@@ -36,7 +36,7 @@ const sources = {
     isScopeCurrent: () => true,
 }
 const initial = workspaceDocumentSchema.parse({
-    version: 2,
+    version: 3,
     title: "项目",
     queries: [
         {
@@ -144,16 +144,14 @@ test("B01–03 a repeated contract in a saved follow-up keeps ordinary plans and
     const ref = openDialogue(refs, turnOptions.session, input(), scope, undefined, initial, initial).finish([
         { kind: "draft", mode: "edit", document: saved },
     ])
-    const help = { toolName: "list_workspace_capabilities", input: { contract: "plan.add" } }
+    const help = { toolName: "list_workspace_capabilities", input: { contract: "operation.component.add" } }
     const inspect = { toolName: "describe_dataset", input: { sourceId, tableName: "sample" } }
     for (const script of [false, true]) for (const readTable of [false, true]) {
         const instruction = script ? "第一张表的成本除以一百显示" : "第一张表改名为明细"
-        const delivery = { goal: "edit", requirements: [{ requirement: instruction }] }
-        const lookups = readTable ? [inspect, help, help] : [help, help]
+                const lookups = readTable ? [inspect, help, help] : [help, help]
         let submissions = 0
         let proposals = 0
         const assistant = new WorkspaceAssistant(sources, () => ({
-            planEdit(raw, options) { return this.request(raw, options) },
             async request(raw, options) {
                 const decision = await modelDecision(raw, options, "native")
                 const prompt = raw as { purpose?: string; transformTargets: { componentId: string; fields: { name: string; ref: string }[] }[] }
@@ -162,21 +160,20 @@ test("B01–03 a repeated contract in a saved follow-up keeps ordinary plans and
                     assert.deepEqual(Object.keys(decision.tools), ["write_transform"])
                     return decision.calls([{ toolName: "write_transform", input: { source: hundredthDisplay } }])
                 }
-                assert.ok(options.declareDelivery)
                 const next = lookups.shift()
                 if (next) return decision.calls([next])
                 assert.equal(++submissions, 1)
-                assert.partialDeepStrictEqual(raw, { progress: { repeatWouldStop: true } })
-                for (const name of ["plan_workspace", "plan_transform", "propose_workspace", help.toolName]) {
+                assert.partialDeepStrictEqual(raw, { progress: { repeatRisk: true } })
+                for (const name of ["plan_transform", "propose_workspace", help.toolName]) {
                     assert.ok(decision.tools[name], name)
                 }
-                if (!script) return decision.calls([{ toolName: "plan_workspace", input: {
-                    delivery, actions: [{ kind: "rename", targetId: "first", title: "明细" }],
+                if (!script) return decision.calls([{ toolName: "propose_workspace", input: {
+                    operations: [{ type: "component.update", componentId: "first", changes: { title: "明细" } }],
                 } }])
                 const targetRef = prompt.transformTargets.find(t => t.componentId === "first")?.fields.find(f => f.name === "cost")?.ref
                 assert.ok(targetRef)
                 return decision.calls([{ toolName: "plan_transform", input: {
-                    delivery, requirement: instruction, scope: "value", output: "text", targetRef,
+                    requirement: instruction, scope: "value", output: "text", targetRef,
                 } }])
             },
         }), { dialogues: refs, assertSavedEditor: () => saved, transformTickets: tickets })

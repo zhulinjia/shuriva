@@ -10,7 +10,7 @@ import { redactFilters, restoreFilters } from "../../server/ai/workspace-filter-
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { assistantResponseSchema } from "../../shared/schemas/assistant-turn.js"
-import { fixtureAccess, assistantInput, toolCall } from "../fixtures/assistant-input.js"
+import { fixtureAccess, assistantInput, toolCall, proposalDocument } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 import { createFixture, WRITE_HEADERS } from "./fixture.js"
 
@@ -43,13 +43,13 @@ test("HTTP schema then people: records are filtered, distinct, private and paged
     const describe = toolCall("describe_dataset", target)
     const show = { kind: "finish", blocks: [{ kind: "evidence", ref: "r1" }] }
     const candidate = {
-        version: 2, title: "入账用户",
+        version: 3, title: "入账用户",
         queries: [{ id: "people", datasourceId: id, sql: "SELECT DISTINCT person FROM flow WHERE stage = :stage ORDER BY person", parameters: { stage: "posted" }, limit: 1 }],
         components: [{ id: "list", type: "table", title: "名单", queryId: "people" }],
     }
-    const proposal = toolCall("propose_workspace", { mode: "create", presentation: "live", candidate })
-    const schema = toolCall("describe_dataset", { ...target, delivery: { goal: "answer", requirements: [{ requirement: input.instruction }] } })
-    const steps = [schema, show, toolCall("list_datasets", { delivery: { goal: "create", requirements: [{ requirement: "有哪些充值的人" }] } }), describe,
+    const proposal = toolCall("propose_workspace", { create: proposalDocument(candidate) })
+    const schema = toolCall("describe_dataset", { ...target })
+    const steps = [schema, show, toolCall("list_datasets", {}), describe,
         toolCall("list_workspace_capabilities", { category: "component" }), proposal, schema, show]
     const sent: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
@@ -64,7 +64,7 @@ test("HTTP schema then people: records are filtered, distinct, private and paged
     assert.equal(next.statusCode, 200, next.body)
     const response = assistantResponseSchema.parse(next.json())
     const [draft] = response.blocks
-    assert.ok(draft?.kind === "draft" && draft.presentation === "live")
+    assert.ok(draft?.kind === "draft" && draft.mode==="create" && draft.presentation===undefined && draft.document.version===3)
     assert.match(draft.document.queries[0]?.sql ?? "", /SELECT DISTINCT/)
     assert.doesNotMatch(next.body, /personal-|restricted-private/)
     const page = (offset: number, session = cookie) => post("workspaces/preview", {
@@ -72,8 +72,9 @@ test("HTTP schema then people: records are filtered, distinct, private and paged
     }, session)
     const firstPage = await page(0)
     assert.equal(firstPage.statusCode, 200, firstPage.body)
-    assert.deepEqual(firstPage.json(), { rows: [{ person: "personal-A" }], hasMore: true })
-    assert.deepEqual((await page(1)).json(), { rows: [{ person: "personal-C" }], hasMore: false })
+    const defaultSorts = [{ field: "person", direction: "asc" }]
+    assert.deepEqual(firstPage.json(), { defaultSorts, rows: [{ person: "personal-A" }], hasMore: true })
+    assert.deepEqual((await page(1)).json(), { defaultSorts, rows: [{ person: "personal-C" }], hasMore: false })
     assert.deepEqual((await page(0)).json(), firstPage.json())
     assert.equal((await page(0, "")).statusCode, 401)
     assert.equal((await page(1_000_001)).statusCode, 400)
@@ -102,7 +103,7 @@ test("revoking a session during the shared preview prevents delivery even after 
     const headers = { ...WRITE_HEADERS, cookie }
     const datasourceId = await createSource(cookie, "临时", createSqliteFile("ok", ["private-row"]))
     const document = {
-        version: 2, title: "示例", queries: [{ id: "q", operation: queryOperation, datasourceId, table: "records", fields: ["name"], sql: "SELECT name FROM records" }],
+        version: 3, title: "示例", queries: [{ id: "q", operation: queryOperation, datasourceId, table: "records", fields: ["name"], sql: "SELECT name FROM records" }],
         components: [{ id: "c", type: "table", queryId: "q", title: "列表" }],
     }
     const execute = DatasourceService.prototype.execute
@@ -120,7 +121,7 @@ test("revoking a session during the shared preview prevents delivery even after 
 test("SQL and named bindings are passed intact without allocating private control tokens", () => {
     const query = { id: "row", operation: queryOperation, datasourceId: randomUUID(), table: "flow", fields: ["person"],
         sql: "SELECT person FROM flow WHERE stage = :stage", parameters: { stage: "private-state" } }
-    const doc = workspaceDocumentSchema.parse({ version: 2, title: "查询", queries: [query],
+    const doc = workspaceDocumentSchema.parse({ version: 3, title: "查询", queries: [query],
         components: [{ type: "table", id: "list", title: "明细", queryId: "row" }] })
     const { current, values } = redactFilters(doc)
     assert.ok(current)

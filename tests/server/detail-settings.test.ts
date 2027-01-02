@@ -10,7 +10,7 @@ import { manageComponent } from "../../src/app/community/workspaces/component-ma
 
 const source = randomUUID()
 const doc = workspaceDocumentSchema.parse({
-    version: 2, title: "表", queries: [nativeQuery(source, "SELECT id, name, cost FROM records WHERE id > :after", "records", ["id", "name", "cost"],
+    version: 3, title: "表", queries: [nativeQuery(source, "SELECT id, name, cost FROM records WHERE id > :after", "records", ["id", "name", "cost"],
         { identity: "id", parameters: { after: 2 } })],
     components: [{ type: "table", id: "t", title: "表", queryId: "q", columns: [
         { field: "name", label: "姓名" }, { field: "cost", label: "金额（元）" },

@@ -91,6 +91,12 @@ function ReadCandidates({ target, operation, option, apply, close }: Pick<Props,
     const schema = useQuery({ queryKey: schemaQueryKey(sourceId), queryFn: ({ signal }) => getDatasourceSchema(sourceId, signal),
         enabled: !!query.api, retry: false })
     const capability = schema.data?.tables.find(t => t.name === query.table)?.api
+    const check = useQuery({
+        queryKey: ["api-transfer-check", target, componentId, capability?.revision],
+        queryFn: ({ signal }) => readActionRecords({ ...target, componentId, checkOnly: true }, signal),
+        enabled: !!query.api && query.api.revision === capability?.revision && !!capability.identity && query.fields.includes(capability.identity),
+        retry: false, gcTime: 0,
+    })
     const [values, change] = useState<ApiRawValues>({})
     const [result, display] = useState<Result>()
     const [error, fail] = useState("")
@@ -105,13 +111,15 @@ function ReadCandidates({ target, operation, option, apply, close }: Pick<Props,
     if (query.api && (!capability?.identity || !query.fields.includes(capability.identity))) {
         return <p role="alert">接口需要设置记录标识，并在此组件中包含该字段。</p>
     }
+    if (query.api && check.isPending) return <p role="status">正在检查组件能否提供记录…</p>
+    if (query.api && check.isError) return <p role="alert">{apiErrorMessage(check.error, "请检查查询和字段传递权限。")}</p>
     async function read() {
         if (request.current) return
         fail("")
         display(undefined)
         let params
         try {
-            if (query.api && capability) params = { inputs: parseInputs(capability.inputs, values), size: Math.min(query.limit, 200) }
+            if (query.api && capability) params = { inputs: parseInputs(capability.inputs, values) }
         } catch { return fail("请检查查询参数。") }
         const controller = new AbortController()
         request.current = controller

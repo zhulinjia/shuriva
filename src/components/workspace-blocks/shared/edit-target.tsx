@@ -6,7 +6,7 @@ import { EditTargetContext, PanelContext } from "../container/panel-context"
 // Nested dialogs and fullscreen views must release the assistant panel before focusing it.
 export function CloseOnEdit({ close, children }: { close: () => void; children: ReactNode }) {
     const parent = useContext(EditTargetContext)
-    const value = parent && { ...parent, select(id: string) { close(); parent.select(id) } }
+    const value = parent && { ...parent, select(id: string, field?: string) { close(); parent.select(id, field) } }
     return <EditTargetContext value={value}>{children}</EditTargetContext>
 }
 

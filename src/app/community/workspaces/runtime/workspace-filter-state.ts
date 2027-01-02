@@ -1,7 +1,23 @@
 import { defaultControlValues, type Controls } from "../../../../components/workspace-blocks/shared/control-values.js"
 import { subviewOf } from "@shared/workspace-subviews"
 import { controlBinding } from "@shared/control-binding"
-import type { WorkspaceControl, WorkspaceDocument, WorkspaceRuntimeParams } from "../../../../../shared/schemas/workspace.js"
+import { reservedConditions } from "../../../../../shared/schemas/workspace-blocks/table-views.js"
+import type { TableQueryParams } from "../../../../../shared/schemas/table-query.js"
+import { WORKSPACE_QUERY_FILTER_LIMIT, type WorkspaceControl, type WorkspaceDocument, type WorkspaceRuntimeParams } from "../../../../../shared/schemas/workspace.js"
+
+export function tableControlIssue(fixed: number, options?: TableQueryParams) {
+    const rules = options?.where?.groups.reduce((n, group) => n + group.rules.length, 0) ?? 0
+    if (fixed + rules + Number(!!options?.search) > WORKSPACE_QUERY_FILTER_LIMIT) {
+        return `固定条件、搜索和筛选合计最多 ${WORKSPACE_QUERY_FILTER_LIMIT} 项，请减少条件。`
+    }
+}
+
+export function pageFilterIssue(document: WorkspaceDocument, component: Extract<WorkspaceDocument["components"][number], { type: "table" }>,
+    values: Controls, local: Controls | undefined, options?: TableQueryParams) {
+    const query = document.queries.find(q => q.id === component.queryId)
+    const count = reservedConditions((query?.filters.length ?? 0) + (component.period ? 2 : 0), component.pageFilters, values)
+    return tableControlIssue(reservedConditions(count, component.controls, local ?? defaultControlValues(component.controls ?? [])), options)
+}
 
 // State is tied to the table and its effective controls, independently of its siblings.
 export function tableInteractionKey(document: WorkspaceDocument, tableId: string,

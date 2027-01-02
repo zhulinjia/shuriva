@@ -93,7 +93,7 @@ test("note receipts recheck the saved target before inspection and grants after 
     const access = testAccess(tables)
     const workspace = workspaceResponseSchema.parse({
         id: randomUUID(), updatedAt: new Date().toISOString(), revision: 1,
-        document: { version: 2, title: "Support", queries: [query],
+        document: { version: 3, title: "Support", queries: [query],
             components: [{ type: "table", title: "Records", id: "list", queryId: query.id }],
             actions: [notes.bind(note, query, tables, access)] },
     })
@@ -141,7 +141,7 @@ test("a note denied on its second read has no dispatch marker or write", async t
     const ledger = new NoteLedger(storage)
     const workspace = workspaceResponseSchema.parse({
         id: randomUUID(), updatedAt: new Date().toISOString(), revision: 1,
-        document: { version: 2, title: "Support", queries: [query],
+        document: { version: 3, title: "Support", queries: [query],
             components: [{ type: "table", title: "Records", id: "list", queryId: query.id }],
             actions: [notes.bind(note, query, tables, testAccess(tables))] },
     })

@@ -18,6 +18,8 @@ function binding(op?: ApiOperation) {
 export class ApiStore {
     constructor(private readonly storage: Storage, private readonly metadata: MetadataStore) {}
 
+    get dataDir() { return this.storage.dataDir }
+
     load(id: string) {
         const row = this.storage.db.prepare<[string], { engine: string; encrypted_config: string }>(
             "SELECT engine, encrypted_config FROM datasources WHERE id = ?",

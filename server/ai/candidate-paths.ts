@@ -30,11 +30,10 @@ function operationPath(document: unknown, operations: readonly WorkspaceOperatio
         if ("component" in op && op.component.id === item.id) matches.push([...base, "component", ...tail])
         if (!("componentId" in op) || op.componentId !== item.id) continue
         const [key, slot, ...rest] = tail
-        if (op.type === "component.rename" && key === "title") matches.push([...base, "title"])
-        if (op.type !== "component.update" && op.type !== "table.columns") continue
-        const patch = op.type === "component.update" ? op.changes : op
+        if (op.type !== "component.update") continue
+        const patch = op.changes
         if (typeof key !== "string" || !Object.hasOwn(patch, key)) continue
-        if (op.type === "component.update") base.push("changes")
+        base.push("changes")
         if ((key === "columns" || key === "fieldLabels") && typeof slot === "number") {
             const cell = element(item, key, slot)
             const list: unknown = Reflect.get(patch, key)
@@ -49,6 +48,21 @@ function operationPath(document: unknown, operations: readonly WorkspaceOperatio
 export function candidateIssues(input: Proposal, document: unknown, operations: readonly WorkspaceOperation[] | undefined,
     issues: WorkspaceDraftIssue[]) {
     if (operations) return issues.map(issue => ({ ...issue, path: operationPath(document, operations, issue.path) }))
+    if (input.mode === "replace") return issues.map(issue => {
+        // Restoring private subviews can shift both arrays. A retained entry
+        // has no editable counterpart in the submitted replacement.
+        const [root, position, ...tail] = issue.path
+        if ((root !== "components" && root !== "queries") || typeof position !== "number") return issue
+        const item = element(document, root, position)
+        const submitted = input.candidate[root]
+        if (!item || typeof item !== "object" || !("id" in item) || typeof item.id !== "string" ||
+            !Array.isArray(submitted)) return { ...issue, path: [root] }
+        const merged: unknown = document && typeof document === "object" && Reflect.get(document, root)
+        if (Array.isArray(merged) && merged.length === submitted.length &&
+            merged.every((entry, i) => entry?.id === submitted[i]?.id)) return issue
+        const matches = submitted.flatMap((entry, i) => entry?.id === item.id ? [i] : [])
+        return { ...issue, path: matches.length === 1 ? [root, matches[0]!, ...tail] : [root] }
+    })
     if (input.mode === "count") return issues.map(issue => {
         const [root, , key, ...rest] = issue.path
         const path = root === "components" && typeof key === "string" && Object.hasOwn(input.candidate, key) ? [key, ...rest] : []

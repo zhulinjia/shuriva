@@ -33,13 +33,18 @@ const kpi = { target: 913471, baseline: 831257, warning: { operator: "lt", value
 const privateValues = /913,?471|831,?257|721,?367/
 const metric = { type: "metric", id: "sales", title: "金额", queryId: "q", field: "amount", kpi }
 const count = { type: "count", id: "total", title: "笔数", queryId: "q", kpi }
-const table = { type: "table", id: "list", title: "记录", queryId: "q", panel: { id: "rows", title: "明细", mode: "drawer" } }
-const current = workspaceDocumentSchema.parse({ version: 2, title: "指标", queries: [query], components: [metric, count, table] })
+const table = { type: "table", id: "list", title: "记录", queryId: "q" }
+const grouped = (...ids: string[]) => ({ type: "container", id: "root", direction: "vertical", children: [
+    ...ids.map(componentId => ({ type: "component", componentId })),
+    { type: "panel", id: "rows", title: "明细", mode: "drawer", children: [{ type: "component", componentId: table.id }] },
+] })
+const current = workspaceDocumentSchema.parse({ version: 3, title: "指标", queries: [query], components: [metric, count, table],
+    layout: grouped(metric.id, count.id) })
 const task = { current, datasourceIds: [id], instruction: "将基准值改为 25" }
 
 test("history redaction independently protects metric and count settings even outside the selected table", () => {
     for (const component of [metric, count]) {
-        const full = workspaceDocumentSchema.parse({ ...current, components: [component, table] })
+        const full = workspaceDocumentSchema.parse({ ...current, components: [component, table], layout: grouped(component.id) })
         const { project } = displayScope(full)
         for (const text of ["目标线 913,471", "基准 831257", "预警 ７２１，３６７"]) {
             assert.equal(project(text), undefined)
@@ -65,16 +70,12 @@ test("KPI projection hides saved values and a full replacement retains threshold
 
 test("incremental metric edits retain private settings without sending them through planning or previous instructions", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), privateValues)
-            return toolCall("plan_workspace", { actions: [{ kind: "update", targetId: metric.id, aspect: "presentation" }] })
-        },
         async request(input) {
             assert.doesNotMatch(JSON.stringify(input), privateValues)
             if (!(input as MockContext).results.length) return toolCall("describe_workspace", {})
-            return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [
+            return toolCall("propose_workspace", { operations: [
                 { type: "component.update", componentId: metric.id, changes: { kpi: { baseline: 25 } } },
-            ] } })
+            ] })
         },
     }))
     const [block] = await assistant.turn({
@@ -99,16 +100,11 @@ test("a selected count accepts a partial KPI update or explicit removal and neve
 test("a misclassified chart analysis can be replanned once into a single verified count KPI", async () => {
     let steps = 0
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit(input) {
-            assert.doesNotMatch(JSON.stringify(input), privateValues)
-            if (steps++) assert.equal((input as { invalidPlan?: string }).invalidPlan, "chart_analysis_only")
-            return toolCall("plan_workspace", { actions: [{ kind: "update", targetId: "total",
-                aspect: steps === 1 ? "analysis" : "presentation" }] })
-        },
         async request() {
-            return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [
+            if (++steps === 1) return toolCall("propose_workspace", {operations:[{type:"component.update",componentId:count.id,changes:{analysis:{movingAverage:7}}}]})
+            return toolCall("propose_workspace", { operations: [
                 { type: "component.update", componentId: count.id, changes: { kpi: { baseline: 25 } } },
-            ] } })
+            ] })
         },
     }))
     const [block] = await assistant.turn(assistantInput(task), turnOptions)
@@ -119,13 +115,10 @@ test("a misclassified chart analysis can be replanned once into a single verifie
 
 test("repeating the same KPI baseline is a successful no-op with no new draft", async () => {
     const assistant = new WorkspaceAssistant(source, () => ({
-        async planEdit() {
-            return toolCall("plan_workspace", { actions: [{ kind: "update", targetId: metric.id, aspect: "presentation" }] })
-        },
         async request() {
-            return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [
+            return toolCall("propose_workspace", { operations: [
                 { type: "component.update", componentId: metric.id, changes: { kpi: { baseline: kpi.baseline } } },
-            ] } })
+            ] })
         },
     }))
     const [block] = await assistant.turn(assistantInput({ ...task, instruction: "还是用基准值 831257" }), turnOptions)
@@ -137,11 +130,9 @@ test("submitted KPI numbers apply equally on full-workspace and targeted count e
         for (const targeted of [true, false]) {
             const assistant = new WorkspaceAssistant(source, () => ({
                 async request() {
-                    return toolCall("propose_workspace", targeted ? { mode: "count", candidate: { kpi: settings } } : {
-                        mode: "operations", candidate: { operations: [
-                            { type: "component.update", componentId: metric.id, changes: { kpi: settings } },
-                        ] },
-                    })
+                    return toolCall("propose_workspace", { operations: [
+                            { type: "component.update", componentId: targeted ? count.id : metric.id, changes: { kpi: settings } },
+                        ] })
                 },
             }))
             const [block] = await assistant.turn(assistantInput({
@@ -157,7 +148,7 @@ test("submitted KPI numbers apply equally on full-workspace and targeted count e
 })
 
 test("multiple cards can use distinct or identical target amounts", () => {
-    const config = (second: number) => workspaceDocumentSchema.parse({ ...current, components: [
+    const config = (second: number) => workspaceDocumentSchema.parse({ ...current, layout: undefined, components: [
         { ...metric, title: "金额", kpi: { target: 100, baseline: 80, warning: { operator: "gt", value: 110 } } },
         { ...metric, id: "score", field: "qty", title: "积分", kpi: { target: second, baseline: 120, warning: { operator: "lt", value: 60 } } },
     ] })

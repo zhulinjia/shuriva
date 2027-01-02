@@ -51,7 +51,7 @@ test("drilling respects partial periods and leap-year cutoffs", () => {
 
 test("time settings require a time dimension and a validated custom interval", () => {
     const verify = (time: object, timed = true) => workspaceDocumentSchema.safeParse({
-        title: "统计", version: 2, components: [{ ...component, time }],
+        title: "统计", version: 3, components: [{ ...component, time }],
         queries: [{ id: "q", datasourceId: "11111111-1111-4111-8111-111111111111", table: "users", fields: ["period", "visitors"],
             operation: { id: "data.query", version: 2 },
             sql: "SELECT DATE(ts) AS period, COUNT(DISTINCT id) AS visitors FROM users GROUP BY DATE(ts)",

@@ -2,6 +2,10 @@ import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
 import Database from "better-sqlite3"
+import { checkDraft } from "../../server/ai/draft-validation.js"
+import { redactFilters } from "../../server/ai/workspace-filter-values.js"
+import { describeStatement } from "../../server/ai/tools/propose-sql.js"
+import { bindNativeRead } from "../../server/datasources/query-binding.js"
 import { canUseOutput } from "../../server/datasources/access-policy.js"
 import type { Datasource, TableInfo } from "../../server/datasources/contracts.js"
 import { compileQuery, resolveQueryTable } from "../../server/datasources/query.js"
@@ -22,6 +26,58 @@ const query = nativeQuery(id, `SELECT stage, COUNT(*) AS total FROM entries WHER
     annotations: { dimensions: ["stage"], measures: [count] }, parameters: { tag: "O'Brien" },
 })
 const access = testAccess([{ name, columns: [{ name: "stage" }, { name: "tag" }] }])
+
+test("count reads all matching result rows and metric reads the first value, with or without the grouping key", () => {
+    const source = { engine: "sqlite" as const, access, tables: [table], primaryKeyTables: [] }
+    const sources = new Map([[id, source]])
+    const card = { id: "total", type: "count", queryId: "q", title: "数量" }
+    const bind = (sql: string) => bindNativeRead({ id: "q", datasourceId: id, sql, limit: 1 }, [table], "sqlite", [], access).query
+    const candidate = (q: typeof query, components: object[] = [card]) => ({ version: 3, title: "统计", queries: [q], components })
+    const db = new Database(":memory:")
+    try {
+        db.exec(`CREATE TABLE entries (stage TEXT, tag TEXT);
+            INSERT INTO entries (stage) VALUES ('private_a'),('private_a'),('private_a'),('private_a'),('private_b'),('private_b'),('private_c')`)
+        const execute = (q: typeof query, mode: "rows" | "count") => {
+            const compiled = compileQuery(sqlite, q, [table], mode, [], { access })
+            return db.prepare(compiled.sql).all(...compiled.parameters)
+        }
+        const rows = bind("SELECT stage FROM entries")
+        assert.ok("document" in checkDraft(candidate(rows), redactFilters(undefined), sources, {}))
+        assert.equal(execute(rows, "rows").length, 1)
+        assert.deepEqual(execute(rows, "count"), [{ count: 7 }])
+        const scalar = bind("SELECT COUNT(*) AS n FROM entries")
+        for (const columns of ["", "stage, "]) {
+            const sql = `SELECT ${columns}COUNT(*) AS n FROM entries GROUP BY stage ORDER BY n DESC`
+            const grouped = bind(sql)
+            const metric = { ...card, id: "first", type: "metric", field: "n" }
+            const valid = checkDraft(candidate(grouped, [card, metric]), redactFilters(undefined), sources, {})
+            assert.ok("document" in valid, JSON.stringify(valid))
+            assert.deepEqual(execute(grouped, "count"), [{ count: 3 }])
+            assert.deepEqual(execute(grouped, "rows"), [{ ...(columns && { stage: "private_a" }), n: 4 }])
+            // Replacing the SQL under the same ID must invalidate the old group count.
+            const replaced = checkDraft(candidate(scalar), redactFilters(valid.document), sources, {}, card.id)
+            assert.ok("issues" in replaced)
+            assert.equal(replaced.issues[0]?.diagnostic?.constraint?.binding?.kind, "count_aggregate")
+        }
+        const missing = checkDraft(candidate({ ...scalar, annotations: undefined }), redactFilters(undefined), sources, {})
+        assert.ok("issues" in missing)
+        assert.equal(missing.issues[0]?.diagnostic?.constraint?.binding?.kind, "count_aggregate")
+        assert.deepEqual(execute(scalar, "rows"), [{ n: 7 }])
+    } finally { db.close() }
+})
+
+test("a revoked grouping column is not exposed by a SQL or count binding diagnostic", () => {
+    const sources = new Map([[id, { engine: "sqlite" as const, access, tables: [table], primaryKeyTables: [] }]])
+    const sql = "SELECT COUNT(*) AS n FROM entries WHERE tag = :tag GROUP BY owner"
+    const hidden = bindNativeRead({ id: "q", datasourceId: id, sql, parameters: { tag: "private_tag" } },
+        [table], "sqlite", [], testAccess([table])).query
+    const feedback = describeStatement(sources, id, sql, hidden.parameters)
+    assert.equal(feedback.ok, false)
+    const denied = checkDraft({ version: 3, title: "统计", queries: [hidden],
+        components: [{ id: "total", type: "count", queryId: "q", title: "数量" }] }, redactFilters(undefined), sources, {})
+    assert.ok("issues" in denied)
+    assert.doesNotMatch(JSON.stringify([feedback, denied]), /owner|private_tag|count_aggregate|resultGrain/)
+})
 
 test("COUNT(*) applies filters, grouping and bound HAVING to nullable data", () => {
     const db = new Database(":memory:")
@@ -76,7 +132,7 @@ test("a time chart can accumulate row counts without exposing a fictitious sourc
         type: "chart", id: "trend", title: "记录数", queryId: timed.id, xField: "day", yField: "total", chartType: "line",
         analysis: { cumulative: true, share: true },
     } as const
-    const doc = { version: 2, title: "趋势", queries: [timed], components: [chart] }
+    const doc = { version: 3, title: "趋势", queries: [timed], components: [chart] }
     assert.ok(workspaceDocumentSchema.safeParse(doc).success)
     assert.equal(timed.annotations?.measures?.find(m => m.as === "total")?.fn, "countRows")
     assert.equal(statisticFields(chart, timed).has("*"), false)

@@ -8,22 +8,22 @@ import { queryOperation } from "../../shared/schemas/workspace-query.js"
 import { openDialogue } from "../../server/ai/dialogue.js"
 import { DialogueReferences } from "../../server/ai/dialogue-references.js"
 import { prepareSources, type GenerationSources } from "../../server/ai/generation-sources.js"
-import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { recordProgress, reportIssues } from "../../server/ai/task-delivery.js"
+import { recordProgress } from "../../server/ai/task-delivery.js"
+import { withheldTasks } from "../../server/ai/task-constraints.js"
+import { submitProgress } from "../../server/ai/progress-submission.js"
 import { protectContext } from "../../server/ai/turn-privacy.js"
 import type { Turn } from "../../server/ai/turn-state.js"
-import { assistantInput, fixturePrepareRead, fixtureSchema, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assistantInput, fixturePrepareRead, fixtureSchema } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const conversationId = randomUUID()
-const target = { sourceId: id, tableName: "orders" }
 const progress = taskProgressSchema.parse({ items: [
-    { id: "a", requirement: "订单明细", status: "completed", componentIds: ["ordersList"] },
+    { id: "a", requirement: "检查订单明细", status: "pending" },
     { id: "b", requirement: "计算利润", status: "needs_input", reason: "缺少成本", suggestion: "请补充成本口径" },
     { id: "c", requirement: "推送日报", status: "skipped" },
 ] })
 const draft = workspaceDocumentSchema.parse({
-    version: 2, title: "订单管理", queries: [{ operation: queryOperation, id: "q", datasourceId: id, table: "orders",
+    version: 3, title: "订单管理", queries: [{ operation: queryOperation, id: "q", datasourceId: id, table: "orders",
         fields: ["amount"], sql: "SELECT amount FROM orders" }],
     components: [{ id: "ordersList", type: "table", title: "订单列表", queryId: "q" }],
 })
@@ -53,6 +53,56 @@ function load(options?: Parameters<typeof source>[0], ids: string[] = [id]) {
     return prepareSources(source(options), new Set(ids), signal)
 }
 
+test("withheld atomic tasks require a visible user anchor, unchanged scope and an explicit continuation", async () => {
+    const refs = new DialogueReferences()
+    const scope = await load()
+    const delivery = { goal: "create", allOrNothing: true } as const
+    const atomic = withheldTasks({ delivery } as Turn, progress)!
+    assert.equal(atomic.report?.items[0]?.status, "pending")
+    assert.doesNotMatch(JSON.stringify(atomic), /ordersList|componentIds|evidence/)
+    const first = openDialogue(refs, "user", input(), scope)
+    const ref = first.finish([], undefined, { atomic })
+    const next = openDialogue(refs, "user", input(ref), scope)
+    const context = next.context
+    assert.deepEqual(context.taskConstraints, { goal: "create", allOrNothing: true })
+    const again = next.finish([], undefined, { taskProgress: progress })
+    assert.deepEqual(openDialogue(refs, "user", input(again), scope).context.taskConstraints, context.taskConstraints)
+    assert.equal(openDialogue(refs, "user", input(ref), await load({ version: 2 })).context.taskConstraints, undefined)
+    assert.equal(openDialogue(refs, "user", input(ref, draft), scope).context.taskConstraints, undefined)
+    assert.equal(openDialogue(refs, "user", { ...input(ref), conversationId: randomUUID() }, scope).context.taskConstraints, undefined)
+    assert.equal(withheldTasks({ delivery, privateContext: true } as Turn, progress), undefined)
+    const interrupted = withheldTasks({ delivery } as Turn)!
+    assert.equal(interrupted.report, undefined)
+    const anchor = openDialogue(refs, "user", input(), scope).finish([], undefined, { atomic: interrupted })
+    assert.deepEqual(openDialogue(refs, "user", input(anchor), scope).context.taskConstraints, context.taskConstraints)
+})
+
+test("only a checked draft may replace open reminders and it cannot restart a held task", () => {
+    const prior = taskProgressSchema.parse({ items: [
+        { id: "a", requirement: "订单", status: "pending" },
+        { id: "b", requirement: "统计", status: "paused", dependsOn: ["a"] },
+        { id: "c", requirement: "图表", status: "cancelled" },
+    ] })
+    const turn = { taskProgress: prior } as Turn
+    const change = { items: [{ id: "a", status: "in_progress" }] }
+    assert.deepEqual(submitProgress(turn, change, true).report?.items.map(i => i.status), ["in_progress", "paused", "cancelled"])
+    assert.ok(submitProgress(turn, { items: [] }, true).validation?.length)
+    assert.ok(submitProgress(turn, { items: [] }).validation?.length)
+    const active = { taskProgress: prior, candidates: { accepted: {} } } as unknown as Turn
+    const cleared = submitProgress(active, { items: [] })
+    assert.deepEqual(cleared.report?.items.map(i => i.status), ["paused", "cancelled"])
+    assert.deepEqual(cleared.report?.items[0]?.dependsOn, [])
+    for (const item of [
+        { id: "b", status: "in_progress" }, { id: "c", status: "pending" },
+        { id: "a", requirement: "换个需求", status: "pending" }, { id: "d", status: "pending" },
+        { id: "a", status: "completed" }, { id: "a", status: "pending", componentIds: ["ordersList"] },
+    ]) assert.ok(submitProgress(active, { items: [item] }).validation?.length)
+    assert.deepEqual(prior.items[1]?.dependsOn, ["a"])
+    const partial = { candidates: active.candidates, priorTaskProgress: { items: [{ redacted: true }, ...prior.items.slice(1)] } } as unknown as Turn
+    assert.ok(submitProgress(partial, { items: [{ id: "b", requirement: "统计", status: "pending" }] }).validation)
+    assert.deepEqual(submitProgress(partial, { items: [] }).report?.items.map(i => i.status), ["paused", "cancelled"])
+})
+
 test("task dependencies are references within the same acyclic plan, and pausing or cancelling does not complete work", () => {
     const a = { id: "a", requirement: "明细", status: "paused" }
     const b = { id: "b", requirement: "样式", status: "cancelled", dependsOn: ["a"] }
@@ -73,7 +123,7 @@ test("SQL and consultation preserve the sealed plan, and a later update advances
     const open = (ref?: string, visible = draft) =>
         openDialogue(refs, "user", input(ref, visible), scope, undefined, undefined, visible)
     const prior = taskProgressSchema.parse({ items: [
-        { ...progress.items[0], evidence: [{ componentId: "ordersList", kind: "column", field: "amount", queryId: "q" }] },
+        progress.items[0],
         { id: "b", requirement: "统计收款金额", status: "paused", dependsOn: ["a"] },
         { id: "c", requirement: "自动提醒", status: "cancelled" },
     ] })
@@ -93,8 +143,8 @@ test("SQL and consultation preserve the sealed plan, and a later update advances
     assert.equal(open(next).context.taskRevision, 1)
     assert.deepEqual(open(next).context.taskProgress, prior)
     const manual = open(next, { ...draft, title: "用户新标题" }).context
-    assert.equal(manual.taskProgressNeedsReview, undefined)
-    assert.deepEqual(manual.taskProgress?.items[0]?.evidence, prior.items[0]?.evidence)
+    assert.equal(manual.taskProgressNeedsReview, true)
+    assert.deepEqual(manual.taskProgress?.items[0], prior.items[0])
     assert.deepEqual(manual.taskProgress?.items[1]?.dependsOn, ["a"])
     const resumed = taskProgressSchema.parse({ items: [prior.items[0], { ...prior.items[1], status: "in_progress" }, prior.items[2]] })
     const updated = open(next).finish([{ kind: "text", text: "继续统计。", refs: [] }], undefined, { taskProgress: resumed })
@@ -105,173 +155,15 @@ test("SQL and consultation preserve the sealed plan, and a later update advances
     assert.deepEqual(open(ref).context.taskProgress, prior)
 })
 
-test("C37–38 field checks preserve unrelated evidence and invalidate only the affected dependency chain", async () => {
-    const refs = new DialogueReferences()
-    const scope = await load({ fields: ["amount", "cost"] })
-    const doc = workspaceDocumentSchema.parse({ ...draft,
-        queries: [{ ...draft.queries[0], fields: ["amount", "cost"], sql: "SELECT amount, cost FROM orders" }],
-        components: ["first", "second"].map(id => ({ ...draft.components[0], id, columns: [
-            { field: "amount", width: 102 }, { field: "cost", width: 103 },
-        ] })),
-    })
-    const complete = (id: string, componentId: string, field: string, dependsOn?: string[]) => ({
-        id, requirement: "校对数字格式", status: "completed", ...(dependsOn && { dependsOn }), componentIds: [componentId],
-        evidence: [{ kind: "column", componentId, field, queryId: "q" }],
-    })
-    const report = taskProgressSchema.parse({ items: [complete("a", "first", "amount"),
-        complete("b", "first", "cost"), complete("c", "second", "cost", ["a"]), complete("d", "second", "amount")] })
-    const ref = openDialogue(refs, "user", input(), scope).finish([{ ...block, document: doc }], undefined, { taskProgress: report })
-    const read = (document: WorkspaceDocument, current = scope) =>
-        openDialogue(refs, "user", input(ref, document), current, undefined, undefined, document).context
-    const changed = structuredClone(doc)
-    const first = changed.components[0]!
-    assert.equal(first.type, "table")
-    first.title = "新标题"
-    assert.equal(read(changed).taskProgressNeedsReview, undefined)
-    first.columns![0]!.width = 104
-    const context = read(changed)
-    assert.equal(context.taskProgressNeedsReview, true)
-    assert.deepEqual(context.taskProgress?.items.map(i => !!i.evidence), [false, true, false, true])
-    assert.doesNotMatch(JSON.stringify(context), /checks|proposalDigest|SELECT/)
-    const active = {} as Turn
-    active.context = { ...context, instruction, surface: "edit" }
-    active.priorTaskProgress = context.taskProgress
-    const repeated = { items: report.items.map(({ evidence: _proof, ...item }) => item) }
-    assert.deepEqual(reportIssues(active, repeated).map(issue => issue.path), [
-        ["taskProgress", "items", 0, "componentIds"], ["taskProgress", "items", 2, "componentIds"],
-    ])
-    changed.queries[0]!.sql += " ORDER BY amount"
-    assert.ok(read(changed).taskProgress?.items.every(i => !i.evidence))
-    const expanded = read(doc, await load({ version: 2, fields: ["amount", "cost", "extra"] }))
-    assert.ok(expanded.taskProgressNeedsReview && expanded.taskProgress?.items.every(i => !i.evidence))
-    assert.equal(read(doc, await load({ version: 2 })).taskProgress, undefined)
-})
-
-test("a public task change survives a style edit without exposing protected IDs, dependencies or evidence", async () => {
+test("an empty checked snapshot clears only this branch and cannot be supplied by the browser", async () => {
     const refs = new DialogueReferences()
     const scope = await load()
-    const marker = "private-id"
-    const before = workspaceDocumentSchema.parse({ ...draft, components: [{ ...draft.components[0],
-        columns: [{ field: "amount", group: marker }],
-    }] })
-    const previous = openDialogue(refs, "user", input(), scope).finish([{ ...block, document: before }], undefined, { taskProgress: progress })
-    const next = taskProgressSchema.parse({ items: [
-        { id: marker, requirement: "不再使用颜色", status: "cancelled" },
-        { ...progress.items[0], id: "next", dependsOn: [marker], evidence: [{ kind: "control", componentId: "ordersList", controlId: marker }] },
-    ] })
-    const edit = openDialogue(refs, "user", input(previous, before), scope, undefined, undefined, before)
-    const ref = edit.finish([{ ...block, mode: "edit" }], undefined, { taskProgress: next })
-    assert.ok(ref)
-    assert.doesNotMatch(JSON.stringify(refs.read("user", ref).dialogue), /private-id/)
-    const context = openDialogue(refs, "user", input(ref, draft), scope, undefined, undefined, draft).context
-    assert.equal(context.taskRevision, 2)
-    assert.equal(context.taskProgress?.items[0]?.status, "cancelled")
-    assert.equal(context.taskProgress?.items[1]?.dependsOn, undefined)
-    assert.equal(context.taskProgress?.items[1]?.evidence, undefined)
-    assert.equal(context.taskProgressNeedsReview, true)
-})
-
-for (const reviewed of [false, true]) test(`skipping one item needs no new document and preserves prior proofs (reviewed=${reviewed})`, async () => {
-    let ref: string | undefined
-    const next = { items: [progress.items[0], { id: "b", requirement: "计算利润", status: "skipped" }, progress.items[2]] }
-    const expected = reviewed ? { items: [
-        { ...next.items[0], evidence: [{ componentId: "ordersList", kind: "component" }] }, ...next.items.slice(1),
-    ] } : next
-    const steps = [
-        toolCall("describe_dataset", { ...target, ...(reviewed && { delivery: {
-            goal: "create", review: true, requirements: progress.items.map(({ id, requirement }) => ({ id, requirement })),
-        } }) }),
-        toolCall("propose_workspace", { mode: "create", taskProgress: progress,
-            ...(reviewed && { targets: [{ taskId: "a", kind: "component", componentId: "ordersList" }] }), candidate: {
-            ...draft, queries: [{ id: "q", datasourceId: id, sql: "SELECT amount FROM orders" }],
-        } }),
-        ...(reviewed ? [toolCall("review_delivery", { decision: "deliver", items: [
-            { taskId: "a", status: "completed", refs: ["f1"] },
-            { taskId: "b", status: "needs_input", reason: "缺少成本", suggestion: "请补充成本口径" },
-            { taskId: "c", status: "skipped" },
-        ] })] : []),
-        { kind: "finish", blocks: [{ kind: "text", text: "已跳过。" }], taskProgress: next },
-    ]
-    const assistant = new WorkspaceAssistant(source(), () => ({
-        async request(context) {
-            if (steps.length) return steps.shift()
-            assert.partialDeepStrictEqual(context as object, { taskProgress: expected })
-            return { kind: "finish", blocks: [{ kind: "text", text: "没有其他待办。" }] }
-        },
-    }))
-    const options = { ...turnOptions, onDialogue(value?: string) { ref = value } }
-    const [created] = await assistant.turn(input(), options)
-    assert.ok(created?.kind === "draft" && ref)
-    const result = await assistant.turn({ ...input(ref, created.document), instruction: "跳过第 2 项" }, {
-        ...options, onFeedback(value) { assert.deepEqual(value.taskProgress, expected) },
-    })
-    assert.deepEqual(result.map(b => b.kind), ["text"])
-    await assistant.turn({ ...input(ref, created.document), instruction: "还有什么未完成？" }, options)
-})
-
-test("a manual change invalidates a prior completion even if the component ID remains visible", async () => {
-    let ref: string | undefined
-    const prior = { ...progress.items[0], requirement: "按金额筛选" }
-    const skipped = { id: "b", requirement: "计算利润", status: "skipped" }
-    const corrected = { items: [{ id: "a", requirement: "按金额筛选", status: "pending" }, skipped] }
-    const steps = [
-        toolCall("describe_dataset", target),
-        toolCall("propose_workspace", { mode: "create", taskProgress: { items: [prior, progress.items[1]] }, candidate: {
-            ...draft, queries: [{ id: "q", datasourceId: id, sql: "SELECT amount FROM orders" }],
-            components: [{ ...draft.components[0], controls: [{ field: "amount", operator: "eq" }] }],
-        } }),
-        { kind: "finish", blocks: [{ kind: "text", text: "已跳过。" }], taskProgress: { items: [prior, skipped] } },
-    ]
-    const assistant = new WorkspaceAssistant(source(), () => ({
-        async request(context) {
-            if (steps.length) return steps.shift()
-            assert.partialDeepStrictEqual(context as object, { taskProgressNeedsReview: true })
-            assert.match(JSON.stringify(context), /invalid_reference/)
-            return { kind: "finish", blocks: [{ kind: "text", text: "已跳过，筛选待核对。" }], taskProgress: corrected }
-        },
-    }))
-    const options = { ...turnOptions, onDialogue(value?: string) { ref = value } }
-    const [created] = await assistant.turn(input(), options)
-    assert.ok(created?.kind === "draft" && ref)
-    const table = created.document.components[0]!
-    assert.ok(table.type === "table" && table.controls?.length)
-    delete table.controls
-    await assistant.turn({ ...input(ref, created.document), instruction: "跳过第 2 项" }, {
-        ...options, onFeedback(value) { assert.deepEqual(value.taskProgress, corrected) },
-    })
-})
-
-test("a validated create report follows its draft into both planning and execution without trusting browser task state", async () => {
-    let ref: string | undefined
-    const contexts: unknown[] = []
-    const steps = [
-        toolCall("describe_dataset", target),
-        toolCall("propose_workspace", { mode: "create", taskProgress: progress, candidate: {
-            ...draft, queries: [{ id: "q", datasourceId: id, sql: "SELECT amount FROM orders" }],
-        } }),
-    ]
-    const assistant = new WorkspaceAssistant(source(), () => ({
-        async planEdit(context) {
-            contexts.push(context)
-            return toolCall("plan_workspace", { actions: [{ kind: "other" }] })
-        },
-        async request(context) {
-            if (steps.length) return steps.shift()
-            contexts.push(context)
-            return { kind: "finish", blocks: [{ kind: "question", text: "成本按哪一列？", options: [] }] }
-        },
-    }))
-    const options = { ...turnOptions, onDialogue(value?: string) { ref = value } }
-    const [created] = await assistant.turn(input(), options)
-    assert.ok(ref && created?.kind === "draft")
-    const next = input(ref, created.document)
-    assert.equal(assistantTurnSchema.safeParse({ ...next, taskProgress: progress }).success, false)
-    await assistant.turn(next, options)
-    assert.equal(contexts.length, 2)
-    for (const context of contexts) {
-        assert.partialDeepStrictEqual(context, { taskProgress: progress })
-        assert.doesNotMatch(JSON.stringify(context), /proposalDigest|taskProgressNeedsReview|stamps/)
-    }
+    const first = openDialogue(refs, "user", input(), scope).finish([block], undefined, { taskProgress: progress })
+    const resume = (ref?: string) => openDialogue(refs, "user", input(ref, draft), scope, undefined, undefined, draft)
+    const cleared = resume(first).finish([{ ...block, mode: "edit" }], undefined, { taskProgress: { items: [] } })
+    assert.equal(resume(cleared).context.taskProgress, undefined)
+    assert.deepEqual(resume(first).context.taskProgress, progress)
+    assert.ok(!assistantTurnSchema.safeParse({ ...input(first, draft), taskProgress: progress }).success)
 })
 
 test("a report is scoped to this session, conversation, workspace and visible components, even after manual changes", async () => {
@@ -291,9 +183,10 @@ test("a report is scoped to this session, conversation, workspace and visible co
     assert.equal(resume({ ...next, editor: { ...editor, workspaceId: randomUUID() } }).context.taskProgress, undefined)
     assert.equal(resume({ ...next, editor: { ...editor, targetComponentId: "ordersList" } }).context.taskProgress, undefined)
     assert.equal(resume(next, "user", draft, true).context.taskProgress, undefined)
-    const removed = resume({ ...next, events: ["declined"] }, "user", { ...draft, components: [] }).context
+    const replacement = { ...draft, components: [{ ...draft.components[0]!, id: "updated" }] }
+    const removed = resume({ ...next, events: ["declined"], editor: { ...editor, document: replacement } }, "user", replacement).context
     assert.equal(removed.taskProgressNeedsReview, true)
-    assert.deepEqual(removed.taskProgress?.items, [{ redacted: true }, ...progress.items.slice(1)])
+    assert.deepEqual(removed.taskProgress?.items, progress.items)
     assert.doesNotMatch(JSON.stringify(removed.taskProgress), /ordersList/)
     const nested = workspaceDocumentSchema.parse({ ...draft, queries: [...draft.queries, { ...draft.queries[0], id: "total" }], components: [
         { id: "sales", type: "metric", title: "销售额", queryId: "total", field: "amount" },
@@ -388,7 +281,7 @@ test("group text and probe results cannot hide other public requirements or chan
     const turn = {} as Turn
     recordProgress(turn, publicTaskProgress, "update")
     protectContext(turn)
-    for (const source of ["update", "draft", "review", "finish", "checkpoint"] as const) {
+    for (const source of ["update", "draft", "finish", "checkpoint"] as const) {
         recordProgress(turn, secret, source)
         assert.equal(turn.publicTaskProgress, publicTaskProgress)
         assert.equal(turn.taskProgress?.items, secret.items)
@@ -402,7 +295,7 @@ test("group text and probe results cannot hide other public requirements or chan
         const context = openDialogue(refs, "user", input(ref, document), scope, undefined, undefined, document).context
         assert.equal(context.taskProgressNeedsReview, true)
         assert.deepEqual(context.taskProgress?.items, [
-            { id: "1", status: "completed", componentIds: ["ordersList"], requirement: "订单明细", redacted: true },
+            { id: "1", status: "pending", requirement: "检查订单明细", redacted: true },
             { redacted: true },
             { ...progress.items[1], id: "3" },
         ])

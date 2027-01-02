@@ -1,5 +1,3 @@
-import { preflightEdit } from "../../server/workspaces/editing/edit-preflight.js"
-import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -41,7 +39,7 @@ function check(document: ReturnType<typeof workspaceDocumentSchema.parse>, id: s
 test("ordinary and aggregated tables advertise edits for their own query shape", () => {
     const summary = { ...table, id: "summary", title: "地区汇总", queryId: groups.id }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "会员", queries: [rows, groups], components: [summary, table],
+        version: 3, title: "会员", queries: [rows, groups], components: [summary, table],
     })
     check(document, table.id, { addRowDetail: true, form: true })
     check(document, summary.id, { addRowDetail: false, form: false, columns: true })
@@ -68,10 +66,10 @@ test("a related child table and a row detail expose only their supported interac
         rowFrom: { componentId: table.id, keyField: "id" },
     }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "会员与订单", queries: [rows, orders], components: [table, child, detail],
+        version: 3, title: "会员与订单", queries: [rows, orders], components: [table, child, detail],
     })
     check(document, child.id, { form: false, addView: false, addRowDetail: false, columns: true })
-    check(document, detail.id, { move: false, resize: false, panel: false, pageFilters: false, sections: true })
+    check(document, detail.id, { move: false, resize: false, pageFilters: false, sections: true })
 })
 
 test("chart capabilities distinguish a grouped category, a time axis and a scripted metric", () => {
@@ -88,29 +86,28 @@ test("chart capabilities distinguish a grouped category, a time axis and a scrip
         }],
     }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "会员分析", queries: [rows, groups, days], components: [table, chart, daily, scripted],
+        version: 3, title: "会员分析", queries: [rows, groups, days], components: [table, chart, daily, scripted],
     })
     check(document, chart.id, { time: false, analysis: true })
     check(document, daily.id, { time: true })
-    check(document, scripted.id, { analysis: false, appearance: true })
+    check(document, scripted.id, { analysis: true, appearance: true })
+    const summarized = workspaceDocumentSchema.parse({ ...document, queries: [groups],
+        components: [{ ...scripted, analysis: { summary: true } }] })
+    assert.partialDeepStrictEqual(summarized.components[0], { transforms: scripted.transforms })
 })
 
-test("API chart preflight reports the source restriction, not an unrelated display script", () => {
-    const doc = { version: 2, title: "API", queries: [{ ...rows,sql:undefined,identity:undefined,id: groups.id, fields: groups.fields,
-        api: { revision: "c".repeat(64) } }], components: [chart] }
+test("API charts allow local analysis with the same aggregate and calendar restrictions", () => {
+    const query = { ...groups, api: { revision: "c".repeat(64) } }
+    const doc = { version: 3, title: "API", queries: [query], components: [chart] }
     const parsed = workspaceDocumentSchema.parse(doc)
-    check(parsed, chart.id, { analysis: false, time: false, appearance: true })
-    for (const aspect of ["analysis", "time"]) {
-        const plan = editPlanSchema.parse({ actions: [{ kind: "update", targetId: chart.id, aspect }] })
-        const response = preflightEdit(parsed, plan)
-        assert.equal(response?.kind, "question")
-        assert.match(response.text, /接口/)
-        assert.doesNotMatch(response.text, /脚本/)
+    check(parsed, chart.id, { analysis: true, time: false, appearance: true })
+    for (const source of [groups, query]) {
+        const allow = (analysis: object) => workspaceDocumentSchema.safeParse({
+            ...doc, queries: [source], components: [{ ...chart, analysis }],
+        }).success
+        assert.ok(allow({ summary: true, top: 10, target: 8, anomaly: true, warning: 3, share: true }))
+        for (const analysis of [{ movingAverage: 3 }, { cumulative: true }, { comparison: "year" }]) assert.ok(!allow(analysis))
     }
-    const analyzed = { ...chart, analysis: { summary: true } }
-    assert.ok(workspaceDocumentSchema.safeParse({ ...doc, queries: [groups], components: [analyzed] }).success)
-    const rejected = workspaceDocumentSchema.safeParse({ ...doc, components: [analyzed] })
-    assert.ok(!rejected.success)
-    assert.deepEqual(rejected.error.issues.map(issue => issue.path), [["components", 0]])
-    assert.match(rejected.error.issues[0]!.message, /接口/)
+    assert.ok(!workspaceDocumentSchema.safeParse({ ...doc, queries: [{ ...query, annotations: undefined }],
+        components: [{ ...chart, analysis: { share: true } }] }).success)
 })

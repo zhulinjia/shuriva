@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
+import { componentOrder, layoutRoot } from "../../shared/workspace-layout.js"
 import { changedBindingQueries } from "../../server/workspaces/bindings.js"
 import { describeVersionChanges } from "../../server/workspaces/version-changes.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
@@ -9,7 +10,7 @@ import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const datasourceId = randomUUID()
 const original = workspaceDocumentSchema.parse({
-    version: 2, title: "用户列表",
+    version: 3, title: "用户列表",
     queries: [{
         id: "users",
         datasourceId,
@@ -53,7 +54,7 @@ const addQuery = (query: object) => ({ type: "query.add", query })
 const add = (component: object, beforeId?: string) => ({ type: "component.add", component, ...(beforeId && { beforeId }) })
 const change = (componentId: string, changes: object) => ({ type: "component.update", componentId, changes })
 const remove = (componentId: string) => ({ type: "component.remove", componentId })
-const move = (componentId: string, beforeId?: string) => ({ type: "component.move", componentId, ...(beforeId && { beforeId }) })
+const move = (nodeId: string, beforeId?: string) => ({ type: "layout.move", nodeId, parentId: "root", ...(beforeId && { beforeId }) })
 const above = [addQuery(totals), add(amount, "list"), add(times, "list"), addQuery(daily), add(trend, "list")]
 
 function edit(operations: unknown[], current = original) {
@@ -93,9 +94,10 @@ test("updates and moves are replayable and affect only the selected display prop
     ])
     assert.ok(result?.target.type === "structure")
     const parsed = workspaceDocumentSchema.parse(result.document)
+    assert.deepEqual(componentOrder(layoutRoot(parsed)), ["trend", "amount", "list", "times"])
     assert.deepEqual(parsed.components, [
-        { ...trend, title: "每日笔数", chartType: "bar", yField: "times" },
-        { ...amount, field: "times" }, ...original.components, times,
+        { ...amount, field: "times" }, times,
+        { ...trend, title: "每日笔数", chartType: "bar", yField: "times" }, ...original.components,
     ])
     assert.equal(matchesEdit(original, parsed, result.target), true)
     assert.equal(workspaceDocumentSchema.safeParse(edit([...above, change("trend", { xField: "amount" })])?.document).success, false)
@@ -145,7 +147,9 @@ test("a batch preserves row ownership, and independent counts can outlive the ta
     assert.equal(edit([add(count, "detail")], shared), undefined)
     assert.equal(edit([move("list")], shared), undefined, "a hidden drawer cannot cause a new version")
     const reordered = edit([add(count), move("list")], shared)
-    assert.deepEqual(reordered?.document.components.map(({ id }) => id), ["count", "detail", "list"])
+    assert.ok(reordered)
+    assert.deepEqual(componentOrder(layoutRoot(reordered.document)), ["count", "list"])
+    assert.deepEqual(reordered.document.components, [...shared.components, count])
     const standalone = workspaceDocumentSchema.parse({ ...original, actions: [], components: [...original.components, count] })
     const retained = edit([remove("list")], standalone)
     assert.deepEqual(retained?.document.components, [count])
@@ -215,22 +219,30 @@ test("statistic display changes reuse validated bindings while axes and fields s
 })
 
 test("layout is a replayable presentation change, not a changed query binding", () => {
-    const width = (componentId: string, width: string) => ({ type: "layout.update", componentId, width })
+    const weight = (nodeId: string, weight: number | string | null) => ({ type: "layout.patch", nodeId, changes: { weight } })
     const first = workspaceDocumentSchema.parse(edit(above)?.document)
-    const ops = [width("times", "half"), width("amount", "half"), move("times", "amount")]
+    const ops = [weight("times", 27), weight("amount", 73), move("times", "amount")]
     const change = edit(ops, first)!
     const next = workspaceDocumentSchema.parse(change.document)
     assert.ok(matchesEdit(first, next, change.target))
     assert.deepEqual(changedBindingQueries(next, first), new Set())
-    assert.deepEqual(next.components[0]?.layout, { width: "half" })
+    assert.deepEqual(next.components, first.components)
+    assert.deepEqual(next.layout?.children.slice(0, 2), [
+        { type: "component", componentId: "times", weight: 27 },
+        { type: "component", componentId: "amount", weight: 73 },
+    ])
     const summary = describeVersionChanges(first, next).join(" ")
-    assert.match(summary, /宽度改为二分之一/)
-    assert.match(summary, /组件顺序/)
-    assert.deepEqual(edit([width("amount", "auto"), width("times", "auto"), move("amount", "times")], next)?.document, first)
-    assert.equal(edit([...ops, width("times", "50vw")], first), undefined)
-    assert.equal(edit([...ops, { ...width("times", "half"), style: "position:absolute" }], first), undefined)
-    assert.equal(edit([width("missing", "quarter")], first), undefined)
-    assert.ok(edit([addQuery(totals), add({ ...amount, layout: { width: "half" } })]))
+    assert.match(summary, /布局|权重/)
+    assert.match(summary, /顺序|移动/)
+    const reset = edit([weight("amount", null), weight("times", null), move("amount", "times")], next)
+    assert.ok(reset)
+    assert.deepEqual(layoutRoot(reset.document), layoutRoot(first))
+    assert.equal(edit([...ops, weight("times", "50vw")], first), undefined)
+    assert.equal(edit([...ops, { ...weight("times", 2), style: "position:absolute" }], first), undefined)
+    assert.equal(edit([weight("missing", 1)], first), undefined)
+    assert.equal(edit([{ type: "layout.update", componentId: "amount", width: "half" }], first), undefined)
+    assert.equal(edit([{ type: "component.move", componentId: "amount" }], first), undefined)
+    assert.ok(edit([addQuery(totals), add(amount), weight("amount", 2)]))
 })
 
 test("a top insertion can redundantly name the visible first component without crossing an edit scope", () => {
@@ -257,7 +269,7 @@ test("filling a missing chart may not redirect an anchor by swapping display IDs
     assert.ok(result)
     assert.equal(result.document.components[0]!.id, "other")
     assert.equal(prepareWorkspaceEdit(null, batch("a", "a", "a", true), true), undefined)
-    assert.equal(prepareWorkspaceEdit(null, { operations: [addQuery(daily), add(trend), { type: "layout.update", componentId: "list", width: "half" }] }, true), undefined)
+    assert.equal(prepareWorkspaceEdit(null, { operations: [addQuery(daily), add(trend), { type: "layout.patch", nodeId: "list", changes: { weight: 2 } }] }, true), undefined)
 })
 
 test("positioned additions can share visible queries without widening restricted insertions", () => {
@@ -275,7 +287,7 @@ test("positioned additions can share visible queries without widening restricted
         assert.ok(matchesEdit(current, result.document, result.target))
         assert.deepEqual(before, candidate)
         assert.equal(prepareWorkspaceEdit(current, candidate, true), undefined)
-        for (const extra of [move("trend"), remove("trend"), { type: "layout.update", componentId: "list", width: "half" }]) {
+        for (const extra of [move("trend"), remove("trend"), { type: "layout.patch", nodeId: "list", changes: { weight: 2 } }]) {
             const batch = { placement, operations: [add(bars), extra] }
             const next = prepareWorkspaceEdit(current, batch)
             assert.ok(next && matchesEdit(current, next.document, next.target))
@@ -294,13 +306,13 @@ test("positioned additions can share visible queries without widening restricted
 })
 
 test("C06–07 positioned additions and existing edits replay atomically only against a fully visible document", () => {
-    const rename = { type: "component.rename", componentId: "list", title: "新标题" }
+    const rename = { type: "component.update", componentId: "list", changes: { title: "新标题" } }
     const before = structuredClone(original)
     for (const placement of ["start", "end"]) {
         const batch = { placement, operations: [rename, addQuery(totals), add(amount), add(times)] }
         const next = prepareWorkspaceEdit(original, batch)
         assert.ok(next && !next.insertion && matchesEdit(original, next.document, next.target))
-        const updated = { ...original.components[0], title: rename.title }
+        const updated = { ...original.components[0], title: rename.changes.title }
         assert.deepEqual(next.document.components, placement === "start" ? [amount, times, updated] : [updated, amount, times])
         assert.deepEqual(next.document.actions, original.actions)
         assert.deepEqual(next.document.queries[0], original.queries[0])
@@ -313,6 +325,6 @@ test("C06–07 positioned additions and existing edits replay atomically only ag
     for (const first of [remove("amount"), move("amount")]) {
         const next = prepareWorkspaceEdit(current, { placement: "start", operations: [first, add({ ...times, id: "added" })] })
         assert.ok(next && matchesEdit(current, next.document, next.target))
-        assert.deepEqual(next.document.components.slice(0, 2).map(c => c.id), ["added", "times"])
+        assert.deepEqual(componentOrder(layoutRoot(next.document)).slice(0, 2), ["added", "times"])
     }
 })

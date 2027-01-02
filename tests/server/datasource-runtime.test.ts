@@ -91,7 +91,7 @@ test("bounded and stable SQLite queries resolve foreign keys using declared casi
     const detail = { ...q, table: "tickets", fields: ["code"], sql: "SELECT code FROM tickets", identity: undefined }
     await assert.rejects(
         workspaces.create({
-            version: 2,
+            version: 3,
             title: "详情",
             description: "",
             queries: [detail],

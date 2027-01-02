@@ -133,7 +133,7 @@ test("SQL must stay in the authorized projection, join mapping, source and read 
 
 function report(id: string, value: string) {
     return workspaceDocumentSchema.parse({
-        ...documentFor(id), version: 2,
+        ...documentFor(id), version: 3,
         queries: [{ ...documentFor(id).queries[0], sql: `SELECT id, name, status FROM records WHERE name = '${value}'` }],
     })
 }

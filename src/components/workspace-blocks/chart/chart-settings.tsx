@@ -5,7 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input"
 import { NativeSelect } from "@/components/ui/native-select"
 import { workspaceDocumentSchema } from "@shared/schemas/workspace"
-import { chartTypeIssue, chartTypeNames, type ChartAppearance, type ChartTime, type ChartType } from "@shared/schemas/workspace-blocks/chart"
+import { chartAppearanceOptions, chartTypeIssue, chartTypeNames, type ChartAppearance, type ChartTime, type ChartType } from "@shared/schemas/workspace-blocks/chart"
 import { defaultTime } from "./calendar"
 import { GrainSelect, RangeFields, RangeSelect } from "./range-options"
 import { selectRange } from "../shared/time-shortcuts"
@@ -20,11 +20,9 @@ const types = Object.keys(chartTypeNames) as ChartType[]
 const options = { grid: "显示网格", legend: "显示图例", labels: "数据标签", smooth: "平滑曲线" }
 
 function Appearance({ draft, update }: { draft: Chart; update: (next: Chart) => void }) {
-    const { appearance = {}, chartType, series = [] } = draft
-    const axes = !["pie", "donut", "scatter", "funnel", "heatmap"].includes(chartType)
-    const curved = ["area", "line", "stackedArea", "combo"].includes(chartType) ||
-        series.some(({ mark }) => mark === "line" || mark === "area")
-    const multiple = !!draft.splitBy || !!series.length
+    const { appearance = {}, chartType } = draft
+    const supported = chartAppearanceOptions(draft)
+    const category = ["pie", "donut", "funnel", "horizontalBar"].includes(chartType)
     function change(patch: ChartAppearance) {
         update({ ...draft, appearance: { ...appearance, ...patch } })
     }
@@ -51,30 +49,28 @@ function Appearance({ draft, update }: { draft: Chart; update: (next: Chart) => 
                 <option value="default">默认</option><option value="ocean">海洋</option><option value="warm">暖色</option>
             </NativeSelect>
         </label>
-        {axes && <>
-            <label className={control}>图表高度
-                <Input aria-label="图表高度" type="number" min={180} max={600} placeholder="自动（180–600）"
-                    value={appearance.height ?? ""} onChange={(e) => change({ height: e.target.value ? e.target.valueAsNumber : undefined })} />
-            </label>
-            <label className={control}>横轴标题
-                <Input value={appearance.xTitle ?? ""} placeholder="可选" maxLength={40}
-                    onChange={(e) => change({ xTitle: e.target.value || undefined })} />
-            </label>
-            <label className={control}>纵轴标题
-                <Input value={appearance.yTitle ?? ""} placeholder="可选" maxLength={40}
-                    onChange={(e) => change({ yTitle: e.target.value || undefined })} />
-            </label>
-            <div className="col-span-full flex flex-wrap gap-x-5 gap-y-2">
-                {(Object.keys(options) as (keyof typeof options)[]).map((key) => {
-                    if ((key === "legend" && !multiple) || (key === "smooth" && !curved)) return null
-                    return <label key={key} className="flex min-h-7 cursor-pointer items-center gap-2">
-                        <Checkbox aria-label={options[key]} checked={appearance[key] ?? (key === "grid" || key === "legend")}
-                            onCheckedChange={(checked) => change({ [key]: checked })} />
-                        {options[key]}
-                    </label>
-                })}
-            </div>
-        </>}
+        {supported.height && <label className={control}>图表高度
+            <Input aria-label="图表高度" type="number" min={180} max={600} placeholder="自动（180–600）"
+                value={appearance.height ?? ""} onChange={(e) => change({ height: e.target.value ? e.target.valueAsNumber : undefined })} />
+        </label>}
+        <label className={control}>{category ? "分类标题" : "横轴标题"}
+            <Input value={appearance.xTitle ?? ""} placeholder="可选" maxLength={40}
+                onChange={(e) => change({ xTitle: e.target.value || undefined })} />
+        </label>
+        <label className={control}>{category ? "数值标题" : "纵轴标题"}
+            <Input value={appearance.yTitle ?? ""} placeholder="可选" maxLength={40}
+                onChange={(e) => change({ yTitle: e.target.value || undefined })} />
+        </label>
+        {(supported.grid || supported.legend) && <div className="col-span-full flex flex-wrap gap-x-5 gap-y-2">
+            {(Object.keys(options) as (keyof typeof options)[]).map((key) => {
+                if (!supported[key]) return null
+                return <label key={key} className="flex min-h-7 cursor-pointer items-center gap-2">
+                    <Checkbox aria-label={options[key]} checked={appearance[key] ?? (key === "grid" || key === "legend")}
+                        onCheckedChange={(checked) => change({ [key]: checked })} />
+                    {options[key]}
+                </label>
+            })}
+        </div>}
     </div>
 }
 
@@ -124,7 +120,7 @@ export default function ChartSettings({ component, query, commitChart, document,
         const nextChart = { ...draft, title: draft.title.trim() }
         const result = workspaceDocumentSchema.safeParse(document ? {
             ...document, components: document.components.map((c) => c.id === draft.id ? nextChart : c),
-        } : { version: 2, title: "图表设置", queries: [query], components: [nextChart] })
+        } : { version: 3, title: "图表设置", queries: [query], components: [nextChart] })
         if (!result.success) {
             const first = result.error.issues[0]
             if (first?.path.at(-1) === "anomalyMultiplier") return setError("四分位距倍数须大于 0。")

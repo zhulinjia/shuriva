@@ -34,7 +34,7 @@ for (const file of [
 for (const file of [
     ".env", ".env.local", ".git/config", ".shuriva/key", "backups/example.db", "tests/browser-fixture.ts",
     "public/example.svg", "src/example.csv", "server/example.json", "server/.env", "src/settings.key", "shared/example.sqlite-wal",
-    "server/backups/index.ts", "src/.shuriva/file.ts", "src/node_modules/lib/index.ts", "server/file-sources/test.ts",
+    "server/backups/index.ts", "src/.shuriva/file.ts", "src/node_modules/lib/index.ts", "server/file-sources/test.ts", "server/api-cache/test.ts",
 ]) assert.ok(!included(file), "Unexpected build input " + file)
 
 const service = parse(read("compose.yaml")).services.shuriva

@@ -23,7 +23,7 @@ for (const engine of ["rest", "graphql"] as const) test(engine + " requires a re
     write.enabled = true
     const { id, revisions } = await save({ ...source, engine, operations: [write], schema: engine === "graphql" ? sdl : undefined })
     const bind = { id: "send", operationId: write.id, datasourceId: id, revision: revisions[write.id] }
-    const doc = { version: 2, title: "提交申请", queries: [], components: [], apiActions: [bind] }
+    const doc = { version: 3, title: "提交申请", queries: [], components: [], apiActions: [bind] }
     const request = (method: "POST" | "PUT" | "GET" | "DELETE", url: string, payload?: object) =>
         app.inject({ method, url: "/api/" + url, headers, payload })
     const send = (path: string, payload: object) => request("POST", "workspaces/api/actions/" + path, payload)
@@ -79,7 +79,7 @@ test("signing out while a confirmed operation settles withholds its receipt with
         inputs: [], fields: [], result: [], success: { path: ["ok"], equals: true } })
     const { id, revisions } = await save({ ...source, operations: [write] })
     const post = (path: string, payload: object) => app.inject({ method: "POST", headers, url: "/api/" + path, payload })
-    const saved = await post("workspaces", { version: 2, title: "申请", queries: [], components: [], apiActions: [
+    const saved = await post("workspaces", { version: 3, title: "申请", queries: [], components: [], apiActions: [
         { id: "send", operationId: write.id, datasourceId: id, revision: revisions[write.id] },
     ] })
     assert.equal(saved.statusCode, 201, saved.body)
@@ -119,7 +119,7 @@ test("oversized URLs fail before review and local capacity refusal never locks a
         inputs: [{ key: "label", location: "query", type: "string" }] }))
     const { id, revisions } = await save()
     const post = (path: string, payload: object) => app.inject({ method: "POST", headers, url: "/api/" + path, payload })
-    const saved = await post("workspaces", { version: 2, title: "提交", components: [], queries: [],
+    const saved = await post("workspaces", { version: 3, title: "提交", components: [], queries: [],
         apiActions: [{ id: "act", datasourceId: id, operationId: "post", revision: revisions.post }] })
     const action = { workspaceId: saved.json().id, revision: saved.json().revision, actionId: "act" }
     const prepare = (label: string) => post("workspaces/api/actions/prepare", { ...action, inputs: { label } })
@@ -140,7 +140,7 @@ test("oversized URLs fail before review and local capacity refusal never locks a
 test("a dropped response can only be resolved by an explicit acknowledgement without retry", async t => {
     const { app, save, source, calls, headers } = await apiFixture(t, () => undefined)
     const { id, revisions } = await save({ ...source, operations: [operation({ kind: "write", method: "POST", fields: [] })] })
-    const doc = { version: 2, title: "申请", queries: [], components: [],
+    const doc = { version: 3, title: "申请", queries: [], components: [],
         apiActions: [{ id: "act", datasourceId: id, operationId: "directory", revision: revisions.directory }] }
     const post = (path: string, payload: object) => app.inject({ method: "POST", headers, url: "/api/workspaces" + path, payload })
     const { id: workspaceId, revision } = (await post("", doc)).json()

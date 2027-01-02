@@ -4,7 +4,7 @@ import { type WorkspaceQuery } from "../../shared/schemas/workspace-query.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 import type { EditTarget } from "../workspaces/editing/operations.js"
 import type { Editor } from "./candidate-editor.js"
-import type { EditPlan } from "../workspaces/editing/schemas/edit-plan.js"
+import type { ConcreteEdits } from "../workspaces/editing/schemas/edit-commands.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 import { redactFilters } from "./workspace-filter-values.js"
 
@@ -29,7 +29,7 @@ function needsConfirmation(table: Table, chart: Chart, query: WorkspaceQuery) {
 export function matchesTableView(table: Table, source: WorkspaceQuery, chart: Chart,
     before: WorkspaceDocument, result: WorkspaceDocument) {
     const query = result.queries.find(q => q.id === chart.queryId)
-    if (!query || needsConfirmation(table, chart, query)) return false
+    if (!query || table.rowsFrom || table.subview || needsConfirmation(table, chart, query)) return false
     if (source.id === chart.queryId) return true
     if (before.queries.some(q => q.id === chart.queryId)) return false
     return matchesRows(source, query) && equal(query.filters, source.filters)
@@ -45,29 +45,30 @@ function inheritPeriod(table: Table, chart: Chart, query: WorkspaceQuery) {
 }
 
 // A new view never acquires private query conditions from a different SQL definition.
-export function bindTableView(editor: Editor, plan: EditPlan | undefined, target: EditTarget, document: WorkspaceDocument,
+export function bindTableView(editor: Editor, plan: ConcreteEdits | undefined, target: EditTarget, document: WorkspaceDocument,
     base: ReturnType<typeof redactFilters>): ReturnType<typeof redactFilters> | WorkspaceDraftIssue[] {
-    const action = plan?.actions.length === 1 && plan.actions[0]
     const { original } = editor
-    if (!original || editor.remainder || !action || action.kind !== "addView" || target.type !== "structure") return base
-    const table = original.components.find(c => c.id === action.targetId)
-    if (table?.type !== "table" || table.rowsFrom || table.subview) return base
-    const source = original.queries.find(q => q.id === table.queryId)
-    const queries = target.operations.filter(o => o.type === "query.add")
-    const charts = target.operations.filter(o => o.type === "component.add")
-    const add = queries.length === 1 && queries[0]
-    const chart = charts.length === 1 && charts[0]?.component
-    if (!source || !chart || chart.type !== "chart") return base
-    const query = document.queries.find(q => q.id === chart.queryId)
-    const view = document.components.find(c => c.id === chart.id)
-    if (!query || view?.type !== "chart") return base
-    if (source.id === chart.queryId || add && add.query.id === chart.queryId && matchesRows(source, query)) {
-        inheritPeriod(table, view, query)
-        inheritPeriod(table, chart, query)
-    }
-    if (needsConfirmation(table, view, query)) {
-        return [{ code: "unconfirmed_query_value", path: ["components", "controls"],
-            message: "原表和新图的筛选范围不一致。请说明新图应按哪些条件统计，或明确新建一张独立统计图。" }]
+    if (!original || editor.remainder || !plan || target.type !== "structure") return base
+    for (const action of plan.actions) {
+        if (action.kind !== "addView" || !action.outputId) continue
+        const table = original.components.find(c => c.id === action.targetId)
+        if (table?.type !== "table" || table.rowsFrom || table.subview) continue
+        const source = original.queries.find(q => q.id === table.queryId)
+        const queries = target.operations.filter(o => o.type === "query.add")
+        const charts = target.operations.filter(o => o.type === "component.add")
+        const chart = charts.find(op => op.component.id === action.outputId)?.component
+        if (!source || !chart || chart.type !== "chart") continue
+        const query = document.queries.find(q => q.id === chart.queryId)
+        const view = document.components.find(c => c.id === chart.id)
+        if (!query || view?.type !== "chart") continue
+        if (source.id === chart.queryId || queries.some(op => op.query.id === chart.queryId) && matchesRows(source, query)) {
+            inheritPeriod(table, view, query)
+            inheritPeriod(table, chart, query)
+        }
+        if (needsConfirmation(table, view, query)) {
+            return [{ code: "unconfirmed_query_value", path: ["components", "controls"],
+                message: "原表和新图的筛选范围不一致。请说明新图应按哪些条件统计，或明确新建一张独立统计图。" }]
+        }
     }
     return base
 }

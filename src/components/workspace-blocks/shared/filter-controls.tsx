@@ -22,9 +22,10 @@ export function WorkspaceFilterControls({
     page?: boolean
     controlKeys?: ReadonlyMap<string, string>
     controlLabels?: ReadonlyMap<string, ReadonlyMap<string, string>>
-    onApply: (values: ControlValues) => void
+    onApply: (values: ControlValues) => string | void
 }) {
     const formId = useId()
+    const [issue, report] = useState<string>()
     const [reset, setReset] = useState(0)
 
     return (
@@ -33,7 +34,7 @@ export function WorkspaceFilterControls({
             onReset={(event) => {
                 event.preventDefault()
                 setReset(current => current + 1)
-                onApply({})
+                report(onApply({}) || undefined)
             }}
             onSubmit={(event) => {
                 event.preventDefault()
@@ -50,7 +51,7 @@ export function WorkspaceFilterControls({
                         if (value !== undefined) entries.push([control.id, control.valueType === "boolean" ? value === "true" : value])
                     }
                 })
-                onApply(Object.fromEntries(entries))
+                report(onApply(Object.fromEntries(entries)) || undefined)
             }}
         >
             {/* Seed remounted fields from the query state. Keep unsent edits in the form until Apply. */}
@@ -73,6 +74,7 @@ export function WorkspaceFilterControls({
                     {page ? "清空页面筛选" : "清空条件"}
                 </Button>
             </div>
+            {issue && <p role="alert" className="basis-full text-xs text-destructive">{issue}</p>}
         </form>
     )
 }
@@ -95,7 +97,10 @@ function FilterControl({ control, initial, name, id, values, labels }: {
         const bounds = typeof initial === "object" ? initial : undefined
         return (
             <fieldset className="grid min-w-0 grid-cols-2 gap-x-2 gap-y-1.5">
-                <legend className="col-span-2 pb-1.5 text-xs font-medium">{control.label}</legend>
+                <legend className="col-span-2 pb-1.5 text-xs font-medium">{control.label}
+                    {control.valueType === "date" && <span className="ml-1 text-muted-foreground"
+                        title="按查询中的日期筛选。带时区的原始时间可能显示为相邻日期。">按查询日期</span>}
+                </legend>
                 <Input
                     name={`${name}-from`}
                     defaultValue={bounds?.from ?? ""}

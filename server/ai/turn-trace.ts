@@ -1,17 +1,18 @@
 import { createHash, randomBytes } from "node:crypto"
-import { MAX_TRACE_EVENTS, assistantTraceSchema, traceIssueSchema, traceEventSchema, tokenUsageSchema, type TokenUsage, type AssistantTrace,
+import { assistantTraceSchema, traceIssueSchema, traceEventSchema, tokenUsageSchema, type TokenUsage, type AssistantTrace,
     type TraceEvent, type TraceSummary } from "../../shared/schemas/assistant-trace.js"
 import type { AssistantTurn } from "../../shared/schemas/assistant-turn.js"
+import type { AgentLogEntry, AgentLogStep } from "../../shared/schemas/agent-log.js"
 import { releaseVersion } from "../operations/readiness.js"
-import { EDIT_PLAN_PROMPT, FAILURE_EXPLANATION_PROMPT, REVIEW_SYSTEM_PROMPT, STATISTIC_LABELS_PROMPT, TRANSFORM_PLAN_PROMPT,
-    TRANSFORM_SOURCE_PROMPT, WORKSPACE_SYSTEM_PROMPT } from "./prompt.js"
+import { FAILURE_EXPLANATION_PROMPT, STATISTIC_LABELS_PROMPT, TRANSFORM_PLAN_PROMPT,
+    TRANSFORM_SOURCE_PROMPT, WORKSPACE_SYSTEM_PROMPT, workspaceActions, workspaceGuides } from "./prompt.js"
 
 export function versionOf(value: string) {
     return createHash("sha256").update(value).digest("hex").slice(0, 16)
 }
 const instance = randomBytes(8).toString("hex")
-const promptVersion = versionOf(JSON.stringify([WORKSPACE_SYSTEM_PROMPT, EDIT_PLAN_PROMPT, STATISTIC_LABELS_PROMPT,
-    TRANSFORM_PLAN_PROMPT, TRANSFORM_SOURCE_PROMPT, REVIEW_SYSTEM_PROMPT, FAILURE_EXPLANATION_PROMPT]))
+const promptVersion = versionOf(JSON.stringify([WORKSPACE_SYSTEM_PROMPT, workspaceActions, workspaceGuides, STATISTIC_LABELS_PROMPT,
+    TRANSFORM_PLAN_PROMPT, TRANSFORM_SOURCE_PROMPT, FAILURE_EXPLANATION_PROMPT]))
 const tokenKeys = tokenUsageSchema.keyof().options
 function countTokens(total: TokenUsage, calls: number, event: TokenUsage, keys: (keyof TokenUsage)[]) {
     for (const key of keys) {
@@ -22,40 +23,51 @@ function countTokens(total: TokenUsage, calls: number, event: TokenUsage, keys: 
 
 export type TraceSink = (report: AssistantTrace) => void
 export type TraceWriter = (event: TraceEvent) => void
+export type ExecutionSink = {
+    beginTrace(report: AssistantTrace, draft?: string): void
+    appendTrace(traceId: string, entry: AgentLogEntry): void
+}
 
-// One recorder per attempt. Never hold request objects, session identifiers, model text or raw tool payloads.
+// The ordinary report holds only validated metadata. Protected details are streamed separately.
 export class TurnTrace {
     private readonly start = performance.now()
     private readonly events: AssistantTrace["events"] = []
     private readonly identity: Pick<TraceSummary, "traceId" | "requestId" | "conversationId" | "surface" | "workspaceId" | "startedAt" | "provider" | "model">
     private stage: TraceSummary["stage"] = "input"
-    // The event buffer is bounded independently of the lifetime totals.
+    private sequence = 0
     private calls = 0
     private tools = 0
     private bytes = 0
     private readonly tokens: TokenUsage = {}
     private readonly correctionUsage: NonNullable<AssistantTrace["correctionUsage"]> = { local: 0, resubmit: 0, calls: 0 }
-    private readonly reviewUsage: NonNullable<AssistantTrace["reviewUsage"]> = {
-        initial: { calls: 0, items: 0, elapsedMs: 0 }, local: { calls: 0, items: 0, elapsedMs: 0 },
-    }
     private incomplete = false
     private closed = false
 
-    constructor(input: Pick<AssistantTurn, "requestId" | "surface" | "aiModel" | "editor">, traceId: string, conversationId = traceId) {
+    constructor(input: Pick<AssistantTurn, "requestId" | "surface" | "aiModel" | "editor">, traceId: string, conversationId = traceId,
+        private readonly execution?: ExecutionSink, draft?: string) {
         this.identity = { traceId, requestId: input.requestId, conversationId, surface: input.surface,
             workspaceId: input.editor?.kind === "saved" ? input.editor.workspaceId : undefined,
             startedAt: Date.now(), provider: input.aiModel.provider, model: versionOf(input.aiModel.modelId) }
+        try {
+            execution?.beginTrace({ ...this.identity, elapsedMs: 0, stage: "input", outcome: "partial", release: releaseVersion,
+                promptVersion, instance, events: [], incomplete: true, calls: 0, tools: 0, bytes: 0, repair: "none" }, draft)
+        } catch { this.incomplete = true }
     }
 
     private elapsed() { return Math.round(performance.now() - this.start) }
 
-    private append(event: TraceEvent) {
-        // Retain initial context and the latest decisions, including the terminal reason.
-        if (this.events.length === MAX_TRACE_EVENTS) {
-            this.events.splice(MAX_TRACE_EVENTS / 2, 1)
-            this.incomplete = true
-        }
-        this.events.push({ at: this.elapsed(), event })
+    private append(event: TraceEvent | AgentLogStep) {
+        const at = this.elapsed()
+        if (event.kind !== "detail") this.events.push({ at, event })
+        try {
+            this.execution?.appendTrace(this.identity.traceId, { seq: ++this.sequence, at, event })
+        } catch { this.incomplete = true }
+    }
+
+    readonly detail = (event?: AgentLogStep) => {
+        if (this.closed) return
+        if (event) this.append(event)
+        else this.incomplete = true
     }
 
     readonly record: TraceWriter = value => {
@@ -72,13 +84,6 @@ export class TurnTrace {
                 this.bytes += event.bytes
                 event.cumulativeBytes = this.bytes
                 countTokens(this.tokens, this.calls, event, tokenKeys)
-                if (event.review) {
-                    const usage = this.reviewUsage[event.review.phase]
-                    usage.calls++
-                    usage.items += event.review.items
-                    usage.elapsedMs += event.elapsedMs
-                    countTokens(usage, usage.calls, event, ["inputTokens", "outputTokens"])
-                }
                 // Count every dispatched decision for a rejected revision, including
                 // metadata reads. Missing provider totals remain unknown.
                 if (event.correction) {
@@ -88,9 +93,6 @@ export class TurnTrace {
                     countTokens(usage, usage.calls, event, ["inputTokens", "outputTokens"])
                 }
             }
-            const last = this.events.at(-1)?.event
-            if (event.kind === "decision" && last?.kind === "decision" && event.reason === last.reason &&
-                last.detail && !event.detail) return
             this.append(event)
         } catch {
             this.incomplete = true
@@ -103,7 +105,7 @@ export class TurnTrace {
         this.closed = true
         try {
             if (outcome === "question" && !this.events.some(({ event }) => event.kind === "decision" &&
-                !["repair", "correction", "retry", "reuse", "review"].includes(event.reason))) {
+                !["repair", "correction", "retry", "reuse"].includes(event.reason))) {
                 this.append({ kind: "decision", reason: "other_question" })
             }
             const report = assistantTraceSchema.parse({
@@ -111,14 +113,8 @@ export class TurnTrace {
                 promptVersion, instance, events: this.events, incomplete: this.incomplete,
                 calls: this.calls, tools: this.tools, bytes: this.bytes,
                 ...(this.correctionUsage.calls && { correctionUsage: this.correctionUsage }),
-                ...((this.reviewUsage.initial.calls || this.reviewUsage.local.calls) && { reviewUsage: this.reviewUsage }),
                 ...this.tokens, repair: usage?.repair ?? "none",
             })
-            // Reserve room for later attribution of an unsaved draft to its workspace.
-            while (report.events.length > 2 && Buffer.byteLength(JSON.stringify(report)) > 32_700) {
-                report.events.splice(Math.floor(report.events.length / 2), Math.ceil(report.events.length / 8))
-                report.incomplete = true
-            }
             sink(report)
         } catch {
             // A failed telemetry write must not change the response or cause a model retry.

@@ -3,27 +3,26 @@ import { randomUUID } from "node:crypto"
 import test from "node:test"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
-import { compilePresentation } from "../../server/workspaces/editing/presentation-plan.js"
 import { prepareWorkspaceEdit, reviewWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { assertDraft, assistantInput, fixturePrepareRead, fixtureSchema, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
 const current = workspaceDocumentSchema.parse({
-    version: 2, title: "订单",
+    version: 3, title: "订单",
     queries: [{ id: "q", datasourceId: id, table: "orders", fields: ["id"], operation: { id: "data.query", version: 2 },
         sql: "SELECT id FROM orders" }],
     components: [{ type: "table", id: "list", title: "明细", queryId: "q", columns: [{ field: "id", label: "编号" }] }],
 })
 const rename = { type: "workspace.rename", title: "新订单" }
 const sameTitle = { type: "workspace.rename", title: current.title }
-const sameComponent = { type: "component.rename", componentId: "list", title: "明细" }
-const column = { type: "table.columns", componentId: "list", columns: [{ field: "id", label: "编号" }] }
+const sameComponent = { type: "component.update", componentId: "list", changes: { title: "明细" } }
+const column = { type: "component.update", componentId: "list", changes: { columns: [{ field: "id", label: "编号" }] } }
 const missing = { ...sameComponent, componentId: "private_target" }
-const wrongField = { ...column, columns: [{ field: "private_field", label: "新列" }] }
+const wrongField = { ...column, changes: { columns: [{ field: "private_field", label: "新列" }] } }
 
 function propose(...operations: object[]) {
-    return toolCall("propose_workspace", { mode: "operations", candidate: { operations } })
+    return toolCall("propose_workspace", { operations })
 }
 
 async function run(...steps: object[]) {
@@ -38,7 +37,7 @@ async function run(...steps: object[]) {
         describe: async () => fixtureSchema({ warnings: [], tables: [{ name: "orders", columns: [{ name: "id", type: "INTEGER" }] }] }),
         isScopeCurrent: () => true,
         prepareRead: fixturePrepareRead,
-    }, () => ({ request, planEdit: request }))
+    }, () => ({ request }))
     const blocks = await assistant.turn(assistantInput({ datasourceIds: [id], instruction: "调整订单展示", current }), turnOptions)
     assert.equal(steps.length, 0)
     return { blocks, prompts }
@@ -54,10 +53,9 @@ test("only a fully valid unchanged edit skips the draft and another model call",
     }
 })
 
-const delivery = { goal: "edit", requirements: [{ requirement: "调整订单展示" }] }
-const repeat = toolCall("propose_workspace", { delivery, mode: "operations", candidate: { operations: [sameTitle] } })
+const repeat = toolCall("propose_workspace", { operations: [sameTitle], allOrNothing: true })
 
-test("a declared edit gets an unchanged fact and can correct or explain without writing", async () => {
+test("an atomic edit gets an unchanged fact and can correct or explain without writing", async () => {
     const { blocks, prompts } = await run(repeat, propose(rename))
     assert.equal(assertDraft(blocks).title, rename.title)
     assert.match(prompts[1]!.validation![0]!.reason, /未产生修改/)
@@ -89,14 +87,12 @@ test("invalid operations retain their submitted positions without leaking inputs
     const before = structuredClone(current)
     for (const [operation, path, reason] of [
         [missing, ["componentId"], /找不到目标组件/],
-        [wrongField, ["columns", 0, "field"], /列不在表格查询结果/],
-        [{ type: "component.update", componentId: "list", changes: { columns: wrongField.columns } },
-            ["changes", "columns", 0, "field"], /列不在表格查询结果/],
+        [wrongField, ["changes", "columns", 0, "field"], /列不在表格查询结果/],
         [sameTitle, ["title"], /不同的标题/],
     ] as const) {
         const operations = [rename, sameComponent, operation, column]
         const copy = structuredClone(operations)
-        const { blocks, prompts } = await run(propose(...operations), toolCall("replan", {}), propose({ ...sameComponent, title: "已更正" }))
+        const { blocks, prompts } = await run(propose(...operations), propose({ ...sameComponent, changes: { title: "已更正" } }))
         const issue = prompts[1]?.validation?.[0]
         assert.deepEqual(issue?.path, ["candidate", "operations", 2, ...path])
         assert.match(issue!.reason, reason)
@@ -108,13 +104,11 @@ test("invalid operations retain their submitted positions without leaking inputs
     }
 })
 
-test("an invalid display plan no longer looks like an already applied change", () => {
-    const result = compilePresentation(current, {
-        actions: [{ kind: "tableColumns", targetId: "list", columns: wrongField.columns }],
-    })
-    assert.ok(result?.kind === "question")
-    assert.match(result.text, /列不在表格查询结果/)
-    assert.doesNotMatch(result.text, /private_field/)
+test("an invalid column edit returns a safe error instead of reporting success", () => {
+    const result = reviewWorkspaceEdit(current, { operations: [wrongField] })
+    assert.ok("issue" in result)
+    assert.match(result.issue.reason, /列不在表格查询结果/)
+    assert.doesNotMatch(result.issue.reason, /private_field/)
 })
 
 test("scope, final dependencies and query ownership are enforced before reporting no change", () => {

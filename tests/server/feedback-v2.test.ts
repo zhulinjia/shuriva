@@ -20,7 +20,7 @@ const query = {
     operation: queryOperation, sql: "SELECT id, name FROM tickets",
 }
 const table = { id: "t", title: "工单", type: "table", queryId: query.id }
-const document = workspaceDocumentSchema.parse({ version: 2, title: "测试", queries: [query], components: [table] })
+const document = workspaceDocumentSchema.parse({ version: 3, title: "测试", queries: [query], components: [table] })
 const marker = "private-value"
 
 function invalid(schema: z.ZodType, value: unknown) {
@@ -90,7 +90,7 @@ test("a binding error reports the affected component without picking a different
 
 test("stored column indices and insertion IDs map only to the submitted operation", () => {
     const { operations } = workspaceOperationsSchema.parse({ operations: [
-        { type: "component.rename", componentId: "t", title: "new" },
+        { type: "component.update", componentId: "t", changes: { title: "new" } },
         { type: "component.update", componentId: "t", changes: { columns: [{ field: "name", width: 100 }] } },
     ] })
     const merged = { ...document, components: [{ ...table, columns: [{ field: "id" }, { field: "name" }] }] }

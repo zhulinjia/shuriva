@@ -5,6 +5,7 @@ import { readSampleFields } from "./schemas/inspection-policy.js"
 import { describeCompiledQuery } from "./query-details.js"
 import { isApiEngine } from "../../shared/schemas/datasource.js"
 import type { ApiService } from "./api/service.js"
+export { preflightApi, snapshotQuery } from "./api/snapshot-query.js"
 import { queryDialect } from "./dialects/sql.js"
 import { relationCheck, suggestRelations } from "./relation-insights.js"
 import { PROFILE_LIMIT, relationCheckSchema, type ProfileRequest, type SuggestedRelation } from "../../shared/schemas/source-insights.js"
@@ -81,12 +82,12 @@ export class DatasourceService {
     getPublic(id: string) { return this.#catalog.getPublic(id) }
     connectionStamp(id: string) { return this.#catalog.connectionStamp(id) }
     async close() {
-        this.remote?.close()
+        const pending = this.remote?.close()
         const drained = this.#snapshots.close()
         try {
             await this.#access.close()
         } finally {
-            await drained
+            await Promise.all([drained, pending])
         }
     }
 
@@ -391,6 +392,7 @@ export class DatasourceService {
             return source.engine === "file"
         })
         try {
+            this.remote?.pages.prune(() => true, id)
             await this.#access.release(id)
         } catch {
             throw new ServiceError("unavailable", "数据源已删除，但关闭连接池失败。", "datasource_pool_close_failed")

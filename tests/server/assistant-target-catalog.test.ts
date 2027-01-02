@@ -18,7 +18,7 @@ const sourceId = randomUUID()
 const tableName = "entries"
 const fields = Array.from({ length: 6 }, (_, i) => "code" + i)
 const current = workspaceDocumentSchema.parse({
-    version: 2, title: "台账",
+    version: 3, title: "台账",
     queries: [nativeQuery(sourceId, "SELECT " + fields.join(", ") + " FROM entries", tableName, fields)],
     components: Array.from({ length: 40 }, (_, i) => ({ type: "table", id: "table" + i, title: "列表" + i, queryId: "q" })),
 })
@@ -73,8 +73,7 @@ test("D01 · a tail script handle addresses only that component and creates an u
     t.after(() => tickets.dispose())
     const proposals: TransformProposal[] = []
     const assistant = new WorkspaceAssistant(sources, () => ({
-        async request() { throw new Error("Unexpected regular request") },
-        async planEdit(context, { tools }) {
+        async request(context, { tools }) {
             const prompt = context as MockContext & { purpose: string }
             if (prompt.purpose === "write_transform") {
                 assert.deepEqual(Object.keys(tools), ["write_transform"])

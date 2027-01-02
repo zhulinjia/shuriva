@@ -12,7 +12,8 @@ import type { GenerationScope } from "./generation-sources.js"
 import type { DialogueReferences } from "./dialogue-references.js"
 import type { TraceWriter } from "./turn-trace.js"
 import type { WorkspaceDraftDiagnostic } from "./draft-validation.js"
-import { displayScope } from "./display-scope.js"
+import { displayScope, taskProjection } from "./display-scope.js"
+import { dialogueBytes, WorkingMemory, type MemorySnapshot } from "./working-memory.js"
 import { compileReadInput } from "./proposal-queries.js"
 import { resolveBindingTable } from "../workspaces/runtime-validation.js"
 import { ServiceError } from "../errors.js"
@@ -47,6 +48,7 @@ type Exchange = {
 
 export type Dialogue = {
     type: "dialogue"; id: string; workspaceId?: string; turns: Exchange[]
+    workingMemory?: MemorySnapshot
     tasks?: TaskSnapshot
     edit?: EditPositions
     tableTarget?: AssistantTurn["tableTarget"]
@@ -188,7 +190,21 @@ function dialogueView(input: AssistantTurn, turns: Exchange[], allowed: Exchange
         activity: activity?.slice(-8).map(({ kind, tool, code }) => ({ kind, tool, code })),
     }))
     const lastRead = compact.findLast(t => t.query)
-    const dialogue = windowed(compact, 10_240 + (lastRead ? Buffer.byteLength(JSON.stringify(lastRead)) : 0))
+    const bytes = dialogueBytes + (lastRead ? Buffer.byteLength(JSON.stringify(lastRead)) : 0)
+    const dialogue = windowed(compact, bytes)
+    // Preserve the most recent complete business discussion whenever it fits.
+    // The compact selection already reserved room for earlier milestones.
+    let room = bytes - Buffer.byteLength(JSON.stringify(dialogue))
+    for (const item of dialogue.slice().reverse()) {
+        const full = messages[item.cursor]!
+        for (const key of ["user", "assistant"] as const) {
+            if (item[key] === full[key]) continue
+            const extra = Buffer.byteLength(JSON.stringify(full[key])) - Buffer.byteLength(JSON.stringify(item[key]))
+            if (extra > room) continue
+            item[key] = full[key]
+            room -= extra
+        }
+    }
     const byId = new Map(messages.map(item => [item.id, item]))
     const transcript = input.restoreHistory ? turns.slice(-96).flatMap(turn => {
         const t = byId.get(turn.id)
@@ -288,18 +304,32 @@ export function openDialogue(refs: DialogueReferences, session: string, input: A
     const tasks = taskDialogue(prior?.tasks, scope, fingerprint, !standaloneOnly && !input.consultation &&
         !input.editor?.targetComponentId && !scope.target && scope.sourceIds().length === input.datasourceIds.length, project, rules)
     const view = dialogueView(input, turns, allowed, fingerprint, scope, display, projectFocus)
+    const publicText = document ? taskProjection(document) : project
+    const cursors = new Map(view.messages.map((message, cursor) => [message.id, cursor]))
+    const workingMemory = input.conversationId && !input.consultation && !standaloneOnly
+        ? new WorkingMemory(scope, {
+            scope: fingerprint, rules, target: scope.target && JSON.stringify([scope.target.sourceId, scope.target.tableName]),
+        }, [
+            ...turns.map(t => t.scope === fingerprint && t.rules === rules
+                ? { cursor: cursors.get(t.id), user: publicText(t.user), assistant: publicText(t.assistant) } : {}),
+            { user: publicText(input.instruction) },
+        ], prior?.workingMemory) : undefined
     const savedEditor = input.editor?.kind === "saved" && !standaloneOnly && !input.consultation && !scope.target &&
         !input.editor.targetComponentId && persisted && isDeepStrictEqual(persisted, document) ? input.editor : undefined
     const verifiedEdit = savedEditor && matches && proposed && proposed === turns.at(-1) &&
         proposed.scope === fingerprint && proposed.rules === rules && allowed.includes(proposed) &&
         prior?.workspaceId === workspaceId && prior?.edit?.revision === savedEditor.revision ? prior.edit : undefined
+    const origin = prior?.tasks?.atomic?.origin
+    const originals = origin ? allowed.filter(t => t.id === origin && t.scope === fingerprint && t.rules === rules) : []
+    const instruction = originals.length === 1 ? publicText(originals[0]?.user) : undefined
     const taskContext = !standaloneOnly && !input.consultation && prior?.tasks
-        ? tasks.context(visible, document && documentDigest(document), document) : undefined
+        ? tasks.context(document && documentDigest(document), !!instruction) : undefined
     return {
         ...view, context: { ...view.context, ...taskContext, ...(reminder && { pendingTask: reminder }) },
-        attention, verifiedEdit, transformQueue, transformIntents, reviewEdit: prior?.reviewEdit,
+        attention, verifiedEdit, transformQueue, transformIntents, workingMemory, reviewEdit: prior?.reviewEdit,
         finish(blocks: AssistantBlock[], failure?: WorkspaceDraftDiagnostic[], info: {
             taskProgress?: TaskProgress
+            atomic?: { goal: "create" | "edit"; report?: TaskProgress }
             taskLink?: TaskSnapshot["link"]
             publicTaskProgress?: TaskProgress
             pending?: PendingTask
@@ -318,8 +348,11 @@ export function openDialogue(refs: DialogueReferences, session: string, input: A
             const question = blocks.find(b => b.kind === "question")
             const query = !privateTurn && reads.length === 1 ? reads[0] : undefined
             // No rows, mutation proposals, confirmation handles or private operands.
-            const answer = !privateTurn && user ? blocks.flatMap(b => b.kind === "text" ? [b.text] :
-                b.kind === "question" ? [b.text, ...b.options.map(o => o.label)] : []).join("\n") : undefined
+            const answer = !privateTurn && user ? blocks.flatMap(b => {
+                if (b.kind !== "text" && b.kind !== "question") return []
+                const parts = b.systemFacts ? [b.systemFacts, b.modelText ? "模型说明" : "系统诊断", b.text] : [b.text]
+                return b.kind === "question" ? [...parts, ...b.options.map(o => o.label)] : parts
+            }).join("\n") : undefined
             if (user || query || draft || info.activity?.length || info.error || blocked || turns.length || input.events?.length) {
                 turns.push({
                     id: input.requestId, scope: fingerprint, table: target?.tableName, events: input.events,rules,
@@ -350,17 +383,24 @@ export function openDialogue(refs: DialogueReferences, session: string, input: A
             // SQL and consultation are independent of pending workspace requirements.
             // A public plan that changed styling is still useful after projection
             // against BOTH documents. Private tools may only retain a pre-tool plan.
+            const atomic = !privateContent && user && !draft && !reads.length && !input.consultation && !standaloneOnly
+                ? info.atomic ?? (taskContext?.taskConstraints && { goal: taskContext.taskConstraints.goal, report: info.taskProgress }) : undefined
+            const sameGroup = origin && atomic && taskContext?.taskConstraints?.goal === atomic.goal
             const report = standaloneOnly || input.consultation || reads.length ? undefined :
-                privateContent || !user ? info.publicTaskProgress : info.taskProgress
+                privateContent || !user ? info.publicTaskProgress : atomic?.report ?? info.taskProgress
             const base = draft?.document ?? document
+            const retained = retainDialogue(turns, display, after)
             return refs.issue(session, {
                 type: "dialogue", id: input.conversationId, workspaceId: workspaceId ?? prior?.workspaceId,
                 edit: !privateTurn && draft?.mode === "edit" && savedEditor
                     ? editPositions(savedEditor.document, draft.document, savedEditor.workspaceId, savedEditor.revision + 1) : undefined,
-                tableTarget, pending: next, turns: retainDialogue(turns, display, after),
+                tableTarget, pending: next, turns: retained,
+                workingMemory: input.consultation ? prior?.workingMemory :
+                    workingMemory?.snapshot(retained, !!privateTurn, draft && taskProjection(draft.document)),
                 transformIntents: info.intentRefs?.length ? { refs: info.intentRefs, scope: fingerprint, rules, expires } : transformIntents,
                 transformQueue: info.transformQueue?.targets.length ? { ...info.transformQueue, scope: fingerprint, rules, expires } : undefined,
-                tasks: tasks.retain(report, report && base ? documentDigest(base) : undefined, after?.project, info.taskLink, base),
+                tasks: tasks.retain(report, (report || atomic) && base ? documentDigest(base) : undefined, after?.project, info.taskLink,
+                    atomic && { goal: atomic.goal, origin: sameGroup ? origin : input.requestId }),
                 reviewEdit: !draft && (blocked || info.error || prior?.reviewEdit) ? true : undefined,
             })
         },

@@ -31,7 +31,7 @@ export function memoryTools(input: AssistantTurn, scope: GenerationScope, memory
     if (!view || !editor || !memory) return { tools }
     const task = memory.task
     const component = editor.document.components.find((c) => c.id === editor.targetComponentId)
-    const focus = new Set(task?.progress.items.flatMap((item) => item.componentIds ?? []))
+    const focus = new Set<string>()
     if (input.focus?.componentId) focus.add(input.focus.componentId)
     const queries = new Set(editor.document.components.flatMap((c) => (c.type !== "placeholder" && focus.has(c.id) ? [c.queryId] : [])))
     const rules = view.rules.filter(
@@ -59,10 +59,7 @@ export function memoryTools(input: AssistantTurn, scope: GenerationScope, memory
                 id: task.id,
                 goal: task.goal,
                 allOrNothing: task.allOrNothing,
-                completed: task.progress.items.filter((i) => i.status === "completed").length,
                 total: task.progress.items.length,
-                needsReview: task.needsReview,
-                missingComponents: task.missingComponents,
             },
         }),
     }

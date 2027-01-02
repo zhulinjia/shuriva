@@ -19,7 +19,7 @@ async function submit(page, endpoint, action) {
     return { body, input: response.request().postDataJSON() }
 }
 
-async function createWorkspace(page, origin, instruction) {
+async function createDraft(page, origin, instruction) {
     await login(page, origin)
     await page.goto(origin + "/community?workspace=new")
     await button(page, "选择数据源").click()
@@ -28,14 +28,54 @@ async function createWorkspace(page, origin, instruction) {
     const initial = textbox(page, "描述你想完成的业务任务")
     await initial.fill(instruction)
     const { body } = await submit(page, origin + "/api/assistant/turns", () => initial.press("Enter"))
-    assert.deepEqual(body.feedback.taskProgress.items.map(item => item.id), ["rows", "field", "weekly"])
+    assert.deepEqual(body.feedback.taskProgress.items.map(item => item.id), ["field", "weekly"])
     assert.ok(body.feedback.taskReceipt)
     await page.getByRole("cell", { name: "SO-01", exact: true }).waitFor()
+    return body
+}
+
+async function requestRename(page) {
+    await button(page, "修改工作台标题").click()
+    const title = textbox(page, "工作台标题")
+    await title.fill("新订单工作台")
+    await title.press("Enter")
+    const dialog = page.getByRole("dialog", { name: "改名后仅保存工作台？" })
+    await dialog.getByText(/不会保存本次制作进度/).waitFor()
+    return dialog
+}
+
+async function createWorkspace(page, origin, instruction) {
+    const body = await createDraft(page, origin, instruction)
+    const dialog = await requestRename(page)
+    await button(dialog, "保留原草稿").click()
+    await dialog.waitFor({ state: "hidden" })
+    const draft = body.blocks.find(b => b.kind === "draft")
+    await page.getByRole("heading", { name: draft.document.title, exact: true }).first().waitFor()
     const saved = await submit(page, origin + "/api/workspaces", () => button(page, "保存工作台").click())
     assert.equal(saved.input.taskReceipt, body.feedback.taskReceipt)
+    assert.deepEqual(saved.input.document, draft.document)
     assert.equal(saved.input.taskProgress, undefined)
     await page.waitForURL(origin + "/community?workspace=" + saved.body.id)
     return saved.body
+}
+
+async function saveRenamedDraft(page, origin) {
+    const reply = await createDraft(page, origin, "创建订单列表，支持按字段筛选，定时发送周报。")
+    const draft = reply.blocks.find(b => b.kind === "draft")
+    const writes = []
+    const endpoint = origin + "/api/workspaces"
+    page.on("request", request => { if (request.url() === endpoint && request.method() === "POST") writes.push(request) })
+    const dialog = await requestRename(page)
+    assert.deepEqual(writes, [])
+    const saved = await submit(page, endpoint, () => button(dialog, "改名并仅保存工作台").click())
+    assert.equal(writes.length, 1)
+    assert.ok(!Object.hasOwn(saved.input, "taskReceipt"))
+    assert.deepEqual(saved.input.initialDocument, draft.document)
+    assert.deepEqual(saved.body.document, { ...draft.document, title: "新订单工作台" })
+    await page.waitForURL(origin + "/community?workspace=" + saved.body.id)
+    const memory = await page.request.get(endpoint + "/" + saved.body.id + "/assistant-memory")
+    assert.ok(memory.ok())
+    assert.deepEqual((await memory.json()).tasks, [])
 }
 
 async function openMemory(view) {
@@ -57,7 +97,7 @@ async function resumeLastItem(view, origin) {
     const before = await (await view.request.get(memory)).json()
     const [task] = before.tasks
     assert.equal(task.status, "active")
-    assert.deepEqual(task.progress.items.map(item => item.status), ["completed", "paused", "skipped"])
+    assert.deepEqual(task.progress.items.map(item => item.status), ["paused", "skipped"])
     await dialog.getByText(/创建工作台 · 版本 \d+ · 制作中/).waitFor()
     await dialog.getByText(/订单筛选\s*已暂停/).waitFor()
     const resumed = await submit(view, memory, () => button(dialog, "恢复此项").click())
@@ -67,8 +107,8 @@ async function resumeLastItem(view, origin) {
     })
     assert.equal(resumed.body.memoryRevision, before.memoryRevision + 1)
     assert.partialDeepStrictEqual(resumed.body.tasks[0], { id: task.id, status: "active", revision: task.revision + 1 })
-    const [completed, paused, skipped] = task.progress.items
-    assert.deepEqual(resumed.body.tasks[0].progress.items, [completed, { ...paused, status: "pending" }, skipped])
+    const [paused, skipped] = task.progress.items
+    assert.deepEqual(resumed.body.tasks[0].progress.items, [{ ...paused, status: "pending" }, skipped])
     await dialog.getByText(/订单筛选\s*待处理/).waitFor()
     const stale = await view.request.post(memory, {
         headers: { origin, "x-shuriva-request": "1" }, data: resumed.input,
@@ -135,7 +175,7 @@ export default async function savedMemory(page, origin) {
         assert.equal(initial.tasks.length, 1)
         const [task] = initial.tasks
         assert.equal(task.status, "active")
-        assert.deepEqual(task.progress.items.map(item => item.id), ["rows", "field", "weekly"])
+        assert.deepEqual(task.progress.items.map(item => item.id), ["field", "weekly"])
         const paused = await change("暂停制作")
         await button(dialog, "恢复制作").waitFor()
         // Simulate another tab holding the pre-pause revisions.
@@ -151,7 +191,7 @@ export default async function savedMemory(page, origin) {
         assert.partialDeepStrictEqual(resumed.tasks[0], { id: task.id, status: "active" })
         await button(dialog, "继续完善").click()
         await dialog.waitFor({ state: "hidden" })
-        assert.equal(await editor.inputValue(), "继续完善所选制作任务，保留已有修改，先核实待复核事项。")
+        assert.equal(await editor.inputValue(), "继续完善所选制作任务，保留已有修改。")
         assert.equal(sent, 0)
         const followUp = await submit(view, turns, () => editor.press("Enter"))
         assert.deepEqual(followUp.input.resumeTask, {
@@ -206,7 +246,7 @@ export default async function savedMemory(page, origin) {
         const final = await readMemory()
         assert.deepEqual(final.rules, [])
         assert.partialDeepStrictEqual(final.tasks[0], { id: task.id, status: "cancelled" })
-        assert.deepEqual(final.tasks[0].progress.items.map(item => item.id), ["rows", "field", "weekly"])
+        assert.deepEqual(final.tasks[0].progress.items.map(item => item.id), ["field", "weekly"])
         assert.equal(await button(dialog, "继续完善").count(), 0)
         await verifyRules("没有已启用的规则。")
 
@@ -268,6 +308,7 @@ export default async function savedMemory(page, origin) {
         try {
             second.on("pageerror", error => errors.push(error.message))
             await resumeLastItem(second, origin)
+            await saveRenamedDraft(second, origin)
         } finally {
             await second.close()
         }

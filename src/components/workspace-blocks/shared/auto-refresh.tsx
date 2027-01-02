@@ -23,11 +23,11 @@ function RefreshControl({ result, paused }: RefreshProps) {
     const [seconds, setSeconds] = useState(0)
     const { label } = intervals.find(option => option.seconds === seconds) ?? intervals[0]
     const busy = result.pending || result.refreshing
-    const unavailable = paused || result.status !== "ready"
+    const unavailable = paused || result.refreshPaused || result.status !== "ready"
     const tick = useEffectEvent(() => {
         if (!seconds || unavailable || open || busy || document.hidden || !navigator.onLine) return
         if (trigger.current?.closest("section")?.querySelector("details[open]")) return
-        if (document.querySelector('[role="dialog"], [role="alertdialog"], [data-slot="popover-content"], [data-slot="dropdown-menu-content"]')) return
+        if (document.querySelector('[role="dialog"], [role="alertdialog"], [data-slot="popover-content"], [data-slot="dropdown-menu-content"], [data-slot="context-menu-content"]')) return
         result.refresh("automatic")
     })
     useEffect(() => {
@@ -37,13 +37,13 @@ function RefreshControl({ result, paused }: RefreshProps) {
     }, [seconds, result.updatedAt])
 
     if (!seconds && result.status !== "ready") return null
-    const last = result.updatedAt ? "上次更新 " + new Date(result.updatedAt).toLocaleTimeString() : undefined
+    const last = result.sourceUpdatedAt ? "接口最近取数 " + new Date(result.sourceUpdatedAt).toLocaleString() : result.updatedAt ? "上次更新 " + new Date(result.updatedAt).toLocaleTimeString() : undefined
     const status = seconds && unavailable ? "已暂停" : label
     return (
         <div role="group" aria-label="刷新设置" className="inline-flex shrink-0 items-center rounded-md hover:bg-muted/60">
             <Button type="button" variant="ghost" size="icon-sm" className="rounded-r-none"
                 aria-label="立即刷新" title={["立即刷新", last].filter(Boolean).join(" · ")}
-                disabled={result.status !== "ready" || busy} aria-busy={busy} onClick={() => result.refresh()}>
+                disabled={result.status !== "ready" || result.refreshPaused || busy} aria-busy={busy} onClick={() => result.refresh()}>
                 <RefreshCw aria-hidden="true" className={result.refreshing ? "motion-safe:animate-spin" : undefined} />
             </Button>
             <Popover open={open} onOpenChange={setOpen}>

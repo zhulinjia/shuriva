@@ -67,7 +67,6 @@ type Projection = ReturnType<typeof import("./query-binding.js").resolveQueryTab
 
 export function canUseOutput(access: SourceAccess | undefined, query: WorkspaceQuery, field: string, projection?: Projection) {
     if (!query.fields.includes(field)) return false
-    if (!query.sql) return !!fieldPolicy(tablePolicy(access, query.table), field)
     const inputs = projection?.dataset?.dependencies
     if (!inputs?.size) return false
     for (const [name, columns] of inputs) {

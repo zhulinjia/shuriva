@@ -7,7 +7,7 @@ type Table = Extract<Block, { type: "table" }>
 
 export function isRecordTable(item: Block, query?: WorkspaceQuery): item is Table {
     return item.type === "table" && !item.rowsFrom && !item.subview && !item.form?.standalone &&
-        !!query && query.id === item.queryId && !query.api &&
+        !!query && query.id === item.queryId &&
         (!item.recordView || item.recordView.kind === "cards" || item.recordView.kind === "list")
 }
 

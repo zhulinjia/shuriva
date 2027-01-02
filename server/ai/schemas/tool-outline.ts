@@ -1,4 +1,3 @@
-import { editPlanSchema } from "../../workspaces/editing/schemas/edit-plan.js"
 import { asSchema, type JSONSchema7 } from "ai"
 import { z } from "zod"
 
@@ -25,6 +24,14 @@ function signature(properties: JSONSchema7["properties"], required: string[] = [
 
 const signatures = new WeakMap<z.ZodObject, string>()
 const shortSignatures = new WeakMap<z.ZodObject, string>()
+export function requiredOutline(schema: z.ZodObject) {
+    const shape = asSchema(schema).jsonSchema
+    if ("then" in shape) throw new Error("Expected a static tool declaration")
+    const required = shape.required ?? []
+    const fields = Object.fromEntries(Object.entries(shape.properties ?? {}).filter(([name]) => required.includes(name)))
+    return signature(fields, required, true)
+}
+
 export function outline(schema: z.ZodObject, terse = false) {
     const cache = terse ? shortSignatures : signatures
     const known = cache.get(schema)
@@ -45,8 +52,3 @@ export function variants(options: readonly z.ZodObject[], key: "kind" | "type", 
     return z.looseObject({ [key]: z.enum(names), ...nested })
         .describe("按对象格式填参数，? 可选。\n" + options.map(option => outline(option, !!nested)).join("\n"))
 }
-
-export const planOutlineSchema = z.strictObject({
-    actions: z.array(variants(editPlanSchema.shape.actions.element.options, "kind")).min(1).max(16)
-        .describe(editPlanSchema.shape.actions.description!),
-})

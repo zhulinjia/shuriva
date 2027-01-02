@@ -6,8 +6,8 @@ import { setAutoRefresh } from "./fixtures/auto-refresh.js"
 export default async function chartSettings(page, origin) {
     const { post, source } = await createChartSource(page, origin)
     await grantFixture(page, origin, source.id)
-    const saved = await post("/api/workspaces", {
-        version: 2, title: "支付趋势",
+    const initial = {
+        version: 3, title: "支付趋势",
         queries: [{
             id: "daily",
             datasourceId: source.id,
@@ -23,7 +23,12 @@ export default async function chartSettings(page, origin) {
             id: "trend", type: "chart", title: "申请金额", queryId: "daily", chartType: "line",
             xField: "period", yField: "total", series: [{ field: "largest", label: "最大单笔" }],
         }],
-    })
+    }
+    const day = "2026-05-01"
+    const hour = { range: { type: "fixed", from: day, to: day }, unit: "hour" }
+    const preview = await post("/api/workspaces/preview", { document: initial, componentId: "trend", params: { chart: hour } })
+    assert.deepEqual(preview.rows, [{ period: day + " 00:00:00", total: 10100, largest: 9000 }])
+    const saved = await post("/api/workspaces", initial)
     const workspace = origin + "/api/workspaces/" + saved.id
     const read = () => page.request.get(workspace).then((response) => response.json())
     const isWrite = (request) => request.url() === workspace && request.method() === "PUT"
@@ -63,9 +68,26 @@ export default async function chartSettings(page, origin) {
         assert.deepEqual(updated.document.queries, saved.document.queries)
         return updated
     }
+    async function choosePoint(label) {
+        await more()
+        await page.getByLabel("选择数据点", { exact: true }).selectOption({ label })
+        await page.keyboard.press("Escape")
+    }
+    async function navigate(name, params) {
+        const [response] = await Promise.all([page.waitForResponse(workspace + "/query"), button(name).click()])
+        assert.ok(response.ok(), await response.text())
+        const request = response.request().postDataJSON()
+        assert.equal(request.componentId, "trend")
+        assert.deepEqual(request.params.chart, params)
+        return response.json()
+    }
     await page.setViewportSize({ width: 1366, height: 768 })
     await page.clock.install({ time: new Date("2026-05-03T12:00:00") })
     await page.goto(origin + "/community?workspace=" + saved.id)
+    await before.locator("path.recharts-line-curve").nth(1).waitFor()
+    await choosePoint(day)
+    assert.deepEqual((await navigate("下钻到小时", hour)).rows, preview.rows)
+    await navigate("返回上一级", { unit: "day" })
     await before.locator("path.recharts-line-curve").nth(1).waitFor()
     await setTemporary(type, "bar")
     const bars = before.locator(".recharts-bar-rectangle path")
@@ -164,8 +186,29 @@ export default async function chartSettings(page, origin) {
     await before.locator("path.recharts-line-curve").nth(1).waitFor()
     assert.deepEqual((await commit("重做")).document, updated.document)
     await checkSaved()
-    await page.reload()
+    const [reopened] = await Promise.all([page.waitForResponse(workspace + "/query"), page.reload()])
+    const daily = await reopened.json()
     await checkSaved()
+    // Drill twice after changing the chart and reopening. Each back step restores its own interval.
+    await choosePoint(day)
+    const hourly = await navigate("下钻到小时", hour)
+    assert.deepEqual(hourly.rows, preview.rows)
+    const key = hourly.rows[0].period
+    await choosePoint(key)
+    const pinnedHour = { ...hour, ...(hourly.calendar.anchor !== undefined && { anchor: hourly.calendar.anchor }) }
+    const minute = await navigate("下钻到分钟", { ...pinnedHour, unit: "minute", clip: { key, unit: "hour" } })
+    assert.equal(minute.calendar.unit, "minute")
+    assert.equal(minute.calendar.keys.length, 60)
+    assert.deepEqual(minute.rows, preview.rows)
+    assert.deepEqual((await navigate("返回上一级", pinnedHour)).rows, hourly.rows)
+    const originalDay = { ...reopened.request().postDataJSON().params.chart, anchor: daily.calendar.anchor }
+    const restored = await navigate("返回上一级", originalDay)
+    assert.deepEqual(restored.rows, daily.rows)
+    assert.deepEqual(restored.calendar, daily.calendar)
+    await checkSaved()
+    assert.equal(await button("返回上一级").count(), 0)
+    assert.deepEqual((await read()).document, updated.document)
+    assert.deepEqual(writes, ["PUT", "PUT", "PUT"])
     await after.locator("text.recharts-label").filter({ hasText: /^10100$/ }).waitFor()
     const desktop = await labelConflicts()
     await page.setViewportSize({ width: 375, height: 740 })
@@ -221,7 +264,7 @@ export default async function chartSettings(page, origin) {
     // Simulate midnight inside the same calendar month. A period applies to rows and to their separate total.
     const period = { field: "paid_at", range: { type: "calendar", unit: "month" } }
     const rollover = await post("/api/workspaces", {
-        version: 2, title: "服务端跨日刷新",
+        version: 3, title: "服务端跨日刷新",
         queries: [{
             id: "q",
             datasourceId: source.id,

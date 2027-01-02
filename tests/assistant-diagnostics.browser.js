@@ -41,7 +41,7 @@ export default async function assistantDiagnostics(page, origin) {
     assert.ok(requests.includes(turns + "/" + interrupted.requestId + "/diagnostics"))
     const process = page.locator("details").filter({ has: page.locator('ol[aria-label="本轮处理过程"]') }).first()
     await process.locator("summary").filter({ hasText: "读取表结构" }).click()
-    assert.match(await process.locator("summary").innerText(), /读取表结构（执行 1 次，复用 2 次）/)
+    assert.match(await process.locator("summary").innerText(), /读取表结构（执行 1 次，复用 3 次）/)
     assert.match(await process.innerText(), /工具调用 · 读取表结构 describe_dataset · 成功/)
     assert.doesNotMatch(await process.innerText(), /records|Alpha|验收测试库/)
     await button("本轮处理详情").click()
@@ -57,6 +57,42 @@ export default async function assistantDiagnostics(page, origin) {
     await page.keyboard.press("Escape")
     await details.waitFor({ state: "hidden" })
 
+    // While a response is pending the latest result stays visible. Full tool
+    // history is available without pushing the cancellation button off screen.
+    const release = Promise.withResolvers()
+    const traceId = crypto.randomUUID()
+    const delivered = Promise.withResolvers()
+    await page.route(turns, async route => {
+        await release.promise
+        await route.fulfill({ json: { requestId: route.request().postDataJSON().requestId, traceId,
+            blocks: [{ kind: "text", text: "核对完毕。", refs: [] }] } })
+        delivered.resolve()
+    }, { times: 1 })
+    const statusUrl = turns + "/*/diagnostics"
+    await page.route(statusUrl, route => route.fulfill({ json: {
+        requestId: route.request().url().split("/").at(-2), traceId, state: "running", elapsedMs: 2045,
+        stages: [{ stage: "validation", elapsedMs: 201 }],
+        tools: [...Array.from({ length: 20 }, () => ({ tool: "describe_dataset", code: "ok", elapsedMs: 8 })),
+            { tool: "propose_workspace", code: "invalid_draft", elapsedMs: 65 }],
+    } }))
+    try {
+        await prompt.fill("核对筛选方案")
+        await button("发送").click()
+        const latest = page.locator("[data-assistant-stage=validation]")
+        await latest.getByText(/最近结果.*草稿未通过校验/).waitFor()
+        const list = latest.locator('ol[aria-label="本轮工具记录"]')
+        assert.equal(await list.isVisible(), false)
+        await button("停止并修改需求").waitFor()
+        await latest.locator("summary").click()
+        assert.equal(await list.locator("li").count(), 21)
+        assert.match(await list.innerText(), /describe_dataset/)
+    } finally {
+        release.resolve()
+        await delivered.promise
+        await page.unroute(statusUrl)
+    }
+    await page.getByText("核对完毕。").waitFor()
+
     // B32–33. Reusing the same capability receipt does not execute another tool.
     const stalled = page.waitForResponse(response => response.url() === turns)
     await prompt.fill("重复核对组件能力")
@@ -64,12 +100,14 @@ export default async function assistantDiagnostics(page, origin) {
     const repeated = await (await stalled).json()
     assert.equal(repeated.blocks.at(-1).blocked, "repeat_read")
     assert.equal(repeated.blocks.at(-1).modelText, true)
-    const summaryText = "查看组件能力（执行 1 次，复用 2 次）"
+    const summaryText = "查看组件能力（执行 1 次，复用 3 次）"
     const receipt = page.locator("details").filter({ has: page.locator("summary").filter({ hasText: summaryText }) }).last()
     await receipt.locator("summary").click()
-    assert.equal(await receipt.locator("li").filter({ hasText: "复用已有结果 · 查看组件能力" }).count(), 2)
+    assert.equal(await receipt.locator("li").filter({ hasText: "复用已有结果 · 查看组件能力" }).count(), 3)
     assert.doesNotMatch(await receipt.innerText(), /读取表结构|记录结构|component\.count|已保存|验收测试库/)
-    await page.getByText("本轮未完成 · 模型说明 · 未交付草稿或查询方案", { exact: true }).last().waitFor()
+    assert.match(repeated.blocks.at(-1).systemFacts, /重复尝试未取得进展.*未交付新草稿.*未保存修改/)
+    await page.getByText(repeated.blocks.at(-1).systemFacts, { exact: true }).last().waitFor()
+    await page.getByText("模型说明", { exact: true }).last().waitFor()
     await page.getByText(/我重复查看了相同的组件说明/).last().waitFor()
 
     const reason = "当前工具不支持这个参数，请选择其他模型。"

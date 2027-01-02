@@ -17,7 +17,7 @@ async function historyFixture(t: TestContext) {
     const { app, storage, login, createSource, createSqliteFile } = await createFixture(t)
     const cookie = await login()
     const sourceId = await createSource(cookie, "History", createSqliteFile("history", []))
-    const document = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 2 })
+    const document = workspaceDocumentSchema.parse({ ...documentFor(sourceId), version: 3 })
     const headers = { ...WRITE_HEADERS, cookie }
     const path = "/api/workspaces"
     async function create(payload: object, key = randomUUID()) {
@@ -479,23 +479,30 @@ test("a restored table relationship requires confirmation and is validated again
         assert.ok(mapping)
         const { keyField, keyType, childField, mappingFingerprint } = mapping
         const rowsFrom = { componentId: "table", relationId, keyField, keyType, childField, mappingFingerprint }
-        const document = workspaceDocumentSchema.parse({ ...documentFor(datasourceId), version: 2 })
+        const document = workspaceDocumentSchema.parse({ ...documentFor(datasourceId), version: 3 })
         const initialDocument = workspaceDocumentSchema.parse({
             ...document,
             queries: [...document.queries, { id: "entries", table: "entries", datasourceId, fields: ["id"], operation: { id: "data.query", version: 2 } as const, sql: "SELECT id FROM entries" }],
             components: [...document.components, { type: "table", queryId: "entries", id: "items", title: "Entries", rowsFrom }],
+            // A linked table stays with its parent, including across preview, undo and restore.
+            layout: { id: "root", type: "container", direction: "vertical", children: [
+                { id: "related", type: "panel", mode: "group", title: "关联数据",
+                    children: [{ type: "component", componentId: "table", weight: 3.5 }] },
+            ] },
         })
         const saved = await create({ document, initialDocument })
         const target = { revision: saved.revision, targetRevision: 0 }
         const layout = await preview(saved.id, "preview", target)
         assert.equal(layout.statusCode, 200, layout.body)
         assert.ok(!layout.body.includes(mappingFingerprint))
-        assert.equal(versionPreviewSchema.parse(layout.json()).document.components.length, 2)
+        const projected = versionPreviewSchema.parse(layout.json()).document
+        assert.equal(projected.components.length, 2)
+        assert.deepEqual(projected.layout, initialDocument.layout)
         const child = await preview(saved.id, "query", { ...target, componentId: "items", params: { parent: { key: 1 } } })
         assert.equal(child.statusCode, 200, child.body)
         const page = versionQueryPageSchema.parse(child.json())
         assert.deepEqual(page, { rows: [], hasMore: false, versionDisplay: {
-            ...target, componentId: "items", readId: page.versionDisplay.readId, columns: [],
+            ...target, componentId: "items", readId: page.versionDisplay.readId,
         } })
         assert.deepEqual(await read(saved.id), saved)
         const request = { revision: saved.revision, history: "undo" }

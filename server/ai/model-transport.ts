@@ -1,5 +1,5 @@
-import type { LanguageModelUsage } from "ai"
-import type { RequestSizes, TokenUsage } from "../../shared/schemas/assistant-trace.js"
+import type { JSONSchema7, LanguageModelUsage } from "ai"
+import { modelToolSchema, type RequestSizes, type TokenUsage } from "../../shared/schemas/assistant-trace.js"
 import { aiFailure } from "./failure.js"
 import type { ModelPolicy } from "./model-policy.js"
 import { providerAdapters } from "./provider-options.js"
@@ -30,13 +30,36 @@ function reportedTokens(usage: LanguageModelUsage, fillsMissingUsageWithZero = f
     }
 }
 
+type Contract = { name: string; parameters?: JSONSchema7 }
+type Wire = NonNullable<RequestSizes["wire"]>
+const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
+
+// Catalog adapters serialize their own list in the user message. Read the trusted
+// list directly, never parse an instruction or a tool result as a declaration.
+function contractSizes(protocol: Wire["protocol"], catalog: readonly Contract[]): Wire {
+    const result: Wire = { protocol, tools: [] }
+    for (const entry of catalog) {
+        const name = modelToolSchema.safeParse(entry.name).data
+        if (!name) continue
+        result.tools.push(name)
+        const fields = entry.parameters?.properties
+        if (name === "propose_workspace" && fields?.candidate) result.candidateBytes = bytes(fields.candidate)
+        if (name === "check_workspace" && fields?.candidate) result.checkBytes = bytes(fields.candidate)
+    }
+    return result
+}
+
 // Count only serialized sections. Never retain messages, URLs or headers.
-function requestSizes(body: string, catalogBytes: number): RequestSizes | undefined {
+function requestSizes(body: string, catalogBytes: number, protocol: Wire["protocol"], catalog?: readonly Contract[],
+    published?: RequestOptions["published"]): RequestSizes | undefined {
     const request = JSON.parse(body)
     if (!Array.isArray(request.messages)) return
-    const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
     const system = (m: { role: string }) => m.role === "system" || m.role === "developer"
+    const native: { function?: Contract }[] = Array.isArray(request.tools) ? request.tools : []
+    published?.(request.tools ?? request.output_config?.format ?? request.response_format ?? [])
     return {
+        ...(catalog && { wire: contractSizes(protocol, protocol === "native" ?
+            native.flatMap(t => t.function ? [t.function] : []) : catalog) }),
         toolBytes: bytes(request.tools ?? request.output_config?.format ?? request.response_format ?? []) + catalogBytes,
         systemBytes: bytes(request.system ?? request.messages.filter(system)),
         contextBytes: Math.max(0, bytes(request.messages.filter((m: { role: string }) => !system(m))) - catalogBytes),
@@ -47,6 +70,8 @@ const MAX_RESPONSE_BYTES = 2_000_000
 const WORKSPACE_OUTPUT_RESERVE = 8_192
 
 type RequestOptions = {
+    published?(tools: unknown): void
+    toolCatalog?: readonly Contract[]
     policy?: ModelPolicy
     maxOutputTokens?: number
     catalogBytes?: number
@@ -56,7 +81,7 @@ type RequestOptions = {
 }
 
 // Every model operation has exactly one permitted HTTP request, including tests, repairs and description batches.
-export function createModelRequest(config: AiConfig, { policy, maxOutputTokens, catalogBytes = 0, beforeSend, onDispatch, onUsage }: RequestOptions) {
+export function createModelRequest(config: AiConfig, { policy, maxOutputTokens, catalogBytes = 0, toolCatalog, beforeSend, onDispatch, onUsage, published }: RequestOptions) {
     const limit = maxOutputTokens ?? (policy?.limitsTokens ? WORKSPACE_OUTPUT_RESERVE : undefined)
     let sent = false
     let settle: ReturnType<ModelPolicy["reserve"]> | undefined
@@ -69,7 +94,7 @@ export function createModelRequest(config: AiConfig, { policy, maxOutputTokens, 
         const bytes = Buffer.byteLength(init.body, "utf8")
         beforeSend?.(bytes)
         settle = policy?.reserve(input instanceof Request ? input.url : String(input), bytes, limit ?? WORKSPACE_OUTPUT_RESERVE)
-        onDispatch?.(bytes, requestSizes(init.body, catalogBytes))
+        onDispatch?.(bytes, requestSizes(init.body, catalogBytes, adapter.workspace, toolCatalog, published))
         return boundedFetch(input, init)
     }
     return {

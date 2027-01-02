@@ -125,7 +125,7 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
     })
 
     const current = workspaceDocumentSchema.parse({
-        version: 2,
+        version: 3,
         title: "现有订单表",
         description: "按订单号跟踪指定订单的状态和金额。",
         queries: [
@@ -143,7 +143,7 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
     })
 
     const shipping = workspaceDocumentSchema.parse({
-        version: 2, title: "订单进度",
+        version: 3, title: "订单进度",
         queries: [
             { id: "trend", operation: queryOperation, datasourceId: orders, table: "sales_orders", fields: ["status", "amount"],
                 annotations: { dimensions: ["status"], measures: [{ field: "total_amount", fn: "sum", as: "amount" }] },
@@ -165,7 +165,7 @@ export async function createWorkspacePromptCases(directory: string, sources: Dat
     ].map((instruction, index) => ({
         id: "owned-table-phrasing-" + (index + 1), input: { current: shipping, datasourceIds: [orders], instruction },
         verify(document: WorkspaceDocument) {
-            assert.equal(document.version, 2)
+            assert.equal(document.version, 3)
             assert.deepEqual(document.queries, shipping.queries)
             assert.deepEqual(document.components.slice(0, 2), shipping.components.slice(0, 2))
             assert.equal(document.components.length, 3)

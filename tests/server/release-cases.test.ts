@@ -65,7 +65,7 @@ test("release benchmarks accept equivalent SQL and verify editing against the sa
         const item = cases.find(c => c.id === id)
         assert.ok(item && "verify" in item)
         const document = workspaceDocumentSchema.parse({
-            version: 2, title: "结果",
+            version: 3, title: "结果",
             queries: [nativeQuery(item.input.datasourceIds[0]!, sql, "orders", fields)],
             components: [{ type: "table", id: "t", title: "结果", queryId: "q" }],
         })

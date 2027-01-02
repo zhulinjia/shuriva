@@ -2,7 +2,7 @@ import { DisplayLabel } from "../shared/display-label"
 import { Alerts, Insight, Pivot } from "./analysis"
 import { Calendar, Kanban } from "./schedule"
 import type { ReactNode } from "react"
-import { recordLayoutFields, type RecordLayout, type RecordView } from "@shared/schemas/workspace-blocks/record-view"
+import type { RecordLayout, RecordView } from "@shared/schemas/workspace-blocks/record-view"
 import { forest, type RecordPage } from "./record-page"
 import { RecordCards } from "./record-cards"
 
@@ -47,7 +47,7 @@ function body(view: Exclude<RecordView, RecordLayout>, page: RecordPage, card: C
 export default function RecordPresentation({ view, page, partial, selection, actions, retained }: {
     view: RecordView; page: RecordPage; partial: boolean; selection?: Card; actions?: Card; retained?: boolean
 }) {
-    if (recordLayoutFields(view).some(field => !page.visible.has(field))) {
+    if (!page.columns.length) {
         return <p role="status" className="p-4 text-sm">展示所需的列已隐藏，请在列设置中开启，或切换为表格。</p>
     }
     const titleField = "titleField" in view ? view.titleField : page.columns[0]!.field

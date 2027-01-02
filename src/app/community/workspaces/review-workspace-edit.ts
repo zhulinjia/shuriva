@@ -1,5 +1,7 @@
+import { layoutChanges } from "@shared/layout-changes"
 import { changedRecordForms, operationChanges, queryBindingChange } from "@shared/workspace-binding-changes"
 import { describeLayoutChange } from "@shared/workspace-layout"
+import { subviewOf } from "@shared/workspace-subviews"
 import { reviewColumns, losesTableSettings } from "./table-edit-review"
 import { recordFormChanges } from "./record-form-review"
 import { recordLayoutChanges } from "./record-layout-review"
@@ -11,7 +13,7 @@ import { countDraftChanges } from "./count-draft-changes"
 import { describePeriod, rangeLabel } from "@shared/calendar-days"
 import { describeChart, describeFilters, describeGrouping, describeRowsFrom } from "@/components/workspace-blocks/shared/query-description"
 
-export type EditReview = { changes: string[]; apply: () => void; description?: string; progress?: TaskProgress }
+export type EditReview = { changes: string[]; layoutPreview?: WorkspaceDocument; apply: () => void; description?: string; progress?: TaskProgress }
 
 // Compare the rest of the document, including the owner, siblings, query bindings and order.
 export function leavesSubview(before: WorkspaceDocument, after: WorkspaceDocument, id: string) {
@@ -159,6 +161,16 @@ function reviewQueryChanges(before: WorkspaceDocument, after: WorkspaceDocument,
 type ReviewedComponent = WorkspaceDocument["components"][number]
 type ReviewedTable = Extract<ReviewedComponent, { type: "table" }>
 
+// Several detail components can share one opening mode and title.
+function drilldowns(document: WorkspaceDocument) {
+    const views = new Map<string, string>()
+    for (const component of document.components) {
+        const view = subviewOf(component)
+        if (view) views.set(view.ownerId, `${view.mode === "drawer" ? "抽屉" : "弹窗"}「${view.title}」`)
+    }
+    return views
+}
+
 function reviewTable(
     before: WorkspaceDocument, after: WorkspaceDocument, original: ReviewedTable, next: ReviewedTable,
 ) {
@@ -219,6 +231,15 @@ function reviewComponents(
 ) {
     const changes: string[] = []
     const queries = new Map(before.queries.map((query) => [query.id, query]))
+    const previousViews = drilldowns(before)
+    const nextViews = drilldowns(after)
+    for (const id of new Set([...previousViews.keys(), ...nextViews.keys()])) {
+        const from = previousViews.get(id)
+        const to = nextViews.get(id)
+        if (from === to) continue
+        const owner = components.get(id) ?? before.components.find(component => component.id === id)
+        if (owner) changes.push(`「${owner.title}」的下钻明细从${from ?? "未设置"}改为${to ?? "未设置"}`)
+    }
     for (const original of before.components) {
         const next = components.get(original.id)
         if (!next || original.type !== next.type) {
@@ -231,7 +252,10 @@ function reviewComponents(
         if (original.type === "placeholder" && next.type === "placeholder" && original.description !== next.description) {
             changes.push(`「${original.title}」说明改为「${next.description}」`)
         }
-        if (original.type !== "count" && original.title !== next.title) changes.push(`「${original.title}」改名为「${next.title}」`)
+        const followsView = original.title === subviewOf(original)?.title && next.title === subviewOf(next)?.title
+        if (original.type !== "count" && original.title !== next.title && !followsView) {
+            changes.push(`「${original.title}」改名为「${next.title}」`)
+        }
         if (original.type === "placeholder" || next.type === "placeholder") continue
         const beforePeriod = componentPeriod(original)
         const afterPeriod = componentPeriod(next)
@@ -268,10 +292,7 @@ export function reviewWorkspaceEdit(before: WorkspaceDocument, after: WorkspaceD
     if (before.description !== after.description) changes.push(`工作台说明从「${before.description || "无"}」改为「${after.description || "无"}」`)
     changes.push(...operationChanges(before, after))
     const components = new Map(after.components.map((component) => [component.id, component]))
-    const previousIds = new Set(before.components.map((component) => component.id))
-    const order = before.components.filter((item) => components.has(item.id)).map((item) => item.id)
-    const reordered = after.components.filter((item) => previousIds.has(item.id))
-    if (reordered.some((item, index) => item.id !== order[index])) changes.push(`组件顺序改为 ${after.components.map((item) => item.title).join("、")}`)
+    changes.push(...layoutChanges(before, after))
     for (const component of after.components) {
         const prior = before.components.find((item) => item.id === component.id)
         if (prior?.type === component.type) continue

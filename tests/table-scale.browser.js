@@ -8,7 +8,7 @@ export default async function tableScale(page, origin) {
     const saved = await page.request.post(origin + "/api/workspaces", {
         headers: { origin, "x-shuriva-request": "1" },
         data: {
-            version: 2, title: "宽表",
+            version: 3, title: "宽表",
             queries: [
                 { id: "wide", datasourceId: source.id, table: "wide", fields, limit: 200, operation: { id: "data.query", version: 2 },
                     sql: "SELECT " + fields.join(", ") + " FROM wide ORDER BY id", identity: "id" },

@@ -9,7 +9,7 @@ import { rangeLabel } from "../../shared/calendar-days.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { queryOperation } from "../../shared/schemas/workspace-query.js"
-import { fixturePrepareRead, fixtureAccess, assertClarification, assistantInput, finishDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { fixturePrepareRead, fixtureAccess, assertClarification, assistantInput, finishDraft, toolCall, turnOptions , proposalDocument } from "../fixtures/assistant-input.js"
 
 const sourceId = randomUUID()
 const target = { sourceId, tableName: "orders" }
@@ -24,11 +24,11 @@ const marker = "private-" + randomUUID()
 const query = { id: "orders", datasourceId: sourceId, sql: "SELECT id FROM orders" }
 const table = { type: "table", id: "list", queryId: query.id, title: "明细" }
 const count = { type: "count", id: "total", queryId: query.id, title: "总数" }
-const base = { version: 2, title: "订单", queries: [query], components: [table, count] }
+const base = { version: 3, title: "订单", queries: [query], components: [table, count] }
 const stored = { ...query, operation: queryOperation, table: target.tableName, fields: ["id"] }
 const saved = { ...base, queries:[stored] }
 const propose = (candidate: object, mode = "create") =>
-    toolCall("propose_workspace", { mode, ...(mode !== "count" && { presentation: "live" }), candidate })
+    toolCall("propose_workspace", mode === "count" ? { operations: [{ type: "component.update", componentId: count.id, changes: candidate }] } : mode === "operations" ? candidate : { [mode]: proposalDocument(candidate) })
 
 type Options = {
     task?: ReturnType<typeof assistantInput>
@@ -36,7 +36,7 @@ type Options = {
     bytes?: number
     toolCalls?: number
     reads?: ReturnType<typeof toolCall>[]
-    replanAt?: 3 | 4
+    askAt?: 3 | 4
     retryFix?: boolean
 }
 
@@ -69,17 +69,17 @@ function fixture(rejected: ReturnType<typeof toolCall>, fixes: Record<string, un
             if (sent.length === 2) return rejected
             if (!Object.keys(tools).length) {
                 assert.ok(options.toolCalls && sent.length === 3)
-                return { kind: "finish", blocks: [{ kind: "explanation", text: "可用次数已用完，布局宽度没有通过检查。" }] }
+                return { kind: "finish", blocks: [{ kind: "explanation", text: "可用次数已用完，布局权重没有通过检查。" }] }
             }
-            if (sent.length === options.replanAt) {
-                assert.ok(tools.replan && tools.propose_workspace)
+            if (sent.length === options.askAt) {
+                assert.ok(!tools.replan && tools.propose_workspace)
                 assert.ok(context && typeof context === "object" && "validation" in context)
                 return { kind: "finish", blocks: [{ kind: "question", text: "按哪个时间字段统计？", options: [] }] }
             }
             const retrying = sent.length === 4 && options.retryFix
             if (!retrying) assert.equal(sent.length, 3, "unexpected further model call")
             assert.ok(context && typeof context === "object" && "correction" in context)
-            assert.ok(tools.replan && tools.repair_proposal && tools.describe_dataset && tools.propose_workspace)
+            assert.ok(!tools.replan && tools.repair_proposal && tools.describe_dataset && tools.propose_workspace)
             const schema = await asSchema(tools.repair_proposal.inputSchema).jsonSchema
             assert.ok(!JSON.stringify(schema).includes(marker))
             assert.deepEqual(schema.required, ["revision", "edits"])
@@ -126,18 +126,20 @@ function fixture(rejected: ReturnType<typeof toolCall>, fixes: Record<string, un
 }
 
 test("a four-period proposal repairs only missing time and layout properties, then delivers the live draft", async () => {
-    const cards = ranges.map((range, index) => ({ ...count, id: "card" + index, title: rangeLabel(range), period: { field, range }, layout: { width: "quarter" } }))
+    const cards = ranges.map((range, index) => ({ ...count, id: "card" + index, title: rangeLabel(range), period: { field, range } }))
+    const layout = { id: "root", type: "container", direction: "horizontal",
+        children: cards.map(c => ({ type: "component", componentId: c.id, weight: 1 })) }
     const candidate = { ...base, description: marker, components: [
         { ...cards[0], period: { range: ranges[0] } }, cards[1],
-        { ...cards[2], period: { field, range: { ...ranges[2], count: marker } } }, { ...cards[3], layout: { width: 3 } },
-    ] }
+        { ...cards[2], period: { field, range: { ...ranges[2], count: marker } } }, cards[3],
+    ], layout: { ...layout, children: layout.children.map((c, i) => i === 3 ? { ...c, weight: marker } : c) } }
     const draft = await fixture(propose(candidate), {
         "components.0.period.field": field,
-        "components.2.period.range.count": 7, "components.3.layout.width": "quarter",
+        "components.2.period.range.count": 7, "layout.children.3.weight": 1,
     }).deliver()
     assert.equal(draft.mode, "create")
-    assert.equal(draft.presentation, "live")
-    assert.deepEqual(draft.document, workspaceDocumentSchema.parse({ ...saved, description: marker, components: cards }))
+    assert.equal(draft.presentation, undefined)
+    assert.deepEqual(draft.document, workspaceDocumentSchema.parse({ ...saved, description: marker, components: cards, layout }))
 })
 
 test("table and chart fixes use their own contracts and preserve valid bindings and appearance", async () => {
@@ -158,8 +160,8 @@ test("operation and count edits preserve existing filters, other components and 
     const current = workspaceDocumentSchema.parse({ ...saved, queries: [{ ...stored, sql: "SELECT id FROM orders WHERE status = :state", parameters:{ state:marker } }],
         components: [table, { ...count, period: { field, range: ranges[0] } }] })
     const edit = (instruction: string, targetComponentId: string) => assistantInput({ instruction, datasourceIds: [sourceId], current, targetComponentId })
-    const operation = { type: "column.width", field: "id", width: 0, componentId: table.id }
-    const columns = await fixture(propose({ operations: [operation] }, "operations"), { "operations.0.width": 200 },
+    const operation = { type: "component.update", changes: { columns: [{ field: "id", width: 0 }] }, componentId: table.id }
+    const columns = await fixture(propose({ operations: [operation] }, "operations"), { "operations.0.changes.columns.0.width": 200 },
         { task: edit("把编号列改成 200 像素", table.id) }).deliver()
     assert.equal(columns.mode, "edit")
     assert.deepEqual(columns.document.queries, current.queries)
@@ -179,7 +181,7 @@ test("an invalid count presentation cannot be retried by correcting a nested per
     const step = toolCall("propose_workspace", {
         mode: "count", presentation: "live", candidate: { period: { field, range: { ...ranges[1], offset: marker } } },
     })
-    const trial = fixture(step, { "period.range.offset": -1 }, { task, replanAt: 3 })
+    const trial = fixture(step, { "period.range.offset": -1 }, { task, askAt: 3 })
     assertClarification(await trial.run())
     assert.equal(trial.sent.length, 3)
 })
@@ -191,34 +193,36 @@ test("protected paths cannot be patched even alongside a valid change", () => {
         ["candidate", "*"], ["candidate", "__proto__"], ["candidate", "components", 0, "filters"],
     ]
     const allowed = ["candidate", "title"]
-    active.reject({kind:"call",tool:"propose_workspace",args:{mode:"create",presentation:"live",candidate:base}}, [...paths, allowed].map(path => ({code:"invalid_type",path,reason:"test"})))
+    active.reject({kind:"call",tool:"propose_workspace",args:{ mode: "create", candidate: base }}, [...paths, allowed].map(path => ({code:"invalid_type",path,reason:"test"})))
     assert.deepEqual(active.context()?.editable, [allowed])
     for (const path of paths) {
         assert.throws(() => active.apply({revision:1, edits:[{op:"set",path:allowed,value:"ok"},{op:"set",path,value:"other"}]}))
     }
-    assert.deepEqual(active.active?.original, propose(base))
+    assert.deepEqual(active.active?.original, toolCall("propose_workspace", { mode: "create", candidate: base }))
     assert.throws(() => active.apply({revision:2,edits:[{op:"remove",path:allowed}]}))
     assert.throws(() => active.apply({revision:1,edits:[{op:"remove",path:allowed},{op:"set",path:allowed,value:"other"}]}))
 })
 
 test("a shape-valid correction still cannot use a hidden field or a different edit target", async () => {
     const candidate = { ...base, components: [{ ...count, period: { range: ranges[0] } }] }
-    const denied = fixture(propose(candidate), { "components.0.period.field": privateField }, { replanAt: 4 })
+    const denied = fixture(propose(candidate), { "components.0.period.field": privateField }, { askAt: 4 })
     assertClarification(await denied.run())
     assert.equal(denied.sent.length, 4)
     const task = assistantInput({ current: workspaceDocumentSchema.parse(saved), targetComponentId: table.id,
-        instruction: "调整当前表格宽度", datasourceIds: [sourceId] })
-    const mismatch = fixture(propose({ operations: [{ type: "layout.update", componentId: count.id, width: 3 }] }, "operations"),
-        { "operations.0.width": "half" }, { task, replanAt:3 })
+        instruction: "调整当前表格的布局权重", datasourceIds: [sourceId] })
+    const mismatch = fixture(propose({ operations: [{ type: "layout.patch", nodeId: count.id, changes: { weight: marker } }] }, "operations"),
+        { "operations.0.changes.weight": 2 }, { task, askAt:3 })
     const [result] = await mismatch.run()
     assert.equal(result?.kind, "question")
     assert.equal(mismatch.sent.length, 3)
 })
 
-const broken = propose({ ...base, components: [{ ...table, layout: { width: marker } }] })
-const width = { "components.0.layout.width": "full" }
+const withWeight = (weight: unknown) => ({ id: "root", type: "container", direction: "horizontal",
+    children: [{ type: "component", componentId: table.id, weight }] })
+const broken = propose({ ...base, components: [table], layout: withWeight(marker) })
+const fixWeight = { "layout.children.0.weight": 1 }
 test("a complete replacement is revalidated directly in the original tool", async () => {
-    const trial = fixture(broken, width, { answer: propose(base) })
+    const trial = fixture(broken, fixWeight, { answer: propose(base) })
     const [draft] = await trial.run()
     assert.ok(draft?.kind === "draft")
     assert.deepEqual(draft.document, workspaceDocumentSchema.parse(saved))
@@ -226,33 +230,33 @@ test("a complete replacement is revalidated directly in the original tool", asyn
 })
 
 test("a workspace repair cannot finish with standalone SQL and must fix malformed arguments before acceptance", async () => {
-    const declared = toolCall("propose_workspace", { ...broken.args, delivery: { goal: "create", requirements: [{ requirement: instruction }] } })
+    const declared = toolCall("propose_workspace", { ...broken.args })
     for (const answer of [finishDraft("r1"), toolCall("propose_sql", { destination: "query", sourceId, sql: query.sql }), toolCall("repair_proposal", {}),
         toolCall("repair_proposal", { revision: 1, componentId: count.id, edits: [] }),
         toolCall("repair_proposal", { revision: 1, edits: [{op:"remove",path:["filters"]}] })]) {
-        const trial = fixture(declared, width, { answer, retryFix: true })
+        const trial = fixture(declared, fixWeight, { answer, retryFix: true })
         const [draft] = await trial.run()
         assert.ok(draft?.kind === "draft")
-        assert.deepEqual(draft.document, workspaceDocumentSchema.parse({ ...saved, components: [{ ...table, layout: { width: "full" } }] }))
+        assert.deepEqual(draft.document, workspaceDocumentSchema.parse({ ...saved, components: [table], layout: withWeight(1) }))
         assert.equal(trial.sent.length, 4)
     }
 })
 
 test("cancellation, cumulative transport limits and exhausted tool calls stop the correction before dispatch", async () => {
     const stop = new AbortController()
-    const cancelled = fixture(broken, width)
+    const cancelled = fixture(broken, fixWeight)
     await assert.rejects(cancelled.run({ signal: stop.signal, onDraftRejected: () => stop.abort() }), { reason: "ai_cancelled" })
     assert.equal(cancelled.sent.length, 2)
-    const over = fixture(broken, width, { bytes: 500_000 })
+    const over = fixture(broken, fixWeight, { bytes: Math.floor(defaultAssistantLimits.requestKiB * 1024 / 2) })
     assertClarification(await over.run())
     assert.equal(over.sent.length, 2)
     const toolCalls = 8
     const reads = Array.from({ length: toolCalls - 2 }, (_, i) =>
         toolCall("list_datasets", { sourceId, search: target.tableName.slice(0, i + 1) }))
-    const exhausted = fixture(broken, width, { reads, toolCalls })
-    assert.partialDeepStrictEqual((await exhausted.run())[0], { kind: "text", modelText: true, blocked: "validation" })
+    const exhausted = fixture(broken, fixWeight, { reads, toolCalls })
+    assert.partialDeepStrictEqual((await exhausted.run())[0], { kind: "text", modelText: true, blocked: "turn_limit" })
     assert.equal(exhausted.sent.length, 3)
-    assert.equal(JSON.parse(exhausted.sent[2]!).progress.remainingTools, 0)
+    assert.partialDeepStrictEqual(JSON.parse(exhausted.sent[2]!), { purpose: "explain_failure", stopped: "tools" })
 })
 
 test("an invalid patch inside the selected component returns the actual schema error to the planner", async () => {
@@ -260,7 +264,7 @@ test("an invalid patch inside the selected component returns the actual schema e
         instruction: "调整表格", datasourceIds: [sourceId] })
     const trial = fixture(propose({ operations: [
         { type: "component.update", componentId: table.id, changes: { undeclared: marker } },
-    ] }, "operations"), {}, { task, replanAt: 3 })
+    ] }, "operations"), {}, { task, askAt: 3 })
     const [block] = await trial.run()
     assert.equal(block?.kind, "question")
     const issue = JSON.parse(trial.sent[2]!).validation[0]

@@ -42,7 +42,7 @@ async function setup(t: TestContext) {
     }
     const personal = { ...records, id: detail.queryId, sql:"SELECT id, name FROM records WHERE id <= 5 ORDER BY id ASC",fields: ["id", "name"] }
     const document = {
-        version: 2, title: "图表分组与页面筛选", queries: [groups, records, totals, personal, { ...records, id: direct.queryId, inputs: undefined }],
+        version: 3, title: "图表分组与页面筛选", queries: [groups, records, totals, personal, { ...records, id: direct.queryId, inputs: undefined }],
         components: [chart, table, direct, shared, metric, drawer, detail],
     }
     const save = (payload: object) => app.inject({ method: "POST", url: root, headers, payload })

@@ -76,7 +76,7 @@ export default async function runScenario(page, origin) {
     await prompt.fill("查看记录")
     await testPage.getByRole("button", { name: "数据源", exact: true }).click()
     await testPage.getByRole("heading", { name: "数据源", exact: true }).waitFor()
-    await openWorkspaceCreation(testPage)
+    await testPage.goBack()
     assert(await prompt.inputValue() === "查看记录", "Returning must preserve the creation text")
     assert(dialogs.length === 0, "Ordinary text must not trigger native prompts")
     await testPage.getByRole("button", { name: /已选择 1 个数据源，测试记录/ }).click()
@@ -108,7 +108,7 @@ export default async function runScenario(page, origin) {
     await testPage.getByRole("button", { name: "发送" }).click()
     await testPage.getByRole("heading", { name: "记录工作台" }).waitFor()
     await testPage.getByText("Alpha", { exact: true }).waitFor()
-    // The v2 workspace filters by the projected integer ID, without changing any fixed conditions.
+    // The v3 workspace filters by the projected integer ID, without changing any fixed conditions.
     await testPage.getByLabel("搜索内容").fill("2")
     await testPage.getByRole("button", { name: "应用筛选", exact: true }).click()
     await testPage.getByRole("cell", { name: "Alpha", exact: true }).waitFor({ state: "hidden" })

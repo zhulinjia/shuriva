@@ -1,8 +1,7 @@
 import type { ReactNode } from "react"
-import type { DisplayPage } from "./cells/display-page"
+import type { SearchProps } from "./filters/rules"
 import { Button } from "@/components/ui/button"
 import { WorkspaceComponentTitle, WorkspaceQueryActions, WorkspaceQueryDescription } from "../shared/query-content"
-import { fieldLabels, outputFilterOptions } from "../shared/control-values"
 import { ColumnSettings, type TableLayout } from "./columns"
 import { TableSearch } from "./filters"
 import { TableViews } from "./views"
@@ -11,8 +10,7 @@ import type { TableBlockProps, TablePageActions } from "./table-block"
 type HeaderProps = Pick<TableBlockProps, "component" | "query" | "source" | "state" | "commitTable" | "result" | "parent" |
     "parentTitle" | "parentKeyTransformed" | "relatedRows" | "toolbar" | "exportControl"> & {
     layout: TableLayout
-    visible: TableLayout["visible"]
-    decisions: DisplayPage
+    search: SearchProps
     page: TablePageActions
     formTools?: ReactNode
     fullscreen: ReactNode
@@ -20,14 +18,10 @@ type HeaderProps = Pick<TableBlockProps, "component" | "query" | "source" | "sta
 
 export function TableHeaderTools({
     component, query, source, result, state, relatedRows, parent, parentTitle, toolbar, exportControl, commitTable,
-    layout, visible, page, formTools, fullscreen, decisions, parentKeyTransformed,
+    layout, search, page, formTools, fullscreen, parentKeyTransformed,
 }: HeaderProps) {
     const view = state.activeView
     const { fixedCount } = state
-    const searchable = visible.map(c => c.field).filter(field => !result.disabledFields?.filter.includes(field))
-    const hints = outputFilterOptions(query, result.filterOptions)
-    const filterColumns = layout.columns.map(c => ({ ...c, filter: hints.get(c.field),
-        labels: fieldLabels(c.field, result.rows, decisions) }))
     return (
         <div className="@container/table-header flex flex-wrap items-center gap-1.5 border-b px-3 py-2 max-[540px]:px-2">
             <div className="min-w-0 flex-1">
@@ -48,8 +42,7 @@ export function TableHeaderTools({
                         if (view && !views.some((item) => item.name === view.name)) state.selectView()
                         commitTable({ ...component, views: views.length ? views : undefined })
                     })} />
-                {!!searchable.length && <TableSearch key={view?.name ?? ""} fields={searchable} columns={filterColumns}
-                    fixedCount={fixedCount} value={state.options} onChange={state.apply} />}
+                {!!search.fields.length && <TableSearch key={view?.name ?? ""} {...search} />}
                 {formTools}
                 {toolbar?.(page)}
                 {state.options?.sorts && (

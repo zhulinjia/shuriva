@@ -10,7 +10,7 @@ export default async function recordSetup(page, origin) {
     await post("/auth/login", { username: "admin", password: "shuriva" })
     const [db] = await (await page.request.get(origin + "/api/datasources")).json()
     const saved = await post("/workspaces", {
-        version: 2, title: "名单", queries: [{
+        version: 3, title: "名单", queries: [{
             id: "q", datasourceId: db.id, table: "records", fields: ["id", "name", "status"],
             operation: { id: "data.query", version: 2 }, sql: "SELECT id, name, status FROM records ORDER BY id", identity: "id",
         }],

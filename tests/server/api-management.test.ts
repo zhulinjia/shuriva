@@ -3,6 +3,51 @@ import test from "node:test"
 import { apiFixture, operation } from "../fixtures/api-origin.js"
 import { inferStructure, projectResponse } from "../../server/datasources/api/result.js"
 import { discoveredFields } from "../../src/app/community/datasources/api-discovery.js"
+import { apiOperationSchema } from "../../shared/schemas/api-source.js"
+
+test("declared temporal fields validate every projected value and preserve nullable raw strings", () => {
+    const date = { key: "dayValue", type: "string", path: ["dayValue"], format: "date" } as const
+    const config = { ...operation(), fields: [date,
+        { key: "sentAt", type: "string", path: ["sentAt"], format: "datetime", nullable: true }] }
+    const op = apiOperationSchema.parse(config)
+    for (const type of ["number", "integer", "boolean"]) {
+        assert.ok(!apiOperationSchema.safeParse({ ...config, fields: [{ ...date, type }] }).success)
+    }
+    assert.ok(!apiOperationSchema.safeParse({ ...config, inputs: [{ key: "day", type: "string", format: "date" }] }).success)
+    const row = { dayValue: "2024-02-29", sentAt: "2024-02-29T23:45:13.001-03:30" }
+    const items = [row, { ...row, sentAt: null }, { ...row, sentAt: "2024-02-29 23:45:13" }]
+    const fields = ["dayValue", "sentAt"]
+    assert.deepEqual(projectResponse(op, { items }, fields).rows, items)
+    for (const patch of [{ dayValue: null }, { dayValue: "2025-02-29" }, { dayValue: row.sentAt },
+        { sentAt: row.dayValue }, { sentAt: "" }, { sentAt: 1720000000 }, { sentAt: "2024-02-29T25:01:00Z" }]) {
+        assert.throws(() => projectResponse(op, { items: [...items, { ...row, ...patch }] }, fields), { code: "upstream_failure" })
+    }
+    const unrelated = { items: [{ ...row, sentAt: "unrequested" }] }
+    assert.deepEqual(projectResponse(op, unrelated, ["dayValue"]).rows, [{ dayValue: row.dayValue }])
+    const suggestions = inferStructure({ items }, [], true)
+    assert.deepEqual(suggestions.fields.map(f => f.format), ["date", "datetime"])
+    assert.doesNotMatch(JSON.stringify(suggestions), /2024/)
+    const mixed = inferStructure({ items: [...items, { dayValue: "2025-02-29", sentAt: row.dayValue }] }, [], true)
+    assert.ok(mixed.fields.every(f => !f.format))
+    assert.equal(inferStructure({ items }, []).fields.find(f => f.key === "dayValue")?.format, undefined)
+})
+
+test("the API test checks declared dates without reporting the source value", async t => {
+    let value = "private-invalid-value"
+    const { app, headers, source, save } = await apiFixture(t, () => ({ items: [{ sentAt: value }] }))
+    source.operations = [operation({ fields: [{ key: "sentAt", type: "string", path: ["sentAt"], format: "datetime" }] })]
+    const { id } = await save()
+    const check = () => app.inject({ method: "POST", url: "/api/datasources/api/test", headers,
+        payload: { id, source, revision: 1, values: {}, operationId: "directory", confirmed: true } })
+    const invalid = await check()
+    assert.ok(invalid.statusCode >= 400)
+    assert.doesNotMatch(invalid.body, /private-invalid-value/)
+    value = "2024-11-01T13:59:37Z"
+    const valid = await check()
+    assert.equal(valid.statusCode, 200, valid.body)
+    assert.equal(valid.json().fields[0].format, "datetime")
+    assert.ok(!valid.body.includes(value))
+})
 
 test("REST discovery preserves known paths and permissions, skips null samples and blocks ambiguous keys", () => {
     const op = operation({ automatic: true, identity: "id", fields: [

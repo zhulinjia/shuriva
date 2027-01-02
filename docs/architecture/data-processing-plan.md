@@ -32,7 +32,7 @@
 | --- | --- | --- |
 | [列规则](../../shared/schemas/workspace-blocks/table-format.ts)与[条件匹配](../../src/components/workspace-blocks/table/cells/conditions.ts) | 字典按完整值匹配。条件决定样式，包含判断不能限定域名 | 条件、显示结果、样式拆分，避免添加颜色替代改变内容 |
 | [表格单元格](../../src/components/workspace-blocks/table/cells/table-value.tsx)与[复制](../../src/components/workspace-blocks/table/selection/copy-text.ts) | 内容、邮箱链接、提示、折叠与复制有不同分支 | 必须在创建原值链接和提示之前确定最终内容 |
-| [规划](../../server/workspaces/editing/schemas/edit-plan.ts)、[目标检查](../../server/ai/edit-result.ts)与[反馈](../../src/app/community/workspaces/use-workspace-assistant.ts) | `update.columns` 约束可更改区域。前端本地变化即可触发“修改已应用” | 要求验证具体效果，并区分本地预览、版本写入、当前页命中 |
+| [编辑操作](../../server/ai/schemas/owned-operations.ts)、[目标检查](../../server/ai/edit-result.ts)与[反馈](../../src/app/community/workspaces/use-workspace-assistant.ts) | `update.columns` 约束可更改区域。前端本地变化即可触发“修改已应用” | 要求验证具体效果，并区分本地预览、版本写入、当前页命中 |
 | [查询编译](../../server/datasources/query.ts)和[表格参数](../../shared/schemas/table-query.ts) | 服务端分页，单次查询最多 200 行 | 当前页的替换不可被用于声称完成全量筛选或统计 |
 
 ### 同一句话可能有不同结果
@@ -198,7 +198,7 @@ flowchart TB
 
 ### 目标必须能与实际结果比较
 
-为 [edit-plan](../../server/workspaces/editing/schemas/edit-plan.ts) 增加专用意图 `displayRule`，字段为目标组件、输出键、操作方式、条件、预期结果、规则引用和作用范围。首期操作只有添加、明确替换或删除指定规则。新增需完整条件和结果。替换需引用目标和明确的修改项，未改的条件由服务端保留。删除只需目标引用。已存规则按本次授权范围发放短期引用。通用 `update.columns` 不能增删这项属性，`replace` 或新建提案也不能借共用 Schema 绕过检查。
+为 历史编辑计划（已移除） 增加专用意图 `displayRule`，字段为目标组件、输出键、操作方式、条件、预期结果、规则引用和作用范围。首期操作只有添加、明确替换或删除指定规则。新增需完整条件和结果。替换需引用目标和明确的修改项，未改的条件由服务端保留。删除只需目标引用。已存规则按本次授权范围发放短期引用。通用 `update.columns` 不能增删这项属性，`replace` 或新建提案也不能借共用 Schema 绕过检查。
 
 | 步骤 | 谁负责 | 必须满足 |
 | --- | --- | --- |
@@ -237,7 +237,7 @@ flowchart TB
 
 ### 三个需要单独处理的入口
 
-1. **公开工具与内部操作分开。** [模型声明](../../server/ai/provider.ts)和[提案解析](../../server/workspaces/editing/workspace-edit.ts)使用同一份公开操作协议。显式挑选允许字段，覆盖 [query_dataset.columns](../../server/ai/schemas/workspace-tool-input.ts)、`component.add`、`table.columns`、创建和整体替换。公开协议中既没有 `displayPlan` 也没有 `column.display`。后者只存在于内部操作类型，由服务端在核准 `displayRule` 意图后编译。快照合并从服务端基线保留未授权更改的规则，前后差异再次核对。尚无专用意图入口的模型或受限编辑场景只能引导至列设置，不能回退到公开操作代写。
+1. **公开工具与内部操作分开。** [模型声明](../../server/ai/provider.ts)和[提案解析](../../server/workspaces/editing/workspace-edit.ts)使用同一份公开操作协议。显式挑选允许字段，覆盖 [工作台 SQL 提案](../../server/ai/schemas/workspace-tool-input.ts)、`component.add`、`component.update.changes.columns`、创建和整体替换。公开协议中既没有 `displayPlan` 也没有 `column.display`。后者只存在于内部操作类型，由服务端在核准 `displayRule` 意图后编译。快照合并从服务端基线保留未授权更改的规则，前后差异再次核对。尚无专用意图入口的模型或受限编辑场景只能引导至列设置，不能回退到公开操作代写。
 2. **展示规则单独收集变更。** 当前 `changedBindingQueries` 忽略整组 `columns`。在 `validateWorkspaceForSave` 里独立比较新增、修改、删除和所依赖来源变化，按真实依赖补入待验证查询，写事务内复核修订与数据源版本。保留纯列宽等编辑的原有开销。所有写入都按相同规则验证，包括完整文档提交。服务端分配正式 ID，临时 ID 只用于本次新增，不能借重编号改变既有规则。删除、替换均需明确目标。含规则的更新随请求携带受版本保护的操作清单，服务端按当前基线重建规则变化并与目标文档比对，拒绝未声明的差异。保存时统一去重，完全相同返回原版本和无变化状态。
 3. **更新响应丢失时不重复提交。** [现有服务](../../server/workspaces/service.ts)的创建回执不能假定用于普通更新。先禁用重复发送，按工作台重新读取授权文档。若仍是原修订，可用原修订号和同一操作重试，服务端做条件更新。若是下一修订且规范化后的整个预期文档一致，提示目标状态已存在，不据此断言谁完成了写入。其余情况要求对比差异，在新版本重新授权，禁止自动覆盖。
 

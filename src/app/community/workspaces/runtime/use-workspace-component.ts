@@ -1,9 +1,12 @@
-import { createElement, useEffect, useSyncExternalStore } from "react"
+import { createElement, useContext, useEffect, useState, useSyncExternalStore } from "react"
+import { containingSubview } from "@shared/workspace-subviews"
 import { observeServerCalendar, serverCalendar } from "@/services/api/server-calendar"
 import { followsCalendar } from "./workspace-filter-state"
 import { readFailure } from "./read-guidance"
 import { chartFrame } from "@/components/workspace-blocks/chart/derived"
-import { TransformControl } from "./transforms/control"
+import { TransformControl, type TransformControlProps } from "./transforms/control"
+import { TransformHost } from "./transforms/host"
+import { targetFields } from "./transforms/trial"
 import { useRuntimeGeneration, useTransformDisplay } from "./transforms/use-display"
 import { useBlockStatus } from "@/components/workspace-blocks/shared/block-status"
 import type { BlockResult } from "@/components/workspace-blocks/shared/types"
@@ -48,10 +51,11 @@ function localBindingFailure(error: unknown) {
 }
 
 export function inspectionReader(client: QueryClient, context: QueryContext, componentId: string,
-    params: WorkspaceRuntimeParams, mode: "rows" | "page" | "total") {
+    params: WorkspaceRuntimeParams, mode: "rows" | "page" | "total", anchor?: number) {
     const generation = browserSession.generation
+    const inspectionParams = params.chart && anchor !== undefined ? { ...params, chart: { ...params.chart, anchor } } : params
     return async (signal: AbortSignal) => {
-        try { return await readQueryDetails(context, componentId, params, mode, signal) }
+        try { return await readQueryDetails(context, componentId, inspectionParams, mode, signal) }
         catch (error) {
             // Another device may revoke access without sending a local source notification.
             if (!signal.aborted && generation === browserSession.generation && scopeRejected(error) && !localBindingFailure(error)) {
@@ -119,6 +123,23 @@ function useComponentRows(
     return { params, scripted, epoch, active, result, query, dayRevision, today: clock?.today }
 }
 
+// Both the toolbar and column shortcuts open the same editor for the current read.
+export function useTransformControl(props: TransformControlProps) {
+    const { context, componentId, display } = props
+    const host = useContext(TransformHost)
+    const [field, setField] = useState<string>()
+    const component = context.document.components.find(item => item.id === componentId)
+    const fields = component?.type === "table" && context.scope.kind !== "version" && host &&
+        (host.enabled || display) && !containingSubview(context.document, component) ? targetFields({ context, component }) : []
+    const selected = field && fields.includes(field) ? field : undefined
+    if (field && !selected) setField(undefined)
+    return {
+        columnScripts: host && fields.length && (!host.locked || display)
+            ? { componentId, fields, enabled: host.enabled, open: setField } : undefined,
+        transformControl: createElement(TransformControl, { ...props, field: selected, clearField: () => setField(undefined) }),
+    }
+}
+
 export function useWorkspaceComponent(
     context: QueryContext,
     componentId: string,
@@ -132,7 +153,7 @@ export function useWorkspaceComponent(
     const fresh = active && result.isSuccess && result.fetchStatus === "idle"
     const display = useTransformDisplay(context, componentId, epoch, fresh ? result.data.rows : undefined,
         fresh ? result.data.transformRead : undefined, fresh ? result.data.frame : undefined)
-    const transformControl = createElement(TransformControl, {
+    const control = useTransformControl({
         context, componentId, params, ready: fresh, display, updatedAt: result.dataUpdatedAt,
         refresh: async () => {
             const response = await result.refetch()
@@ -148,21 +169,20 @@ export function useWorkspaceComponent(
         : result.isPending || (result.isFetching && !result.isFetchedAfterMount) ? "loading"
         : result.isError ? "error" : "ready"
     const calendar = scope.kind !== "version" && result.data && "calendar" in result.data ? result.data.calendar : undefined
-    const inspectionParams = params.chart && calendar?.anchor !== undefined
-        ? { ...params, chart: { ...params.chart, anchor: calendar.anchor } } : params
     return {
         status,
         inspection: enabled && scope.kind !== "version" ? {
             query, sourceName: context.sourceName,
-            read: inspectionReader(client, context, componentId, inspectionParams, pageInfo ? "page" : "rows"),
+            read: inspectionReader(client, context, componentId, params, pageInfo ? "page" : "rows", calendar?.anchor),
         } : undefined,
         transforms: display?.fields,
         transformScope: scripted ? epoch : undefined,
-        transformControl,
+        ...control,
         rows: status === "ready" ? result.data?.rows ?? [] : [],
         dayRevision, today, calendar,
         grain: result.data && "grain" in result.data ? result.data.grain : undefined,
         defaultHidden: result.data?.defaultHidden,
+        defaultSorts: result.data && "defaultSorts" in result.data ? result.data.defaultSorts : undefined,
         filterOptions: result.data && "filterOptions" in result.data ? result.data.filterOptions : undefined,
         disabledFields: result.data?.disabledFields,
         history: scope.kind === "version",

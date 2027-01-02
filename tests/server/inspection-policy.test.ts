@@ -23,7 +23,7 @@ const field = fields[0]!
 const target = { id, table, field, engine, metadataRevision: 0 }
 const sql = "SELECT " + fields.join(", ") + " FROM items"
 const document = workspaceDocumentSchema.parse({
-    version: 2, title: "分类", queries: [nativeQuery(id, sql, table, fields)],
+    version: 3, title: "分类", queries: [nativeQuery(id, sql, table, fields)],
     components: [{ id: "one", title: "甲", type: "table", queryId: "q" }],
 })
 const entries = (n: number) => Array.from({ length: n }, (_, i) => ({ value: "private_" + i, label: "条目" + i }))
@@ -94,8 +94,8 @@ test("compact and detailed discovery leave authorized dictionaries inactive with
                 assert.doesNotMatch(JSON.stringify(context), /private_|条目0/)
                 if (++decisions === 1) return toolCall("describe_dataset", { sourceId: id, tableName: table, compact })
                 assert.equal(decisions, 2)
-                return toolCall("propose_workspace", { mode: "create", candidate: {
-                    version: 2, title: "复用", queries: [{ id: "q", datasourceId: id, sql }], components: document.components,
+                return toolCall("propose_workspace", { create: {
+                    title: "复用", queries: [{ id: "q", datasourceId: id, sql }], components: document.components,
                 } })
             },
         }))
@@ -361,8 +361,8 @@ for (const n of [8, 50, 51]) test(`C03/C04/C10/C15 planner follows actual retry 
             if (n === 51) assert.partialDeepStrictEqual(data, { status: "too_many_values", valueLimit: 50, valuesReturned: false })
             else if (n === 8) assert.partialDeepStrictEqual(data, { status: "palette_limit", colorLimit: 7, mapped: true })
             else assert.partialDeepStrictEqual(data, { status: "success", valueCount: 50, mapped: true })
-            return toolCall("propose_workspace", { mode: "create", candidate: {
-                version: 2, title: "类别", queries: [{ id: "q", datasourceId: id, sql }],
+            return toolCall("propose_workspace", { create: {
+                title: "类别", queries: [{ id: "q", datasourceId: id, sql }],
                 components: document.components,
             } })
         },

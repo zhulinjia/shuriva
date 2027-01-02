@@ -66,7 +66,7 @@ async function setup(t: TestContext) {
         app.inject({ method: "POST", url, payload, headers: { ...headers, ...extra } })
     const query = daily(datasourceId)
     const document = {
-        version: 2, title: "订单", queries: [query],
+        version: 3, title: "订单", queries: [query],
         components: [chart, { id: "list", type: "table", title: "订单表", queryId: query.id }],
     }
     const initialDocument = {
@@ -120,7 +120,7 @@ test("SQLite recomputes chart groups over the filtered source rows before HAVING
         row("2026-01-01 00:00:00", 1, 20), row("2026-01-01 22:00:00", 1, 40), row("2026-01-01 23:00:00", 1, 30),
     ], hasMore: false })
     assert.deepEqual((await post(url + "/query", { ...request, componentId: "list" })).json(),
-        { ...dailyPage, filterOptions: [{ field: "period", date: true }] })
+        { ...dailyPage, filterOptions: [{ field: "period", date: true }], defaultSorts: [{ field: "period", direction: "asc" }] })
     assert.deepEqual((await post(url + "/query", request, { "x-shuriva-page-info": "0" })).json(), { rows: original.rows })
     const historical = await post(url + "/versions/query", {
         ...request, targetRevision: 0, params: { chart: { ...range, unit: "quarter" } },

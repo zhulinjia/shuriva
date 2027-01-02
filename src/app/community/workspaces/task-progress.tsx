@@ -1,11 +1,11 @@
-import { Check, CircleHelp, Lightbulb, ListChecks } from "lucide-react"
-import { isActiveTask, type TaskProgress } from "@shared/schemas/task-progress"
+import { CircleHelp, Lightbulb, ListChecks } from "lucide-react"
+import { isActiveTask, requiresDraftReview, type TaskProgress } from "@shared/schemas/task-progress"
 import { Button } from "@/components/ui/button"
 
 type Item = TaskProgress["items"][number]
 
 const labels = {
-    pending: "待处理", in_progress: "待继续", completed: "已完成", needs_input: "待补充",
+    pending: "待处理", in_progress: "待继续", needs_input: "待补充",
     blocked: "暂未实现", alternative: "可替代", skipped: "已跳过", paused: "已暂停", cancelled: "已取消",
 }
 
@@ -22,38 +22,24 @@ function TaskActions({ position, item, fill }: { position: number; item: Item; f
     </div>
 }
 
-export function TaskSummary({ progress, onFill, reviewing, onResume }: {
-    progress?: TaskProgress; onFill?: (text: string) => void; reviewing?: boolean
+export function TaskSummary({ progress, onFill, onResume }: {
+    progress?: TaskProgress; onFill?: (text: string) => void
     onResume?: (id: string) => void
 }) {
-    if (!progress) return null
+    if (!progress || !requiresDraftReview(progress)) return null
     const fill = progress.privateContext ? undefined : onFill
     const { items, interrupted } = progress
-    const closed = items.filter(item => !isActiveTask(item) && item.status !== "paused")
-    const skipped = closed.filter(item => item.status === "skipped").length
-    const cancelled = closed.filter(item => item.status === "cancelled").length
     const remaining = items.filter(isActiveTask).length
     return <section aria-label="需求进度" className="grid min-w-0 gap-2 text-label leading-relaxed whitespace-normal wrap-anywhere">
         <div className="flex flex-wrap items-center gap-x-1.5 font-medium">
             <ListChecks aria-hidden className="size-4 text-primary" />
-            <span>{reviewing ? "方案包含" : "已完成"} {closed.length - skipped - cancelled} 项</span>
-            {!!remaining && <span className="text-warning">· 待处理 {remaining} 项</span>}
-            {!!skipped && <span className="text-muted-foreground">· 已跳过 {skipped} 项</span>}
-            {!!cancelled && <span className="text-muted-foreground">· 已取消 {cancelled} 项</span>}
+            <span>{remaining ? `待处理 ${remaining} 项` : "任务记录"}</span>
         </div>
-        {interrupted && <p className="text-warning">本轮提前结束，请核对当前结果后继续。</p>}
-        {!!closed.length && <details className="text-muted-foreground">
-            <summary className="cursor-pointer text-caption">{reviewing ? "查看方案范围" : skipped || cancelled ? "查看已处理的需求" : "查看已完成的需求"}</summary>
-            <ul className="mt-1 space-y-1">
-                {closed.map(item => <li key={item.id} className="flex items-start gap-1.5">
-                    {item.status === "completed" ? <Check aria-hidden className="mt-1 size-3.5 shrink-0 text-success" /> :
-                        <span className="shrink-0">{labels[item.status]}</span>}
-                    {item.requirement}
-                </li>)}
-            </ul>
-        </details>}
+        {interrupted && <p className="text-warning">本轮处理中断，请检查当前结果。</p>}
         {items.map((item, index) => {
-            if (!isActiveTask(item) && item.status !== "paused") return null
+            if (item.status === "cancelled" || item.status === "skipped") return (
+                <p key={item.id} className="text-muted-foreground">{index + 1}. {item.requirement} · {labels[item.status]}</p>
+            )
             const Icon = item.status === "alternative" ? Lightbulb : CircleHelp
             return <div key={item.id} className="grid min-w-0 gap-1.5 border-t pt-2">
                 <div className="flex items-start gap-1.5 font-medium">

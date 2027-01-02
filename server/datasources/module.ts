@@ -22,7 +22,7 @@ export function createDatasourceModule(storage: Storage, references: WorkspaceRe
     const store = new ApiStore(storage, metadata)
     const transport = new ApiTransport()
     const api = new ApiService(store, transport)
-    const apiWriter = createApiWriter(store, transport, storage)
+    const apiWriter = createApiWriter(store, transport, storage, id => api.pages.prune(() => true, id))
     const access = new SourceAccess(storage)
     const sources = new DatasourceService(catalog, metadata, snapshots, access, references, api, new SourceDictionaries(storage))
     const fileImports = new FileImportService(catalog, metadata, snapshots)

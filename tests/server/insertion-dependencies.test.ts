@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
+import { layoutNodes, layoutRoot } from "../../shared/workspace-layout.js"
 import { prepareWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { mergeInsertion } from "../../server/workspaces/editing/insertion.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
@@ -23,14 +24,16 @@ const detail = {
 }
 const control = { id: "state", field: "state", label: "状态", operator: "eq", valueType: "text" }
 const page = { ...control, id: "region", label: "地区" }
-const panel = { id: "review", title: "核对订单", mode: "drawer", tab: "当前" }
+const panel = { type: "panel", id: "review", title: "核对订单", mode: "drawer" }
+const leaf = (componentId: string, tab?: string) => ({ type: "component", componentId, ...(tab ? { tab } : {}) })
+const layout = (...children: object[]) => ({ type: "container", direction: "vertical", id: "root", children })
 const count = {
     id: "count", type: "count", title: "订单数量", queryId: query.id,
     pageFilters: [page], kpi: { target: 25 },
 }
 const metric = { id: "metric", type: "metric", title: "订单编号", field: "id", queryId: query.id, kpi: { target: 15 } }
-const document = (components: object[]) => workspaceDocumentSchema.parse({
-    version: 2, title: "订单", queries: [query], components,
+const document = (components: object[], tree?: object) => workspaceDocumentSchema.parse({
+    version: 3, title: "订单", queries: [query], components, ...(tree && { layout: tree }),
 })
 const add = (component: object) => ({ type: "component.add", component })
 const addQuery = { type: "query.add", query }
@@ -46,7 +49,7 @@ test("self-contained start and end insertions remap row details even when all sa
             assert.ok(matchesEdit(edit.insertion.base, edit.document, edit.target))
             const copy = structuredClone(edit.document)
             const merged = mergeInsertion(original, edit.document, edit.insertion.placement)
-            assert.equal(merged?.version, 2)
+            assert.equal(merged?.version, 3)
             const rows = merged.components.slice(placement === "start" ? 0 : 2, placement === "start" ? 2 : 4)
             const [parent, drawer] = rows
             assert.ok(parent?.type === "table" && drawer?.type === "detail")
@@ -65,25 +68,25 @@ test("self-contained start and end insertions remap row details even when all sa
 })
 
 test("inserted panels, shared page filters and KPI settings stay local without changing unrelated IDs", () => {
-    const first = { ...table, panel, controls: [control], pageFilters: [page] }
-    const second = { ...table, id: "archive", panel: { ...panel, tab: "历史" }, pageFilters: [{ ...page, field: "name" }] }
-    const batch = document([first, second, count, metric])
+    const first = { ...table, controls: [control], pageFilters: [page] }
+    const second = { ...table, id: "archive", pageFilters: [{ ...page, field: "name" }] }
+    const batch = document([first, second, count, metric], layout({
+        ...panel, children: [leaf(first.id, "当前"), leaf(second.id, "历史")],
+    }, leaf(count.id), leaf(metric.id)))
     for (const collides of [false, true]) {
-        const original = collides ? document([{
-            ...first, panel: { ...panel, title: "已有抽屉" }, pageFilters: [{ ...page, label: "已有筛选" }],
-        }]) : document([{ ...table, id: "other" }])
+        const original = collides ? document([{ ...first, pageFilters: [{ ...page, label: "已有筛选" }] }],
+            layout({ ...panel, title: "已有抽屉", children: [leaf(first.id, "当前")] })) : document([{ ...table, id: "other" }])
         const merged = mergeInsertion(original, batch, "end")
-        assert.equal(merged?.version, 2)
+        assert.equal(merged?.version, 3)
         const [saved, list, archive, total, indicator] = merged.components
         assert.deepEqual(saved, original.components[0])
         assert.ok(list?.type === "table" && archive?.type === "table" && total?.type === "count" && indicator?.type === "metric")
-        const panelId = list.panel?.id
+        const added = layoutNodes(layoutRoot(merged)).find(n => n.type === "panel" && n.title === panel.title)
         const filterId = list.pageFilters?.[0]?.id
-        assert.ok(panelId && filterId)
-        assert.equal(panelId !== panel.id, collides)
+        assert.ok(added?.type === "panel" && filterId)
+        assert.equal(added.id !== panel.id, collides)
         assert.equal(filterId !== page.id, collides)
-        assert.equal(archive.panel?.id, panelId)
-        assert.equal(archive.panel?.tab, "历史")
+        assert.deepEqual(added.children, [leaf(list.id, "当前"), leaf(archive.id, "历史")])
         assert.deepEqual(archive.pageFilters, [{ ...page, id: filterId, field: "name" }])
         assert.deepEqual(total.kpi, count.kpi)
         assert.deepEqual(indicator.kpi, metric.kpi)
@@ -94,10 +97,15 @@ test("inserted panels, shared page filters and KPI settings stay local without c
 
 test("external references cannot capture existing tables or queries even when the union would validate", () => {
     const original = workspaceDocumentSchema.parse({
-        version: 2, title: "原工作台", queries: [{ ...query, id: "outsideQuery" }],
-        components: [{ ...table, id: "outside", queryId: "outsideQuery", controls: [control], panel: { ...panel, id: "outsidePanel" } }],
+        version: 3, title: "原工作台", queries: [{ ...query, id: "outsideQuery" }],
+        components: [{ ...table, id: "outside", queryId: "outsideQuery", controls: [control] }],
+        layout: layout({ ...panel, id: "outsidePanel", children: [leaf("outside")] }),
     })
-    const local = document([{ ...table, controls: [control], panel }, detail, count, metric])
+    const local = document([{ ...table, controls: [control] }, detail, count, metric],
+        layout({ ...panel, children: [leaf(table.id)] }, leaf(count.id), leaf(metric.id)))
+    const external = structuredClone(local)
+    external.layout!.children.push({ type: "component", componentId: "outside" })
+    assert.equal(mergeInsertion(original, external, "end"), undefined)
     for (const target of ["detail", "count", "metric", "table"]) {
         const malicious = structuredClone(local)
         const item = malicious.components.find(component => component.type === target)!
@@ -120,10 +128,10 @@ test("inserting a chart with a sibling table keeps its row drawer private to the
     const chart = { id: "chart", title: "按状态统计", type: "chart", queryId: grouped.id,
         chartType: "bar", xField: "state", yField: "n" }
     const batch = workspaceDocumentSchema.parse({
-        version: 2, title: "统计与列表", queries: [query, grouped], components: [chart, table, detail],
+        version: 3, title: "统计与列表", queries: [query, grouped], components: [chart, table, detail],
     })
     const merged = mergeInsertion(batch, batch, "start")
-    assert.equal(merged?.version, 2)
+    assert.equal(merged?.version, 3)
     const [added, list, drawer] = merged.components
     assert.ok(added?.type === "chart" && list?.type === "table" && drawer?.type === "detail")
     assert.notEqual(list.id, table.id)
@@ -134,9 +142,11 @@ test("inserting a chart with a sibling table keeps its row drawer private to the
         { ...count, filtersFrom: { tableId: table.id, controlIds: [control.id] } },
         { ...metric, kpi: { target: 15, openPanel: panel.id } },
     ]) {
-        const components: object[] = [retired, { ...table, controls: [control], panel }]
+        const components: object[] = [retired, { ...table, controls: [control] }]
         if (retired.type !== "chart") components.push(chart)
-        assert.equal(workspaceDocumentSchema.safeParse({ ...batch, components }).success, false)
+        const leaves = [leaf(chart.id), { ...panel, children: [leaf(table.id)] }]
+        if (retired.type !== "chart") leaves.push(leaf(retired.id))
+        assert.equal(workspaceDocumentSchema.safeParse({ ...batch, components, layout: layout(...leaves) }).success, false)
     }
 })
 

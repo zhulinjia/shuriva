@@ -1,10 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { preflightEdit } from "../../server/workspaces/editing/edit-preflight.js"
 import { matchesEdit } from "../../server/workspaces/editing/operations.js"
-import { compilePresentation } from "../../server/workspaces/editing/presentation-plan.js"
-import { editPlanSchema } from "../../server/workspaces/editing/schemas/edit-plan.js"
 import { reviewWorkspaceEdit } from "../../server/workspaces/editing/workspace-edit.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { manageComponent } from "../../src/app/community/workspaces/component-management.js"
@@ -34,7 +31,7 @@ const tickets = {
     form: { keyField: "id", fields: [{ field: "agent" }], operations: ["update"], updateEntry: "row" },
 }
 const current = workspaceDocumentSchema.parse({
-    version: 2, title: "订单与工单",
+    version: 3, title: "订单与工单",
     queries: [nativeQuery(randomUUID(), "SELECT " + orderFields.join(", ") + " FROM orders", "orders", orderFields,
         { id: "orders", identity: "id" }),
         nativeQuery(randomUUID(), "SELECT " + ticketFields.join(", ") + " FROM tickets", "tickets", ticketFields,
@@ -70,13 +67,11 @@ test("order cards edit only the specified role, position or group", () => {
 test("a local record edit composes with titles without exposing private layout or borrowing across sources", () => {
     const edit = { kind: "remove", field: "amount" }
     const title = "新版"
-    const rename = { kind: "rename", targetId: "orders", title }
-    const plan = editPlanSchema.parse({ actions: [{ kind: "recordEdit", targetId: "orders", edit }, rename] })
-    assert.equal(preflightEdit(current, plan), undefined)
-    const compiled = compilePresentation(current, plan)
-    assert.ok(compiled?.kind === "call")
+    const rename = { type: "component.update", componentId: "orders", changes: { title } }
+    const compiled = [operation(edit), rename]
+    assert.ok("issue" in reviewWorkspaceEdit(current, { operations: [rename, operation(borrow, "tickets")] }))
     assert.doesNotMatch(JSON.stringify(compiled), /私有|不可复制/)
-    for (const operations of [compiled.args.candidate.operations, [operation(edit, "orders", { title })]]) {
+    for (const operations of [compiled, [operation(edit, "orders", { title })]]) {
         const result = reviewWorkspaceEdit(current, { operations })
         assert.ok("document" in result && matchesEdit(current, result.document, result.target))
         assert.deepEqual(result.document.components, [{ ...orders, title, recordView: { ...view, emphasis: ["days"] } }, tickets])
@@ -95,8 +90,6 @@ test("a local record edit composes with titles without exposing private layout o
     const stale = reviewWorkspaceEdit(grouped, { operations: [remove, operation({ kind: "section", titleRef: 1, columns: 2 })] })
     assert.ok("issue" in stale)
     assert.equal(stale.issue.path.at(-1), "titleRef")
-    const protectedPlan = editPlanSchema.parse({ actions: [rename, { kind: "recordEdit", targetId: "tickets", edit: borrow }] })
-    assert.equal(preflightEdit(current, protectedPlan)?.kind, "question")
 })
 
 test("invalid local edits and conflicting or borrowed changes are atomic", () => {

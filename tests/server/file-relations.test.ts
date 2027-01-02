@@ -16,7 +16,7 @@ import { buildAiMetadata } from "../../server/datasources/ai-metadata.js"
 import { assertFileRelations, previewFileRelation } from "../../server/datasources/files/relations.js"
 import { fileDatasourcePath } from "../../server/datasources/files/snapshot.js"
 import { validateWorkspaceBindings } from "../../server/workspaces/runtime-validation.js"
-import { assertClarification, assistantInput, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, turnOptions, unavailableExplanation, proposalDocument } from "../fixtures/assistant-input.js"
 import { createFixture, tablePreview, WRITE_HEADERS } from "./fixture.js"
 
 const relation = {
@@ -33,6 +33,21 @@ function fill(db: Database.Database) {
     for (const values of orders) order.run(...values)
     db.exec("INSERT INTO customers VALUES ('001','Ada'), ('002',NULL)")
 }
+
+test("file date keys match the same type while numeric keys still support integers and reals", () => {
+    const db = new Database(":memory:")
+    try {
+        db.exec("CREATE TABLE orders (code DATE, n INTEGER); CREATE TABLE customers (n DATE, stamp DATETIME, x REAL)")
+        db.exec("INSERT INTO orders VALUES ('2024-03-01', 1); INSERT INTO customers VALUES ('2024-03-01', '2024-03-01 00:00', 1)")
+        const check = (from: string, to: string) => previewFileRelation(db, { ...relation, mappings: [{ from, to }] })
+        assert.equal(check("code", "n").matchedRows, 1)
+        assert.equal(check("n", "x").matchedRows, 1)
+        assert.throws(() => check("code", "stamp"), /类型不一致/)
+        assert.throws(() => check("n", "n"), /类型不一致/)
+    } finally {
+        db.close()
+    }
+})
 
 test("file relations report composite key coverage, duplicates and missing targets without multiplying counts", () => {
     const db = new Database(":memory:")
@@ -107,7 +122,7 @@ test("only confirmed same-source file relationships execute and remain valid acr
     assert.equal(rows.reduce((sum: number, row: {amount: number}) => sum + row.amount, 0), 40)
     assert.deepEqual((await run({ ...query, sql: sql + " WHERE c.name = :wanted", parameters: { wanted: "Ada" } })).json().rows, [rows[0]])
     assert.deepEqual((await run({ ...query, sql: sql + " ORDER BY customer DESC", limit: 1 })).json().rows, [rows[0]])
-    const document = workspaceDocumentSchema.parse({ version: 2, title: "Files", description: "", queries: [query], components: [
+    const document = workspaceDocumentSchema.parse({ version: 3, title: "Files", description: "", queries: [query], components: [
         { id: "table", type: "table", title: "订单", queryId: query.id }, { id: "count", type: "count", title: "总数", queryId: query.id },
     ] })
     const workspace = await app.inject({ method: "POST", url: "/api/workspaces", headers, payload: document })
@@ -141,7 +156,11 @@ test("only confirmed same-source file relationships execute and remain valid acr
             return snapshot
         },
     }, () => ({
-        async request(context) {
+        async request(context, options) {
+            if (options.finishMode === "explanation") {
+                assert.doesNotMatch(JSON.stringify(context), /amount|Ada/)
+                return unavailableExplanation(context, options)
+            }
             const { submitted, ...visible } = JSON.parse(JSON.stringify(context)) as Record<string, unknown>
             const { results } = context as { results: unknown[] }
             if (submitted !== undefined) {
@@ -155,8 +174,7 @@ test("only confirmed same-source file relationships execute and remain valid acr
                 args: { sourceId: id, tableName: results.length ? "customers" : "orders" } }
             if (results.length === 2) return { kind: "call", tool: "list_workspace_capabilities", args: { category: "component" } }
             assert.equal(results.length, 3)
-            return { kind: "call", tool: "propose_workspace", args: { mode: "create",
-                candidate: { ...document, queries: [deniedQuery] } } }
+            return { kind: "call", tool: "propose_workspace", args: { create: proposalDocument({ ...document, queries: [deniedQuery] }) } }
         },
     }))
     const blocked = assertClarification(await restricted.turn(assistantInput({ datasourceIds: [id], instruction: "展示客户名称" }), turnOptions))
@@ -168,7 +186,7 @@ test("only confirmed same-source file relationships execute and remain valid acr
             { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "orders" } },
             { kind: "call", tool: "describe_dataset", args: { sourceId: id, tableName: "customers" } },
             { kind: "call", tool: "list_workspace_capabilities", args: { category: "component" } },
-            { kind: "call", tool: "propose_workspace", args: { mode: "create", candidate: { ...document, queries: [{ id: query.id, datasourceId: id, sql: query.sql }] } } },
+            { kind: "call", tool: "propose_workspace", args: { create: proposalDocument({ ...document, queries: [{ id: query.id, datasourceId: id, sql: query.sql }] }) } },
         ]
         let calls = 0
         const assistant = new WorkspaceAssistant(sources, () => ({

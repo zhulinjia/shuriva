@@ -17,7 +17,7 @@ test("preview requires component context and rejects retired fixed filters just 
     const { app, createSqliteFile, createSource, login } = await createFixture(t)
     const cookie = await login()
     const id = await createSource(cookie, "Orders", createSqliteFile("open", ["one"]))
-    const document = { ...documentFor(id), version: 2 }
+    const document = { ...documentFor(id), version: 3 }
     const query = document.queries[0]!
     query.filters.push({ field: "id", operator: "eq", value: "abc" })
     const post = (url: string, payload: object) => app.inject({ method: "POST", url, headers: { ...WRITE_HEADERS, cookie }, payload })
@@ -41,7 +41,7 @@ test("retired metric references cannot silently become unfiltered SQL in preview
     const path = createSqliteFile("open", ["one", "two"])
     const datasourceId = await createSource(cookie, "Orders", path)
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "订单",
+        version: 3, title: "订单",
         queries: [{ id: "q", datasourceId, operation: { id: "data.query", version: 2 }, table: "records",
             sql: "SELECT COUNT(id) AS total FROM records", fields: ["total"] }],
         components: [{ type: "metric", id: "card", title: "订单数", queryId: "q", field: "total" }],
@@ -137,7 +137,7 @@ test("a caption edit survives an unrelated outage but a changed offline binding 
     const first = await createSource(cookie, "A", createSqliteFile("open", ["one"]))
     const second = await createSource(cookie, "B", secondPath)
     const original = workspaceDocumentSchema.parse({
-        version: 2,
+        version: 3,
         title: "Counts",
         queries: [first, second].map((datasourceId, index) => ({
             id: String(index),
@@ -203,7 +203,7 @@ test("a caption edit survives an unrelated outage but a changed offline binding 
 
 test("a title-only model edit cannot silently change query semantics", async () => {
     const id = randomUUID()
-    const current = workspaceDocumentSchema.parse({ ...documentFor(id), version: 2 })
+    const current = workspaceDocumentSchema.parse({ ...documentFor(id), version: 3 })
     const result = { ...structuredClone(current), title: "订单概览" }
     const sources = {
         getPublic: () => ({ id, name: "Orders", engine: "sqlite" as const }),

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
-import { queryDatasetInputSchema, sqlReadInputSchema } from "../../server/ai/schemas/workspace-tool-input.js"
+import { sqlReadInputSchema } from "../../server/ai/schemas/workspace-tool-input.js"
 import { assertDraft, readProposal, scriptedReads, toolCall } from "../fixtures/assistant-input.js"
 
 const id = randomUUID()
@@ -11,11 +11,11 @@ const list = { id:"list",type:"table",queryId:"q",title:"记录" }
 const sql = "SELECT id, amount FROM events ORDER BY id"
 const read = (statement = sql, options = {}) => readProposal(id, statement, [list], options)
 
-test("only API projections accept the dataset tool contract", async () => {
+test("retired dataset projections are rejected, including projections with SQL", async () => {
     const api = { sourceId:id, tableName:"events", fields:["id"], mode:"rows" }
-    assert.ok(queryDatasetInputSchema.safeParse(api).success)
+    assert.equal(sqlReadInputSchema.safeParse(api).success, false)
     for (const extension of [{ mode:"count" }, { aggregates:[] }, { groupBy:["state"] }, { timeBucket:{} }, { lookup:{} }, { filters:[] }, { sql }]) {
-        assert.equal(queryDatasetInputSchema.safeParse({ ...api, ...extension }).success,false)
+        assert.equal(sqlReadInputSchema.safeParse({ ...api, ...extension }).success,false)
     }
     const run = scriptedReads(id,[inspect,toolCall("query_dataset",api)])
     assert.ok(!(await run.run()).some(b=> b.kind === "draft"))
@@ -72,7 +72,7 @@ test("standalone query parameters are preserved and preflighted without automati
 })
 
 test("a failed projection can be replanned without spending another catalog call", async () => {
-    const task = scriptedReads(id,[inspect,read("SELECT unknown_key FROM events"),toolCall("replan",{}),read()])
+    const task = scriptedReads(id,[inspect,read("SELECT unknown_key FROM events"),read()])
     const result = assertDraft(await task.run())
     assert.equal(result.queries[0]?.sql,sql)
     assert.equal(task.prepared.length,1)

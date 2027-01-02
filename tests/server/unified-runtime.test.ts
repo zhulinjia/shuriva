@@ -58,7 +58,7 @@ async function setup(t: TestContext) {
         inputs: ["customer"], annotations: { dimensions: ["day"], measures: [{ fn: "sum", field: "amount", as: "total" }] },
         sql: "SELECT DATE(placed) AS day, SUM(amount) AS total FROM orders GROUP BY DATE(placed) HAVING SUM(amount) >= :minimum ORDER BY day", parameters: { minimum: 10 },
     }
-    const draft = (query: object, components: object[] = [table]) => ({ version: 2, title: "订单", queries: [query], components })
+    const draft = (query: object, components: object[] = [table]) => ({ version: 3, title: "订单", queries: [query], components })
     return { app, storage, headers, cookie, createSource, path, base, daily, post, preview, save, scope, draft }
 }
 
@@ -71,13 +71,14 @@ test("one daily aggregation powers the chart, paged table and filtered group cou
     const first = await preview(document)
     assert.equal(first.statusCode, 200, first.body)
     const filterOptions = [{ field: "day", date: true }]
+    const defaultSorts = [{ field: "day", direction: "asc" }]
     const dailyRows = { rows: [{ day: "2026-01-01", total: 18 }], hasMore: true }
-    assert.deepEqual(first.json(), { ...dailyRows, filterOptions })
+    assert.deepEqual(first.json(), { ...dailyRows, filterOptions, defaultSorts })
     assert.deepEqual((await preview(document, chart.id)).json(), dailyRows)
     assert.deepEqual((await preview(document, count.id)).json().rows, [{ count: 2 }])
     assert.deepEqual((await preview(document, count.id, { controls: { buyer: 1 } })).json().rows, [{ count: 1 }])
     const next = await preview(document, table.id, { offset: 1 })
-    assert.deepEqual(next.json(), { rows: [{ day: "2026-01-02", total: 30 }], hasMore: false, filterOptions })
+    assert.deepEqual(next.json(), { rows: [{ day: "2026-01-02", total: 30 }], hasMore: false, filterOptions, defaultSorts })
     const saved = await save(document)
     assert.equal(saved.statusCode, 201, saved.body)
     const { id, revision } = saved.json()
@@ -90,7 +91,7 @@ test("one daily aggregation powers the chart, paged table and filtered group cou
     assert.deepEqual((await run(table.id, { orderBy: { field: "total", direction: "desc" } })).json().rows, next.json().rows)
     assert.deepEqual((await run(chart.id)).json().rows, first.json().rows)
     assert.deepEqual((await run(count.id)).json().rows, [{ count: 2 }])
-    assert.deepEqual((await run(table.id, { controls: { buyer: 999 } })).json(), { rows: [], hasMore: false, filterOptions })
+    assert.deepEqual((await run(table.id, { controls: { buyer: 999 } })).json(), { rows: [], hasMore: false, filterOptions, defaultSorts })
     assert.equal((await run(chart.id, { offset: 1 })).statusCode, 400)
     assert.equal((await run(table.id, { orderBy: { field: "amount", direction: "desc" } })).statusCode, 400)
     const changed = new Database(path)
@@ -103,7 +104,7 @@ test("one daily aggregation powers the chart, paged table and filtered group cou
     assert.equal((await run(count.id)).statusCode, 400)
 })
 
-test("v2 preview, paging and save recheck hidden fields and both endpoints of source-specific relations", async (t) => {
+test("v3 preview, paging and save recheck hidden fields and both endpoints of source-specific relations", async (t) => {
     const { app, headers, path, base, draft, preview, save, post, createSource, cookie, scope } = await setup(t)
     const other = await createSource(cookie, "另一个来源", path)
     const source = await app.inject({ headers, url: `/api/datasources/${base.datasourceId}/schema` })
@@ -122,7 +123,7 @@ test("v2 preview, paging and save recheck hidden fields and both endpoints of so
     assert.deepEqual(sorted.json().rows, [{ id: 2, area: "East" }])
     const query = { ...base, fields: ["area"], sql: "SELECT DISTINCT c.region AS area" + join + " ORDER BY area" }
     const document = draft(query, [table, count])
-    assert.deepEqual((await preview(document)).json(), { rows: [{ area: "East" }], hasMore: true })
+    assert.deepEqual((await preview(document)).json(), { rows: [{ area: "East" }], hasMore: true, defaultSorts: [{ field: "area", direction: "asc" }] })
     assert.deepEqual((await preview(document, count.id)).json().rows, [{ count: 2 }])
     const saved = await save(document)
     assert.equal(saved.statusCode, 201, saved.body)
@@ -213,7 +214,7 @@ test("a targeted edit rechecks the changed query without widening or invalidatin
     const list = { ...orders, id: "list" }
     const detail = { ...orders, id: "detail" }
     const original = {
-        version: 2, title: "订单", queries: [orders, history, list, detail],
+        version: 3, title: "订单", queries: [orders, history, list, detail],
         components: [
             count, { ...table, queryId: history.id }, { ...table, id: "list", queryId: list.id },
             { type: "detail", id: "detail", title: "详情", queryId: detail.id, rowFrom: { componentId: "list", keyField: "id" } },

@@ -6,7 +6,7 @@ import { workspaceOperationsSchema } from "../../server/workspaces/editing/schem
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 
 const before = workspaceDocumentSchema.parse({
-    version: 2, title: "图表",
+    version: 3, title: "图表",
     queries: [{
         id: "q",
         datasourceId: randomUUID(),
@@ -20,9 +20,9 @@ const before = workspaceDocumentSchema.parse({
         { id: "table", type: "table", title: "明细", queryId: "q" },
     ],
 })
-const line = { ...before.components[0], analysis: { warning: 47, target: 12 } }
+const line = { ...before.components[0]!, analysis: { warning: 47, target: 12 } }
 const fixed = { type: "fixed", from: "2026-01-11", to: "2026-01-16" }
-const table = { ...before.components[1], period: { field: "date", range: fixed } }
+const table = { ...before.components[1]!, period: { field: "date", range: fixed } }
 const source = workspaceDocumentSchema.parse({ ...before, components: [line, table] })
 const plan = { actions: [{ kind: "addView" as const, targetId: "line", chartType: "bar" as const }] }
 const changedQuery = { ...before.queries[0], sql: "SELECT date, n FROM data WHERE n > 0" }
@@ -33,8 +33,10 @@ const additions = (...components: object[]) => workspaceOperationsSchema.parse({
 test("inherited chart thresholds stay on the original query, axes and warning direction", () => {
     const view = { ...line, id: "next", chartType: "bar" }
     const accepts = (patch: object, query: object = before.queries[0]!) => validViewInheritance(source,
-        workspaceDocumentSchema.parse({ ...source, queries: [query], components: [table, line, { ...view, ...patch }] }), plan, additions(view))
-    assert.ok(accepts({ title: "新标题", layout: { width: "half" } }))
+        workspaceDocumentSchema.parse({ ...source, queries: [query], components: [table, line, { ...view, ...patch }],
+            layout: { type: "container", id: "root", direction: "horizontal", children: [table, line, view].map(item =>
+                ({ type: "component", componentId: item.id, weight: item.id === view.id ? 2 : 1 })) } }), plan, additions(view))
+    assert.ok(accepts({ title: "新标题" }))
     assert.equal(accepts({}, changedQuery), false)
     assert.equal(accepts({ xField: "n", yField: "date" }), false)
     for (const warningOperator of ["gt", "lt"]) {

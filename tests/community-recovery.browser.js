@@ -20,7 +20,7 @@ export default async function communityRecovery(page, origin) {
     const sourceA = (await (await page.request.get(origin + "/api/datasources")).json())[0]
     // All three component read paths use the saved document. Only the table accepts paging/sorting.
     const sharedDocument = {
-        version: 2, title: "共享查询组件", description: "",
+        version: 3, title: "共享查询组件", description: "",
         queries: [{
             id: "records",
             datasourceId: sourceA.id,
@@ -207,7 +207,7 @@ export default async function communityRecovery(page, origin) {
         sql: "SELECT name, status FROM records ORDER BY name ASC",
     }))
     const document = {
-        version: 2, title: "独立表回归", description: "", queries,
+        version: 3, title: "独立表回归", description: "", queries,
         components: queries.map((query, i) => ({ id: "t" + i, type: "table", queryId: query.id, title: "业务表 " + i })),
     }
     const control = { id: "status", label: "状态条件", field: "status", operator: "eq", valueType: "text" }

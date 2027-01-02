@@ -44,15 +44,16 @@ function Statement({ detail, source }: { detail: QueryDetails; source?: string }
                     {page.extraRow && <p className="mt-1 text-xs text-muted-foreground">多读取 1 条，用于判断是否还有数据。</p>}
                 </dd></>}
         </dl>
-        {isApiEngine(engine) ? null : !sql ? <p role="status" className="rounded-lg bg-muted p-3 text-muted-foreground">
-            当前无法展示查询语句和参数。。
+        {!sql ? <p role="status" className="rounded-lg bg-muted p-3 text-muted-foreground">
+            当前无法展示查询语句和参数。
         </p> : <>
             <div className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                    <h3 className="font-medium">SQL 模板</h3>
+                    <h3 className="font-medium">{isApiEngine(engine) ? "快照查询 · SQLite" : "SQL 模板"}</h3>
                     <CopySql sql={sql} />
                 </div>
                 <pre tabIndex={0} className="max-h-[46dvh] overflow-auto rounded-lg border bg-muted/40 p-3 font-mono text-xs leading-6 break-words whitespace-pre-wrap select-text"><code>{sql}</code></pre>
+                {isApiEngine(engine) && <p className="text-xs text-muted-foreground">按接口字段展示逻辑查询，已省略内部存储和上游请求参数。</p>}
                 {engine === "postgresql" && <p className="text-xs text-muted-foreground">已省略连接配置中的 Schema 限定名。</p>}
             </div>
             {!!parameters.length && <details className="rounded-lg border px-3 py-2">

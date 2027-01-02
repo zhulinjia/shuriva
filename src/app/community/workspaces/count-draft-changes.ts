@@ -1,3 +1,4 @@
+import { layoutChanges } from "@shared/layout-changes"
 import type { WorkspaceDocument } from "@shared/schemas/workspace"
 import { describePeriod } from "@shared/calendar-days"
 import { getCountDisplayView } from "@/components/workspace-blocks/count/count-display-registry"
@@ -31,7 +32,7 @@ export function selectedCountFeedback(previous: WorkspaceDocument, draft: Worksp
     const before = previous.components.find((component) => component.id === targetId)
     const after = draft.components.find((component) => component.id === targetId)
     if (before?.type !== "count" || after?.type !== "count") return "请检查工作台预览。"
-    const changes = countDraftChanges(before, after)
+    const changes = [...countDraftChanges(before, after), ...layoutChanges(previous, draft)]
     if (!changes.length) return `「${after.title}」的设置与修改前相同。`
     const page = after.pageFilters?.map(({ label }) => label) ?? []
     const scope = page.length ? `本卡继续使用页面筛选「${page.join("、")}」。` : ""

@@ -7,9 +7,9 @@ import { SavedQueries } from "../../server/workspaces/saved-queries.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { applyCountEdit, prepareCountEdit } from "../../server/ai/workspace-count-edit.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
-import { queryDatasetInputSchema } from "../../server/ai/schemas/workspace-tool-input.js"
+import { sqlReadInputSchema } from "../../server/ai/schemas/workspace-tool-input.js"
 import { localDay, rangeLabel, resolveTimeRange, shiftDay } from "../../shared/calendar-days.js"
-import { fixtureSchema, fixtureAccess,fixturePrepareRead } from "../fixtures/assistant-input.js"
+import { unavailableExplanation, fixtureSchema, fixtureAccess,fixturePrepareRead, proposalDocument } from "../fixtures/assistant-input.js"
 import {queryOperation} from "../../shared/schemas/workspace-query.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { workspaceResponseSchema } from "../../shared/schemas/workspace-response.js"
@@ -48,7 +48,7 @@ test("rolling dates include today across months, leap days and years", () => {
     const count = request(randomUUID())
     for (const invalid of [{ mode: "rows", fields: ["id"] }, { groupBy: ["id"] },
         ...[[], [periods.today, periods.today], [periods.today, { ...periods.today, offset: 0 }], ["custom"], ["today"]].map(ranges => ({ periods: { field, ranges } }))]) {
-        assert.equal(queryDatasetInputSchema.safeParse({ ...count, ...invalid }).success, false)
+        assert.equal(sqlReadInputSchema.safeParse({ ...count, ...invalid }).success, false)
     }
 })
 
@@ -58,7 +58,7 @@ test("a time-scoped table cannot offer writes that would drop its period", () =>
     const period = { field, range: periods.today }
     for (const operations of [["update"], ["delete"], ["insert", "update"]]) {
         const form = { keyField: "id", fields: [{ field: "amount" }], operations, ...(operations.includes("update") && { updateEntry: "toolbar" }) }
-        const document = { version: 2, title: "记录", queries: [base], components: [{ ...table, form }] }
+        const document = { version: 3, title: "记录", queries: [base], components: [{ ...table, form }] }
         assert.ok(workspaceDocumentSchema.safeParse(document).success)
         assert.equal(workspaceDocumentSchema.safeParse({ ...document, components: [{ ...table, form, period }] }).success, false)
     }
@@ -81,7 +81,8 @@ test("the assistant uses authorized fields and model-supplied filter values rega
             }),
             isScopeCurrent: () => true,
         }, () => ({
-            async request(raw) {
+            async request(raw, options) {
+                if (options.finishMode === "explanation") return unavailableExplanation(raw, options)
                 const { results } = raw as MockContext
                 if (!results.length) return toolCall("list_datasets",{})
                 assert.doesNotMatch(JSON.stringify(raw), /以便选择订单表/)
@@ -90,10 +91,10 @@ test("the assistant uses authorized fields and model-supplied filter values rega
                     return toolCall("describe_dataset", { sourceId, tableName: "orders" })
                 }
                 if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
-                return toolCall("propose_workspace",{mode:"create",presentation:"live",candidate:{
-                    version:2,title:"订单统计",queries:[submit(sourceId)],
+                return toolCall("propose_workspace",{ create: {
+                    title:"订单统计",queries:[submit(sourceId)],
                     components:ids.map(key=>({id:key,title:rangeLabel(periods[key]),queryId:"orders",type:"count",period:{field,range:periods[key]}})),
-                }})
+                } })
             },
         }))
         return assistant.turn(input, { ...turnOptions, record(event) { if (event.kind === "decision") decisions.push(event.reason) } })
@@ -113,7 +114,7 @@ test("the assistant uses authorized fields and model-supplied filter values rega
 test("the assistant preserves exact fixed windows, independent titles and status conditions on creation", async () => {
     const id = randomUUID()
     const candidate = {
-        version: 2, title: "订单统计", queries: [submit(id)],
+        version: 3, title: "订单统计", queries: [submit(id)],
         components: ids.map((key, index) => ({ id: key, title: rangeLabel(ranges[(index + 1) % ranges.length]), queryId: "orders", type: "count",
             period: { field, range: { type: "fixed", ...days(periods[key], "2026-12-20") } } })),
     }
@@ -130,7 +131,7 @@ test("the assistant preserves exact fixed windows, independent titles and status
                 const { results } = raw as MockContext
                 if (!results.length) return toolCall("describe_dataset", { sourceId: id, tableName: "orders" })
                 if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
-                return toolCall("propose_workspace", { mode: "create", candidate })
+                return toolCall("propose_workspace", { create: proposalDocument(candidate) })
             },
         }))
         const [draft] = await assistant.turn(assistantInput({ instruction, datasourceIds: [id] }), turnOptions)
@@ -140,7 +141,7 @@ test("the assistant preserves exact fixed windows, independent titles and status
 })
 
 test("selected count edits never derive title changes from calendar labels", () => {
-    const current = workspaceDocumentSchema.parse({ version: 2, title: "统计", queries: [orders(randomUUID())], components: [
+    const current = workspaceDocumentSchema.parse({ version: 3, title: "统计", queries: [orders(randomUUID())], components: [
         { id: "card", title: "最近7天", type: "count", queryId: "orders", period: { field, range: periods.week } },
     ] })
     const target = prepareCountEdit(current, "card")
@@ -158,7 +159,7 @@ test("selected count edits never derive title changes from calendar labels", () 
 
 test("a checked card preview survives a redundant question and the next turn can edit just one period", async () => {
     const id = randomUUID()
-    const candidate = { version: 2, title: "统计", queries: [submit(id)], components: ids.map(id =>
+    const candidate = { version: 3, title: "统计", queries: [submit(id)], components: ids.map(id =>
         ({ id, title: rangeLabel(periods[id]), type: "count", period: { field, range: periods[id] }, queryId: "orders" })) }
     const assistant = new WorkspaceAssistant({
         getPublic: () => ({ id, engine: "sqlite", name: "记录" }),
@@ -168,20 +169,17 @@ test("a checked card preview survives a redundant question and the next turn can
         ] }] }),
         isScopeCurrent: () => true,
     }, () => ({
-        async planEdit(prompt) {
-            assert.ok(prompt && typeof prompt === "object")
-            return toolCall("plan_workspace", { actions: [{ kind: "update", aspect: "period", targetId: "today" }] })
-        },
         async request(raw) {
+            assert.ok(raw && typeof raw === "object")
             const { results, current } = raw as MockContext & { current: boolean }
             if (current) {
                 if (!results.length) return toolCall("describe_workspace", {})
-                return toolCall("propose_workspace", { mode: "operations", candidate: { operations: [
+                return toolCall("propose_workspace", { operations: [
                     { type: "component.update", componentId: "today", changes: { period: { field, range: periods.yesterday } } },
-                ] } })
+                ] })
             }
             if (!results.length) return toolCall("describe_dataset", { sourceId: id, tableName: "orders" })
-            if (results.length === 1) return toolCall("propose_workspace", { mode: "create", candidate })
+            if (results.length === 1) return toolCall("propose_workspace", { create: proposalDocument(candidate) })
             return { kind: "finish", blocks: [{ kind: "question", text: "要不要看预览？" }] }
         },
     }))
@@ -221,7 +219,7 @@ test("SQLite previews, saved counts, aggregates and their details share the peri
     const base = { ...orders(datasourceId),identity:"id" }
     const period = { field, range: periods.today }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "记录", queries: [base, { ...orders(datasourceId), id: "sum", fields: ["value"],
+        version: 3, title: "记录", queries: [base, { ...orders(datasourceId), id: "sum", fields: ["value"],
             sql:"SELECT SUM(amount) AS value FROM orders WHERE payment_status = :state",
             annotations:{measures:[{field:"amount",fn:"sum",as:"value"}]} },{...base,id:"rows"} ],
         components: [

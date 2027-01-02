@@ -37,7 +37,7 @@ export default async function apiTransfer(page, origin) {
         inputs: [{ key: "title", label: "标题", type: "string", required: true }, { key: "note", label: "备注", type: "string" }],
     })
     const workspace = await api("workspaces", {
-        version: 2, title: "跨来源授权", queries: [
+        version: 3, title: "跨来源授权", queries: [
             {
                 id: "records",
                 datasourceId: database.id,
@@ -47,7 +47,8 @@ export default async function apiTransfer(page, origin) {
                 sql: "SELECT id, name, status FROM records ORDER BY id ASC",
                 identity: "id",
             },
-            { id: "item", datasourceId: lookup.id, operation: { id: "data.query", version: 2 }, table: "lookup", fields: ["quantity", "name", "empty"], api: { revision: lookup.revision } },
+            { id: "item", datasourceId: lookup.id, operation: { id: "data.query", version: 2 }, table: "lookup",
+                fields: ["quantity", "name", "empty"], sql: "SELECT quantity, name, empty FROM lookup", api: { revision: lookup.revision } },
             { id: "file", datasourceId: file.id, table: "catalog", fields: ["name"], operation: { id: "data.query", version: 2 }, sql: "SELECT name FROM catalog" },
         ],
         components: [
@@ -60,9 +61,14 @@ export default async function apiTransfer(page, origin) {
     const errors = []
     const reads = []
     const events = []
+    const checks = []
     page.on("pageerror", error => errors.push(error.message))
     page.on("request", req => {
-        if (req.url().includes("/api/workspaces/api/actions/")) events.push({ method: req.url().split("/").pop(), body: req.postDataJSON() })
+        if (req.url().includes("/api/workspaces/api/actions/")) {
+            const body = req.postDataJSON()
+            if (body.checkOnly) checks.push(body)
+            else events.push({ method: req.url().split("/").pop(), body })
+        }
         if (req.url().endsWith("/api/workspaces/api/read")) reads.push(req.postDataJSON())
         if (req.url().startsWith(endpoint)) errors.push("direct API request")
     })
@@ -81,7 +87,11 @@ export default async function apiTransfer(page, origin) {
         await button(form, "从工作台记录填入").click()
         await chooser.getByRole("combobox", { name: "来源组件" }).selectOption(componentId)
         assert.equal(await chooser.getByRole("option", { name: /文件记录/ }).count(), 0)
-        if (index) await chooser.getByLabel(/类别/).fill("private-value")
+        if (index) {
+            await chooser.getByLabel(/类别/).fill("private-value")
+            assert.equal(checks.at(-1).componentId, componentId)
+            assert.equal(checks.at(-1).params, undefined)
+        }
         assert.equal(events.length, index * 3)
         const pending = page.waitForResponse(origin + "/api/workspaces/api/actions/records")
         await button(chooser, "读取候选记录").click()

@@ -5,10 +5,13 @@ import { ReadActionCatalog } from "../../server/actions/read-catalog.js"
 import { prepareEditor } from "../../server/ai/candidate-editor.js"
 import { prepareSources } from "../../server/ai/generation-sources.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
+import type { WorkspaceModel } from "../../server/ai/workspace-model.js"
 import { ServiceError } from "../../server/errors.js"
 import { emptyDatasourcePreferences } from "../../shared/datasource-metadata.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../shared/schemas/workspace.js"
-import { fixtureAccess, fixturePrepareRead, assertClarification, assistantInput, finishDraft, toolCall, turnOptions, type MockContext } from "../fixtures/assistant-input.js"
+import {
+    fixtureAccess, fixturePrepareRead, assertClarification, assistantInput, finishDraft, toolCall, turnOptions,
+    unavailableExplanation, type MockContext, proposalDocument, } from "../fixtures/assistant-input.js"
 import { mixedPrompt, relatedStep, rowsPrompt, rowsProposal } from "../fixtures/related-assistant.js"
 
 const id = randomUUID()
@@ -43,7 +46,7 @@ async function generate(instruction = rowsPrompt) {
     const input = assistantInput({ ...task(), instruction })
     const blocks = await assistant.turn(input, turnOptions)
     const draft = blocks.find((item) => item.kind === "draft")
-    assert.ok(draft?.presentation === "live" && draft.document.version === 2, JSON.stringify(blocks))
+    assert.ok(draft?.mode === "create" && draft.presentation === undefined && draft.document.version === 3, JSON.stringify(blocks))
     return { document: draft.document, blocks }
 }
 
@@ -90,12 +93,16 @@ test("related rows require an executable relation in the source's AI scope and a
 test("a guessed relation or a forged server mapping cannot stand in for both metadata pages", async () => {
     function propose(candidate: unknown, pages: string[], catalog?: ReadActionCatalog) {
         const assistant = new WorkspaceAssistant(source(), () => ({
-            async request(context) {
+            async request(context, options) {
+                if (options.finishMode === "explanation") {
+                    assert.doesNotMatch(JSON.stringify(context), /mappingFingerprint|childField|member_id|referrer/)
+                    return unavailableExplanation(context, options)
+                }
                 const { results } = context as MockContext
                 const page = pages[results.length]
                 if (page) return toolCall("describe_dataset", { sourceId: id, tableName: page })
                 if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
-                return toolCall("propose_workspace", { mode: "create", candidate })
+                return toolCall("propose_workspace", { create: proposalDocument(candidate as object) })
             },
         }), { catalog })
         return assistant.turn(assistantInput(task()), turnOptions)
@@ -115,14 +122,15 @@ test("editing keeps related evidence, masks snapshots and prevents partial or re
         assert.throws(() => prepareEditor(request.editor, { sourceId: id, tableName }), ServiceError)
     }
     let calls = 0
-    const model = () => ({
-        async request(context: unknown) {
+    const model = (): WorkspaceModel => ({
+        async request(context, options) {
             calls++
             assert.doesNotMatch(JSON.stringify(context), /mappingFingerprint|childField|member_id/)
+            if (options.finishMode === "explanation") return unavailableExplanation(context, options)
             const { results } = context as MockContext
             if (!results.length) return toolCall("describe_workspace", {})
             if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
-            return toolCall("propose_workspace", { mode: "replace", candidate: { ...results[0]!.data as object, queries:document.queries.map(({id})=>({id})),title: "调整" } })
+            return toolCall("propose_workspace", { replace: proposalDocument({ ...results[0]!.data as object, queries:document.queries.map(({id})=>({id})),title: "调整" }) })
         },
     })
     for (const assistant of [new WorkspaceAssistant(source(true), model), new WorkspaceAssistant(source(), model, { catalog: disabled })]) {
@@ -140,7 +148,11 @@ test("a changed mapping needs its current relation and both fields, including th
 
     const input = assistantInput({ ...task(document), instruction: "重新绑定到推荐人" })
     const rebind = (pages: string[], remove: boolean | "delete" = false, rename = false) => new WorkspaceAssistant(source(false, "referrer"), () => ({
-        async request(context) {
+        async request(context, options) {
+            if (options.finishMode === "explanation") {
+                assert.doesNotMatch(JSON.stringify(context), /mappingFingerprint|childField|member_id|referrer/)
+                return unavailableExplanation(context, options)
+            }
             const { results, rebind } = context as MockContext & { rebind: string[] }
             assert.deepEqual(rebind, ["payments"])
             assert.doesNotMatch(JSON.stringify(context), /mappingFingerprint|childField/)
@@ -149,14 +161,12 @@ test("a changed mapping needs its current relation and both fields, including th
             if (tableName) return toolCall("describe_dataset", { sourceId: id, tableName })
             if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
             const candidate = structuredClone(results[0]!.data) as ReturnType<typeof rowsProposal>
-            if (remove === "delete") return toolCall("propose_workspace", {mode:"operations", candidate:{
-                operations:[{type:"component.remove",componentId:candidate.components[1]!.id}],
-            }})
+            if (remove === "delete") return toolCall("propose_workspace", { operations:[{type:"component.remove",componentId:candidate.components[1]!.id}] })
             if (remove) delete candidate.components[1]!.rowsFrom
             if (rename) {
                 candidate.components[1]!.id = "newList"
             }
-            return toolCall("propose_workspace", { mode: "replace", candidate:{...candidate,queries:candidate.queries.map(({id})=>({id}))} })
+            return toolCall("propose_workspace", { replace: proposalDocument({...candidate,queries:candidate.queries.map(({id})=>({id}))}) })
         },
     })).turn(input, turnOptions)
     const both = ["members", "payments"]
@@ -179,7 +189,7 @@ test("a changed mapping needs its current relation and both fields, including th
     const [retained] = await rebind(both, "delete")
     assert.ok(retained?.kind === "draft" && retained.document.queries[1]?.id === "independent")
     const [block] = await rebind(both)
-    assert.ok(block?.kind === "draft" && block.document.version === 2)
+    assert.ok(block?.kind === "draft" && block.document.version === 3)
     const changed = block.document.components[1]
     const old = document.components[1]
     assert.ok(changed?.type === "table" && old?.type === "table")

@@ -49,7 +49,7 @@ export function useExploration(props: ChartProps, full: AnalysisPlot) {
     function choose(slot?: Slot) {
         if (!slot || result.pending) return
         setNotice("")
-        if (canDrill && !onPoint) pick({ key: slot.key, label: slot.label, stamp: result.updatedAt })
+        if (canDrill) pick({ key: slot.key, label: slot.label, stamp: result.updatedAt })
         if (!onPoint) return
         const index = slot.indices[0]
         const value = index !== undefined ? result.rows[index]?.[component.xField] : undefined
@@ -68,7 +68,9 @@ export function useExploration(props: ChartProps, full: AnalysisPlot) {
             {history.length > 0 && <Button variant="outline" size="xs"
                 onClick={() => change(history.at(-1)!, history.slice(0,-1))}>返回上一级</Button>}
             <span className="wrap-anywhere">{active?.label}</span>
-            {drill?.unit && current && <Button size="xs" variant="outline"
+            {drill?.unit && active && onPoint && interactive && <Button size="xs" variant="outline" disabled={result.pending}
+                onClick={() => choose(slots.find(slot => slot.key === active.key))}>查看明细</Button>}
+            {drill?.unit && current && interactive && <Button size="xs" variant="outline" disabled={result.pending}
                 onClick={() => change({ ...drill, fill: current.fill }, [...history, current])}>下钻到{units[drill.unit]}</Button>}
         </div>
     return { plot, change, controls, bar, select: interactive && !result.pending ? (i: number) => choose(plot.slots[i % plot.slots.length]) : undefined }

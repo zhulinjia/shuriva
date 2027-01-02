@@ -17,7 +17,7 @@ export function resultDetail({ inspection, issue, valueLimit, reusedDictionary }
 
 const accepted = new Map(Object.entries({
     propose_workspace: "草稿通过校验", apply_field_dictionary: "字典草稿通过校验", propose_sql: "提案通过校验，未执行语句",
-    validate_query: "预检通过，未执行语句", query_dataset: "查询已准备", update_task_progress: "已记录进度",
+    validate_query: "预检通过，未执行语句", update_task_progress: "已记录进度",
 }))
 
 export function toolOutcome(event: ToolResultDetail & { tool: string; code: string }) {
@@ -29,13 +29,13 @@ export const activityKind = { tool: "工具调用", model: "模型", reuse: "复
 export const activityLabels = new Map(Object.entries({
     ...assistantToolLabels, plan: "规划处理步骤", step: "决定下一步", labels: "整理字段名称", script: "生成显示脚本",
     omitted: "处理记录", repair: "修正方案", split: "重新分项生成", correction: "校验修正", retry: "再次尝试",
-    plan_workspace: "规划工作台", plan_transform: "规划显示脚本", repair_proposal: "修正方案", review_delivery: "复核交付",
-    replan: "重新规划", recall_results: "取回本轮资料", name_fields: "命名字段", write_transform: "编写显示脚本",
+    plan_workspace: "规划工作台", plan_transform: "规划显示脚本", repair_proposal: "修正方案", inspect_proposal: "检查当前提案", check_workspace: "核对工作台方案",
+    replan: "重新规划", recall_results: "取回本轮资料", organize_context: "整理对话要点", name_fields: "命名字段", write_transform: "编写显示脚本",
     validation: "校验方案", finish_turn: "结束本轮",
 }))
 
 const activityResults = new Map(Object.entries({
-    repair: "修正中", same_request: "请求相同", same_result: "结果相同", empty_page: "本页为空", validated: "已校验",
+    repair: "修正中", restored: "首次恢复折叠资料", same_request: "请求相同", same_result: "结果相同", empty_page: "本页为空", validated: "已校验",
     same_failure: "复用上次失败结果，未重新执行", correction: "需要修正", retry: "重试", split: "选择下一步", failed: "未完成", omitted: "部分步骤已省略",
     call: "请求工具", metadata: "请求批量读取", question: "请求补充", finish: "已返回回复",
     invalid: "响应无效", error: "失败", script: "已返回脚本处理结果", reuse: "已复用",

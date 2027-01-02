@@ -16,7 +16,7 @@ const describe = toolCall("describe_dataset", target)
 const sql = "SELECT state, rank FROM ticket"
 const query = (sourceId=id) => toolCall("propose_sql",{sourceId,sql,destination:"query"})
 const current = workspaceDocumentSchema.parse({
-    version: 2, title: "工单", queries: [{ id: "q", datasourceId: id, table, operation: queryOperation,sql,fields: ['state','rank'] }],
+    version: 3, title: "工单", queries: [{ id: "q", datasourceId: id, table, operation: queryOperation,sql,fields: ['state','rank'] }],
     components: [{ type: "table", id: "t", title: "明细", queryId: "q" }],
 })
 
@@ -36,7 +36,7 @@ async function simulate(steps: unknown[], instruction = "统计 rank = 2 的工�
             tables: [{ name: table, columns: [{ name: "state", type: "TEXT" }, { name: "rank", type: "INTEGER" },
                 { name: "stamp", type: "DATETIME" }] }],
         }),
-    }, () => ({ request, planEdit: request }))
+    }, () => ({ request }))
     const activity: AssistantActivity[] = []
     const result = await assistant.turn(assistantInput({ datasourceIds: [id], instruction, current: edit ? current : undefined }),
         { ...turnOptions, onActivity: items => activity.push(...items) })
@@ -45,26 +45,25 @@ async function simulate(steps: unknown[], instruction = "统计 rank = 2 的工�
 }
 
 test("a bad edit reference returns its precise path to the planner", async () => {
-    const plan = (targetId: string) => toolCall("plan_workspace", { actions: [{ kind: "rename", targetId, title: "stage" }] })
+    const plan = (targetId: string) => toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: targetId, changes: { title: "stage" } }] })
     const { result, prompts, activity } = await simulate([plan("typo"), plan("t")], "标题改成 stage", true)
-    assert.deepEqual(prompts[1]?.validation?.[0]?.path, ["actions", 0, "targetId"])
+    assert.deepEqual(prompts[1]?.validation?.[0]?.path, ["candidate","operations",0,"componentId"])
     assert.equal(assertDraft(result).components[0]?.title, "stage")
-    assert.partialDeepStrictEqual(activity.filter(e => e.tool === "propose_workspace"), [{ kind: "system", code: "ok" }])
+    assert.ok(activity.some(e=> e.tool==="propose_workspace"&&e.kind==="tool"&&e.code==="ok"))
 })
 
 test("a rejected edit can use an authorized alternative directly, without accepting standalone SQL", async () => {
     const instruction = "标题改成 stage"
-    const delivery = { goal: "edit", requirements: [{ requirement: instruction }] }
-    const invalid = toolCall("propose_workspace", { mode: "operations", delivery, candidate: { operations: [
+    const invalid = toolCall("propose_workspace", { operations: [
         { type: "component.update", componentId: "t", changes: { title: "" } },
-    ] } })
-    const rename = toolCall("plan_workspace", { actions: [{ kind: "rename", targetId: "t", title: "stage" }] })
+    ] })
+    const rename = toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: "t", changes: { title: "stage" } }] })
     for (const attempts of [[invalid, rename], [invalid, query(), rename]]) {
         const { result, prompts, activity } = await simulate(attempts, instruction, true)
         assert.equal(assertDraft(result).components[0]?.title, "stage")
         assert.ok(prompts[1]?.validation?.length)
         assert.ok(!activity.some(item => item.kind === "tool" && item.tool === "propose_sql"))
-        assert.equal(activity.filter(item => item.kind === "system" && item.tool === "propose_workspace").length, 1)
+        assert.equal(activity.filter(item => item.kind === "tool" && item.code === "ok" && item.tool === "propose_workspace").length, 1)
     }
 })
 
@@ -75,11 +74,9 @@ test("a failed inspection can replan without disclosing the rejected reference o
     ] }] })
     schema.preferences.access.tables[0]!.columns[1]!.allowAiValues = true
     const steps = [
-        toolCall("inspect_field", { targetRef: "private-wrong-ref", mode: "distinct",
-            delivery: { goal: "edit", requirements: [{ requirement: instruction }] } }),
-        toolCall("replan", {}),
-        toolCall("plan_workspace", { actions: [
-            { kind: "columnWidth", targetId: "t", field: "rank", width: 140 },
+        toolCall("inspect_field", { targetRef: "private-wrong-ref", mode: "distinct" }),
+        toolCall("propose_workspace", { operations: [
+            { type: "component.update", componentId: "t", changes: { columns: [{ field: "rank", width: 140 }] } },
         ] }),
     ]
     const assistant = new WorkspaceAssistant({
@@ -121,27 +118,22 @@ test("a metadata argument failure identifies its path before either a single rea
 })
 
 test("a non-edit estimate does not veto a subsequent authorized edit", async () => {
-    const first = toolCall("plan_workspace", { actions: [{ kind: "other" }] })
-    const edit = toolCall("propose_workspace", { mode: "operations", candidate: {
-        operations: [{ type: "component.rename", componentId: "t", title: "committed" }],
-    } })
+    const first = toolCall("propose_workspace", { operations: [{ kind: "other" }] })
+    const edit = toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: "t", changes: { title: "committed" } }] })
     const { result, prompts } = await simulate([first, edit], "改一下标题", true)
     assert.equal(prompts.length, 2)
     assert.deepEqual(assertDraft(result), { ...current, components: [{ ...current.components[0], title: "committed" }] })
 })
 
-test("C22 distinct operations under the same synthetic editPlan diagnostic do not trigger a split", async () => {
-    const plan = toolCall("plan_workspace", { actions: [{ kind: "add", outputs: ["count"] }] })
-    const propose = (op: object) => toolCall("propose_workspace", { mode: "operations", candidate: { operations: [op] } })
+test("distinct invalid operations receive individual feedback before a valid update", async () => {
+    const propose = (op: object) => toolCall("propose_workspace", { operations: [op] })
     const { prompts, result } = await simulate([
-        plan,
-        propose({ type: "workspace.rename", title: current.title }),
-        propose({ type: "component.rename", componentId: "t", title: "明细" }),
-        propose({ type: "component.update", componentId: "t", changes: { title: "明细" } }),
-        propose({ type: "component.rename", componentId: "t", title: "修订" }),
+        propose({ type: "workspace.rename", title:"" }),
+        propose({type:"component.update",componentId:"missing",changes:{title:"修订"}}),
+        propose({ type: "component.update", componentId: "t", changes: { title: "修订" } }),
     ], "修改", true)
-    for (const prompt of prompts.slice(2)) {
-        assert.deepEqual(prompt.validation?.[0]?.path, ["editPlan"])
+    for (const prompt of prompts.slice(1)) {
+        assert.ok(prompt.validation?.length)
         assert.ok(!Object.hasOwn(prompt, "recovery"))
     }
     assert.equal(assertDraft(result).components[0]?.title, "修订")
@@ -176,14 +168,12 @@ test("C22 distinct query lookups retain independent correction opportunities", a
 })
 
 test("a denied dataset cannot leak its name to a fresh plan", async () => {
-    const { result, prompts } = await simulate([describe, toolCall("describe_dataset", {...target,tableName:"private_typo"}), toolCall("replan",{}),query()])
+    const { result, prompts } = await simulate([describe, toolCall("describe_dataset", {...target,tableName:"private_typo"}), query()])
     assert.partialDeepStrictEqual(result[0], { kind: "sql",sourceId:id,sql })
     assert.doesNotMatch(JSON.stringify(prompts[2]), /private_typo/)
 })
 
-const replace = (sql: string) => toolCall("propose_workspace", {
-    mode: "operations", candidate: { operations: [{ type: "query.replace", query: { id: "q", datasourceId: id, sql } }] },
-})
+const replace = (sql: string) => toolCall("propose_workspace", { operations: [{ type: "query.replace", query: { id: "q", datasourceId: id, sql } }] })
 
 test("one decision edits a visible query with no compulsory plan, description or summary", async () => {
     const next = sql + " ORDER BY rank DESC"
@@ -233,12 +223,12 @@ test("unknown contract feedback returns to the decision loop and does not execut
 })
 
 test("a strict action reports its own allowed keys across exploration without exposing unknown properties", async () => {
-    const bad = toolCall("plan_workspace", { actions: [{ kind: "rename", targetId: "t", title: "检查", privateKey: "privateValue" }] })
-    const fixed = toolCall("plan_workspace", { actions: [{ kind: "rename", targetId: "t", title: "检查" }] })
+    const bad = toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: "t", changes: { title: "检查", privateKey: "privateValue" } }] })
+    const fixed = toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: "t", changes: { title: "检查" } }] })
     const { prompts, result } = await simulate([bad, describe, fixed], "重命名", true)
     assert.equal(assertDraft(result).components[0]?.title, "检查")
     assert.deepEqual(prompts[1]?.validation, prompts[2]?.validation)
-    assert.match(prompts[1]!.validation![0]!.reason, /kind.*targetId.*title/)
+    assert.match(prompts[1]!.validation![0]!.reason, /title.*columns/)
     assert.doesNotMatch(JSON.stringify(prompts), /privateKey|privateValue/)
 })
 

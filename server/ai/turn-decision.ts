@@ -1,121 +1,176 @@
-import { recordProgress, reportIssues, stagedContext } from "./task-delivery.js"
-import { checkDestination, deliveryContext } from "./delivery-goal.js"
-import { reviewPolicy } from "./delivery-checklist.js"
+import { markInterrupted, recordProgress, stagedContext, traceProgressIssue } from "./task-delivery.js"
+import { submitProgress } from "./progress-submission.js"
+import { decisionFeedback } from "./decision-feedback.js"
+import type { BindingChange } from "./binding-correction.js"
+import { checkDestination } from "./delivery-goal.js"
 import { initialDirectory } from "./turn-context.js"
 import { privateDecision } from "./turn-privacy.js"
 import { checkDatasetBatch } from "./step-context.js"
 import { modelAttempt } from "./model-decision.js"
-import { replanSchema } from "./schemas/workspace-tool-input.js"
 import type { AssistantBlock } from "../../shared/schemas/assistant-turn.js"
 import { aiFailure } from "./failure.js"
-import { rejectedInput, rejectionFeedback, parseToolInput } from "./validation-feedback.js"
-import type { ModelStep } from "./schemas/model-output.js"
+import { rejectedInput, rejectionFeedback } from "./validation-feedback.js"
+import { type ModelStep } from "./schemas/model-output.js"
 import { nextStep } from "./turn-planning.js"
+import { batchMode } from "./decision-capabilities.js"
 import { metadataRead } from "./turn-reads.js"
-import { checkDelivery, invalidDecision, missingMapping, optionalSummaryFailed, recoverCheckpoint } from "./turn-recovery.js"
+import { checkDelivery, invalidDecision, memoryStallReason, missingMapping, optionalSummaryFailed, recoverCheckpoint } from "./turn-recovery.js"
 import { rejectDecision } from "./turn-repair.js"
+import { failedBatch } from "./turn-progress.js"
 import { resolveStepTools } from "./step-tools.js"
-import { recoveryContext, recoveryReportIssues } from "./workspace-recovery.js"
-import { stageProgressIssues } from "./workspace-stage.js"
+import { continueLookup, recoveryContext } from "./workspace-recovery.js"
+import { inspectProposal } from "./proposal-inspection.js"
+import { checkWorkspace } from "./workspace-check.js"
 import type { Call, Progress, Turn } from "./turn-state.js"
 
 async function recall(turn: Turn, progress: Progress, call: Call) {
-    await checkDelivery(turn)
-    const allowed = turn.budget.progress.read(progress.results.recall(call.args, turn.tools.readRoom))
+    const restored = progress.results.recall(call.args, turn.tools.readRoom)
+    const allowed = continueLookup(turn, restored, "recall_results")
+    const detail = restored ? "restored" : "same_request"
     const decisions = turn.usage.readDecisions ??= []
-    decisions.push({ tool: "recall_results", action: allowed ? "reuse" : "stalled", detail: "same_request", cached: true })
+    decisions.push({ tool: "recall_results", action: allowed ? "reuse" : "stalled", detail, cached: true })
     turn.options.record?.({ kind: "decision", reason: allowed ? "reuse" : "no_progress",
-        tool: "recall_results", cached: true, detail: "same_request" })
+        tool: "recall_results", cached: true, detail })
     if (!allowed) throw aiFailure("ai_no_progress")
+    // Revalidate after the recovery decision, before any restored page is sent.
+    await checkDelivery(turn)
     turn.failures.resolveLookup(call.tool, progress)
 }
 
 function queueReads(turn: Turn, progress: Progress, step: { calls: Call[] }) {
     if (step.calls.some(({ tool }) => !Object.hasOwn(turn.tools.tools, tool))) throw aiFailure("ai_invalid_tool_call")
-    const pending = progress.reads.pending(step.calls, progress.onlySource)
+    const calls = progress.reads.pending(step.calls, progress.onlySource)
+    // The group with database I/O is admitted together. This is an execution
+    // detail of a single model decision, independent of the order on the wire.
+    const preflights = calls.filter(c => batchMode(c.tool) === "select")
+    const pending = preflights.length ? [...calls.filter(c => batchMode(c.tool) !== "select"), ...preflights] : calls
     const available = turn.tools.remainingCalls
-    if (pending.length > available && pending.filter(({ tool, args }) =>
-        !progress.reads.find(metadataRead(tool, args, progress.onlySource))).length > available) throw rejectedInput([{
+    if (pending.length > available && pending.filter(call => !progress.sql.prior(call) &&
+        !progress.reads.find(metadataRead(call.tool, call.args, progress.onlySource))).length > available) throw rejectedInput([{
         code: "too_big", path: ["calls"], reason: "本批新增读取超过剩余工具次数，整批未执行。请复用已核实资料或减少本批读取。",
     }])
-    checkDatasetBatch(turn, pending, progress)
-    progress.batchIndex = new Map(step.calls.map((call, i) => [call, i]))
-    progress.pending = pending
+    const indices = new Map(step.calls.map((call, i) => [call, i]))
+    // Reserve in dispatch order. Compile against evidence from prior decisions
+    // before allowing any metadata in this batch to become visible.
+    const problems = checkDatasetBatch(turn, pending, progress, indices)
+    if (problems) {
+        // A different sibling read cannot advance a failed preflight. Only
+        // retain local identities of the normalized checks and their evidence.
+        const failed = new Set(problems.map(issue => issue.callIndex))
+        const checks = pending.filter(call => failed.has(indices.get(call)))
+        for (const call of checks) if (call.tool === "validate_query") progress.sql.restrict(turn, call)
+        progress.decision = failedBatch(turn, progress, checks)
+        throw rejectedInput(problems)
+    }
+    progress.batchIndex = indices
+    progress.pending = preflights.length ? pending.slice(0, pending.length - preflights.length + 1) : pending
+    progress.batchChecks = preflights.length ? preflights : undefined
+}
+
+// Keep the last-chance guidance aligned with the actual finish check.
+function pendingOutcome(turn: Turn, progress: Progress) {
+    if (turn.candidates.accepted || turn.checkpoint) return
+    if (progress.rejectedOperation || turn.privateTask || turn.deliveryRequired || progress.proposals.active?.original.tool === "validate_query") return "missing_proposal"
+    // Unparsed proposals still have an attempt receipt, never an execution receipt.
+    // A public read check may support an explicitly stated discussion.
+    const submissions = turn.receipts.submissions
+    if (submissions.some(s => s.tool !== "validate_query" || turn.privateContext || turn.preflight !== "select" || !s.passed))
+        return "missing_proposal"
+    if (submissions.length) return "preflight"
 }
 
 async function selectStep(turn: Turn, progress: Progress) {
     const { context, tools, budget, candidates } = turn
-    const { editPlan, results, reads, proposals } = progress
+    const { results, reads, proposals } = progress
     const repair = proposals.active
     progress.decision = undefined
     const queued = progress.pending.shift()
     if (queued) return queued
     progress.batchIndex = undefined
+    progress.batchChecks = undefined
     // Never send values to a request that cannot perform the private mapping.
     if (!tools.remainingCalls && turn.inspections?.active) budget.stop("tools")
     // A rejected proposal cannot be completed with a final text response.
     // Spend the remaining decision on its isolated explanation only.
-    if (!tools.remainingCalls && repair && turn.delivery && turn.delivery.goal !== "answer" &&
+    if (!tools.remainingCalls && repair && turn.delivery &&
         !candidates.accepted && !turn.checkpoint) budget.stop("tools")
-    const task = candidates.accepted ? undefined :
-        candidates.task.guide(editPlan, (id, table) => !!reads.find(metadataRead("describe_dataset", { sourceId: id, tableName: table })),
-            Math.min(budget.planBytes / 4, budget.limits.toolOutputBytes))
-    const plan = editPlan
-    // The explanation already lists the permitted keys. Object membership and
-    // counters are for the repair store and diagnostics, not another wire copy.
-    const validation = [...(turn.failures.validation ?? []), ...(repair?.validation ?? [])]
-        .map(({ allowedProperties: _allowed, unknownCount: _count, ...feedback }) => feedback)
     const mapping = turn.inspections?.active
-    const suggestedRepair = repair && !mapping && !turn.failures.validation?.length && budget.remainingRequests >= 2 &&
-        tools.remainingCalls >= 2 ? proposals.reviewObjects() : undefined
-    const { planning, offered, targets } = resolveStepTools(turn, progress)
+    const { planning, offered } = resolveStepTools(turn, progress)
+    const { feedback, inspection, validation } = decisionFeedback(turn, progress, !!offered.repair_proposal)
     const prompt = {
-        ...proposals.context(tools.remainingCalls > 0),
-        ...(suggestedRepair && offered.repair_proposal && { suggestedRepair,
-            correction: "若保留已声明属性足以表达需求，可用 repair_proposal 提交 suggestedRepair。也可补查资料、完整重提或换方案。所有提案都会重新校验。" }),
         ...(turn.checkpoint && turn.transformPlan && {
-            scriptContinuation: "脚本试运行绑定编辑版本。需要脚本时在累计提案 targets 标明 check=transform 和目标字段，保留已完成操作，待新版本确认后再生成脚本。",
+            scriptContinuation: "脚本试运行绑定编辑版本。需要脚本时在提案 pendingTransforms 标明目标组件和字段，保留已完成操作，待新版本确认后再生成脚本。",
         }),
-        ...context, ...planning, ...targets, ...(progress.invalidPlan && { invalidPlan: progress.invalidPlan }), ...(validation.length && { validation }), ...(task && { task }), ...(plan && { editPlan: plan }),
-        ...(candidates.remainingPlan && { remainingOperationsOnly: true }),
+        ...context, ...planning,
         ...stagedContext(turn), results: results.observations(),
-        ...deliveryContext(turn),
+        ...(!turn.privateContext && !privateDecision(turn) && turn.workingMemory?.context()),
+        ...feedback,
         ...(!mapping && !candidates.accepted && recoveryContext(turn, validation)),
-        ...(turn.review && { revisionRequested: turn.review.instruction }),
         ...turn.inspections?.progress,
     }
 
-    if (mapping || turn.recovery) await checkDelivery(turn)
+    if (mapping || turn.recovery || budget.progress.atFailureLimit || inspection) await checkDelivery(turn)
     const contextForStep = {
         ...prompt,
-        ...reads.prompt(budget, tools.remainingCalls, !!candidates.accepted, validation.length > 0,
-            reviewPolicy(turn).reserve),
+        ...reads.prompt(budget, tools.remainingCalls, {
+            accepted: !!candidates.accepted, correcting: validation.length > 0,
+            canDiscuss: !turn.checkpoint && !pendingOutcome(turn, progress),
+        }),
     }
     const directory = !reads.observed && !contextForStep.results.length && tools.remainingCalls && initialDirectory(turn, contextForStep)
-    const decision = await nextStep(turn, directory ? { ...contextForStep, directory } : contextForStep, planning && !mapping ? "plan" : undefined, {
-        tools: offered,
+    const decision = await nextStep(turn, directory ? { ...contextForStep, directory } : contextForStep, undefined, {
+        tools: offered, repairTool: repair?.original.tool,
         results: !privateDecision(turn) ? results : undefined,
         queueReads: calls => queueReads(turn, progress, { calls }),
         observe: raw => { progress.decision = raw },
     })
+    if (decision.kind === "call") progress.corrections.admitted(decision.tool)
+    if (decision.kind === "metadata") for (const call of decision.calls) progress.corrections.admitted(call.tool)
     if (mapping && decision.kind !== "call") throw rejectedInput([missingMapping()])
     if (candidates.accepted && decision.kind !== "finish") throw aiFailure("ai_invalid_tool_call")
+    const calls = decision.kind === "metadata" ? decision.calls : decision.kind === "call" ? [decision] : []
+    if (calls[0]?.tool === "inspect_proposal") {
+        await inspectProposal(turn, progress, calls)
+        return
+    }
     if (decision.kind === "call") {
+        if (decision.tool === "check_workspace") {
+            await checkWorkspace(turn, progress, decision.args)
+            turn.options.journal?.tool(turn, decision, { ok: true, data: progress.workspaceCheck })
+            return
+        }
+        if (decision.tool === "organize_context") {
+            if (!turn.workingMemory || turn.privateContext || privateDecision(turn)) throw aiFailure("ai_invalid_tool_call")
+            turn.check()
+            const changed = turn.workingMemory.organize(decision.args, results)
+            turn.options.journal?.tool(turn, decision, { ok: true, data: { changed } })
+            if (!changed && !turn.budget.progress.duplicate()) {
+                if (!turn.failures.primary) turn.failures.rejectDecision([{
+                    tool: decision.tool, code: "no_progress", path: [], reason: memoryStallReason,
+                }], progress)
+                throw aiFailure("ai_no_progress")
+            }
+            turn.failures.resolveLookup(decision.tool, progress)
+            return
+        }
         if (decision.tool === "recall_results") {
             await recall(turn, progress, decision)
+            turn.options.journal?.tool(turn, decision, { ok: true, data: { refs: decision.args.refs } })
             return
         }
         if (decision.tool === "repair_proposal") {
-            const corrected = tools.resolve(proposals.apply(decision.args))
+            const changes: BindingChange[] = []
+            const active = proposals.active
+            if (!active) throw aiFailure("ai_invalid_tool_call")
+            const patched = proposals.apply(decision.args, changes, turn)
+            if (!tools.withinInput(patched.args)) turn.budget.stop("input")
+            const corrected = tools.resolve(patched)
             checkDestination(turn, corrected)
+            turn.options.journal?.repair(turn, active.original, patched, active.revision)
+            turn.options.journal?.tool(turn, decision, { ok: true, data: { tool: corrected.tool, changes } })
             return corrected
         }
-        if (decision.tool === "plan_workspace" || decision.tool === "plan_transform") return decision
-        if (decision.tool === "replan") {
-            const parsed = parseToolInput(replanSchema, decision.args)
-            if (!parsed.success) throw rejectedInput(parsed.validation)
-            return decision
-        }
+        if (decision.tool === "plan_transform") return decision
         if (!Object.hasOwn(tools.tools, decision.tool)) throw aiFailure("ai_invalid_tool_call")
     }
     return decision.kind === "metadata" ? progress.pending.shift() : decision
@@ -129,7 +184,12 @@ export async function decide(turn: Turn, progress: Progress): Promise<Call | Ass
         if (step.kind !== "finish") return step
         return await finishTurn(turn, progress, step)
     } catch (error) {
-        if (turn.candidates.accepted && optionalSummaryFailed(error, turn)) return deliverDraft(turn)
+        if (turn.candidates.accepted && optionalSummaryFailed(error, turn)) {
+            const issues = rejectionFeedback(error)
+            if (issues) turn.options.journal?.diagnostic(turn, "summary", issues, "finish_turn")
+            markInterrupted(turn)
+            return deliverDraft(turn)
+        }
         if (!invalidDecision(error)) throw error
         await checkDelivery(turn)
         if (!turn.tools.remainingCalls) turn.budget.stop("tools")
@@ -153,39 +213,31 @@ export async function deliverDraft(turn: Turn) {
 
 async function finishTurn(turn: Turn, progress: Progress,
     step: Extract<ModelStep, { kind: "finish" }>): Promise<AssistantBlock[]> {
-    const { editPlan, results, proposals, reads } = progress
+    const { results, proposals, reads } = progress
     const { scope, signal, check, candidates, options: { onStage } } = turn
     onStage?.("delivery")
     await scope.assertStructureCurrent(signal)
     check()
     const question = step.blocks.find(block => block.kind === "question")
     const explanation = step.blocks.some(block => block.kind === "explanation")
-    const planned = editPlan && editPlan.actions[0]?.kind !== "other"
     const draft = candidates.accepted ?? turn.checkpoint?.draft
     if (!candidates.accepted && turn.recovery && turn.checkpoint && !step.taskProgress) return recoverCheckpoint(turn)
-    if (step.taskProgress) {
+    const update = step.taskProgress && submitProgress(turn, step.taskProgress, !candidates.accepted)
+    if (update) {
         if (!turn.tools.tools.update_task_progress) throw aiFailure("ai_invalid_tool_call")
-        const issues = reportIssues(turn, step.taskProgress, draft)
-        if (!candidates.accepted && turn.checkpoint?.stage) {
-            issues.push(...stageProgressIssues(turn, turn.checkpoint.stage, step.taskProgress))
-        }
-        if (turn.recovery) issues.push(...recoveryReportIssues(turn, step.taskProgress))
+        const issues = update.validation ?? []
         if (issues.length) {
+            if (candidates.accepted) traceProgressIssue(turn, "finish_turn", issues)
             // A bad optional summary cannot reopen a finished recovery or
             // discard the last verified draft and its unresolved items.
-            if (!candidates.accepted && turn.recovery && turn.checkpoint) return recoverCheckpoint(turn)
+            if (!candidates.accepted && turn.recovery && turn.checkpoint) {
+                turn.options.journal?.diagnostic(turn, "progress", issues, "finish_turn")
+                return recoverCheckpoint(turn)
+            }
             throw rejectedInput(issues)
         }
     }
-    const pending = !draft && (planned || proposals.active || progress.invalidPlan ||
-        proposals.hasPrevious || reads.validated || turn.privateTask || turn.deliveryRequired)
-    if (pending && !question && !explanation && planned) {
-        turn.options.record?.({ kind: "decision", reason: "missing_edit" })
-        // A success claim without an applicable edit is a missing step. Reuse
-        // the turn's correction allowance before asking the user to intervene.
-        throw rejectedInput([{ code: "missing_edit", path: ["blocks"], tool: "finish_turn",
-            reason: "尚未提交可用的修改。可提交操作，或用 explanation 说明未完成原因。" }])
-    }
+    const pending = pendingOutcome(turn, progress)
     if (pending && !question && !explanation) {
         const reason = (reads.validated ? "预检没有执行查询或写入。" : "尚未提交通过校验的方案。") +
             "可提交正式提案、询问缺少的业务选择，或用 explanation 如实说明情况。"
@@ -195,7 +247,8 @@ async function finishTurn(turn: Turn, progress: Progress,
     // even when the model omitted the reference in an optional summary.
     const selected = pending || explanation ? step.blocks.filter(b => b.kind !== "text") : step.blocks
     const blocks = results.deliver(selected, draft)
-    if (step.taskProgress) recordProgress(turn, step.taskProgress, "finish")
+    if (update?.report) recordProgress(turn, update.report, "finish")
+    if (draft && (explanation || question || !candidates.accepted && turn.checkpoint?.stage)) markInterrupted(turn)
     if (question) {
         turn.options.record?.({ kind: "decision", reason: "model_question" })
     }
@@ -203,8 +256,10 @@ async function finishTurn(turn: Turn, progress: Progress,
         if (block.kind === "text" || block.kind === "question") {
             block.modelText = true
             if (turn.privateTask || turn.privateContext) block.privateContext = true
-            if (explanation && !question && !draft) {
-                block.blocked = proposals.active || progress.invalidPlan ? "validation" : planned ? "missing_edit" : "missing_step"
+            if (pending === "preflight") {
+                if (block.kind === "text" || !explanation) block.systemFacts = "只读查询已通过预检，未执行查询或保存工作台。"
+            } else if (explanation && !question && !draft) {
+                block.blocked = proposals.active || progress.rejectedOperation ? "validation" : "missing_step"
                 turn.options.record?.({ kind: "decision", reason: block.blocked })
             }
         }

@@ -4,8 +4,9 @@ import { ServiceError } from "../errors.js"
 import { matchesEdit, type EditTarget } from "../workspaces/editing/operations.js"
 import { getWorkspaceComponentBinding, validateWorkspaceComponentBinding, validateWorkspaceBindings, type WorkspaceBindingSources } from "../workspaces/runtime-validation.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
+import { queryGrain, type MeasurementProjection } from "./query-grain.js"
 import { draftIssue, draftSchemaIssues } from "./validation-feedback.js"
-import { replayPageDefaults, restoreFilters, type ProtectedChange, type redactFilters } from "./workspace-filter-values.js"
+import { replayPageDefaults, restoreFilters, verifyControlDefaults, type ProtectedChange, type redactFilters } from "./workspace-filter-values.js"
 
 const BINDING_PROBLEM_PATHS: Record<typeof workspaceBindingIssueSchema.options[number], readonly [string, ...string[]]> = {
     workspace_invalid_params: ["components"],
@@ -22,7 +23,7 @@ const BINDING_PROBLEM_PATHS: Record<typeof workspaceBindingIssueSchema.options[n
 
 // Bind to the component that actually failed validation. A single rule can
 // involve multiple fields, so never manufacture a leaf from the error text.
-function bindingIssue(error: unknown, document: WorkspaceDocument, index: number): WorkspaceDraftIssue {
+export function bindingIssue(error: unknown, document: WorkspaceDocument, index: number): WorkspaceDraftIssue {
     const component = document.components[index]
     const queryIndex = component && component.type !== "placeholder"
         ? document.queries.findIndex(q => q.id === component.queryId) : -1
@@ -63,21 +64,10 @@ export function checkDraft(
 ): CheckedDraft {
     const parsed = workspaceDocumentSchema.safeParse(candidate)
     if (!parsed.success) return { issues: draftSchemaIssues(parsed.error) }
-    // Never deliver a plausible-looking 1 from counting the single result
-    // row of an ungrouped aggregate. Keep existing bindings intact.
-    for (const [index, card] of parsed.data.components.entries()) {
-        if (card.type !== "count") continue
-        const query = parsed.data.queries.find(q => q.id === card.queryId)
-        if (!query?.annotations?.measures?.length || query.annotations?.dimensions?.length) continue
-        if (redacted.current?.components.some(c => c.id === card.id && c.type === "count" && c.queryId === card.queryId) &&
-            redacted.current.queries.some(q => q.id === card.queryId && q.annotations?.measures?.length && !q.annotations?.dimensions?.length)) continue
-        return { issues: [draftIssue("invalid_binding", ["components", index, "queryId"],
-            "计数卡需要明细查询，聚合结果应绑定指标卡。")] }
-    }
     if (target && (!redacted.current || !matchesEdit(redacted.current, parsed.data, target))) {
         return { issues: [draftIssue("invalid_document", ["operations"], "草稿包含本次编辑目标以外的修改。")] }
     }
-    let document
+    let document: WorkspaceDocument
     let change: ProtectedChange | undefined
     try {
         // Only a replayed removal can retire the deleted owner's private filters.
@@ -90,6 +80,7 @@ export function checkDraft(
         )) : bound
         // A single count edit may replace its own filters. This never narrows
         // validation to a single component or skips the rest of the document.
+        if (values.size) verifyControlDefaults(redacted.current, parsed.data, sources)
         document = workspaceDocumentSchema.parse(restoreFilters(parsed.data, values, {
             targetComponentId: targetComponentId ?? filterOwnerId,
             review: pending => { change = pending },
@@ -98,12 +89,28 @@ export function checkDraft(
         return { issues: [draftIssue("invalid_filter", ["queries"], "请保留原筛选占位符与其查询、字段和运算的绑定。")] }
     }
     let failed = targetComponentId ? document.components.findIndex(item => item.id === targetComponentId) : -1
+    const issues: WorkspaceDraftIssue[] = []
+    function checkCount(index: number, dataset: MeasurementProjection) {
+        const card = document.components[index]
+        if (card?.type !== "count" || queryGrain(dataset).resultGrain !== "aggregate") return
+        // Allow an unrelated edit to retain an existing binding. Reusing an
+        // ID with different SQL must not bypass the check.
+        const query = document.queries.find(q => q.id === card.queryId)
+        if (query && redacted.current?.components.some(c => c.id === card.id && c.type === "count" && c.queryId === card.queryId) &&
+            redacted.current.queries.some(q => q.id === card.queryId && q.datasourceId === query.datasourceId && q.sql === query.sql)) return
+        const reason = "count 统计查询结果行数。未分组聚合最多返回一行，无法用它统计原记录数。要数记录或分组，请绑定对应明细或分组查询。若目标是聚合值，请用 metric 读取对应输出字段。"
+        issues.push({ code: "invalid_binding", path: ["components", index, "queryId"], message: reason,
+            diagnostic: { code: "invalid_binding", stage: "binding", reason, constraint: { binding: { kind: "count_aggregate" } } } })
+    }
     try {
-        if (targetComponentId) validateWorkspaceComponentBinding(getWorkspaceComponentBinding(document, targetComponentId), sources)
-        else validateWorkspaceBindings(document, sources, undefined, index => { failed = index })
+        if (targetComponentId) {
+            validateWorkspaceComponentBinding(getWorkspaceComponentBinding(document, targetComponentId), sources,
+                projection => checkCount(failed, projection.dataset))
+        } else validateWorkspaceBindings(document, sources, undefined, index => { failed = index }, checkCount)
     } catch (error) {
         return { issues: [bindingIssue(error, document, failed)] }
     }
+    if (issues.length) return { issues }
     if (change && !filterApproval?.includes(change.digest)) {
         if (change.message.length > 4096) {
             return { issues: [draftIssue("invalid_filter", ["queries"], "涉及的已保存条件过多，请分批调整。")] }

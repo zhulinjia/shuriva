@@ -1,3 +1,4 @@
+import { workspaceRequest,materializeRequest } from "../../server/ai/schemas/workspace-request.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import test from "node:test"
@@ -86,7 +87,7 @@ test("binding errors refer to the submitted query in create, replace, query.add 
     const query = { id: "q", datasourceId: source, sql, inputs: ["amount", "stage_label"] }
     for (const type of ["create", "replace", "query.add", "query.replace"]) {
         const op = type.startsWith("query.")
-        const candidate = op ? { operations: [{ type, query }] } : { version: 2, title: "记录", queries: [query], components: [table] }
+        const candidate = op ? { operations: [{ type, query }] } : { version: 3, title: "记录", queries: [query], components: [table] }
         const input = proposalSchema.parse({ mode: op ? "operations" : type, candidate })
         const { issues } = bindReadInputs(input, known)
         assert.equal(issues.length, 1)
@@ -97,23 +98,23 @@ test("binding errors refer to the submitted query in create, replace, query.add 
         ...t, columns: t.columns.filter(c => c.name !== "amount"),
     })) }]])
     const collision = readProposal(source, "SELECT id AS amount FROM events", [table], { inputs: ["amount"] })
-    assert.equal(bindReadInputs(proposalSchema.parse(collision.args), partial).issues[0]?.diagnostic?.code, "query_input_unavailable")
+    assert.equal(bindReadInputs(proposalSchema.parse(materializeRequest(workspaceRequest.parse(collision.args)).args), partial).issues[0]?.diagnostic?.code, "query_input_unavailable")
     preferences.access.tables[0]!.columns = preferences.access.tables[0]!.columns.filter(c => c.name !== "amount")
-    const denied = bindReadInputs(proposalSchema.parse(proposal(["amount"]).args), known)
+    const denied = bindReadInputs(proposalSchema.parse(materializeRequest(workspaceRequest.parse(proposal(["amount"]).args)).args), known)
     assert.equal(denied.issues[0]?.diagnostic?.code, "query_input_unavailable")
     assert.doesNotMatch(JSON.stringify(denied.issues), /amount/)
 })
 
-test("original alias diagnosis survives two recovery phases and a subsequent unrelated rejection", async () => {
+test("original alias diagnosis survives a progress report and a subsequent unrelated rejection", async () => {
     const pending = { id: "one", requirement: "明细", status: "in_progress" }
     const plan = toolCall("update_task_progress", { items: [pending] })
-    const report = { items: [{ ...pending, status: "completed", componentIds: ["list"] }] }
+    const report = { items: [] }
     const broken = readProposal(source, sql, [{ ...table, controls: [{ field: "missing", operator: "eq" }] }])
     const fixed = toolCall("propose_workspace", { ...proposal([]).args, taskProgress: report })
     const trial = scriptedReads(source, [inspect, rejected, rejected, rejected, plan, broken, fixed])
     assertDraft(await trial.run())
-    for (const [i, phase] of [[4, "plan"], [5, "deliver"]] as const) {
-        assert.partialDeepStrictEqual(trial.requests[i], { recovery: { phase }, validation: [issue] })
+    for (const i of [4, 5]) {
+        assert.partialDeepStrictEqual(trial.requests[i], { recovery: { tool: "propose_workspace" }, validation: [issue] })
     }
     assert.partialDeepStrictEqual(trial.requests[6], { validation: [{ code: "control_field" }], originalValidation: [issue] })
     assert.equal(trial.prepared.length, 1)

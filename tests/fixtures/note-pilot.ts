@@ -48,7 +48,7 @@ export async function noteFixture(t: TestContext) {
         }
         grants.push(grant)
         const candidate = {
-            version: 2, title: "客服备注验收",
+            title: "客服备注验收",
             queries: [{ id: "members", datasourceId: id, sql: "SELECT id, nickname, note, version FROM members WHERE scope = :state ORDER BY id",
                 parameters: { state: "enabled" } }],
             components: [{ type: "table", id: "people", title: "查看详情", queryId: "members" }],
@@ -65,7 +65,7 @@ export async function noteFixture(t: TestContext) {
                 if (results.length === 1) return toolCall("describe_dataset", { sourceId: id, tableName: "members" })
                 const last = results.at(-1)!
                 if (last.tool === "propose_workspace") return finishDraft(last.ref)
-                return toolCall("propose_workspace", { mode: "create", candidate })
+                return toolCall("propose_workspace", { create: candidate })
             },
         }), { catalog: seed.catalog })
         const initial = assistantInput({ instruction: "创建会员工作台，支持修改客服备注", datasourceIds: [id] })
@@ -75,7 +75,7 @@ export async function noteFixture(t: TestContext) {
             ...initial, instruction: question.options[0]!.label, requestId: randomUUID(),
             continuation: { choices: question.options, choicesRef: question.choicesRef },
         }, turnOptions)
-        assert.ok(draft?.kind === "draft" && draft.document.version === 2 && draft.document.actions?.length === 1)
+        assert.ok(draft?.kind === "draft" && draft.document.version === 3 && draft.document.actions?.length === 1)
         const saved = await seed.workspaces.create(draft.document)
         assert.equal(await pg.receiptCount(), 0)
         return { resources, directory, pg, storage, grant, grants, pilot, saved, document: draft.document }

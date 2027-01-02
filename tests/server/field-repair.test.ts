@@ -101,7 +101,7 @@ test("a wide table permits exact targets beyond the suggestions but rejects unau
 
 test("standalone API actions and saved statements are checked without executing or disclosing them", () => {
     const apiActions = [{ id: "send", datasourceId: first, operationId: "approve", revision: "a".repeat(64) }]
-    const api = workspaceDocumentSchema.parse({ version: 2, title: "接口操作", queries: [], components: [], apiActions })
+    const api = workspaceDocumentSchema.parse({ version: 3, title: "接口操作", queries: [], components: [], apiActions })
     assert.match(inspectFields(api, first, schema, "rest")[0]!.reason, /重新绑定/)
     const sql = workspaceDocumentSchema.parse({ ...documentFor(first), sqlActions: [
         { id: randomUUID(), title: "核对", datasourceId: first, sql: "UPDATE records SET status='private-value'" },

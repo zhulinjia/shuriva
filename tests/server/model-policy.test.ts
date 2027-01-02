@@ -84,7 +84,7 @@ test("transport checks exact HTTPS origins for every supported provider before n
     let sent = 0
     const observed = { ...options, onDispatch() { sent++ } }
     await assert.rejects(model.request({}, observed), blocked)
-    await assert.rejects(model.planEdit({}, observed), blocked)
+    await assert.rejects(model.request({}, observed), blocked)
     assert.equal(sent, 0)
     const describe = descriptionGenerator({ ...config, baseUrl: "https://model.test:8443" }, policy)
     await assert.rejects(describe([{ table: "orders", index: 1 }], signal, () => {}), blocked)
@@ -122,7 +122,7 @@ test("connection, descriptions, workspace planning and requests share quotas and
     const model = new ConfiguredWorkspaceModel(config, undefined, usage => observed.push(usage.inputTokens!), policy)
     const sends: number[] = []
     const observedOptions = { ...options, onDispatch(bytes: number) { sends.push(bytes) } }
-    assert.deepEqual(await model.planEdit({}, observedOptions), call)
+    assert.deepEqual(await model.request({}, observedOptions), call)
     assert.deepEqual(await model.request({}, observedOptions), call)
     await assert.rejects(model.request({ correction: "retry" }, observedOptions), exhausted)
     assert.equal(sends.length, 2)
@@ -216,7 +216,7 @@ test("preflight rejections cost nothing, while cancellation after dispatch does 
     assert.equal(policy.snapshot().requests, 1)
     assert.equal(policy.snapshot().reserved, 0)
     assert.ok(policy.snapshot().tokens > 256)
-    await assert.rejects(model.planEdit({}, options), exhausted)
+    await assert.rejects(model.request({}, options), exhausted)
     assert.equal(network.mock.callCount(), 1)
 })
 

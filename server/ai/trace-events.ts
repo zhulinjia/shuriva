@@ -46,14 +46,7 @@ export async function timedRead<T>(record: TraceWriter | undefined, phase: Extra
 
 export function modelSpan(record: TraceWriter | undefined, purpose: ModelEvent["purpose"], prompt: object) {
     const start = performance.now()
-    // Identify the dedicated review even if the provider fails before returning a tool name.
-    const review: ModelEvent["review"] = "purpose" in prompt && prompt.purpose === "review_delivery" &&
-        "reviewRevision" in prompt && typeof prompt.reviewRevision === "number" &&
-        "expected" in prompt && Array.isArray(prompt.expected) ? {
-            phase: "correction" in prompt && prompt.correction != null ? "local" : "initial",
-            revision: prompt.reviewRevision, items: prompt.expected.length,
-        } : undefined
-    const validation = !review && "revision" in prompt && typeof prompt.revision === "number" &&
+    const validation = "revision" in prompt && typeof prompt.revision === "number" &&
         "validation" in prompt && Array.isArray(prompt.validation) ? prompt.validation : []
     const observations = "results" in prompt && Array.isArray(prompt.results) ? prompt.results.length : 0
     let detail: Partial<ModelEvent> = {}
@@ -62,16 +55,29 @@ export function modelSpan(record: TraceWriter | undefined, purpose: ModelEvent["
     let sizes: RequestSizes | undefined
     let projection: ModelEvent["projection"]
     return {
-        context(context: object, stageIndex?: number, completed?: number) {
+        context(context: object, stageIndex?: number, repairOffered = false) {
             if (!record) return
             const entries = Object.entries(context)
             const bytesOf = (keys: string[]) => {
                 const fields = entries.filter(([key, value]) => value !== undefined && keys.includes(key))
                 if (fields.length) return Buffer.byteLength(JSON.stringify(Object.fromEntries(fields)))
             }
+            const view: Record<string, unknown> = { ...context }
+            const count = (key: string) => Array.isArray(view[key]) ? view[key].length : 0
+            const revision = view.revision
             detail = {
-                stageIndex, completed,
-                taskBytes: bytesOf(["task", "taskProgress", "taskProgressPage", "workspaceTask", "delivery"]),
+                stageIndex,
+                ...(typeof revision === "number" && Number.isSafeInteger(revision) && revision > 0 &&
+                    Array.isArray(view.validation) && { repairView: {
+                        revision, editable: count("editable"), offered: repairOffered, suggestion: !!view.suggestedRepair,
+                        choices: count("objects") + count("layoutEdits") + count("bindingOptions") + count("componentRenames"),
+                    } }),
+                recoveryBytes: bytesOf(["validation", "correctionMemory", "proposalDiff", "proposalInspection", "workspaceCheck",
+                    "suggestedRepair", "submitted", "bindingOptions", "componentConflicts", "componentRenames",
+                    "repairImpact", "layoutEdits", "editable", "objects", "correction", "diagnosticChanges"]),
+                evidenceBytes: bytesOf(["results", "directory", "knownDatasets"]),
+                memoryBytes: bytesOf(["dialogue", "workingMemory", "taskConstraints"]),
+                taskBytes: bytesOf(["task", "taskProgress", "taskProgressPage", "workspaceTask"]),
                 ruleBytes: bytesOf(["workspaceRules"]),
                 workspaceBytes: bytesOf(["queries", "components", "fields", "workspace", "componentScope", "focus", "capabilities"]),
             }
@@ -80,10 +86,14 @@ export function modelSpan(record: TraceWriter | undefined, purpose: ModelEvent["
             if (deferred || tight) projection = { sourceBytes, bytes, deferred, tight }
         },
         onTokens(usage: TokenUsage) { tokens ??= tokenUsageSchema.safeParse(usage).data },
-        sent(size: number, parts?: RequestSizes) { bytes = size; sizes = requestSizesSchema.safeParse(parts).data },
+        sent(size: number, parts?: RequestSizes, profile?: NonNullable<RequestSizes["wire"]>["profile"]) {
+            bytes = size
+            sizes = requestSizesSchema.safeParse(parts).data
+            if (profile && sizes?.wire) sizes.wire.profile = profile
+        },
         end(action: ModelEvent["action"], name?: string) {
             const tool = name ? modelToolSchema.safeParse(name).data ?? "unknown_tool" : undefined
-            record?.({ kind: "model", purpose, action, tool, ...tokens, ...sizes, ...detail, ...(review && { review }),
+            record?.({ kind: "model", purpose, action, tool, ...tokens, ...sizes, ...detail,
                 ...(validation.length && { correction: tool === "repair_proposal" ? "local" :
                     tool && validation.some(issue => issue?.tool === tool) ? "resubmit" : "other" }),
                 ...(projection && { projection }), elapsedMs: Math.round(performance.now() - start), bytes, observations })

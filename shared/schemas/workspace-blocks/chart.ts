@@ -63,7 +63,28 @@ export const chartSchema = z.strictObject({
     chartType: z.enum(Object.keys(chartTypeNames) as ChartType[]), xField: identifier, yField: identifier,
 }).describe("展示查询返回的有序数据点，xField 为横轴，yField 为数值列。")
 
-export function chartTypeIssue(chart: z.infer<typeof chartSchema>) {
+type Chart = z.infer<typeof chartSchema>
+
+export function usesSeriesPlot(type: ChartType) {
+    return !["pie", "donut", "scatter", "funnel", "heatmap"].includes(type)
+}
+
+export function chartAppearanceOptions({ chartType: type, series = [], splitBy, analysis }: Chart) {
+    const plot = usesSeriesPlot(type)
+    // Comparisons, cumulative sums and moving averages add curves. Horizontal
+    // shares are annotations only, while vertical shares add another curve.
+    const derived = !!(analysis?.comparison || analysis?.cumulative || analysis?.movingAverage ||
+        (analysis?.share && type !== "horizontalBar"))
+    const smooth = plot && (["area", "line", "stackedArea", "combo"].includes(type) || derived ||
+        series.some(({ mark }) => mark === "line" || mark === "area"))
+    return {
+        legend: !!splitBy || series.length > 0 || derived, grid: plot, labels: plot, smooth, height: plot,
+        // Every chart has a caption (including categories and values on a pie).
+        palette: true, xTitle: true, yTitle: true,
+    }
+}
+
+export function chartTypeIssue(chart: Chart) {
     const { chartType: type, series = [], splitBy } = chart
     if (chart.analysis) {
         const { comparison, top, movingAverage, cumulative } = chart.analysis

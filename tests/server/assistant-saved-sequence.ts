@@ -36,7 +36,7 @@ test("C43–54 twelve consecutive saved edits retain the last binding and isolat
         queries.push(nativeQuery(id, "SELECT received, amount FROM events", "events", fields, { id: "q" + index }))
     }
     const doc = workspaceDocumentSchema.parse({
-        version: 2, title: "双来源", queries, components: queries.map(({ id }, i) => ({
+        version: 3, title: "双来源", queries, components: queries.map(({ id }, i) => ({
             type: "table", id: "table" + i, queryId: id, title: "表" + i,
             columns: [{ field: "received", label: "时间" }, { field: "amount", label: "金额" }],
         })),
@@ -49,15 +49,8 @@ test("C43–54 twelve consecutive saved edits retain the last binding and isolat
     let action: object
     const assistant = new WorkspaceAssistant(sources, () => ({
         async request(context) {
-            const prompt = context as { purpose?: string; expected: { taskId: string; possibleRefs: string[] }[] }
-            if (prompt.purpose === "review_delivery") {
-                assert.equal(prompt.expected.length, 1)
-                const { taskId, possibleRefs } = prompt.expected[0]!
-                assert.equal(possibleRefs.length, 1)
-                return toolCall("review_delivery", { decision: "deliver", items: [{ taskId, status: "completed", refs: possibleRefs }] })
-            }
             if (lastSavedEdit) assert.partialDeepStrictEqual(context, { lastSavedEdit: [lastSavedEdit] })
-            return toolCall("plan_workspace", action)
+            return toolCall("propose_workspace", action)
         },
     }), { assertSavedEditor(editor) {
         workspaces.assertRevision(editor.workspaceId, editor.revision)
@@ -69,8 +62,7 @@ test("C43–54 twelve consecutive saved edits retain the last binding and isolat
             const instruction = (step ? "" : component.title) + "改标题为" + message
             const { document, revision, id: workspaceId } = workspaces.requireWorkspace(original.id)
             action = {
-                delivery: { goal: "edit", requirements: [{ requirement: instruction }] },
-                actions: [{ kind: "tableColumns", targetId, columns: [{ field, label: message }] }],
+                operations: [{ type: "component.update", componentId: targetId, changes: { columns: [{ field, label: message }] } }],
             }
             const blocks = await assistant.turn({
                 ...assistantInput({ current: document, datasourceIds: queries.map(q => q.datasourceId), instruction }),

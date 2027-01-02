@@ -38,7 +38,7 @@ export default async function communityResponse(page, origin) {
 
     const [source] = await (await page.request.get(origin + "/api/datasources")).json()
     const document = {
-        version: 2, title: "协议错误恢复测试",
+        version: 3, title: "协议错误恢复测试",
         queries: [{
             id: "q",
             datasourceId: source.id,

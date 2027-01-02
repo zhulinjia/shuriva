@@ -62,6 +62,12 @@ export default async function runScenario(page, origin) {
         const form = dialog.getByRole("form", { name: "添加数据源" })
         await form.getByLabel("类型").selectOption("file")
         assert(await form.getByLabel("混合导入 CSV 和 Excel").count() === 0, "Both formats should work without a checkbox")
+        await form.getByLabel("选择文件").setInputFiles({ name: "日期样本.csv", mimeType: "text/csv",
+            buffer: Buffer.from("日,时间,备注\n2026-05-01,2026-05-01T08:30:00Z,2026-04-31", "utf8") })
+        const sample = form.getByRole("table", { name: "日期样本 数据预览" })
+        await sample.getByText("日期", { exact: true }).waitFor()
+        await sample.getByText("日期时间", { exact: true }).waitFor()
+        await sample.getByRole("columnheader", { name: "备注", exact: true }).waitFor()
         await form.getByLabel("选择文件").setInputFiles([
             "tests/fixtures/file-datasource/订单.csv",
             "tests/fixtures/file-datasource/客户资料.xlsx",

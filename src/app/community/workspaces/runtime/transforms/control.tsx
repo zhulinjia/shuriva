@@ -1,4 +1,3 @@
-import type { ApiPageResult } from "@shared/schemas/api-workspace"
 import { containingSubview } from "@shared/workspace-subviews"
 import { useContext, useLayoutEffect, useRef, useState } from "react"
 import { CodeXml } from "lucide-react"
@@ -6,12 +5,12 @@ import { Button } from "@/components/ui/button"
 import type { WorkspaceRuntimeParams } from "@shared/schemas/workspace"
 import type { QueryContext } from "../use-workspace-component"
 import TransformEditor from "./editor"
-import { targetFields } from "./trial"
+import { targetFields, type TrialTarget } from "./trial"
 import { TransformHost } from "./host"
 import type { useTransformDisplay } from "./use-display"
 
-export function TransformControl({ context, componentId, params, ready, display, refresh, updatedAt, apiPage }: {
-    apiPage?: ApiPageResult
+export type TransformControlProps = {
+    readSnapshot?: TrialTarget["readSnapshot"]
     context: QueryContext
     componentId: string
     params: WorkspaceRuntimeParams
@@ -19,7 +18,10 @@ export function TransformControl({ context, componentId, params, ready, display,
     display: ReturnType<typeof useTransformDisplay>
     refresh: () => Promise<string | undefined>
     updatedAt: number
-}) {
+}
+
+export function TransformControl({ context, componentId, params, ready, display, refresh, updatedAt, readSnapshot, field, clearField }:
+    TransformControlProps & { field?: string; clearField: () => void }) {
     const host = useContext(TransformHost)
     const [open, setOpen] = useState(false)
     const trigger = useRef<HTMLButtonElement>(null)
@@ -28,8 +30,8 @@ export function TransformControl({ context, componentId, params, ready, display,
     const register = host?.register
     useLayoutEffect(() => {
         if (ready && component && component.type !== "placeholder" && scope.kind !== "version")
-            return register?.({ context, params, component, updatedAt, apiPage })
-    }, [register, context, params, component, updatedAt, ready, scope.kind, apiPage])
+            return register?.({ context, params, component, updatedAt, readSnapshot })
+    }, [register, context, params, component, updatedAt, ready, scope.kind, readSnapshot])
     if (!component || component.type === "placeholder" || containingSubview(document, component)) return
     if (scope.kind === "version") {
         if (!display || display.verified) return
@@ -54,9 +56,9 @@ export function TransformControl({ context, componentId, params, ready, display,
             disabled={!display && host.locked} onClick={() => setOpen(true)}>
             <CodeXml aria-hidden="true" />
         </Button>
-        {(open || proposal) && <TransformEditor
+        {(open || field || proposal) && <TransformEditor initialField={field}
             finalFocus={open ? trigger : undefined}
-            apiPage={apiPage} updatedAt={updatedAt} context={context} params={params} component={component} ready={ready}
-            refresh={() => { void refresh() }} close={(applied) => { setOpen(false); if (proposal) host.dismiss?.(applied) }} />}
+            readSnapshot={readSnapshot} updatedAt={updatedAt} context={context} params={params} component={component} ready={ready}
+            refresh={() => { void refresh() }} close={(applied) => { setOpen(false); clearField(); if (proposal) host.dismiss?.(applied) }} />}
     </>
 }

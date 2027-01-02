@@ -195,7 +195,7 @@ export default async function aiSettingsRegression(page, origin) {
 
         const sources = await (await testPage.request.get(origin + "/api/datasources")).json()
         const workspaceDocument = {
-            version: 2,
+            version: 3,
             title: "连接测试工作台",
             queries: [
                 {

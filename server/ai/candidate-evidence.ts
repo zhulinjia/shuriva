@@ -70,7 +70,7 @@ export function verifyEvidence(
         const observed = new Set(document.queries.filter(q => {
             const prior = previous?.get(q.id)
             if (privateIds.has(q.id) && isDeepStrictEqual(q, prior)) return false
-            return !q.sql || !retained || prior?.sql !== q.sql || prior.datasourceId !== q.datasourceId ||
+            return !retained || prior?.sql !== q.sql || prior.datasourceId !== q.datasourceId ||
                 prior.table !== q.table || !isDeepStrictEqual(prior.inputs, q.inputs)
         }).map(q => q.id))
         if (count) {

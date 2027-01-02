@@ -89,7 +89,10 @@ export function WorkspaceQueryContent({
     if (result.status === "loading" && !retained) {
         return loading ?? <p className="p-5 text-sm text-muted-foreground" role="status">正在读取数据…</p>
     }
-    if (result.failure && !retained) return <WorkspaceReadError result={result} />
+    if (result.failure && !retained) return <>
+        {result.retainOnFailure && !!result.rows.length && children(result.rows)}
+        <WorkspaceReadError result={result} retained={result.retainOnFailure && !!result.rows.length} />
+    </>
     return result.rows.length > 0 ? children(result.rows) : <p className="p-5 text-sm text-muted-foreground">{emptyMessage}</p>
 }
 

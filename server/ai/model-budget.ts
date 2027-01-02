@@ -19,6 +19,10 @@ export class TurnBudget {
     readonly progress: TurnProgress
     #input = 0
     #output = 0
+    #lastRequestBytes = 0
+    #envelopeBytes = 0
+    #projectedBytes = 0
+    #projectedRequests = 0
     #reservation?: { bytes: number; output: number }
     #decisions = 0
     #pendingDecision?: () => void
@@ -50,16 +54,37 @@ export class TurnBudget {
         return Math.max(0, (this.limits.modelRequests ?? Infinity) - Math.max(this.#decisions, this.usage.requests))
     }
 
-    // Advisory only. Another lookup needs room for a proposal (or an
-    // explanation) afterwards, plus an independent review when applicable.
-    // Estimate from this turn's actual sends. reserve() always checks the wire.
-    shouldDeliver(reviewNeeded: boolean) {
-        const steps = reviewNeeded ? 3 : 2
-        if (this.remainingRequests < steps) return true
+    // A small isolated request must not mask the cost of ordinary decisions.
+    get estimatedRequestBytes() {
         const { requests, bytes } = this.usage
-        if (!requests) return false
-        const elapsed = this.limits.timeoutSeconds * 1000 - this.remainingMs
-        return this.remainingInputBytes < bytes / requests * steps || this.remainingMs < elapsed / requests * steps
+        return requests ? Math.max(this.#lastRequestBytes, Math.ceil(bytes / requests)) : 0
+    }
+
+    // System text, tool definitions and provider encoding from the previous
+    // ordinary decision. Never let an isolated request replace this estimate.
+    get estimatedEnvelopeBytes() { return this.#envelopeBytes }
+
+    // Tool catalogs and provider encoding are not a demand signal for old pages.
+    get averageContextBytes() {
+        return this.#projectedRequests ? this.#projectedBytes / this.#projectedRequests : undefined
+    }
+
+    // Advice for allocating optional context, never an authorization or a
+    // reason to refuse a valid proposal. Only reserve() charges the actual wire.
+    decisionRoom() {
+        const { requests } = this.usage
+        const remainingMs = this.remainingMs
+        const elapsed = this.limits.timeoutSeconds * 1000 - remainingMs
+        const affordable = Math.min(this.remainingRequests,
+            this.estimatedRequestBytes ? Math.floor(this.remainingInputBytes / this.estimatedRequestBytes) : Infinity,
+            elapsed && requests ? Math.floor(remainingMs * requests / elapsed) : Infinity)
+        const delivery = 1
+        return { affordable, delivery }
+    }
+
+    shouldDeliver() {
+        const { affordable, delivery } = this.decisionRoom()
+        return affordable <= delivery
     }
 
     withinInput(value: unknown) {
@@ -121,7 +146,7 @@ export class TurnBudget {
         return cancelBeforeSend
     }
 
-    reserve(bytes: number) {
+    reserve(bytes: number, projectedBytes?: number) {
         const issue = this.usage.requests >= (this.limits.modelRequests ?? Infinity) ? "requests"
             : this.requestIssue(bytes) ?? (this.remainingOutputTokens === 0 ? "outputTokens" : undefined)
         if (issue) {
@@ -131,6 +156,12 @@ export class TurnBudget {
         this.#pendingDecision = undefined
         const output = this.remainingOutputTokens ?? 0
         this.#reservation = { bytes, output }
+        this.#lastRequestBytes = bytes
+        if (projectedBytes !== undefined) {
+            this.#envelopeBytes = Math.max(0, bytes - projectedBytes)
+            this.#projectedBytes += projectedBytes
+            this.#projectedRequests++
+        }
         this.#input += bytes
         this.#output += output
         this.usage.requests++

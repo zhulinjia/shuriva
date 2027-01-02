@@ -13,7 +13,7 @@ export function projectionSql(query: WorkspaceQuery, engine: DatasourceEngine) {
 
 // Only exact direct projections can be rebuilt without changing SQL semantics.
 export function directProjection(query: WorkspaceQuery, engine: DatasourceEngine) {
-    if (!query.sql || query.timeAxis || query.parameters || query.annotations) return false
+    if (query.api || query.timeAxis || query.parameters || query.annotations) return false
     if (query.sql === projectionSql(query, engine)) return true
     return [...query.fields, query.table].every(name => /^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) &&
         query.sql === "SELECT " + query.fields.join(", ") + " FROM " + query.table

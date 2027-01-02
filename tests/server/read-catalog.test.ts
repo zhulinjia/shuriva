@@ -1,5 +1,5 @@
 import { readableField } from "../fixtures/native-query.js"
-import { fixturePrepareRead } from "../fixtures/assistant-input.js"
+import { fixturePrepareRead, unavailableExplanation, proposalDocument } from "../fixtures/assistant-input.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { test } from "node:test"
@@ -31,7 +31,7 @@ const sources = {
 const signal = new AbortController().signal
 const query = { id: "q", operation: queryOperation, datasourceId: ready, table: name, fields: ["asset"], sql: 'SELECT asset FROM "' + name + '"' }
 const draft = {
-    version: 2, title: "资产", queries: [query],
+    version: 3, title: "资产", queries: [query],
     components: [{ type: "table", id: "list", queryId: "q", title: "资产" }],
 }
 const input = () => assistantInput({ instruction: "查看资产，也想修改备注、导出和退款", datasourceIds: [ready, limited] })
@@ -58,18 +58,22 @@ test("read actions are scoped per source, omit identifiers outside scope and do 
 test("discovery provides versioned bindings, never authorizes an unseen or disabled operation", async () => {
     const withCandidate = (candidate: unknown, inspect = true, catalog = new ReadActionCatalog()) =>
         new WorkspaceAssistant(sources, () => ({
-            async request(context) {
+            async request(context, options) {
+                if (options.finishMode === "explanation") {
+                    assert.ok(!JSON.stringify(context).includes(name))
+                    return unavailableExplanation(context, options)
+                }
                 const { results } = context as MockContext
                 if (!results.length) return toolCall("list_workspace_capabilities", { category: "action", sourceId: ready })
                 if (results.length === 1 && inspect) return toolCall("describe_dataset", { sourceId: ready, tableName: name })
                 if (results.at(-1)?.tool === "propose_workspace") return finishDraft(results.at(-1)!.ref)
-                return toolCall("propose_workspace", { mode: "create", candidate, presentation: "live" })
+                return toolCall("propose_workspace", { create: proposalDocument(candidate as object) })
             },
         }), { catalog }).turn(input(), turnOptions)
 
     const proposal = { ...draft, queries: [{ id: query.id, datasourceId: ready, sql: query.sql }] }
     const [block] = await withCandidate(proposal)
-    assert.ok(block?.kind === "draft" && block.presentation === "live")
+    assert.ok(block?.kind === "draft" && block.mode==="create" && block.presentation===undefined && block.document.version===3)
     assert.deepEqual(block.document.queries[0]?.operation, queryOperation)
     assert.equal(workspaceDocumentSchema.safeParse({ ...draft, version: 1 }).success, false)
     assertClarification(await withCandidate(proposal, false))

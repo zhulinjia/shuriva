@@ -5,14 +5,14 @@ import test from "node:test"
 import { asSchema, type JSONSchema7 } from "ai"
 
 import { ConfiguredWorkspaceModel } from "../../server/ai/provider.js"
-import { editPlanSchema, type EditPlan } from "../../server/workspaces/editing/schemas/edit-plan.js"
-import { planningTools } from "../../server/ai/tools/planning.js"
-import { componentContracts, operationContracts, modelOperations } from "../../server/ai/schemas/proposal-parameters.js"
+import { componentContracts, publicOperationContracts, modelOperations } from "../../server/ai/schemas/proposal-parameters.js"
 import { modelReadSchema } from "../../server/ai/schemas/workspace-tool-input.js"
 import { metadataRead } from "../../server/ai/turn-reads.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { WorkspaceTools } from "../../server/ai/workspace-tools.js"
 import { workspaceDocumentSchema, workspaceProposalSchema } from "../../shared/schemas/workspace.js"
+import { layoutContainerSchema, layoutNodeSchema } from "../../shared/schemas/workspace-blocks/layout.js"
+import { z } from "zod"
 import { fixtureSchema, assistantInput, assertDraft, turnOptions } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 
@@ -46,21 +46,30 @@ test("proposal outlines include the SQL and editing vocabulary without sending a
     const registry = new WorkspaceTools(options)
     const querySchema = await asSchema(registry.forStep().propose_sql!.inputSchema).jsonSchema
     assert.deepEqual(expand(querySchema).properties.destination.enum, ["query", "mutation"])
+    const fullComponents = await Promise.all(componentContracts.map(component => asSchema<unknown>(component).jsonSchema))
+    const fullBytes = Buffer.byteLength(JSON.stringify(fullComponents))
     for (const target of ["new", "edit", "insert", "count"] as const) {
         const tools = new WorkspaceTools({ ...options, target }).forStep()
         const schema = await asSchema(tools.propose_workspace!.inputSchema).jsonSchema
         const shape = expand(schema)
         assert.equal(shape.type, "object")
         const text = JSON.stringify(schema)
-        assert.ok(Buffer.byteLength(text) < 6000)
+        assert.ok(Buffer.byteLength(text) < fullBytes, "An outline should be smaller than the detailed component catalog")
         if (target === "edit") {
             assert.match(text, /query\.replace/)
             assert.match(text, /datasourceId.*sql/)
-            for (const operation of operationContracts) assert.ok(text.includes(operation.shape.type.value))
+            for (const operation of publicOperationContracts) assert.ok(text.includes(operation.shape.type.value))
             for (const component of componentContracts) assert.ok(text.includes(component.shape.type.value))
-            assert.equal(shape.allOf.length, 2)
+            const { create, replace, operations } = shape.properties
+            assert.ok(create && !create.required.includes("title"))
+            assert.deepEqual(create.properties.components.items.required, ["type"])
+            assert.deepEqual(create.properties.queries.items.required, ["sql"])
+            assert.ok(replace.required.includes("title"))
+            assert.equal(operations.type, "array")
         }
-        if (target === "new" || target === "count") assert.equal(shape.properties.mode.const, target === "new" ? "create" : "count")
+        assert.ok(!["mode", "candidate", "independent", "presentation"].some(key => key in shape.properties))
+        if (target === "new") assert.ok(shape.properties.create && !shape.properties.operations && !shape.properties.replace)
+        if (target === "count") assert.ok(shape.properties.operations && !shape.properties.create && !shape.properties.replace)
     }
     assert.equal(modelOperations.safeParse({ operations: [{ type: "query.replace", query: { id: "q", sql: "SELECT x" } }] }).success, false)
 })
@@ -88,10 +97,10 @@ function restoreHelp(value: unknown): JSONSchema7 {
 
 test("detailed parameter discovery is lossless, isolated, and does not count as evidence", async () => {
     const catalog = [
-        ["query", modelReadSchema], ["actions", workspaceProposalSchema.shape.actions],
+        ["query", modelReadSchema], ["actions", workspaceProposalSchema.shape.actions], ["layout", layoutContainerSchema.out],
         ...componentContracts.map(entry => ["component." + entry.shape.type.value, entry] as const),
-        ...operationContracts.map(entry => ["operation." + entry.shape.type.value, entry] as const),
-        ...editPlanSchema.shape.actions.element.options.map(entry => ["plan." + entry.shape.kind.value, entry] as const),
+        ...publicOperationContracts.map(entry => ["operation." + entry.shape.type.value, "layout" in entry.shape
+            ? z.strictObject({ ...entry.shape, layout: layoutNodeSchema.out }) : entry] as const),
     ] as const
     const keys = new Set<string>()
     const tool = "list_workspace_capabilities"
@@ -105,30 +114,31 @@ test("detailed parameter discovery is lossless, isolated, and does not count as 
         restored.$schema = "http://json-schema.org/draft-07/schema#"
         if (data.definitions) restored.definitions = Object.fromEntries(
             Object.entries(data.definitions).map(([name, item]) => [name, restoreHelp(item)]))
-        assert.deepEqual(expand(restored), projected(await asSchema<unknown>(input).jsonSchema), contract)
+        const expected = projected(await asSchema<unknown>(input).jsonSchema)
+        // Recursive layout references must stay finite. Compare all named
+        // definitions and their original edges without expanding the cycle.
+        assert.deepEqual(expected.definitions ? restored : expand(restored), expected, contract)
         keys.add(metadataRead(tool, { contract })!.key)
     }
     assert.equal(keys.size, catalog.length)
     const registry = new WorkspaceTools(options)
     assert.equal(registry.run(tool, { contract: "__proto__" }).ok, false)
     assert.equal(registry.run(tool, { contract: "query", sourceId: randomUUID() }).ok, false)
-    assert.equal(registry.run(tool, { contract: "plan.rename", extra: true }).ok, false)
+    assert.equal(registry.run(tool, { contract: "plan.rename" }).ok, false)
 })
 
-test("planning declarations outline each action without bypassing Zod refinements", async () => {
-    const plan = asSchema(planningTools("plan").plan_workspace!.inputSchema)
-    const original = await asSchema(editPlanSchema).jsonSchema
-    const compact = await plan.jsonSchema
-    const guide = expand(compact).properties.actions.items
-    assert.deepEqual(guide.properties.kind.enum, editPlanSchema.shape.actions.element.options.map(action => action.shape.kind.value))
-    assert.match(guide.description, /kind=update,targetId,.*aspect=query/)
-    assert.ok(Buffer.byteLength(JSON.stringify(compact)) < Buffer.byteLength(JSON.stringify(original)) * 0.25)
-    // Raw provider arguments reach the turn validator so it can report
-    // the failing action without exposing the rejected payload.
-    assert.equal(plan.validate, undefined)
-    assert.equal(editPlanSchema.safeParse({ actions: [{ kind: "update", targetId: "a", aspect: "query" }] }).success, true)
-    assert.equal(editPlanSchema.safeParse({ actions: [{ kind: "add", outputs: ["count", "count"] }] }).success, true)
-    assert.equal(editPlanSchema.safeParse({ actions: [{ kind: "add", outputs: ["count"], population: "all" }] }).success, false)
+test("the proposal declaration keeps raw edit errors available for correction and refuses retired wrappers", () => {
+    const registry = new WorkspaceTools({ ...options, target: "edit", propose: () => assert.fail("invalid edit") })
+    const tools = registry.forStep()
+    assert.ok(!tools.plan_workspace && !tools.replan)
+    assert.equal(asSchema(tools.propose_workspace!.inputSchema).validate, undefined)
+    const operations = [{ type: "component.update", componentId: "list", changes: { title: "名称" } }]
+    assert.equal(modelOperations.safeParse({ operations }).success, true)
+    assert.equal(modelOperations.safeParse({ operations: [{ ...operations[0], changes: {} }] }).success, false)
+    for (const args of [{ mode: "operations", candidate: { operations } }, { operations, presentation: "live" },
+        { operations, independent: true }, { operations, version: 3 }, { operations, candidate: {} }]) {
+        assert.equal(registry.run("propose_workspace", args).ok, false)
+    }
 })
 
 test("workspace exploration can inspect an individual query without repeating the full document", () => {
@@ -140,21 +150,18 @@ test("workspace exploration can inspect an individual query without repeating th
     assert.equal(registry.run("describe_workspace", { queryId: "q", datasourceId: "other" }).ok, false)
 })
 
-test("a native plan with a missing property is rejected inside the turn and only the corrected plan can apply", async t => {
+test("a native edit with a missing property is rejected inside the turn and only its correction can apply", async t => {
     const id = randomUUID()
     const current = workspaceDocumentSchema.parse({
-        version: 2, title: "Directory", queries: [{ operation: queryOperation, id: "q", datasourceId: id, table: "directory",sql:"SELECT name FROM directory", fields: ["name"] }],
+        version: 3, title: "Directory", queries: [{ operation: queryOperation, id: "q", datasourceId: id, table: "directory",sql:"SELECT name FROM directory", fields: ["name"] }],
         components: [{ type: "table", id: "list", queryId: "q", title: "Names" }],
     })
-    const plans = [
-        { kind: "rename", targetId: "list" },
-        { kind: "rename", targetId: "list", title: "姓名" },
-    ]
+    const update = { type: "component.update", changes: { title: "姓名" } }
+    const edits = [update, { ...update, componentId: "list" }]
     const requests: string[] = []
     t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
         requests.push(JSON.parse(String(init.body)).messages.at(-1).content)
-        const delivery = requests.length === 1 ? { goal: "edit", requirements: [{ requirement: "标题改成姓名" }] } : undefined
-        return Response.json(chatToolReply({ delivery, actions: [plans.shift()] }, "plan_workspace"))
+        return Response.json(chatToolReply({ operations: [edits.shift()] }, "propose_workspace"))
     })
     const assistant = new WorkspaceAssistant({
         getPublic: () => ({ id, name: "Sample", engine: "sqlite" }), isScopeCurrent: () => true,
@@ -164,24 +171,24 @@ test("a native plan with a missing property is rejected inside the turn and only
     const draft = assertDraft(await assistant.turn(assistantInput({ instruction: "标题改成姓名", current, datasourceIds: [id] }), turnOptions))
     assert.equal(requests.length, 2)
     const { validation } = JSON.parse(requests[1]!)
-    assert.deepEqual(validation[0].path, ["actions", 0, "title"])
+    assert.deepEqual(validation[0].path, ["candidate", "operations", 0, "componentId"])
     assert.match(validation[0].reason, /string/)
     assert.deepEqual(draft, { ...current, components: [{ ...current.components[0], title: "姓名" }] })
 })
 
-test("advisory plans never hide authorized modes or operation alternatives", async () => {
-    const registry = new WorkspaceTools(options)
-    registry.run("describe_workspace", {})
-    const shape = async (actions?: EditPlan["actions"]) =>
-        JSON.stringify(await asSchema(registry.forStep(actions && { actions }).propose_workspace!.inputSchema).jsonSchema)
-    const all = await shape()
-    assert.match(all, /"query\.add"/)
-    assert.match(all, /"component\.update"/)
-    assert.deepEqual(registry.workspaceModes, ["operations", "create", "replace"])
-    assert.equal(await shape([{ kind: "update", targetId: "list", aspect: "query" }]), all)
-    assert.equal(await shape([{ kind: "add", outputs: ["metric", "count", "line"] }]), all)
-    assert.equal(await shape([{ kind: "other" }]), all)
-    assert.equal(editPlanSchema.safeParse({ actions: [{ kind: "add", count: 2, outputs: ["metric"] }] }).success, false)
+test("valid edits can be submitted without discovery and cannot be mixed with document branches", () => {
+    const registry = new WorkspaceTools({ ...options, target: "edit" })
+    const operations = [{ type: "component.update", componentId: "list", changes: { title: "名称" } }]
+    const create = { queries: [{ datasourceId: options.sources[0]!.id, sql: "SELECT name FROM directory" }], components: [{ type: "table" }] }
+    const check = (args: object) => registry.run("propose_workspace", args).ok
+    assert.equal(check({ operations }), true)
+    assert.equal(check({ create }), true)
+    assert.equal(check({ create, operations }), false)
+    assert.equal(check({}), false)
+    assert.equal(check({ create: { ...create, version: 3 } }), false)
+    assert.equal(check({ create, independent: true }), false)
+    assert.equal(check({ operations, mode: "operations" }), false)
+    assert.equal(check({ actions: [{ kind: "rename", targetId: "list", title: "名称" }] }), false)
 })
 
 test("native and catalog providers receive complete tool-local definitions", async t => {

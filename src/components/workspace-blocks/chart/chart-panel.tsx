@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState, type ReactNode } from "rea
 import { pointBudget } from "@shared/time-grain"
 import { Ellipsis } from "lucide-react"
 import { chartTypeIssue, chartTypeNames, type ChartType } from "@shared/schemas/workspace-blocks/chart"
+import { chartFieldLabels } from "@shared/schemas/workspace-blocks/statistic-labels"
 import { NativeSelect } from "@/components/ui/native-select"
 import { Button } from "@/components/ui/button"
 import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover"
@@ -111,7 +112,7 @@ export default function ChartPanel(props: ChartProps) {
                         {fullscreen}
                         {!props.readOnly && <ChartTools controls={explore.controls} props={props} type={view.chartType} select={select} />}
                     </WorkspaceQueryActions>
-                    <WorkspaceQueryDescription query={query} fieldLabels={component.fieldLabels} unit={window && units[window.unit]} />
+                    <WorkspaceQueryDescription query={query} fieldLabels={chartFieldLabels(component)} unit={window && units[window.unit]} />
                 </div>
                 {result.queryControls}
                 {window?.from && <p className="px-4 pt-2 text-caption text-muted-foreground">

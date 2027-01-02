@@ -32,7 +32,6 @@ export default async function assistantControls(page, origin) {
         assert.ok(response.ok(), body.code)
         const draft = body.blocks.find(item => item.kind === "draft")
         assert.ok(draft, JSON.stringify(body.blocks))
-        assert.equal(draft.presentation, "live")
         assert.ok(body.dialogueRef)
         return { draft, ref: body.dialogueRef }
     }
@@ -67,6 +66,7 @@ export default async function assistantControls(page, origin) {
     await button("确认选择").click()
     const first = await send("描述你想完成的业务任务", "查看订单明细，可以搜索订单号和编号")
     assert.equal(first.draft.mode, "create")
+    assert.equal(first.draft.presentation, undefined)
     const search = [["reference", "contains", "text"], ["id", "eq", "integer"]]
     const ids = checkControls(first.draft.document, search)
     await displayed(orders)
@@ -87,10 +87,15 @@ export default async function assistantControls(page, origin) {
     assert.equal(turns[1].conversationId, turns[0].conversationId)
     assert.equal(turns[1].editor.kind, "newDraft")
     assert.equal(edited.draft.mode, "edit")
+    assert.equal(edited.draft.presentation, "live")
     assert.deepEqual(edited.draft.document.queries, first.draft.document.queries)
     const updated = checkControls(edited.draft.document, [...search, ["status", "eq", "text"]])
     assert.equal(updated.reference, ids.reference)
     assert.equal(updated.id, ids.id)
+    const review = page.getByRole("dialog", { name: "确认工作台变更" })
+    await review.waitFor()
+    assert.deepEqual(writes, [])
+    await review.getByRole("button", { name: "确认并保存" }).click()
     const response = await saving
     assert.ok(response.ok(), String(response.status()))
     const saved = await response.json()

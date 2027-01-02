@@ -81,7 +81,7 @@ export function turnActivity(record?: TraceWriter) {
             const { tool, detail, reason } = event
             if (event.cached && tool && detail) {
                 push({ kind: "reuse", tool, code: detail })
-            } else if (["repair", "retry", "correction", "split"].includes(reason)) {
+            } else if (["repair", "retry", "correction"].includes(reason)) {
                 push({ kind: "system", tool: reason, code: reason })
             }
         }

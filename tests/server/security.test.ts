@@ -1,5 +1,5 @@
 import { fixtureServiceId, providerInput } from "../fixtures/model-service.js"
-import { assertClarification, assistantInput, toolCall } from "../fixtures/assistant-input.js"
+import { assertClarification, assistantInput, toolCall, proposalDocument } from "../fixtures/assistant-input.js"
 import { workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
 import { strict as assert } from "node:assert"
 import { createServer } from "node:http"
@@ -285,8 +285,6 @@ test("AI requests include SQL bindings, exclude business records and reject inva
         response.writeHead(200, { "content-type": "application/json" })
         response.end(JSON.stringify(chatToolReply(step, "assistant_step")))
       }
-      if (purpose === "edit_plan") return send(toolCall("plan_workspace", { delivery: { goal: "edit", requirements: [{ requirement: "修改工作台标题" }] },
-        actions: [{ kind: "workspace", aspect: "title" }] }))
       if (purpose === "explain_failure") {
         assert.equal(results, undefined)
         assert.doesNotMatch(userMessage!.content, /sensitive-filter-value|record-not-for-model|another-record|private-key|<script>/)
@@ -305,7 +303,7 @@ test("AI requests include SQL bindings, exclude business records and reject inva
       const result = mode === "html"
         ? { ...context.current, components: [{ id: "bad", type: "html", title: "Bad", html: "<script>" }] }
         : context.current
-      send(toolCall("propose_workspace", { mode: "replace", candidate: result }))
+      send(toolCall("propose_workspace", { replace: proposalDocument(result) }))
     })
   })
   await new Promise<void>((resolveListen) => provider.listen(0, "127.0.0.1", resolveListen))
@@ -346,7 +344,7 @@ test("AI requests include SQL bindings, exclude business records and reject inva
   assert.equal(valid.statusCode, 200, valid.body)
   assert.equal(valid.json().blocks[0].document.title, "Records overview")
   assert.equal(valid.json().blocks[0].document.queries[0].parameters.name, "sensitive-filter-value")
-  assert.equal(received.length, 3)
+  assert.equal(received.length, 2)
   assert.equal(paths[0], "/v1/chat/completions")
   assert.equal(authorizations[0], "Bearer private-key")
   assert.equal(JSON.parse(received[0]!).tool_choice.function.name, "assistant_step")

@@ -60,7 +60,7 @@ async function setup(t: TestContext, answer: (response: ServerResponse, body: st
             const { id } = api.save({ source, revision: 0 })
             const revision = api.settings(id).revisions[operationId]!
             const create = (actionId: string): ApiPrepare => {
-                const doc = workspaceDocumentSchema.parse({ version: 2, title: "操作", queries: [], components: [],
+                const doc = workspaceDocumentSchema.parse({ version: 3, title: "操作", queries: [], components: [],
                     apiActions: [{ id: actionId, operationId, revision, datasourceId: id }] })
                 const w = store.create(doc)
                 return { workspaceId: w.id, revision: w.revision, actionId, inputs }

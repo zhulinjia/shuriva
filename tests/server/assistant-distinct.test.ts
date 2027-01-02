@@ -78,7 +78,7 @@ test("countDistinct counts non-null identities once per group and requires AI ac
     const query = counts(id)
     const task = { datasourceIds: [id], instruction: "统计参与人数和事件数" }
     const propose = () => scriptedTurn(sources, task, "create", () => ({
-        version: 2, title: "参与人数", queries: [{ id: query.id, datasourceId: id, sql: query.sql }],
+        version: 3, title: "参与人数", queries: [{ id: query.id, datasourceId: id, sql: query.sql }],
         components: query.fields.map((field) => ({ type: "metric", id: field, title: field, field, queryId: query.id })),
     }), name)
     const draft = assertDraft(await propose())

@@ -59,7 +59,7 @@ async function setup(t: TestContext, operations = form.operations, names = ["fir
     const path = createSqliteFile("active", names)
     const datasourceId = await createSource(cookie, "名单", path)
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "名单",
+        version: 3, title: "名单",
         queries: [{
             id: "q",
             datasourceId,

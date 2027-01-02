@@ -36,7 +36,7 @@ export default async function workspaceStatistics(page, origin) {
         id: "orderDetail", type: "detail", title: "订单内容", queryId: "orderRows",
         subview: { ownerId: count.id, event: "inspect", mode: "dialog", title: "订单明细" },
     }
-    const document = { version: 2, title: "支付概览", queries: [rows, sum, { ...rows, id: "amountRows" }, { ...rows, id: "orderRows" }], components: [amount, count, detail, second] }
+    const document = { version: 3, title: "支付概览", queries: [rows, sum, { ...rows, id: "amountRows" }, { ...rows, id: "orderRows" }], components: [amount, count, detail, second] }
     // A field that exists in SQLite but is absent from the selected projection must not become visible.
     const invalid = [
         { ...detail, sections: [{ title: "错误字段", fields: [{ field: "user_id", label: "不应读取" }] }] },

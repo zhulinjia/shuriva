@@ -37,7 +37,7 @@ function isolatedStorage(t: TestContext, seed?: (db: Database.Database) => void)
 
 function documentFor(datasourceId: string, alias?: string) {
     return workspaceDocumentSchema.parse({
-        version: 2,
+        version: 3,
         title: "Orders",
         queries: [{
             id: "q", datasourceId, table: "orders", fields: alias ? ["id", alias] : ["id"],

@@ -22,7 +22,7 @@ const layout: RecordLayout = {
 
 function document(recordView?: object) {
     return workspaceDocumentSchema.parse({
-        version: 2, title: "订单", queries: [query],
+        version: 3, title: "订单", queries: [query],
         components: [{ id: "orders", type: "table", title: "订单", queryId: query.id, ...(recordView && { recordView }) }],
     })
 }

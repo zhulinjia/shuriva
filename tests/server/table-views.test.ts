@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { tableViewsSchema, validateViewReferences, type TableView } from "../../shared/schemas/workspace-blocks/table-views.js"
+import { queryOperation, workspaceDocumentSchema } from "../../shared/schemas/workspace.js"
+import { reservedConditions, tableViewsSchema, validateViewReferences, type TableView } from "../../shared/schemas/workspace-blocks/table-views.js"
 import { applyViewColumns, captureView } from "../../src/components/workspace-blocks/table/views/view-columns.js"
 
 const fields = ["__proto__", "owner"]
@@ -13,6 +14,30 @@ const saved = captureView("  Best  ", fields, [
     pageSize: 10,
     search: { fields: ["owner"], value: "100%" },
     where: { join: "or", groups: [{ join: "and", rules: [{ field: "__proto__", operator: "gte", values: ["9007199254740993"] }] }] },
+})
+
+test("table conditions account for open ranges and an inherited card period", () => {
+    const controls = [{ id: "n", operator: "range" }]
+    assert.equal(reservedConditions(18, controls), 20)
+    assert.equal(reservedConditions(18, controls, {}), 18)
+    assert.equal(reservedConditions(18, controls, { n: { from: 0 } }), 19)
+    const query = { operation: queryOperation, table: "t", fields: ["n","d"], sql: "SELECT n,d FROM t",
+        datasourceId: crypto.randomUUID(), inputs: ["n","d"] }
+    const period = { field: "d", range: { type: "fixed", from: "2026-01-01", to: "2026-02-01" } }
+    function valid(n: number, child: boolean) {
+        const rules = Array.from({ length: n }, (_, i) => ({ field: "n", operator: "ne", values: [i] }))
+        const views = [{ name: "V", columns: [{ field: "n", order: 0 }], options: { where: { join: "and", groups: [{ join: "and", rules }] } } }]
+        const table = { id: "list", queryId: "q", type: "table", title: "T", views }
+        return workspaceDocumentSchema.safeParse({ version: 3, title: "Test", queries: [{ ...query, id: "q" }, ...(child ? [{ ...query, id: "base" }] : [])],
+            components: child ? [{ id: "card", title: "C", queryId: "base", type: "count", period,
+                filters: [{ field: "n", operator: "gt", value: 0 }] },
+                { ...table, subview: { ownerId: "card", event: "inspect", mode: "drawer", title: "Detail" } }]
+                : [{ ...table, period }] }).success
+    }
+    assert.equal(valid(18, false), true)
+    assert.equal(valid(19, false), false)
+    assert.equal(valid(17, true), true)
+    assert.equal(valid(18, true), false)
 })
 
 test("a named table view stores the raw-field layout and explicit conditions only", () => {

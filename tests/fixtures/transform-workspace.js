@@ -7,7 +7,7 @@ export const namedFields = ["状态 标签", "id", "name", "index", "a", "b", "c
 async function setup(page, origin, source, extra) {
     const post = (path, data) => page.request.post(origin + "/api/" + path, { data, headers: { ...headers, origin } })
     const response = await post("workspaces", {
-        title: "组件脚本验收", version: 2, queries: [{
+        title: "组件脚本验收", version: 3, queries: [{
             id: "q",
             datasourceId: source.id,
             table: "records",

@@ -5,7 +5,7 @@ import { WorkspaceAssistant } from "../../server/ai/service.js"
 import { createDatasourceModule } from "../../server/datasources/module.js"
 import { WorkspaceStore } from "../../server/workspaces/store.js"
 import { apiFixture, operation } from "../fixtures/api-origin.js"
-import { assertClarification, assertDraft, assistantInput, finishDraft, toolCall, turnOptions } from "../fixtures/assistant-input.js"
+import { assertClarification, assertDraft, assistantInput, finishDraft, toolCall, turnOptions, proposalDocument } from "../fixtures/assistant-input.js"
 import type { WorkspaceDocument } from "../../shared/schemas/workspace.js"
 
 async function setup(t: TestContext, engine: "rest" | "graphql", withRead = false) {
@@ -25,9 +25,9 @@ async function setup(t: TestContext, engine: "rest" | "graphql", withRead = fals
         schema: engine === "graphql" ? "type Query { ping: String } type Mutation { privateRoot(privateTenant:String!, email:String!): String }" : undefined }
     const { id, url, revisions } = await save(config)
     const reference = { id: "invite", datasourceId: id, operationId: write.id }
-    const proposal = { version: 2, title: "邀请工作台", queries: [], components: [], apiActions: [reference] }
+    const proposal = { version: 3, title: "邀请工作台", queries: [], components: [], apiActions: [reference] }
     const inspect = toolCall("list_api_actions", { sourceId: id })
-    const create = (candidate: object) => toolCall("propose_workspace", { mode: "create", candidate })
+    const create = (candidate: object) => toolCall("propose_workspace", { create: proposalDocument(candidate) })
     const sent: string[] = []
     const ask = async (steps: unknown[], current?: WorkspaceDocument, selected = false, hook?: (index: number) => Promise<void>) => {
         let index = 0
@@ -86,16 +86,15 @@ test("API action proposals require observed references, no inline payload, live 
 
 test("mixed workspaces preserve API operation bindings on AI edits and replacement", async t => {
     const { id, ask, proposal, inspect, create, sent, calls } = await setup(t, "rest", true)
-    const page = { version: 2, title: "目录", queries: [{ id: "q", datasourceId: id, table: "directory", fields: ["name"] }],
+    const page = { version: 3, title: "目录", queries: [{ id: "q", datasourceId: id, sql: "SELECT name FROM directory" }],
         components: [{ type: "table", title: "人员", id: "list", queryId: "q" }] }
     const read = toolCall("describe_dataset", { sourceId: id, tableName: "directory" })
     const draft = assertDraft(await ask([inspect, read, create({ ...page, apiActions: proposal.apiActions }), finishDraft("r3")]))
     const view = toolCall("describe_workspace", {})
-    const edit = assertDraft(await ask([view, toolCall("propose_workspace", { mode: "operations",
-        candidate: { operations: [{ type: "component.rename", componentId: "list", title: "最新人员" }] } }), finishDraft("r2")], draft))
+    const edit = assertDraft(await ask([view, toolCall("propose_workspace", { operations: [{ type: "component.update", componentId: "list", changes: { title: "最新人员" } }] }), finishDraft("r2")], draft))
     assert.equal(edit.components[0]?.title, "最新人员")
     assert.deepEqual(edit.apiActions, draft.apiActions)
-    const replace = (candidate: object) => toolCall("propose_workspace", { mode: "replace", candidate })
+    const replace = (candidate: object) => toolCall("propose_workspace", { replace: proposalDocument(candidate) })
     const replaced = assertDraft(await ask([view, replace(page), finishDraft("r2")], edit))
     assert.deepEqual(replaced.apiActions, draft.apiActions)
     assertClarification(await ask([view, replace({ ...page, apiActions: proposal.apiActions })], replaced))
@@ -120,8 +119,7 @@ test("an action-only workspace can be renamed without discovering or changing it
     const { ask, proposal, inspect, create, sent, calls } = await setup(t, "rest")
     const draft = assertDraft(await ask([inspect, create(proposal), finishDraft("r2")]))
     sent.length = 0
-    const rename = toolCall("propose_workspace", { mode: "operations",
-        candidate: { operations: [{ type: "workspace.rename", title: "新标题" }] } })
+    const rename = toolCall("propose_workspace", { operations: [{ type: "workspace.rename", title: "新标题" }] })
     const next = assertDraft(await ask([toolCall("describe_workspace", {}), rename, finishDraft("r2")], draft))
     assert.deepEqual(next, { ...draft, title: "新标题" })
     assert.doesNotMatch(sent.join(""), /list_api_actions|private-tenant|private-path/)

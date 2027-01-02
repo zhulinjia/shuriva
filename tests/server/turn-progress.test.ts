@@ -1,7 +1,11 @@
 import { TurnResults } from "../../server/ai/turn-results.js"
 import assert from "node:assert/strict"
+import { randomUUID } from "node:crypto"
 import test from "node:test"
-import { TurnProgress } from "../../server/ai/turn-progress.js"
+import { failureContext, rejectedField, TurnProgress } from "../../server/ai/turn-progress.js"
+import { rejectionContext } from "../../server/ai/turn-repair.js"
+import { metadataRead, TurnReads } from "../../server/ai/turn-reads.js"
+import type { Progress, Turn } from "../../server/ai/turn-state.js"
 
 test("C21 warnings and repeated attempts share one limit and a verified binding changes the evidence", () => {
     for (const limit of [1, 2, 3]) {
@@ -18,6 +22,41 @@ test("C21 warnings and repeated attempts share one limit and a verified binding 
 })
 
 const select = "SELECT id FROM ledger"
+
+test("SQL failure trends follow only the submitted query's sources while exact reuse notices any scope change", () => {
+    const source = randomUUID()
+    const reads = new TurnReads()
+    const progress = { reads } as Progress
+    const turn = { candidates: {} } as Turn
+    const step = { kind: "call" as const, tool: "propose_workspace", args: { mode: "create", candidate: {
+        queries: [{ id: "q", datasourceId: source, sql: select }],
+    } } }
+    const issues = [{ path: ["candidate", "queries", 0, "sql"], code: "sql_invalid", reason: "" }]
+    const trend = () => rejectionContext(turn, progress, step, issues)
+    const before = trend()
+    const exact = failureContext(turn, progress, step)
+    function read(sourceId: string) {
+        const read = metadataRead("describe_dataset", { sourceId, tableName: "ledger" })!
+        reads.record(read, "ref", undefined, { sourceId, name: "ledger", columns: [{ name: "id" }] })
+    }
+    read(randomUUID())
+    assert.deepEqual(trend(), before)
+    assert.notDeepEqual(failureContext(turn, progress, step), exact)
+    read(source)
+    assert.notDeepEqual(trend(), before)
+})
+
+test("a rejected query advances only on changes to its invalid SQL", () => {
+    const issue = { code: "custom", path: ["candidate", "queries", 0, "sql"], reason: "invalid" }
+    const progress = new TurnProgress(1)
+    const check = (sql: string, title = "before") => progress.attempt(rejectedField({
+        candidate: { title, queries: [{ id: "q", sql }, { id: "sibling", sql: title }] },
+    }, issue), issue.code)
+    assert.ok(check("SELECT FROM"))
+    assert.equal(check("SELECT FROM", "after"), false)
+    assert.ok(check("SELECT id FROM example"))
+})
+
 const invalid = { ok: false as const, code: "invalid_input" as const, message: "invalid",
     validation: [{ code: "invalid_type", reason: "invalid", path: [], stage: "contract" as const }] }
 
@@ -73,6 +112,18 @@ test("B21–22 the first deferred page advances once through either path and mix
         assert.ok(restore(["r2"]))
         assert.equal(restore(["r1"]), false)
     }
+})
+
+test("an alternating failure cannot recover twice after unrelated reads or plans", () => {
+    const progress = new TurnProgress(2)
+    for (const input of ["a", "b", "a"]) assert.ok(progress.attempt(input, "bad"))
+    assert.equal(progress.attempt("b", "bad"), false)
+    assert.equal(progress.atFailureLimit, true)
+    assert.equal(progress.atReadLimit, false)
+    assert.ok(progress.read(true))
+    assert.equal(progress.attempt("b", "bad"), false)
+    assert.equal(progress.atFailureLimit, false)
+    assert.ok(progress.attempt("b", "bad", "new evidence"))
 })
 
 test("B24 an unrelated status update cannot erase a failed binding or give it a new allowance", () => {

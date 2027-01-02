@@ -19,6 +19,7 @@ import { statusNote } from "./actions/status.js"
 import { readEvidencePage } from "./ai/evidence-page.js"
 import { submitTurn } from "./ai/turn.js"
 import { listLogs } from "./log-center/list.js"
+import { listExecutions, readExecution } from "./log-center/executions.js"
 import { recordRuntime } from "./log-center/runtime.js"
 import { readTrace } from "./ai/read-trace.js"
 import { readTurnDiagnostics } from "./ai/diagnostics.js"
@@ -214,6 +215,8 @@ function registerAssistantRoutes(api: FastifyInstance, { settings, sessions, ass
     api.post("/assistant/evidence-page", (request, reply) => readEvidencePage(request, reply, { assistant, sessions }))
     api.post("/assistant/turns", (request, reply) => submitTurn(request, reply, { assistant, sessions, diagnostics }))
     api.get("/assistant/traces/:id", request => readTrace(request, logs))
+    api.get("/assistant/executions", request => listExecutions(request, logs))
+    api.get("/assistant/executions/:id", request => readExecution(request, logs))
     api.get("/assistant/turns/:id/diagnostics", request => readTurnDiagnostics(request, diagnostics))
     api.post("/assistant/transform-repair", { bodyLimit: 1024 },
         (request, reply) => repairTransform(request, reply, { transformTickets, sessions }))
@@ -234,7 +237,7 @@ export function registerApiRoutes(
             api.get("/workspaces/:id/logs", request => listLogs(request, services))
             api.post("/workspaces/:id/logs/runtime", { bodyLimit: 2048 }, request => recordRuntime(request, services))
             api.get("/instance/activity", request => readActivity(request, services, access.production))
-            api.post("/auth/revoke-others", request => revokeOtherSessions(request, sessions))
+            api.post("/auth/revoke-others", request => revokeOtherSessions(request, sessions, services.sources))
             api.post(loginPath, (request, reply) => login(request, reply, sessions, access.secureCookie, transforms.available))
             api.post("/auth/logout", (request, reply) => logout(request, reply, services))
             api.get("/auth/session", () => getSession(sessions, transforms.available))

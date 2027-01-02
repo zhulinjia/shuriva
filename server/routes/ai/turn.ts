@@ -26,6 +26,7 @@ export async function submitTurn(request: FastifyRequest, reply: FastifyReply, s
     let feedback: AssistantResponse["feedback"]
     try {
         const blocks = await withRequestSignal(reply, (signal) => services.assistant.turn(input, {
+            journal: timeline.journal,
             record(event) {
                 timeline.record(event)
                 if (event.kind === "decision" && (event.reason === "correction" || event.reason === "split")) {

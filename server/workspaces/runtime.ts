@@ -1,11 +1,10 @@
-import { transformProjection } from "./transform-policy.js"
 import { containingSubview, subviewOf } from "../../shared/workspace-subviews.js"
 import { canUseOutput } from "../datasources/access-policy.js"
 import type { WorkspaceDocument, WorkspaceRuntimeParams } from "../../shared/schemas/workspace.js"
 import { changedActionBindings, unavailable } from "../actions/bindings.js"
 import { ReadActionCatalog } from "../actions/read-catalog.js"
 import { invalidParams } from "../datasources/filter-values.js"
-import { sourceSnapshot, type BindingRevisions } from "../datasources/service.js"
+import { preflightApi, sourceSnapshot, type BindingRevisions } from "../datasources/service.js"
 import { ServiceError } from "../errors.js"
 import { planMutation } from "../datasources/sql/mutation.js"
 import { assertReadEnabled, changedBindingQueries } from "./bindings.js"
@@ -17,23 +16,6 @@ import { componentPreflights } from "./component-plan.js"
 
 export type { WorkspaceSources } from "./runtime-source.js"
 export { prepareComponentQuery, type ComponentReadOptions, type ComponentOrigin, type ActionTarget } from "./runtime-read.js"
-
-export async function resolveApiComponent(sources: WorkspaceSources, document: WorkspaceDocument, componentId: string,
-    draft: boolean, signal: AbortSignal, capture?: ComponentReadOptions["capture"]) {
-    const binding = getWorkspaceComponentBinding(document, componentId)
-    const { query } = binding
-    if (!query.api) throw new ServiceError("invalid_input", "组件未绑定 API 查询。")
-    const source = await readBindingSource(sources, query.datasourceId, signal)
-    const target = document.components.find(item => item.id === componentId)
-    validateWorkspaceComponentBinding(binding, new Map([[query.datasourceId, bindingMetadata(source, draft)]]), projection => {
-        if (!capture || !target || target.type === "placeholder") return
-        const { preferences, fileRevision } = source.prepared.schema
-        capture({ document, params: {}, metadata: preferences.revision, snapshot: fileRevision, related: false,
-            projection: transformProjection(target, query, source.engine, projection,
-                field => canUseOutput(preferences.access, query, field, projection)) })
-    })
-    return query
-}
 
 // Editing an existing binding may read its sealed configuration, never business rows.
 export async function validateTransformSource(sources: WorkspaceSources, document: WorkspaceDocument, componentId: string, target: string) {
@@ -117,9 +99,10 @@ export async function validateWorkspaceForSave(
     }
     // A targeted edit may share a source with a saved query outside the current AI scope.
     const retained = new Set(document.queries.filter((q) => metadata.has(q.datasourceId) && !changed.has(q.id)).map((q) => q.id))
+    const changedSources = new Map<string, WorkspaceBindingSource>()
     for (const [selected, scoped] of [[changed, true], [retained, false]] as const) {
         if (!selected.size) continue
-        const bindings = new Map<string, WorkspaceBindingSource>()
+        const bindings = scoped ? changedSources : new Map<string, WorkspaceBindingSource>()
         for (const query of document.queries) {
             const id = query.datasourceId
             if (selected.has(query.id) && !bindings.has(id)) bindings.set(id, bindingMetadata(metadata.get(id)!, scoped))
@@ -133,12 +116,15 @@ export async function validateWorkspaceForSave(
         }
     }
     // Validate the very SQL being persisted, even for requests that bypass the editor preview.
-    if (sources.prepareRead) for (const query of document.queries) {
-        if (query.api || !changed.has(query.id)) continue
-        const source = metadata.get(query.datasourceId)
-        if (!source) unavailable()
+    for (const query of document.queries) {
+        if (!changed.has(query.id)) continue
+        const source = changedSources.get(query.datasourceId)
+        const prepared = metadata.get(query.datasourceId)?.prepared
+        if (!source || !prepared) unavailable()
         for (const plan of componentPreflights(document, query)) {
-            await sources.prepareRead(plan.query, undefined, { ...plan.options, prepared: source.prepared }, plan.resultMode)
+            if (query.api) {
+                await preflightApi(plan.query, source.tables, source.access, undefined, plan.resultMode, plan.options)
+            } else await sources.prepareRead?.(plan.query, undefined, { ...plan.options, prepared }, plan.resultMode)
         }
     }
     const revisions = new Map([...metadata].map(([id, source]) => {

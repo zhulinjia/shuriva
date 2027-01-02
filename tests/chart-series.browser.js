@@ -24,7 +24,7 @@ export default async function chartSeries(page, origin) {
         xField: "period", yField: "attempts", splitBy: "state",
     }
     const data = {
-        version: 2, title: "支付趋势",
+        version: 3, title: "支付趋势",
         queries: [
             { ...base, id: "daily", fields: ["period", "attempts", "total", "largest"], sql: "SELECT DATE(paid_at) AS period, COUNT(payment_id) AS attempts, SUM(amount) AS total, MAX(amount) AS largest FROM payments GROUP BY DATE(paid_at) ORDER BY period",
                 annotations: { dimensions: ["period"], measures: [count, sum, { fn: "max", field: "amount", as: "largest" }] } },

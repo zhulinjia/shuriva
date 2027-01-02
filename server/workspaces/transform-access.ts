@@ -28,6 +28,7 @@ export type TransformProjection = {
     projection: ReturnType<typeof transformProjection>
     metadata: number
     snapshot?: number
+    apiCurrent?: { active: boolean }
     related: boolean
     document: WorkspaceDocument
     params: WorkspaceRuntimeParams
@@ -98,6 +99,7 @@ export class TransformAccess {
         const base = read.scope.baseline
         if (base && this.store.revision(base.id) !== base.revision) expired()
         if (!this.sources.isScopeCurrent(read.projection.query.datasourceId, read.metadata, read.snapshot)) expired()
+        if (read.apiCurrent && !read.apiCurrent.active) expired()
         // Activation belongs to a single target. Pausing one column must not
         // revoke the other columns that happen to share its response.
         if (base && binding && this.scripts.state(base.id, binding.id)?.epoch !== read.epochs.get(binding.id)) expired()
@@ -110,7 +112,7 @@ export class TransformAccess {
         let captured: TransformProjection | undefined
         return {
             capture: (value: TransformProjection) => { captured = value },
-            issue: (rows: WorkspaceQueryRow[]) => {
+            issue: (rows: WorkspaceQueryRow[], apiCurrent?: { active: boolean }) => {
                 if (!captured || !rows.length || !browserTransformsEnabled()) return
                 const { document, params, ...context } = captured
                 const { fields, target } = context.projection
@@ -130,7 +132,7 @@ export class TransformAccess {
                     if (fields.has(field) && !missing.has(field))
                         members.set(field, new Set(rows.map(row => transformKey(row[field]))))
                 }
-                const read = { ...context, scope, documentKey, paramsKey: transformKey(params), epochs, missing, members }
+                const read = { ...context, apiCurrent, scope, documentKey, paramsKey: transformKey(params), epochs, missing, members }
                 this.current(read, actor)
                 return { transformRead: this.#reads.issue(actor.session, read) }
             },

@@ -46,7 +46,7 @@ export function chartRequest(time: ChartViewTime, targetPoints?: number): ChartQ
 export function displayedRequest(time: ChartViewTime, window?: CalendarWindow): ChartQueryParams {
     if (!window) return chartRequest(time)
     const { unit, from, to } = window
-    if (window.anchor !== undefined && from && to && !preciseWindow(time) && !isClockUnit(unit)) {
+    if (from && to && !preciseWindow(time) && !isClockUnit(unit)) {
         return { unit, range: { type: "fixed", from, to } }
     }
     return chartRequest({ ...pinTime(time, window), unit })

@@ -10,7 +10,7 @@ type Document = WorkspaceDocument
 
 function document(): Document {
     return {
-        version: 2, title: "原工作台", description: "",
+        version: 3, title: "原工作台", description: "",
         queries: [{
             id: "query",
             datasourceId: randomUUID(),
@@ -45,7 +45,11 @@ test("a fixed period stays private in historical titles, layouts and differences
     const table = tableOf(next)
     table.title = "2025年2月1日的订单"
     table.period = { field: "day", range: { type: "fixed", from: "2025-02-01", to: "2025-02-02" } }
-    table.panel = { id: "group", title: "2025-02-01 报表", mode: "group" }
+    next.layout = { type: "container", direction: "vertical", id: "root", children: [
+        { type: "panel", id: "group", title: "2025-02-01 报表", mode: "group", children: [
+            { type: "component", componentId: table.id },
+        ] },
+    ] }
     assert.doesNotMatch(JSON.stringify(versionLayout(next)), /2025/)
     assert.doesNotMatch(JSON.stringify(describeVersionChanges(before, next)), /2025/)
     assert.equal(table.period.range.type, "fixed")
@@ -138,11 +142,13 @@ test("version summaries have a bounded size and account for omitted changes", ()
 test("query rebindings are distinguished without exposing revisions or SQL", () => {
     const before = document()
     const original = query(before)
-    delete original.sql
     delete original.identity
     original.api = { revision: "a".repeat(64) }
     const next = structuredClone(before)
     assert.deepEqual(describeVersionChanges(before, next), [])
+    query(next).sql += " WHERE id > 0"
+    assert.deepEqual(describeVersionChanges(before, next), ["「明细」修改了 SQL 查询"])
+    query(next).sql = original.sql
     query(next).api = { revision: "b".repeat(64) }
     assert.deepEqual(describeVersionChanges(before, next), ["「明细」重新绑定了接口查询"])
     delete query(next).api

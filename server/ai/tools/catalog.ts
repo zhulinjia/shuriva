@@ -5,7 +5,6 @@ import { describeDataset } from "./describe-dataset.js"
 import { directoryTools } from "./directory-tools.js"
 import { listApiActions } from "./list-api-actions.js"
 import { canDescribeSql, listWorkspaceCapabilities } from "./list-workspace-capabilities.js"
-import { queryDataset } from "./query-dataset.js"
 import { proposeSql, validateQuery } from "./propose-sql.js"
 import { describeWorkspace, proposeWorkspace } from "./workspace.js"
 import type { ToolStep, WorkspaceToolContext } from "./types.js"
@@ -21,7 +20,6 @@ export function toolCatalog(scope: ToolScope) {
     const target = scope.target ?? (workspace ? "edit" : "new")
     const readable = sources.filter(source => !source.actions || source.actions.some(action => action.id === "data.query"))
     const sqlSources = readable.filter(source => !source.engine || !isApiEngine(source.engine))
-    const apiSources = readable.filter(source => source.engine && isApiEngine(source.engine))
     const sql = canDescribeSql(scope) && !!sqlSources.length
     const documents = !standaloneOnly && !!scope.propose
     const definitions = [
@@ -30,16 +28,15 @@ export function toolCatalog(scope: ToolScope) {
         ...Object.values(directoryTools).filter(tool => tool.available(sources)),
         ...(sources.length ? [describeDataset] : []),
         ...(workspace ? [describeWorkspace] : []),
-        ...(documents && !componentOnly && target !== "count" && scope.observedColumns && apiSources.length ? [queryDataset] : []),
         ...(documents ? [proposeWorkspace, updateTaskProgress] : []),
         ...(sql ? [validateQuery, proposeSql] : []),
     ]
     const defaults = datasetDefaults(scope)
-    function step(evidence: ToolStep["evidence"], editPlan?: ToolStep["editPlan"]): ToolStep {
+    function step(evidence: ToolStep["evidence"]): ToolStep {
         return {
-            target, evidence, editPlan, defaults, apiSources, sqlSources,
+            target, evidence, defaults, sqlSources,
             componentOnly: !!componentOnly, standaloneOnly: !!standaloneOnly,
-            partialEdit: !!scope.partialEdit, append: !!scope.appendTo?.(),
+            partialEdit: !!scope.partialEdit,
         }
     }
     return { definitions, step }

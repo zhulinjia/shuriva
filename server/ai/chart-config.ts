@@ -1,8 +1,12 @@
 import { isDeepStrictEqual } from "node:util"
+import { chartAppearanceOptions, chartTypeNames } from "../../shared/schemas/workspace-blocks/chart.js"
 import { defaultWarningOperator } from "../../shared/schemas/workspace-blocks/warning.js"
 import { restoreProjectedTime, sameBucket } from "./time-projection.js"
 import { querySchema, type WorkspaceDocument, type WorkspaceQuery } from "../../shared/schemas/workspace.js"
 import { chartReferenceSchema, type Proposal } from "./schemas/workspace-tool-input.js"
+import { retainChartNames } from "../workspaces/editing/chart-series.js"
+import { chartViewSource } from "../workspaces/editing/chart-view.js"
+import type { ConcreteEdits } from "../workspaces/editing/schemas/edit-commands.js"
 import type { WorkspaceDraftIssue } from "./tools/types.js"
 import { draftIssue } from "./validation-feedback.js"
 
@@ -10,10 +14,40 @@ type Component = WorkspaceDocument["components"][number]
 type Chart = Extract<Component, { type: "chart" }>
 
 // User-entered captions are not needed for a style change.
-export function publicAppearance(appearance: Chart["appearance"]) {
+export function publicAppearance(chart: Chart) {
+    const { appearance } = chart
     if (!appearance) return
     const { xTitle: _x, yTitle: _y, ...style } = appearance
+    const options = chartAppearanceOptions(chart)
+    for (const key of Object.keys(style) as (keyof typeof style)[]) if (!options[key]) delete style[key]
     if (Object.keys(style).length) return style
+}
+
+const unsupported = {
+    grid: "当前图形不支持自定义网格线。",
+    labels: "当前图形不支持切换常驻数据标签。",
+    height: "当前图形不支持自定义绘图区高度。",
+    smooth: "平滑曲线只适用于折线、面积或包含这些曲线的图表。",
+    legend: "图例需要多个指标、分组系列或额外的分析曲线。",
+}
+
+// Check the effective chart after combining edits. Unrelated edits, copies
+// and view changes may carry settings saved for another chart type.
+export function chartAppearanceIssues(document: WorkspaceDocument, previous: WorkspaceDocument | null, plan?: ConcreteEdits) {
+    const issues: WorkspaceDraftIssue[] = []
+    for (const [index, item] of document.components.entries()) {
+        if (item.type !== "chart" || !item.appearance) continue
+        const options = chartAppearanceOptions(item)
+        const source = previous?.components.find(c => c.id === item.id) ??
+            (previous && plan ? chartViewSource(previous, item, plan) : undefined)
+        for (const key of Object.keys(unsupported) as (keyof typeof unsupported)[]) {
+            const value = item.appearance[key]
+            if (value === undefined || options[key] || (source?.type === "chart" && value === source.appearance?.[key])) continue
+            issues.push(draftIssue("invalid_document", ["components", index, "appearance", key],
+                `${chartTypeNames[item.chartType]}不支持当前的 ${key} 设置。${unsupported[key]}请省略此项或调整图形配置。`))
+        }
+    }
+    return issues
 }
 
 export function publicAnalysis(analysis: Chart["analysis"]) {
@@ -73,8 +107,11 @@ export function retainChartConfig(current: WorkspaceDocument, candidate: Proposa
         if (prior.yField === item.yField && !item.splitBy) {
             if (prior.series) {
                 const old = new Map(prior.series.map((s) => [s.field, s]))
-                const series = item.series?.map((s) => ({ ...old.get(s.field), ...s })) ?? prior.series
-                Object.assign(config, { series })
+                item.series = (item.series ?? prior.series).map((s) => ({ ...old.get(s.field), ...s }))
+                retainChartNames(prior, item)
+                Object.assign(config, { series: item.series })
+                if (item.fieldLabels) Object.assign(config, { fieldLabels: item.fieldLabels })
+                else Reflect.deleteProperty(config, "fieldLabels")
             }
             if (prior.splitBy && query.annotations?.dimensions?.includes(prior.splitBy)) Object.assign(config, { splitBy: prior.splitBy })
         }

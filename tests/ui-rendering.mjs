@@ -39,7 +39,7 @@ function fixture(count, height, width, filtered) {
     }))
     const rows = Array.from({ length: height }, (_, j) =>
         Object.fromEntries(fields.map((name, i) => [name, i === 1 ? "list-" + j : i === 2 ? "done" : i + j + 1])))
-    return { workspace: { id, revision: 1, updatedAt, document: { title: "Demo", version: 2, queries, components } }, rows }
+    return { workspace: { id, revision: 1, updatedAt, document: { title: "Demo", version: 3, queries, components } }, rows }
 }
 
 // Use a minified build without coverage when collecting timings. Assertions cover

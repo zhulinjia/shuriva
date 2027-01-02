@@ -1,7 +1,7 @@
 import type { DatasourceEngine } from "../../../shared/schemas/datasource.js"
 import type { SourceAccess } from "../../../shared/schemas/source-access.js"
 import { allowField, physicalTable, policyTable } from "../access-policy.js"
-import type { QueryParameter, TableInfo } from "../contracts.js"
+import { snapshotScan, type QueryParameter, type TableInfo } from "../contracts.js"
 import { queryDialect } from "../dialects/sql.js"
 import type { QueryRelation } from "../query-relations.js"
 import { expression, type Expression } from "./expression.js"
@@ -9,7 +9,7 @@ import { sqlJoins, sqlLimits, sqlUnions } from "./capabilities.js"
 import { identifier, list, node, parseRead, reject, type Node } from "./syntax.js"
 import { columnName, dateBucketField, describeOutput, limitClause, outputReference, sortOutputs, type Output } from "./projection.js"
 
-type Field = Omit<Expression, "sql"> & { name: string }
+type Field = Omit<Expression, "sql"> & { name: string; physical?: string }
 type Dataset = { sql: string; fields: Field[]; base: string; referenced?: boolean }
 type Reference = { table: string; field: string }
 type Binding = { alias: string; fields: Field[] }
@@ -102,7 +102,7 @@ function bindSources(refs: unknown, context: Context, ctes: Map<string, Dataset>
         const source = sources[0]!
         const field = source.fields.find(f => f.name === name)!
         if (field.origin) context.used.get(field.origin.table)!.add(field.origin.field)
-        return { sql: quote(source.alias) + "." + quote(name), type: field.type, origin: field.origin }
+        return { sql: quote(source.alias) + "." + quote(field.physical ?? name), type: field.type, origin: field.origin }
     }
     const functions = context.engine === "postgresql" ? new Map<string, Expression>() : undefined
     const expr = (item: unknown, output?: Output[], onScan?: Bind): Expression => expression(item, {
@@ -113,7 +113,11 @@ function bindSources(refs: unknown, context: Context, ctes: Map<string, Dataset>
                 const name = columnName(value, context.engine)
                 const field = output.find(f => f.name === name)
                 if (field) {
-                    if (!bindings.some(b => b.fields.some(f => f.name === name))) return { sql: quote(field.name), type: field.type }
+                    if (!bindings.some(b => b.fields.some(f => f.name === name))) {
+                        // A logical alias such as c0 can collide with a private SQLite column in HAVING.
+                        const sql = context.tables[0]?.[snapshotScan] ? "(" + field.sql + ")" : quote(field.name)
+                        return { sql, type: field.type }
+                    }
                     // A column absent from an AI projection can be present in the
                     // complete catalog. Never silently rebind an aggregate alias.
                     const physical = resolve(value)
@@ -124,7 +128,10 @@ function bindSources(refs: unknown, context: Context, ctes: Map<string, Dataset>
             const source = resolve(value)
             if (!onScan) return source
             if (!source.origin || source.origin.table !== base || bindings.length !== 1 || !direct) reject()
-            return { ...source, sql: quote(source.origin.field) }
+            // Replayed predicates are evaluated inside the target scan, before its SQL aliases.
+            const { field } = source.origin
+            const column = bindings[0]!.fields.find(f => f.name === field)
+            return { ...source, sql: quote(column?.physical ?? field) }
         },
         bind: onScan ?? bind,
         parameter(name) {
@@ -159,14 +166,18 @@ function bindSources(refs: unknown, context: Context, ctes: Map<string, Dataset>
             if (!table) reject("表不在当前数据源的可用范围。")
             base ||= table.name
             if (!context.used.has(table.name)) context.used.set(table.name, new Set())
-            sql = physicalTable(context.engine, context.qualifier, table)
+            const window = table[snapshotScan]
+            sql = window ? '(SELECT * FROM "records" WHERE "__pos" >= ' + bind(window.start) + ' AND "__pos" < ' + bind(window.end) + ')'
+                : physicalTable(context.engine, context.qualifier, table)
             if (context.input && context.input.table === table.name) {
                 ++context.scans
                 // Only server-validated component inputs can bind here. Collect the actual projection before emitting SQL.
                 const condition = context.input.predicate?.(bind)
-                if (condition) sql = "(SELECT \0projection\0 FROM " + sql + " WHERE " + condition + ")"
+                if (condition) sql = "(SELECT " + (window ? "*" : "\0projection\0") + " FROM " + sql + " WHERE " + condition + ")"
             }
-            bindings.push({ alias, fields: table.columns.map(({ name, type }) => ({ name, type, origin: { table: table.name, field: name } })) })
+            bindings.push({ alias, fields: table.columns.map(({ name, type }, i) => ({
+                name, type, origin: { table: table.name, field: name }, ...(window && { physical: "c" + i }),
+            })) })
         }
         sql += " AS " + quote(alias)
         if (!index && !ref.join && !ref.on) return sql
@@ -204,15 +215,15 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
     const { base, from, resolve, expr, bind, direct, bindings } = bindSources(statement.from, context, ctes, nested)
     const fields: Output[] = []
     const bucket = depth === 0 ? context.input?.bucket : undefined
-    const columns = list(statement.columns, sqlLimits.columnsPerSelect).map(input => {
+    const columns = list(statement.columns, sqlLimits.columnsPerSelect).map((input, index) => {
         const column = node(input, "type expr as")
         if (column.type && column.type !== "expr") reject()
         const raw = node(column.expr)
         const output = column.as ?? columnName(raw, engine)
-        if (!output) reject("请用 AS 为统计或计算表达式指定唯一的输出名称。")
+        if (!output) reject(`SELECT 第 ${index + 1} 项缺少输出名称。请用 AS 为统计或计算表达式指定唯一的输出名称，例如 COUNT(*) AS total。`)
         const name = identifier(output)
         if (fields.some(f => nameKey(f.name, engine) === nameKey(name, engine)) ||
-            (engine === "postgresql" && Buffer.byteLength(name) > 63)) reject("结果列需要互不重复且长度有效的别名。")
+            (engine === "postgresql" && Buffer.byteLength(name) > 63)) reject(`SELECT 第 ${index + 1} 项的输出名称重复或过长。请为每个结果列指定唯一且长度有效的别名。`)
         const field = expr(raw)
         if (bucket?.as === name) {
             if (!direct || dateBucketField(raw, engine) !== bucket.field) reject("时间轴应绑定单表的 DATE(时间字段) 输出。")
@@ -227,9 +238,16 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
         fields.push({ ...field, name, raw })
         return field.sql + " AS " + quote(name)
     })
+    const where = statement.where ? " WHERE " + expr(statement.where).sql : ""
+    const simple = direct && !statement.with && !statement._next && !distinct && !statement.groupby && !statement.having &&
+        fields.every(field => field.origin) && context.cost === 1
+    // Keep the private position out of DISTINCT, aggregate expressions and the public output.
+    const position = depth === 0 && simple && context.tables[0]?.[snapshotScan] ? "\u0001pos" : undefined
+    if (position) columns.push(quote(bindings[0]!.alias) + '."__pos" AS ' + quote(position))
     let sql = "SELECT " + (distinct ? "DISTINCT " : "") + columns.join(", ") + " FROM " + from
-    if (statement.where) sql += " WHERE " + expr(statement.where).sql
+    sql += where
     const grouped = new Set<string>()
+    let unprojectedGrouping = false
     const groups = statement.groupby ? list(node(statement.groupby).columns, sqlLimits.groupBy) : []
     if (statement.groupby) {
         const group = node(statement.groupby, "columns modifiers")
@@ -242,9 +260,15 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
                 const source = resolve(item)
                 if (output && output.sql !== source.sql) reject("GROUP BY 中字段与输出别名重名，请限定表名或使用列序号。")
                 output = fields.find(f => f.sql === source.sql)
-                if (!output) return source.sql
+                if (!output) {
+                    unprojectedGrouping = true
+                    return source.sql
+                }
             }
-            if (!output) return expr(item).sql
+            if (!output) {
+                unprojectedGrouping = true
+                return expr(item).sql
+            }
             grouped.add(output.name)
             return String(fields.indexOf(output) + 1)
         }).join(", ")
@@ -255,7 +279,13 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
     }
     if (statement.having) sql += " HAVING " + expr(statement.having, engine === "postgresql" ? undefined : fields).sql
     const order = sortOutputs(statement.orderby, fields, engine, resolve)
-    if (order.length) sql += " ORDER BY " + order.map(o => quote(o.field) + " " + o.direction).join(", ")
+    if (order.length) sql += " ORDER BY " + order.map(o => {
+        const output = fields.find(f => f.name === o.field)!
+        const snapshot = engine === "file" || context.tables[0]?.api || context.tables[0]?.[snapshotScan]
+        // Sort before a native LIMIT as well, using the resolved field to avoid a shadowing alias.
+        const key = snapshot && output.origin && output.type === "DATETIME" ? "shuriva_instant(" + output.sql + ")" : quote(o.field)
+        return key + " " + o.direction
+    }).join(", ")
     const limit = limitClause(statement.limit)
     if (limit) sql += " " + page(limit.count, limit.offset)
     if (statement._next) {
@@ -269,8 +299,6 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
     if (sql.length > 65536 + (depth === 0 ? context.calendarBytes : 0)) reject()
     for (const [name, value] of ctes) if (!inherited.has(name) && !value.referenced) reject("存在未引用的临时结果。")
     const annotations = statement._next ? undefined : describeOutput(fields, grouped, distinct, engine)
-    const simple = direct && !statement.with && !statement._next && !distinct && !statement.groupby && !statement.having &&
-        fields.every(field => field.origin) && context.cost === 1
     // A chart may replay a group on a separate scan only when a single physical
     // dimension and all row predicates survive unchanged. Rebuild the WHERE via
     // the expression visitor so aliases and bound values belong to the target.
@@ -283,7 +311,13 @@ function select(input: unknown, context: Context, inherited: Map<string, Dataset
     } : undefined
     const inspection = depth === 0 && direct && context.cost === 1 && !distinct && !limit && !statement.groupby &&
         !statement.having && !statement._next && (simple || annotations?.measures?.length === fields.length) ? { predicate } : undefined
-    return { sql, fields, order, base, simple, annotations, grouping, inspection }
+    // A GROUP BY expression need not appear among the projected columns.
+    const directSource = direct && !statement.with && !statement._next && context.cost === 1
+    // A positive top-level LIMIT without an offset cannot trim a single
+    // aggregate row. Only flag limits that could affect the result.
+    const limited = !!limit && (!limit.count || !!limit.offset || !!groups.length || !annotations?.measures?.length)
+    return { sql, fields, order, base, simple, grouped: groups.length > 0, annotations, grouping, inspection, position, streamable: simple && !!inspection,
+        unprojectedGrouping, directSource, filtered: !!(statement.where || statement.having), limited, rowLimit: limit }
 }
 
 export function compileDataset(text: string, tables: readonly TableInfo[], engine: DatasourceEngine,
@@ -298,7 +332,7 @@ export function compileDataset(text: string, tables: readonly TableInfo[], engin
         const rule = policyTable(access, name)
         for (const field of fields) allowField(rule, field)
     }
-    if ((input?.predicate || input?.bucket) && (context.scans !== 1 || result.base !== input.table)) {
+    if (input && (context.scans !== 1 || result.base !== input.table)) {
         reject("组件输入必须绑定到唯一且明确的基表引用。")
     }
     const parameters: QueryParameter[] = []
@@ -341,6 +375,8 @@ export function compileDataset(text: string, tables: readonly TableInfo[], engin
         }
     }) }
     const origins = new Map(result.fields.map(f => [f.name, f.origin]))
-    return { sql, parameters, table, identity, annotations: result.annotations, grouping: result.grouping, inspection: result.inspection, order: result.order,
-        dependencies: context.used, relations: context.mappings, origins }
+    return { sql, parameters, table, identity, annotations: result.annotations, grouped: result.grouped,
+        unprojectedGrouping: result.unprojectedGrouping, directSource: result.directSource, filtered: result.filtered, limited: result.limited, rowLimit: result.rowLimit,
+        grouping: result.grouping, inspection: result.inspection, order: result.order,
+        dependencies: context.used, relations: context.mappings, origins, simple: result.simple, position: result.position, streamable: result.streamable }
 }

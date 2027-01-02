@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { layoutNodes, layoutRoot, occupiesCell } from "../../../shared/workspace-layout.js"
 import { workspaceDocumentSchema, type WorkspaceDocument } from "../../../shared/schemas/workspace.js"
 
 // Batch-local names may overlap names the model could not see. Rebind only
@@ -7,7 +8,7 @@ function allocate(existing: { id: string }[], added: { id: string }[]) {
     const used = new Set(existing.map(({ id }) => id))
     const ids = new Map<string, string>()
     for (const { id } of added) {
-        // Members of one panel or recipients of one page filter share the same new identity.
+        // Recipients of one page filter share the same new identity.
         if (ids.has(id)) continue
         let next = id
         while (used.has(next)) next = randomUUID()
@@ -17,8 +18,8 @@ function allocate(existing: { id: string }[], added: { id: string }[]) {
     return ids
 }
 
-function panels(document: WorkspaceDocument) {
-    return document.components.flatMap(item => item.type !== "placeholder" && item.panel ? [item.panel] : [])
+function branches(document: WorkspaceDocument) {
+    return layoutNodes(layoutRoot(document)).filter(node => node.type !== "component")
 }
 
 function pageFilters(document: WorkspaceDocument) {
@@ -34,9 +35,19 @@ export function mergeInsertion(original: WorkspaceDocument | undefined, batch: W
     const parsed = workspaceDocumentSchema.safeParse(batch)
     if (!parsed.success) return
     const added = parsed.data
+    // An isolated addition cannot relocate the original page's shared controls.
+    if (added.layout?.filtersBeforeId !== undefined) return
     const queryIds = allocate(original.queries, added.queries)
-    const componentIds = allocate(original.components, added.components)
-    const panelIds = allocate(panels(original), panels(added))
+    const existing = [...original.components, ...branches(original)]
+    const componentIds = allocate(existing, added.components)
+    if (added.layout) {
+        // Components and containers are addressed in the same layout namespace.
+        const ids = allocate([...existing, ...Array.from(componentIds.values(), id => ({ id }))], branches(added))
+        for (const node of layoutNodes(added.layout)) {
+            if (node.type === "component") node.componentId = componentIds.get(node.componentId)!
+            else node.id = ids.get(node.id)!
+        }
+    }
     const filterIds = allocate(pageFilters(original), pageFilters(added))
     for (const query of added.queries) query.id = queryIds.get(query.id)!
     for (const item of added.components) {
@@ -49,11 +60,17 @@ export function mergeInsertion(original: WorkspaceDocument | undefined, batch: W
         }
         item.id = componentIds.get(item.id)!
         item.queryId = queryIds.get(item.queryId)!
-        if (item.panel) item.panel.id = panelIds.get(item.panel.id)!
         for (const control of item.pageFilters ?? []) control.id = filterIds.get(control.id)!
+    }
+    const layout = original.layout || added.layout ? structuredClone(layoutRoot(original)) : undefined
+    if (layout) {
+        const additions = added.layout ? [added.layout] : added.components.filter(occupiesCell)
+            .map(c => ({ type: "component" as const, componentId: c.id }))
+        layout.children.splice(placement === "start" ? 0 : layout.children.length, 0, ...additions)
     }
     const merged = workspaceDocumentSchema.safeParse({
         ...original, queries: [...original.queries, ...added.queries],
+        ...(layout && { layout }),
         components: placement === "start" ? [...added.components, ...original.components] : [...original.components, ...added.components],
     })
     return merged.success ? merged.data : undefined

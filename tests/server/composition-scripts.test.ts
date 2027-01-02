@@ -98,7 +98,7 @@ async function setup(t: TestContext) {
     const dateRows = { ...rows, id: "dateRows" }
     const table = { id: "list", type: "table", title: "订单", queryId: rows.id, columns: [{ field: "hidden", hidden: true }] }
     const document = workspaceDocumentSchema.parse({
-        version: 2, title: "私有明细与显示脚本", queries: [groups, dates, rows, totals, lines, zoneRows, dateRows],
+        version: 3, title: "私有明细与显示脚本", queries: [groups, dates, rows, totals, lines, zoneRows, dateRows],
         components: [
             chart, period, { ...period, id: "trend", title: "趋势" }, { ...table, pageFilters },
             { ...table, id: "zoneList", queryId: zoneRows.id,

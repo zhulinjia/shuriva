@@ -30,23 +30,23 @@ export function ApiInputFields({ inputs, values, change }: {
     })
 }
 
-export function ApiQueryForm({ inputs, busy, applied, submit, edited, values, change }: {
-    inputs: ApiCapability["inputs"]; busy: boolean; applied: boolean
+export function ApiQueryForm({ inputs, busy, applied, showSubmit, submit, edited, values, change }: {
+    inputs: ApiCapability["inputs"]; busy: boolean; applied: boolean; showSubmit: boolean
     values: ApiRawValues; change: (next: ApiRawValues) => void
-    submit: (values: ApiValues) => void; edited: () => void
+    submit: (values: ApiValues) => void; edited: (next: ApiRawValues) => void
 }) {
     const [invalid, setInvalid] = useState(false)
     return <form className="grid min-w-0 gap-2" autoComplete="off" onSubmit={event => {
         event.preventDefault()
-        if (busy) return
+        if (busy || !showSubmit) return
         let parsed: ApiValues
         try { parsed = parseInputs(inputs, values) }
         catch { return setInvalid(true) }
         submit(parsed)
     }}>
         <fieldset className="flex min-w-0 flex-wrap items-end gap-2" disabled={busy}>
-            <ApiInputFields inputs={inputs} values={values} change={next => { edited(); setInvalid(false); change(next) }} />
-            <Button type="submit" size="sm">{applied ? "重新读取" : "读取数据"}</Button>
+            <ApiInputFields inputs={inputs} values={values} change={next => { edited(next); setInvalid(false); change(next) }} />
+            {showSubmit && <Button type="submit" size="sm">{applied ? "重新读取" : "读取数据"}</Button>}
         </fieldset>
         {invalid && <p role="alert" className="text-xs text-destructive">请检查必填参数、值的类型和列表长度。</p>}
     </form>

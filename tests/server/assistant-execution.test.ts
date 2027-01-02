@@ -1,3 +1,4 @@
+import { unavailableExplanation } from "../fixtures/assistant-input.js"
 import assert from "node:assert/strict"
 import { randomUUID } from "node:crypto"
 import { DatabaseSync } from "node:sqlite"
@@ -7,6 +8,7 @@ import type { GenerationSources } from "../../server/ai/generation-sources.js"
 import { ConfiguredWorkspaceModel } from "../../server/ai/provider.js"
 import { TurnBudget } from "../../server/ai/model-budget.js"
 import { WorkspaceAssistant } from "../../server/ai/service.js"
+import { ServiceError } from "../../server/errors.js"
 import { assistantInput, fixtureSchema, toolCall, turnOptions } from "../fixtures/assistant-input.js"
 import { chatToolReply } from "../fixtures/chat-tool-reply.js"
 
@@ -16,7 +18,6 @@ const inspect = (sourceId: string) => toolCall("describe_dataset", { sourceId, t
 const invalid = toolCall("validate_query", { sourceId: first, sql: "SELECT unavailable FROM ledger" })
 const select = "SELECT id FROM ledger"
 const proposal = (sourceId: string, extra = {}) => toolCall("propose_sql", { sourceId, destination: "query", sql: select, ...extra })
-const restart = toolCall("replan", {})
 
 function databases() {
     const db = new Map<string, DatabaseSync>([first, second].map((key, index) => {
@@ -36,6 +37,70 @@ function databases() {
     }
     return { sources, db, close: () => { for (const database of db.values()) database.close() } }
 }
+
+test("preflight groups overlap across sources, serialize one source and retain valid siblings after driver failure", async t => {
+    const { sources, close } = databases()
+    t.after(close)
+    const running = new Set<string>()
+    let overlapped = false
+    let sameSource = false
+    const check = (sourceId: string, sql = select) => toolCall("validate_query", { sourceId, sql })
+    const steps = [{ kind: "metadata", calls: [inspect(first), inspect(second)] },
+        { kind: "metadata", calls: [check(first), check(second), check(first, "SELECT id AS alias FROM ledger")] },
+        proposal(second)]
+    const contexts: unknown[] = []
+    const assistant = new WorkspaceAssistant({
+        ...sources,
+        async prepareRead(query, signal) {
+            if (running.has(query.datasourceId)) sameSource = true
+            running.add(query.datasourceId)
+            if (running.size > 1) overlapped = true
+            try {
+                await new Promise<void>(resolve => setImmediate(resolve))
+                if (query.datasourceId === first && query.sql === select) throw new Error("private-driver-message")
+                if (query.datasourceId === first) throw new ServiceError("invalid_input", "数据库无法确定输出类型。", "sql_invalid")
+                return await sources.prepareRead!(query, signal)
+            } finally {
+                running.delete(query.datasourceId)
+            }
+        },
+    }, () => ({ async request(context) {
+        contexts.push(context)
+        return steps.shift()
+    } }))
+    const result = await assistant.turn(assistantInput({ instruction: "查询明细", datasourceIds: [first, second] }), turnOptions)
+    assert.equal(result[0]?.kind, "sql")
+    assert.equal(overlapped, true)
+    assert.equal(sameSource, false)
+    assert.equal(running.size, 0)
+    assert.partialDeepStrictEqual(contexts[2], { validation: [{ callIndex: 0, stage: "prepare", code: "unavailable_dependency" },
+        { callIndex: 2, stage: "prepare", reason: "数据库无法确定输出类型。" }],
+        results: [{ tool: "validate_query", callIndex: 1 }] })
+    assert.doesNotMatch(JSON.stringify(contexts), /private-driver-message/)
+})
+
+test("reordering a batch of failed database checks cannot reset the correction budget", async t => {
+    const { sources, close } = databases()
+    t.after(close)
+    const pair = [first, second].map(sourceId => toolCall("validate_query", { sourceId, sql: select }))
+    let attempts = 0
+    const assistant = new WorkspaceAssistant({
+        ...sources,
+        async prepareRead() {
+            throw new ServiceError("invalid_input", "无法预检。", "sql_invalid")
+        },
+    }, () => ({ async request(_, options) {
+        if (options.finishMode === "explanation") return { kind: "finish", blocks: [{ kind: "explanation", text: "查询预检失败，未执行。" }] }
+        if (!attempts++) return { kind: "metadata", calls: [inspect(first), inspect(second)] }
+        assert.ok(attempts < 8)
+        return { kind: "metadata", calls: attempts % 2 ? [...pair].reverse() : pair }
+    } }))
+    const result = await assistant.turn(assistantInput({ instruction: "预检查询", datasourceIds: [first, second] }), turnOptions)
+    assert.ok(!result.some(item => item.kind === "draft" || item.kind === "sql"))
+    // One schema read, the first check, repeated failures and the existing
+    // SQL recovery decision. Reordering cannot buy another recovery.
+    assert.equal(attempts, 3 + defaultAssistantLimits.stallLimit)
+})
 
 test("changing only the source order preserves a verified SELECT, removing a source does not", async t => {
     const { sources, close } = databases()
@@ -62,13 +127,15 @@ test("changing only the source order preserves a verified SELECT, removing a sou
     assert.ok(!requests.at(-1)?.includes(select))
 })
 
-test("fresh preflight, replan and explicit new destination release old read bindings but never promote a read to a mutation", async t => {
+test("fresh preflight and explicit new destination release old read bindings but never promote a read to a mutation", async t => {
     const { sources, db, close } = databases()
     t.after(close)
     async function run(steps: object[]) {
         const assistant = new WorkspaceAssistant(sources, () => ({
-            async request(context, { tools }) {
-                assert.ok(tools.replan && tools.describe_dataset && tools.list_datasets)
+            async request(context, options) {
+                if (options.finishMode === "explanation") return unavailableExplanation(context, options)
+                const { tools } = options
+                assert.ok(!tools.replan && tools.describe_dataset && tools.list_datasets)
                 if (JSON.stringify(context).includes("SELECT unavailable")) {
                     assert.partialDeepStrictEqual(context,{submitted:{sql:"SELECT unavailable FROM ledger"}})
                 }
@@ -83,22 +150,19 @@ test("fresh preflight, replan and explicit new destination release old read bind
     for (const path of [
         [toolCall("validate_query", { sourceId: first, sql: select }), proposal(second)],
         [proposal(second)],
-        [restart, proposal(second)],
     ]) {
         const block = await run([inspect(first), inspect(second), invalid, ...path])
         assert.ok(block?.kind === "sql" && block.sourceId === second)
         assert.equal(db.get(block.sourceId)!.prepare(block.sql).get()?.id, 2)
     }
-    for (const path of [[], [restart]]) {
+    {
         const mutation = proposal(second, { destination: "mutation", sql: "DELETE FROM ledger WHERE id=2" })
-        const blocked = await run([inspect(first), inspect(second), invalid, ...path, mutation])
+        const blocked = await run([inspect(first), inspect(second), invalid, mutation])
         assert.ok(blocked?.kind === "question" && blocked.blocked === "validation")
     }
     const unseen = proposal(second)
-    const denied = await run([inspect(first), invalid, unseen, unseen, unseen])
+    const denied = await run([inspect(first), invalid, unseen, unseen, unseen, unseen])
     assert.ok(denied?.kind === "question" && denied.blocked === "no_progress")
-    const stalled = await run([restart, restart, restart])
-    assert.ok(stalled?.kind === "question" && stalled.blocked === "no_progress")
 })
 
 test("different SQL diagnostics use the configured correction allowance and only delivery marks the repair accepted", async t => {
@@ -126,7 +190,7 @@ test("native and catalog adapters give the same tool diagnostics and spend the s
     for (const provider of ["deepseek", "openai", "custom"] as const) {
         for (const toolCalls of [2, 3]) {
             const initial = inspect(first)
-            const steps = [{ ...initial, args: { ...initial.args, delivery: { goal: "query", requirements: [{ requirement: "查询记录" }] } } },
+            const steps = [{ ...initial, args: { ...initial.args } },
                 proposal(first, { title: "x".repeat(125) }), proposal(first)]
             const prompts: { validation?: unknown }[] = []
             const transport = t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
@@ -149,7 +213,7 @@ test("native and catalog adapters give the same tool diagnostics and spend the s
                 assert.ok(block?.kind === "question" && block.blocked)
             } else {
                 assert.ok(block?.kind === "sql" && block.sql === select)
-                assert.partialDeepStrictEqual(prompts[2]!.validation, [{ code: "too_big", path: ["title"], constraint: { maximum: 120 }, tool: "propose_sql" }])
+                assert.partialDeepStrictEqual(prompts[2]!.validation, [{ code: "unrecognized_keys", path: [], tool: "propose_sql" }])
                 assert.doesNotMatch(JSON.stringify(prompts), /x{125}/)
             }
         }
@@ -187,7 +251,7 @@ test("replanning after distinct failed proposals is allowed, cycling old submiss
     const a = proposal(first, { sql: "SELECT absent FROM ledger" })
     const b = proposal(first, { sql: "SELECT missing FROM ledger" })
     for (const cycle of [false, true]) {
-        const steps = [inspect(first), a, restart, b, restart, cycle ? a : proposal(first)]
+        const steps = [inspect(first), a, b, ...(cycle ? [a, a] : [proposal(first)])]
         const events: string[] = []
         const assistant = new WorkspaceAssistant(sources, () => ({
             async request() { return steps.shift() },

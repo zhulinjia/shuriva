@@ -1,3 +1,4 @@
+import { layoutChanges as pageChanges } from "../../shared/layout-changes.js"
 import { actionOperations } from "../../shared/action-operations.js"
 import { grainLabels } from "../../shared/time-grain.js"
 import { rangeKey, rangeLabel } from "../../shared/calendar-days.js"
@@ -239,7 +240,6 @@ function layoutChanges(old: Component, item: Component, report: Report) {
     if (!same("kpi" in old ? old.kpi : undefined, "kpi" in item ? item.kpi : undefined)) report("调整了指标分析或明细入口")
     if (!same("sections" in old ? old.sections : undefined, "sections" in item ? item.sections : undefined)) report("调整了详情分组或字段显示")
     if (!same("pageFilters" in old ? old.pageFilters : undefined, "pageFilters" in item ? item.pageFilters : undefined)) report("调整了页面筛选")
-    if (!same("panel" in old ? old.panel : undefined, "panel" in item ? item.panel : undefined)) report("调整了分组或页面说明")
 }
 
 export function describeVersionChanges(before: WorkspaceDocument, after: WorkspaceDocument): string[] {
@@ -251,9 +251,7 @@ export function describeVersionChanges(before: WorkspaceDocument, after: Workspa
     const oldComponents = new Map(before.components.map((item) => [item.id, item]))
     const newComponents = new Map(after.components.map((item) => [item.id, item]))
     actionChanges(before, after, oldComponents, newComponents, add)
-    if (!same([...oldComponents.keys()].filter((id) => newComponents.has(id)), [...newComponents.keys()].filter((id) => oldComponents.has(id)))) {
-        add("调整了组件顺序")
-    }
+    for (const change of pageChanges(before, after)) add(change)
     for (const item of before.components) {
         const view = subviewOf(item)
         if (view && !newComponents.has(item.id)) add(`移除「${versionLabel(oldComponents.get(view.ownerId)?.title ?? item.title)}」的明细入口`)

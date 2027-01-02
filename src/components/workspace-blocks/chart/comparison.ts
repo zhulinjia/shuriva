@@ -1,9 +1,10 @@
 import { isClockUnit } from "../../../../shared/time-grain.js"
 import { comparisonWindow } from "../../../../shared/calendar-comparison.js"
 import type { CalendarBounds } from "../../../../shared/schemas/time-range.js"
-import type { ChartQueryParams } from "../../../../shared/schemas/workspace-query.js"
+import type { ChartQueryParams, WorkspaceQuery } from "../../../../shared/schemas/workspace-query.js"
 import { bucket, displayedRequest, coveredPeriod, preciseWindow, type CalendarWindow, type ChartViewTime } from "./calendar.js"
-import { colorAt, type Chart, type Plot, type Slot } from "./series.js"
+import type { BlockResult } from "../shared/types.js"
+import { colorAt, projectSeries, type Chart, type Plot, type Slot } from "./series.js"
 import { amount, exact, type AnalysisPlot } from "./analysis.js"
 
 type Mode = "previous" | "year"
@@ -31,6 +32,33 @@ export function comparisonRead(time: ChartViewTime, window?: CalendarWindow, mod
     if (!plan) return
     const { from, to, unit } = plan.other
     return { params: { unit, range: { type: "fixed", from, to } }, window: plan.other, plan }
+}
+
+// A reader owns the request lifecycle. Alignment, projection and incomplete-result handling are shared.
+export function chartComparison(component: Chart, query: WorkspaceQuery, time: ChartViewTime, primary: BlockResult,
+    read: ComparisonRead | undefined, prior: BlockResult, paused?: string) {
+    if (!component.analysis?.comparison) return { result: primary }
+    const unavailable = !!read && (prior.status === "error" || prior.status === "paused")
+    const message = primary.history ? "历史预览不执行同期对比。"
+        : !read ? paused
+        : unavailable ? (query.api && prior.failure && !prior.failure.retryable ? prior.failure.message : "对比时段暂时无法查询。")
+        : primary.pending || prior.pending || primary.status !== "ready" || prior.status !== "ready" ? "正在查询对比时段…"
+        : prior.hasMore || query.offset > 0 ? "对比时段数据不完整，已暂停对比。"
+        : query.api && !prior.rows.length ? "当前接口快照没有可用的对比记录，请检查接口查询范围。" : undefined
+    const otherWindow = read && prior.calendar?.keys ? { ...read.window, keys: prior.calendar.keys } : read?.window
+    const comparison = {
+        unavailable, retry: read && prior.failure?.retryable ? prior.refresh : undefined,
+        plan: read?.plan, matches: read?.params.compare ? prior.calendar?.matches : undefined, message,
+        plot: read && !message ? projectSeries(component, prior.rows, prior.transforms, time, otherWindow) : undefined,
+    }
+    const result = !read ? primary : {
+        ...primary,
+        inspection: primary.inspection && {
+            ...primary.inspection, secondary: { label: "对比时段", read: prior.inspection?.read },
+        },
+        pending: primary.pending || prior.pending, refreshing: primary.refreshing || prior.refreshing,
+    }
+    return { result, comparison }
 }
 
 export function growth(current: Slot, previous: Slot) {

@@ -177,11 +177,6 @@ function scripted(step, sourceId, index) {
     let attempted = false
     return {
         modelId: "fixture",
-        async planEdit() {
-            const action = step.detail ? { kind: "subview", targetId: "main", fields: ["order_no", "status", "paid_at"] } : step.independent ? { kind: "other" } : step.rename ? { kind: "rename", targetId: "main", title: step.rename } :
-                add ? { kind: "add", outputs: step.ranges?.map(() => "metric") ?? ["table"] } : { kind: "update", targetId: "main", aspect: step.aspect ?? "query" }
-            return call("plan_workspace", { actions: step.rebind ? [action, { ...action, aspect: "columns" }] : [action] })
-        },
         async request(context) {
             const { results } = context
             if (context.editable && step.bad) {
@@ -195,14 +190,14 @@ function scripted(step, sourceId, index) {
             const next = step.tables.find(name => !results.some(r => r.tool === "describe_dataset" && r.data?.name === name))
             if (next) return call("describe_dataset", { sourceId: datasourceId, tableName: next })
             if (step.independent) return call("propose_sql", { sourceId: datasourceId, sql: step.sql, parameters: step.parameters, destination: "query" })
-            if (!index) return call("propose_workspace", { mode: "create", presentation: "live",
-                candidate: { version: 2, title: "核验", queries: [step.bad ? { ...query, sql: step.bad } : query], components: [component] } })
+            if (!index) return call("propose_workspace", { create: { title: "核验", queries: [step.bad ? { ...query, sql: step.bad } : query], components: [component] } })
             if (!results.some(r => r.tool === "describe_workspace")) return call("describe_workspace", {})
             if (!results.some(r => r.tool === "list_workspace_capabilities")) return call("list_workspace_capabilities", { category: "component" })
             const operations = []
             if (step.rebind) operations.push({ type: "component.update", componentId: "main", changes: { columns: [{ field: "entries", label: "行数" }, { field: "notes", label: "备注数" }] } })
-            if (step.change) operations.push({ type: "component.update", componentId: "main", changes: step.change })
-            else if (step.rename) operations.push({ type: "component.rename", componentId: "main", title: step.rename })
+            if (step.detail) operations.push({ type: "component.update", componentId: "main", changes: { drilldown: { fields: ["order_no", "status", "paid_at"] } } })
+            else if (step.change) operations.push({ type: "component.update", componentId: "main", changes: step.change })
+            else if (step.rename) operations.push({ type: "component.update", componentId: "main", changes: { title: step.rename } })
             else if (step.ranges) {
                 for (const [i, [start, end]] of step.ranges.entries()) {
                     const key = "card" + i
@@ -217,7 +212,7 @@ function scripted(step, sourceId, index) {
                 operations.push({ type: "query.replace", query: step.bad && !attempted ? { ...query, sql: step.bad } : query })
                 attempted = true
             }
-            return call("propose_workspace", { mode: "operations", presentation: "live", candidate: { operations } })
+            return call("propose_workspace", { operations })
         },
     }
 }
@@ -245,6 +240,7 @@ function finalProposal(calls) {
     const index = calls.findLastIndex(c => c.tool === "propose_workspace" || c.tool === "propose_sql")
     if (index < 0) return
     const proposal = structuredClone(calls[index])
+    if (proposal.tool === "propose_workspace") proposal.args = { candidate: proposal.args.create ?? proposal.args.replace ?? proposal.args }
     for (const call of calls.slice(index + 1)) {
         if (call.tool !== "repair_proposal") continue
         for (const { path, op, value } of call.args.edits) {
@@ -280,7 +276,7 @@ function checkSubmission(calls, document, prior, fixture) {
     for (const query of document.queries) {
         const definition = submitted.findLast(q => q.id === query.id && q.sql) ?? prior?.queries.find(q => q.id === query.id)
         if (!definition) {
-            const request = calls.find(c => c.tool === "plan_workspace")?.args.actions.find(a => a.kind === "subview")
+            const request = candidate?.operations?.find(op => op.changes?.drilldown)?.changes.drilldown
             assert.ok(request, "SQL without an explicit proposal")
             assert.deepEqual(query.fields, request.fields)
             assert.equal(query.datasourceId, fixture.sourceId)
@@ -336,7 +332,7 @@ async function verifyConversation({ sources, workspaces, database: statements },
             if (process.env.DEBUG_MATRIX) console.log(reply.tool ?? reply.kind, input.results?.at(-1)?.code ?? "")
             return reply
         }
-        return { modelId: model.modelId, request: wrap("request"), ...(model.planEdit && { planEdit: wrap("planEdit") }) }
+        return { modelId: model.modelId, request: wrap("request") }
     }, {
         assertSavedEditor(editor) {
             workspaces.assertRevision(editor.workspaceId, editor.revision)

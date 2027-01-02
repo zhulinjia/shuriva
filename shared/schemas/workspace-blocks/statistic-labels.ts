@@ -7,6 +7,15 @@ export const statisticLabels = z.array(z.strictObject({ field: identifier, label
     .refine((items) => new Set(items.map((item) => item.field)).size === items.length, "同一字段只能设置一个显示名。")
 export type StatisticLabels = z.infer<typeof statisticLabels>
 
+/** A personal series name takes precedence for that chart. Dynamic grouping
+ * values are row data and are never part of this field-name map. */
+export function chartFieldLabels(chart: { fieldLabels?: StatisticLabels; series?: { field: string; label?: string }[] }) {
+    if (!chart.series?.some(item => item.label)) return chart.fieldLabels
+    const names = new Map(chart.fieldLabels?.map(item => [item.field, item]))
+    for (const { field, label } of chart.series) if (label) names.set(field, { field, label })
+    return [...names.values()]
+}
+
 type Display = { type: "metric"; field: string } | { type: "chart"; xField: string; yField: string; series?: { field: string }[] }
 
 /** Only names rendered by this component or its statistical description, never sample/filter values. */
